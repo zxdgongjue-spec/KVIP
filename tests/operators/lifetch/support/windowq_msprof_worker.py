@@ -13,7 +13,7 @@ import sys
 KVAF_REVISION = "813f1750a50b7e6c92d5f5397f2fbc05befef6da"
 SMALL_BATCHES = (1, 2, 4, 8, 16)
 WIDE_BATCHES = (20, 24, 28, 32)
-WIDTHS = {"native": None, "q1": None, "reassign": None, "q2": 3, "q4": 4}
+WIDTHS = {"native": None, "q1": None, "reassign": None, "early_q1": None, "q2": 3, "q4": 4}
 COLD_GROUPS = {1: [16], 2: [32, 32, 32], 4: [32, 30, 30], 8: [32, 28, 28]}
 
 
@@ -26,9 +26,10 @@ def parse_args():
     parser.add_argument("--kvaf-server", required=True)
     parser.add_argument("--revision", required=True, help="Revision shared with the performance oracles")
     parser.add_argument("--route", choices=WIDTHS, required=True)
+    parser.add_argument("--target-epoch", type=int, help="Profile this early window and its successor")
     args = parser.parse_args()
     sizes = SMALL_BATCHES + WIDE_BATCHES
-    if args.route == "q1":
+    if args.route in ("q1", "early_q1"):
         sizes = SMALL_BATCHES
     elif args.route == "reassign":
         sizes = tuple(COLD_GROUPS)
@@ -38,6 +39,11 @@ def parse_args():
         sizes = WIDE_BATCHES
     if args.batch not in sizes:
         parser.error(f"{args.route} supports batch sizes {sizes}")
+    if args.target_epoch is not None:
+        if args.route not in ("q1", "early_q1") or args.target_epoch not in {1: (0,), 2: (1, 2)}.get(args.batch, ()):
+            parser.error("--target-epoch requires BS1 W0 or BS2 W1/W2 and a Q1 route")
+    elif args.route == "early_q1":
+        parser.error("early_q1 requires --target-epoch")
     if min(args.device, args.physical_npu) < 0:
         parser.error("Device numbers must be nonnegative.")
     return args
@@ -66,11 +72,15 @@ def main():
     small_q2 = args.route == "q2" and args.batch == 16
     mode = None if small_q2 else WIDTHS[args.route]
     reassign = args.route == "reassign"
-    small_width = 2 if small_q2 else 1 if args.route in ("q1", "reassign") else None
+    early_epoch = args.target_epoch if args.route == "early_q1" else None
+    small_width = 2 if small_q2 else 1 if args.route in ("q1", "reassign", "early_q1") else None
     os.environ["KVIP_LIFETCH_WINDOW_Q"] = "0" if args.route == "native" else "1"
     os.environ.pop("KVIP_LARGE_WINDOW_QUERIES_PER_WORKER", None)
     os.environ.pop("KVIP_SMALL_WINDOW_QUERIES_PER_WORKER", None)
     os.environ.pop("KVIP_SMALL_WINDOW_SCORE_REASSIGN", None)
+    os.environ.pop("KVIP_EARLY_WINDOW_Q1_EPOCH", None)
+    if early_epoch is not None:
+        os.environ["KVIP_EARLY_WINDOW_Q1_EPOCH"] = str(early_epoch)
     if reassign:
         os.environ["KVIP_SMALL_WINDOW_SCORE_REASSIGN"] = "1"
     if small_q2:
@@ -127,15 +137,18 @@ def main():
         actual_width = getattr(terminal, "small_window_queries_per_worker", None)
         if (actual_mode != mode or actual_width != small_width
                 or bool(getattr(terminal, "score_reassign", False)) != reassign
+                or getattr(terminal, "early_window_q1_epoch", None) != early_epoch
                 or (scratch is not None) != (args.route != "native")):
             raise ValueError(f"Device bound the wrong Window Q route for {args.route}")
 
         if reassign:
             terminal.attach_score_group_receipts()
+        if args.target_epoch is not None:
+            terminal.attach_early_q1_score_trace()
 
         # run_path has already run and synchronized an eager check. Restore
         # that same cache state for the one graph call under the marker.
-        state.forward.set_diagnostics(False)
+        state.forward.set_diagnostics(args.target_epoch is not None)
         state.reset()
         stream = torch.npu.current_stream(state.device)
         capture = torch.npu.Stream()
@@ -182,6 +195,21 @@ def main():
                     raise ValueError(f"Unexpected Cold Score group receipts: {groups}")
                 traffic["cold_score_groups_by_window"] = groups
                 print(f"COLD_SCORE_GROUPS BS{args.batch} {groups}", flush=True)
+            if args.target_epoch is not None:
+                if early_epoch is not None:
+                    early = terminal.early_window_q1_scratch.cpu().numpy()
+                    q_done = early[:5 * state.batch].reshape(state.batch, 5, 32)[:, 1:5, 0]
+                    if not np.all(q_done == 1) or not np.all(early[5 * state.batch:, :2] == 1):
+                        raise ValueError("Missing independent Service trigger, Q completion or post receipt")
+                from early_q1_trace_report import trace_metrics
+                metrics = trace_metrics(
+                    state.batch, args.target_epoch, state.rotating.service_lanes,
+                    state.rotating.events.cpu().numpy().reshape(-1, 128).copy().view("<u8").tolist(),
+                    terminal.early_q1_score_trace.cpu().tolist(),
+                )
+                output.mkdir(parents=True, exist_ok=True)
+                (output / "early_q1_trace.json").write_text(json.dumps(metrics, indent=2) + "\n")
+                print(f"EARLY_Q1_TRACE target=W{args.target_epoch} {output / 'early_q1_trace.json'}", flush=True)
             return dict(correctness="PASS", failures=[], route=args.route, window_mode=mode,
                         replay_marker=label, mstx_marker_present=bool(marker), checked_calls=1,
                         exact_topk_queries=exact, traffic=traffic)

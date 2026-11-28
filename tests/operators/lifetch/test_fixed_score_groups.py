@@ -227,10 +227,14 @@ def test_window_q_default_and_comparison_overrides(monkeypatch):
         def attach_window_q(self, *, large):
             self.window_q1_scratch = object()
 
+        def attach_early_window_q1(self, epoch):
+            self.early_window_q1_epoch = epoch
+
     monkeypatch.delenv("KVIP_LIFETCH_WINDOW_Q", raising=False)
     monkeypatch.setattr(forward, "TerminalLeaseBinding", Lease)
     monkeypatch.setattr(forward.StreamingLIFetchForward, "__init__", lambda *args, **kwargs: None)
     monkeypatch.setattr(forward.LIFetchForward, "set_options", lambda self: None)
+    launched_epochs = []
     library = SimpleNamespace(
         kvip_parallel_tail_supported=lambda shape: 1,
         kvip_parallel_tail_forward=lambda *args: None,
@@ -238,16 +242,21 @@ def test_window_q_default_and_comparison_overrides(monkeypatch):
         kvip_fixed_q4_window_q1_forward=lambda *args: None,
         kvip_fixed_q4_window_q1_reassign_supported=lambda batch: batch in (1, 2, 4, 8),
         kvip_fixed_q4_window_q1_reassign_forward=lambda *args: None,
+        kvip_fixed_q4_early_q1_supported=lambda batch, epoch: epoch in {1: (0,), 2: (1, 2)}.get(batch, ()),
+        kvip_fixed_q4_early_q1_forward=lambda *args: launched_epochs.append(args[-1]),
         kvip_fixed_q4_window_q2_supported=lambda batch: batch == 16,
         kvip_fixed_q4_window_q2_forward=lambda *args: None,
         kvip_large_window_final_supported=lambda batch: batch > 16,
         kvip_large_window_final_forward=lambda *args: None,
     )
 
-    def bind(batch, **options):
+    def pipeline(batch, **options):
         rotating = SimpleNamespace(library=library, runtime_shape=SimpleNamespace(batch=batch, aicCount=32),
                                    shape_pointer=batch, torch=None, prefetch_limit=1024)
-        return forward.LIFetchForward(rotating, None, **options).terminal
+        return forward.LIFetchForward(rotating, None, **options)
+
+    def bind(batch, **options):
+        return pipeline(batch, **options).terminal
 
     for batch in (1, 2, 4, 8):
         assert bind(batch).small_window_queries_per_worker == 1
@@ -267,6 +276,16 @@ def test_window_q_default_and_comparison_overrides(monkeypatch):
     assert bind(16, window_q=True).small_window_queries_per_worker == 1
     assert bind(16, small_window_queries_per_worker=2).small_window_queries_per_worker == 2
     assert bind(32, large_window_queries_per_worker=3).large_window_queries_per_worker == 3
+    for batch, epoch in ((1, 0), (2, 1), (2, 2)):
+        early = pipeline(batch, early_window_q1_epoch=epoch)
+        assert early.terminal.early_window_q1_epoch == epoch
+        assert early.terminal.window_q1_scratch is not None
+        early.terminal_function(None, None, None, batch)
+    assert launched_epochs == [0, 1, 2]
+    with pytest.raises(ValueError, match="BS1 W0 or BS2 W1/W2"):
+        bind(2, early_window_q1_epoch=0)
+    with pytest.raises(ValueError, match="original Score group count"):
+        bind(1, score_reassign=True, early_window_q1_epoch=0)
     monkeypatch.setenv("KVIP_LIFETCH_WINDOW_Q", "0")
     assert not hasattr(bind(4), "window_q1_scratch")
     with pytest.raises(ValueError, match="requires window_q"):

@@ -4,18 +4,27 @@
 set -eo pipefail
 
 cases=('16 native' '16 q1' '16 q2' '32 native' '32 q2' '32 q4')
+early_q1=false
+if [[ "${!#}" == --early-q1 ]]; then
+  early_q1=true
+  set -- "${@:1:$#-1}"
+fi
 if [[ "${!#}" == --with-small-reassign ]]; then
   cases+=('4 q1' '4 reassign' '8 q1' '8 reassign')
   set -- "${@:1:$#-1}"
 fi
 if [[ "${1:-}" == --dry-run ]]; then
+  if "$early_q1"; then
+    printf '%s\n' 'BS1 W0 and BS2 selected W1/W2 | baseline Q1 + independent Service Q1 | 4 checked msprof replays'
+    exit 0
+  fi
   for cell in "${cases[@]}"; do
     read -r batch route <<< "$cell"
     printf 'BS%s %-6s | one checked graph replay | msprof --task-time=l1 --ai-core=on --task-block=on\n' "$batch" "$route"
   done
   exit 0
 fi
-if (( $# != 8 )); then
+if { "$early_q1" && (( $# != 7 )); } || { ! "$early_q1" && (( $# != 8 )); }; then
   echo 'Use run_fixed_q4_a5_12.sh windowq-msprof SMALL_RESULT_ROOT LARGE_RESULT_ROOT' >&2
   exit 2
 fi
@@ -26,7 +35,7 @@ kvaf=$4
 py=$5
 results=$6
 small=$7
-large=$8
+large=${8:-$small}
 support="$repo/tests/operators/lifetch/support"
 worker="$support/windowq_msprof_worker.py"
 revision=$(git -C "$repo" rev-parse HEAD)
@@ -36,6 +45,21 @@ for result in "$small" "$large"; do
   test "$(cat "$result/physical_npu.txt")" = "$card"
   test "$(cat "$result/host.txt")" = "$host"
 done
+if "$early_q1"; then
+  epoch=$("$py" -B - "$small/packed_summary.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+data = json.loads(Path(sys.argv[1]).read_text())
+cells = {row["batch"]: row["selected_early_window"] for row in data["cells"]}
+if not data["complete"] or cells.get(1) != 0 or cells.get(2) not in (1, 2):
+    raise SystemExit("Expected checked BS1/BS2 early-Q1 performance results")
+print(cells[2])
+PY
+)
+  cases=('1 q1 0' '1 early_q1 0' "2 q1 $epoch" "2 early_q1 $epoch")
+fi
 export PYTHONPATH="$repo/python:$support:$PYTHONPATH"
 
 profiler=$(command -v msprof)
@@ -55,7 +79,9 @@ out=$(mktemp -d "$results/windowq-msprof-card${card}.XXXXXX")
 printf 'TRACE_ROOT=%s\n' "$out"
 
 for cell in "${cases[@]}"; do
-  read -r batch route <<< "$cell"
+  read -r batch route target <<< "$cell"
+  target_option=()
+  if [[ -n "$target" ]]; then target_option=(--target-epoch "$target"); fi
   result=$small
   if (( batch > 16 )); then result=$large; fi
   oracle="$result/synthetic/bs$batch/cohort0/oracle/serial"
@@ -98,6 +124,7 @@ PY
       --task-time=l1 --ai-core=on --aic-mode=task-based --aic-metrics=PipeUtilization \
       --task-block=on "${mstx[@]}" "$py" -B "$worker" \
       --repo "$repo" --revision "$revision" --device "$device" --physical-npu "$card" --batch "$batch" --route "$route" \
+      "${target_option[@]}" \
       --fixture "$result/fixture" --oracle "$oracle" --kvaf-root "$kvaf" --kvaf-server "127.0.0.1:$port" \
       --output "$trace_dir/checked" 2>&1 | tee "$trace_dir/worker.log"
     grep -q 'WINDOWQ_TRACE_PASS' "$trace_dir/worker.log"
@@ -105,3 +132,6 @@ PY
     test -s "$trace_dir/timelines.txt"
   )
 done
+if "$early_q1"; then
+  "$py" -B "$support/early_q1_trace_report.py" "$out"
+fi

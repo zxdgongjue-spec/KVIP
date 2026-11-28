@@ -20,7 +20,7 @@ case "$mode" in
     packed_input=(--synthetic)
     packed_name=synthetic
     ;;
-  packed-q1-pair|packed-large-q1-pair|packed-large-q-policy|packed-q1-switch)
+  packed-q1-pair|packed-large-q1-pair|packed-large-q-policy|packed-q1-switch|packed-early-q1)
     trial=--window-q1-pair
     packed_name=window-q1
     case "$mode" in
@@ -36,12 +36,24 @@ case "$mode" in
         trial=--window-q1-switch
         packed_name=q1-switch
         ;;
+      packed-early-q1)
+        trial=--early-q1-study
+        packed_name=early-q1
+        ;;
     esac
     if [[ "${1:-}" == --dry-run ]]; then
       shift
       exec "${KVIP_PYTHON:-python3}" -B "$runner" --dry-run --synthetic "$trial" "$@"
     fi
     packed_input=(--synthetic "$trial")
+    ;;
+  early-q1-msprof)
+    trace_runner="$repo/tests/operators/lifetch/support/windowq_msprof_a5_12.sh"
+    if [[ "${1:-}" == --dry-run ]]; then exec bash "$trace_runner" --dry-run --early-q1; fi
+    if (( $# != 1 )); then
+      printf '%s\n' 'early-q1-msprof requires the packed-early-q1 RESULT_ROOT.' >&2
+      exit 2
+    fi
     ;;
   windowq-msprof)
     trace_runner="$repo/tests/operators/lifetch/support/windowq_msprof_a5_12.sh"
@@ -61,6 +73,8 @@ case "$mode" in
       '  run_fixed_q4_a5_12.sh packed-large-q1-pair [runner options]' \
       '  run_fixed_q4_a5_12.sh packed-large-q-policy [runner options]' \
       '  run_fixed_q4_a5_12.sh packed-q1-switch [runner options]' \
+      '  run_fixed_q4_a5_12.sh packed-early-q1 [runner options]' \
+      '  run_fixed_q4_a5_12.sh early-q1-msprof RESULT_ROOT' \
       '  run_fixed_q4_a5_12.sh windowq-msprof SMALL_RESULT_ROOT LARGE_RESULT_ROOT [--with-small-reassign]' \
       '  run_fixed_q4_a5_12.sh q1-w2 MR35_CHECKOUT MAIN_CHECKOUT' \
       '  run_fixed_q4_a5_12.sh --dry-run'
@@ -178,6 +192,9 @@ PY
 
 if [[ "$mode" == windowq-msprof ]]; then
   exec bash "$trace_runner" "$repo" "$physical_npu" "$device" "$kvaf" "$py" "$results" "$@"
+fi
+if [[ "$mode" == early-q1-msprof ]]; then
+  exec bash "$trace_runner" "$repo" "$physical_npu" "$device" "$kvaf" "$py" "$results" "$1" --early-q1
 fi
 
 if [[ "$mode" != q1-w2 ]]; then

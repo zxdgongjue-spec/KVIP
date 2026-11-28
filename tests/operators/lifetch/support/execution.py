@@ -4331,10 +4331,12 @@ class StreamingForward(LIFetchForward):
             raise ValueError("Diagnostics must use the exact public LIFetch binding and budget")
         width = os.environ.get("KVIP_LARGE_WINDOW_QUERIES_PER_WORKER")
         small_width = os.environ.get("KVIP_SMALL_WINDOW_QUERIES_PER_WORKER")
+        early_epoch = os.environ.get("KVIP_EARLY_WINDOW_Q1_EPOCH")
         super().__init__(rotating, update, q_workers=q_workers,
                          large_window_queries_per_worker=int(width) if width is not None else None,
                          small_window_queries_per_worker=int(small_width) if small_width is not None else None,
-                         score_reassign=os.environ.get("KVIP_SMALL_WINDOW_SCORE_REASSIGN") == "1")
+                         score_reassign=os.environ.get("KVIP_SMALL_WINDOW_SCORE_REASSIGN") == "1",
+                         early_window_q1_epoch=int(early_epoch) if early_epoch is not None else None)
 
     def calibrate_counter_mhz(self):
         """Approximate cycle frequency against a long independent graph event."""

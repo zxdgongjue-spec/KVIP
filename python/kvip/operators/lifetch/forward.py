@@ -17,7 +17,7 @@ def default_window_q1(batch, active_aivs):
 class LIFetchForward(StreamingLIFetchForward):
     def __init__(
         self, rotating, update, *, q_workers=2, window_q=None, large_window_queries_per_worker=None,
-        small_window_queries_per_worker=None, score_reassign=False,
+        small_window_queries_per_worker=None, score_reassign=False, early_window_q1_epoch=None,
     ):
         """Bind the final-window route before graph capture.
 
@@ -29,13 +29,16 @@ class LIFetchForward(StreamingLIFetchForward):
         small_mode = small_window_queries_per_worker
         if not isinstance(score_reassign, bool):
             raise ValueError("score_reassign must be a boolean")
+        early_q1 = early_window_q1_epoch is not None
+        if early_q1 and (type(early_window_q1_epoch) is not int or early_window_q1_epoch not in (0, 1, 2)):
+            raise ValueError("Early window Q1 epoch must be 0, 1 or 2")
         if window_q is None:
             switch = os.environ.get("KVIP_LIFETCH_WINDOW_Q")
             if switch is None:
                 shape = getattr(rotating, "runtime_shape", None)
                 # The current MIX launch supplies two AIV slots per configured group.
                 active_aivs = 2 * getattr(shape, "aicCount", 0)
-                window_q = (large_mode is not None or small_mode is not None or score_reassign
+                window_q = (large_mode is not None or small_mode is not None or score_reassign or early_q1
                             or default_window_q1(getattr(shape, "batch", 0), active_aivs))
             elif switch in ("0", "1"):
                 window_q = switch == "1"
@@ -50,6 +53,8 @@ class LIFetchForward(StreamingLIFetchForward):
             raise ValueError("An explicit small-window policy requires window_q, width 2 and no large-window mode")
         if score_reassign and (not window_q or small_mode is not None or large_mode is not None):
             raise ValueError("Score reassignment requires the fixed small-batch Q1 route")
+        if early_q1 and (not window_q or score_reassign or small_mode is not None or large_mode is not None):
+            raise ValueError("Early window Q1 requires last-window Q1 and the original Score group count")
         parallel_terminal = False
         if not hasattr(rotating, "lease"):
             supported = rotating.library.kvip_parallel_tail_supported
@@ -76,11 +81,33 @@ class LIFetchForward(StreamingLIFetchForward):
             )
             self.terminal_function.argtypes = [ctypes.c_void_p] * 4
             self.terminal_function.restype = ctypes.c_uint32
-            if window_q:
+            if early_q1:
+                self._bind_early_window_q1(rotating, early_window_q1_epoch)
+            elif window_q:
                 self._bind_window_q(rotating, large_mode, small_mode, score_reassign)
             rotating.parallel_terminal = self.terminal
-        elif large_mode is not None or small_mode is not None or score_reassign:
+        elif large_mode is not None or small_mode is not None or score_reassign or early_q1:
             raise ValueError("An explicit window policy requires a supported URMA terminal")
+
+    def _bind_early_window_q1(self, rotating, epoch):
+        supported = getattr(rotating.library, "kvip_fixed_q4_early_q1_supported", None)
+        launch = getattr(rotating.library, "kvip_fixed_q4_early_q1_forward", None)
+        if supported is None or launch is None:
+            raise ValueError("The early window Q1 bridge is unavailable")
+        supported.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        supported.restype = ctypes.c_uint32
+        if not supported(rotating.shape_pointer, epoch):
+            raise ValueError("Early window Q1 requires BS1 W0 or BS2 W1/W2 with the fixed Score route")
+        self.terminal.attach_window_q(large=False)
+        self.terminal.attach_early_window_q1(epoch)
+        self.terminal.small_window_queries_per_worker = 1
+        launch.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_uint32]
+        launch.restype = ctypes.c_uint32
+
+        def launch_early_window(bindings, workspace, stream, shape):
+            return launch(bindings, workspace, stream, shape, epoch)
+
+        self.terminal_function = launch_early_window
 
     def _bind_window_q(self, rotating, large_mode, small_mode, score_reassign):
         # Check the native capability at bind time. Bridges predating the

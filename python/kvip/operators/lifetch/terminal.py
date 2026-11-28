@@ -178,3 +178,33 @@ class TerminalLeaseBinding:
         encoded = torch.tensor(list(struct.pack("<Q", receipts.data_ptr())), dtype=torch.uint8, device=device)
         self.workspace[offset : offset + encoded.numel()].copy_(encoded)
         self.score_group_receipts = receipts
+
+    def attach_early_window_q1(self, epoch):
+        """Bind independent frontier, four Q completions and the trigger for one early window."""
+        if hasattr(self, "early_window_q1_scratch") or self.fixed_score_ready is None:
+            raise ValueError("Expected a fixed Score binding without an early window")
+        torch, device = self.rotating.torch, self.rotating.device
+        rows = self.rotating.runtime_shape.batch
+        scratch = torch.zeros((6 * rows, 32), dtype=torch.int32, device=device)
+        address = scratch.data_ptr()
+        if not address or address % 128 or self.workspace.numel() != 128:
+            raise ValueError("Unexpected early-window terminal binding layout")
+        offset = struct.calcsize("<6Q2I8Q")  # terminal_runtime::Binding::reserved[8]
+        encoded = torch.tensor(list(struct.pack("<Q", address)), dtype=torch.uint8, device=device)
+        self.workspace[offset : offset + encoded.numel()].copy_(encoded)
+        self.early_window_q1_scratch = scratch
+        self.early_window_q1_epoch = epoch
+
+    def attach_early_q1_score_trace(self):
+        """Bind optional per-group timestamps for a dedicated-Service trace replay."""
+        shape = self.rotating.runtime_shape
+        if (shape.batch not in (1, 2) or shape.rounds not in (2, 4)
+                or getattr(self, "score_reassign", False) or self.fixed_score_ready is None
+                or hasattr(self, "early_q1_score_trace")):
+            raise ValueError("Score trace needs the original fixed small-batch Q1 groups")
+        torch, device = self.rotating.torch, self.rotating.device
+        trace = torch.zeros((32, 4, 16), dtype=torch.int64, device=device)
+        offset = struct.calcsize("<6Q2I7Q")  # reserved[7], on non-reassign fixed Cold only
+        encoded = torch.tensor(list(struct.pack("<Q", trace.data_ptr())), dtype=torch.uint8, device=device)
+        self.workspace[offset : offset + encoded.numel()].copy_(encoded)
+        self.early_q1_score_trace = trace
