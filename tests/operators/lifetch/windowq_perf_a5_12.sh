@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Run inside kvaf_vllm_ascend with the MR43 checkout already synced.
+# Run inside kvaf_vllm_ascend with the experiment checkout already synced.
 set -euo pipefail
 
 usage() { echo 'Usage: windowq_perf_a5_12.sh [--quick] [--dry-run]'; }
@@ -30,7 +30,7 @@ if "$quick"; then
   large=(--batch 20 --batch 32)
 fi
 if (( ${#dry[@]} )); then
-  bash "$runner" packed-q1-switch "${dry[@]}" "${small[@]}" --with-bs16-q2
+  bash "$runner" packed-q1-switch "${dry[@]}" "${small[@]}" --with-bs16-q2 --with-small-reassign
   bash "$runner" packed-large-q-policy "${dry[@]}" "${large[@]}" --q-policy q2 q4
   exit
 fi
@@ -40,7 +40,7 @@ results=${KVIP_A5_RESULTS:-"$KVIP_A5_ROOT/results"}
 mkdir -p "$results"
 logs=$(mktemp -d "$results/windowq-perf-card${KVIP_A5_PHYSICAL_NPU}.XXXXXX")
 printf 'PERF_LOG_ROOT=%s\n' "$logs"
-bash "$runner" packed-q1-switch "${small[@]}" --with-bs16-q2 | tee "$logs/small.log"
+bash "$runner" packed-q1-switch "${small[@]}" --with-bs16-q2 --with-small-reassign | tee "$logs/small.log"
 bash "$runner" packed-large-q-policy "${large[@]}" --q-policy q2 q4 | tee "$logs/large.log"
 small_root=$(sed -n 's/^RESULT_ROOT=//p' "$logs/small.log")
 large_root=$(sed -n 's/^RESULT_ROOT=//p' "$logs/large.log")

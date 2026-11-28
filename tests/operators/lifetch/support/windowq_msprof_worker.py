@@ -13,7 +13,8 @@ import sys
 KVAF_REVISION = "813f1750a50b7e6c92d5f5397f2fbc05befef6da"
 SMALL_BATCHES = (1, 2, 4, 8, 16)
 WIDE_BATCHES = (20, 24, 28, 32)
-WIDTHS = {"native": None, "q1": None, "q2": 3, "q4": 4}
+WIDTHS = {"native": None, "q1": None, "reassign": None, "q2": 3, "q4": 4}
+COLD_GROUPS = {1: [16], 2: [32, 32, 32], 4: [32, 30, 30], 8: [32, 28, 28]}
 
 
 def parse_args():
@@ -29,6 +30,8 @@ def parse_args():
     sizes = SMALL_BATCHES + WIDE_BATCHES
     if args.route == "q1":
         sizes = SMALL_BATCHES
+    elif args.route == "reassign":
+        sizes = tuple(COLD_GROUPS)
     elif args.route == "q2":
         sizes = (16, *WIDE_BATCHES)
     elif args.route == "q4":
@@ -62,10 +65,14 @@ def main():
 
     small_q2 = args.route == "q2" and args.batch == 16
     mode = None if small_q2 else WIDTHS[args.route]
-    small_width = 2 if small_q2 else 1 if args.route == "q1" else None
+    reassign = args.route == "reassign"
+    small_width = 2 if small_q2 else 1 if args.route in ("q1", "reassign") else None
     os.environ["KVIP_LIFETCH_WINDOW_Q"] = "0" if args.route == "native" else "1"
     os.environ.pop("KVIP_LARGE_WINDOW_QUERIES_PER_WORKER", None)
     os.environ.pop("KVIP_SMALL_WINDOW_QUERIES_PER_WORKER", None)
+    os.environ.pop("KVIP_SMALL_WINDOW_SCORE_REASSIGN", None)
+    if reassign:
+        os.environ["KVIP_SMALL_WINDOW_SCORE_REASSIGN"] = "1"
     if small_q2:
         os.environ["KVIP_SMALL_WINDOW_QUERIES_PER_WORKER"] = "2"
     if mode is not None:
@@ -119,8 +126,12 @@ def main():
         actual_mode = getattr(terminal, "large_window_queries_per_worker", None)
         actual_width = getattr(terminal, "small_window_queries_per_worker", None)
         if (actual_mode != mode or actual_width != small_width
+                or bool(getattr(terminal, "score_reassign", False)) != reassign
                 or (scratch is not None) != (args.route != "native")):
             raise ValueError(f"Device bound the wrong Window Q route for {args.route}")
+
+        if reassign:
+            terminal.attach_score_group_receipts()
 
         # run_path has already run and synchronized an eager check. Restore
         # that same cache state for the one graph call under the marker.
@@ -163,6 +174,14 @@ def main():
                     traffic["small_window_queries_per_worker"] = 2
                 if mode is not None:
                     traffic["window_q_rows_by_width"] = window_q_rows_by_width(receipts[:, :, 4], mode)
+            if reassign:
+                rounds = terminal.rotating.runtime_shape.rounds
+                marks = terminal.score_group_receipts[:, 1:rounds].cpu().numpy()
+                groups = marks.sum(axis=0).tolist()
+                if np.any((marks != 0) & (marks != 1)) or groups != COLD_GROUPS[args.batch]:
+                    raise ValueError(f"Unexpected Cold Score group receipts: {groups}")
+                traffic["cold_score_groups_by_window"] = groups
+                print(f"COLD_SCORE_GROUPS BS{args.batch} {groups}", flush=True)
             return dict(correctness="PASS", failures=[], route=args.route, window_mode=mode,
                         replay_marker=label, mstx_marker_present=bool(marker), checked_calls=1,
                         exact_topk_queries=exact, traffic=traffic)

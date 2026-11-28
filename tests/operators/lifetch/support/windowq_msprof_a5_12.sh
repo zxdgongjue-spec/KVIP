@@ -4,6 +4,10 @@
 set -eo pipefail
 
 cases=('16 native' '16 q1' '16 q2' '32 native' '32 q2' '32 q4')
+if [[ "${!#}" == --with-small-reassign ]]; then
+  cases+=('4 q1' '4 reassign' '8 q1' '8 reassign')
+  set -- "${@:1:$#-1}"
+fi
 if [[ "${1:-}" == --dry-run ]]; then
   for cell in "${cases[@]}"; do
     read -r batch route <<< "$cell"

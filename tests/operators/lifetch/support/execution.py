@@ -4333,7 +4333,8 @@ class StreamingForward(LIFetchForward):
         small_width = os.environ.get("KVIP_SMALL_WINDOW_QUERIES_PER_WORKER")
         super().__init__(rotating, update, q_workers=q_workers,
                          large_window_queries_per_worker=int(width) if width is not None else None,
-                         small_window_queries_per_worker=int(small_width) if small_width is not None else None)
+                         small_window_queries_per_worker=int(small_width) if small_width is not None else None,
+                         score_reassign=os.environ.get("KVIP_SMALL_WINDOW_SCORE_REASSIGN") == "1")
 
     def calibrate_counter_mhz(self):
         """Approximate cycle frequency against a long independent graph event."""

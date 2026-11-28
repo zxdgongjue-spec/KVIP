@@ -55,17 +55,21 @@ def read_pair(pair, group, batch, cohort, root):
 Q1_STAGES = (*STAGES, "LI1", "LI2", "LI3")
 
 
-def read_q1_pair(pair, group, batch, cohort, root, *, with_q2=False):
+def read_q1_pair(pair, group, batch, cohort, root, *, with_q2=False, with_reassign=False):
     rows, contexts, bridges = {}, [], []
     widths = {"off": 0, "on": 1}
     if with_q2:
         widths["q2"] = 2
+    if with_reassign:
+        widths["reassign"] = 1
     for arm, width in widths.items():
         directory = pair / arm
         row, times, context = packed_arm(directory, "fused", group, batch, cohort, root)
         if (row.get("window_q1_enabled") is not (width == 1) or row["get_workers"] != 40
                 or row["full_KV_Index_checked_calls"] != 10):
             raise ValueError(f"Packed fused result did not complete in its requested Q1 mode: {directory}")
+        if bool(row.get("score_reassign")) != (arm == "reassign"):
+            raise ValueError(f"Packed fused result did not bind the requested Cold Score policy: {directory}")
         if width == 2 and row.get("small_window_queries_per_worker") != 2:
             raise ValueError(f"Packed fused result did not bind BS16 Window Q2: {directory}")
         bridge = row.get("fused_bridge_sha256")

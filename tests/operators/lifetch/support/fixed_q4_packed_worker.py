@@ -99,6 +99,9 @@ class FrozenPackedRound:
                 if state.lease is not first.lease:
                     raise ValueError("Expected one shared stream-ordered KVAF lease")
                 persistent += [state.workspace.topk, state.update.logical_output, terminal.owner.core_status]
+                ready = getattr(terminal, "fixed_score_ready", None)
+                if ready is not None:
+                    persistent.append(ready)
                 window_q1_scratch = getattr(terminal, "window_q1_scratch", None)
                 if window_q1_scratch is not None:
                     persistent.append(window_q1_scratch)
@@ -186,7 +189,7 @@ def window_q_rows_by_width(widths, mode):
 
 
 def measure_packed(ex, proofs, serial, torch, states, sequence, config, directory, *, fused,
-                   large_window_queries_per_worker=None, topk_output=None):
+                   large_window_queries_per_worker=None, topk_output=None, score_reassign=False):
     from fixed_q4_packed_timing import profile_fixed_graph_batch
 
     if len(states) != CALLS or len(sequence.rounds) != 1 or config.warmup != WARMUP or config.mode != "bench":
@@ -200,7 +203,8 @@ def measure_packed(ex, proofs, serial, torch, states, sequence, config, director
 
     def profile(*args, **kwargs):
         result = profile_fixed_graph_batch(*args, batch=states[0].batch,
-                                           large_window_queries_per_worker=large_window_queries_per_worker, **kwargs)
+                                           large_window_queries_per_worker=large_window_queries_per_worker,
+                                           score_reassign=score_reassign, **kwargs)
         proofs.update(result["packed"])
         return result
 

@@ -56,7 +56,8 @@ def check_scores(inputs, selected, serial):
 KERNEL_SUFFIX = r"(?:(?:_[0-9]+)|(?:_mix_ai[cv])|(?:_ai[cv]))*"
 
 
-def fixed_stage_records(events, scope, *, fused, batch, strict_bounds=False, large_window_queries_per_worker=None):
+def fixed_stage_records(events, scope, *, fused, batch, strict_bounds=False, large_window_queries_per_worker=None,
+                        score_reassign=False):
     """Read raw, scope-relative CANN records, including both sides of MIX tasks."""
     from decimal import Decimal
 
@@ -84,8 +85,11 @@ def fixed_stage_records(events, scope, *, fused, batch, strict_bounds=False, lar
         names = {"pr30_li": ("v9_li_kernel", "v9_li_window_q1_threshold", "v9_li_window_q1_cold", "v9_li_window_q2_cold"),
                  "tail": ("v9_parallel_terminal",)}
     elif fused and batch < 16:
-        names = {"LI1": ("v9_li_fixed_hot",), "LI2": ("v9_li_kernel_1",),
-                 "LI3": ("v9_li_fixed_cold",), "tail": ("v9_parallel_terminal",)}
+        hot, cold = ("v9_li_fixed_reassign_hot", "v9_li_fixed_reassign_cold") if score_reassign else (
+            "v9_li_fixed_hot", "v9_li_fixed_cold"
+        )
+        names = {"LI1": (hot,), "LI2": ("v9_li_kernel_1",),
+                 "LI3": (cold,), "tail": ("v9_parallel_terminal",)}
     names_re = {key: re.compile("(?:" + "|".join(aliases) + ")" + KERNEL_SUFFIX, re.I) for key, aliases in names.items()}
     stages = {key: [] for key in names}
     hardware_pids = {
@@ -713,12 +717,15 @@ def selected_device(device, physical_npu):
 def run(args):
     os.environ.pop("KVIP_LARGE_WINDOW_QUERIES_PER_WORKER", None)
     os.environ.pop("KVIP_SMALL_WINDOW_QUERIES_PER_WORKER", None)
+    os.environ.pop("KVIP_SMALL_WINDOW_SCORE_REASSIGN", None)
     if args.native_window:
         os.environ["KVIP_LIFETCH_WINDOW_Q"] = "0"
-    elif args.window_q1 or args.window_q2 or args.large_window_queries_per_worker is not None:
+    elif args.window_q1 or args.window_q2 or args.window_q1_reassign or args.large_window_queries_per_worker is not None:
         os.environ["KVIP_LIFETCH_WINDOW_Q"] = "1"
         if args.window_q2:
             os.environ["KVIP_SMALL_WINDOW_QUERIES_PER_WORKER"] = "2"
+        if args.window_q1_reassign:
+            os.environ["KVIP_SMALL_WINDOW_SCORE_REASSIGN"] = "1"
         if args.large_window_queries_per_worker is not None:
             os.environ["KVIP_LARGE_WINDOW_QUERIES_PER_WORKER"] = str(args.large_window_queries_per_worker)
     device, physical_npu = selected_device(args.device, args.physical_npu)
@@ -859,6 +866,7 @@ def run(args):
         from fixed_q4_packed_worker import measure_packed, save_packed
         def benchmark(torch, states, sequence, config, directory, *, fused):
             mode = None
+            reassign = False
             if fused:
                 terminals = [state.forward.terminal for state in states]
                 active = [getattr(terminal, "window_q1_scratch", None) is not None for terminal in terminals]
@@ -868,7 +876,11 @@ def run(args):
                        for binding in zip(active, modes, small_modes, strict=True)):
                     raise ValueError("Packed invocations use inconsistent Q window routes")
                 mode = modes[0]
-                if ((args.native_window and active[0])
+                reassign = getattr(terminals[0], "score_reassign", False)
+                if any(getattr(terminal, "score_reassign", False) != reassign for terminal in terminals):
+                    raise ValueError("Packed invocations use inconsistent Cold Score bindings")
+                if (reassign != args.window_q1_reassign or (args.window_q1_reassign and small_modes[0] != 1)
+                        or (args.native_window and active[0])
                         or (args.window_q1 and small_modes[0] != 1)
                         or (args.window_q2 and small_modes[0] != 2)
                         or (args.large_window_queries_per_worker is not None
@@ -878,16 +890,17 @@ def run(args):
                     with Path(states[0].rotating.library._name).open("rb") as stream:
                         proofs["fused_bridge_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
                 proofs["window_q1_enabled"] = small_modes[0] == 1
+                proofs["score_reassign"] = reassign
                 proofs["small_window_queries_per_worker"] = small_modes[0]
                 if args.batch in BATCHES:
                     proofs["large_window_queries_per_worker"] = mode
                 route = "native"
                 if active[0]:
                     route = f"small-q{small_modes[0]}" if mode is None else f"large-policy-{mode}"
-                print(f"WINDOW_Q route={route}", flush=True)
+                print(f"WINDOW_Q route={route} score_reassign={int(reassign)}", flush=True)
             return measure_packed(ex, proofs, serial, torch, states, sequence, config, directory,
                                   fused=fused, large_window_queries_per_worker=mode,
-                                  topk_output=args.output)
+                                  topk_output=args.output, score_reassign=reassign)
     else:
         benchmark = partial(measured_replays, ex, proofs, serial)
     result = ex.run_path(
@@ -1048,6 +1061,7 @@ def parse_args(argv=None):
     candidate = parser.add_mutually_exclusive_group()
     candidate.add_argument("--native-window", action="store_true", help="Disable Q window optimization for the native control")
     candidate.add_argument("--window-q1", action="store_true", help="Check the default small-batch Q1 route")
+    candidate.add_argument("--window-q1-reassign", action="store_true", help="Enable the small Cold Score candidate")
     candidate.add_argument("--window-q2", action="store_true", help="Use the two-AIV BS16 last window")
     candidate.add_argument("--large-window-queries-per-worker", type=int, choices=tuple(LARGE_WINDOW_FINAL_KERNELS),
                            help="Defer the last window of a native large fused arm")
@@ -1071,13 +1085,16 @@ def parse_args(argv=None):
         "--keep-trace", action="store_true", help="Keep the raw profiler timeline after successful attribution"
     )
     args = parser.parse_args(argv)
-    if args.native_window or args.window_q1 or args.window_q2 or args.large_window_queries_per_worker is not None:
+    if (args.native_window or args.window_q1 or args.window_q2 or args.window_q1_reassign
+            or args.large_window_queries_per_worker is not None):
         if args.synthetic_fixture is None or not args.q1_study or not args.packed_ten or args.arm != "fused":
             parser.error("Q window controls require a synthetic fused packed arm in the Q1 study")
     if args.window_q1:
         from fixed_q4_packed_archive import Q1_BATCHES
         if args.batch not in Q1_BATCHES:
             parser.error("Window Q1 requires a supported fused packed arm in the Q1 study")
+    if args.window_q1_reassign and args.batch not in (1, 2, 4, 8):
+        parser.error("The small Cold Score candidate requires BS1, BS2, BS4 or BS8")
     if args.window_q2 and args.batch != 16:
         parser.error("Small Window Q2 requires BS16")
     if args.large_window_queries_per_worker is not None:

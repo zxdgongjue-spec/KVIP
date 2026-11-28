@@ -221,8 +221,8 @@ def test_window_q_default_and_comparison_overrides(monkeypatch):
         def __init__(self, rotating):
             pass
 
-        def attach_workspace(self, owner):
-            pass
+        def attach_workspace(self, owner, *, score_reassign=False):
+            self.allocated_for_reassign = score_reassign
 
         def attach_window_q(self, *, large):
             self.window_q1_scratch = object()
@@ -236,6 +236,8 @@ def test_window_q_default_and_comparison_overrides(monkeypatch):
         kvip_parallel_tail_forward=lambda *args: None,
         kvip_fixed_q4_window_q1_supported=lambda batch: batch <= 16,
         kvip_fixed_q4_window_q1_forward=lambda *args: None,
+        kvip_fixed_q4_window_q1_reassign_supported=lambda batch: batch in (1, 2, 4, 8),
+        kvip_fixed_q4_window_q1_reassign_forward=lambda *args: None,
         kvip_fixed_q4_window_q2_supported=lambda batch: batch == 16,
         kvip_fixed_q4_window_q2_forward=lambda *args: None,
         kvip_large_window_final_supported=lambda batch: batch > 16,
@@ -243,15 +245,25 @@ def test_window_q_default_and_comparison_overrides(monkeypatch):
     )
 
     def bind(batch, **options):
-        rotating = SimpleNamespace(library=library, runtime_shape=SimpleNamespace(batch=batch),
+        rotating = SimpleNamespace(library=library, runtime_shape=SimpleNamespace(batch=batch, aicCount=32),
                                    shape_pointer=batch, torch=None, prefetch_limit=1024)
         return forward.LIFetchForward(rotating, None, **options).terminal
 
     for batch in (1, 2, 4, 8):
         assert bind(batch).small_window_queries_per_worker == 1
+        assert not bind(batch).score_reassign
+        candidate = bind(batch, score_reassign=True)
+        assert candidate.score_reassign and candidate.allocated_for_reassign
     for batch in (16, 20, 24, 28, 32):
         assert not hasattr(bind(batch), "window_q1_scratch")
     assert not hasattr(bind(8, window_q=False), "window_q1_scratch")
+    assert forward.default_window_q1(8, 64)
+    assert not forward.default_window_q1(8, 63)
+    assert not forward.default_window_q1(16, 64)
+    with pytest.raises(ValueError, match="unavailable"):
+        bind(16, score_reassign=True)
+    with pytest.raises(ValueError, match="requires the fixed small-batch Q1"):
+        bind(8, score_reassign=True, window_q=False)
     assert bind(16, window_q=True).small_window_queries_per_worker == 1
     assert bind(16, small_window_queries_per_worker=2).small_window_queries_per_worker == 2
     assert bind(32, large_window_queries_per_worker=3).large_window_queries_per_worker == 3

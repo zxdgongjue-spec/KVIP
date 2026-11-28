@@ -8,13 +8,16 @@ from kvip.operators.lifetch.terminal import TerminalLeaseBinding
 from kvip.operators.lifetch.streaming import StreamingLIFetchForward
 
 
-DEFAULT_WINDOW_Q1_BATCHES = (1, 2, 4, 8)
+def default_window_q1(batch, active_aivs):
+    # A request requires four simultaneous Q1 lanes. Use at most half
+    # of the configured AIV slots for the default; the bridge checks shape support.
+    return 0 < batch and 4 * batch <= active_aivs // 2
 
 
 class LIFetchForward(StreamingLIFetchForward):
     def __init__(
         self, rotating, update, *, q_workers=2, window_q=None, large_window_queries_per_worker=None,
-        small_window_queries_per_worker=None,
+        small_window_queries_per_worker=None, score_reassign=False,
     ):
         """Bind the final-window route before graph capture.
 
@@ -24,12 +27,16 @@ class LIFetchForward(StreamingLIFetchForward):
         """
         large_mode = large_window_queries_per_worker
         small_mode = small_window_queries_per_worker
+        if not isinstance(score_reassign, bool):
+            raise ValueError("score_reassign must be a boolean")
         if window_q is None:
             switch = os.environ.get("KVIP_LIFETCH_WINDOW_Q")
             if switch is None:
                 shape = getattr(rotating, "runtime_shape", None)
-                window_q = (large_mode is not None or small_mode is not None
-                            or getattr(shape, "batch", None) in DEFAULT_WINDOW_Q1_BATCHES)
+                # The current MIX launch supplies two AIV slots per configured group.
+                active_aivs = 2 * getattr(shape, "aicCount", 0)
+                window_q = (large_mode is not None or small_mode is not None or score_reassign
+                            or default_window_q1(getattr(shape, "batch", 0), active_aivs))
             elif switch in ("0", "1"):
                 window_q = switch == "1"
             else:
@@ -41,6 +48,8 @@ class LIFetchForward(StreamingLIFetchForward):
         if small_mode is not None and (type(small_mode) is not int or small_mode != 2
                                        or not window_q or large_mode is not None):
             raise ValueError("An explicit small-window policy requires window_q, width 2 and no large-window mode")
+        if score_reassign and (not window_q or small_mode is not None or large_mode is not None):
+            raise ValueError("Score reassignment requires the fixed small-batch Q1 route")
         parallel_terminal = False
         if not hasattr(rotating, "lease"):
             supported = rotating.library.kvip_parallel_tail_supported
@@ -57,7 +66,10 @@ class LIFetchForward(StreamingLIFetchForward):
         self.set_options()
         if parallel_terminal:
             self.terminal = TerminalLeaseBinding(rotating)
-            self.terminal.attach_workspace(self)
+            if score_reassign:
+                self.terminal.attach_workspace(self, score_reassign=True)
+            else:
+                self.terminal.attach_workspace(self)
             self.terminal_function = (
                 rotating.library.kvip_fixed_q4_small_forward if self.terminal.fixed_score_ready is not None
                 else rotating.library.kvip_parallel_tail_forward
@@ -65,17 +77,19 @@ class LIFetchForward(StreamingLIFetchForward):
             self.terminal_function.argtypes = [ctypes.c_void_p] * 4
             self.terminal_function.restype = ctypes.c_uint32
             if window_q:
-                self._bind_window_q(rotating, large_mode, small_mode)
+                self._bind_window_q(rotating, large_mode, small_mode, score_reassign)
             rotating.parallel_terminal = self.terminal
-        elif large_mode is not None or small_mode is not None:
+        elif large_mode is not None or small_mode is not None or score_reassign:
             raise ValueError("An explicit window policy requires a supported URMA terminal")
 
-    def _bind_window_q(self, rotating, large_mode, small_mode):
+    def _bind_window_q(self, rotating, large_mode, small_mode, score_reassign):
         # Check the native capability at bind time. Bridges predating the
         # final-window interface and non-matching shapes keep the native route.
         library = rotating.library
         routes = ((True, "kvip_large_window_final"), (False, "kvip_fixed_q4_window_q1"))
-        if small_mode is not None:
+        if score_reassign:
+            routes = ((False, "kvip_fixed_q4_window_q1_reassign"),)
+        elif small_mode is not None:
             routes = ((False, "kvip_fixed_q4_window_q2"),)
         elif large_mode is not None:
             routes = routes[:1]
@@ -101,9 +115,10 @@ class LIFetchForward(StreamingLIFetchForward):
                 self.terminal_function = launch_with_mode
             else:
                 self.terminal.small_window_queries_per_worker = small_mode or 1
+                self.terminal.score_reassign = score_reassign
                 self.terminal_function = launch
             return
-        if large_mode is not None or small_mode is not None:
+        if large_mode is not None or small_mode is not None or score_reassign:
             raise ValueError("The explicit window policy is unavailable for this shape or bridge")
 
     def __call__(self):
