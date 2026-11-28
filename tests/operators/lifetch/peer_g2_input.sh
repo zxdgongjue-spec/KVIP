@@ -46,7 +46,7 @@ if [[ -z "$existing" ]]; then
     done
 fi
 if [[ ${PEER_LOCAL_ONLY:-0} == 1 && -z "$existing" ]] && ! complete_input "$raw" "$raw_round"; then
-    located=$(python3 -B "$support/query_owner_input.py" "$work" "$group_id")
+    located=$("${PYTHON:-python3}" -B "$support/query_owner_input.py" "$work" "$group_id")
     kind=${located%%$'\n'*}
     local_root=${located#*$'\n'}
     case $kind in
@@ -90,7 +90,7 @@ REMOTE
         raw="$scratch/raw"
     fi
 fi
-PYTHONPATH="$support${PYTHONPATH:+:$PYTHONPATH}" python3 -B - "$raw" "$dest" "$scratch" "$existing" "$group_id" "$source_round" <<'PY'
+PYTHONPATH="$support${PYTHONPATH:+:$PYTHONPATH}" "${PYTHON:-python3}" -B - "$raw" "$dest" "$scratch" "$existing" "$group_id" "$source_round" <<'PY'
 import errno
 import hashlib
 import json

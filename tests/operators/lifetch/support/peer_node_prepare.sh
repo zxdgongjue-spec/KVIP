@@ -59,13 +59,28 @@ peer_prepare_node() {
     export ASCEND_RT_VISIBLE_DEVICES="$peer_physical_npu" SOC_VERSION=Ascend950DT_9582 ASCEND_LAUNCH_BLOCKING=0
     export MAX_JOBS=2 OMP_NUM_THREADS=1 NANOVLLM_A5_OPS_BUILD_JOBS=2
 
-    venv="$area/python-${serial_revision:0:8}"
-    if [[ ! -x "$venv/bin/python" ]]; then
-        peer_node_logged "$out/venv.log" /usr/local/python3.12.13/bin/python3 -m venv --system-site-packages "$venv" || return
+    local -a pip_args=()
+    if [[ -n ${PEER_REPLAY_PYTHON:-} ]]; then
+        PYTHON=$PEER_REPLAY_PYTHON
+        [[ $PYTHON == /* && -x $PYTHON ]] || {
+            printf 'PREPARE_FAILED invalid replay interpreter: %s\n' "$PYTHON" >&2
+            return 1
+        }
+        # A serving venv may contain torch_npu itself. Do not fork it or install into it.
+        pip_args=(--target "$out/python-deps")
+    else
+        venv="$area/python-${serial_revision:0:8}"
+        if [[ ! -x "$venv/bin/python" ]]; then
+            peer_node_logged "$out/venv.log" "${PYTHON:-python3}" -m venv --system-site-packages "$venv" || return
+        fi
+        PYTHON="$venv/bin/python"
     fi
-    export PYTHON="$venv/bin/python" NANOVLLM_A5_OPS_PYTHON="$venv/bin/python"
+    export PYTHON NANOVLLM_A5_OPS_PYTHON="$PYTHON"
     if ! "$PYTHON" -m pybind11 --cmakedir >/dev/null 2>&1; then
-        peer_node_logged "$out/pybind11.log" "$PYTHON" -m pip install pybind11 || return
+        peer_node_logged "$out/pybind11.log" "$PYTHON" -m pip install "${pip_args[@]}" pybind11 || return
+        if [[ -n ${PEER_REPLAY_PYTHON:-} ]]; then
+            export PYTHONPATH="$out/python-deps${PYTHONPATH:+:$PYTHONPATH}"
+        fi
     fi
 
     cpu_cache="$clean/build-cpu/CMakeCache.txt"
