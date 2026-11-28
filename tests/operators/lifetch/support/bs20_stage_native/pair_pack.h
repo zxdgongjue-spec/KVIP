@@ -73,28 +73,39 @@ __aicore__ inline void RunFine(GM_ADDR binding,uint32_t first,uint32_t second,ui
     const uint32_t gen=states[0].generation;
     PairFence(firstFlags,q,gen,22);
     auto headers=reinterpret_cast<__gm__ uint32_t*>(rotating::TopKHeader(c));
+    const bool audit=r->reserved[8]!=0;
+    __gm__ uint64_t* clock[2];
     bool bounded=true;
     for(uint32_t i=0;i<2;++i){
+        clock[i]=reinterpret_cast<__gm__ uint64_t*>(r->times)+terminal_runtime::QueryTraceOffset(rows[i],q);
         if(r->options&1U){
-            auto stamp=reinterpret_cast<__gm__ uint64_t*>(r->times)+terminal_runtime::QueryTraceOffset(rows[i],q);
-            stamp[3]=GetSystemCycle();
+            clock[i][3]=GetSystemCycle();
         }
         uint32_t upper=states[i].priorSlots;
         for(uint32_t k=0;k<4;++k)upper+=LoadScheduleWord(headers+(rows[i]*4+k)*32+6);
+        if(audit)clock[i][25]=upper;
         if(upper>rotating::kLruSlots)bounded=false;
+    }
+    if(audit)for(uint32_t i=0;i<2;++i){
+        clock[i][18]=(bounded?1:2)|(uint32_t(states[i].staged)<<2);
+        if(!bounded)clock[i][27]=clock[i][28]=clock[i][29]=clock[i][31]=0;
     }
     if(bounded){
         auto map=reinterpret_cast<__gm__ uint32_t*>(c->mapping);
         auto compact=reinterpret_cast<__gm__ uint32_t*>(c->locations);
         auto staged=reinterpret_cast<__gm__ uint32_t*>(r->reserved[4]);
         const uint32_t mask=uint32_t(states[0].staged)+2*uint32_t(states[1].staged);
+        if(audit)clock[0][27]=clock[1][27]=GetSystemCycle();
         Simt::VF_CALL<PairClaims>(Simt::Dim3{512,1,1},map,compact,staged,headers,
                 first,second,q,c->shape.history,mask);
         SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        if(audit)clock[0][28]=clock[1][28]=GetSystemCycle();
         PairFence(firstFlags,q,gen,21);
+        if(audit)clock[0][29]=clock[1][29]=GetSystemCycle();
         Simt::VF_CALL<PairCompact>(Simt::Dim3{64,1,1},map,compact,staged,headers,flags,
                 first,second,q,c->shape.history,mask);
         SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        if(audit)clock[0][31]=clock[1][31]=GetSystemCycle();
         PairFence(firstFlags,q,gen,23);
     }
     // Keep all four Qs together for the original slot, output and WQE
