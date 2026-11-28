@@ -29,6 +29,19 @@ PRESSURE_ARMS = (
 FIXED_GROUPS_PER_REQUEST = {1: 8, 2: 8, 4: 8, 8: 4}
 MISSES = (5, 10, 15, 20)
 STAGED_BATCHES = (1, 2, 4, 8, 16)
+LARGE_STAGED_BATCHES = (20, 24, 28, 30)
+
+
+def large_staged_suite(miss, batch):
+    widths = {'native': 2, 'deferred_q4': 4, 'deferred_q2': 2, 'deferred_q1': 1}
+    policies = tuple(widths)
+    cases = [
+        dict(arm=policy, binding_arm='p2_q4', pressure_mode=f'large_{policy}', batch=batch,
+             miss_percent=miss, windows=4, service_lanes=batch, score_groups=32, cold_score_groups=32,
+             q_policy=policy, q_workers=4 // width, staged_large=True)
+        for policy, width in widths.items()
+    ]
+    return cases, {'large_native': policies, 'deferred_window': policies[1:]}
 
 
 def staged_suite(suite, miss, batch):
@@ -105,11 +118,13 @@ def plan(args):
     if suite := getattr(args, 'staged_suite', None):
         trace = matrix.pop('msprof_pair', None)
         staged_misses = (trace['miss_percent'],) if trace else tuple(dict.fromkeys(args.miss_percent or (15,)))
-        selected = args.batch or ((4,) if suite == 'cold' else STAGED_BATCHES)
+        default_batches = {'cold': (4,), 'large': LARGE_STAGED_BATCHES}
+        selected = args.batch or default_batches.get(suite, STAGED_BATCHES)
         matrix['cases'], matrix['staged_comparisons'] = [], {}
         for batch in dict.fromkeys(selected):
             for miss in staged_misses:
-                group, comparisons = staged_suite(suite, miss, batch)
+                group, comparisons = (large_staged_suite(miss, batch) if suite == 'large'
+                                      else staged_suite(suite, miss, batch))
                 matrix['cases'].extend(group)
                 matrix['staged_comparisons'][str(batch)] = comparisons
         matrix.update(staged_suite=suite, trace_only=trace is not None,
@@ -132,7 +147,7 @@ def native_arguments(args, case, *, iterations):
         '--seed', '43', '--prefetch-tokens', '512', '--prefetch-rank-start', '1024',
         # The native runtime clamps BS1 to W2 after deriving the W4 request's 128-entry cap.
         '--intermediate-fetches', '4', '--warmup', str(args.warmup), '--iterations', str(iterations),
-    ]
+    ] + (['--staged-large'] if case.get('staged_large') else [])
 
 
 def read_json(path):
@@ -412,7 +427,7 @@ def kvaf_service(args, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--batch', type=int, action='append', choices=STAGED_BATCHES)
+    parser.add_argument('--batch', type=int, action='append', choices=(*STAGED_BATCHES, *LARGE_STAGED_BATCHES))
     parser.add_argument('--miss-percent', type=int, action='append', choices=MISSES)
     parser.add_argument('--warmup', type=int, default=2)
     parser.add_argument('--iterations', type=int, default=5)
@@ -425,8 +440,8 @@ def main(argv=None):
                         help='compare BS4 Cold P4/P8 and deferred AIC result-bank credit, then capture one msprof pair')
     parser.add_argument('--skip-msprof', action='store_true', help='skip msprof; staged suites use NPU Event timing only')
     parser.add_argument('--trace-only', action='store_true', help='capture only the two checked staged pressure traces')
-    parser.add_argument('--staged-suite', choices=('baseline', 'q1', 'cold', 'all'),
-                        help='capture controlled Q1 and/or Cold split staged traces, or the standalone P2 baseline')
+    parser.add_argument('--staged-suite', choices=('baseline', 'q1', 'cold', 'all', 'large'),
+                        help='choose the Q1, Cold split, baseline or large final-window comparison')
     parser.add_argument('--msprof-miss', type=int, choices=MISSES, help='override the paired trace miss rate')
     args = parser.parse_args(argv)
     if args.staged_suite:
@@ -434,6 +449,11 @@ def main(argv=None):
             parser.error('--staged-suite requires --pressure')
         if not args.skip_msprof:
             args.trace_only = True
+    if args.staged_suite == 'large':
+        if not args.skip_msprof or any(batch not in LARGE_STAGED_BATCHES for batch in (args.batch or ())):
+            parser.error('The large suite requires --skip-msprof and BS20,24,28,30')
+    elif any(batch in LARGE_STAGED_BATCHES for batch in (args.batch or ())):
+        parser.error('BS20,24,28,30 require --staged-suite large')
     if args.staged_suite == 'cold' and args.batch and set(args.batch) != {4}:
         parser.error('Cold P2/P4/P8 staged comparison requires BS4')
     if not args.staged_suite and args.pressure and args.batch and set(args.batch) != {4}:

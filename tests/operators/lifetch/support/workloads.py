@@ -88,8 +88,8 @@ def batch_values(value):
         batches = tuple(int(item) for item in csv_values(value))
     except ValueError as error:
         raise argparse.ArgumentTypeError('BS must be comma-separated integers') from error
-    if any(not 1 <= batch <= 16 for batch in batches):
-        raise argparse.ArgumentTypeError('LIFetch supports BS1..16')
+    if any(not 1 <= batch <= 32 for batch in batches):
+        raise argparse.ArgumentTypeError('BS must be in 1..32')
     return batches
 
 
@@ -138,6 +138,7 @@ def configuration(argv=None):
             command.add_argument('--warmup', type=int, default=4, help='whole-graph warmup repetitions')
             command.add_argument('--iterations', type=int, default=20, help='independent complete invocations captured in one measured graph')
         if mode == 'diagnose':
+            command.add_argument('--staged-large', action='store_true', help=argparse.SUPPRESS)
             command.add_argument('--level', type=int, choices=(1, 2, 3), default=1)
             command.add_argument('--stages', type=csv_values, default=('all',))
     converter = commands.add_parser('convert-trace', help='CPU-only legacy trace conversion')
@@ -174,6 +175,12 @@ def configuration(argv=None):
             for key, default in synthetic.items():
                 if getattr(args, key) is None:
                     setattr(args, key, default)
+            if getattr(args, 'staged_large', False):
+                if (args.transport != 'urma' or args.index_heads != 32
+                        or any(batch not in (20, 24, 28, 30) for batch in args.batches)):
+                    parser.error('large staged timing requires a supported large BS, 32 heads and URMA')
+            elif any(batch > 16 for batch in args.batches):
+                parser.error('BS above 16 requires the large staged timing suite')
             misses = args.miss_percent if isinstance(args.miss_percent, tuple) else (args.miss_percent,)
             if any(not math.isfinite(miss) or not 0 <= miss <= 100 for miss in misses) or args.queries != 4:
                 parser.error('current full-chain fixture supports Q4 and miss in 0..100')

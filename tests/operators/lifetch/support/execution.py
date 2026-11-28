@@ -597,12 +597,16 @@ class BenchPool:
         if self.runtime is None:
             self.torch = torch
             self.workers = 40 if self.config.transport == 'urma' else 2
+            get_jettys = 2
+            if self.config.transport == 'urma' and max(self.config.batches) > 16:
+                self.workers = 32
+                get_jettys = (5 * max(self.config.batches) + self.workers - 1) // self.workers
             build = self.config.kvaf_root / 'build-npu'
             with self.phase('transport_create_link'):
                 self.runtime = create_kvaf_runtime(
                     kvaf, build / 'bin/kvaf_execute_batch_get_kernels.o',
                     build / 'bin/kvaf_execute_batch_put_kernels.o', 656, 128,
-                    int(device.index or 0), self.workers, self.config.transport)
+                    int(device.index or 0), self.workers, self.config.transport, get_jettys=get_jettys)
                 self.runtime.link_to(self.config.kvaf_server)
             capacity = max(self.config.batches) * history // 128
             block_bytes = 128 * 656
@@ -4022,6 +4026,8 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
     pressure_mode = os.environ.get('KVIP_FIXED_Q4_PRESSURE_MODE')
     pressure_profile = os.environ.get('KVIP_FIXED_Q4_PRESSURE_PROFILE')
     event_only = os.environ.get('KVIP_FIXED_Q4_EVENT_ONLY') == '1'
+    if getattr(config, 'staged_large', False) and (not event_only or not (pressure_mode or '').startswith('large_')):
+        raise ValueError('The large staged suite requires an event-only large window arm')
     if event_only and (not pressure_mode or pressure_profile or len(sequence.rounds) != 1):
         raise ValueError('Event-only timing requires one staged input round and no pressure trace')
     if pressure_mode and not supports_pressure_arm(combo_arm, pressure_mode):

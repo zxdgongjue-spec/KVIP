@@ -2,6 +2,7 @@
 """Opt-in binding for the fixed-score × last-window query experiment."""
 
 import ctypes
+import struct
 
 import numpy as np
 
@@ -23,6 +24,9 @@ FIXED_PRESSURE_VARIANTS = {
     'overlap': (32, True),
     'combined': (16, True),
 }
+# ABI mode 3 selects two queries per AIV in the archived final-window launcher.
+LARGE_WINDOW_MODES = {'large_native': (None, 2), 'large_deferred_q4': (4, 4),
+                      'large_deferred_q2': (3, 2), 'large_deferred_q1': (1, 1)}
 WINDOW_POLICIES = {'all_cold_q1': 'all_cold', 'all_windows_q1': 'all_windows'}
 CREDIT_OFFSET = 224
 SCRATCH_OFFSET = 232
@@ -32,6 +36,8 @@ LINE_BYTES = 128
 
 
 def supports_pressure_arm(arm, mode):
+    if mode in LARGE_WINDOW_MODES:
+        return arm == 'p2_q4'
     if mode in NATIVE_PRESSURE_ARMS:
         return arm == NATIVE_PRESSURE_ARMS[mode]
     if mode == 'baseline':
@@ -39,7 +45,49 @@ def supports_pressure_arm(arm, mode):
     return arm == 'fixed_q1' and (mode in FIXED_PRESSURE_VARIANTS or mode in WINDOW_POLICIES)
 
 
+def bind_large_window(state, library, pressure_mode):
+    shape = state.rotating.runtime_shape
+    terminal = state.forward.terminal
+    if (terminal is None or shape.batch not in (20, 24, 28, 30) or shape.rounds != 4
+            or shape.liCores != 32 or shape.serviceLanes != shape.batch):
+        raise ValueError('Large Q timing requires the native large W4 launch geometry')
+    mode, width = LARGE_WINDOW_MODES[pressure_mode]
+    native = state.rotating.library.kvip_parallel_tail_forward
+    native.argtypes = [ctypes.c_void_p] * 4
+    native.restype = ctypes.c_uint32
+    state.forward.terminal_function = native
+    if mode is not None:
+        supported = state.rotating.library.kvip_large_window_final_supported
+        supported.argtypes = [ctypes.POINTER(type(shape))]
+        supported.restype = ctypes.c_uint32
+        if not supported(ctypes.byref(shape)):
+            raise ValueError('Deferred final window is unsupported by this bridge')
+        scratch = state.torch.empty((shape.batch + 1, 5, 32), dtype=state.torch.int32, device=state.device)
+        address = scratch.data_ptr()
+        if not address or address % LINE_BYTES or terminal.workspace.numel() != 128:
+            raise ValueError('Unexpected large final-window mailbox layout')
+        offset = struct.calcsize('<6Q2I5Q')
+        pointer = np.asarray([address], dtype='<u8').view('u1')
+        terminal.workspace[offset:offset + 8].copy_(state.torch.from_numpy(pointer))
+        state.forward.large_window_receipts = (scratch, shape.batch, width)
+        launch = state.rotating.library.kvip_large_window_final_forward
+        launch.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_uint32]
+        launch.restype = ctypes.c_uint32
+
+        def launch_with_policy(*args):
+            return launch(*args, mode)
+
+        state.forward.terminal_function = launch_with_policy
+    return dict(arm='p2_q4', score_groups=32, cold_score_groups=32, windows=shape.rounds,
+                service_lanes=shape.serviceLanes, q_workers=4 // width,
+                q_policy='native' if mode is None else f'deferred_q{width}', library=str(library),
+                pressure_mode=pressure_mode)
+
+
+
 def bind(state, arm, library, pressure_mode=None):
+    if pressure_mode in LARGE_WINDOW_MODES:
+        return bind_large_window(state, library, pressure_mode)
     fixed, workers = ARMS[arm]
     forward = state.forward
     shape = state.rotating.runtime_shape
@@ -112,3 +160,15 @@ def validate_query_join(forward):
         flags = scratch[..., 1:, :4].contiguous().cpu().numpy().view('<u4')
         if not np.all(flags == 1):
             raise RuntimeError('Fixed-Q4 Q1 replay did not publish all four query flags')
+
+    large = getattr(forward, 'large_window_receipts', None)
+    if large is not None:
+        receipts, batch, width = large
+        data = receipts[:batch, 1:, :8].contiguous().cpu().numpy()
+        team = 4 // width
+        rows = np.arange(batch)[:, None] % (64 // team)
+        blocks = rows * team + np.arange(4)[None, :] // width + 1
+        if (not np.all(data[..., 0] == 1) or not np.all(data[..., 4] == width)
+                or not np.array_equal(data[..., 5], blocks)
+                or not np.all(data[..., 6] == 64) or not np.all(data[..., 7] == 1)):
+            raise RuntimeError('Deferred final-window query receipts disagree with the requested AIV teams')

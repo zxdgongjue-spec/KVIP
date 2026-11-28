@@ -238,3 +238,24 @@ def test_fast_timing_waits_for_graph_completion_without_profiler():
     assert audit == ['record', 'replay', 'record', 'synchronize', 'completed']
     assert timing['event_mean_us'] == 300 and timing['measured_graphs'] == 1
     assert 'p50_us' not in timing
+
+
+def test_large_fast_cli_has_exact_bs30_and_matched_deferred_comparison(capsys):
+    from fixed_q4_combo import supports_pressure_arm
+    from fixed_q4_combo_a5 import main, native_arguments
+    from types import SimpleNamespace
+    from workloads import configuration
+
+    assert main(['--pressure', '--staged-suite', 'large', '--skip-msprof', '--dry-run']) == 0
+    result = json.loads(capsys.readouterr().out)
+    cases = result['cases']
+    assert len(cases) == 16 and result['event_only']
+    assert {case['batch'] for case in cases} == {20, 24, 28, 30}
+    assert result['staged_comparisons']['30']['deferred_window'] == ['deferred_q4', 'deferred_q2', 'deferred_q1']
+    case = cases[-1]
+    assert case['batch'] == 30 and case['q_workers'] == 4
+    assert supports_pressure_arm(case['binding_arm'], case['pressure_mode'])
+    args = SimpleNamespace(kvaf_root='/tmp/kvaf', kvaf_server='127.0.0.1:28987',
+                           device=0, timeout_seconds=240, warmup=1)
+    config = configuration(native_arguments(args, case, iterations=1))
+    assert (config.batches, config.prefetch_tokens, config.intermediate_fetches) == ((30,), 512, 4)

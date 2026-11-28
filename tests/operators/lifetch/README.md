@@ -258,3 +258,23 @@ Output and prefetch/final Get counts are checked after the replay. Each
 completed arm updates `arms.csv` and `summary.json`; `comparison.csv` records
 differences from the same-BS serial Q4 arm and compares Get counts.
 Per-stage timing and latency percentiles require the profiled path.
+
+#### Large-batch final-window quick comparison
+
+```bash
+bash tests/operators/lifetch/run_fixed_q4_combo_a5.sh \
+  --pressure --staged-suite large --skip-msprof --miss-percent 15 --warmup 1 --iterations 1
+```
+
+Defaults to BS20, 24, 28, and 30 with Q4, H128K, R16K, W4, 512 prefetch
+tokens per request and a 128-token window cap. Compare the native fused
+arm with three arms that run W3 ranking/Service in a separate AIV kernel.
+Those three share the same preceding scoring and following Terminal
+launches and vary the W3 queries per AIV (4, 2 or 1). Q1 uses two waves
+of up to 16 requests, Q2 and Q4 use one wave. BS30 is a 30-request input,
+with two score helper groups and up to 15 requests assigned to each.
+The runner checks the requested Q team receipt for all deferred W3 queries.
+
+Use `arms.csv` for KV ready, prefetch/final Get, and correctness.
+`comparison.csv` includes both native-route and matched deferred-window
+comparisons. The timed scopes consist of complete Event replays.

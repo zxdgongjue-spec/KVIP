@@ -4,7 +4,7 @@ MAX_SEQUENCE_TOKENS = 512 * 1024
 # vLLM reserves three speculative positions after max_model_len for a Q4 step.
 MAX_HISTORY_TOKENS = ((MAX_SEQUENCE_TOKENS + 3 + 255) // 256) * 256
 MAX_RESIDENT_TOKENS = 128 * 1024
-LARGE_BATCHES = (20, 24, 28, 32)
+LARGE_BATCHES = (20, 24, 28, 30, 32)
 
 
 def validate_history(history, resident=None):
