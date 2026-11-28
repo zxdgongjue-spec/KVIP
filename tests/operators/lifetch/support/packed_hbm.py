@@ -9,7 +9,7 @@ import time
 
 
 GIB = 1 << 30
-CARDS = ("4", "3", "0")
+CARDS = ("4", "3", "0", "7")
 # Admission budgets, not measured peaks: independent states, reset snapshot,
 # transport and graph/profiler pools must coexist on this card.
 REQUIRED = {20: 24 * GIB, 32: 32 * GIB}

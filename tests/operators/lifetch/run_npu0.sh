@@ -2,7 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 set -eo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
-args=(--cards 0 --wait-seconds 600)
+replay_card=${PEER_REPLAY_PHYSICAL_NPU:-0}
+case $replay_card in
+    0|7) ;;
+    *) echo "PEER_REPLAY_PHYSICAL_NPU must be 0 or 7" >&2; exit 2 ;;
+esac
+args=(--cards "$replay_card" --wait-seconds 600)
 usage() {
     echo "Usage: bash $0 [20 [score-helpers [donor-0|donor-1|donor-2|donor-3] [comparison.json]]|32]" >&2
     exit 2
@@ -33,7 +38,7 @@ else
 fi
 if [[ -r /usr/local/Ascend/nnal/atb/set_env.sh ]]; then source /usr/local/Ascend/nnal/atb/set_env.sh; fi
 set -u
-export PEER_PHYSICAL_NPU=0 ASCEND_RT_VISIBLE_DEVICES=0
+export PEER_PHYSICAL_NPU="$replay_card" ASCEND_RT_VISIBLE_DEVICES="$replay_card"
 unset KVAF_CPU_UB_DEVICE
 work=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
 if [[ -n ${PEER_REPLAY_PYTHON:-} ]]; then

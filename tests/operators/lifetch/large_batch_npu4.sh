@@ -94,9 +94,9 @@ fi
 if (( fixed )); then
     peer_physical_npu=${PEER_PHYSICAL_NPU:-${ASCEND_RT_VISIBLE_DEVICES:-4}}
     if [[ $peer_physical_npu != 3 && $peer_physical_npu != 4 &&
-          ! ( $peer_physical_npu == 0 && $standalone == 1 && -n $paired_arm ) ]] ||
+          ! ( ( $peer_physical_npu == 0 || $peer_physical_npu == 7 ) && $standalone == 1 && -n $paired_arm ) ]] ||
         [[ -n ${ASCEND_RT_VISIBLE_DEVICES:-} && $ASCEND_RT_VISIBLE_DEVICES != "$peer_physical_npu" ]]; then
-        echo "Select one matching physical card: 3 or 4, or 0 for the standalone BS20/BS32 paired experiments" >&2
+        echo "Select one matching physical card: 3 or 4, or 0 or 7 for the standalone BS20/BS32 paired experiments" >&2
         exit 2
     fi
 elif [[ ${PEER_PHYSICAL_NPU:-4} != 4 || ${ASCEND_RT_VISIBLE_DEVICES:-4} != 4 ]]; then

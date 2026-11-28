@@ -12,7 +12,7 @@ from bs20_roster import IDLE, TABLE, duties
 from bs20_roster_replay import DUTY_WORDS, SCORE_END, TRACE_END, bind, check_owners, clock_inputs, work_hashes
 
 
-@pytest.mark.parametrize("permitted,selected", [(["4", "3"], "3"), (["0"], "0")])
+@pytest.mark.parametrize("permitted,selected", [(["4", "3"], "3"), (["0"], "0"), (["7"], "7")])
 def test_hbm_admission_uses_only_permitted_cards_and_pins_all_arms(monkeypatch, tmp_path, permitted, selected):
     import sys
     import bs20_cold_roster as exp
@@ -20,8 +20,8 @@ def test_hbm_admission_uses_only_permitted_cards_and_pins_all_arms(monkeypatch, 
     for key in ("PEER_PHYSICAL_NPU", "BS20_ROSTER_FIXED_ROOT", "BS20_ROSTER_PLACEMENT_ROOT"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", ",".join(permitted))
-    if permitted == ["0"]:
-        monkeypatch.setenv("PEER_PHYSICAL_NPU", "0")
+    if len(permitted) == 1:
+        monkeypatch.setenv("PEER_PHYSICAL_NPU", selected)
     monkeypatch.setenv("PEER_G2_WORK", str(tmp_path))
     with pytest.raises(ValueError, match="permitted"):
         h.allowed_cards(["3"], {"ASCEND_RT_VISIBLE_DEVICES": "4"})
@@ -57,9 +57,12 @@ def test_hbm_probe_checks_container_mapping_before_opening_a_device():
         read_hbm(rt, "0")
     rt.set_device.assert_not_called()
     rt.get_mem_info.assert_not_called()
-    rt.get_phy_dev_id_by_logic_dev_id.return_value = (0, 0)
     rt.set_device.return_value = 0
     rt.get_mem_info.return_value = (5, 6, 0)
+    assert read_hbm(rt, "7") == (5, 6)
+    rt.set_device.assert_called_once_with(0)
+    rt.set_device.reset_mock()
+    rt.get_phy_dev_id_by_logic_dev_id.return_value = (0, 0)
     assert read_hbm(rt, "0") == (5, 6)
     rt.get_phy_dev_id_by_logic_dev_id.assert_called_with(2)
     rt.set_device.assert_called_once_with(0)
