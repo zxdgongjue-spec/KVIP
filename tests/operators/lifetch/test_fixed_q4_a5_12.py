@@ -180,6 +180,14 @@ def test_window_q1_switch_dry_run_and_batch_filter():
     with_q2 = json.loads(subprocess.check_output([*command, "--batch", "16", "--with-bs16-q2"], text=True))
     assert with_q2["measured_graphs"] == 6
     assert with_q2["window_q1_switch"]["bs16_blocks"] == [["off", "on", "q2"], ["q2", "on", "off"]]
+    with_reassign = json.loads(subprocess.check_output(
+        [*command, "--with-small-reassign", "--with-bs16-q2",
+         "--batch", "1", "--batch", "2", "--batch", "4", "--batch", "8", "--batch", "16"], text=True
+    ))
+    assert with_reassign["oracles"] == 5 and with_reassign["measured_graphs"] == 30
+    assert with_reassign["window_q1_switch"]["score_reassign"] == {
+        "batches": [1, 2, 4, 8], "blocks": [["off", "on", "reassign"], ["reassign", "on", "off"]]
+    }
     invalid = subprocess.run([*command, "--batch", "24"], capture_output=True, text=True)
     assert invalid.returncode == 2 and "supports batch 1, 2, 4, 8, 16 or 32" in invalid.stderr
 

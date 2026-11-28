@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "support"))
-from fixed_q4_packed_timing import packed_account
+from fixed_q4_packed_timing import _profile_result, packed_account
 
 
 def fixture(names):
@@ -31,6 +31,14 @@ def fixture(names):
 
 
 class PackedAttribution(unittest.TestCase):
+    def test_reassign_needs_distinct_cold_kernel(self):
+        names = ["v9_li_fixed_reassign_hot", "v9_li_kernel_1", "v9_li_fixed_reassign_cold", "v9_parallel_terminal"]
+        events = fixture(names)
+        data = _profile_result(events, "scope", 1000, batch=4, fused=True, calls=10, score_reassign=True)
+        self.assertEqual(data["packed"]["mean_us"]["LI3"], 5)
+        with self.assertRaises(ValueError):
+            packed_account(events, "scope", 1000, batch=4, fused=True)
+
     def test_fused_by_batch_and_native(self):
         cases = [
             (1, True, ["v9_li_fixed_hot", "v9_li_kernel_1", "v9_li_fixed_cold", "v9_parallel_terminal"]),
