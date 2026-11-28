@@ -90,7 +90,7 @@ bs20_tail_pair_collect() {
         if [[ -d $prepared_bank ]]; then rm -rf -- "$prepared_bank"; fi
     done
     if [[ $artifact == candidate.json ]]; then
-        "$PYTHON" -B "$recovery_tool" publish "$out" "$work/$BS20_TAIL_SITE-NPU$peer_physical_npu-BS20-tail-recovery-${BS20_TAIL_CONTROLLER_REV:0:8}.json" >&3
+        "$PYTHON" -B "$recovery_tool" publish "$out" "$work/$BS20_TAIL_SITE-NPU$peer_physical_npu-BS20-tail-${BS20_TAIL_EXPERIMENT:-recovery}-${BS20_TAIL_CONTROLLER_REV:0:8}.json" >&3
         echo "RECOVERY_COMPLETE new_cells=$requested reused_cells=$reused RESULT_ROOT=$out" >&3
         return
     fi

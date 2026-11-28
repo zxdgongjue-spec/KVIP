@@ -152,6 +152,10 @@ def run(a):
         receipts = guarded["bs20_measured"]
         check_state_order(states, [r["phase"] for r in receipts], guarded["cold_build_fingerprint"],
                           arm, guarded=frozen_get)
+        if scope and os.environ.get("BS20_TAIL_STAGES") == "1":
+            from bs20_stage_compare import measure
+            return measure(measure_candidate, ex, torch_mod, states, sequence, config, directory,
+                           a, oracle, guarded, scope, candidate)
         if scope:
             return measure_candidate(ex, torch_mod, states, sequence, config, directory,
                                      a, oracle, guarded, scope, candidate)

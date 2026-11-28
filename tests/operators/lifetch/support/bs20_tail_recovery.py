@@ -73,12 +73,17 @@ def scheduling_receipt(schedule, final_counts):
     return dict(direct_layout=direct, early_successors=successors, multi_prefix_queries=int(eligible))
 
 
-def measure_candidate(ex, torch, states, sequence, config, directory, args, oracle, control, scope, proof):
+def measure_candidate(ex, torch, states, sequence, config, directory, args, oracle, control, scope, proof, *, stage_arm=None):
     from fixed_q4_packed_worker import FrozenPackedRound
 
     if len(states) != 10 or len(sequence.rounds) != 1 or config.warmup != 4 or config.mode != "bench":
         raise ValueError("Expected four warmups and one graph containing ten independent states")
-    symbol, fingerprint = attach(states, args.timed)
+    if stage_arm:
+        from bs20_stage_candidate import attach as attach_stage, read_schedule
+        final_counts = [t["row_query_final"] for t in control["traffic"]] if scope == "guarded" else None
+        symbol, fingerprint = attach_stage(states, args.timed, stage_arm, final_counts=final_counts)
+    else:
+        symbol, fingerprint = attach(states, args.timed)
     frozen = FrozenPackedRound(states, sequence.inputs, oracle, True, roster_dir=args.output)
     cold = control["measured_cold_symbol"]
 
@@ -101,10 +106,16 @@ def measure_candidate(ex, torch, states, sequence, config, directory, args, orac
     else:
         for state in states:
             check_natural_index(state, sequence.inputs)
-    proof["scheduling"] = [
-        scheduling_receipt(state.forward.terminal.row_schedule.cpu().numpy(), traffic["row_query_final"])
-        for state, traffic in zip(states, frozen.traffic, strict=True)
-    ]
+    if stage_arm:
+        from bs20_stage_compare import guarded_calls
+        proof.update(stage_arm=stage_arm, scheduling=[read_schedule(s,stage_arm) for s in states])
+        if scope == "guarded":
+            proof["stage_calls"] = guarded_calls(states, frozen.traffic, frozen.roster_checks, proof["scheduling"])
+    else:
+        proof["scheduling"] = [
+            scheduling_receipt(state.forward.terminal.row_schedule.cpu().numpy(), traffic["row_query_final"])
+            for state, traffic in zip(states, frozen.traffic, strict=True)
+        ]
     old = control["mean_us"]
     proof.update(scope=scope, group=args.group, symbol=symbol, tail_build_fingerprint=fingerprint,
                  li_build_fingerprint=control["cold_build_fingerprint"], checked_queries=800, checked_rows=200,
@@ -118,13 +129,17 @@ def measure_candidate(ex, torch, states, sequence, config, directory, args, orac
 
 def read_result(path):
     rec = json.loads(path.read_bytes())
-    if rec["correctness"] != "PASS" or rec["controller"] != os.environ["BS20_TAIL_CONTROLLER_REV"]:
+    stage_requested = os.environ.get("BS20_TAIL_STAGES") == "1"
+    if (rec["correctness"] != "PASS" or rec["controller"] != os.environ["BS20_TAIL_CONTROLLER_REV"]
+            or stage_requested != (rec.get("stage_arm") == "stage_order")):
         raise ValueError(f"Incomplete or stale candidate: {path}")
     return rec
 
 
 def promotion(result):
     control = result["natural_control"]
+    if result.get("stage_arm") and not all(result["stage_over_row"]["saved_mean_us"][k] > 0 for k in ("graph","tail")):
+        return None
     if control and all(result["saved_us"][k] > 0 for k in ("graph","tail")):
         return control["arms"]["rolling"]["archive"]
 
@@ -136,11 +151,15 @@ def describe(result):
         checks = result["get_control"]
         print(f"G{group} frozen_window_GETs=10/10 per_Q_ordered_final_sources=10/10 "
               f"exact_final_destinations={checks['exact_final_destination_calls']}/10")
-    sched = result["scheduling"]
-    print(f"G{group} {scope} early_successors_per_call="
-          + "/".join(str(len(s["early_successors"])) for s in sched)
-          + f" direct_layout_calls={sum(s['direct_layout'] for s in sched)}/10 "
-          + f"multi_prefix_Q_per_call={mean(s['multi_prefix_queries'] for s in sched):.1f}")
+    if result.get("stage_arm"):
+        from bs20_stage_compare import describe_stages
+        describe_stages(result)
+    else:
+        sched = result["scheduling"]
+        print(f"G{group} {scope} early_successors_per_call="
+              + "/".join(str(len(s["early_successors"])) for s in sched)
+              + f" direct_layout_calls={sum(s['direct_layout'] for s in sched)}/10 "
+              + f"multi_prefix_Q_per_call={mean(s['multi_prefix_queries'] for s in sched):.1f}")
     for name, data in (("archive",result["control_mean_us"]),("candidate",result["mean_us"]),("saved",result["saved_us"])):
         print(f"G{group} {scope} {name} graph/LI/tail_mean_us=" + "/".join(f"{data[k]:.2f}" for k in ("graph","LI","tail")))
     for name, data in (("archive",result["control_P50_us"]),("candidate",result["p50_us"])):

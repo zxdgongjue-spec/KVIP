@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Capture G4 and G7 BS20 CQ clocks across ten independent states on the archived physical card.
 set -eo pipefail
+export BS20_TAIL_STAGES=0
 case "${2:-clocks}:$#" in
     clocks:1) export BS20_TAIL_RECOVERY=0 ;;
     recovery:2) export BS20_TAIL_RECOVERY=1 ;;
-    *) echo "Usage: bash $0 B20|B24 [recovery]" >&2; exit 2 ;;
+    stages:2) export BS20_TAIL_RECOVERY=1 BS20_TAIL_STAGES=1 ;;
+    *) echo "Usage: bash $0 B20|B24 [recovery|stages]" >&2; exit 2 ;;
 esac
 unset BS20_TAIL_RECOVERY_SCOPE
 case ${1:-} in
@@ -83,7 +85,10 @@ unset BS20_ROSTER_PHASE BS20_RESUMED_NATIVE
 
 pair_root="$area/bs20-tail-packed-$site-$controller_rev"
 if [[ $BS20_TAIL_RECOVERY == 1 ]]; then
-    pair_root="$area/bs20-tail-packed-recovery-$site-$controller_rev"
+    label=recovery
+    if [[ $BS20_TAIL_STAGES == 1 ]]; then label=stages; fi
+    export BS20_TAIL_EXPERIMENT=$label
+    pair_root="$area/bs20-tail-packed-$label-$site-$controller_rev"
     export BS20_TAIL_CONTROLLER_REV="$controller_rev" BS20_TAIL_SITE="$site" PEER_BS20_TAIL_MODE=both
 fi
 source "$here/support/bs20_tail_pair_loop.sh"
