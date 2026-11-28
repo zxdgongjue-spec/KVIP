@@ -206,3 +206,35 @@ def test_event_only_bs1_comparison_does_not_require_four_arms():
         completed.extend(compare_staged_timing(arms, row, comparisons))
     assert [row['savings_us'] for row in completed] == [10, 20]
     assert all(row['get_match'] == 'same_window_and_final_q_counts' for row in completed)
+
+
+def test_fast_timing_waits_for_graph_completion_without_profiler():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from performance import time_graph_batch
+
+    audit = []
+    stream = object()
+
+    class Event:
+        def record(self, actual_stream):
+            assert actual_stream is stream
+            audit.append('record')
+
+        def synchronize(self):
+            audit.append('synchronize')
+
+        def elapsed_time(self, finish):
+            assert isinstance(finish, Event)
+            return 0.9
+
+    torch = SimpleNamespace(npu=SimpleNamespace(
+        Event=lambda *, enable_timing: Event(),
+        stream=nullcontext,
+    ))
+    graph = SimpleNamespace(replay=lambda: audit.append('replay'),
+                            completed=lambda: audit.append('completed'))
+    timing = time_graph_batch(torch, graph, calls=3, stream=stream)
+    assert audit == ['record', 'replay', 'record', 'synchronize', 'completed']
+    assert timing['event_mean_us'] == 300 and timing['measured_graphs'] == 1
+    assert 'p50_us' not in timing
