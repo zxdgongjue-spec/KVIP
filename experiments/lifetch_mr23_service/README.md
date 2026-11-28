@@ -808,4 +808,4 @@ python3 -B experiments/lifetch_mr23_service/analyze_handoff_trace.py \
   "$TRACE_ARM/lifetch_business_trace.json" | tee /tmp/lifetch_handoff_summary.txt
 ```
 
-`TRACE_ARM` 是放置该臂 `lifetch_business_trace.json` 的目录。加上 `--msprof "$TRACE_ARM/lifetch_msprof_trace.json"` 可同时查看原生设备间隔的 mark 分段和记录到的设备任务覆盖。仅提供业务 trace 时，脚本优先读取其自带的设备边界。源码核体间隔和原生设备间隔各自保留原有时钟。
+`TRACE_ARM` 是放置该臂 `lifetch_business_trace.json` 的目录，也可以直接作为参数。加上 `--msprof "$TRACE_ARM/lifetch_msprof_trace.json"` 可指定原生设备 trace。脚本兼容 MR33 及 MR42 staged 格式，默认读取业务 trace 内的设备边界，或同目录已有的 handoff 报告和标注版 msprof。源码核体间隔和原生设备间隔各自保留原有时钟。
