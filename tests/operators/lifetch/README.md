@@ -278,3 +278,10 @@ The runner checks the requested Q team receipt for all deferred W3 queries.
 Use `arms.csv` for KV ready, prefetch/final Get, and correctness.
 `comparison.csv` includes both native-route and matched deferred-window
 comparisons. The timed scopes consist of complete Event replays.
+
+The large suite prebuilds the same unmarked bridge in a separate process,
+before opening a KVAF data pool. The command prints the cache build log path.
+The first build defaults to one compile job to limit peak memory. An
+existing bridge with its completion receipt is reused. To check compilation
+separately in the same environment, run
+`bash tests/operators/lifetch/run_fixed_q4_combo_a5.sh --build-only`.

@@ -259,3 +259,44 @@ def test_large_fast_cli_has_exact_bs30_and_matched_deferred_comparison(capsys):
                            device=0, timeout_seconds=240, warmup=1)
     config = configuration(native_arguments(args, case, iterations=1))
     assert (config.batches, config.prefetch_tokens, config.intermediate_fetches) == ((30,), 512, 4)
+
+
+def test_bridge_prebuild_and_worker_share_cache(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from kvip.runtime import build
+
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        if '--build' in command:
+            (Path(command[2]) / 'libv9_bridge.so').write_bytes(b'bridge')
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(build.subprocess, 'run', run)
+    options = dict(cache_dir=tmp_path / 'lifetch', cann=tmp_path / 'cann',
+                   headers=tmp_path / 'headers', soc='Ascend950PR_9599')
+    libraries = build.build_libraries(**options, jobs=1)
+    assert build.build_libraries(**options) == libraries
+    assert len(commands) == 2 and commands[-1][-2:] == ['--parallel', '1']
+
+
+def test_large_failed_prebuild_stops_before_workers(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    import fixed_q4_combo_a5 as runner
+
+    commands = []
+
+    def run(command, *, env):
+        commands.append(command)
+        assert env['KVIP_KVAF_ROOT'] == str(tmp_path)
+        return SimpleNamespace(returncode=2)
+
+    monkeypatch.setenv('KVIP_KVAF_ROOT', str(tmp_path))
+    monkeypatch.setattr(runner.subprocess, 'run', run)
+    output = tmp_path / 'results'
+    assert runner.main(['--pressure', '--staged-suite', 'large', '--skip-msprof',
+                        '--batch', '20', '--device', '2', '--output', str(output)]) == 1
+    assert commands[0][-5:] == ['--build-only', '--device', '2', '--build-jobs', '1']
+    assert not output.exists()
+    assert 'prebuild failed before starting' in capsys.readouterr().err

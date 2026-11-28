@@ -31,7 +31,8 @@ def kvaf_build_paths(build_dir):
 def build_failure(log, stage, returncode):
     """Expose the first diagnostic, not just recursive make's final exit."""
     lines = log.read_text(errors="replace").splitlines()
-    markers = ("error:", "fatal error:", "cmake error", "error generated", "errors generated")
+    markers = ("error:", "fatal error:", "cmake error", "error generated", "errors generated",
+               "undefined reference", "killed", "no space left", "timed out", "terminated")
     first = next((i for i, line in enumerate(lines) if any(m in line.lower() for m in markers)), None)
     start = max(0, first - 5) if first is not None else max(0, len(lines) - 35)
     excerpt = "\n".join(lines[start : start + 35])
@@ -40,8 +41,10 @@ def build_failure(log, stage, returncode):
     )
 
 
-def build_libraries(*, cache_dir, cann, headers, soc, stage_trace=False):
+def build_libraries(*, cache_dir, cann, headers, soc, stage_trace=False, jobs=2):
     """Build one shape-independent binary per source/toolchain/SoC."""
+    if not isinstance(jobs, int) or jobs < 1:
+        raise ValueError("LIFetch build jobs must be a positive integer")
     root = Path(__file__).resolve().parents[3] / "csrc/operators"
     options = dict(
         RUN_MODE="npu",
@@ -80,7 +83,7 @@ def build_libraries(*, cache_dir, cann, headers, soc, stage_trace=False):
                 source = root / "lightning_indexer_with_fetch"
                 for command in (
                     ["cmake", "-S", str(source), "-B", str(directory), *[f"-D{k}={v}" for k, v in options.items()]],
-                    ["cmake", "--build", str(directory), "--target", "v9_bridge", "--parallel", "2"],
+                    ["cmake", "--build", str(directory), "--target", "v9_bridge", "--parallel", str(jobs)],
                 ):
                     output.write(json.dumps(command) + "\n")
                     output.flush()

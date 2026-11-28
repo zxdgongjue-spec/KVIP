@@ -425,6 +425,25 @@ def kvaf_service(args, output):
                     process.wait()
 
 
+def build_bridge(kvaf_root, device, jobs):
+    import logging
+
+    import acl
+    import torch
+    import torch_npu  # noqa: F401
+    from kvip.runtime.build import build_libraries, kvaf_build_paths
+
+    logging.basicConfig(level=logging.INFO, format='%(message)s')
+    build = kvaf_root / 'build-npu'
+    cann, headers = kvaf_build_paths(build)
+    torch.npu.set_device(device)
+    print(f'Preparing unmarked LIFetch bridge without a KVAF data pool ({jobs} compile job(s))', flush=True)
+    (library,) = build_libraries(cache_dir=build / 'lifetch', cann=cann, headers=headers,
+                                 soc=acl.get_soc_name(), stage_trace=False, jobs=jobs)
+    print(f'READY: {library}', flush=True)
+
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--batch', type=int, action='append', choices=(*STAGED_BATCHES, *LARGE_STAGED_BATCHES))
@@ -436,6 +455,8 @@ def main(argv=None):
     parser.add_argument('--kvaf-server', default=os.environ.get('KVIP_KVAF_SERVER', '127.0.0.1:28986'))
     parser.add_argument('--output', type=Path, default=os.environ.get('KVIP_AB_OUTPUT', ROOT / 'tests/results/lifetch-combo'))
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--build-only', action='store_true', help='prepare the unmarked benchmark bridge, then exit')
+    parser.add_argument('--build-jobs', type=int, default=1, help='compile jobs for large-suite prebuild or --build-only')
     parser.add_argument('--pressure', action='store_true',
                         help='compare BS4 Cold P4/P8 and deferred AIC result-bank credit, then capture one msprof pair')
     parser.add_argument('--skip-msprof', action='store_true', help='skip msprof; staged suites use NPU Event timing only')
@@ -468,8 +489,8 @@ def main(argv=None):
         args.miss_percent = [args.msprof_miss]
     if args.msprof_miss and (args.skip_msprof or args.msprof_miss not in (args.miss_percent or (5, 15))):
         parser.error('--msprof-miss must be one of the measured miss rates and requires msprof capture')
-    if min(args.warmup, args.device) < 0 or min(args.timeout_seconds, args.iterations) <= 0:
-        parser.error('device and warmup must be nonnegative; iterations and timeout must be positive')
+    if min(args.warmup, args.device) < 0 or min(args.timeout_seconds, args.iterations, args.build_jobs) <= 0:
+        parser.error('device and warmup must be nonnegative; iterations, timeout and build jobs must be positive')
     try:
         host, port = args.kvaf_server.rsplit(':', 1)
         if not host or not 0 < int(port) <= 65535:
@@ -484,6 +505,21 @@ def main(argv=None):
         parser.error('set KVIP_KVAF_ROOT')
     args.kvaf_root = Path(os.environ['KVIP_KVAF_ROOT']).resolve()
     sys.path.insert(0, str(ROOT / 'python'))
+    if args.build_only:
+        build_bridge(args.kvaf_root, args.device, args.build_jobs)
+        return 0
+    if args.staged_suite == 'large':
+        # Build in a separate process before starting any benchmark worker or
+        # allocating its KVAF DDR/HBM buffers. Reuse the worker's build cache.
+        from execution import worker_environment
+
+        command = [sys.executable, '-B', str(Path(__file__).resolve()), '--build-only',
+                   '--device', str(args.device), '--build-jobs', str(args.build_jobs)]
+        result = subprocess.run(command, env=worker_environment(args.kvaf_root, require_runtime=False))
+        if result.returncode:
+            print('LIFetch prebuild failed before starting benchmark cases. See the build diagnostic above.',
+                  file=sys.stderr, flush=True)
+            return 1
     from execution import launch
     from reporting import atomic_json
     from workloads import configuration
