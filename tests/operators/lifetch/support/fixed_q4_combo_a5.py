@@ -174,8 +174,8 @@ def native_arguments(args, case, *, iterations):
         '--device', str(args.device), '--timeout-seconds', str(args.timeout_seconds),
         '--batches', str(case['batch']), '--miss-percent', str(case['miss_percent']),
         '--history', '131072', '--resident', '16384', '--queries', '4', '--index-heads', '32',
-        '--seed', '43', '--prefetch-tokens', '512', '--prefetch-rank-start', '1024',
-        # The native runtime clamps BS1 to W2 after deriving the W4 request's 128-entry cap.
+        '--seed', '43', '--prefetch-tokens', str(case.get('prefetch_tokens', 512)), '--prefetch-rank-start', '1024',
+        # The native runtime clamps BS1 to W2 after deriving the requested W4 cap.
         '--intermediate-fetches', '4', '--warmup', str(args.warmup), '--iterations', str(iterations),
     ]
 
@@ -214,7 +214,7 @@ def read_counters(samples, case, iterations):
             final = [query['final_posted'] for query in request['queries']]
             if (len(early) != windows or len(final) != 4
                     or sum(early) != request['prefetch'] or sum(final) != request['final']
-                    or any(not 0 <= count <= 128 for count in early)):
+                    or any(not 0 <= count <= case.get('prefetch_window_limit', 128) for count in early)):
                 raise ValueError('Decoded windows or Get totals disagree with the arm')
             call.append(dict(prefetch_per_window=early, final_per_q=final))
         counts.append(call)
@@ -264,6 +264,8 @@ def read_arm(worker, case, iterations):
     if 'pressure_mode' in case:
         expected.update(arm=case.get('binding_arm', 'fixed_q1'), pressure_mode=case['pressure_mode'],
                         cold_score_groups=case['cold_score_groups'])
+    if 'cold_score_groups' in case:
+        expected['cold_score_groups'] = case['cold_score_groups']
     if 'q_policy' in case:
         expected['q_policy'] = case['q_policy']
     if 'score_reassign' in case:

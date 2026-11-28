@@ -324,3 +324,48 @@ For multiple batches, output under `staged_matrix/bs<B>/` includes each arm's
 `comparison.json`. A single batch writes these directly under
 `staged_matrix/`. The comparison reports per-request window prefetch and
 per-Q final Get counts. Marked traces are diagnostic replays.
+
+### MR44 Cold scheduling versus pinned MR41
+
+Run below **inside the existing A5 container** with both source checkouts in
+the shared directory. The selected container-visible device and KVAF port
+must be available. Use the environment from the built KVAF checkout.
+
+```bash
+base=/home/w00568585/vLLM-DSA
+repo="$base/third_party/KVIP-mr44"
+export KVIP_MR41_ROOT="$base/third_party/KVIP-mr41-42d950af"
+export KVIP_KVAF_ROOT="$base/third_party/KVAF-unified-813f1750"
+export KVIP_A5_DEVICE=0
+export KVIP_AB_OUTPUT="$base/results/lifetch-mr44-score-matrix"
+runner="$repo/tests/operators/lifetch/run_mr44_score_matrix_a5.sh"
+
+bash "$runner" --dry-run
+bash "$runner" --warmup 2 --iterations 5
+bash "$runner" --trace-only
+```
+
+Repeat `--batch` for a subset. The full experiment uses five BS cells
+(1, 2, 4, 8, 16), two arms per cell and one synthetic fixture per cell.
+Both arms use Q4, H131072, resident 16384, miss 10%, seed 43, the MR41
+prefetch geometry (1024 budget, 256 per window, rank 1024), and last-Cold-window
+Q1. Four windows are requested in both arms and BS1 follows the existing W2
+clamp. The runner loads the pinned clean MR41 operator Python and builds its
+device C++ from that same checkout. Both arms use the same benchmark harness.
+The manifest, input hashes, and library hashes identify the actual sources.
+
+The candidate preserves Hot width and uses Cold P16 on BS1/2. BS4/8/16 use
+32 Cold MIX launches with per-window active groups of 32/30/30, 32/28/28,
+and 32/24/24. The table in `comparison.csv` reports KV ready Graph Event
+means, four kernel-profiler stage means, and early and final Get counts.
+The checker records per-request count matching instead of rejecting a
+scheduling change solely because it changes the early/final split.
+
+Trace capture writes `bs*/miss10/trace_comparison.json`, raw CANN timelines,
+and annotated `lifetch_msprof_trace.json` where named device stages are
+available. The candidate additionally emits `lifetch_business_trace.json`
+and verifies actual per-window Score groups. MR41 uses its unmodified
+binary in a single scoped ACL msprof forward and has the native task trace
+without MR44 source markers. Each checked trace records the prefetch
+admission token identities by request and window separately from Get
+counters.

@@ -209,7 +209,8 @@ def worker_environment(kvaf_root, inherited=None, *, require_runtime=True):
     if require_runtime and not package.is_file():
         raise FileNotFoundError(f'Selected KVAF Python package is missing: {package}')
     environment = dict(os.environ if inherited is None else inherited)
-    paths = [str(ROOT / 'python'), str(root / 'build-npu/python')]
+    source = Path(environment.get('KVIP_FIXED_Q4_MR41_ROOT', ROOT)).resolve()
+    paths = [str(source / 'python'), str(root / 'build-npu/python')]
     # Selected packages precede inherited paths; keep CANN and vendor setup.
     if environment.get('PYTHONPATH'):
         paths.append(environment['PYTHONPATH'])
@@ -667,7 +668,7 @@ class BenchPool:
             try:
                 self.runtime.shutdown()
             except RuntimeError as error:
-                if (not os.environ.get('KVIP_FIXED_Q4_COMBO_ARM')
+                if (not (os.environ.get('KVIP_FIXED_Q4_COMBO_ARM') or os.environ.get('KVIP_FIXED_Q4_MR41_ROOT'))
                         or str(error) != 'Put transport teardown failed; resources retained'):
                     raise
                 self.shutdown_retries = 1
@@ -3870,14 +3871,16 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
             before = algorithm_before(first.rotating)
             before['logical_ids'] = first.input_layout.copy()
             unmarked_launch = first.forward.terminal_function
-            first.forward.terminal_function = first.forward.pressure_profile_launcher
+            profile_launcher = getattr(first.forward, 'pressure_profile_launcher', None)
             try:
-                # Keep the buffer alive if stream completion becomes uncertain.
-                first.pressure_stage_trace = tracker = StageBuffer(first)
-                pending = True
-                tracker.attach()
-                stream.synchronize()
-                pending = False
+                if profile_launcher is not None:
+                    first.forward.terminal_function = profile_launcher
+                    # Keep the buffer alive if stream completion becomes uncertain.
+                    first.pressure_stage_trace = tracker = StageBuffer(first)
+                    pending = True
+                    tracker.attach()
+                    stream.synchronize()
+                    pending = False
                 with scoped_msprof(acl.prof, profile_path, config.device) as capture_status:
                     pending = True
                     first.forward()
@@ -3890,10 +3893,11 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                 # Preserve the checked device replay receipt and its clock
                 # even if source-scope validation rejects the trace afterward.
                 atomic_json(profile_path / 'window_cycles.json', sample)
-                atomic_json(profile_path / 'capture.json', dict(capture_status, correctness='PASS',
-                                                                scope='warmed_eager_marked_forward'))
-                write_trace(profile_path.parent, tracker, first.forward.counter_clock_mhz,
-                            first, algorithm, capture_status)
+                scope = 'warmed_eager_marked_forward' if profile_launcher is not None else 'warmed_eager_mr41_forward'
+                atomic_json(profile_path / 'capture.json', dict(capture_status, correctness='PASS', scope=scope))
+                if profile_launcher is not None:
+                    write_trace(profile_path.parent, tracker, first.forward.counter_clock_mhz,
+                                first, algorithm, capture_status)
             finally:
                 first.forward.terminal_function = unmarked_launch
                 tracker = getattr(first, 'pressure_stage_trace', None)
@@ -4010,9 +4014,14 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
     combo_arm = os.environ.get('KVIP_FIXED_Q4_COMBO_ARM')
     pressure_mode = os.environ.get('KVIP_FIXED_Q4_PRESSURE_MODE')
     pressure_profile = os.environ.get('KVIP_FIXED_Q4_PRESSURE_PROFILE')
+    mr41_root = os.environ.get('KVIP_FIXED_Q4_MR41_ROOT')
+    mr41 = bool(mr41_root)
+    if mr41 and (combo_arm or pressure_mode or not fused or config.mode != 'diagnose'
+                 or config.input != 'synthetic' or config.transport != 'urma'):
+        raise ValueError('MR41 source is only supported for the synthetic fused URMA baseline')
     if pressure_mode and not supports_pressure_arm(combo_arm, pressure_mode):
         raise ValueError('Unsupported fixed-Q4 staged arm and pressure mode combination')
-    if pressure_profile and (not pressure_mode or config.iterations != 1):
+    if pressure_profile and ((not pressure_mode and not mr41) or config.iterations != 1):
         raise ValueError('A scoped pressure trace requires one checked pressure invocation')
     if combo_arm and (combo_arm not in ARMS or config.mode != 'diagnose'
                       or config.input != 'synthetic' or config.transport != 'urma' or not fused):
@@ -4086,8 +4095,15 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
         logical_addresses = (page_addresses[:, :, None] + np.arange(128, dtype=np.uint64) * np.uint64(width)).reshape(g['batch'], -1)
         if fused:
             if config.transport == 'urma':
-                (library,) = build_libraries(cache_dir=build / 'lifetch', cann=cann, headers=headers, soc=soc,
-                                             stage_trace=bool(pressure_profile))
+                options = dict(cache_dir=build / 'lifetch', cann=cann, headers=headers, soc=soc)
+                if mr41:
+                    source = Path(sys.modules[build_libraries.__module__].__file__).resolve()
+                    expected = Path(mr41_root).resolve() / 'python/kvip/runtime/build.py'
+                    if source != expected:
+                        raise RuntimeError(f'MR41 build source mismatch: {source} != {expected}')
+                else:
+                    options['stage_trace'] = bool(pressure_profile)
+                (library,) = build_libraries(**options)
             else:
                 shape = UbmemGeometry(g['batch'], g['history'], g['resident'], g['heads'], width,
                                       aics, config.intermediate_fetches, soc)
@@ -4099,6 +4115,16 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                 prefetch_rank_start=getattr(config, "prefetch_rank_start", 1024))
             if combo_arm:
                 combo = bind_combo(state, combo_arm, library, pressure_mode)
+            elif mr41:
+                shape = state.rotating.runtime_shape
+                terminal = state.forward.terminal
+                if terminal is None or not hasattr(terminal, 'window_q1_scratch'):
+                    raise RuntimeError('Pinned MR41 did not bind its original last-window Q1 route')
+                if state.forward.terminal_function.__name__ != 'kvip_fixed_q4_window_q1_forward':
+                    raise RuntimeError('Pinned MR41 selected an unexpected final-window entry')
+                groups = terminal.fixed_score_ready.shape[0] // 2 if terminal.fixed_score_ready is not None else shape.liCores
+                combo = dict(arm='mr41_q1', score_groups=groups, cold_score_groups=groups, windows=shape.rounds,
+                             service_lanes=shape.serviceLanes, q_workers=4, q_policy='last', library=str(library))
         else:
             state = NativeReplayState(torch, torch_npu, runtime, expanded, initial, pages, device=device)
         if config.mode in ('bench', 'diagnose') and g.get('sparse_mode') == 0 and not fused:
@@ -4301,7 +4327,7 @@ def run_synthetic_batch(config, directory, *, shared_pool=None):
             pages.token_payload = lambda row, ids: payload(row, np.asarray(ids))
             folder = directory / f'case-b{batch}'
             results = {}
-            if os.environ.get('KVIP_FIXED_Q4_COMBO_ARM'):
+            if os.environ.get('KVIP_FIXED_Q4_COMBO_ARM') or os.environ.get('KVIP_FIXED_Q4_MR41_ROOT'):
                 result = run_path(config, folder / 'fused', sequence, pages, fused=True, shared_pool=pool)
                 report = dict(batch=batch, miss_percent=config.miss_percent, input='synthetic',
                               correctness=result['correctness'], execution='COMPLETED',

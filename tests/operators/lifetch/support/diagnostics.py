@@ -905,7 +905,7 @@ def account(events, name, elapsed, *, full=False, fused_final=False):
     suffix = r"(?:(?:_\d+)|(?:_mix_ai[cv])|(?:_ai[cv]))*" if parallel_terminal else r"(?:_\d+)*"
     names = {stage: re.compile(re.escape(prefix) + suffix) for stage, prefix in kernels.items()}
     if parallel_terminal:
-        names["li"] = re.compile(r"(?:v9_li_kernel|v9_li_fixed_hot|v9_li_fixed_cold)" + suffix)
+        names["li"] = re.compile(r"(?:v9_li_kernel|v9_li_fixed_hot|v9_li_fixed_cold|v9_li_window_q1_threshold|v9_li_window_q1_cold)" + suffix)
     groups = {stage: [] for stage in names}
     for event in events:
         n = event.get("name", "").lower()

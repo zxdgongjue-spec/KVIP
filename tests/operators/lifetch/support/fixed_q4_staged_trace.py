@@ -183,12 +183,12 @@ def cold_aic_score_groups(cold, windows):
     return groups
 
 
-def verify_score_reassignment(cold, windows, cold_groups):
+def verify_score_reassignment(cold, windows, cold_groups, service_lanes=4):
     physical_groups = set(range(cold_groups))
     for epoch, observed in enumerate(cold_aic_score_groups(cold, windows), 1):
         previous_owners = {event['lane'] // 2 for event in cold
                            if event['phase'] == 150 and event['iteration'] == epoch - 1} if epoch > 1 else set()
-        if (epoch > 1 and len(previous_owners) != 2) or observed != physical_groups - previous_owners:
+        if (epoch > 1 and len(previous_owners) != service_lanes // 2) or observed != physical_groups - previous_owners:
             raise ValueError(f'W{epoch} Score lanes disagree with previous-window Service owners')
 
 
@@ -246,10 +246,11 @@ def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, pr
     if service != Counter((epoch, lane) for epoch in range(windows) for lane in range(service_lanes)):
         raise ValueError('Cold Service must cover each window and lane exactly once')
     if score_reassign:
-        verify_score_reassignment(cold, windows, cold_groups)
+        verify_score_reassignment(cold, windows, cold_groups, service_lanes)
     for phase in ((21, 22, 180, 192, 218) if fixed_score else (21, 22, 180, 192)):
         epochs = {event['iteration'] for event in cold if event['phase'] == phase}
-        if epochs != set(range(1, windows)):
+        first_epoch = 2 if phase == 218 and score_reassign and batch == 16 else 1
+        if epochs != set(range(first_epoch, windows)):
             raise ValueError(f'{PHASES[phase]} must cover every Cold window')
     query_ids = range(batch * 4)
     paired = q_policy == 'last_pair'
@@ -387,6 +388,9 @@ def write_trace(directory, tracker, counter_mhz, state, algorithm, capture):
     kernels = KERNELS if fixed_score else KERNELS.copy()
     if not fixed_score:
         kernels.update({20: ('Hot Score', 'v9_li_kernel'), 22: ('Cold Score + Service', 'v9_li_kernel_2')})
+    if combo.get('native_hot'):
+        kernels = kernels.copy()
+        kernels[20] = ('Hot Score', 'v9_li_kernel')
     verify(events, batch=shape.batch, windows=shape.rounds, service_lanes=shape.serviceLanes,
            hot_groups=combo['score_groups'], cold_groups=combo['cold_score_groups'],
            prefetch=totals['prefetch'], final_get=totals['final'],

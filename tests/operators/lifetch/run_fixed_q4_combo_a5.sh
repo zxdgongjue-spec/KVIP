@@ -5,6 +5,10 @@ set -eo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 python=${KVIP_PYTHON:-python3}
 runner="$here/support/fixed_q4_combo_a5.py"
+if [[ ${1:-} == --mr44-score-matrix ]]; then
+    runner="$here/support/mr44_score_matrix_a5.py"
+    shift
+fi
 
 for arg in "$@"; do
     case "$arg" in

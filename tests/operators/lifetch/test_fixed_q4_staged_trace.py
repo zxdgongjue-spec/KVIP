@@ -321,3 +321,42 @@ def test_wide_matrix_keeps_q_policy_independent_of_score(batch, groups, windows)
         assert case['service_lanes'] == max(2, batch)
         assert supports_pressure_arm(case['binding_arm'], case['pressure_mode'])
         assert (case['hot_kernel'] == 'v9_li_kernel') == (batch == 16)
+
+
+def test_mr44_score_matrix_pins_mr41_and_preserves_hot_and_q1(capsys):
+    from mr44_score_matrix_a5 import MR41, main
+    from fixed_q4_combo_a5 import native_arguments
+    from types import SimpleNamespace
+
+    assert main(['--dry-run']) == 0
+    timing = json.loads(capsys.readouterr().out)
+    assert main(['--dry-run', '--trace-only']) == 0
+    trace = json.loads(capsys.readouterr().out)
+    assert timing['cases'] == trace['cases']
+    assert trace['iterations'] == 1 and trace['warmup'] == 0
+    pairs = timing['cases']
+    assert [pair['batch'] for pair in pairs] == [1, 2, 4, 8, 16]
+    assert [pair['candidate']['expected_cold_score_groups_by_window'] for pair in pairs] == [
+        [16], [32, 32, 32], [32, 30, 30], [32, 28, 28], [32, 24, 24],
+    ]
+    assert [pair['baseline']['score_groups'] for pair in pairs] == [8, 16, 32, 32, 32]
+    settings = SimpleNamespace(kvaf_root='/deps', kvaf_server='127.0.0.1:28986',
+                               device=0, timeout_seconds=5, warmup=2)
+    for pair in pairs:
+        before, after = pair['baseline'], pair['candidate']
+        args = native_arguments(settings, before, iterations=5)
+        assert args == native_arguments(settings, after, iterations=5)
+        assert args[args.index('--prefetch-tokens') + 1] == '1024'
+        assert before['source_commit'] == MR41
+        assert before['score_groups'] == after['score_groups']
+        assert before['q_policy'] == after['q_policy'] == 'last'
+
+
+def test_mr41_bs16_trace_accepts_pinned_q1_kernel_names():
+    from fixed_q4_pressure_msprof import _stage_intervals
+
+    kernels = ('v9_li_kernel', 'v9_li_window_q1_threshold', 'v9_li_window_q1_cold', 'v9_parallel_terminal')
+    timeline = [dict(name=kernel, ph='X', cat='Kernel', pid=10, tid=2,
+                     ts=100 + i * 10, dur=2, args={}) for i, kernel in enumerate(kernels)]
+    assert tuple(row['kernel'] for row in _stage_intervals(
+        timeline, hot_kernel=kernels[0], threshold_kernel=kernels[1], cold_kernel=kernels[2])) == kernels

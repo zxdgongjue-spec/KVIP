@@ -39,6 +39,8 @@ LINE_BYTES = 128
 def supports_pressure_arm(arm, mode):
     if mode in NATIVE_PRESSURE_ARMS:
         return arm == NATIVE_PRESSURE_ARMS[mode]
+    if mode == 'score_matrix':
+        return arm in ('fixed_q1', 'p2_q1')
     if mode == 'baseline':
         return arm in ('fixed_q4', 'fixed_q1')
     if mode == 'last_q2':
@@ -88,7 +90,26 @@ def bind(state, arm, library, pressure_mode=None):
             shape.batch not in (1, 2, 4, 8, 16) or shape.rounds != (2 if shape.batch == 1 else 4)
             or not supports_pressure_arm(arm, pressure_mode)):
         raise ValueError('Unsupported staged A5 route or launch geometry')
-    if pressure_mode in NATIVE_PRESSURE_ARMS:
+    if pressure_mode == 'score_matrix':
+        if fixed != (shape.batch <= 8):
+            raise ValueError('Score matrix requires the original MR41 Hot launch width')
+        cold_groups = terminal.enable_score_matrix()
+        score_launch = state.rotating.library.kvip_lifetch_score_matrix_forward
+        score_launch.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_uint32]
+        score_launch.restype = ctypes.c_uint32
+
+        def launch(*args):
+            return score_launch(*args, 0)
+
+        def profile_launch(*args):
+            return score_launch(*args, 1)
+
+        forward.terminal_function = launch
+        forward.pressure_profile_launcher = profile_launch
+        route.update(pressure_mode=pressure_mode, cold_score_groups=cold_groups, deferred_credit=False,
+                     fixed_score=True, score_reassign=shape.batch >= 4, native_hot=not fixed)
+        forward.fixed_q4_pressure = route
+    elif pressure_mode in NATIVE_PRESSURE_ARMS:
         profile = state.rotating.library.kvip_lifetch_native_small_profile_forward
         profile.argtypes = [ctypes.c_void_p] * 4
         profile.restype = ctypes.c_uint32
@@ -127,5 +148,10 @@ def validate_query_join(forward):
     scratch = getattr(forward, 'fixed_q4_window_scratch', None)
     if scratch is not None:
         flags = scratch[..., 1:, :4].contiguous().cpu().numpy().view('<u4')
-        if not np.all(flags == 1):
-            raise RuntimeError('Fixed-Q4 window TopK replay did not publish all four query flags')
+    else:
+        scratch = getattr(getattr(forward, 'terminal', None), 'window_q1_scratch', None)
+        if scratch is None:
+            return
+        flags = scratch[:, 1:, 0].cpu().numpy()
+    if not np.all(flags == 1):
+        raise RuntimeError('Fixed-Q4 window TopK replay did not publish all four query flags')

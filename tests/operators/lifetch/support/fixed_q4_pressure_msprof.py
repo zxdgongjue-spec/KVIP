@@ -81,8 +81,9 @@ def _launch(tasks, label):
     return begin, end
 
 
-def _stage_intervals(document, hot_kernel='v9_li_fixed_hot', cold_kernel='v9_li_fixed_cold'):
-    selected = {'HOT': hot_kernel, 'COLD_SERVICE': cold_kernel}
+def _stage_intervals(document, hot_kernel='v9_li_fixed_hot', cold_kernel='v9_li_fixed_cold',
+                     threshold_kernel='v9_li_kernel_1'):
+    selected = {'HOT': hot_kernel, 'COLD_SERVICE': cold_kernel, 'THRESHOLD': threshold_kernel}
     phases = tuple((stage, selected.get(stage, kernel), label) for stage, kernel, label in PHASES)
     kernels = sorted((kernel for _, kernel, _ in phases), key=len, reverse=True)
     pattern = {kernel: re.compile(re.escape(kernel) + r'(?:(?:_\d+)|(?:_mix_ai[cv])|(?:_ai[cv]))*', re.I)
@@ -188,7 +189,8 @@ def _label_capture(paths, route, caption, case, save):
         try:
             vendor = json.loads(path.read_text())
             intervals = _stage_intervals(
-                vendor, case.get('hot_kernel', 'v9_li_fixed_hot'), case.get('cold_kernel', 'v9_li_fixed_cold'))
+                vendor, case.get('hot_kernel', 'v9_li_fixed_hot'), case.get('cold_kernel', 'v9_li_fixed_cold'),
+                case.get('threshold_kernel', 'v9_li_kernel_1'))
         except (ValueError, OSError) as error:
             failures[str(path)] = str(error)
             continue
