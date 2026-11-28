@@ -228,6 +228,21 @@ def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, pr
         if observed != Counter((epoch, unit) for epoch in q_epochs for unit in units):
             raise ValueError(f'{PHASES[phase]} disagrees with Q1 policy {q_policy}')
 
+    lanes = {phase: {(event['iteration'], event['detail']): event['lane']
+                     for event in cold if event['phase'] == phase}
+             for phase in (150, 251, 252, 253, 254)}
+    for epoch in q_epochs:
+        workers = {lanes[253][epoch, query] for query in query_ids}
+        if len(workers) != batch * 4 or any(lane >= 64 for lane in workers):
+            raise ValueError(f'W{epoch} Q1 requires four distinct AIVs per request')
+        for row in range(batch):
+            owner = lanes[150][epoch, row]
+            if not owner == lanes[251][epoch, row] == lanes[252][epoch, row] == lanes[253][epoch, row * 4]:
+                raise ValueError(f'W{epoch} B{row} Q0 and publication must use the Service owner')
+            for query in range(row * 4 + 1, row * 4 + 4):
+                if lanes[254][epoch, query] != lanes[253][epoch, query]:
+                    raise ValueError(f'W{epoch} query {query} wait and work must use the same helper')
+
 
 def render(events, counter_mhz, kernels=KERNELS):
     if not math.isfinite(counter_mhz) or counter_mhz <= 0:

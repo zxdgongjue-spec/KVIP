@@ -121,21 +121,24 @@ def test_window_q_coverage_rejects_missing_or_wrong_epoch(policy, epochs):
         add(23, phase)
     for window in range(4):
         for row in range(4):
-            add(22, 150, epoch=window, detail=row)
+            add(22, 150, lane=row * 4, epoch=window, detail=row)
         if window:
             for phase in (21, 22, 180, 192, 218):
                 add(22, phase, epoch=window)
     for window in epochs:
         for row in range(4):
-            add(22, 251, epoch=window, detail=row)
-            add(22, 252, epoch=window, detail=row)
+            add(22, 251, lane=row * 4, epoch=window, detail=row)
+            add(22, 252, lane=row * 4, epoch=window, detail=row)
             for query in range(4):
-                add(22, 253, epoch=window, detail=row * 4 + query)
+                add(22, 253, lane=row * 4 + query, epoch=window, detail=row * 4 + query)
                 if query:
-                    add(22, 254, epoch=window, detail=row * 4 + query)
+                    add(22, 254, lane=row * 4 + query, epoch=window, detail=row * 4 + query)
     options = dict(batch=4, windows=4, service_lanes=4, hot_groups=32, cold_groups=32, prefetch=0, final_get=0)
     verify(events, q_policy=policy, **options)
     if epochs:
+        wrong = [dict(event, lane=0) if event['phase'] == 253 else event for event in events]
+        with pytest.raises(ValueError, match='requires four distinct AIVs'):
+            verify(wrong, q_policy=policy, **options)
         events.pop()
     else:
         add(22, 253, epoch=3, detail=0)
