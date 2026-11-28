@@ -750,6 +750,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
         if (trace && begin < end) {
             PipeBarrier<PIPE_ALL>();
             trace[2] = GetSystemCycle();
+            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(trace), 128);
         }
     }
 #endif

@@ -45,12 +45,14 @@ __aicore__ inline void FixedLi(GM_ADDR bindings, GM_ADDR terminal, uint32_t epoc
                 auto line = ready + block * 32;
                 *line = 0;
                 kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
-                const auto shape = rotating::LoadRuntimeShape(ctx);
-                if (windowQ1) fixed_window_q1::Reset(windowQ1, shape.batch, block);
-                if constexpr (EarlyQ1) {
-                    if (early) {
-                        fixed_window_q1::Reset(early, shape.batch, block);
-                        if (block < shape.batch) fixed_early_q1::ResetTrigger(early, shape.batch, block);
+                if (windowQ1 || early) {
+                    const auto shape = rotating::LoadRuntimeShape(ctx);
+                    if (windowQ1) fixed_window_q1::Reset(windowQ1, shape.batch, block);
+                    if constexpr (EarlyQ1) {
+                        if (early) {
+                            fixed_window_q1::Reset(early, shape.batch, block);
+                            if (block < shape.batch) fixed_early_q1::ResetTrigger(early, shape.batch, block);
+                        }
                     }
                 }
             }

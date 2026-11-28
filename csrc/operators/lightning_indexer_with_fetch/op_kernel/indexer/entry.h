@@ -93,8 +93,12 @@ __aicore__ inline void RunLi(GM_ADDR bindings
         if constexpr (EarlyQ1 && Phase == SequenceLiPhase::Cold) {
             if (physical >= scoreGroups) {
                 const uint32_t worker = GetBlockIdx() - 2 * scoreGroups;
-                op.vectorService.RunDedicatedEarlyWindow(early, worker / 4, worker % 4, earlyEpoch,
-                    rotating::SequenceHalfWindow(shape, shape.history));
+                const uint32_t row = worker / 4;
+                auto ctx = reinterpret_cast<__gm__ rotating::Context*>(a[14]);
+                auto ends = reinterpret_cast<__gm__ const uint32_t*>(ctx->queryEnds);
+                const uint32_t history = rotating::ActiveScanHistory(shape, ends, row);
+                op.vectorService.RunDedicatedEarlyWindow(early, row, worker % 4, earlyEpoch,
+                    rotating::SequenceHalfWindow(shape, history));
                 pipe.Destroy();
                 return;
             }
