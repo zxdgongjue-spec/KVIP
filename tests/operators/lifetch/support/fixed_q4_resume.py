@@ -87,8 +87,9 @@ def validate(directory, timed_source, helpers, work, sdk_kernel):
             with redirect_stdout(sys.stderr):
                 show_critical(f"G{group} BS{batch}", "ARCHIVED_LAST_ROW", critical)
             exposure = score_exposure(record, critical)
-            print(f"G{group} BS{batch} ARCHIVED_LAST_ROW owner_score_call_by_cold_window_us="
-                  + "/".join(f"{w['owner_score_call']:.2f}" for w in exposure), file=sys.stderr)
+            key = "producer_even_score_in_cold_gap" if record.get("bs20_arm") in ("team", "global") else "owner_score_call"
+            print(f"G{group} BS{batch} ARCHIVED_LAST_ROW {key}_by_cold_window_us="
+                  + "/".join(f"{w[key]:.2f}" for w in exposure), file=sys.stderr)
         except (KeyError, IndexError, ValueError, TypeError) as error:
             print(f"G{group} BS{batch} ARCHIVED_LAST_ROW detail_unavailable={error}", file=sys.stderr)
     if previous is not None:

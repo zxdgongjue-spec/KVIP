@@ -99,6 +99,11 @@ struct Inputs {
         return reinterpret_cast<__gm__ uint64_t*>(roster + 3 * 32 + 20 * 2 * 32)
                + (((epoch - 1) * 20 + row) * 2 + lane) * 16;
     }
+    __aicore__ inline void StampDutyEnd(uint32_t row, uint64_t end) const {
+        auto line = DutyClock(row, shape.rounds - 1, 0);
+        line[2] = end;
+        kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+    }
 #endif
 #endif
     rotating::RuntimeShape shape;
@@ -203,15 +208,6 @@ struct Inputs {
         kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(times), 128);
     }
 
-    __aicore__ inline void EndLI3(uint32_t row, uint64_t value) const {
-#if KVIP_BS20_READY_CLOCKS
-        auto line = DutyClock(row, shape.rounds - 1, 0);
-        line[2] = value;
-        kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
-#else
-        for (uint32_t q = 0; q < 4; ++q) Stamp(row, q, 3, value);
-#endif
-    }
 };
 
 __aicore__ inline void Score(const Inputs& input, uint32_t row, large_li::Slice slice, bool cold) {
@@ -448,7 +444,12 @@ __aicore__ inline void ServiceDuty(const Inputs& input, uint32_t row, Indexer& o
     FinishPair(input, plan, op, epoch);
     op.vectorService.FreeEventID();
     if (!input.vecLane && epoch + 1 == input.shape.rounds && input.Trace()) {
-        input.EndLI3(row, GetSystemCycle());
+        const uint64_t end = GetSystemCycle();
+#if KVIP_BS20_READY_CLOCKS
+        input.StampDutyEnd(row, end);
+#else
+        for (uint32_t q = 0; q < 4; ++q) input.Stamp(row, q, 3, end);
+#endif
     }
 }
 #endif
@@ -567,7 +568,14 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
     if ASCEND_IS_AIV {
 #if !KVIP_BS20_COLD_ROSTER
         if (!input.vecLane && input.Trace()) {
-            input.EndLI3(plan.row, GetSystemCycle());
+            uint64_t end = GetSystemCycle();
+#if KVIP_BS20_READY_CLOCKS
+            input.StampDutyEnd(plan.row, end);
+#else
+            for (uint32_t q = 0; q < 4; ++q) {
+                input.Stamp(plan.row, q, 3, end);
+            }
+#endif
         }
 #endif
     }

@@ -93,6 +93,7 @@ def test_binding_survives_replay_and_wraps_phase_in_independent_states(monkeypat
 
 
 def test_rotating_last_window_uses_producer_not_aliased_query_trace_and_rejects_bad_evidence():
+    from report_large_li_phases import li_diagnostic, score_exposure
     from window_density import summarize
     buf = np.zeros(TRACE_END, dtype=np.int32)
     producer = buf[DUTY_WORDS:SCORE_END].view("<u8").reshape(20, 2, 16)
@@ -102,11 +103,12 @@ def test_rotating_last_window_uses_producer_not_aliased_query_trace_and_rejects_
     public[:, :, :2] = [10, 20]
     producer[:, 0, 10] = 150
     service[-1, :, 0, 2] = 550
+    service[-1, 11, 0, 2] = 551
     events = []
-    for w in range(4):
+    for w, owners in enumerate([range(20), *row_groups(duties("team", 0))]):
         now = 200 + 100*w
-        events.append([[now+8, now+28, w << 32, 1, now, 0, 0, 0, 0, 0, 0, 0, 0, now+4, now+8, 0]
-                       for _ in range(20)])
+        events.append([[now+8, now+28, (w << 32) | g, 1, now, 0, 0, 0, 0, 0, 0, 0, 0, now+4, now+8, 0]
+                       for g in owners])
         if w:
             producer[:, :, 1+3*(w-1):4+3*(w-1)] = [now-75, now-5, now-4]
             service[w-1, :, 1, :2] = [now+1, now+5]
@@ -118,12 +120,26 @@ def test_rotating_last_window_uses_producer_not_aliased_query_trace_and_rejects_
         summarize(events, li, 656, score_spans=dict(post_owner=public[:, 0, 4:16].reshape(20, 3, 4)[:, :, :2]))
     density = summarize(events, li, 656, sibling_checks=checks, score_spans=spans)
     assert density["epochs"][-1]["producer_even_mean_score_overlap_previous_service_us"] == 3
-    assert li["per_query_cycle_stamps"][11][0] == [10, 20, 150, 550]
+    assert li["per_query_cycle_stamps"][11][0] == [10, 20, 150, 551]
+    events[2][11][1] = 503  # The new duty group arrives before the preceding commit.
+    li["spans"] = dict(LI2_active_us=10, LI3_active_us=401, overlap_us=0)
+    record = dict(bs20_arm="team", bs20_measured=[dict(phase=0)], separate_window_event_u64=events,
+                  separate_LI_diagnostic=li, separate_sibling_predecessor_cycles=checks,
+                  bs20_producer_score_span_cycles=spans)
+    critical = li_diagnostic(record)
+    split = score_exposure(record, critical)[-1]
+    assert critical["row"] == 11 and split["producer_even_score_in_cold_gap"] == 0
+    assert split["duty_odd_exposed_predecessor"] == 2 and split["producer_odd_score_call"] == 70
     service[2, 11, 1, 1] = 0
     with pytest.raises(ValueError, match="duty R11 epoch=3"):
         clock_inputs(buf, clocks, events)
+    service[2, 11, 1, 1] = 505
     producer[11, 0, 8] = 610
     with pytest.raises(ValueError, match=r"producer R11 epoch=3 lane=0: begin=425 end=610"):
+        clock_inputs(buf, clocks, events)
+    producer[11, 0, 8] = 495
+    service[-1, 11, 0, 2] = 0
+    with pytest.raises(ValueError, match="LI3 boundary R11"):
         clock_inputs(buf, clocks, events)
 
 

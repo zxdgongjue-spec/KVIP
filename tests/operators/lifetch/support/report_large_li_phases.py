@@ -76,6 +76,13 @@ def li_diagnostic(raw):
     events = raw["separate_window_event_u64"]
     require(batch in BATCHES and len(events) == 4 and all(len(e) == batch for e in events)
             and isfinite(mhz) and mhz > 0, "Unusable historical LI geometry")
+    rotated = raw.get("bs20_arm") in ("team", "global")
+    if rotated:
+        from bs20_roster import duties
+        from bs20_roster_replay import check_owners
+        owners = check_owners(events, duties(raw["bs20_arm"], raw["bs20_measured"][0]["phase"]))
+    else:
+        owners = [range(batch)] * len(events)
     rows = []
     for row, q in enumerate(clocks):
         require(len(q) == 4 and all(len(t) == 4 and 0 < t[0] < t[1] <= t[2] < t[3] for t in q)
@@ -85,14 +92,17 @@ def li_diagnostic(raw):
         rows_done = [e[row] for e in events]
         require(enter <= first_end <= leave, "Window zero timing")
         for epoch, e in enumerate(rows_done):
-            require(len(e) == 16 and e[2] == ((epoch << 32) | row) and e[3] == 1, "Incomplete window")
+            require(len(e) == 16 and e[2] == ((epoch << 32) | owners[epoch][row]) and e[3] == 1, "Incomplete window")
         last = first_end
         sums = dict(first=first_end-enter, cold_advance=0, prior_check=0, rank_join=0, row_service=0)
         for e in rows_done[1:]:
             arrived, checked, joined, released = e[4], e[13], e[14], e[1]
-            require(last <= arrived <= checked <= joined <= e[0] <= released <= leave, "Window clocks")
-            sums["cold_advance"] += arrived-last
-            sums["prior_check"] += checked-arrived
+            require(enter <= arrived <= checked <= joined <= e[0] <= released <= leave and last <= checked
+                    and (rotated or last <= arrived), "Window clocks")
+            # A different group can arrive before the previous owner's commit.
+            boundary = max(last, arrived)
+            sums["cold_advance"] += boundary-last
+            sums["prior_check"] += checked-boundary
             sums["rank_join"] += joined-checked
             sums["row_service"] += released-joined
             last = released
@@ -129,28 +139,38 @@ def li_diagnostic(raw):
 
 
 def score_exposure(record, diagnostic):
-    """Split each owner cold interval; sibling work is a separate, potentially overlapping series."""
+    """Split the cold gap at even-producer clocks; report odd work separately."""
     row = diagnostic["row"]
     clock = record["separate_LI_diagnostic"]["clock_mhz"]
     prior_window, *cold = [epoch[row] for epoch in record["separate_window_event_u64"]]
-    owner = record["separate_score_span_cycles"]["post_owner"][row]
-    sibling = record["separate_score_span_cycles"]["sibling"][row]
+    rotated = record.get("bs20_arm") in ("team", "global")
+    if rotated:
+        spans = record["bs20_producer_score_span_cycles"]
+        even, odd = spans["producer_even"][row], spans["producer_odd"][row]
+        even_key, odd_key = "producer_even_score_in_cold_gap", "producer_odd_score_call"
+        overlap_key, wait_key = "producer_odd_score_overlap_previous_rank_service", "duty_odd_exposed_predecessor"
+    else:
+        spans = record["separate_score_span_cycles"]
+        even, odd = spans["post_owner"][row], spans["sibling"][row]
+        even_key, odd_key = "owner_score_call", "sibling_score_call"
+        overlap_key, wait_key = "sibling_score_overlap_previous_rank_service", "sibling_exposed_predecessor"
     sibling_checks = record["separate_sibling_predecessor_cycles"][row]
-    require(len(owner) == len(sibling) == len(sibling_checks) == len(cold), "Wrong number of score intervals")
+    require(len(even) == len(odd) == len(sibling_checks) == len(cold), "Wrong number of score intervals")
     parts = []
-    for event, o, s, waited in zip(cold, owner, sibling, sibling_checks):
-        left, right = prior_window[1], event[4]
-        require(0 < o[0] <= o[1] <= right and 0 < s[0] <= s[1] <= waited[0] <= waited[1]
+    for event, o, s, waited in zip(cold, even, odd, sibling_checks):
+        left, arrival = prior_window[1], event[4]
+        require(0 < o[0] <= o[1] <= arrival and 0 < s[0] <= s[1] <= waited[0] <= waited[1]
                 and waited[1] >= left and event[1] >= waited[1], "Invalid paired score timestamps")
+        right = max(left, arrival) if rotated else arrival
         in_cold = max(0, min(o[1], right) - max(o[0], left))
         before = max(0, min(right, o[0]) - left)
         after = max(0, right - max(left, o[1]))
         require(before + in_cold + after == right - left, "Cold split does not close")
-        parts.append(dict(pre_score=before/clock, owner_score_call=in_cold/clock, post_score_to_rank=after/clock,
-                          sibling_score_call=(s[1]-s[0])/clock, sibling_exposed_predecessor=max(0,left-waited[0])/clock,
-                          sibling_score_overlap_previous_rank_service=max(0,min(s[1],left)-max(s[0],prior_window[13]))/clock))
+        parts.append({"pre_score": before/clock, even_key: in_cold/clock, "post_score_to_rank": after/clock,
+                      odd_key: (s[1]-s[0])/clock, wait_key: max(0,left-waited[0])/clock,
+                      overlap_key: max(0,min(s[1],left)-max(s[0],prior_window[13]))/clock})
         prior_window = event
-    require(isclose(sum(p["pre_score"]+p["owner_score_call"]+p["post_score_to_rank"] for p in parts),
+    require(isclose(sum(p["pre_score"]+p[even_key]+p["post_score_to_rank"] for p in parts),
                     diagnostic["phases_us"]["cold_advance"],abs_tol=1e-6), "LI3 critical row does not close")
     return parts
 
