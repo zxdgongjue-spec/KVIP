@@ -247,7 +247,7 @@ def last_window_scope_metrics(report, counts):
     stages = {stage['phase_id']: stage for stage in report['stages']
               if stage['kernel_id'] == 22 and stage['window_epoch'] == epoch}
     metrics = dict(window_epoch=epoch, query_workers_per_request=report['q_workers'])
-    for phase, label in ((155, 'top2048'), (252, 'join'), (154, 'wqe_submit')):
+    for phase, label in ((155, 'top2048'), (252, 'join'), (154, 'wqe_submit'), (255, 'dispatch')):
         scope = stages.get(phase)
         metrics[f'{label}_envelope_us'] = scope['envelope_us'] if scope else None
         metrics[f'{label}_max_core_us'] = scope['max_core_envelope_us'] if scope else None
@@ -277,8 +277,12 @@ def last_window_q_requests(trace, batch, epoch):
     def elapsed(event, tick):
         return (event['args'][tick] - start) / mhz if event else None
 
+    def latest(events):
+        return max(events, key=lambda event: event['args']['end_tick'], default=None)
+
     for request in range(batch):
         q3 = request * 4 + 3
+        query_ids = range(q3 - 3, q3 + 1)
         topk, worker = (scopes.get((phase, q3)) for phase in (155, 253))
         owner = scopes[150, request]
         placement = worker or topk
@@ -286,20 +290,33 @@ def last_window_q_requests(trace, batch, epoch):
             raise ValueError(f'Missing W{epoch} Q3 placement for request {request}')
         lane, raw_core = placement['tid'], placement['args']['raw_core_id']
         score = by_lane.get((22, lane))
-        wait = by_lane.get((254, lane)) if worker else None
-        queries = [scopes[253, q] for q in range(q3 - 3, q3 + 1) if (253, q) in scopes]
-        tail = max(queries, key=lambda event: event['args']['end_tick'], default=None)
+        wait = scopes.get((254, q3))
+        if worker and wait is None:
+            # Static paired workers may wait once for two Qs in this request.
+            wait = next((event for q in query_ids if (event := scopes.get((254, q)))
+                         and event['tid'] == lane), None)
+        queries = [scopes[253, q] for q in query_ids if (253, q) in scopes]
+        tail = latest(queries)
+        row_flush = scopes.get((244, request))
+        writeback = row_flush or latest(scopes[202, q] for q in query_ids if (202, q) in scopes)
+        writeback_source = ('serial_row_flush' if row_flush else 'per_query_mte3') if writeback else None
         row = dict(request=request, owner_aiv=owner['tid'], q3_aiv=lane, q3_raw_core=raw_core,
                    q3_aiv_score_request=score['args']['detail'] if score else None,
                    q3_wait_for_query=wait['args']['detail'] % 4 if wait else None,
                    last_worker_query=tail['args']['detail'] % 4 if tail else None,
                    last_worker_aiv=tail['tid'] if tail else None,
                    last_worker_raw_core=tail['args']['raw_core_id'] if tail else None,
-                   last_worker_end_us=elapsed(tail, 'end_tick'))
+                   last_worker_end_us=elapsed(tail, 'end_tick'),
+                   query_worker_aivs=len({item['tid'] for item in queries}) if queries else 1,
+                   last_q_writeback_source=writeback_source,
+                   last_q_writeback_query=writeback['args']['detail'] % 4 if writeback and not row_flush else None,
+                   last_q_writeback_aiv=writeback['tid'] if writeback else None,
+                   last_q_writeback_raw_core=writeback['args']['raw_core_id'] if writeback else None)
         stages = (('q3_score_scan', score), ('q3_score_drain', by_lane.get((237, lane))),
                   ('owner_snapshot', scopes.get((251, request))), ('q3_wait_for_snapshot', wait),
                   ('q3_top2048', topk), ('q3_last_mte3', scopes.get((202, q3))), ('q3_worker', worker),
-                  ('join', scopes.get((252, request))), ('wqe', scopes.get((154, request))),
+                  ('last_q_writeback', writeback), ('join', scopes.get((252, request))),
+                  ('wqe', scopes.get((154, request))),
                   ('service', owner))
         for label, event in stages:
             row[f'{label}_start_us'] = elapsed(event, 'begin_tick')
@@ -379,12 +396,27 @@ def _write_last_window_q_summary(matrix, captures, rows):
         row = rows[arm]
         terminal = next((stage['duration_us'] for stage in capture.get('intervals', [])
                          if stage['stage'] == 'TERMINAL'), None)
+        arm_requests = capture.get('last_window_q_requests', ())
+        writeback = max((request for request in arm_requests if request['last_q_writeback_end_us'] is not None),
+                        key=lambda request: request['last_q_writeback_end_us'], default={})
+        completions = {
+            f'last_{stage}_end_us': max((request[f'{stage}_end_us'] for request in arm_requests
+                                       if request[f'{stage}_end_us'] is not None), default=None)
+            for stage in ('join', 'wqe', 'service')
+        }
         metrics.append(dict(batch=row['batch'], miss_percent=row['miss_percent'], arm=arm,
                             **capture['last_window_q'], marked_terminal_us=terminal,
                             marked_prefetch=capture['total_prefetch'], marked_final_get=capture['total_final_get'],
-                            unmarked_kv_ready_us=row['kv_ready_us']))
+                            unmarked_kv_ready_us=row['kv_ready_us'],
+                            last_q_writeback_request=writeback.get('request'),
+                            **{key: writeback.get(key) for key in ('last_q_writeback_end_us',
+                                                                  'last_q_writeback_query',
+                                                                  'last_q_writeback_aiv',
+                                                                  'last_q_writeback_raw_core',
+                                                                  'last_q_writeback_source')},
+                            **completions))
         requests.extend(dict(batch=row['batch'], miss_percent=row['miss_percent'], arm=arm, **request)
-                        for request in capture.get('last_window_q_requests', ()))
+                        for request in arm_requests)
     if not metrics:
         return
     report = matrix / 'last_window_q.csv'
@@ -399,7 +431,7 @@ def _write_last_window_q_summary(matrix, captures, rows):
             writer = csv.DictWriter(stream, fieldnames=list(requests[0]))
             writer.writeheader()
             writer.writerows(requests)
-        print(f'Last-window Q3 placement and handoff by request: {report}', flush=True)
+        print(f'Last-window query placement and handoff by request: {report}', flush=True)
 
 
 def collect_matrix(output, cases, comparisons, *, launch_case, directory='staged_matrix'):

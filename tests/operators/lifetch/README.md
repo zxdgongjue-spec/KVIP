@@ -296,6 +296,34 @@ times are relative to the Cold kernel start. The phase envelopes can
 overlap. Use `comparison_last_window_q3_remap_trace.json` for the aligned
 timeline. An empty timestamp means its source scope was absent.
 
+### BS8 and BS16 dynamic TopK in the last window
+
+`--last-window-q-dynamic` compares the fastest baseline, the static Q3
+remap, and dynamic Q1–Q3 dispatch in W3. BS8 keeps Fixed P4 and uses Q2+Q2
+as the baseline. BS16 keeps native P2 and uses serial Q4 as the baseline.
+Each two-request group has one dispatcher. Helpers advertise availability
+after finishing their local Score work, and the dispatcher assigns jobs
+from requests with a published snapshot. The original owner still
+computes Q0, joins the result receipts, and submits WQE. All arms use the
+same Score tiling, resident thresholds and prefetch budgets.
+
+```bash
+runner=tests/operators/lifetch/run_fixed_q4_combo_a5.sh
+bash "$runner" --last-window-q-dynamic --dry-run
+bash "$runner" --last-window-q-dynamic --warmup 2 --iterations 5
+bash "$runner" --last-window-q-dynamic --trace-only --warmup 1
+```
+
+The timing run writes `comparison.csv`. Positive `dynamic_vs_best_savings_us`
+and `dynamic_vs_remap_savings_us` indicate lower KV ready latency. The
+trace run writes `staged_matrix/bs{8,16}/miss10/last_window_q.csv` with the
+latest Q writeback, join, WQE and Service times plus dispatch and join
+scope envelopes. `last_window_q_requests.csv` also identifies the query
+and core of the last writeback and the number of observed TopK worker AIVs
+per request. Serial Q4 uses the row-level state flush for its writeback
+timestamp. These timestamps use the source clock relative to Cold start.
+Open `comparison_last_window_q_dynamic_trace.json` for the three-way trace.
+
 ### Complete staged pressure trace
 
 In the same A5 container and with the same KVAF checkout, capture just the

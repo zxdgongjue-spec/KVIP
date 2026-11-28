@@ -18,6 +18,7 @@ NATIVE_PRESSURE_ARMS = {
     'native_last_q2': 'p2_q2',
     'native_last_q1': 'p2_q1',
     'native_last_q3_remap': 'p2_q1',
+    'native_last_q_dynamic': 'p2_q1',
     'native_all_cold_q1': 'p2_q1',
     'native_all_windows_q1': 'p2_q1',
 }
@@ -29,13 +30,15 @@ FIXED_PRESSURE_VARIANTS = {
     'score_reassign': (32, False),
 }
 WINDOW_POLICIES = {'all_cold_q1': 'all_cold', 'all_windows_q1': 'all_windows',
-                   'last_q3_remap': 'last_q3_remap'}
+                   'last_q3_remap': 'last_q3_remap', 'last_q_dynamic': 'last_q_dynamic'}
 CREDIT_OFFSET = 224
 SCRATCH_OFFSET = 232
 WINDOW_POLICY_OFFSET = 240
 SCORE_REASSIGN_OFFSET = 248
 LINES = 5
 LINE_BYTES = 128
+DYNAMIC_AIVS = 64
+DYNAMIC_REQUESTS_PER_GROUP = 2
 
 
 def supports_pressure_arm(arm, mode):
@@ -70,29 +73,37 @@ def bind(state, arm, library, pressure_mode=None):
     q_policy = WINDOW_POLICIES.get(mode, 'last') if workers == 4 else 'none'
     if workers == 2:
         q_policy = 'last_pair'
-    if q_policy == 'last_q3_remap':
+    if q_policy in ('last_q3_remap', 'last_q_dynamic'):
         if shape.batch != (8 if fixed else 16) or shape.rounds != 4 or groups != 32:
-            raise ValueError('W3 Q3 remap requires BS8 Fixed P4 or BS16 native P2 with 32 MIX groups')
-        workers = 4 if fixed else 3
+            raise ValueError('W3 Q scheduling requires BS8 Fixed P4 or BS16 native P2 with 32 MIX groups')
+        if q_policy == 'last_q3_remap':
+            workers = 4 if fixed else 3
     if workers > 1:
         layout = (shape.batch, LINES, LINE_BYTES)
         policy_mode = {'last': 0, 'all_cold': 1, 'all_windows': 2,
-                       'last_pair': 3, 'last_q3_remap': 4}[q_policy]
+                       'last_pair': 3, 'last_q3_remap': 4, 'last_q_dynamic': 5}[q_policy]
         if q_policy in ('all_cold', 'all_windows'):
             epochs = shape.rounds - (q_policy == 'all_cold')
             layout = (epochs, *layout)
+        elif q_policy == 'last_q_dynamic':
+            lines = shape.batch * LINES + 2 * DYNAMIC_AIVS + shape.batch // DYNAMIC_REQUESTS_PER_GROUP
+            layout = (lines, LINE_BYTES)
         scratch = state.torch.zeros(layout, dtype=state.torch.uint8, device=state.device)
         address = scratch.data_ptr()
         if not address or address % LINE_BYTES:
             raise ValueError('Window TopK mailbox requires aligned GM lines')
         pointer = np.asarray([address], dtype='<u8').view('u1')
         forward.workspace[SCRATCH_OFFSET:SCRATCH_OFFSET + 8].copy_(state.torch.from_numpy(pointer))
+        if q_policy == 'last_q_dynamic':
+            # The view also retains the allocation backing the scheduler mailboxes.
+            scratch = scratch[:shape.batch * LINES].reshape(shape.batch, LINES, LINE_BYTES)
         forward.fixed_q4_window_scratch = scratch
         if policy_mode:
             option = np.asarray([policy_mode], dtype='<u8').view('u1')
             forward.workspace[WINDOW_POLICY_OFFSET:WINDOW_POLICY_OFFSET + 8].copy_(state.torch.from_numpy(option))
     route = dict(arm=arm, score_groups=groups, windows=shape.rounds, service_lanes=shape.serviceLanes,
-                 q_workers=workers, q_policy=q_policy, library=str(library))
+                 q_workers=None if q_policy == 'last_q_dynamic' else workers,
+                 q_policy=q_policy, library=str(library))
     if pressure_mode is not None and (
             shape.batch not in (1, 2, 4, 8, 16) or shape.rounds != (2 if shape.batch == 1 else 4)
             or not supports_pressure_arm(arm, pressure_mode)):

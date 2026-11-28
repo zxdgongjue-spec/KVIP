@@ -32,6 +32,7 @@ MISSES = (5, 10, 15, 20)
 STAGED_BATCHES = (1, 2, 4, 8, 16)
 SCORE_REASSIGN_ARMS = ('fixed_q1', 'score_reassign_q1')
 Q_GRANULARITY_BATCHES = (8, 16)
+W3_SUITES = ('last_window_q_granularity', 'last_window_q3_remap', 'last_window_q_dynamic')
 
 
 def staged_suite(suite, miss, batch, *, include_resident=True):
@@ -47,6 +48,8 @@ def staged_suite(suite, miss, batch, *, include_resident=True):
         binding = f"{'p2' if native else 'fixed'}_q{4 // workers}"
         if policy == 'last_q3_remap' and native:
             workers = 3
+        elif policy == 'last_q_dynamic':
+            workers = None
         cases.append(dict(arm=name, binding_arm=binding, pressure_mode=mode, batch=batch,
                           miss_percent=miss, windows=windows, service_lanes=max(2, batch),
                           score_groups=groups, cold_score_groups=groups if cold is None else cold,
@@ -54,20 +57,25 @@ def staged_suite(suite, miss, batch, *, include_resident=True):
                           hot_kernel='v9_li_kernel' if native else 'v9_li_fixed_hot',
                           cold_kernel='v9_li_kernel_2' if native else 'v9_li_fixed_cold'))
 
-    if suite in ('last_window_granularity', 'last_window_q3_remap'):
+    if suite in W3_SUITES:
         prefix = 'fixed' if fixed else 'native'
         serial = 'fixed_q4' if fixed else 'native_p2_q4'
-        remap = suite == 'last_window_q3_remap'
+        remap = suite != 'last_window_q_granularity'
+        dynamic = suite == 'last_window_q_dynamic'
         if not remap or not fixed:
             arm(serial, native=not fixed, mode='baseline' if fixed else 'native')
         if not remap or fixed:
             arm(f'{prefix}_last_q2', native=not fixed, policy='last_pair',
                 mode='last_q2' if fixed else 'native_last_q2')
-        arm(f'{prefix}_last_q1', native=not fixed, policy='last',
-            mode='baseline' if fixed else 'native_last_q1')
+        if not dynamic:
+            arm(f'{prefix}_last_q1', native=not fixed, policy='last',
+                mode='baseline' if fixed else 'native_last_q1')
         if remap:
             arm(f'{prefix}_last_q3_remap', native=not fixed, policy='last_q3_remap',
                 mode='last_q3_remap' if fixed else 'native_last_q3_remap')
+        if dynamic:
+            arm(f'{prefix}_last_q_dynamic', native=not fixed, policy='last_q_dynamic',
+                mode='last_q_dynamic' if fixed else 'native_last_q_dynamic')
         for case in cases:
             case.update(measure_last_window_q=True, expected_cold_score_groups_by_window=[32, 32, 32])
             if remap:
@@ -106,9 +114,7 @@ def plan(args):
     cases = []
     window_matrix = getattr(args, 'window_q_matrix', False)
     reassign = getattr(args, 'score_reassign', False)
-    granularity = getattr(args, 'last_window_q_granularity', False)
-    remap = getattr(args, 'last_window_q3_remap', False)
-    w3_suite = 'last_window_q3_remap' if remap else 'last_window_granularity' if granularity else None
+    w3_suite = next((suite for suite in W3_SUITES if getattr(args, suite, False)), None)
     misses = tuple(dict.fromkeys(args.miss_percent or ((10,) if window_matrix or reassign or w3_suite else (5, 15))))
     matrix = dict(base_commit=PRESSURE_BASE if args.pressure else BASE,
                   cases=cases, device=args.device, history=131072, resident=16384, queries=4,
@@ -137,10 +143,8 @@ def plan(args):
                 cases.extend(group)
                 comparisons[f'{batch}:{miss}'] = comparison['q1']
         matrix['window_q_comparisons'] = comparisons
-        if granularity:
-            matrix['last_window_q_granularity'] = True
-        if remap:
-            matrix['last_window_q3_remap'] = True
+        if w3_suite:
+            matrix[w3_suite] = True
         if args.trace_only:
             matrix.update(trace_only=True, iterations=1)
         return matrix
@@ -340,8 +344,8 @@ def compare_window_q_cell(arms):
     verify_cell(arms)
     by_policy = {row['q_policy']: row for row in arms.values()}
     remap = by_policy.get('last_q3_remap')
-    last = by_policy['last']
-    baseline_policy = 'last_pair' if remap and last['batch'] == 8 else 'none'
+    dynamic = by_policy.get('last_q_dynamic')
+    baseline_policy = 'last_pair' if remap and remap['batch'] == 8 else 'none'
     base = by_policy[baseline_policy]
     comparison = {key: base[key] for key in ('batch', 'miss_percent', 'windows', 'score_groups')}
     for policy, row in by_policy.items():
@@ -350,16 +354,22 @@ def compare_window_q_cell(arms):
             for metric in ('hot_us', 'threshold_us', 'cold_service_us', 'terminal_us',
                            'prefetch_per_call', 'final_get_per_call', 'total_get_per_call'):
                 comparison[f'{policy}_{metric}'] = row[metric]
-    if remap:
+    if dynamic:
+        comparison['best_baseline_arm'] = base['arm']
+        pairs = [('dynamic_vs_best', base, dynamic), ('dynamic_vs_remap', remap, dynamic),
+                 ('remap_vs_best', base, remap)]
+    elif remap:
+        last = by_policy['last']
         comparison['best_baseline_arm'] = base['arm']
         pairs = [('remap_vs_best', base, remap), ('remap_vs_last', last, remap),
                  ('last_vs_best', base, last)]
     else:
+        last = by_policy['last']
         pairs = [('last_vs_serial', base, last)]
-    if not remap and (last_pair := by_policy.get('last_pair')):
-        pairs.extend([('last_pair_vs_serial', base, last_pair), ('last_vs_last_pair', last_pair, last)])
-    if all_cold := by_policy.get('all_cold'):
-        pairs.extend([('all_cold_vs_last', last, all_cold), ('all_cold_vs_serial', base, all_cold)])
+        if last_pair := by_policy.get('last_pair'):
+            pairs.extend([('last_pair_vs_serial', base, last_pair), ('last_vs_last_pair', last_pair, last)])
+        if all_cold := by_policy.get('all_cold'):
+            pairs.extend([('all_cold_vs_last', last, all_cold), ('all_cold_vs_serial', base, all_cold)])
     for label, before, after in pairs:
         saved = before['kv_ready_us'] - after['kv_ready_us']
         comparison[f'{label}_savings_us'] = saved
@@ -512,10 +522,13 @@ def main(argv=None):
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--window-q-matrix', action='store_true',
                         help='compare serial Q4, last-window Q1, and every Cold window Q1 on BS1/2/4/8/16')
-    parser.add_argument('--last-window-q-granularity', action='store_true',
-                        help='compare serial Q4, last-window Q2+Q2 and last-window four Q1 on BS8/16 at miss 10%%')
-    parser.add_argument('--last-window-q3-remap', action='store_true',
-                        help='compare W3 Q3 remap against four Q1 and the fastest baseline on BS8/16 at miss 10%%')
+    last_window = parser.add_mutually_exclusive_group()
+    last_window.add_argument('--last-window-q-granularity', action='store_true',
+                             help='compare serial Q4, last-window Q2+Q2 and last-window four Q1 on BS8/16 at miss 10%%')
+    last_window.add_argument('--last-window-q3-remap', action='store_true',
+                             help='compare W3 Q3 remap against four Q1 and the fastest baseline on BS8/16 at miss 10%%')
+    last_window.add_argument('--last-window-q-dynamic', action='store_true',
+                             help='compare W3 dynamic Q1-Q3 against static Q3 remap and the fastest baseline on BS8/16')
     parser.add_argument('--score-reassign', action='store_true',
                         help='compare BS4 Fixed Q1 against next-window Score reassignment')
     parser.add_argument('--pressure', action='store_true',
@@ -526,16 +539,17 @@ def main(argv=None):
                         help='capture controlled Q1 and/or Cold split staged traces, or the standalone P2 baseline')
     parser.add_argument('--msprof-miss', type=int, choices=MISSES, help='override the paired trace miss rate')
     args = parser.parse_args(argv)
-    if args.last_window_q_granularity or args.last_window_q3_remap:
-        option = '--last-window-q3-remap' if args.last_window_q3_remap else '--last-window-q-granularity'
+    w3_suite = next((suite for suite in W3_SUITES if getattr(args, suite)), None)
+    if w3_suite:
+        option = '--' + w3_suite.replace('_', '-')
         if (args.window_q_matrix or args.score_reassign or args.pressure or args.staged_suite
-                or args.skip_msprof or args.msprof_miss or (args.last_window_q_granularity and args.last_window_q3_remap)):
+                or args.skip_msprof or args.msprof_miss):
             parser.error(f'{option} is a standalone timing or --trace-only comparison')
         if args.batch and not set(args.batch).issubset(Q_GRANULARITY_BATCHES):
             parser.error(f'{option} requires BS8 or BS16')
         if args.miss_percent and set(args.miss_percent) != {10}:
             parser.error(f'{option} requires miss 10%')
-    window_matrix = args.window_q_matrix or args.last_window_q_granularity or args.last_window_q3_remap
+    window_matrix = args.window_q_matrix or bool(w3_suite)
     if args.score_reassign:
         if args.window_q_matrix or args.pressure or args.staged_suite or args.skip_msprof or args.msprof_miss:
             parser.error('--score-reassign uses --miss-percent and --trace-only to select capture')
@@ -628,6 +642,11 @@ def main(argv=None):
                     print(f"  Score reassignment KV ready {cell['kv_ready_savings_percent']:+.2f}%, "
                           f"Cold + Service {cell['cold_service_savings_us']:+.2f} µs ({cell['get_match']})",
                           flush=True)
+                elif args.last_window_q_dynamic:
+                    print(f"  Dynamic vs static remap {cell['dynamic_vs_remap_savings_percent']:+.2f}% "
+                          f"({cell['dynamic_vs_remap_get_match']}), vs {cell['best_baseline_arm']} "
+                          f"{cell['dynamic_vs_best_savings_percent']:+.2f}% ({cell['dynamic_vs_best_get_match']})",
+                          flush=True)
                 elif args.last_window_q3_remap:
                     print(f"  Remap vs four Q1 {cell['remap_vs_last_savings_percent']:+.2f}% "
                           f"({cell['remap_vs_last_get_match']}), vs {cell['best_baseline_arm']} "
@@ -673,9 +692,7 @@ def main(argv=None):
                 batch, miss = map(int, cell.split(':'))
                 cell_cases = [case for case in matrix['cases']
                               if (case['batch'], case['miss_percent']) == (batch, miss)]
-                group = ('last_window_q3_remap' if args.last_window_q3_remap else
-                         'last_window_q_granularity' if args.last_window_q_granularity else 'q1')
-                collect_matrix(output, cell_cases, {group: comparison}, launch_case=launch_case,
+                collect_matrix(output, cell_cases, {w3_suite or 'q1': comparison}, launch_case=launch_case,
                                directory=f'staged_matrix/bs{batch}/miss{miss}')
         if args.score_reassign and args.trace_only:
             from fixed_q4_pressure_msprof import collect_matrix

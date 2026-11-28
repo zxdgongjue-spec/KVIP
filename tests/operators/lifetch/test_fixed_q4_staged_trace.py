@@ -177,6 +177,37 @@ def test_last_window_q3_remap_keeps_score_geometry_and_measured_baselines(capsys
         main(['--last-window-q3-remap', '--miss-percent', '5', '--dry-run'])
 
 
+def test_last_window_q_dynamic_compares_the_six_pinned_arms(capsys):
+    from fixed_q4_combo import supports_pressure_arm
+    from fixed_q4_combo_a5 import compare_window_q_cell, main
+
+    flag = '--last-window-q-dynamic'
+    main([flag, '--dry-run'])
+    timing = json.loads(capsys.readouterr().out)
+    main([flag, '--trace-only', '--dry-run'])
+    capture = json.loads(capsys.readouterr().out)
+    assert len(timing['cases']) == 6 and timing['cases'] == capture['cases']
+    assert (timing['history'], timing['resident'], timing['queries'], timing['requested_windows']) == (131072, 16384, 4, 4)
+    assert (timing['prefetch_tokens'], timing['prefetch_window_limit'], timing['prefetch_rank_start']) == (512, 128, 1024)
+    for batch, prefix, baseline in ((8, 'fixed', 'fixed_last_q2'), (16, 'native', 'native_p2_q4')):
+        cases = [case for case in timing['cases'] if case['batch'] == batch]
+        assert [case['arm'] for case in cases] == [baseline, f'{prefix}_last_q3_remap', f'{prefix}_last_q_dynamic']
+        assert all(supports_pressure_arm(case['binding_arm'], case['pressure_mode']) for case in cases)
+        assert all(case['expected_cold_score_groups_by_window'] == [32] * 3 for case in cases)
+        assert {(case['miss_percent'], case['score_groups'], case['cold_score_groups']) for case in cases} == {(10, 32, 32)}
+        assert cases[-1]['q_workers'] is None
+        metrics = dict.fromkeys(('hot_us', 'threshold_us', 'cold_service_us', 'terminal_us',
+                                'prefetch_per_call', 'final_get_per_call', 'total_get_per_call'), 1)
+        arms = {case['arm']: dict(case, kv_ready_us=time, fixture_sha256='f', library_sha256='l',
+                                 counts=[], **metrics)
+                for case, time in zip(cases, (11, 10, 8), strict=True)}
+        result = compare_window_q_cell(arms)
+        assert result['best_baseline_arm'] == baseline
+        assert (result['dynamic_vs_best_savings_us'], result['dynamic_vs_remap_savings_us']) == (3, 2)
+    with pytest.raises(SystemExit, match='2'):
+        main([flag, '--last-window-q3-remap', '--dry-run'])
+
+
 def test_last_window_requests_keep_q3_local_score_and_shared_wait():
     from fixed_q4_pressure_msprof import last_window_q_requests
 
@@ -196,6 +227,30 @@ def test_last_window_requests_keep_q3_local_score_and_shared_wait():
     assert (row['q3_score_scan_end_us'], row['q3_wait_for_query'], row['q3_wait_for_snapshot_start_us']) == (30, 1, 31)
     assert (row['q3_last_mte3_end_us'], row['q3_worker_end_us'], row['last_worker_query']) == (59, 60, 2)
     assert (row['last_worker_end_us'], row['join_end_us'], row['wqe_end_us'], row['service_end_us']) == (64, 65, 89.5, 90)
+    assert (row['last_q_writeback_source'], row['last_q_writeback_query'], row['last_q_writeback_end_us']) == (
+        'per_query_mte3', 3, 59)
+
+
+def test_last_window_requests_distinguish_dynamic_waits_and_serial_writeback():
+    from fixed_q4_pressure_msprof import last_window_q_requests
+
+    def event(phase, detail, lane, begin, end, epoch=3):
+        return dict(ph='X', tid=lane, args=dict(kernel_id=22, phase_id=phase, detail=detail,
+                    iteration=epoch, begin_tick=begin, end_tick=end, raw_core_id=lane + 20))
+
+    trace = dict(metadata={'counter_mhz': 2}, traceEvents=[
+        event(1, 0, 0, 100, 360, epoch=0), event(150, 0, 8, 120, 300), event(150, 1, 9, 120, 340),
+        event(253, 3, 0, 180, 220), event(155, 3, 0, 182, 215), event(202, 3, 0, 214, 218),
+        event(254, 3, 0, 178, 179), event(254, 5, 0, 222, 224),
+        event(253, 2, 4, 187, 228), event(202, 2, 4, 225, 227),
+        event(155, 7, 9, 234, 255), event(202, 7, 9, 250, 254), event(244, 1, 9, 256, 260),
+    ])
+    dynamic, serial = last_window_q_requests(trace, 2, 3)
+    assert dynamic['q3_wait_for_snapshot_start_us'] == 39
+    assert (dynamic['last_q_writeback_query'], dynamic['last_q_writeback_aiv'],
+            dynamic['last_q_writeback_end_us'], dynamic['query_worker_aivs']) == (2, 4, 63.5, 2)
+    assert (serial['last_q_writeback_source'], serial['last_q_writeback_query'], serial['last_q_writeback_end_us']) == (
+        'serial_row_flush', None, 80)
 
 
 def test_last_window_scope_summary_covers_only_w3_and_preserves_absent_scopes():
@@ -286,13 +341,15 @@ def test_score_reassign_verifies_owner_groups_in_the_following_window():
 @pytest.mark.parametrize(('policy', 'epochs', 'batch'), [
     ('none', (), 4), ('last', (3,), 4), ('last_pair', (3,), 4), ('all_cold', (1, 2, 3), 4),
     ('all_windows', (0, 1, 2, 3), 4), ('last_q3_remap', (3,), 8), ('last_q3_remap', (3,), 16),
+    ('last_q_dynamic', (3,), 8), ('last_q_dynamic', (3,), 16),
 ])
 def test_window_q_coverage_rejects_missing_or_wrong_epoch(policy, epochs, batch):
     events = []
     remap = policy == 'last_q3_remap'
+    dynamic = policy == 'last_q_dynamic'
 
     def service_owner(window, row):
-        if not remap:
+        if not (remap or dynamic):
             return row * 4
         rank = window * (batch // 2) + row // 2
         return 2 * (2 * (rank % batch) + rank // batch) + row % 2
@@ -320,13 +377,25 @@ def test_window_q_coverage_rejects_missing_or_wrong_epoch(policy, epochs, batch)
             add(22, 150, lane=service_owner(window, row), epoch=window, detail=row)
         if window:
             for phase in (21, 22, 180, 192, 218):
-                add(22, phase, epoch=window)
+                if dynamic and phase == 21:
+                    for lane in range(64, 96):
+                        add(22, phase, lane=lane, epoch=window)
+                else:
+                    add(22, phase, epoch=window)
     for window in epochs:
+        if dynamic:
+            for group in range(batch // 2):
+                dispatcher = service_owner(0, group * 2) + (32 if batch == 8 else 0)
+                add(22, 255, lane=dispatcher, epoch=window, detail=group)
         for row in range(batch):
             owner = service_owner(window, row)
             add(22, 251, lane=owner, epoch=window, detail=row)
             add(22, 252, lane=owner, epoch=window, detail=row)
-            if remap:
+            if dynamic:
+                q1 = service_owner(1, row ^ 1)
+                q3 = service_owner(2, row) + (32 if batch == 8 else 0)
+                worker_lanes = (owner, q1, q1, q3)
+            elif remap:
                 q1, q2 = service_owner(0, row), service_owner(1, row)
                 worker_lanes = (owner, q1, q2, q1 + (32 if batch == 8 else 0))
             elif policy == 'last_pair':
@@ -338,6 +407,8 @@ def test_window_q_coverage_rejects_missing_or_wrong_epoch(policy, epochs, batch)
                 helper_queries = (1, 2)
             for query, lane in enumerate(worker_lanes):
                 add(22, 253, lane=lane, epoch=window, detail=row * 4 + query)
+                if dynamic:
+                    add(22, 202, lane=lane, epoch=window, detail=row * 4 + query)
                 if query in helper_queries:
                     add(22, 254, lane=lane, epoch=window, detail=row * 4 + query)
     options = dict(batch=batch, windows=4, service_lanes=batch, hot_groups=32, cold_groups=32,
@@ -348,7 +419,21 @@ def test_window_q_coverage_rejects_missing_or_wrong_epoch(policy, epochs, batch)
                            if not (event['kernel'] == 23 and event['phase'] == 160 and event['detail'] == 15)]
     with pytest.raises(ValueError, match='must cover each Terminal query exactly once'):
         verify(incomplete_terminal, q_policy=policy, **options)
-    if epochs:
+    if dynamic:
+        dispatcher = service_owner(0, 0) + (32 if batch == 8 else 0)
+        wrong = [dict(event, lane=dispatcher) if event['phase'] in (253, 254) and event['detail'] == 1
+                 else event for event in events]
+        with pytest.raises(ValueError, match='outside its helper group'):
+            verify(wrong, q_policy=policy, **options)
+        wrong = [dict(event, lane=service_owner(1, 2)) if event['phase'] in (253, 254) and event['detail'] == 1
+                 else event for event in events]
+        with pytest.raises(ValueError, match='outside its helper group'):
+            verify(wrong, q_policy=policy, **options)
+        with pytest.raises(ValueError, match='changed the WQE submission owner'):
+            verify(events + [dict(kernel=22, phase=154, lane=dispatcher, iteration=3, detail=0)],
+                   q_policy=policy, **options)
+        events.pop()
+    elif epochs:
         wrong = [dict(event, lane=0) if event['phase'] == 253 else event for event in events]
         with pytest.raises(ValueError, match='requires [234] distinct AIVs'):
             verify(wrong, q_policy=policy, **options)

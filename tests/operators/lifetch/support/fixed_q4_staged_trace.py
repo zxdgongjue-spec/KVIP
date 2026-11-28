@@ -68,7 +68,8 @@ PHASES = {1: 'Kernel body',
  251: 'Window TopK snapshot',
  252: 'Join window TopK workers',
  253: 'Window TopK worker',
- 254: 'Wait for window TopK snapshot'}
+ 254: 'Wait for window TopK snapshot',
+ 255: 'Dispatch W3 TopK jobs within a request pair'}
 PIPE_SCOPES = {180: ('AIC', 'WAIT', 'Wait for AIV credit'),
  181: ('AIC', 'MTE2', 'K GM to L1 with ready wait'),
  182: ('AIC', 'MTE2', 'Q GM to L1 with ready wait'),
@@ -192,6 +193,35 @@ def verify_score_reassignment(cold, windows, cold_groups, service_lanes=4):
             raise ValueError(f'W{epoch} Score lanes disagree with previous-window Service owners')
 
 
+def verify_dynamic_q_workers(cold, lanes, batch, epoch, fixed_score):
+    """Check actual dispatch and work ownership for every two-request group."""
+    owners = {lanes[150][epoch, row] for row in range(batch)}
+    offset = 4 * batch if fixed_score else 0
+    dispatchers = {group: lanes[150][0, group * 2] + offset for group in range(batch // 2)}
+    expected = Counter((epoch, group, lane) for group, lane in dispatchers.items())
+    observed = Counter((event['iteration'], event['detail'], event['lane'])
+                       for event in cold if event['phase'] == 255)
+    if observed != expected or len(set(dispatchers.values())) != len(dispatchers):
+        raise ValueError('W3 dynamic TopK dispatcher mapping differs from the request pairs')
+    writes = {(event['detail'], event['lane']) for event in cold
+              if event['phase'] == 202 and event['iteration'] == epoch}
+    excluded = owners | set(dispatchers.values())
+    for group in dispatchers:
+        rows = range(group * 2, group * 2 + 2)
+        workers = {lanes[150][previous, row] for previous in range(3) for row in rows}
+        if offset:
+            workers |= {lane + offset for lane in workers}
+        workers -= excluded
+        for row in rows:
+            for query in range(4):
+                detail = row * 4 + query
+                lane = lanes[253][epoch, detail]
+                if query and lane not in workers:
+                    raise ValueError(f'W3 dynamic TopK B{row} Q{query} ran outside its helper group')
+                if (detail, lane) not in writes:
+                    raise ValueError(f'W3 dynamic TopK B{row} Q{query} has no local writeback trace')
+
+
 def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, prefetch, final_get,
            fixed_score=True, q_policy='last', score_reassign=False):
     # Required scopes cover business phases independently of optional branches.
@@ -205,11 +235,14 @@ def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, pr
     }
     last_only = (windows - 1,)
     q_epochs = {'none': (), 'last': last_only, 'last_pair': last_only, 'last_q3_remap': last_only,
+                'last_q_dynamic': last_only,
                 'all_cold': range(1, windows), 'all_windows': range(windows)}[q_policy]
     if fixed_score:
         required[22].add(218)
     if q_epochs:
         required[22].update({251, 252, 253, 254})
+    if q_policy == 'last_q_dynamic':
+        required[22].update({202, 255})
     if prefetch:
         required[22].update({153, 154, 204, 205, 223})
         required[23].add(168)
@@ -256,9 +289,10 @@ def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, pr
     query_ids = range(batch * 4)
     paired = q_policy == 'last_pair'
     remap = q_policy == 'last_q3_remap'
-    if remap and (batch not in (8, 16) or fixed_score != (batch == 8) or
-                  windows != 4 or service_lanes != batch or (hot_groups, cold_groups) != (32, 32)):
-        raise ValueError('Unexpected W3 Q3 remap geometry')
+    dynamic = q_policy == 'last_q_dynamic'
+    if (remap or dynamic) and (batch not in (8, 16) or fixed_score != (batch == 8) or
+                               windows != 4 or service_lanes != batch or (hot_groups, cold_groups) != (32, 32)):
+        raise ValueError(f'Unexpected W3 {q_policy} geometry')
     if paired:
         helpers = (2,)
     elif remap and not fixed_score:
@@ -277,7 +311,8 @@ def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, pr
     for epoch in q_epochs:
         workers = {lanes[253][epoch, query] for query in query_ids}
         workers_per_request = 2 if paired else len(helpers) + 1
-        if len(workers) != batch * workers_per_request or any(lane >= cold_groups * 2 for lane in workers):
+        if ((not dynamic and len(workers) != batch * workers_per_request)
+                or any(lane >= cold_groups * 2 for lane in workers)):
             raise ValueError(f'W{epoch} {q_policy} requires {workers_per_request} distinct AIVs per request')
         for row in range(batch):
             owner = lanes[150][epoch, row]
@@ -296,11 +331,15 @@ def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, pr
                 query = row * 4 + q
                 if lanes[254][epoch, query] != lanes[253][epoch, query]:
                     raise ValueError(f'W{epoch} query {query} wait and work must use the same helper')
-    if remap:
+    if dynamic:
+        if any(groups != set(range(cold_groups)) for groups in cold_aic_score_groups(cold, windows)):
+            raise ValueError('W3 dynamic TopK changed the Cold Score groups')
+        verify_dynamic_q_workers(cold, lanes, batch, windows - 1, fixed_score)
+    if remap or dynamic:
         for event in cold:
             if event['phase'] == 154 and event['iteration'] == windows - 1:
-                if event['lane'] != lanes[150][windows - 1, event['detail']]:
-                    raise ValueError('W3 Q3 remap changed the WQE submission owner')
+                if event['lane'] != lanes[150].get((windows - 1, event['detail'])):
+                    raise ValueError(f'W3 {q_policy} changed the WQE submission owner')
 
 
 def render(events, counter_mhz, kernels=KERNELS):
@@ -345,6 +384,8 @@ def render(events, counter_mhz, kernels=KERNELS):
             details.update(request_row=event['detail'] // 4, query=event['detail'] % 4)
         if phase in (251, 252):
             details['request_row'] = event['detail']
+        if phase == 255:
+            details['request_group'] = event['detail']
         if phase in range(180, 194) or phase == 218:
             packed = event['detail']
             details.update(request_row=packed >> 24, query_start=(packed >> 20) & 15)
