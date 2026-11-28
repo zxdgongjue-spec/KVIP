@@ -38,7 +38,11 @@ public:
     __aicore__ inline void InitParams(const ConstInfo &constInfo);
     __aicore__ inline void AllocEventID();
     __aicore__ inline void FreeEventID();
-    __aicore__ inline void ComputeMm1(const QLICommon::RunInfo &runInfo);
+    __aicore__ inline void ComputeMm1(const QLICommon::RunInfo &runInfo
+#if KVIP_FIXED_SCORE_SHARDS
+                                      , __gm__ uint64_t* trace = nullptr
+#endif
+    );
 
     static constexpr uint64_t KEY_BUF_NUM = 3;
     static constexpr uint64_t QUERY_BUF_NUM = 2;
@@ -154,10 +158,27 @@ QLIMatmul<QLIT>::InitMm1GlobalTensor(const GlobalTensor<int32_t> &blkTableGm, co
 }
 
 template <typename QLIT>
-__aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &runInfo)
+__aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &runInfo
+#if KVIP_FIXED_SCORE_SHARDS
+                                                 , __gm__ uint64_t* trace
+#endif
+)
 {
+#if KVIP_FIXED_SCORE_SHARDS
+    uint64_t waitBegin = trace ? GetSystemCycle() : 0;
+#endif
     CrossCoreWaitFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_FIX>(QLICommon::ConstInfo::CROSS_VC_EVENT + runInfo.loop % 2);
     CrossCoreWaitFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_FIX>(QLICommon::ConstInfo::CROSS_VC_EVENT + runInfo.loop % 2 + QLICommon::ConstInfo::AIV0_AIV1_OFFSET);
+#if KVIP_FIXED_SCORE_SHARDS
+    if (trace) {
+        // FIX credit markers are asynchronous with scalar execution. Drain
+        // the pipe before stamping the end in a diagnostic replay only.
+        PipeBarrier<PIPE_ALL>();
+        uint64_t waitEnd = GetSystemCycle();
+        trace[0] = waitBegin;
+        trace[1] = waitEnd;
+    }
+#endif
     uint64_t s2GmBaseOffset = runInfo.s2Idx * constInfo_.s2BaseSize;
     uint64_t s1gProcessSize = runInfo.actMBaseSize;
     uint64_t s2ProcessSize = runInfo.actualSingleProcessSInnerSize;

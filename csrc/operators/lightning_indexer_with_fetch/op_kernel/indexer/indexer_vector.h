@@ -64,11 +64,11 @@ public:
     GM_ADDR windowQ1_ = nullptr;
     bool windowQ2_ = false;
 
-    __aicore__ inline void HelpWindowQ1(uint32_t row, uint32_t query, uint32_t half) {
+    __aicore__ inline void HelpWindowQ1(uint32_t row, uint32_t query, uint32_t half, uint32_t epoch) {
         fixed_window_q1::Wait(windowQ1_, row, 0);
         const uint32_t end = query + (windowQ2_ ? 2 : 1);
         for (uint32_t q = query; q < end; ++q) {
-            RunWindowQ1(row, q, half, runtimeShape_.rounds - 1);
+            RunWindowQ1(row, q, half, epoch);
             PublishWindowQuery(row, q);
         }
     }
@@ -85,7 +85,7 @@ public:
         const uint32_t query = helper % fixed_window_q1::kQueryCount + 1;
         if (row < runtimeShape_.batch && query < fixed_window_q1::kQueryCount) {
             PipeBarrier<PIPE_ALL>();
-            HelpWindowQ1(row, query, half);
+            HelpWindowQ1(row, query, half, runtimeShape_.rounds - 1);
         }
 #else
         // Each earlier Service owner finishes all Score and its own epoch
@@ -98,13 +98,32 @@ public:
         const uint32_t lane = (rank % runtimeShape_.serviceAics) * 2 + blockId_ % 2;
         PipeBarrier<PIPE_ALL>();
         for (uint32_t row = lane; row < runtimeShape_.batch; row += runtimeShape_.serviceLanes) {
-            HelpWindowQ1(row, query, half);
+            HelpWindowQ1(row, query, half, runtimeShape_.rounds - 1);
         }
 #endif
     }
 #endif
 #if KVIP_FIXED_SCORE_SHARDS
     bool fixedHelper_ = false;
+    GM_ADDR earlyQ1_ = nullptr;
+    uint32_t earlyEpoch_ = 0;
+
+    __aicore__ inline void RunDedicatedEarlyWindow(
+        GM_ADDR early, uint32_t row, uint32_t query, uint32_t epoch, uint32_t half) {
+        // This worker has no matmul credits to issue or drain.
+        AllocEventID();
+        windowQ1_ = early;
+        if (query == 0) {
+            fixed_early_q1::WaitTrigger(early, runtimeShape_.batch, row);
+            AdvanceWindow<true>(epoch, half, row);
+            PostWindow<true>(epoch, half, row);
+            fixed_early_q1::Commit(early, runtimeShape_.batch, row);
+        } else {
+            HelpWindowQ1(row, query, half, epoch);
+        }
+        FreeEventID();
+    }
+
     __aicore__ inline void PublishFixedHalf(uint32_t row, uint32_t lane, uint32_t half, uint32_t end) {
         auto values = scoreOutLocal_.template ReinterpretCast<uint32_t>();
         Duplicate(values, end, 16);
@@ -174,6 +193,16 @@ __aicore__ inline uint32_t TerminalQueryRuntime(uint32_t query, uint32_t scanHis
 
 #endif
     __aicore__ inline void RotateFetch(uint32_t epoch, uint32_t sequenceHalfWindow = 0) {
+#if KVIP_FIXED_SCORE_SHARDS
+        if (earlyQ1_ && epoch == earlyEpoch_) {
+            const uint32_t row = rotating::ServiceLane(runtimeShape_.batch, runtimeShape_.splitQ,
+                runtimeShape_.serviceAics, blockId_ / 2, blockId_ % 2);
+            if (row < runtimeShape_.batch) {
+                fixed_early_q1::ReleaseTrigger(earlyQ1_, runtimeShape_.batch, row);
+                return;
+            }
+        }
+#endif
 #if !V9_UBMEM
 #if KVIP_LARGE_BATCH_LI
         if (epoch == 0) {
@@ -200,9 +229,24 @@ __aicore__ inline uint32_t TerminalQueryRuntime(uint32_t query, uint32_t scanHis
 #endif
         PostWindow(epoch, sequenceHalfWindow);
     }
-    __aicore__ inline void PostWindow(uint32_t epoch, uint32_t sequenceHalfWindow) {
+    template<bool Dedicated = false>
+    __aicore__ inline void PostWindow(uint32_t epoch, uint32_t sequenceHalfWindow, uint32_t row = 0) {
         // Join this producer's hit publication. Other producers remain free.
         PipeBarrier<PIPE_ALL>();
+#if KVIP_FIXED_SCORE_SHARDS
+        if constexpr (Dedicated) {
+            const bool trace = streamingWorkspace_ &&
+                (reinterpret_cast<__gm__ pipeline_ab::Args*>(streamingWorkspace_)->prefetchCount & 0x80000000U);
+            const auto& s = runtimeShape_;
+            if (trace) rotating::FastService<true, true>(s.batch, s.history, s.resident, s.rounds, s.serviceLanes,
+                s.tokenBytes, s.postThreads, s.postBank, s.batchedRows, s.scanTokens, rotationContext_,
+                epoch, blockId_ / 2, row, topkSharedTmpLocal_, mrgValueLocal_, indicesOutLocal_, sequenceHalfWindow);
+            else rotating::FastService<false, true>(s.batch, s.history, s.resident, s.rounds, s.serviceLanes,
+                s.tokenBytes, s.postThreads, s.postBank, s.batchedRows, s.scanTokens, rotationContext_,
+                epoch, blockId_ / 2, row, topkSharedTmpLocal_, mrgValueLocal_, indicesOutLocal_, sequenceHalfWindow);
+            return;
+        }
+#endif
 #if defined(V9_UBMEM) && V9_UBMEM
         rotating::Service(rotationContext_, epoch, blockId_ / 2, blockId_ % 2,
 #else

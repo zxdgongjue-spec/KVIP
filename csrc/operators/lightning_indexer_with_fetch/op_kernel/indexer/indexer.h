@@ -91,6 +91,7 @@ public:
 #if KVIP_FIXED_SCORE_SHARDS
     __gm__ uint32_t* fixedReady_ = nullptr;
     __gm__ uint32_t* fixedColdReceipts_ = nullptr;
+    __gm__ uint64_t* fixedScoreTrace_ = nullptr;
 #endif
     bool sequenceTopKOnly_ = false;
 #if !V9_UBMEM
@@ -157,7 +158,11 @@ protected:
     __aicore__ inline void ProcessMain();
     __aicore__ inline void ScanSequenceHalf(uint32_t begin, uint32_t end, uint32_t shard,
 #if !V9_UBMEM
-                                           uint32_t& loop, uint32_t& scaleLoop, bool last, bool newQuery = false);
+                                           uint32_t& loop, uint32_t& scaleLoop, bool last, bool newQuery = false
+#if KVIP_FIXED_SCORE_SHARDS && defined(__CCE_AICORE__)
+                                           , __gm__ uint64_t* trace = nullptr
+#endif
+    );
     __aicore__ inline bool ScoreRecent(uint32_t& loop, uint32_t qScaleLoop,
                                       uint32_t shard = 0, uint32_t shards = 1, bool reuseRetained = false);
     __aicore__ inline void FinishBaseBlock(const QLICommon::RunInfo& runInfo);
@@ -693,7 +698,11 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessInvalid()
 template <typename QLIT>
 __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
 #if !V9_UBMEM
-    uint32_t begin, uint32_t end, uint32_t shard, uint32_t& loop, uint32_t& scaleLoop, bool last, bool newQuery)
+    uint32_t begin, uint32_t end, uint32_t shard, uint32_t& loop, uint32_t& scaleLoop, bool last, bool newQuery
+#if KVIP_FIXED_SCORE_SHARDS && defined(__CCE_AICORE__)
+    , __gm__ uint64_t* trace
+#endif
+)
 #else
     uint32_t begin, uint32_t end, uint32_t shard, uint32_t& loop, uint32_t& scaleLoop, bool last)
 #endif
@@ -723,7 +732,11 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
         info.reuseQuery = newQuery && tile == begin;
 #endif
         if ASCEND_IS_AIC {
+#if KVIP_FIXED_SCORE_SHARDS && defined(__CCE_AICORE__)
+            matmulService.ComputeMm1(info, tile == begin ? trace : nullptr);
+#else
             matmulService.ComputeMm1(info);
+#endif
         } else {
 #if KVIP_LARGE_BATCH_LI
             vectorService.ProcessVec1(info, 0, false, shard == 2);
@@ -732,6 +745,14 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
 #endif
         }
     }
+#if KVIP_FIXED_SCORE_SHARDS && defined(__CCE_AICORE__)
+    if ASCEND_IS_AIC {
+        if (trace && begin < end) {
+            PipeBarrier<PIPE_ALL>();
+            trace[2] = GetSystemCycle();
+        }
+    }
+#endif
 #if !V9_UBMEM
 }
 
@@ -912,7 +933,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
                 const bool lastScore = epoch + 1 == runtimeShape_.rounds ||
                     (epoch + 2 == runtimeShape_.rounds &&
                      part < fixed_score_reassign::FirstPart(retireOwner, ownerEpoch, epoch + 1));
-                ScanSequenceHalf(slice.begin, slice.end, shard, loop, scaleLoop, lastScore);
+                auto trace = fixedScoreTrace_ ? fixedScoreTrace_ + (aiCoreIdx * 4 + epoch) * 16 : nullptr;
+                ScanSequenceHalf(slice.begin, slice.end, shard, loop, scaleLoop, lastScore, false, trace);
                 if ASCEND_IS_AIV {
                     // Each original half has multiple disjoint producers. Make
                     // its contiguous end visible only after this lane of each

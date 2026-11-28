@@ -3,6 +3,7 @@
 #include "context.h"
 #include "fixed_score_groups.h"
 #include "../op_kernel/indexer/score_reassign.h"
+#include "../op_kernel/indexer/early_window_q1.h"
 extern "C" uint32_t kvip_prepare_shape(rotating::RuntimeShape* shape) { return rotating::PrepareShape(shape); }
 extern "C" uint32_t aclrtlaunch_v9_init_kernel(uint32_t,void*,void*,uint32_t,void*,
     uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
@@ -126,6 +127,8 @@ extern "C" uint32_t kvip_streaming_flag_count(){return pipeline_ab::kFlagCount;}
 extern "C" uint32_t aclrtlaunch_v9_parallel_terminal(uint32_t,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_li_fixed_hot(uint32_t,void*,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_li_fixed_cold(uint32_t,void*,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_li_fixed_early_q1_hot(uint32_t,void*,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_li_fixed_early_q1_cold(uint32_t,void*,void*,void*,uint32_t);
 extern "C" uint32_t aclrtlaunch_v9_li_fixed_reassign_hot(uint32_t,void*,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_li_fixed_reassign_cold(uint32_t,void*,void*,void*);
 extern "C" uint32_t kvip_fixed_q4_reassign_cold_groups(const rotating::RuntimeShape* shape) {
@@ -209,6 +212,20 @@ extern "C" uint32_t kvip_fixed_q4_window_q1_reassign_forward(void* bindings, voi
     uint32_t result = aclrtlaunch_v9_li_fixed_reassign_hot(fixed_score::LaunchGroups(*shape), stream, bindings, terminal);
     if (!result) result = aclrtlaunch_v9_li_kernel_1(shape->liCores, stream, bindings);
     if (!result) result = aclrtlaunch_v9_li_fixed_reassign_cold(coldGroups, stream, bindings, terminal);
+    if (!result) result = aclrtlaunch_v9_parallel_terminal(shape->batch * 4, stream, terminal);
+    return result;
+}
+extern "C" uint32_t kvip_fixed_q4_early_q1_supported(const rotating::RuntimeShape* shape, uint32_t epoch) {
+    return shape && fixed_early_q1::Supported(*shape, epoch) && kvip_fixed_q4_window_q1_supported(shape);
+}
+extern "C" uint32_t kvip_fixed_q4_early_q1_forward(void* bindings, void* terminal, void* stream,
+    const rotating::RuntimeShape* shape, uint32_t epoch) {
+    if (!bindings || !terminal || !stream || !kvip_fixed_q4_early_q1_supported(shape, epoch)) return 100000;
+    const uint32_t score = fixed_score::LaunchGroups(*shape);
+    uint32_t result = aclrtlaunch_v9_li_fixed_early_q1_hot(score, stream, bindings, terminal);
+    if (!result) result = aclrtlaunch_v9_li_kernel_1(shape->liCores, stream, bindings);
+    if (!result) result = aclrtlaunch_v9_li_fixed_early_q1_cold(
+        score + fixed_early_q1::ServiceGroups(*shape), stream, bindings, terminal, epoch);
     if (!result) result = aclrtlaunch_v9_parallel_terminal(shape->batch * 4, stream, terminal);
     return result;
 }

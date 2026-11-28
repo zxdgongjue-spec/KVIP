@@ -706,9 +706,10 @@ __aicore__ inline void AdvanceParallelLastWindow(uint32_t lane, uint32_t half, u
     incrementalCandidates_ = candidates;
 }
 #endif
-__aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
+template<bool Dedicated = false>
+__aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half,uint32_t row=0) {
     auto ctx=reinterpret_cast<__gm__ rotating::Context*>(rotationContext_);
-    uint32_t lane=rotating::ServiceLane(runtimeShape_.batch,runtimeShape_.splitQ,
+    uint32_t lane=Dedicated ? row : rotating::ServiceLane(runtimeShape_.batch,runtimeShape_.splitQ,
         runtimeShape_.serviceAics,blockId_/2,blockId_%2);
     // The predecessor wait is part of the optional window service and can
     // delay the producer. Capture it separately from incremental computation.
@@ -753,7 +754,7 @@ __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
             incrementalMetadata_.SetValue(i*16+4,uint64_t(incrementalOld_.GetValue(i*32))|(uint64_t(incrementalOld_.GetValue(i*32+16))<<32));
     }
 #if KVIP_WINDOW_Q1
-    if (windowQ1_ && half && epoch + 1 == runtimeShape_.rounds && lane < runtimeShape_.batch) {
+    if (windowQ1_ && half && (Dedicated || epoch + 1 == runtimeShape_.rounds) && lane < runtimeShape_.batch) {
         AdvanceParallelLastWindow(lane, half, epoch, requests0, requests1);
     } else
 #endif
@@ -798,7 +799,7 @@ __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
     exportWindowCold_=false;
     // The producer's progress lookup table shares the TopK score buffer.
     // Rebuild it before LI resumes; otherwise score bytes become fake progress.
-    PrepareRotationProgress();
+    if constexpr (!Dedicated) PrepareRotationProgress();
     if(trace) {
         auto event=reinterpret_cast<__gm__ rotating::Event*>(ctx->events)+epoch*runtimeShape_.serviceLanes+lane;
         auto stamp=reinterpret_cast<__gm__ uint64_t*>(event->pad);

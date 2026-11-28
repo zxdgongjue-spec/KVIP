@@ -16,6 +16,7 @@ struct QLITilingData {
 };
 #if KVIP_FIXED_SCORE_SHARDS
 #include "score_reassign.h"
+#include "early_window_q1.h"
 #endif
 #include "indexer.h"
 namespace {
@@ -30,10 +31,11 @@ __aicore__ inline bool HasUniformLengths(const rotating::RuntimeShape& shape, GM
     return true;
 }
 
-template <SequenceLiPhase Phase, bool Reassign = false>
+template <SequenceLiPhase Phase, bool Reassign = false, bool EarlyQ1 = false>
 __aicore__ inline void RunLi(GM_ADDR bindings
 #if KVIP_FIXED_SCORE_SHARDS
-                             , GM_ADDR ready, GM_ADDR coldReceipts
+                             , GM_ADDR ready, GM_ADDR coldReceipts, GM_ADDR scoreTrace,
+                             GM_ADDR early, uint32_t earlyEpoch
 #endif
 #if KVIP_WINDOW_Q1
                              , GM_ADDR windowQ1 = nullptr, bool windowQ2 = false
@@ -51,6 +53,14 @@ __aicore__ inline void RunLi(GM_ADDR bindings
     uint32_t physical = GetBlockIdx();
     if ASCEND_IS_AIV { physical /= 2; }
     if (!splitSequence && physical >= shape.liCores) return;
+    uint32_t scoreGroups = 0;
+    if constexpr (EarlyQ1 && Phase == SequenceLiPhase::Cold) {
+        if (!early) return;
+        scoreGroups = fixed_score::LaunchGroups(shape);
+        if ASCEND_IS_AIC {
+            if (physical >= scoreGroups) return;
+        }
+    }
 #endif
     TPipe pipe;
     using Type=QLIType<fp8_e4m3fn_t,fp8_e4m3fn_t,int32_t,true,LI_LAYOUT::BSND,LI_LAYOUT::PA_BSND,
@@ -60,6 +70,7 @@ __aicore__ inline void RunLi(GM_ADDR bindings
 #if KVIP_FIXED_SCORE_SHARDS
     op.fixedReady_ = reinterpret_cast<__gm__ uint32_t*>(ready);
     op.fixedColdReceipts_ = reinterpret_cast<__gm__ uint32_t*>(coldReceipts);
+    op.fixedScoreTrace_ = reinterpret_cast<__gm__ uint64_t*>(scoreTrace);
     op.vectorService.fixedHelper_ = splitSequence && physical >= shape.liCores;
 #endif
 #if !V9_UBMEM
@@ -78,6 +89,19 @@ __aicore__ inline void RunLi(GM_ADDR bindings
 #if KVIP_WINDOW_Q1
         op.vectorService.windowQ1_ = splitSequence ? windowQ1 : nullptr;
         op.vectorService.windowQ2_ = windowQ2;
+#if KVIP_FIXED_SCORE_SHARDS
+        if constexpr (EarlyQ1 && Phase == SequenceLiPhase::Cold) {
+            if (physical >= scoreGroups) {
+                const uint32_t worker = GetBlockIdx() - 2 * scoreGroups;
+                op.vectorService.RunDedicatedEarlyWindow(early, worker / 4, worker % 4, earlyEpoch,
+                    rotating::SequenceHalfWindow(shape, shape.history));
+                pipe.Destroy();
+                return;
+            }
+            op.vectorService.earlyQ1_ = early;
+            op.vectorService.earlyEpoch_ = earlyEpoch;
+        }
+#endif
 #endif
     }
     if constexpr (Phase == SequenceLiPhase::Hot) {
