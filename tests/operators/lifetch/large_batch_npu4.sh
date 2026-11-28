@@ -216,8 +216,14 @@ helpers="$host_tools/tests/operators/lifetch"
 source "$helpers/support/peer_node_prepare.sh"
 trace_paths=()
 if (( portable_four_ranks )); then
+    imported_inputs="$work/b12-replay-inputs"
     for group in "${groups[@]}"; do
-        if ! trace_paths[$group]=$(
+        if [[ -s $imported_inputs/bundle.json ]]; then
+            [[ -d $imported_inputs/g$group ]] ||
+                { echo "IMPORTED_INPUT_INCOMPLETE G$group path=$imported_inputs" >&3; exit 1; }
+            trace_paths[$group]="$imported_inputs/g$group"
+            echo "IMPORTED_INPUT G$group path=${trace_paths[$group]}" >&3
+        elif ! trace_paths[$group]=$(
             PYTHON="$PEER_REPLAY_PYTHON" bash "$helpers/peer_g2_input.sh" "$work" "$group"
         ); then
             if [[ -n ${PEER_TRACE_SOURCE_HOST:-} ]]; then
@@ -227,7 +233,7 @@ if (( portable_four_ranks )); then
                         bash "$helpers/peer_g2_input.sh" "$work" "$group"
                 ) || { echo "INPUT_TRANSFER_FAILED G$group" >&3; exit 1; }
             else
-                echo "INPUT_MISSING_OR_INVALID G$group; set PEER_SUITE_ROOT to the local five-capture collection or prepare it under $work/peer-inputs." >&3
+                echo "INPUT_MISSING_OR_INVALID G$group; import the B24 five-input package or set PEER_SUITE_ROOT to the local capture collection." >&3
                 exit 1
             fi
         fi
