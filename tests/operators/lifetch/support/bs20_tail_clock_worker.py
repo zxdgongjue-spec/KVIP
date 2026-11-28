@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""One instrumented BS20 G4/G7 donor-phase-2 call with the archived four-window GET journal."""
+"""Capture ten guarded BS20 G4 or G7 calls inside one diagnostic graph."""
 import argparse
 import hashlib
 import importlib.util
@@ -10,6 +10,8 @@ import subprocess
 import sys
 
 import numpy as np
+
+from bs20_tail_graph import CALLS, ORIGIN, WARMUPS, check_state_order, replay
 
 
 def cell_path(root, group):
@@ -35,7 +37,10 @@ def fingerprints(records):
 def archive_check(guarded, fixed, arm, window_hash):
     direct = guarded.get("bs20_direct_control", {})
     if (guarded.get("bs20_arm") != arm or guarded.get("bs20_guarded") is not True
-            or guarded.get("correctness") != "PASS" or guarded.get("calls") != 10
+            or guarded.get("correctness") != "PASS" or guarded.get("calls") != CALLS
+            or guarded.get("full_KV_Index_checked_calls") != CALLS
+            or len(guarded.get("bs20_measured", [])) != CALLS
+            or guarded.get("graph_protocol", {}).get("calls_per_graph") != CALLS
             or not direct.get("ordered_prefetch_match")
             or fixed.get("bs20_arm") != "fixed" or fixed.get("bs20_guarded") is not False
             or fixed.get("correctness") != "PASS" or fixed.get("calls") != 10
@@ -63,9 +68,10 @@ def run(a):
     import torch
     import torch_npu
     import execution as ex
-    from bs20_roster_replay import DUTY_WORDS, check_owners, committed, preflight, reference, sha
+    from bs20_roster_replay import DUTY_WORDS, check_owners, preflight, reference, sha
     from four_rank_accept_worker import device_journal
-    from four_rank_controlled import clear_evidence, evidence, list_digest
+    from four_rank_controlled import evidence, list_digest
+    from fixed_q4_packed_worker import FrozenPackedRound
     from large_batch_input import donor_rows, input_digest, load
     from large_batch_pair import (captured_score_oracle, check_scores, read_selected, replay_configuration)
     from large_batch_placement import field, same_card
@@ -120,70 +126,72 @@ def run(a):
     if any(identity.get(k) != v for k, v in wanted.items()):
         raise ValueError("Archive identity mismatch: " + ", ".join(k for k,v in wanted.items() if identity.get(k) != v))
     preflight(a, identity, inputs, pages)
-    oracle = captured_score_oracle(inputs)[0]
+    oracle = captured_score_oracle(inputs)
     cfg = replay_configuration(a, "four-ranks")
-    cfg.warmup, cfg.iterations = 0, 1
-    proof = {}
+    cfg.warmup, cfg.iterations = WARMUPS, CALLS
+    proof = []
 
     def benchmark(torch_mod, states, sequence, config, directory, *, fused):
-        if not fused or len(states) != 1:
-            raise ValueError("Expected exactly one diagnostic state")
-        state = states[0]
-        phase = guarded["bs20_measured"][0]["phase"]
-        if (state.large_window_launch.source_fingerprint != guarded["cold_build_fingerprint"]
-                or state.large_window_launch.bs20_arm != arm or state.bs20_phase != phase
-                or not hasattr(state, "bs20_reference")):
-            raise ValueError("Real compiled LI arm, duty phase or ordered control differs from archive")
-        state.reset()
-        state.bs20_buffer[DUTY_WORDS:].zero_()
-        clear_evidence(state)
-        torch_mod.npu.current_stream(state.device).synchronize()
-        try:
-            tail = probe.collect(state, a.output, a.timed, group=a.group)
-        except BaseException as error:
-            ex.NativeFetchSession.quarantine("terminal_clock_completion_uncertain", error)
-            raise
-        stamp = np.asarray(tail["separate_terminal_query_stamps"], dtype=np.int64)
-        if stamp.shape != (20,4,32):
-            raise ValueError("Incomplete diagnostic query stamps")
-        # The probe uses a wider mailbox than the timed kernel. Journal offsets are
-        # read from terminal.times by the archived canonical GET verifier.
-        state.forward.terminal.times.copy_(torch_mod.from_numpy(stamp).to(state.device))
-        selected, traffic = read_selected(state, inputs, True)
-        check_scores(inputs, selected, oracle)
-        state.validate(inputs)
-        journal = device_journal(state, inputs, pages, traffic)
-        committed(state, inputs, traffic, trace=(journal, stamp[:, :, 22]))
-        observed, status = state.frozen_binding[2], state.frozen_binding[4]
-        direct = evidence(original, journal, np.asarray(traffic["row_window_prefetch"]),
-                          observed.cpu().numpy(), status[:, :, 0].cpu().numpy())
-        actual_hash = list_digest(journal, "w")
-        if not direct["ordered_prefetch_match"] or actual_hash != window_hash:
-            atomic_json(a.output/"failed-four-window-guard.json", direct)
-            raise ValueError("Actual pre-control membership, emitted GET source/order or destination differs")
-        events = np.asarray(tail["separate_window_event_u64"], dtype="<u8")
-        check_owners(events, state.bs20_duties)
-        proof.update(tail=tail, traffic=traffic, direct_guard=direct,
-                     final_q_fingerprints=fingerprints(journal),
-                     window_journal_sha256=dict(actual=actual_hash, archived=window_hash))
+        if not fused:
+            raise ValueError("Expected one fused workload graph")
+        receipts = guarded["bs20_measured"]
+        check_state_order(states, [r["phase"] for r in receipts], guarded["cold_build_fingerprint"], arm)
+        frozen = FrozenPackedRound(states, inputs, oracle, True)
+
+        def reset(state):
+            frozen.reset(state)
+            state.bs20_buffer[DUTY_WORDS:].zero_()
+            state.rotating.rank_progress.zero_()
+
+        mhz = replay(torch_mod, states, reset, probe, a.timed, ex.NativeFetchSession.quarantine)
+        for ordinal, (state, archived) in enumerate(zip(states, receipts, strict=True)):
+            tail = probe.read_bound_probe(state, mhz, group=a.group, verbose=False)
+            stamp = np.asarray(tail["separate_terminal_query_stamps"], dtype=np.int64)
+            if stamp.shape != (20, 4, 32):
+                raise ValueError(f"State {ordinal}: incomplete diagnostic stamps")
+            # The probe uses a second array after the timed terminal ABI. Restore
+            # diagnostic offsets to the archived reader's normal timing tensor.
+            state.forward.terminal.times.copy_(torch_mod.from_numpy(stamp).to(state.device))
+            selected, traffic = read_selected(state, inputs, True)
+            check_scores(inputs, selected, oracle[ordinal])
+            state.validate(inputs)
+            journal = device_journal(state, inputs, pages, traffic)
+            observed, status = state.frozen_binding[2], state.frozen_binding[4]
+            direct = evidence(original, journal, np.asarray(traffic["row_window_prefetch"]),
+                              observed.cpu().numpy(), status[:, :, 0].cpu().numpy())
+            wanted = archived["ordered"]
+            if (not wanted["ordered_prefetch_match"] or not direct["ordered_prefetch_match"]
+                    or direct["actual_window_sha256"] != wanted["actual_window_sha256"]
+                    or direct["actual_window_sha256"] != window_hash
+                    or direct["actual_final_sources_sha256"] != wanted["actual_final_sources_sha256"]):
+                atomic_json(a.output / f"failed-guard-{ordinal}.json", direct)
+                raise ValueError(f"State {ordinal}: four-window journal or ordered final sources changed")
+            events = np.asarray(tail["separate_window_event_u64"], dtype="<u8")
+            check_owners(events, state.bs20_duties)
+            proof.append(dict(ordinal=ordinal, phase=state.bs20_phase, tail=tail, traffic=traffic,
+                              direct_guard=direct, final_q_fingerprints=fingerprints(journal),
+                              archived_final_destination_match=direct["actual_final_destinations_sha256"]
+                              == wanted["actual_final_destinations_sha256"]))
         return dict(correctness="PASS", failures=[])
 
     result = ex.run_path(cfg, a.output/"path", seq, pages, fused=True, measure=benchmark, large_window_policy="four-ranks")
-    if result["correctness"] != "PASS" or result["failures"] or result["runtime_workers"] != 32 or not proof:
+    if result["correctness"] != "PASS" or result["failures"] or result["runtime_workers"] != 32 or len(proof) != CALLS:
         raise ValueError("Original eager validation or private diagnostic failed")
     controller = Path(__file__).resolve().parents[4]
     controller_commit = subprocess.check_output(["git", "-C", controller, "rev-parse", "HEAD"], text=True).strip()
     atomic_json(a.output/"tail-diagnostic.json", dict(input_archive=str(source), identity=identity, bs20_arm=arm,
                 controller_commit=controller_commit,
-                cold_build_fingerprint=guarded["cold_build_fingerprint"], diagnostics_origin="one_independent_eager_call",
-                preparatory_eager_calls=1, measured_calls=0, diagnostic_calls=1, correctness="PASS", **proof))
+                cold_build_fingerprint=guarded["cold_build_fingerprint"], diagnostics_origin=ORIGIN,
+                pre_capture_eager_calls=CALLS, warmup_graph_submissions=WARMUPS, captured_workload_graphs=1,
+                diagnostic_graph_submissions=1, measured_calls=0, diagnostic_calls=CALLS,
+                correctness="PASS", calls=proof))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("timed","guarded","fixed"):
         parser.add_argument(key, type=lambda s: Path(s).resolve())
-    parser.add_argument("group", type=int, choices=(4,7))
+    parser.add_argument("group", type=int, choices=(4, 7))
     for key in ("trace","kvaf_root"):
         parser.add_argument(key, type=lambda s: Path(s).resolve())
     parser.add_argument("kvaf_server")

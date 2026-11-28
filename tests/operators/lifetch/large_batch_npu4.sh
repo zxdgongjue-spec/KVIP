@@ -172,7 +172,7 @@ fi
 native=$(git -C "$root" rev-parse HEAD)
 resuming=0
 if [[ -n $tail_pair ]]; then
-    [[ ${tail_pair%/*} == "$(cd "$area" && pwd -P)" && ${tail_pair##*/} == bs20-tail-pair-* &&
+    [[ ${tail_pair%/*} == "$(cd "$area" && pwd -P)" && ${tail_pair##*/} == bs20-tail-packed-* &&
        ! -L $tail_pair && -z ${PEER_PACKED_RESUME:-} && -z $follow_ref && -z $audit_mode &&
        -z $diag_source && $local_windows == 0 && $four_ranks == 1 &&
        ( $peer_physical_npu == 0 || $peer_physical_npu == 7 ) ]] ||
@@ -341,7 +341,7 @@ if (( !resuming )); then
     printf '%s\n' "$sdk_rev" > "$out/kvaf.txt"
 fi
 if [[ -n $tail_pair ]]; then
-    echo "CONFIG physical_NPU=$peer_physical_npu BS20 groups=4,7 timed_calls=0 diagnostic_calls_per_cell=1 baseline_runs=0" >&3
+    echo "CONFIG physical_NPU=$peer_physical_npu BS20 groups=4,7 timed_calls=0 diagnostic_graphs_per_arm=1 calls_per_graph=10 diagnostic_warmup_graphs=4 baseline_runs=0" >&3
 elif [[ $local_windows == 1 ]]; then
     echo "LOCAL_WINDOW_CLOCKS physical_NPU=4 measured_calls=0 diagnostic_calls=1 per_shape=1 baseline_runs=0" >&3
 elif [[ -n $audit_mode ]]; then

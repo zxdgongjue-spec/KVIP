@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Capture missing CQ clocks for the two guarded BS20 arms on the original card.
+# Capture G4 and G7 BS20 CQ clocks across ten independent states on the archived physical card.
 set -eo pipefail
 case ${1:-}:$# in
     B20:1)
@@ -75,7 +75,7 @@ unset PEER_LOCAL_WINDOW_CLOCKS PEER_FOUR_WINDOW_CARRY PEER_BS32_LI BS32_STREAM_A
 unset BS20_ROSTER_ARM BS20_ROSTER_FIXED_ROOT BS20_ROSTER_PLACEMENT_ROOT BS20_SCORE_HELPERS BS20_SCORE_DONOR_PHASE
 unset BS20_ROSTER_PHASE BS20_RESUMED_NATIVE
 
-pair_root="$area/bs20-tail-pair-$site-$controller_rev"
+pair_root="$area/bs20-tail-packed-$site-$controller_rev"
 source "$here/support/bs20_tail_pair_loop.sh"
 if [[ ! -L $pair_root ]] &&
     bs20_tail_pair_complete "$pair_root/g4/fixed" && bs20_tail_pair_complete "$pair_root/g4/rolling" &&

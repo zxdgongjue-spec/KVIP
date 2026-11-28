@@ -169,38 +169,44 @@ def decode(stamps, detail, mhz, window_events=None):
                 prefetch_by_row=decode_prefetch(stamps, detail, mhz, window_events))
 
 
-def collect(state, directory, repo, *, group=None):
+def attach_probe(state, repo, library=None):
     import torch
-    from large_batch_pair import check_ordered_index
     launch = state.large_window_launch
     _, normal, sdk_build, soc, policy = state.large_window_build_args
     require(policy == "four-ranks" and not launch.trace_only, "Expected original timed LI")
-    lib = build_probe(repo, normal, sdk_build, soc)
+    lib = library if library is not None else build_probe(repo, normal, sdk_build, soc)
     tail = ctypes.cast(lib.kvip_test_terminal_clocks, ctypes.c_void_p)
     hot = ctypes.cast(state.rotating.library.aclrtlaunch_v9_li_large_hot, ctypes.c_void_p)
     fwd, terminal = state.forward, state.forward.terminal
     words = torch.zeros((2, state.batch, 4, 32), dtype=torch.int64, device=state.device)
     pointer = torch.tensor(list(struct.pack("<Q", words.data_ptr())), dtype=torch.uint8, device=state.device)
-    mhz = fwd.calibrate_counter_mhz()
-    stream = torch.npu.current_stream(state.device)
     saved = fwd.terminal_function
     old_pointer = terminal.workspace[32:40].clone()
     require(int.from_bytes(bytes(old_pointer.cpu().tolist()), "little") == terminal.times.data_ptr(),
             "Unexpected terminal timing pointer")
     # These tensor handles stay live until the isolated diagnostic worker exits, including a quarantine path.
-    state._terminal_probe = (words, lib, pointer, old_pointer)
+    state._terminal_probe = (words, lib, pointer, old_pointer, saved)
     fwd.events_src.fill_(-1)
     fwd.events_dst.fill_(-1)
     terminal.workspace[32:40].copy_(pointer)
     fwd.terminal_function = lambda a,b,s,shape: launch(a,b,s,shape,hot,tail)
     fwd.set_diagnostics(True)
-    stream.synchronize()
-    fwd()
-    stream.synchronize()
+    return lib
+
+
+def restore_probe(state):
+    _, _, _, old_pointer, saved = state._terminal_probe
+    fwd = state.forward
     fwd.terminal_function = saved
-    terminal.workspace[32:40].copy_(old_pointer)
+    fwd.terminal.workspace[32:40].copy_(old_pointer)
     fwd.set_diagnostics(False)
-    stream.synchronize()
+
+
+def read_bound_probe(state, mhz, *, group=None, verbose=True):
+    from large_batch_pair import check_ordered_index
+
+    words = state._terminal_probe[0]
+    fwd = state.forward
     stamps, detail = words.cpu().tolist()
     window_events = state.rotating.events.cpu().numpy().view("<u8").tolist()
     report = decode(stamps, detail, mhz, window_events)
@@ -215,21 +221,35 @@ def collect(state, directory, repo, *, group=None):
         dict(tokens=tokens[i, first:end].tolist(), hot_slots=slots[i, first:end].tolist())
         for i, (first, end) in enumerate(zip(window_ends, journal_ends))
     ]
-    r, q = report["last_row"], report["last_q"]
-    label = f"G{group} BS{state.batch}" if group is not None else f"BS{state.batch}"
-    print(f"LAST_TEAM {label} row={r} Q={q} diagnostic_span_us={report['terminal_span_us']:.2f}")
-    useful = [x for x in report["qs"] if x["batches"]]
-    latest = max(useful, key=lambda x:x["batches"][-1]["drain_end"]) if useful else None
-    for entry in report["qs"]:
-        if entry["row"] != r and entry is not latest:
-            continue
-        spans = entry["batches"]
-        drains = "/".join(f"{(c['drain_end']-c['drain_begin'])/mhz:.2f}" for c in spans) or "-"
-        posts = "/".join(f"{(c['post_end']-report['origin'])/mhz:.2f}" for c in spans) or "-"
-        after = entry["last_final_cq_to_exit_us"]
-        print(f"BATCH_CLOCK {label} row={entry['row']} Q={entry['query']} final={entry['own']} "
-              f"post_end_from_first_entry_us={posts} Index_join_us={entry['phases_us']['Index_join']:.2f} "
-              f"drain_duration_us={drains} last_final_CQ_to_exit_us={after if after is None else round(after,2)}")
+    if verbose:
+        r, q = report["last_row"], report["last_q"]
+        label = f"G{group} BS{state.batch}" if group is not None else f"BS{state.batch}"
+        print(f"LAST_TEAM {label} row={r} Q={q} diagnostic_span_us={report['terminal_span_us']:.2f}")
+        useful = [x for x in report["qs"] if x["batches"]]
+        latest = max(useful, key=lambda x:x["batches"][-1]["drain_end"]) if useful else None
+        for entry in report["qs"]:
+            if entry["row"] != r and entry is not latest:
+                continue
+            spans = entry["batches"]
+            drains = "/".join(f"{(c['drain_end']-c['drain_begin'])/mhz:.2f}" for c in spans) or "-"
+            posts = "/".join(f"{(c['post_end']-report['origin'])/mhz:.2f}" for c in spans) or "-"
+            after = entry["last_final_cq_to_exit_us"]
+            print(f"BATCH_CLOCK {label} row={entry['row']} Q={entry['query']} final={entry['own']} "
+                  f"post_end_from_first_entry_us={posts} Index_join_us={entry['phases_us']['Index_join']:.2f} "
+                  f"drain_duration_us={drains} last_final_CQ_to_exit_us={after if after is None else round(after,2)}")
     return dict(clock_mhz=mhz, separate_terminal_query_stamps=stamps, prefix_clock_words=detail,
                 separate_window_event_u64=window_events,
                 decoded=report, final_index_assignments_by_row=final_assignments, ordered_Index_rows=state.batch)
+
+
+def collect(state, directory, repo, *, group=None):
+    # Keep the single-eager diagnostic entry point used by existing replays.
+    mhz = state.forward.calibrate_counter_mhz()
+    stream = state.torch.npu.current_stream(state.device)
+    attach_probe(state, repo)
+    stream.synchronize()
+    state.forward()
+    stream.synchronize()
+    restore_probe(state)
+    stream.synchronize()
+    return read_bound_probe(state, mhz, group=group)
