@@ -20,7 +20,7 @@ case "$mode" in
     packed_input=(--synthetic)
     packed_name=synthetic
     ;;
-  packed-q1-pair|packed-large-q1-pair|packed-large-q-policy)
+  packed-q1-pair|packed-large-q1-pair|packed-large-q-policy|packed-q1-switch)
     trial=--window-q1-pair
     packed_name=window-q1
     case "$mode" in
@@ -31,6 +31,10 @@ case "$mode" in
       packed-large-q-policy)
         trial=--large-window-q-policy
         packed_name=large-q-policy
+        ;;
+      packed-q1-switch)
+        trial=--window-q1-switch
+        packed_name=q1-switch
         ;;
     esac
     if [[ "${1:-}" == --dry-run ]]; then
@@ -46,6 +50,7 @@ case "$mode" in
       '  run_fixed_q4_a5_12.sh packed-q1-pair [runner options]' \
       '  run_fixed_q4_a5_12.sh packed-large-q1-pair [runner options]' \
       '  run_fixed_q4_a5_12.sh packed-large-q-policy [runner options]' \
+      '  run_fixed_q4_a5_12.sh packed-q1-switch [runner options]' \
       '  run_fixed_q4_a5_12.sh q1-w2 MR35_CHECKOUT MAIN_CHECKOUT' \
       '  run_fixed_q4_a5_12.sh --dry-run'
     if [[ "$mode" == --help || "$mode" == -h ]]; then exit 0; fi

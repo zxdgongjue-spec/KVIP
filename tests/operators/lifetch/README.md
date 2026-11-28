@@ -156,6 +156,17 @@ bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-q1-pair \
 
 在模式名后加 `--dry-run` 查看计划。大 batch 对照固定 BS20/24/28/32、Q4、W4、目标 miss 10% 和正常预取。固定宽度 Q1/Q2/Q4 表示每 AIV 分别处理 1/2/4 个 Q。AUTO 估计各 Q 的新增待扫 tile 数，在 64 AIV 内选择单波分工。每请求由一个 owner 汇合、去重并提交 WQE。正式脚本记录实际 kernel、检查逐 Q 完成回执和分工，把整图、阶段和 Get 对账写入 `RESULT_ROOT/summary.csv` 与 `packed_summary.json`。可选 `--keep-trace` 保留原始 profiler 文件。
 
+### 12 号机六档 Q1 开关
+
+```bash
+bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-q1-switch --dry-run
+bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-q1-switch
+```
+
+只跑原生 BS1、2、4、8、16、32。每档先在同一张卡生成串行 Top2048 oracle，再用同一融合二进制正反序计量 Q1 开关，合计六个 oracle 和 24 个计时图。十调用、四次预热，使用同一套 Q4、H131072/R16384、目标 miss 10%、seed 43 和原预取预算。BS1 的有效窗数为 2，其余为 4。
+
+BS32 关闭时走原生窗口，开启时强制 MR41 固定四路 Q1，含独立末窗和两波调度的端到端影响。两条路线按实际回执校验。每完成一档即保存统计。`RESULT_ROOT/summary.csv` 和 `packed_summary.json` 报告阶段、延迟及逐请求 Get 计数。
+
 ## 12 号机 Q1/W2 加倍复测
 
 用两个独立的干净检出目录。MR35 W2 实测版本为 `a9f4fe3b`，主仓基线为 `df8ad259`。

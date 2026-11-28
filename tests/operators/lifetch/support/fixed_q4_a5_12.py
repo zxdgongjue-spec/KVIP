@@ -32,6 +32,8 @@ KVAF_REVISION = "813f1750a50b7e6c92d5f5397f2fbc05befef6da"
 GROUP, COHORT = 2, 0
 BLOCKS = (("serial", "fused"), ("fused", "serial"))
 Q1_BLOCKS = (("off", "on"), ("on", "off"))
+Q1_SWITCH_BATCHES = (*Q1_BATCHES, 32)
+Q1_SWITCH_STAGES = tuple(dict.fromkeys((*Q1_STAGES, *LARGE_WINDOW_STAGES)))
 LARGE_Q1_BASE = "4e4ffd5f6ad7232d6e90a83f76dc2c627d51657f"
 LARGE_Q_POLICY_BASE = "c21add5543e32045c8e22da4e58e50f7b9e48f87"
 LARGE_Q1_BLOCKS = (tuple(LARGE_WINDOW_MODES), tuple(reversed(LARGE_WINDOW_MODES)))
@@ -56,12 +58,15 @@ def large_policy_comparisons(modes):
 
 def plan(
     synthetic=False, window_q1_pair=False, large_window_q1_pair=False, q_policies=None, *,
-    revision=None, batch_filter=None,
+    revision=None, batch_filter=None, window_q1_switch=False,
 ):
     large = large_window_q1_pair or q_policies is not None
-    supported = NATIVE_LARGE_BATCHES if large else FIXED_BATCHES
+    if window_q1_switch:
+        supported, blocks = Q1_SWITCH_BATCHES, Q1_BLOCKS
+    else:
+        supported = NATIVE_LARGE_BATCHES if large else FIXED_BATCHES
+        blocks = LARGE_Q1_BLOCKS if large_window_q1_pair else BLOCKS
     batches = tuple(batch for batch in supported if batch_filter is None or batch in batch_filter)
-    blocks = LARGE_Q1_BLOCKS if large_window_q1_pair else BLOCKS
     if q_policies is not None:
         modes = large_policy_modes(q_policies)
         blocks = (tuple(modes), tuple(reversed(modes)))
@@ -81,6 +86,12 @@ def plan(
     )
     if synthetic:
         data["synthetic_fixture_config"] = SYNTHETIC_FIXTURE
+    if window_q1_switch:
+        data["window_q1_switch"] = dict(
+            small_batches=[batch for batch in batches if batch in Q1_BATCHES],
+            native_batches=[batch for batch in batches if batch == 32],
+            native_modes=large_policy_modes(("q1",)),
+        )
     if window_q1_pair:
         enabled = [batch for batch in batches if batch in Q1_BATCHES]
         q1_graphs = len(enabled) * sum(map(len, Q1_BLOCKS))
@@ -151,6 +162,8 @@ def wait_for_service(process, log, port):
 
 def run_arm(args, directory, batch, arm, source_options, group, node, cpus, *,
             oracle=None, adapter=None, window_q1=False, large_window_queries_per_worker=None):
+    small_trial = args.window_q1_pair or (args.window_q1_switch and batch in Q1_BATCHES)
+    large_trial = args.large_window_q1_pair or args.large_window_q_policy or (args.window_q1_switch and batch == 32)
     directory.mkdir(parents=True)
     port = free_tcp_port()
     cpu_log = directory / "cpu.log"
@@ -174,8 +187,7 @@ def run_arm(args, directory, batch, arm, source_options, group, node, cpus, *,
     if args.keep_trace:
         worker.append("--keep-trace")
     worker.append("--q1-study")
-    if ((args.window_q1_pair or args.large_window_q1_pair or args.large_window_q_policy)
-            and arm == "fused" and not window_q1 and large_window_queries_per_worker is None):
+    if (small_trial or large_trial) and arm == "fused" and not window_q1 and large_window_queries_per_worker is None:
         worker.append("--native-window")
     if window_q1:
         worker.append("--window-q1")
@@ -183,8 +195,8 @@ def run_arm(args, directory, batch, arm, source_options, group, node, cpus, *,
         worker += ["--large-window-queries-per-worker", str(large_window_queries_per_worker)]
 
     label = "synthetic" if group == SYNTHETIC_GROUP else f"G{group}"
-    switch = f" window_q1={int(window_q1)}" if args.window_q1_pair and arm == "fused" else ""
-    if (args.large_window_q1_pair or args.large_window_q_policy) and arm == "fused":
+    switch = f" window_q1={int(window_q1)}" if small_trial and arm == "fused" else ""
+    if large_trial and arm == "fused":
         switch = f" window_route={directory.name}"
     print(f"CASE_BEGIN {label} BS{batch} cohort={COHORT} arm={arm}{switch} output={directory}", flush=True)
     with ExitStack() as stack:
@@ -206,8 +218,15 @@ def run_arm(args, directory, batch, arm, source_options, group, node, cpus, *,
         )
         worker_log = directory / "worker.log"
         job = launch(worker, worker_log)
-        if job.wait(timeout=args.timeout_seconds):
-            raise RuntimeError(f"{label} BS{batch} {arm} worker failed; see {worker_log}")
+        exit_code = job.wait(timeout=args.timeout_seconds)
+        if exit_code:
+            with worker_log.open("rb") as log:
+                log.seek(0, os.SEEK_END)
+                log.seek(max(0, log.tell() - 8192))
+                tail = log.read().decode(errors="replace").splitlines()[-30:]
+            if tail:
+                print("\n".join(tail), file=sys.stderr, flush=True)
+            raise RuntimeError(f"{label} BS{batch} {arm}{switch} worker failed (exit {exit_code}); see {worker_log}")
         if monitor.wait(timeout=10):
             raise RuntimeError(f"{label} BS{batch} {arm} placement probe failed; see {monitor_log}")
         actual_node, actual_adapter = placement(thp)
@@ -366,6 +385,52 @@ def write_large_q1_summary(out, rows, metadata):
             writer.writerow(values)
 
 
+def q1_switch_cell(args, out, cell, batch, oracle, source_options, group, node, cpus, adapter):
+    inputs = (args, out, cell, batch, oracle, source_options, group, node, cpus, adapter)
+    if batch in Q1_BATCHES:
+        result = q1_cell(*inputs)
+        routes = dict(off="native", on="fixed_window_q1")
+    else:
+        pair = large_q1_cell(*inputs, policy_modes=large_policy_modes(("q1",)))
+        routes = dict(off="native", on="deferred_q1")
+        result = dict(
+            **pair["comparisons"]["deferred_q1_vs_native"],
+            mean_us={arm: pair["mean_us"][route] for arm, route in routes.items()},
+            traffic_mean={arm: pair["traffic_mean"][route] for arm, route in routes.items()},
+            window_q_rows_by_width_mean=pair["window_q_rows_by_width_mean"]["deferred_q1"],
+            observations=pair["observations"],
+        )
+    return dict(batch=batch, group=group, cohort=COHORT, route=routes, **result)
+
+
+def write_q1_switch_summary(out, rows, metadata):
+    completed_graphs = len(rows) * sum(map(len, Q1_BLOCKS))
+    atomic_json(out / "packed_summary.json", {
+        **metadata, "complete": completed_graphs == metadata["measured_graphs"],
+        "completed_graphs": completed_graphs, "cells": rows,
+    })
+    keys = ("batch", "group", "cohort", "graph_gain_pct", "changed_request_records", "changed_total_records")
+    arms = ("off", "on")
+    fields = [
+        "input_kind", *keys, *[f"{arm}_route" for arm in arms],
+        *[f"{arm}_{stage}_us" for arm in arms for stage in Q1_SWITCH_STAGES],
+        *[f"{arm}_{count}_requests" for arm in arms for count in ("prefetch", "final", "total")],
+        *[f"on_mean_rows_q{width}" for width in (1, 2, 4)],
+    ]
+    with (out / "summary.csv").open("w", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=fields)
+        writer.writeheader()
+        for row in rows:
+            values = {"input_kind": metadata["input_kind"], **{key: row[key] for key in keys}}
+            for arm in arms:
+                values[f"{arm}_route"] = row["route"][arm]
+                values.update({f"{arm}_{stage}_us": time for stage, time in row["mean_us"][arm].items()})
+                values.update({f"{arm}_{kind}_requests": count for kind, count in row["traffic_mean"][arm].items()})
+            values.update({f"on_mean_rows_q{width}": count
+                           for width, count in row.get("window_q_rows_by_width_mean", {}).items()})
+            writer.writerow(values)
+
+
 def write_summary(out, rows, metadata):
     q1_study = "window_q1_pair" in metadata
     q1_completed = sum(row.get("window_q1", {}).get("status") == "completed" for row in rows)
@@ -439,7 +504,7 @@ def run(args):
 
     metadata = {
         **plan(args.synthetic, args.window_q1_pair, args.large_window_q1_pair, q_policies,
-               revision=revision, batch_filter=args.batch),
+               revision=revision, batch_filter=args.batch, window_q1_switch=args.window_q1_switch),
         "test_revision": revision, "kvaf_revision": kvaf_revision,
         "physical_npu": args.physical_npu, "device": args.device, "cpu_numa": node,
     }
@@ -462,6 +527,17 @@ def run(args):
         source_options = ["--trace", str(trace), "--prepared", str(prepared)]
     cells = {batch: group_root / f"bs{batch}/cohort{COHORT}" for batch in metadata["batch_sizes"]}
     adapter = args.cpu_ub_device
+    if args.window_q1_switch:
+        rows = []
+        for batch, cell in cells.items():
+            oracle = cell / "oracle" / "serial"
+            adapter = run_arm(args, oracle, batch, "serial", source_options, group, node, cpus, adapter=adapter)
+            metadata["cpu_ub_device"] = adapter
+            rows.append(q1_switch_cell(args, out, cell, batch, oracle, source_options, group, node, cpus, adapter))
+            write_q1_switch_summary(out, rows, metadata)
+        print(f"PACKED_COMPLETE cells={len(rows)} SUMMARY={out / 'packed_summary.json'}", flush=True)
+        return
+
     for batch, cell in cells.items():
         oracle = cell / "oracle" / "serial"
         adapter = run_arm(args, oracle, batch, "serial", source_options, group, node, cpus, adapter=adapter)
@@ -521,6 +597,8 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--window-q1-pair", action="store_true",
                        help="Add same-binary fused off/on AB/BA for supported final-window Q1 shapes")
+    modes.add_argument("--window-q1-switch", action="store_true",
+                       help="Compare Q1 off/on on BS1, 2, 4, 8, 16 and native BS32")
     modes.add_argument("--large-window-q1-pair", action="store_true",
                        help="Compare native and deferred two-Q / one-Q last windows on BS20, 24, 28, 32")
     modes.add_argument("--large-window-q-policy", action="store_true",
@@ -530,6 +608,10 @@ def main():
     args = parser.parse_args()
     if args.window_q1_pair and not args.synthetic:
         parser.error("--window-q1-pair requires --synthetic")
+    if args.window_q1_switch and not args.synthetic:
+        parser.error("--window-q1-switch requires --synthetic")
+    if args.window_q1_switch and args.batch is not None and any(batch not in Q1_SWITCH_BATCHES for batch in args.batch):
+        parser.error("--window-q1-switch supports batch 1, 2, 4, 8, 16 or 32")
     if args.large_window_q1_pair and not args.synthetic:
         parser.error("--large-window-q1-pair requires --synthetic")
     if args.large_window_q_policy and not args.synthetic:
@@ -544,7 +626,7 @@ def main():
     if args.dry_run:
         revision = subprocess.check_output(["git", "-C", REPO, "rev-parse", "HEAD"], text=True).strip()
         data = plan(args.synthetic, args.window_q1_pair, args.large_window_q1_pair, args.q_policy,
-                    revision=revision, batch_filter=args.batch)
+                    revision=revision, batch_filter=args.batch, window_q1_switch=args.window_q1_switch)
         print(json.dumps(data, indent=2))
         return
     if args.trace is None and not args.synthetic:

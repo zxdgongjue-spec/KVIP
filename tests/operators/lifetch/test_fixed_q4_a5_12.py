@@ -55,7 +55,8 @@ def test_synthetic_prepares_once_and_uses_fresh_oracles(tmp_path, monkeypatch, b
     out = tmp_path / "out"
     args = SimpleNamespace(kvaf_root=kvaf, cpu_numa=None, cpu_ub_device=None, device=2, physical_npu=2,
                            synthetic=True, trace=None, output=out, window_q1_pair=False,
-                           large_window_q1_pair=False, large_window_q_policy=False, batch=batches)
+                           window_q1_switch=False, large_window_q1_pair=False,
+                           large_window_q_policy=False, batch=batches)
 
     def git_output(command, **_kwargs):
         if command[3] == "status":
@@ -164,3 +165,94 @@ def test_one_cohort_summary_reuses_pair_evidence(tmp_path):
     with (tmp_path / "summary.csv").open(newline="") as handle:
         data = list(csv.DictReader(handle))[0]
     assert data["fused_graph_us"] == "85" and data["input_kind"] == "real"
+
+
+def test_window_q1_switch_dry_run_and_batch_filter():
+    script = Path(__file__).resolve().parent / "support/fixed_q4_a5_12.py"
+    command = [sys.executable, "-B", script, "--synthetic", "--window-q1-switch", "--dry-run"]
+    data = json.loads(subprocess.check_output(command, text=True))
+    assert data["batch_sizes"] == [1, 2, 4, 8, 16, 32]
+    assert data["oracles"] == 6 and data["measured_graphs"] == 24
+    assert data["blocks"] == [["off", "on"], ["on", "off"]]
+    assert data["window_q1_switch"]["native_modes"] == {"native": None, "deferred_q1": 1}
+    selected = json.loads(subprocess.check_output([*command, "--batch", "32", "--batch", "2"], text=True))
+    assert selected["batch_sizes"] == [2, 32] and selected["measured_graphs"] == 8
+    invalid = subprocess.run([*command, "--batch", "24"], capture_output=True, text=True)
+    assert invalid.returncode == 2 and "supports batch 1, 2, 4, 8, 16 or 32" in invalid.stderr
+
+
+def test_window_q1_switch_uses_current_oracle_and_matched_routes(tmp_path, monkeypatch):
+    kvaf = tmp_path / "kvaf"
+    cpu = kvaf / "build-cpu/runtime/kvaf_cpu_service"
+    cpu.parent.mkdir(parents=True)
+    cpu.touch()
+    cpu.chmod(0o700)
+    out = tmp_path / "out"
+    args = SimpleNamespace(kvaf_root=kvaf, cpu_numa=None, cpu_ub_device=None, device=2, physical_npu=2,
+                           synthetic=True, trace=None, output=out, window_q1_pair=False, window_q1_switch=True,
+                           large_window_q1_pair=False, large_window_q_policy=False, batch=None)
+
+    def git_output(command, **_kwargs):
+        if command[3] == "status":
+            return ""
+        return runner.KVAF_REVISION if command[2] == kvaf else runner.Q1_BASE
+
+    monkeypatch.setattr(runner.subprocess, "check_output", git_output)
+    monkeypatch.setattr(runner, "verify_q1_production", lambda *_args: None)
+    monkeypatch.setattr(runner.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(runner, "cpu_affinity", lambda _node: ("0", "0"))
+    monkeypatch.setattr(runner, "prepare_compact_fixture", lambda *_args, **_kwargs: {})
+    calls = []
+
+    def arm(_args, directory, batch, route, source_options, group, node, cpus, *, oracle=None, adapter=None,
+            window_q1=False, large_window_queries_per_worker=None):
+        assert source_options == ["--synthetic-fixture", str(out / "fixture")]
+        assert group == 0 and (node, cpus) == ("0", "0")
+        assert adapter == ("adapter" if calls else None)
+        calls.append((batch, route, directory, oracle, window_q1, large_window_queries_per_worker))
+        return "adapter"
+
+    def result(batch, enabled, stages):
+        prefetch = 3 if enabled else 2
+        return dict(mean_us={stage: 90 if enabled else 100 for stage in stages}, traffic=[
+            dict(prefetch_by_request=[prefetch] * batch, final_by_request=[5 - prefetch] * batch,
+                 prefetch=prefetch * batch, final=(5 - prefetch) * batch,
+                 window_q_rows_by_width={"1": batch, "2": 0, "4": 0})
+            for _ in range(runner.CALLS)
+        ])
+
+    def pair(_directory, _group, batch, _cohort, _root):
+        return dict(arms={arm: result(batch, arm == "on", runner.Q1_STAGES) for arm in ("off", "on")},
+                    context="same", fused_bridge_sha256="same")
+
+    def large(_directory, _group, batch, _cohort, _root, *, modes, require_widths):
+        assert batch == 32 and modes == {"native": None, "deferred_q1": 1} and require_widths
+        return dict(arms={arm: result(batch, arm == "deferred_q1", runner.LARGE_WINDOW_STAGES) for arm in modes},
+                    context="same", fused_bridge_sha256="same")
+
+    monkeypatch.setattr(runner, "run_arm", arm)
+    monkeypatch.setattr(runner, "read_q1_pair", pair)
+    monkeypatch.setattr(runner, "read_large_q1_block", large)
+    runner.run(args)
+    expected = []
+    for batch in (1, 2, 4, 8, 16, 32):
+        cell = out / f"synthetic/bs{batch}/cohort0"
+        oracle = cell / "oracle/serial"
+        expected.append((batch, "serial", oracle, None, False, None))
+        for block, order in enumerate(runner.Q1_BLOCKS, 1):
+            for mode in order:
+                if batch == 32:
+                    route = {"off": "native", "on": "deferred_q1"}[mode]
+                    expected.append((batch, "fused", cell / f"large_window/block{block}/{route}",
+                                     oracle, False, 1 if mode == "on" else None))
+                else:
+                    expected.append((batch, "fused", cell / f"q1/block{block}/{mode}", oracle, mode == "on", None))
+    assert calls == expected
+    data = json.loads((out / "packed_summary.json").read_text())
+    assert data["complete"] and data["completed_graphs"] == 24
+    with (out / "summary.csv").open(newline="") as handle:
+        small, *_, native = csv.DictReader(handle)
+    assert small["batch"] == "1" and small["on_route"] == "fixed_window_q1" and small["on_last_window_us"] == ""
+    assert native["batch"] == "32" and native["on_route"] == "deferred_q1"
+    assert native["on_mean_rows_q1"] == "32" and native["on_last_window_us"] == "90"
+    assert native["graph_gain_pct"] == "10.0" and native["changed_total_records"] == "0"
