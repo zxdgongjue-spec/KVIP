@@ -159,6 +159,10 @@ class FrozenPackedRound:
                 if ready.shape != (state.batch, 4) or not np.all(ready == 1):
                     raise ValueError(f"Call {index}: missing last-window Q1 device completion receipts")
                 counts["window_q1_ready_flags"] = int(ready.size)
+                if getattr(terminal, "small_window_queries_per_worker", None) == 2:
+                    if not np.all(receipts[:, :, 4] == 2):
+                        raise ValueError(f"Call {index}: missing BS16 Q2 width receipts")
+                    counts["small_window_queries_per_worker"] = 2
                 mode = getattr(terminal, "large_window_queries_per_worker", None)
                 if mode is not None and mode != 2:
                     counts["window_q_rows_by_width"] = window_q_rows_by_width(receipts[:, :, 4], mode)

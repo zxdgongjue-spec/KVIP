@@ -210,3 +210,52 @@ int main() {
     subprocess.run([compiler, "-std=c++17", "-O2", "-I", str(operators / "lightning_indexer_with_fetch/include"),
                     "-I", str(operators / "common/lifetch"), str(source), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=5)
+
+
+def test_window_q_default_and_comparison_overrides(monkeypatch):
+    from kvip.operators.lifetch import forward
+
+    class Lease:
+        fixed_score_ready = None
+
+        def __init__(self, rotating):
+            pass
+
+        def attach_workspace(self, owner):
+            pass
+
+        def attach_window_q(self, *, large):
+            self.window_q1_scratch = object()
+
+    monkeypatch.delenv("KVIP_LIFETCH_WINDOW_Q", raising=False)
+    monkeypatch.setattr(forward, "TerminalLeaseBinding", Lease)
+    monkeypatch.setattr(forward.StreamingLIFetchForward, "__init__", lambda *args, **kwargs: None)
+    monkeypatch.setattr(forward.LIFetchForward, "set_options", lambda self: None)
+    library = SimpleNamespace(
+        kvip_parallel_tail_supported=lambda shape: 1,
+        kvip_parallel_tail_forward=lambda *args: None,
+        kvip_fixed_q4_window_q1_supported=lambda batch: batch <= 16,
+        kvip_fixed_q4_window_q1_forward=lambda *args: None,
+        kvip_fixed_q4_window_q2_supported=lambda batch: batch == 16,
+        kvip_fixed_q4_window_q2_forward=lambda *args: None,
+        kvip_large_window_final_supported=lambda batch: batch > 16,
+        kvip_large_window_final_forward=lambda *args: None,
+    )
+
+    def bind(batch, **options):
+        rotating = SimpleNamespace(library=library, runtime_shape=SimpleNamespace(batch=batch),
+                                   shape_pointer=batch, torch=None, prefetch_limit=1024)
+        return forward.LIFetchForward(rotating, None, **options).terminal
+
+    for batch in (1, 2, 4, 8):
+        assert bind(batch).small_window_queries_per_worker == 1
+    for batch in (16, 20, 24, 28, 32):
+        assert not hasattr(bind(batch), "window_q1_scratch")
+    assert not hasattr(bind(8, window_q=False), "window_q1_scratch")
+    assert bind(16, window_q=True).small_window_queries_per_worker == 1
+    assert bind(16, small_window_queries_per_worker=2).small_window_queries_per_worker == 2
+    assert bind(32, large_window_queries_per_worker=3).large_window_queries_per_worker == 3
+    monkeypatch.setenv("KVIP_LIFETCH_WINDOW_Q", "0")
+    assert not hasattr(bind(4), "window_q1_scratch")
+    with pytest.raises(ValueError, match="requires window_q"):
+        bind(16, small_window_queries_per_worker=2)

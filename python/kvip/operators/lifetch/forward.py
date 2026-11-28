@@ -8,25 +8,39 @@ from kvip.operators.lifetch.terminal import TerminalLeaseBinding
 from kvip.operators.lifetch.streaming import StreamingLIFetchForward
 
 
+DEFAULT_WINDOW_Q1_BATCHES = (1, 2, 4, 8)
+
+
 class LIFetchForward(StreamingLIFetchForward):
     def __init__(
         self, rotating, update, *, q_workers=2, window_q=None, large_window_queries_per_worker=None,
+        small_window_queries_per_worker=None,
     ):
         """Bind the final-window route before graph capture.
 
-        The default enables supported Q1 or AUTO routes. Set window_q=False
-        to select the native window path for this binding.
+        Supported fixed-Q4 batches 1–8 default to Q1. BS16 and larger
+        batches default to their native fused window path. Explicit mode
+        overrides allow same-binary comparisons.
         """
+        large_mode = large_window_queries_per_worker
+        small_mode = small_window_queries_per_worker
         if window_q is None:
-            switch = os.environ.get("KVIP_LIFETCH_WINDOW_Q", "1")
-            if switch not in ("0", "1"):
+            switch = os.environ.get("KVIP_LIFETCH_WINDOW_Q")
+            if switch is None:
+                shape = getattr(rotating, "runtime_shape", None)
+                window_q = (large_mode is not None or small_mode is not None
+                            or getattr(shape, "batch", None) in DEFAULT_WINDOW_Q1_BATCHES)
+            elif switch in ("0", "1"):
+                window_q = switch == "1"
+            else:
                 raise ValueError("KVIP_LIFETCH_WINDOW_Q must be 0 or 1")
-            window_q = switch == "1"
         if not isinstance(window_q, bool):
             raise ValueError("window_q must be a boolean")
-        large_mode = large_window_queries_per_worker
         if large_mode is not None and (type(large_mode) is not int or large_mode not in range(5) or not window_q):
             raise ValueError("An explicit large-window policy requires window_q and a mode in 0..4")
+        if small_mode is not None and (type(small_mode) is not int or small_mode != 2
+                                       or not window_q or large_mode is not None):
+            raise ValueError("An explicit small-window policy requires window_q, width 2 and no large-window mode")
         parallel_terminal = False
         if not hasattr(rotating, "lease"):
             supported = rotating.library.kvip_parallel_tail_supported
@@ -51,18 +65,21 @@ class LIFetchForward(StreamingLIFetchForward):
             self.terminal_function.argtypes = [ctypes.c_void_p] * 4
             self.terminal_function.restype = ctypes.c_uint32
             if window_q:
-                self._bind_window_q(rotating, large_mode)
+                self._bind_window_q(rotating, large_mode, small_mode)
             rotating.parallel_terminal = self.terminal
-        elif large_mode is not None:
-            raise ValueError("A large-window policy requires a supported URMA terminal")
+        elif large_mode is not None or small_mode is not None:
+            raise ValueError("An explicit window policy requires a supported URMA terminal")
 
-    def _bind_window_q(self, rotating, large_mode):
+    def _bind_window_q(self, rotating, large_mode, small_mode):
         # Check the native capability at bind time. Bridges predating the
         # final-window interface and non-matching shapes keep the native route.
         library = rotating.library
-        for large, prefix in ((True, "kvip_large_window_final"), (False, "kvip_fixed_q4_window_q1")):
-            if not large and large_mode is not None:
-                break
+        routes = ((True, "kvip_large_window_final"), (False, "kvip_fixed_q4_window_q1"))
+        if small_mode is not None:
+            routes = ((False, "kvip_fixed_q4_window_q2"),)
+        elif large_mode is not None:
+            routes = routes[:1]
+        for large, prefix in routes:
             supported = getattr(library, f"{prefix}_supported", None)
             launch = getattr(library, f"{prefix}_forward", None)
             if supported is None or launch is None:
@@ -83,10 +100,11 @@ class LIFetchForward(StreamingLIFetchForward):
 
                 self.terminal_function = launch_with_mode
             else:
+                self.terminal.small_window_queries_per_worker = small_mode or 1
                 self.terminal_function = launch
             return
-        if large_mode is not None:
-            raise ValueError("The explicit large-window policy is unavailable for this shape or bridge")
+        if large_mode is not None or small_mode is not None:
+            raise ValueError("The explicit window policy is unavailable for this shape or bridge")
 
     def __call__(self):
         if self.terminal is None:

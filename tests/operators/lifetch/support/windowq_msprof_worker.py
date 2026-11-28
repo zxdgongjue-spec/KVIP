@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Run one checked, MSTX-marked MR43 Window Q graph under external msprof."""
+"""Run one checked, MSTX-marked Window Q graph under external msprof."""
 
 import argparse
 import hashlib
@@ -29,7 +29,9 @@ def parse_args():
     sizes = SMALL_BATCHES + WIDE_BATCHES
     if args.route == "q1":
         sizes = SMALL_BATCHES
-    elif args.route in ("q2", "q4"):
+    elif args.route == "q2":
+        sizes = (16, *WIDE_BATCHES)
+    elif args.route == "q4":
         sizes = WIDE_BATCHES
     if args.batch not in sizes:
         parser.error(f"{args.route} supports batch sizes {sizes}")
@@ -58,9 +60,14 @@ def main():
     if manifest["requested_miss_percent"] != 10 or manifest["seed"] != 43:
         raise ValueError("The fixture must match the performance run's miss 10%, seed 43 case")
 
-    mode = WIDTHS[args.route]
+    small_q2 = args.route == "q2" and args.batch == 16
+    mode = None if small_q2 else WIDTHS[args.route]
+    small_width = 2 if small_q2 else 1 if args.route == "q1" else None
     os.environ["KVIP_LIFETCH_WINDOW_Q"] = "0" if args.route == "native" else "1"
     os.environ.pop("KVIP_LARGE_WINDOW_QUERIES_PER_WORKER", None)
+    os.environ.pop("KVIP_SMALL_WINDOW_QUERIES_PER_WORKER", None)
+    if small_q2:
+        os.environ["KVIP_SMALL_WINDOW_QUERIES_PER_WORKER"] = "2"
     if mode is not None:
         os.environ["KVIP_LARGE_WINDOW_QUERIES_PER_WORKER"] = str(mode)
     sys.path[:0] = [str(repo / "tests/operators/lifetch/support"), str(repo / "python"),
@@ -110,7 +117,9 @@ def main():
             raise ValueError("Expected one fused state with parallel Terminal")
         scratch = getattr(terminal, "window_q1_scratch", None)
         actual_mode = getattr(terminal, "large_window_queries_per_worker", None)
-        if actual_mode != mode or (scratch is not None) != (args.route != "native"):
+        actual_width = getattr(terminal, "small_window_queries_per_worker", None)
+        if (actual_mode != mode or actual_width != small_width
+                or (scratch is not None) != (args.route != "native")):
             raise ValueError(f"Device bound the wrong Window Q route for {args.route}")
 
         # run_path has already run and synchronized an eager check. Restore
@@ -148,6 +157,10 @@ def main():
                 receipts = scratch[:state.batch, 1:, :5].cpu().numpy()
                 if not np.all(receipts[:, :, 0] == 1):
                     raise ValueError("Missing Window Q device completion receipts")
+                if small_q2:
+                    if not np.all(receipts[:, :, 4] == 2):
+                        raise ValueError("Missing BS16 Q2 width receipts")
+                    traffic["small_window_queries_per_worker"] = 2
                 if mode is not None:
                     traffic["window_q_rows_by_width"] = window_q_rows_by_width(receipts[:, :, 4], mode)
             return dict(correctness="PASS", failures=[], route=args.route, window_mode=mode,

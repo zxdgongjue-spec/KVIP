@@ -3,7 +3,7 @@
 # Run in kvaf_vllm_ascend with the matching packed performance results.
 set -eo pipefail
 
-cases=('16 native' '16 q1' '32 native' '32 q2' '32 q4')
+cases=('16 native' '16 q1' '16 q2' '32 native' '32 q2' '32 q4')
 if [[ "${1:-}" == --dry-run ]]; then
   for cell in "${cases[@]}"; do
     read -r batch route <<< "$cell"
@@ -26,10 +26,11 @@ large=$8
 support="$repo/tests/operators/lifetch/support"
 worker="$support/windowq_msprof_worker.py"
 revision=$(git -C "$repo" rev-parse HEAD)
+host=$("$py" -B -c 'import os; print(os.uname().nodename)')
 for result in "$small" "$large"; do
   test "$(cat "$result/native.txt")" = "$revision"
   test "$(cat "$result/physical_npu.txt")" = "$card"
-  test "$(cat "$result/host.txt")" = "$(hostname)"
+  test "$(cat "$result/host.txt")" = "$host"
 done
 export PYTHONPATH="$repo/python:$support:$PYTHONPATH"
 

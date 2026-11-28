@@ -4330,8 +4330,10 @@ class StreamingForward(LIFetchForward):
         if torch is not rotating.torch or prefetch_limit != rotating.prefetch_limit or not fused_final:
             raise ValueError("Diagnostics must use the exact public LIFetch binding and budget")
         width = os.environ.get("KVIP_LARGE_WINDOW_QUERIES_PER_WORKER")
+        small_width = os.environ.get("KVIP_SMALL_WINDOW_QUERIES_PER_WORKER")
         super().__init__(rotating, update, q_workers=q_workers,
-                         large_window_queries_per_worker=int(width) if width is not None else None)
+                         large_window_queries_per_worker=int(width) if width is not None else None,
+                         small_window_queries_per_worker=int(small_width) if small_width is not None else None)
 
     def calibrate_counter_mhz(self):
         """Approximate cycle frequency against a long independent graph event."""

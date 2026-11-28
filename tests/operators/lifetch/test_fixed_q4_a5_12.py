@@ -177,6 +177,9 @@ def test_window_q1_switch_dry_run_and_batch_filter():
     assert data["window_q1_switch"]["native_modes"] == {"native": None, "deferred_q1": 1}
     selected = json.loads(subprocess.check_output([*command, "--batch", "32", "--batch", "2"], text=True))
     assert selected["batch_sizes"] == [2, 32] and selected["measured_graphs"] == 8
+    with_q2 = json.loads(subprocess.check_output([*command, "--batch", "16", "--with-bs16-q2"], text=True))
+    assert with_q2["measured_graphs"] == 6
+    assert with_q2["window_q1_switch"]["bs16_blocks"] == [["off", "on", "q2"], ["q2", "on", "off"]]
     invalid = subprocess.run([*command, "--batch", "24"], capture_output=True, text=True)
     assert invalid.returncode == 2 and "supports batch 1, 2, 4, 8, 16 or 32" in invalid.stderr
 

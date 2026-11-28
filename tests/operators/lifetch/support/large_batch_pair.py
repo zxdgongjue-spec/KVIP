@@ -81,7 +81,7 @@ def fixed_stage_records(events, scope, *, fused, batch, strict_bounds=False, lar
         names["LI23"] = ("v9_li_large_deferred_cold_auto" if mode == 0 else "v9_li_large_deferred_cold",)
         names["last_window"] = (LARGE_WINDOW_FINAL_KERNELS[mode],)
     if batch == 16 and fused:
-        names = {"pr30_li": ("v9_li_kernel", "v9_li_window_q1_threshold", "v9_li_window_q1_cold"),
+        names = {"pr30_li": ("v9_li_kernel", "v9_li_window_q1_threshold", "v9_li_window_q1_cold", "v9_li_window_q2_cold"),
                  "tail": ("v9_parallel_terminal",)}
     elif fused and batch < 16:
         names = {"LI1": ("v9_li_fixed_hot",), "LI2": ("v9_li_kernel_1",),
@@ -154,7 +154,7 @@ def fixed_invocation_intervals(stages, scope):
             raise ValueError(f"{scope}: expected three separate PR30 LI launches, got {len(launches)}")
         li_symbols = (
             ("v9_li_kernel",), ("v9_li_kernel_1", "v9_li_window_q1_threshold"),
-            ("v9_li_kernel_2", "v9_li_window_q1_cold"),
+            ("v9_li_kernel_2", "v9_li_window_q1_cold", "v9_li_window_q2_cold"),
         )
         for i, (names, launch) in enumerate(zip(li_symbols, launches, strict=True), 1):
             if not any(all(re.fullmatch(name + KERNEL_SUFFIX, r[4], re.I) for r in launch) for name in names):
@@ -712,12 +712,14 @@ def selected_device(device, physical_npu):
 
 def run(args):
     os.environ.pop("KVIP_LARGE_WINDOW_QUERIES_PER_WORKER", None)
+    os.environ.pop("KVIP_SMALL_WINDOW_QUERIES_PER_WORKER", None)
     if args.native_window:
         os.environ["KVIP_LIFETCH_WINDOW_Q"] = "0"
-    elif args.window_q1 or args.large_window_queries_per_worker is not None:
-        # Small Q1 and large AUTO exercise the production default without an override.
-        os.environ.pop("KVIP_LIFETCH_WINDOW_Q", None)
-        if args.large_window_queries_per_worker not in (None, 0):
+    elif args.window_q1 or args.window_q2 or args.large_window_queries_per_worker is not None:
+        os.environ["KVIP_LIFETCH_WINDOW_Q"] = "1"
+        if args.window_q2:
+            os.environ["KVIP_SMALL_WINDOW_QUERIES_PER_WORKER"] = "2"
+        if args.large_window_queries_per_worker is not None:
             os.environ["KVIP_LARGE_WINDOW_QUERIES_PER_WORKER"] = str(args.large_window_queries_per_worker)
     device, physical_npu = selected_device(args.device, args.physical_npu)
     import execution as ex
@@ -861,23 +863,27 @@ def run(args):
                 terminals = [state.forward.terminal for state in states]
                 active = [getattr(terminal, "window_q1_scratch", None) is not None for terminal in terminals]
                 modes = [getattr(terminal, "large_window_queries_per_worker", None) for terminal in terminals]
-                if any((on, width) != (active[0], modes[0]) for on, width in zip(active, modes, strict=True)):
+                small_modes = [getattr(terminal, "small_window_queries_per_worker", None) for terminal in terminals]
+                if any(binding != (active[0], modes[0], small_modes[0])
+                       for binding in zip(active, modes, small_modes, strict=True)):
                     raise ValueError("Packed invocations use inconsistent Q window routes")
                 mode = modes[0]
                 if ((args.native_window and active[0])
-                        or (args.window_q1 and (not active[0] or mode is not None))
+                        or (args.window_q1 and small_modes[0] != 1)
+                        or (args.window_q2 and small_modes[0] != 2)
                         or (args.large_window_queries_per_worker is not None
                             and (not active[0] or mode != args.large_window_queries_per_worker))):
                     raise ValueError("The packed fused graph did not bind the requested Q window route")
                 if args.q1_study:
                     with Path(states[0].rotating.library._name).open("rb") as stream:
                         proofs["fused_bridge_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
-                proofs["window_q1_enabled"] = active[0] and mode is None
+                proofs["window_q1_enabled"] = small_modes[0] == 1
+                proofs["small_window_queries_per_worker"] = small_modes[0]
                 if args.batch in BATCHES:
                     proofs["large_window_queries_per_worker"] = mode
                 route = "native"
                 if active[0]:
-                    route = "small-q1" if mode is None else f"large-policy-{mode}"
+                    route = f"small-q{small_modes[0]}" if mode is None else f"large-policy-{mode}"
                 print(f"WINDOW_Q route={route}", flush=True)
             return measure_packed(ex, proofs, serial, torch, states, sequence, config, directory,
                                   fused=fused, large_window_queries_per_worker=mode,
@@ -1042,6 +1048,7 @@ def parse_args(argv=None):
     candidate = parser.add_mutually_exclusive_group()
     candidate.add_argument("--native-window", action="store_true", help="Disable Q window optimization for the native control")
     candidate.add_argument("--window-q1", action="store_true", help="Check the default small-batch Q1 route")
+    candidate.add_argument("--window-q2", action="store_true", help="Use the two-AIV BS16 last window")
     candidate.add_argument("--large-window-queries-per-worker", type=int, choices=tuple(LARGE_WINDOW_FINAL_KERNELS),
                            help="Defer the last window of a native large fused arm")
     source = parser.add_mutually_exclusive_group(required=True)
@@ -1064,13 +1071,15 @@ def parse_args(argv=None):
         "--keep-trace", action="store_true", help="Keep the raw profiler timeline after successful attribution"
     )
     args = parser.parse_args(argv)
-    if args.native_window or args.window_q1 or args.large_window_queries_per_worker is not None:
+    if args.native_window or args.window_q1 or args.window_q2 or args.large_window_queries_per_worker is not None:
         if args.synthetic_fixture is None or not args.q1_study or not args.packed_ten or args.arm != "fused":
             parser.error("Q window controls require a synthetic fused packed arm in the Q1 study")
     if args.window_q1:
         from fixed_q4_packed_archive import Q1_BATCHES
         if args.batch not in Q1_BATCHES:
             parser.error("Window Q1 requires a supported fused packed arm in the Q1 study")
+    if args.window_q2 and args.batch != 16:
+        parser.error("Small Window Q2 requires BS16")
     if args.large_window_queries_per_worker is not None:
         if args.batch not in BATCHES:
             parser.error("Deferred last window requires a native large fused packed arm in the Q1 study")

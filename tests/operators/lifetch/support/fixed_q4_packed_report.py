@@ -55,14 +55,19 @@ def read_pair(pair, group, batch, cohort, root):
 Q1_STAGES = (*STAGES, "LI1", "LI2", "LI3")
 
 
-def read_q1_pair(pair, group, batch, cohort, root):
+def read_q1_pair(pair, group, batch, cohort, root, *, with_q2=False):
     rows, contexts, bridges = {}, [], []
-    for arm, enabled in (("off", False), ("on", True)):
+    widths = {"off": 0, "on": 1}
+    if with_q2:
+        widths["q2"] = 2
+    for arm, width in widths.items():
         directory = pair / arm
         row, times, context = packed_arm(directory, "fused", group, batch, cohort, root)
-        if (row.get("window_q1_enabled") is not enabled or row["get_workers"] != 40
+        if (row.get("window_q1_enabled") is not (width == 1) or row["get_workers"] != 40
                 or row["full_KV_Index_checked_calls"] != 10):
             raise ValueError(f"Packed fused result did not complete in its requested Q1 mode: {directory}")
+        if width == 2 and row.get("small_window_queries_per_worker") != 2:
+            raise ValueError(f"Packed fused result did not bind BS16 Window Q2: {directory}")
         bridge = row.get("fused_bridge_sha256")
         if not isinstance(bridge, str) or len(bridge) != 64:
             raise ValueError(f"Missing loaded LIFetch bridge hash: {directory}")
@@ -70,8 +75,10 @@ def read_q1_pair(pair, group, batch, cohort, root):
         if not all(isfinite(v) and v > 0 for v in stages.values()):
             raise ValueError(f"Invalid LI kernel durations: {directory}")
         traffic = row["traffic"]
-        if len(traffic) != 10 or any(call.get("window_q1_ready_flags", 0) != 4 * batch * enabled for call in traffic):
+        if len(traffic) != 10 or any(call.get("window_q1_ready_flags", 0) != 4 * batch * bool(width) for call in traffic):
             raise ValueError(f"Missing or unexpected Q1 completion receipts: {directory}")
+        if width == 2 and any(call.get("small_window_queries_per_worker") != 2 for call in traffic):
+            raise ValueError(f"Missing BS16 Q2 width receipts: {directory}")
         if any(
             len(call[key + "_by_request"]) != batch or sum(call[key + "_by_request"]) != call[key]
             or any(count < 0 for count in call[key + "_by_request"])
@@ -81,7 +88,7 @@ def read_q1_pair(pair, group, batch, cohort, root):
         rows[arm] = dict(mean_us={**times, **stages}, traffic=traffic)
         contexts.append(context)
         bridges.append(bridge)
-    if contexts[0] != contexts[1] or bridges[0] != bridges[1]:
+    if any(ctx != contexts[0] for ctx in contexts[1:]) or any(bridge != bridges[0] for bridge in bridges[1:]):
         raise ValueError(f"Q1 and baseline used different inputs, runtime, bridge, or memory placement: {pair}")
     return dict(arms=rows, context=contexts[0], fused_bridge_sha256=bridges[0])
 
