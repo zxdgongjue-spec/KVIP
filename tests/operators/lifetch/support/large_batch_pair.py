@@ -299,6 +299,13 @@ def mutable_snapshots(state, fused):
     return [(target, target.clone()) for target in mutable_buffers(state, fused)]
 
 
+class TopKSelectionError(ValueError):
+    def __init__(self, rows):
+        first = rows[0]
+        super().__init__(f"TopK contains duplicate or non-causal tokens at request={first['request']} q={first['q']}")
+        self.rows = rows
+
+
 def read_selected(state, inputs, fused):
     """Verify public IDs and the Index slots used by each Q, outside its event."""
     batch = state.batch
@@ -376,12 +383,32 @@ def read_selected(state, inputs, fused):
             raise ValueError("Strong serial output slots differ from its committed token map")
     sorted_ids = np.sort(emitted, axis=-1)
     valid = np.take_along_axis(inputs.logical_score_valid, sorted_ids, axis=2)
-    if (
-        np.any(sorted_ids >= inputs.query_ends[..., None])
-        or not np.all(valid)
-        or np.any(np.diff(sorted_ids, axis=-1) == 0)
-    ):
-        raise ValueError("TopK contains duplicate or non-causal tokens")
+    noncausal = sorted_ids >= inputs.query_ends[..., None]
+    duplicates = np.diff(sorted_ids, axis=-1) == 0
+    affected = np.any(noncausal | ~valid, axis=-1) | np.any(duplicates, axis=-1)
+    if np.any(affected):
+        failures = []
+        for row, q in np.argwhere(affected):
+            repeated = np.unique(sorted_ids[row, q, 1:][duplicates[row, q]])
+            positions = np.flatnonzero(np.isin(emitted[row, q], repeated))
+            failure = dict(
+                request=int(row), q=int(q), causal_end=int(inputs.query_ends[row, q]),
+                duplicate_logical_ids=repeated.tolist(), duplicate_positions=positions.tolist(),
+                noncausal_logical_ids=np.unique(sorted_ids[row, q][noncausal[row, q]]).tolist(),
+                score_invalid_logical_ids=np.unique(sorted_ids[row, q][~valid[row, q]]).tolist(),
+                terminal_logical_ids=emitted[row, q].tolist(),
+            )
+            if fused:
+                source = int(unpack[row * 4 + q])
+                physical = raw.reshape(-1, 2048)[source]
+                source_ids = state.input_layout[source // 4, physical]
+                failure.update(
+                    device_request=source // 4, device_q=source % 4,
+                    duplicate_physical_ids=np.unique(physical[np.isin(source_ids, repeated)]).tolist(),
+                    terminal_physical_ids=physical.tolist(),
+                )
+            failures.append(failure)
+        raise TopKSelectionError(failures)
     return sorted_ids.astype(np.int32), traffic
 
 
@@ -853,7 +880,8 @@ def run(args):
                     route = "small-q1" if mode is None else f"large-policy-{mode}"
                 print(f"WINDOW_Q route={route}", flush=True)
             return measure_packed(ex, proofs, serial, torch, states, sequence, config, directory,
-                                  fused=fused, large_window_queries_per_worker=mode)
+                                  fused=fused, large_window_queries_per_worker=mode,
+                                  topk_output=args.output)
     else:
         benchmark = partial(measured_replays, ex, proofs, serial)
     result = ex.run_path(

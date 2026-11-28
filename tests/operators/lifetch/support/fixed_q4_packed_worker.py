@@ -1,26 +1,80 @@
 # SPDX-License-Identifier: Apache-2.0
 """One restored fixed-Q4 batch per state, ten independent states per measured graph."""
 
+import os
 from pathlib import Path
 import shutil
 
 import numpy as np
 
 from large_batch_pair import (
-    CALLS, LARGE_WINDOW_AIVS, LARGE_WINDOW_FIXED_WIDTHS, WARMUP, check_scores, mutable_buffers, read_selected,
+    CALLS, LARGE_WINDOW_AIVS, LARGE_WINDOW_FIXED_WIDTHS, WARMUP, TopKSelectionError, check_scores, mutable_buffers,
+    read_selected,
 )
 from reporting import atomic_json
+
+SNAPSHOT_PHASES = ("before_last_window", "after_last_window", "terminal_topk")
+SNAPSHOT_HEADER_WORDS = 32
+TOPK_COUNT = 2048
+TOPK_TOKEN_MASK = np.uint32(0x3fffffff)
+TOPK_PADDING = np.uint32(0xffffffff)
+
+
+def save_topk_snapshots(state, snapshots, output, call_index):
+    """Archive the device's three TopK handoffs after graph synchronization."""
+    words = snapshots.cpu().numpy().view(np.uint32)
+    expected = (state.batch, 4, len(SNAPSHOT_PHASES), SNAPSHOT_HEADER_WORDS + TOPK_COUNT)
+    if words.shape != expected:
+        raise ValueError(f"Call {call_index}: unexpected TopK snapshots shape {words.shape}")
+    headers = words[..., :SNAPSHOT_HEADER_WORDS]
+    tagged_ids = words[..., SNAPSHOT_HEADER_WORDS:]
+    # Carry the hot/tail tags in the archive, but count duplicates using the
+    # same physical IDs that Terminal publishes (without converting padding).
+    physical_ids = np.where(tagged_ids == TOPK_PADDING, tagged_ids, tagged_ids & TOPK_TOKEN_MASK)
+    rows = []
+    for row, q in np.ndindex((state.batch, 4)):
+        phases = {}
+        for phase, name in enumerate(SNAPSHOT_PHASES):
+            header = headers[row, q, phase]
+            ids = physical_ids[row, q, phase]
+            present = bool(header[0] or header[1])
+            record = dict(captured=present)
+            if present:
+                in_bounds = ids < state.history
+                unique, counts = np.unique(ids[in_bounds], return_counts=True)
+                repeated = unique[counts > 1]
+                record.update(
+                    cursor=header[2:4].tolist(), ready=header[8:10].tolist(),
+                    cutoff=int(header[4]) & 0xffff, invalid_count=int(np.count_nonzero(~in_bounds)),
+                    duplicate_physical_ids=repeated.tolist(),
+                    duplicate_logical_ids=state.input_layout[row, repeated].tolist(),
+                )
+            phases[name] = record
+        rows.append(dict(device_request=row, device_q=q, phases=phases))
+    folder = output / "topk_snapshots"
+    folder.mkdir(parents=True, exist_ok=True)
+    archive = folder / f"call-{call_index:02d}.npz"
+    np.savez_compressed(archive, headers=headers, physical_ids=physical_ids, tagged_ids=tagged_ids,
+                        phases=np.asarray(SNAPSHOT_PHASES))
+    report = archive.with_suffix(".json")
+    atomic_json(report, dict(call_index=call_index, zero_based_indices=True,
+                             history=state.history, archive=archive.name, rows=rows))
+    return report, rows
 
 
 class FrozenPackedRound:
     """All invocations start with identical contents at distinct writable addresses."""
 
-    def __init__(self, states, inputs, serial, fused):
+    def __init__(self, states, inputs, serial, fused, *, topk_output=None, capture_topk=False):
         self.inputs = inputs
         self.serial = serial
         self.fused = fused
         self.exact = 0
         self.traffic = []
+        self.topk_output = Path(topk_output) if topk_output is not None else None
+        self.snapshots = {}
+        if capture_topk and (not fused or self.topk_output is None):
+            raise ValueError("TopK snapshots require a fused packed round and an output directory")
         self.destinations = {}
         seen = set()
         first = states[0]
@@ -48,6 +102,10 @@ class FrozenPackedRound:
                 window_q1_scratch = getattr(terminal, "window_q1_scratch", None)
                 if window_q1_scratch is not None:
                     persistent.append(window_q1_scratch)
+                if capture_topk:
+                    terminal.attach_topk_snapshots()
+                    self.snapshots[state] = terminal.topk_snapshots
+                    persistent.append(terminal.topk_snapshots)
             else:
                 if state.native.owner.session.runtime is not first.native.owner.session.runtime:
                     raise ValueError("Expected one shared strong-serial GET runtime")
@@ -64,11 +122,31 @@ class FrozenPackedRound:
     def reset(self, state):
         for target, initial in zip(self.destinations[state], self.template, strict=True):
             target.copy_(initial)
+        if state in self.snapshots:
+            self.snapshots[state].zero_()
 
     def validate(self, state, inputs, index):
         if inputs is not self.inputs or index != len(self.traffic):
             raise ValueError("Unexpected measured packed invocation")
-        selected, counts = read_selected(state, inputs, self.fused)
+        snapshot_report = None
+        if state in self.snapshots:
+            snapshot_report, snapshot_rows = save_topk_snapshots(
+                state, self.snapshots[state], self.topk_output, index,
+            )
+        try:
+            selected, counts = read_selected(state, inputs, self.fused)
+        except TopKSelectionError as error:
+            if self.topk_output is not None:
+                path = self.topk_output / "topk_failure.json"
+                diagnostic = dict(call_index=index, zero_based_indices=True, rows=error.rows)
+                if snapshot_report is not None:
+                    diagnostic["snapshots"] = str(snapshot_report.relative_to(self.topk_output))
+                    for row in error.rows:
+                        source = snapshot_rows[row["device_request"] * 4 + row["device_q"]]
+                        row["stages"] = source["phases"]
+                atomic_json(path, diagnostic)
+                print(f"TOPK_FAIL call={index} {error}. Diagnostics: {path}", flush=True)
+            raise ValueError(f"Measured call={index}: {error}") from error
         self.exact += check_scores(inputs, selected, self.serial[index])
         state.validate(inputs)
         if self.fused:
@@ -104,12 +182,17 @@ def window_q_rows_by_width(widths, mode):
 
 
 def measure_packed(ex, proofs, serial, torch, states, sequence, config, directory, *, fused,
-                   large_window_queries_per_worker=None):
+                   large_window_queries_per_worker=None, topk_output=None):
     from fixed_q4_packed_timing import profile_fixed_graph_batch
 
     if len(states) != CALLS or len(sequence.rounds) != 1 or config.warmup != WARMUP or config.mode != "bench":
         raise ValueError("Expected a single frozen round, four graph warmups and ten independent measured states")
-    frozen = FrozenPackedRound(states, sequence.inputs, serial, fused)
+    capture_topk = (fused and states[0].batch == 32 and large_window_queries_per_worker == 1
+                    and os.environ.get("KVIP_A5_BS32_TOPK_SNAPSHOTS") == "1")
+    frozen = FrozenPackedRound(states, sequence.inputs, serial, fused,
+                               topk_output=topk_output, capture_topk=capture_topk)
+    if capture_topk:
+        print(f"TOPK_SNAPSHOTS={Path(topk_output) / 'topk_snapshots'}", flush=True)
 
     def profile(*args, **kwargs):
         result = profile_fixed_graph_batch(*args, batch=states[0].batch,
