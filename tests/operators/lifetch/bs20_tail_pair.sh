@@ -84,7 +84,7 @@ unset BS20_ROSTER_PHASE BS20_RESUMED_NATIVE
 pair_root="$area/bs20-tail-packed-$site-$controller_rev"
 if [[ $BS20_TAIL_RECOVERY == 1 ]]; then
     pair_root="$area/bs20-tail-packed-recovery-$site-$controller_rev"
-    export BS20_TAIL_CONTROLLER_REV="$controller_rev" BS20_TAIL_SITE="$site"
+    export BS20_TAIL_CONTROLLER_REV="$controller_rev" BS20_TAIL_SITE="$site" PEER_BS20_TAIL_MODE=both
 fi
 source "$here/support/bs20_tail_pair_loop.sh"
 if [[ $BS20_TAIL_RECOVERY == 0 && ! -L $pair_root ]] &&

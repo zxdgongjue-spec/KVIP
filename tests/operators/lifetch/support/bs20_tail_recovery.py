@@ -9,6 +9,7 @@ from statistics import mean
 
 import numpy as np
 
+from bs20_tail_candidate import attach
 from bs20_tail_pair_report import natural_graphs
 from export_large_rank_evidence import observation
 from fixed_q4_packed_timing import profile_fixed_graph_batch
@@ -48,8 +49,31 @@ def check_natural_index(state, inputs):
         verify_assignments(start, layout[row], inputs.captured_hot_valid[row], valid[row], src, dst)
 
 
+def scheduling_receipt(schedule, final_counts):
+    words = np.asarray(schedule).view(np.uint32)
+    counts = np.asarray(final_counts)
+    if words.shape != (4, 32) or counts.shape != (20, 4) or words[0, 19] not in (0, 1):
+        raise ValueError("Malformed BS20 row-team scheduling ledger")
+    direct = bool(words[0, 19])
+    successors = {}
+    if direct:
+        for team, raw in enumerate(words[0, 3:19]):
+            raw = int(raw)
+            if not raw & (1 << 31):
+                raise ValueError(f"Team {team} did not finish its early-claim vote")
+            claimed = raw & 0x7fffffff
+            if claimed < 20:
+                successors[team] = claimed
+            elif claimed != 20:
+                raise ValueError("Invalid successor in the device team receipt")
+        if (len(successors) > 4 or len(set(successors.values())) != len(successors)
+                or not set(successors.values()).issubset(set(map(int, words[1,16:20])))):
+            raise ValueError("Unexpected duplicate or first-wave successor")
+    eligible = ((counts.sum(axis=1) >= 256)[:,None] & (counts > 1)).sum()
+    return dict(direct_layout=direct, early_successors=successors, multi_prefix_queries=int(eligible))
+
+
 def measure_candidate(ex, torch, states, sequence, config, directory, args, oracle, control, scope, proof):
-    from bs20_tail_candidate import attach
     from fixed_q4_packed_worker import FrozenPackedRound
 
     if len(states) != 10 or len(sequence.rounds) != 1 or config.warmup != 4 or config.mode != "bench":
@@ -77,6 +101,10 @@ def measure_candidate(ex, torch, states, sequence, config, directory, args, orac
     else:
         for state in states:
             check_natural_index(state, sequence.inputs)
+    proof["scheduling"] = [
+        scheduling_receipt(state.forward.terminal.row_schedule.cpu().numpy(), traffic["row_query_final"])
+        for state, traffic in zip(states, frozen.traffic, strict=True)
+    ]
     old = control["mean_us"]
     proof.update(scope=scope, group=args.group, symbol=symbol, tail_build_fingerprint=fingerprint,
                  li_build_fingerprint=control["cold_build_fingerprint"], checked_queries=800, checked_rows=200,
@@ -108,6 +136,11 @@ def describe(result):
         checks = result["get_control"]
         print(f"G{group} frozen_window_GETs=10/10 per_Q_ordered_final_sources=10/10 "
               f"exact_final_destinations={checks['exact_final_destination_calls']}/10")
+    sched = result["scheduling"]
+    print(f"G{group} {scope} early_successors_per_call="
+          + "/".join(str(len(s["early_successors"])) for s in sched)
+          + f" direct_layout_calls={sum(s['direct_layout'] for s in sched)}/10 "
+          + f"multi_prefix_Q_per_call={mean(s['multi_prefix_queries'] for s in sched):.1f}")
     for name, data in (("archive",result["control_mean_us"]),("candidate",result["mean_us"]),("saved",result["saved_us"])):
         print(f"G{group} {scope} {name} graph/LI/tail_mean_us=" + "/".join(f"{data[k]:.2f}" for k in ("graph","LI","tail")))
     for name, data in (("archive",result["control_P50_us"]),("candidate",result["p50_us"])):

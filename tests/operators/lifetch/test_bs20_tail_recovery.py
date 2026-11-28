@@ -4,8 +4,10 @@ from pathlib import Path
 import sys
 import unittest
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().with_name("support")))
-from bs20_tail_recovery import compare_gets, promotion
+from bs20_tail_recovery import compare_gets, promotion, scheduling_receipt
 from fixed_q4_packed_timing import packed_account
 from test_fixed_q4_packed_timing import fixture
 
@@ -33,6 +35,20 @@ class TailRecovery(unittest.TestCase):
             compare_gets(left,right)
         with self.assertRaises(ValueError):
             compare_gets(left[:-1],right)
+
+    def test_native_schedule_receipt_preserves_unclaimed_and_signed_words(self):
+        sched = np.zeros((4,32), dtype="<u4")
+        counts = np.zeros((20,4), dtype=int)
+        counts[1] = [0, 100, 100, 100]
+        self.assertEqual(scheduling_receipt(sched, counts)["multi_prefix_queries"], 3)
+        sched[0, 19] = 1
+        sched[1, :20] = np.arange(20)[::-1]
+        sched[0, 3:19] = 0x80000014
+        sched[0, 5] = 0x80000000
+        self.assertEqual(scheduling_receipt(sched.view("<i4"),counts)["early_successors"], {2:0})
+        sched[0, 6] = 0x80000000
+        with self.assertRaises(ValueError):
+            scheduling_receipt(sched,counts)
 
     def test_promotion_requires_local_natural_and_both_improvements(self):
         record = dict(natural_control={"arms":{"rolling":{"archive":"site-local"}}}, saved_us={"graph":1,"tail":3})
