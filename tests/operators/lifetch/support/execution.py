@@ -3887,11 +3887,13 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                 algorithm = algorithm_after(first.rotating, before, admissions=first.forward.events_src.cpu().numpy())
                 sample = dict(device_clock_mhz=first.forward.counter_clock_mhz,
                               streaming_cycles=first.forward.diagnostic_cycles(), algorithm=algorithm)
-                write_trace(profile_path.parent, tracker, first.forward.counter_clock_mhz,
-                            first, algorithm, capture_status)
+                # Preserve the checked device replay receipt and its clock
+                # even if source-scope validation rejects the trace afterward.
                 atomic_json(profile_path / 'window_cycles.json', sample)
                 atomic_json(profile_path / 'capture.json', dict(capture_status, correctness='PASS',
                                                                 scope='warmed_eager_marked_forward'))
+                write_trace(profile_path.parent, tracker, first.forward.counter_clock_mhz,
+                            first, algorithm, capture_status)
             finally:
                 first.forward.terminal_function = unmarked_launch
                 tracker = getattr(first, 'pressure_stage_trace', None)

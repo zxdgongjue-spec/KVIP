@@ -199,7 +199,9 @@ def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, pr
         20: {1, 2, 21, 22, 183, 184, 185, 191, 192},
         21: {1, 2, 23, 196, 197, 198},
         22: {1, 2, 21, 22, 25, 150, 151, 152, 155, 180, 183, 184, 185, 191, 192},
-        23: {1, 2, 160, 161, 163, 166, 169, 210, 213, 214, 216},
+        # A fully covered split frontier can reuse saved winners without
+        # entering either of the sampled TopK input MTE2 branches (210).
+        23: {1, 2, 160, 161, 163, 166, 169, 213, 214, 216},
     }
     q_epochs = {'none': (), 'last': (windows - 1,), 'all_cold': range(1, windows),
                 'all_windows': range(windows)}[q_policy]
@@ -231,6 +233,14 @@ def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, pr
         found = Counter(event['lane'] for event in events if event['phase'] == 1 and event['kernel'] == kernel)
         if found != want:
             raise ValueError(f'{KERNELS[kernel][0]} kernel bodies do not match the AIC/AIV launch geometry')
+    # Check the business work even when the finer input-pipe scope is absent.
+    terminal_queries = Counter(range(batch * 4))
+    for phase in (160, 161):
+        observed = Counter(event['detail'] for event in events
+                           if event['kernel'] == 23 and event['phase'] == phase)
+        if observed != terminal_queries:
+            raise ValueError(f'{PHASES[phase]} must cover each Terminal query exactly once')
+
     cold = [event for event in events if event['kernel'] == 22]
     service = Counter((event['iteration'], event['detail']) for event in cold if event['phase'] == 150)
     if service != Counter((epoch, lane) for epoch in range(windows) for lane in range(service_lanes)):

@@ -203,8 +203,11 @@ def test_window_q_coverage_rejects_missing_or_wrong_epoch(policy, epochs):
         add(21, phase)
     for phase in (2, 25, 151, 152, 155, 183, 184, 185, 191):
         add(22, phase)
-    for phase in (2, 160, 161, 163, 166, 169, 210, 213, 214, 216):
+    for phase in (2, 163, 166, 169, 213, 214, 216):
         add(23, phase)
+    for query in range(16):
+        for phase in (160, 161):
+            add(23, phase, lane=query, detail=query)
     for window in range(4):
         for row in range(4):
             add(22, 150, lane=row * 4, epoch=window, detail=row)
@@ -220,7 +223,12 @@ def test_window_q_coverage_rejects_missing_or_wrong_epoch(policy, epochs):
                 if query:
                     add(22, 254, lane=row * 4 + query, epoch=window, detail=row * 4 + query)
     options = dict(batch=4, windows=4, service_lanes=4, hot_groups=32, cold_groups=32, prefetch=0, final_get=0)
+    # Terminal can reuse the W3 ranked GM inputs with no sampled phase 210.
     verify(events, q_policy=policy, **options)
+    incomplete_terminal = [event for event in events
+                           if not (event['kernel'] == 23 and event['phase'] == 160 and event['detail'] == 15)]
+    with pytest.raises(ValueError, match='must cover each Terminal query exactly once'):
+        verify(incomplete_terminal, q_policy=policy, **options)
     if epochs:
         wrong = [dict(event, lane=0) if event['phase'] == 253 else event for event in events]
         with pytest.raises(ValueError, match='requires four distinct AIVs'):
