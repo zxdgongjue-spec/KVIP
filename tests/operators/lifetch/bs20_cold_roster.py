@@ -10,6 +10,7 @@ from tempfile import mkdtemp
 
 from support.bs20_roster import FOCUS, IDLE, TABLE, duties
 from support.large_batch_placement import field, placement, same_card
+from support.packed_hbm import admit, allowed_cards
 
 
 HERE = Path(__file__).resolve().parent
@@ -139,6 +140,8 @@ def main():
     parser.add_argument("--phase", type=int, choices=range(32), default=0, metavar="0..31")
     parser.add_argument("--plan", action="store_true", help="print the CPU schedule without accessing any device")
     parser.add_argument("--guarded", action="store_true", help="also run checked ordered-GET controls; not natural timing")
+    parser.add_argument("--cards", choices=("4", "3"), nargs="+", help="permitted physical cards in preference order")
+    parser.add_argument("--wait-seconds", type=int, default=300, help="bounded wait for free HBM (default 300)")
     args = parser.parse_args()
     plan(args.phase)
     if args.plan:
@@ -147,16 +150,17 @@ def main():
                  "PEER_FOUR_RANK_AUDIT", "PEER_FOUR_RANK_FOLLOWUP", "PEER_RANK_DIAG_SOURCE", "PEER_BS32_LI")
     if any(os.environ.get(k) for k in conflicts):
         parser.error("Unset external archive, followup, rotation and resume overrides for a fresh paired experiment")
-    if any(os.environ.get(k, "4") != "4" for k in ("PEER_PHYSICAL_NPU", "ASCEND_RT_VISIBLE_DEVICES")):
-        parser.error("This comparison requires exclusive selection of physical NPU4")
-    env = dict(os.environ, PEER_TIMED_SOURCE=str(HERE.parents[2]), PEER_PHYSICAL_NPU="4",
-               ASCEND_RT_VISIBLE_DEVICES="4", FIXED_Q4_BATCHES="20", FIXED_Q4_GROUPS="2 7",
+    card = admit(allowed_cards(args.cards, os.environ), 20, args.wait_seconds)
+    print(f"SELECTED_PHYSICAL_NPU={card} (pinned for every arm)", flush=True)
+    env = dict(os.environ, PEER_TIMED_SOURCE=str(HERE.parents[2]), PEER_PHYSICAL_NPU=card,
+               ASCEND_RT_VISIBLE_DEVICES=card, PEER_PACKED_HBM_WAIT=str(args.wait_seconds),
+               FIXED_Q4_BATCHES="20", FIXED_Q4_GROUPS="2 7",
                BS20_ROSTER_PHASE=str(args.phase), PEER_FOUR_WINDOW_CARRY="0", PEER_LOCAL_WINDOW_CLOCKS="0")
     area = Path(env.get("PEER_G2_WORK", DEFAULT_WORK)).resolve()/"peer-baseline"
     area.mkdir(exist_ok=True, parents=True)
     out = Path(mkdtemp(prefix="bs20-cold-roster.", dir=area))
     print(f"COMPARISON_ROOT={out}", flush=True)
-    data = {"phase_base": args.phase, "schedule": json.loads(TABLE.read_bytes())}
+    data = {"physical_npu": int(card), "phase_base": args.phase, "schedule": json.loads(TABLE.read_bytes())}
     base = None
     for guarded in ([False, True] if args.guarded else [False]):
         roots = {}

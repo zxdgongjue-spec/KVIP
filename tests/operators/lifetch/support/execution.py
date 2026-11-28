@@ -3355,8 +3355,12 @@ class FusedReplayState:
             raise
 
     def upload(self, target, array):
-        self_value = self.torch.from_numpy(np.ascontiguousarray(array)).to(self.device)
-        target.copy_(self_value.reshape(target.shape))
+        value = self.torch.from_numpy(np.ascontiguousarray(array))
+        # Roster setup imports a full Index K for each state. Copy directly
+        # into its bound storage instead of allocating a second K on the NPU.
+        if not hasattr(getattr(self, "large_window_launch", None), "bs20_arm"):
+            value = value.to(self.device)
+        target.copy_(value.reshape(target.shape))
 
     def reset(self):
         """Whole-sequence reset only. Never reset KVAF queues."""

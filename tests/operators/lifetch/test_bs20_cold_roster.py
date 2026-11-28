@@ -12,6 +12,47 @@ from bs20_roster import IDLE, TABLE, duties
 from bs20_roster_replay import DUTY_WORDS, SCORE_END, TRACE_END, bind, check_owners, clock_inputs, work_hashes
 
 
+def test_hbm_admission_uses_only_permitted_cards_and_pins_all_arms(monkeypatch, tmp_path):
+    import sys
+    import bs20_cold_roster as exp
+    from support import packed_hbm as h
+    env = {"ASCEND_RT_VISIBLE_DEVICES": "4,3"}
+    for key in ("PEER_PHYSICAL_NPU", "BS20_ROSTER_FIXED_ROOT", "BS20_ROSTER_PLACEMENT_ROOT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", env["ASCEND_RT_VISIBLE_DEVICES"])
+    monkeypatch.setenv("PEER_G2_WORK", str(tmp_path))
+    with pytest.raises(ValueError, match="permitted"):
+        h.allowed_cards(["3"], {"ASCEND_RT_VISIBLE_DEVICES": "4"})
+    assert h.allowed_cards(None, {}) == ["4"]
+    calls = []
+    def probe(card):
+        calls.append(card)
+        return (int(29.25*2**20) if card == "4" else 24*h.GIB), 92*h.GIB
+    monkeypatch.setattr(h, "probe", probe)
+    with pytest.raises(SystemExit, match="HBM_NOT_READY"):
+        h.admit(["4"], 20, 0)
+    picked = []
+    def run(env, arm, base, *, guarded):
+        picked.append((arm, env["PEER_PHYSICAL_NPU"], env["ASCEND_RT_VISIBLE_DEVICES"]))
+        return tmp_path/arm
+    monkeypatch.setattr(exp, "run_arm", run)
+    monkeypatch.setattr(exp, "report", lambda *args: [])
+    monkeypatch.setattr(sys, "argv", ["roster", "--cards", "4", "3", "--wait-seconds", "0"])
+    exp.main()
+    assert calls == ["4", "4", "3"] and picked == [(arm, "3", "3") for arm in exp.ARMS]
+
+
+def test_roster_upload_does_not_allocate_an_intermediate_device_tensor():
+    from execution import FusedReplayState
+    torch = pytest.importorskip("torch")
+    # No device is available for a .to(state.device) staging copy.
+    state = SimpleNamespace(torch=torch, device="invalid", large_window_launch=SimpleNamespace(bs20_arm="fixed"))
+    target = torch.zeros(3, 2, dtype=torch.int64)
+    source = np.arange(6).reshape(2, 3)[:, ::-1]
+    FusedReplayState.upload(state, target, source)
+    assert target.tolist() == [[2, 1], [0, 5], [4, 3]]
+
+
 def test_whole_chip_rotation_exhausts_groups_per_job_without_collisions():
     plans = [duties("global", s) for s in range(32)]
     for s, global_plan in enumerate(plans):

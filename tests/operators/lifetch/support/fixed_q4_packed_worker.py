@@ -57,7 +57,11 @@ class FrozenPackedRound:
             seen.update(pointers)
         # Save only one copy for all ten destinations. The live queue pointers
         # and registered outputs remain bound; queue cursors must never rewind.
-        self.template = [tensor.clone() for tensor in self.destinations[first]]
+        if hasattr(first, "bs20_buffer"):
+            # Reset runs outside capture and the timer; no kernel reads this backup.
+            self.template = [tensor.to("cpu", copy=True) for tensor in self.destinations[first]]
+        else:
+            self.template = [tensor.clone() for tensor in self.destinations[first]]
         first.torch.npu.current_stream(first.device).synchronize()
 
     def reset(self, state):

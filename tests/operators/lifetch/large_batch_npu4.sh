@@ -202,7 +202,12 @@ if (( packed_candidate )); then
     if ! flock -n 9; then
         echo "WAITING_FOR_CARD physical_NPU=$peer_physical_npu lock=$card_lock" >&3
         if command -v lslocks >/dev/null; then lslocks -n -o PID,COMMAND,PATH | grep -F -- "$card_lock" >&3 || true; fi
-        flock 9
+        if [[ -n ${BS20_ROSTER_ARM:-} ]]; then
+            flock -w "${PEER_PACKED_HBM_WAIT:-0}" 9 ||
+                { echo "CARD_BUSY physical_NPU=$peer_physical_npu; replay not started" >&3; exit 1; }
+        else
+            flock 9
+        fi
     fi
 else
     flock -n 9 || { echo "A large-batch replay is already running on NPU$peer_physical_npu"; exit 1; }
@@ -393,7 +398,10 @@ export PYTHON
 run_arm() (
     set -euo pipefail
     local group=$1 batch=$2 trace=$3 arm=$4 pair=$5 cohort=${6:-0}
-    if [[ -n ${BS20_ROSTER_ARM:-} ]]; then export BS20_ROSTER_GROUP=$group; fi
+    if [[ -n ${BS20_ROSTER_ARM:-} ]]; then
+        export BS20_ROSTER_GROUP=$group
+        "$PYTHON" -B "$workers/packed_hbm.py" --batch "$batch" --wait "${PEER_PACKED_HBM_WAIT:-0}" >&3
+    fi
     dir="$pair/$arm"
     mkdir "$dir"
     port=$("$PYTHON" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
