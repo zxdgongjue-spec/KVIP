@@ -22,35 +22,39 @@ __aicore__ inline void Work(GM_ADDR binding,uint32_t team,uint32_t q){
     auto r=reinterpret_cast<__gm__ terminal_runtime::Binding*>(binding);
     auto a=reinterpret_cast<__gm__ pipeline_ab::Args*>(r->pipeline);
     auto c=reinterpret_cast<__gm__ rotating::Context*>(a->context);
-    if(c->shape.batch!=kBatch || !KVIP_BS20_PAIR){RunTerminalTeams(binding,team,q);return;}
+    // This private test entry is only bound to checked, fixed BS20 Q4 shapes.
     auto schedule=reinterpret_cast<__gm__ Schedule*>(r->reserved[1]);
     if(!team && !q){
-        Simt::VF_CALL<PrepareTerminalTeams>(Simt::Dim3{32,1,1},schedule,c,kBatch,a);
+        auto probe=KVIP_BS20_PAIR ? a : static_cast<__gm__ pipeline_ab::Args*>(nullptr);
+        Simt::VF_CALL<PrepareTerminalTeams>(Simt::Dim3{32,1,1},schedule,c,kBatch,probe);
         SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
     }
     while(!LoadScheduleWord(&schedule->ready)){}
+    bool first=LoadScheduleWord(schedule->reserved+16)!=0;
+    bool finishingPair=false;
+    joint_tail::Saved saved[2]{};
     uint32_t row=LoadScheduleWord(schedule->order+team);
-    uint32_t child=kBatch;
-    if(LoadScheduleWord(schedule->reserved+16)){
-        joint_tail::Saved parent{};
-        RunTerminalRow<true>(binding,row,q,&parent,&child,team);
-        if(child<kBatch){
-            joint_tail::Saved next{};
-            RunTerminalRow<true>(binding,child,q,&next);
-            auto oldPort=joint_tail::Bind(r,c,row,q);
-            auto newPort=joint_tail::Bind(r,c,child,q);
-            // Independent leases. A long child may expose its second prefix only
-            // after its own Index work and with the exact original signal bits.
-            joint_tail::PostOne(next,newPort);
-            Finish(r,a,c,parent,oldPort);
-            Finish(r,a,c,next,newPort);
+    while(row<kBatch){
+        uint32_t child=kBatch;
+        auto state=finishingPair ? &saved[1] : (first ? &saved[0] : nullptr);
+        RunTerminalRow<true>(binding,row,q,state,&child,first?team:16);
+        first=false;
+        if(finishingPair){
+            auto oldPort=joint_tail::Bind(r,c,saved[0].row,q);
+            auto newPort=joint_tail::Bind(r,c,row,q);
+            // Both rows have completed Index on their own non-aliasing owner.
+            // A long child keeps its original signal bits and private credit.
+            joint_tail::PostOne(saved[1],newPort);
+            Finish(r,a,c,saved[0],oldPort);
+            Finish(r,a,c,saved[1],newPort);
+            finishingPair=false;
+        }else if(child<kBatch){
+            finishingPair=true;
             row=child;
+            continue;
         }
-    }else{
-        RunTerminalRow<true>(binding,row,q);
+        row=AfterRetirement(schedule,row);
     }
-    for(row=AfterRetirement(schedule,row);row<kBatch;row=AfterRetirement(schedule,row))
-        RunTerminalRow<true>(binding,row,q);
     if(!q){
         Simt::VF_CALL<RetireTerminalTeam>(Simt::Dim3{32,1,1},schedule);
         SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
