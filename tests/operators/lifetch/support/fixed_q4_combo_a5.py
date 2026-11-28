@@ -36,9 +36,9 @@ STAGED_ARMS = (
     ('native_p2_q4', 'p2_q4', 'native', 8, 8, 'none'),
     ('fixed_q4', 'fixed_q4', 'baseline', 32, 32, 'none'),
     ('fixed_q1', 'fixed_q1', 'baseline', 32, 32, 'last'),
-    ('all_cold_q1', 'fixed_q1', 'all_cold_q1', 32, 32, 'all_cold'),
     ('cold_p4_q1', 'fixed_q1', 'cold_p4', 32, 16, 'last'),
     ('cold_p2_q1', 'fixed_q1', 'cold_p2', 32, 8, 'last'),
+    ('all_cold_q1', 'fixed_q1', 'all_cold_q1', 32, 32, 'all_cold'),
 )
 STAGED_Q = ('fixed_q4', 'fixed_q1', 'all_cold_q1')
 STAGED_COLD = ('fixed_q1', 'cold_p4_q1', 'cold_p2_q1')
@@ -97,7 +97,7 @@ def plan(args):
     if suite := getattr(args, 'staged_suite', None):
         trace = matrix.pop('msprof_pair')
         matrix['cases'], matrix['staged_comparisons'] = staged_suite(suite, trace['miss_percent'])
-        matrix.update(trace_only=True, staged_suite=suite)
+        matrix.update(trace_only=True, staged_suite=suite, iterations=1)
     elif getattr(args, 'trace_only', False):
         trace = matrix['msprof_pair']
         matrix['cases'] = [case for case in cases if case['miss_percent'] == trace['miss_percent']

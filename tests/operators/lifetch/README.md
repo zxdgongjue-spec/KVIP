@@ -226,6 +226,7 @@ bash tests/operators/lifetch/run_fixed_q4_combo_a5.sh --pressure --staged-suite 
 - `baseline` captures the native P2/Q4 route with 8 Hot and 8 Cold MIX groups.
 - `q1` fixes both Score launches at 32 MIX groups and compares serial Q4, W3-only
   Q1, and one Q per AIV in each of W1–W3. W0 retains the existing serial owner.
+  W3 uses the same helper mapping in both Q1 variants.
 - `cold` fixes Hot at 32 MIX groups and parallel Q1 at W3. Only the Cold scoring
   partition count varies, with P8/P4/P2 using 32/16/8 MIX groups respectively.
 - `all` captures all six distinct routes. Deferred AIC credit is off in all six.

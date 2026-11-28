@@ -746,7 +746,8 @@ __aicore__ inline void RunFixedWindowHelper(fixed_window_q::Assignment task, uin
 
 #if KVIP_FIXED_SCORE_SHARDS
 __aicore__ inline void HelpFixedColdWindowQ(uint32_t epoch) {
-    if (!allColdWindowQ_) return;
+    // Keep the existing W3 helper mapping for both Q1 variants.
+    if (!allColdWindowQ_ || epoch + 1 == runtimeShape_.rounds) return;
     const auto task = fixed_window_q::ColdHelper(runtimeShape_, blockId_, epoch);
     if (!task.query) return;
     // Called after this AIV drained its score/predicate MTE3 and made its
@@ -758,9 +759,6 @@ __aicore__ inline void HelpFixedColdWindowQ(uint32_t epoch) {
 
 __aicore__ inline void HelpFixedWindowQ() {
     if (!fixedWindowScratch_) return;
-#if KVIP_FIXED_SCORE_SHARDS
-    if (allColdWindowQ_) return;
-#endif
     const auto task = fixed_window_q::Helper(runtimeShape_, blockId_);
     if (!task.query) return;
     SetFlag<HardEvent::MTE3_S>(EVENT_ID5); WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);

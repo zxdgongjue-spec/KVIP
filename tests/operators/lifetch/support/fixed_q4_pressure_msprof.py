@@ -221,7 +221,7 @@ def _source_comparison(captures):
     events = []
     for index, (label, capture) in enumerate(captures.items()):
         doc = json.loads(Path(capture['business_trace']).read_text())
-        title = f'{label}: {capture["arm"]}'
+        title = label if label == capture["arm"] else f'{label}: {capture["arm"]}'
         for event in doc['traceEvents']:
             remapped = dict(event, pid=event['pid'] + 16 * index)
             if event['name'] == 'process_name':
@@ -298,26 +298,33 @@ def collect_matrix(output, cases, comparisons, *, launch_case):
     profiler = _profiler_path()
     matrix = Path(output).resolve() / 'staged_matrix'
     matrix.mkdir()
-    captures, rows, counters = {}, {}, {}
+    captures, rows, counters, groups = {}, {}, {}, {}
     for case in cases:
         arm = case['arm']
         captures[arm], rows[arm], counters[arm] = collect_arm(
             matrix / arm, arm, case, launch_case=launch_case, profiler=profiler)
         atomic_json(matrix / 'captures.json', captures)
-    for field in ('fixture_sha256', 'library_sha256'):
-        if len({row[field] for row in rows.values()}) != 1:
-            raise ValueError(f'Staged routes used different {field}')
+        for field in ('fixture_sha256', 'library_sha256'):
+            if len({row[field] for row in rows.values()}) != 1:
+                raise ValueError(f'Staged routes used different {field}')
+        for group, arms in comparisons.items():
+            if group in groups or not all(name in captures for name in arms):
+                continue
+            arm_captures = {name: captures[name] for name in arms}
+            view = matrix / f'comparison_{group}_trace.json'
+            atomic_json(view, _source_comparison(arm_captures))
+            base = arms[0]
+            groups[group] = dict(baseline=base, comparison_trace=str(view),
+                                 profiler_get_match={name: match_counts(counters[base], counters[name])
+                                                     for name in arms[1:]})
+            print(f'Open {group} staged comparison: {view}', flush=True)
 
-    groups = {}
-    for group, arms in comparisons.items():
-        arm_captures = {arm: captures[arm] for arm in arms}
-        view = matrix / f'comparison_{group}_trace.json'
-        atomic_json(view, _source_comparison(arm_captures))
-        base = arms[0]
-        groups[group] = dict(baseline=base, comparison_trace=str(view),
-                             profiler_get_match={arm: match_counts(counters[base], counters[arm]) for arm in arms[1:]})
-        print(f'Open {group} staged comparison: {view}', flush=True)
-    atomic_json(matrix / 'comparison.json', dict(groups=groups, routes=captures))
+        # Keep independent results even if a subsequent experimental arm fails.
+        measurements = {name: {key: row[key] for key in ('kv_ready_us', 'hot_us', 'threshold_us',
+                        'cold_service_us', 'terminal_us', 'prefetch_per_call', 'final_get_per_call')}
+                        for name, row in rows.items()}
+        atomic_json(matrix / 'comparison.json', dict(groups=groups, routes=captures,
+                    single_unmarked_graph_per_arm=measurements, marked_counts=counters))
     if any(capture['attribution'] != 'VERIFIED' for capture in captures.values()):
         raise ValueError(f'A full capture requires attributable CANN device stages, see {matrix / "comparison.json"}')
 
