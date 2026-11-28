@@ -110,7 +110,7 @@ def measure_candidate(ex, torch, states, sequence, config, directory, args, orac
         from bs20_stage_compare import guarded_calls
         proof.update(stage_arm=stage_arm, scheduling=[read_schedule(s,stage_arm) for s in states])
         if scope == "guarded":
-            proof["stage_calls"] = guarded_calls(states, frozen.traffic, frozen.roster_checks, proof["scheduling"])
+            proof["stage_calls"] = guarded_calls(states, frozen.traffic, frozen.roster_checks, proof["scheduling"], stage_arm)
     else:
         proof["scheduling"] = [
             scheduling_receipt(state.forward.terminal.row_schedule.cpu().numpy(), traffic["row_query_final"])
@@ -129,17 +129,22 @@ def measure_candidate(ex, torch, states, sequence, config, directory, args, orac
 
 def read_result(path):
     rec = json.loads(path.read_bytes())
-    stage_requested = os.environ.get("BS20_TAIL_STAGES") == "1"
+    expected_arm = None
+    if os.environ.get("BS20_TAIL_STAGES") == "1":
+        expected_arm = "fine_order" if os.environ.get("BS20_TAIL_FINE") == "1" else "stage_order"
     if (rec["correctness"] != "PASS" or rec["controller"] != os.environ["BS20_TAIL_CONTROLLER_REV"]
-            or stage_requested != (rec.get("stage_arm") == "stage_order")):
+            or rec.get("stage_arm") != expected_arm):
         raise ValueError(f"Incomplete or stale candidate: {path}")
     return rec
 
 
 def promotion(result):
     control = result["natural_control"]
-    if result.get("stage_arm") and not all(result["stage_over_row"]["saved_mean_us"][k] > 0 for k in ("graph","tail")):
-        return None
+    arm = result.get("stage_arm")
+    comparisons = {"stage_order": ("stage_over_row",), "fine_order": ("fine_over_stage","fine_over_row")}
+    for key in comparisons.get(arm, ()):
+        if any(result[key]["saved_mean_us"][stage] <= 0 for stage in ("graph","tail")):
+            return None
     if control and all(result["saved_us"][k] > 0 for k in ("graph","tail")):
         return control["arms"]["rolling"]["archive"]
 

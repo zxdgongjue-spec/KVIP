@@ -9,7 +9,7 @@ from unittest.mock import patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().with_name("support")))
-from bs20_stage_compare import address_digest, measure, paired_result
+from bs20_stage_compare import QUERY_MARKS, address_digest, fine_cq_stats, measure, paired_result, query_marks
 from bs20_tail_recovery import promotion
 from fixed_q4_packed_timing import packed_account
 from test_fixed_q4_packed_timing import fixture
@@ -18,9 +18,14 @@ from test_fixed_q4_packed_timing import fixture
 def record(arm):
     pairs = [[12,19],[13,18],[14,17],[15,16]]
     calls = []
+    values = [[dict.fromkeys(QUERY_MARKS, 30.) for _ in range(4)] for _ in range(2)]
+    if arm == "fine_order":
+        for role in values:
+            for q in role:
+                q["last_private_cq_consumed"] = 30.
     for i in range(10):
         calls.append(dict(phase=i, owners=list(range(20)), pairs=pairs, singles=list(range(12)), window="W", final="Q",
-                          bound_private_GETs=f"registered{i}", pair_clocks=[dict(first=r,second=s,first_post_us=None,
+                          bound_private_GETs=f"registered{i}", pair_clocks=[dict(first=r,second=s,per_query=copy.deepcopy(values),first_post_us=None,
                           second_post_us=14.,finish_us=33.) for r,s in pairs]))
     return dict(stage_arm=arm,symbol=arm,li_build_fingerprint="li",graph_protocol={"calls":10},stage_calls=calls,
                 mean_us={"graph":100.,"LI":60.,"tail":36.},p50_us={"LI":59.,"tail":35.})
@@ -36,7 +41,7 @@ class T:
 
 class StageComparison(unittest.TestCase):
     def test_packed_timing_requires_selected_real_device_symbol(self):
-        for arm in ("row_order","stage_order"):
+        for arm in ("row_order","stage_order","fine_order"):
             symbol="v9_parallel_terminal_large_bs20_"+arm
             opts=dict(fused=True,batch=20,expected_li23="v9_li_large_bs20_rolling",expected_tail=symbol)
             events=fixture(["v9_li_large_hot",opts["expected_li23"],symbol])
@@ -58,6 +63,34 @@ class StageComparison(unittest.TestCase):
             wrong["stage_calls"][3][k] = "different"
             with self.assertRaisesRegex(ValueError, k):
                 paired_result(row, wrong)
+
+    def test_each_measured_query_uses_real_clocks_with_empty_get_and_monotonic_guards(self):
+        ts = np.zeros(32, dtype="int64")
+        ts[[0,14,4,16,24,10]] = [110,120,125,128,143,150]
+        samples = query_marks(ts, 9, 100, 2)
+        self.assertEqual(samples, dict(wqes_ready=10., first_post_returned=12.5, index_done=14.,
+                                       retirement_entered=21.5, query_finished=25.))
+        ts[23] = 138
+        self.assertEqual(query_marks(ts,9,100,2,fine=True)["last_private_cq_consumed"],19.)
+        with self.assertRaisesRegex(ValueError,"empty"):
+            query_marks(ts,0,100,2,fine=True)
+        ts[23] = 0
+        with self.assertRaisesRegex(ValueError,"CQ"):
+            query_marks(ts,9,100,2,fine=True)
+        ts[4] = 0
+        self.assertIsNone(query_marks(ts, 0, 100, 2)["first_post_returned"])
+        with self.assertRaisesRegex(ValueError,"first_post_returned"):
+            query_marks(ts, 1, 100, 2)
+        ts[4] = 119
+        with self.assertRaisesRegex(ValueError,"predates"):
+            query_marks(ts, 1, 100, 2)
+        fine, stage = record("fine_order"), record("stage_order")
+        fine["stage_calls"][2]["pair_clocks"][0]["per_query"][1][3]["index_done"] -= 16
+        self.assertEqual(fine_cq_stats(fine["stage_calls"])["first"]["first_post_to_last_private_cq"],
+                         {"matched":160, "mean":0., "P50":0.})
+        result = paired_result(stage, fine)
+        self.assertEqual(result["query_marks_saved_us"]["second"]["index_done"],
+                         {"matched":160,"mean":0.1,"P50":0.})
 
     def test_registered_address_digest_covers_source_destination_and_queue(self):
         views = list(range(80))
@@ -108,6 +141,36 @@ class StageComparison(unittest.TestCase):
                         self.assertEqual(seen, ["row_order","stage_order"] if row_first else ["stage_order","row_order"])
                         self.assertEqual(proof["execution_order"], seen)
                         self.assertEqual(proof["stage_over_row"]["equal_registered_final_GETs_and_private_queues"], 10)
+
+    def test_three_arms_share_states_and_no_extra_natural_control_is_run(self):
+        orders = []
+        for site in ("B20", "B24"):
+            for group in (4, 7):
+                states = object()
+                def run(ex, torch, active, seq, cfg, directory, args, oracle, control, scope, proof, *, stage_arm):
+                    self.assertIs(active, states)
+                    proof.update(record(stage_arm))
+                    return stage_arm
+                with patch.dict("os.environ", {"BS20_TAIL_SITE": site, "BS20_TAIL_FINE": "1"}):
+                    proof = {}
+                    self.assertEqual(measure(run, None, None, states, None, None, Path("out"),
+                                             NS(group=group), None, None, "guarded", proof), "fine_order")
+                    order = proof["execution_order"]
+                    self.assertEqual(sorted(order), ["fine_order","row_order","stage_order"])
+                    orders.append(tuple(order))
+                    self.assertEqual(proof["fine_over_stage"]["equal_registered_final_GETs_and_private_queues"],10)
+                    proof = {}
+                    self.assertEqual(measure(run, None, None, states, None, None, Path("out"),
+                                             NS(group=group), None, None, "natural", proof), "fine_order")
+                    self.assertNotIn("matched_stage",proof)
+        self.assertEqual(len(set(orders)),4)
+        g = dict(stage_arm="fine_order", saved_us={"graph":7.,"tail":2.},
+                 natural_control={"arms":{"rolling":{"archive":"local"}}},
+                 fine_over_row={"saved_mean_us":{"graph":4.,"tail":3.}},
+                 fine_over_stage={"saved_mean_us":{"graph":2.,"tail":1.}})
+        self.assertEqual(promotion(g), "local")
+        g["fine_over_stage"]["saved_mean_us"]["graph"] = -.1
+        self.assertIsNone(promotion(g))
 
     def test_natural_promotion_checks_both_effects(self):
         g=dict(stage_arm="stage_order",natural_control={"arms":{"rolling":{"archive":"paired"}}},

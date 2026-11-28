@@ -45,7 +45,41 @@ def address_digest(state, counts, stamps):
     return digest.hexdigest()
 
 
-def guarded_calls(states, traffic, receipts, schedules):
+# Timestamps are software observations. Slot 24 on the stage arm can also
+# include work for the sibling row before this row's own retirement routine.
+QUERY_MARKS = {"wqes_ready": 14, "first_post_returned": 4, "index_done": 16,
+               "retirement_entered": 24, "query_finished": 10}
+
+
+def query_marks(stamps, count, origin, mhz, *, fine=False):
+    start, end = int(stamps[0]), int(stamps[10])
+    if not 0 < origin <= start <= end:
+        raise ValueError("Invalid terminal lifetime")
+    marks = {}
+    for name, slot in QUERY_MARKS.items():
+        if name == "first_post_returned" and not count:
+            marks[name] = None
+            continue
+        tick = int(stamps[slot])
+        if not start <= tick <= end:
+            raise ValueError(f"Missing guarded terminal clock {name}")
+        marks[name] = (tick - origin) / mhz
+    if count and marks["wqes_ready"] > marks["first_post_returned"]:
+        raise ValueError("First doorbell predates prepared WQEs")
+    if fine:
+        consumed = int(stamps[23])
+        if count:
+            if not int(stamps[4]) <= consumed <= int(stamps[24]):
+                raise ValueError("Missing or out-of-order last private CQ consumption")
+            marks["last_private_cq_consumed"] = (consumed - origin) / mhz
+        elif consumed:
+            raise ValueError("An empty GET list recorded a private CQ")
+        else:
+            marks["last_private_cq_consumed"] = None
+    return marks
+
+
+def guarded_calls(states, traffic, receipts, schedules, arm):
     calls = []
     mhz = states[0].forward.calibrate_counter_mhz()
     if mhz is None or not np.isfinite(mhz) or mhz <= 0:
@@ -61,20 +95,13 @@ def guarded_calls(states, traffic, receipts, schedules):
         t0 = ts[:,:,0].min()
         pair_clocks = []
         for a, b in pairs:
-            def first_post(row):
-                active = counts[row] > 0
-                if not active.any():
-                    return None
-                times = ts[row,active,4]
-                if np.any(times < ts[row,active,0]) or np.any(times > ts[row,active,10]):
-                    raise ValueError("Missing first private Post timestamp")
-                return int(times.min())
-            pa, pb = first_post(a), first_post(b)
-            if np.any(ts[[a,b],:,10] < ts[[a,b],:,0]) or not t0:
-                raise ValueError("Invalid paired worker start/finish")
-            pair_clocks.append(dict(first=a, second=b, first_post_us=None if pa is None else (pa-t0)/mhz,
-                                    second_post_us=None if pb is None else (pb-t0)/mhz,
-                                    finish_us=(int(ts[[a,b],:,10].max())-t0)/mhz))
+            q_clocks = [[query_marks(ts[row,q], counts[row,q], t0, mhz, fine=arm == "fine_order")
+                         for q in range(4)] for row in (a,b)]
+            first_posts = [min((q["first_post_returned"] for q in row if q["first_post_returned"] is not None),
+                               default=None) for row in q_clocks]
+            pair_clocks.append(dict(first=a, second=b, per_query=q_clocks, first_post_us=first_posts[0],
+                                    second_post_us=first_posts[1],
+                                    finish_us=max(q["query_finished"] for row in q_clocks for q in row)))
         ordered = rec["ordered"]
         calls.append(dict(phase=rec["phase"], owners=rec["owners"], pairs=pairs, singles=singles,
                           window=ordered["actual_window_sha256"], final=ordered["actual_final_sha256"],
@@ -83,17 +110,30 @@ def guarded_calls(states, traffic, receipts, schedules):
 
 
 def paired_result(row, stage):
-    if (row["stage_arm"] != "row_order" or stage["stage_arm"] != "stage_order" or row["symbol"] == stage["symbol"]
+    allowed = {("row_order", "stage_order"), ("row_order", "fine_order"), ("stage_order", "fine_order")}
+    if ((row["stage_arm"],stage["stage_arm"]) not in allowed or row["symbol"] == stage["symbol"]
             or row["li_build_fingerprint"] != stage["li_build_fingerprint"]
             or row["graph_protocol"] != stage["graph_protocol"] or len(row["stage_calls"]) != 10
             or len(stage["stage_calls"]) != 10):
         raise ValueError("Expected two distinct tail images on the same ten-call LI protocol")
     delta = {key: [] for key in ("first_post_us","second_post_us","finish_us")}
+    query_delta = {role: {k: [] for k in QUERY_MARKS} for role in ("first", "second")}
     for i, (a,b) in enumerate(zip(row["stage_calls"],stage["stage_calls"],strict=True)):
         for k in ("phase","owners","pairs","singles","window","final","bound_private_GETs"):
             if a[k] != b[k]:
                 raise ValueError(f"Scheduling arms differ in call {i}: {k}")
         for left,right in zip(a["pair_clocks"],b["pair_clocks"],strict=True):
+            if (left["first"], left["second"]) != (right["first"], right["second"]):
+                raise ValueError("Different rows in guarded team clock records")
+            for role_index, role in enumerate(query_delta):
+                for q in range(4):
+                    for mark in QUERY_MARKS:
+                        x = left["per_query"][role_index][q][mark]
+                        y = right["per_query"][role_index][q][mark]
+                        if (x is None) != (y is None):
+                            raise ValueError("Measured Post eligibility differs between scheduling arms")
+                        if x is not None:
+                            query_delta[role][mark].append(x-y)
             for key in delta:
                 x,y=left[key],right[key]
                 if (x is None) != (y is None):
@@ -103,26 +143,60 @@ def paired_result(row, stage):
     return dict(equal_registered_final_GETs_and_private_queues=10, identical_pairs_and_singles=10,
                 saved_mean_us={k:row["mean_us"][k]-stage["mean_us"][k] for k in ("graph","LI","tail")},
                 saved_P50_us={k:row["p50_us"][k]-stage["p50_us"][k] for k in ("LI","tail")},
+                query_marks_saved_us={role:{k:dict(matched=len(v), mean=mean(v), P50=median(v))
+                                                  if v else dict(matched=0) for k,v in samples.items()}
+                                      for role,samples in query_delta.items()},
                 per_pair_critical_timing_saved_us={
                     k:dict(matched=len(v),mean=mean(v),P50=median(v)) if v else dict(matched=0)
                     for k,v in delta.items()})
 
 
 def measure(run, ex, torch, states, sequence, config, directory, args, oracle, control, scope, proof):
+    fine = os.environ.get("BS20_TAIL_FINE") == "1"
+    target = "fine_order" if fine else "stage_order"
     if scope == "natural":
-        return run(ex,torch,states,sequence,config,directory,args,oracle,control,scope,proof,stage_arm="stage_order")
-    # Counterbalance across G4/G7 on each host and reverse between hosts.
-    first_row = (os.environ["BS20_TAIL_SITE"] == "B20") == (args.group == 4)
-    order = ["row_order","stage_order"] if first_row else ["stage_order","row_order"]
+        return run(ex,torch,states,sequence,config,directory,args,oracle,control,scope,proof,stage_arm=target)
+    site = os.environ["BS20_TAIL_SITE"]
+    if fine:
+        orders = {("B20",4): ("row_order","stage_order","fine_order"),
+                  ("B20",7): ("fine_order","row_order","stage_order"),
+                  ("B24",4): ("stage_order","fine_order","row_order"),
+                  ("B24",7): ("row_order","fine_order","stage_order")}
+        order = list(orders[site,args.group])
+    else:
+        first_row = (site == "B20") == (args.group == 4)
+        order = ["row_order","stage_order"] if first_row else ["stage_order","row_order"]
     records, results = {}, {}
     for arm in order:
         records[arm] = {}
         results[arm] = run(ex,torch,states,sequence,config,Path(directory)/arm,args,oracle,control,scope,
                            records[arm],stage_arm=arm)
     row, stage = records["row_order"], records["stage_order"]
-    comparison = paired_result(row, stage)
-    proof.update(stage, matched_row=row, stage_over_row=comparison, execution_order=order)
-    return results["stage_order"]
+    proof.update(records[target], matched_row=row, stage_over_row=paired_result(row,stage), execution_order=order)
+    if fine:
+        proof.update(matched_stage=stage, private_cq_timing_us=fine_cq_stats(records[target]["stage_calls"]),
+                     fine_over_row=paired_result(row, records[target]),
+                     fine_over_stage=paired_result(stage, records[target]))
+    return results[target]
+
+
+def fine_cq_stats(calls):
+    out = {}
+    for i, role in enumerate(("first","second")):
+        consumed, after_first_post, to_retire = [], [], []
+        for call in calls:
+            for pair in call["pair_clocks"]:
+                for q in pair["per_query"][i]:
+                    tick = q["last_private_cq_consumed"]
+                    if tick is not None:
+                        consumed.append(tick)
+                        after_first_post.append(tick - q["first_post_returned"])
+                        to_retire.append(q["retirement_entered"] - tick)
+        out[role] = {k:dict(matched=len(v),mean=mean(v),P50=median(v)) if v else dict(matched=0)
+                     for k,v in (("last_private_cq_from_tail_entry",consumed),
+                                 ("first_post_to_last_private_cq",after_first_post),
+                                 ("last_private_cq_to_retire",to_retire))}
+    return out
 
 
 def describe_stages(result):
@@ -139,3 +213,20 @@ def describe_stages(result):
         if s["matched"]:
             print(f"{tag} paired_teams {k} row_minus_stage_mean/P50={s['mean']:+.2f}/{s['P50']:+.2f} "
                   f"matched_team_calls={s['matched']}/40")
+
+    if result["stage_arm"] == "fine_order":
+        fine = result["fine_over_stage"]
+        for name in ("fine_over_stage","fine_over_row"):
+            comp = result[name]
+            saved = comp["saved_mean_us"]
+            print(f"{tag} {name} saved_graph/LI/tail_mean_us="
+                  + "/".join(f"{saved[key]:+.2f}" for key in ("graph","LI","tail")))
+        for role, marks in fine["query_marks_saved_us"].items():
+            details = " ".join(f"{name}={stats['mean']:+.2f}/{stats['P50']:+.2f}(n={stats['matched']})"
+                               for name,stats in marks.items() if stats["matched"])
+            print(f"{tag} {role}_row guard_relative_to_tail_entry stage_minus_fine_mean/P50_us {details}")
+
+        for role, marks in result["private_cq_timing_us"].items():
+            detail = " ".join(f"{k}={v['mean']:.2f}/{v['P50']:.2f}(n={v['matched']})"
+                              for k,v in marks.items() if v["matched"])
+            print(f"{tag} {role}_row fine_only_private_CQ_software_consumption_mean/P50_us {detail}")

@@ -87,6 +87,7 @@ def fixed_stage_records(events, scope, *, fused, batch, strict_bounds=False, exp
         if not fused or (batch, expected_tail) not in (
             (32, "v9_test_two_row_terminal"), (20, "v9_parallel_terminal_large_bs20_overlap"),
             (20, "v9_parallel_terminal_large_bs20_row_order"), (20, "v9_parallel_terminal_large_bs20_stage_order"),
+            (20, "v9_parallel_terminal_large_bs20_fine_order"),
         ):
             raise ValueError(f"Unexpected experimental tail {expected_tail} for BS{batch}")
         names["tail"] = (expected_tail,)
