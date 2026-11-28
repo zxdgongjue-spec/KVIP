@@ -43,6 +43,16 @@ case "$mode" in
     fi
     packed_input=(--synthetic "$trial")
     ;;
+  windowq-msprof)
+    trace_runner="$repo/tests/operators/lifetch/support/windowq_msprof_a5_12.sh"
+    if [[ "${1:-}" == --dry-run ]]; then
+      exec bash "$trace_runner" --dry-run
+    fi
+    if (( $# != 2 )); then
+      printf '%s\n' 'windowq-msprof requires SMALL_RESULT_ROOT and LARGE_RESULT_ROOT.' >&2
+      exit 2
+    fi
+    ;;
   packed|q1-w2) ;;
   *)
     printf '%s\n' 'Usage:' '  run_fixed_q4_a5_12.sh packed G2_PREPARED_TRACE [runner options]' \
@@ -51,6 +61,7 @@ case "$mode" in
       '  run_fixed_q4_a5_12.sh packed-large-q1-pair [runner options]' \
       '  run_fixed_q4_a5_12.sh packed-large-q-policy [runner options]' \
       '  run_fixed_q4_a5_12.sh packed-q1-switch [runner options]' \
+      '  run_fixed_q4_a5_12.sh windowq-msprof SMALL_RESULT_ROOT LARGE_RESULT_ROOT' \
       '  run_fixed_q4_a5_12.sh q1-w2 MR35_CHECKOUT MAIN_CHECKOUT' \
       '  run_fixed_q4_a5_12.sh --dry-run'
     if [[ "$mode" == --help || "$mode" == -h ]]; then exit 0; fi
@@ -164,6 +175,10 @@ if not callable(lidu_fused_batch_get_prepare_mtp_out):
     raise SystemExit("LIDU registration is unavailable")
 print("CANN, KVAF and LIDU OK")
 PY
+
+if [[ "$mode" == windowq-msprof ]]; then
+  exec bash "$trace_runner" "$repo" "$physical_npu" "$device" "$kvaf" "$py" "$results" "$@"
+fi
 
 if [[ "$mode" != q1-w2 ]]; then
   out=$(mktemp -d "$results/packed-$packed_name-card${physical_npu}.XXXXXX")
