@@ -18,15 +18,15 @@ from test_bs20_stage_intervals import example
 def test_full_index_clock_uses_two_rows_of_mailbox_and_includes_join():
     stamps, counts=example()
     rows=(12,19)
-    words=np.zeros(81,dtype=np.int64)
+    words=np.zeros(81*16,dtype=np.int64)
     words[0]=20
-    clock=words[1:].reshape(20,4)
-    clock[12]=[360,361,362,363]
-    clock[19]=[450,452,453,451]
+    clock=words[16:].reshape(20,4,16)
+    clock[12,:,0]=[360,361,362,363]
+    clock[12,:,1]=[450,452,453,451]
     assert index_envelope(words,rows,stamps,2.,4)["team_join_span_us"]==46.5
     with pytest.raises(ValueError):
         index_envelope(words,rows,stamps,2.,2)
-    clock[19,2]=300
+    clock[12,2,1]=300
     with pytest.raises(ValueError):
         index_envelope(words,rows,stamps,2.,4)
     ok=inspect_pair(stamps,counts,rows,100,2.,require_team_order=True,row_totals=[90,90],index_workers=4)
@@ -92,7 +92,7 @@ def test_reuses_exact_official_graph(monkeypatch,workers,missing,extra):
     frozen=Ledger()
     states=[NS(device="npu",batch=20,lease=lease,
                forward=NS(set_diagnostics=lambda flag:None,terminal=NS(times=np.zeros(1).view(Probe))),
-               _bs20_index_probe=np.r_[workers or 0,np.zeros(80,dtype=int)].view(Probe),
+               _bs20_index_probe=np.r_[workers or 0,np.zeros(16*81-1,dtype=int)].view(Probe),
                check_completion=lambda:None) for _ in range(10)]
     proof={}
     monkeypatch.setattr(d,"missing_stage_clocks",lambda *args:missing)

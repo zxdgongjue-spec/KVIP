@@ -58,7 +58,7 @@ def collect_at_validation_end(torch, states, frozen, arm, index_workers, read_sc
                 s.forward.terminal.times.zero_()
                 if index_workers:
                     probe = s._bs20_index_probe
-                    if probe.numel()!=1+s.batch*4 or int(probe[0].item()) != index_workers:
+                    if probe.numel()!=16*(1+s.batch*4) or int(probe[0].item()) != index_workers:
                         raise ValueError("Unexpected Index clock mailbox or worker setting")
                     probe[1:].zero_()
                     probe[0] = index_workers | 16
@@ -86,14 +86,21 @@ def collect_at_validation_end(torch, states, frozen, arm, index_workers, read_sc
 def index_envelope(words, rows, timestamps, frequency, workers):
     words = np.asarray(words, dtype=np.int64)
     batch = len(timestamps)
-    if words.shape!=(1+4*batch,) or int(words[0])!=16+workers:
+    if words.shape!=(16*(1+4*batch),) or int(words[0])!=16+workers:
         raise ValueError("Missing detailed same-kernel Index probe")
-    data = words[1:].reshape(batch,4)
+    data = words[16:].reshape(batch,4,16)
     first, second = rows
-    enter, leave = data[first], data[second]
+    if np.any(data[second]) or np.any(data[first,:,2:]):
+        raise ValueError("Index probe wrote outside the four paired first-row private cache lines")
+    enter, leave = data[first,:,0], data[first,:,1]
     lower = np.maximum(timestamps[first,:,4], timestamps[second,:,4])
     upper = np.minimum(timestamps[first,:,10], timestamps[second,:,10])
     if np.any(enter<=0) or np.any(enter<lower) or np.any(leave<=enter) or np.any(leave>upper):
         raise ValueError("Complete Index clock interval is invalid or outside the query lifetime")
+    for row in rows:
+        starts, ends = timestamps[row,:,8], timestamps[row,:,16]
+        active = starts != 0
+        if not np.array_equal(active,ends != 0) or np.any(enter[active] > starts[active]) or np.any(ends[active] > leave[active]):
+            raise ValueError("Full Index interval does not enclose the worker's recorded Index execution")
     return dict(team_join_span_us=(int(leave.max())-int(enter.min()))/frequency,
                 by_q_us=((leave-enter)/frequency).tolist())
