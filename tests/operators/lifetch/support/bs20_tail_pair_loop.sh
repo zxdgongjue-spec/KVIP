@@ -10,12 +10,17 @@ bs20_tail_pair_collect() {
     local group arm ref pair dir trace backup prep reference_placement prepared_bank node adapter
     local requested=0 reused=0 cell_start phase artifact=tail-diagnostic.json dest
     local recovery_tool="$controller_root/tests/operators/lifetch/support/bs20_tail_recovery.py"
-    local -a phases=(fixed rolling)
+    local -a phases=(fixed rolling) groups=(4 7)
     if [[ ${BS20_TAIL_RECOVERY:-0} == 1 ]]; then
         phases=(guarded natural)
         artifact=candidate.json
     fi
-    for group in 4 7; do
+    if [[ ${BS20_WINDOW_CQ_PROBE:-0} == 1 ]]; then
+        phases=(rolling)
+        groups=(7)
+        artifact=window-cq.json
+    fi
+    for group in "${groups[@]}"; do
         trace=
         pair="$out/g$group"
         prepared_bank="$pair/donors"
@@ -89,6 +94,11 @@ bs20_tail_pair_collect() {
         done
         if [[ -d $prepared_bank ]]; then rm -rf -- "$prepared_bank"; fi
     done
+    if [[ $artifact == window-cq.json ]]; then
+        local return_file="$work/$BS20_TAIL_SITE-NPU$peer_physical_npu-BS20-window-CQ-${BS20_TAIL_CONTROLLER_REV:0:8}.json"
+        "$PYTHON" -B "$controller_root/tests/operators/lifetch/support/bs20_w3_probe.py" "$out/g7/rolling/$artifact" "$return_file" >&3
+        return
+    fi
     if [[ $artifact == candidate.json ]]; then
         "$PYTHON" -B "$recovery_tool" publish "$out" "$work/$BS20_TAIL_SITE-NPU$peer_physical_npu-BS20-tail-${BS20_TAIL_EXPERIMENT:-recovery}-${BS20_TAIL_CONTROLLER_REV:0:8}.json" >&3
         echo "RECOVERY_COMPLETE new_cells=$requested reused_cells=$reused RESULT_ROOT=$out" >&3

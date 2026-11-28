@@ -64,6 +64,7 @@ def read_probe():
 
 def run(a):
     probe = read_probe()
+    window_probe = os.environ.get("BS20_WINDOW_CQ_PROBE") == "1"
     sys.path.insert(0, str(a.timed / "tests/operators/lifetch/support"))
     import kvaf
     import kvip
@@ -200,6 +201,8 @@ def run(a):
                               == wanted["actual_final_destinations_sha256"]))
         # Keep each state's registered output, remote table and private SQ/CQ
         # alive until the transport-only control finishes on these exact buffers.
+        if window_probe:
+            return dict(correctness="PASS", failures=[])
         pure_get = bs20_pure_get.measure(torch_mod, states, journals, [call["tail"] for call in proof],
                                         mhz, a.timed, ex.NativeFetchSession.quarantine)
         return dict(correctness="PASS", failures=[])
@@ -212,10 +215,28 @@ def run(a):
                     controller=os.environ["BS20_TAIL_CONTROLLER_REV"], correctness="PASS"))
         return
     if (result["correctness"] != "PASS" or result["failures"] or result["runtime_workers"] != 32
-            or len(proof) != CALLS or pure_get is None):
+            or len(proof) != CALLS or (not window_probe and pure_get is None)):
         raise ValueError("Original eager validation or private diagnostic failed")
     controller = Path(__file__).resolve().parents[4]
     controller_commit = subprocess.check_output(["git", "-C", controller, "rev-parse", "HEAD"], text=True).strip()
+    if window_probe:
+        if arm != "rolling" or a.group != 7:
+            raise ValueError("Window first-CQ probe requires rolling G7")
+        calls = []
+        for entry in proof:
+            observation = entry["tail"]["decoded"]["window_cq_at_first_final"]
+            calls.append(dict(ordinal=entry["ordinal"], clock_mhz=entry["tail"]["clock_mhz"],
+                              window_hash=entry["direct_guard"]["actual_window_sha256"],
+                              final_source_hash=entry["direct_guard"]["actual_final_sources_sha256"],
+                              final_destination_hash=entry["direct_guard"]["actual_final_destinations_sha256"],
+                              archived_final_destination_match=entry["archived_final_destination_match"],
+                              traffic=entry["traffic"]["posted_per_window"], final_tokens=entry["traffic"]["final"],
+                              **observation))
+        atomic_json(a.output/"window-cq.json", dict(correctness="PASS", identity=identity, controller=controller_commit,
+                    archived_four_window_source=str(source), arm=arm, pure_get_submissions=0, calls=calls,
+                    captured_workload_graphs=1, diagnostic_graph_submissions=1,
+                    clock_definition="unmodified private doorbell bounded by pre/post AIV cycle readings"))
+        return
     atomic_json(a.output/"tail-diagnostic.json", dict(input_archive=str(source), identity=identity, bs20_arm=arm,
                 controller_commit=controller_commit,
                 cold_build_fingerprint=guarded["cold_build_fingerprint"], diagnostics_origin=ORIGIN,

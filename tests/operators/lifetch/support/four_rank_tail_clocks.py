@@ -4,6 +4,7 @@ import ctypes
 import fcntl
 import hashlib
 import math
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -19,9 +20,12 @@ def build_probe(repo, normal_library, sdk_build, soc):
     op = repo / "csrc/operators/lightning_indexer_with_fetch"
     src = Path(__file__).with_name("terminal_batch_clock_native")
     digest = hashlib.sha256(normal_library.parent.name.encode())
+    observe_windows = os.environ.get("BS20_WINDOW_CQ_PROBE") == "1"
     for file in sorted(src.iterdir()):
-        if file.is_file():
+        if file.is_file() and (observe_windows or file.name != "window_ready.h"):
             digest.update(file.read_bytes())
+    if observe_windows:
+        digest.update(Path(__file__).with_name("bs20_w3_probe.py").read_bytes())
     folder = normal_library.parent / ("terminal-private-clock-" + digest.hexdigest()[:16])
     folder.mkdir(exist_ok=True)
     library = folder / "libterminal_clock_bridge.so"
@@ -46,6 +50,9 @@ def build_probe(repo, normal_library, sdk_build, soc):
                     if status.returncode:
                         output.flush()
                         raise build_failure(log, "terminal batch clocks", status.returncode)
+                    if command[0] == "patch" and observe_windows:
+                        from bs20_w3_probe import instrument
+                        instrument(stage, src)
                 (stage / "build/libterminal_clock_bridge.so").replace(library)
     return ctypes.CDLL(str(library))
 
@@ -190,7 +197,8 @@ def attach_probe(state, repo, library=None):
     tail = ctypes.cast(lib.kvip_test_terminal_clocks, ctypes.c_void_p)
     hot = ctypes.cast(state.rotating.library.aclrtlaunch_v9_li_large_hot, ctypes.c_void_p)
     fwd, terminal = state.forward, state.forward.terminal
-    words = torch.zeros((3, state.batch, 4, 32), dtype=torch.int64, device=state.device)
+    planes = 4 if os.environ.get("BS20_WINDOW_CQ_PROBE") == "1" else 3
+    words = torch.zeros((planes, state.batch, 4, 32), dtype=torch.int64, device=state.device)
     pointer = torch.tensor(list(struct.pack("<Q", words.data_ptr())), dtype=torch.uint8, device=state.device)
     saved = fwd.terminal_function
     old_pointer = terminal.workspace[32:40].clone()
@@ -219,9 +227,13 @@ def read_bound_probe(state, mhz, *, group=None, verbose=True, verify_index=True)
 
     words = state._terminal_probe[0]
     fwd = state.forward
-    stamps, detail, observed = words.cpu().tolist()
+    planes = words.cpu().tolist()
+    stamps, detail, observed = planes[:3]
     window_events = state.rotating.events.cpu().numpy().view("<u8").tolist()
     report = decode(stamps, detail, mhz, window_events, observed)
+    if len(planes) == 4:
+        from bs20_w3_probe import decode as decode_window_observations
+        report["window_cq_at_first_final"] = decode_window_observations(planes[3], report)
     if verify_index:
         check_ordered_index(state, state.initial.captured_layout, state.initial.captured_hot_valid)
     # The original Index journal separates initial window admissions from the final assignments.
