@@ -69,11 +69,13 @@ def expected_table(values, batch=20):
     return table
 
 
-def attach(states,timed_repo,arm,final_counts=None):
+def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None):
     batch=states[0].batch if states else 0
     if arm not in ARMS or batch not in BATCHES or any(s.batch!=batch or s.large_window_launch.window_policy!="four-ranks"
                          or s.large_window_launch.trace_only for s in states):
         raise ValueError("Expected fixed large-batch Q4 four-window candidate or matched-pair control")
+    if index_workers is not None and (arm != "fine_order" or index_workers not in (2,4)):
+        raise ValueError("Paired Index needs two or four workers on the fine-order arm")
     if final_counts is not None and len(final_counts)!=len(states):
         raise ValueError("Missing per-state guarded GET counts")
     _, normal, sdk, soc, _ = states[0].large_window_build_args
@@ -86,6 +88,22 @@ def attach(states,timed_repo,arm,final_counts=None):
         if target.numel()!=16 or int(target[15].item())!=(prior.data_ptr() if prior is not None else 0):
             raise ValueError("Terminal binding reserved[8] is occupied")
         checked_workspace(state.forward,batch=batch,validate_only=True)
+        prior_probe = getattr(state, "_bs20_index_probe", None)
+        if arm == "fine_order" and int(target[14].item()) != (prior_probe.data_ptr() if prior_probe is not None else 0):
+            raise ValueError("Terminal binding reserved[7] is occupied")
+        if index_workers is not None or prior_probe is not None:
+            if index_workers is None:
+                target[14] = 0
+                state._bs20_index_probe = None
+            else:
+                probe = prior_probe
+                if probe is None:
+                    probe = torch.zeros(1 + 4*batch, dtype=torch.int64, device=state.device)
+                else:
+                    probe.zero_()
+                probe[0] = index_workers
+                target[14] = probe.data_ptr()
+                state._bs20_index_probe = probe
         if final_counts is None:
             guard=None
         else:

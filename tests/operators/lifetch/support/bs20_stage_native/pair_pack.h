@@ -118,6 +118,15 @@ __aicore__ inline void RunFine(GM_ADDR binding,uint32_t first,uint32_t second,ui
         progress.Attach(r,rows[side],q,states[side],side);
     }
     PairFence(firstFlags,q,gen,26);
+    // Dedicated test binding. The official ten-call graph leaves detailed clocks disabled.
+    auto indexProbe=reinterpret_cast<__gm__ uint64_t*>(r->reserved[7]);
+    const bool timeIndex=indexProbe && (indexProbe[0] & 16U) && (r->options & 1U);
+    const uint64_t indexBegin=timeIndex ? GetSystemCycle() : 0;
     IndexBoth(binding,first,second,q,states,progress);
+    if(timeIndex){
+        const uint64_t indexEnd=GetSystemCycle();
+        indexProbe[1+first*4+q]=indexBegin;
+        indexProbe[1+second*4+q]=indexEnd;
+    }
     progress.Finish(r,states);
 }
