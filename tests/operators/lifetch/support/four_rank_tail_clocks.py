@@ -33,8 +33,9 @@ def build_probe(repo, normal_library, sdk_build, soc):
                 stage = Path(tmp)
                 for name in ("kernel.cpp", "bridge.cpp", "CMakeLists.txt"):
                     shutil.copyfile(src / name, stage / name)
-                for name in ("row_kernel.h", "terminal_transport.h"):
+                for name in ("row_kernel.h", "terminal_transport.h", "terminal_schedule.h"):
                     shutil.copyfile(op / "op_kernel/terminal" / name, stage / name)
+                shutil.copyfile(op / "op_kernel/staged_fetch_worker.h", stage / "staged_fetch_worker.h")
                 for command in (
                     ["patch", "--batch", "--fuzz=0", "-p1", "-i", str(src / "device-clock.patch")],
                     ["cmake", "-S", ".", "-B", "build", f"-DOP={op}", f"-DSOC_VERSION={soc}",
@@ -56,7 +57,82 @@ def expected_final_prefixes(own, total):
     return list(dict.fromkeys([*ends, own]))
 
 
-def decode(stamps, detail, mhz):
+def decode_team_assignments(stamps, records):
+    """Decode the schedule recorded by all four Qs. Legacy probe words are zero."""
+    if all(not any(t) for row in records for t in row):
+        return None
+    batch = len(stamps)
+    versions = {team[0] for row in records for team in row}
+    require(len(versions) == 1 and versions <= {1, 2}, "Invalid team clock schema version")
+    assignments = []
+    for row, teams in enumerate(records):
+        _, team, previous = teams[0]
+        require(all(candidate == teams[0] for candidate in teams), f"R{row}: Qs disagree on the actual team")
+        require(1 <= team <= 16 and 0 <= previous <= batch,
+                f"R{row}: invalid team clock record")
+        assignments.append(dict(row=row, team=team-1, predecessor=previous-1 if previous else None))
+
+    roots = [entry["team"] for entry in assignments if entry["predecessor"] is None]
+    preceding = [entry["predecessor"] for entry in assignments if entry["predecessor"] is not None]
+    require(sorted(roots) == list(range(16)) and len(set(preceding)) == len(preceding),
+            "Expected one root per resident team and at most one successor per row")
+    for entry in assignments:
+        row, previous = entry["row"], entry["predecessor"]
+        if previous is None:
+            continue
+        require(assignments[previous]["team"] == entry["team"]
+                and max(t[10] for t in stamps[previous]) <= min(t[0] for t in stamps[row]),
+                f"R{row}: predecessor's team or retirement time does not match")
+    return assignments
+
+
+def decode_prefetch(stamps, detail, mhz, window_events):
+    """Attribute queue-order observations to windows only for one CQE per nonempty window."""
+    if detail[0][0][5] != 2:
+        return None
+    if window_events is not None:
+        require(len(window_events) == 4 and all(len(w) == len(stamps) for w in window_events),
+                "Invalid four-window events for prefetch CQ mapping")
+    out = []
+    for row, (stamp, extra) in enumerate(zip(stamps, detail, strict=True)):
+        q2 = stamp[1]
+        pending, begin, end, polls, *cycles = extra[1][24:32]
+        require(all(not any(extra[q][24:]) for q in (0, 2, 3)), f"R{row}: only Q2 may observe prefetch CQEs")
+        require(0 <= pending <= 4 and q2[24] <= begin <= end <= q2[17] and polls >= pending,
+                f"R{row}: invalid aggregate prefetch drain clocks or counts")
+        observed = cycles[:pending]
+        require(all(begin <= tick <= end for tick in observed) and observed == sorted(observed)
+                and not any(cycles[pending:]), f"R{row}: invalid prefetch CQE clocks")
+        windows = None
+        reason = "missing_window_events"
+        if window_events is not None:
+            posts = []
+            for epoch, events in enumerate(window_events):
+                event = events[row]
+                require(len(event) == 16 and event[2] >> 32 == epoch and event[3] == 1,
+                        f"R{row} W{epoch}: incomplete or wrong prefetch event")
+                if event[10]:
+                    posts.append((epoch, event[10], event[11], event[12]))
+            if len(posts) != pending:
+                reason = "prefetch_CQE_count_differs_from_nonempty_windows"
+            else:
+                reason = "ordered_one_CQE_per_nonempty_window"
+                windows = []
+                for (epoch, tokens, first, last), tick in zip(posts, observed, strict=True):
+                    if not 0 < first <= last <= begin:
+                        first = last = None
+                        reason = "ordered_one_CQE_per_nonempty_window_post_clocks_incomplete"
+                    windows.append(dict(window=epoch, tokens=tokens, first_post=first, last_post=last,
+                                        observed_cq=tick,
+                                        first_post_to_observed_us=(tick-first)/mhz if first is not None else None))
+        out.append(dict(row=row, pending_before_drain=pending, drain_begin=begin, drain_end=end, polls=polls,
+                        drain_us=(end-begin)/mhz, prefetch_join_us=(q2[17]-q2[24])/mhz,
+                        observed_cqe_cycles=observed, windows=windows, window_mapping=reason,
+                        last_nonempty_window=windows[-1] if windows else None))
+    return out
+
+
+def decode(stamps, detail, mhz, window_events=None):
     require(math.isfinite(mhz) and mhz > 0 and len(stamps) == len(detail), "Invalid clock calibration/shape")
     origin = min(q[0] for row in stamps for q in row)
     last_row, last_q = max(((r, q) for r in range(len(stamps)) for q in range(4)),
@@ -70,7 +146,7 @@ def decode(stamps, detail, mhz):
             own = t[20]
             ends = expected_final_prefixes(own, total)
             require(len(extra) == 32 and extra[0] == len(ends) and extra[1:1+len(ends)] == ends,
-                    f"G7 R{r} Q{q+1}: evaluated prefix counts do not match")
+                    f"R{r} Q{q+1}: evaluated prefix counts do not match")
             windows = []
             last = t[16]
             for b, end in enumerate(ends):
@@ -79,7 +155,7 @@ def decode(stamps, detail, mhz):
                     at = [t[15], t[4], at[2], at[3]]
                 require(at[0] <= at[1] <= at[2] <= at[3] <= t[24] and at[0] > 0
                         and (last <= at[0] if b else at[1] <= t[26] <= t[16] <= at[2]),
-                        f"G7 R{r} Q{q+1}: invalid Post/Index/CQ chronology")
+                        f"R{r} Q{q+1}: invalid Post/Index/CQ chronology")
                 windows.append(dict(prefix_end=end, post_begin=at[0], post_end=at[1],
                                     drain_begin=at[2], drain_end=at[3]))
                 last = at[3]
@@ -87,11 +163,13 @@ def decode(stamps, detail, mhz):
                        start_us=(t[0]-origin)/mhz, until_exit_us=(t[10]-origin)/mhz,
                        index_begin=t[26], index_end=t[16], batches=windows,
                        last_final_cq_to_exit_us=(t[10]-last)/mhz if windows else None))
+    teams = decode_team_assignments(stamps, [[extra[5:8] for extra in row] for row in detail])
     return dict(last_row=last_row, last_q=last_q+1, qs=out, origin=origin,
-                terminal_span_us=(stamps[last_row][last_q][10]-origin)/mhz)
+                terminal_span_us=(stamps[last_row][last_q][10]-origin)/mhz, team_assignments=teams,
+                prefetch_by_row=decode_prefetch(stamps, detail, mhz, window_events))
 
 
-def collect(state, directory, repo):
+def collect(state, directory, repo, *, group=None):
     import torch
     from large_batch_pair import check_ordered_index
     launch = state.large_window_launch
@@ -124,7 +202,8 @@ def collect(state, directory, repo):
     fwd.set_diagnostics(False)
     stream.synchronize()
     stamps, detail = words.cpu().tolist()
-    report = decode(stamps, detail, mhz)
+    window_events = state.rotating.events.cpu().numpy().view("<u8").tolist()
+    report = decode(stamps, detail, mhz, window_events)
     check_ordered_index(state, state.initial.captured_layout, state.initial.captured_hot_valid)
     # The original Index journal separates initial window admissions from the final assignments.
     # Keep token/slot identities for later CPU comparisons of this specific diagnostic call.
@@ -137,7 +216,8 @@ def collect(state, directory, repo):
         for i, (first, end) in enumerate(zip(window_ends, journal_ends))
     ]
     r, q = report["last_row"], report["last_q"]
-    print(f"LAST_TEAM G7 BS{state.batch} row={r} Q={q} diagnostic_span_us={report['terminal_span_us']:.2f}")
+    label = f"G{group} BS{state.batch}" if group is not None else f"BS{state.batch}"
+    print(f"LAST_TEAM {label} row={r} Q={q} diagnostic_span_us={report['terminal_span_us']:.2f}")
     useful = [x for x in report["qs"] if x["batches"]]
     latest = max(useful, key=lambda x:x["batches"][-1]["drain_end"]) if useful else None
     for entry in report["qs"]:
@@ -147,8 +227,9 @@ def collect(state, directory, repo):
         drains = "/".join(f"{(c['drain_end']-c['drain_begin'])/mhz:.2f}" for c in spans) or "-"
         posts = "/".join(f"{(c['post_end']-report['origin'])/mhz:.2f}" for c in spans) or "-"
         after = entry["last_final_cq_to_exit_us"]
-        print(f"BATCH_CLOCK G7 BS{state.batch} row={entry['row']} Q={entry['query']} final={entry['own']} "
+        print(f"BATCH_CLOCK {label} row={entry['row']} Q={entry['query']} final={entry['own']} "
               f"post_end_from_first_entry_us={posts} Index_join_us={entry['phases_us']['Index_join']:.2f} "
               f"drain_duration_us={drains} last_final_CQ_to_exit_us={after if after is None else round(after,2)}")
     return dict(clock_mhz=mhz, separate_terminal_query_stamps=stamps, prefix_clock_words=detail,
+                separate_window_event_u64=window_events,
                 decoded=report, final_index_assignments_by_row=final_assignments, ordered_Index_rows=state.batch)

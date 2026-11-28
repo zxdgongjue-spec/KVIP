@@ -80,6 +80,13 @@ if [[ -n $bs32_li ]]; then
 fi
 peer_physical_npu=4
 paired_arm=${BS20_ROSTER_ARM:-}${BS32_STREAM_ARM:-}
+tail_pair=${BS20_TAIL_PAIR_ROOT:-}
+if [[ -n $tail_pair ]]; then
+    [[ $standalone == 1 && ${batches[*]} == 20 && ${groups[*]} == '4 7' && -z $paired_arm &&
+       -d ${BS20_TAIL_PAIR_FIXED_ROOT:-} && -d ${BS20_TAIL_PAIR_ROLLING_ROOT:-} &&
+       -d ${BS20_TAIL_PAIR_NATURAL_ROOT:-} ]] || { echo 'Invalid BS20 tail-pair configuration' >&2; exit 2; }
+    paired_arm=bs20-tail-pair
+fi
 score_donor_phase=${BS20_SCORE_DONOR_PHASE:-0}
 case $score_donor_phase in
     0|1|2|3) ;;
@@ -164,7 +171,15 @@ if [[ -n $diag_source ]]; then
 fi
 native=$(git -C "$root" rev-parse HEAD)
 resuming=0
-if [[ -n ${PEER_PACKED_RESUME:-} ]]; then
+if [[ -n $tail_pair ]]; then
+    [[ ${tail_pair%/*} == "$(cd "$area" && pwd -P)" && ${tail_pair##*/} == bs20-tail-pair-* &&
+       ! -L $tail_pair && -z ${PEER_PACKED_RESUME:-} && -z $follow_ref && -z $audit_mode &&
+       -z $diag_source && $local_windows == 0 && $four_ranks == 1 &&
+       ( $peer_physical_npu == 0 || $peer_physical_npu == 7 ) ]] ||
+        { echo 'Use bs20_tail_pair.sh for standalone donor-2 diagnostics' >&2; exit 2; }
+    out=$tail_pair
+    mkdir -p "$out"
+elif [[ -n ${PEER_PACKED_RESUME:-} ]]; then
     (( packed )) || { echo "Resume needs a packed measurement" >&2; exit 2; }
     resuming=1
     out=$(cd "$PEER_PACKED_RESUME" && pwd -P)
@@ -229,7 +244,7 @@ if (( packed_candidate )); then
     if ! flock -n 9; then
         echo "WAITING_FOR_CARD physical_NPU=$peer_physical_npu lock=$card_lock" >&3
         if command -v lslocks >/dev/null; then lslocks -n -o PID,COMMAND,PATH | grep -F -- "$card_lock" >&3 || true; fi
-        if [[ -n ${BS20_ROSTER_ARM:-}${BS32_STREAM_ARM:-} ]]; then
+        if [[ -n $paired_arm ]]; then
             flock -w "${PEER_PACKED_HBM_WAIT:-0}" 9 ||
                 { echo "CARD_BUSY physical_NPU=$peer_physical_npu; replay not started" >&3; exit 1; }
         else
@@ -325,7 +340,9 @@ if (( !resuming )); then
     printf '%s\n' "$actual" > "$out/kvaf_tree.txt"
     printf '%s\n' "$sdk_rev" > "$out/kvaf.txt"
 fi
-if [[ $local_windows == 1 ]]; then
+if [[ -n $tail_pair ]]; then
+    echo "CONFIG physical_NPU=$peer_physical_npu BS20 groups=4,7 timed_calls=0 diagnostic_calls_per_cell=1 baseline_runs=0" >&3
+elif [[ $local_windows == 1 ]]; then
     echo "LOCAL_WINDOW_CLOCKS physical_NPU=4 measured_calls=0 diagnostic_calls=1 per_shape=1 baseline_runs=0" >&3
 elif [[ -n $audit_mode ]]; then
     git -C "$controller_root" rev-parse HEAD > "$out/audit_reader.txt"
@@ -439,17 +456,24 @@ export PYTHON
 run_arm() (
     set -euo pipefail
     local group=$1 batch=$2 trace=$3 arm=$4 pair=$5 cohort=${6:-0}
+    local hbm_status
     if [[ -n ${BS20_ROSTER_ARM:-} ]]; then
         export BS20_ROSTER_GROUP=$group
     fi
     if [[ -n ${BS32_STREAM_FIXED_ROOT:-} ]]; then
         export BS32_STREAM_GROUP=$group
     fi
-    if [[ -n ${BS20_ROSTER_ARM:-}${BS32_STREAM_ARM:-} ]]; then
+    if [[ -n $tail_pair ]]; then
+        hbm_status=$("$PYTHON" -B "$controller_root/tests/operators/lifetch/support/packed_hbm.py" \
+            --batch "$batch" --wait "${PEER_PACKED_HBM_WAIT:-0}") ||
+            { echo "$hbm_status" >&3; exit 1; }
+        echo "$hbm_status" >&3
+    elif [[ -n ${BS20_ROSTER_ARM:-}${BS32_STREAM_ARM:-} ]]; then
         "$PYTHON" -B "$workers/packed_hbm.py" --batch "$batch" --wait "${PEER_PACKED_HBM_WAIT:-0}" >&3
     fi
     dir="$pair/$arm"
     mkdir "$dir"
+    if [[ -n $tail_pair ]]; then printf '%s\n' "$hbm_status" > "$dir/hbm.txt"; fi
     port=$("$PYTHON" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
     "${command[@]}" --listen 127.0.0.1 --port "$port" --memory-page-mode thp 9>&- >"$dir/cpu.log" 2>&1 &
     server=$!
@@ -470,6 +494,20 @@ run_arm() (
     grep -Fq "LISTEN address=127.0.0.1 port=$port" "$dir/cpu.log" || { tail -20 "$dir/cpu.log"; exit 1; }
     "$PYTHON" -B "$helpers/support/peer_thp.py" --unified-sdk --pid "$server" --log "$dir/cpu.log" --output "$dir/thp.json" --timeout 7200 9>&- &
     monitor=$!
+    if [[ -n $tail_pair ]]; then
+        local tool="$controller_root/tests/operators/lifetch/support/bs20_tail_clock_worker.py"
+        (cd "$dir" && timeout --kill-after=30s 7200s "$PYTHON" -B "$tool" "$root" \
+            "$BS20_TAIL_PAIR_ARCHIVE" "$BS20_TAIL_PAIR_NATURAL_ROOT" "$group" "$trace" \
+            "$sdk" "127.0.0.1:$port" "$prepared_bank" "$dir") >"$dir/worker.log" 2>&1 || {
+            rc=$?
+            echo "DIAGNOSTIC_FAILED G$group arm=$arm rc=$rc log=$dir/worker.log" >&3
+            tail -25 "$dir/worker.log"
+            exit "$rc"
+        }
+        wait "$monitor"
+        monitor=
+        return
+    fi
     if [[ $local_windows == 1 ]]; then
         local tool="$controller_root/tests/operators/lifetch/support/four_rank_diagnostic.py"
         (cd "$dir" && timeout --kill-after=30s 7200s "$PYTHON" -B "$tool" "$root" . "$group" "$batch" "$trace" \
@@ -536,6 +574,11 @@ run_arm() (
     wait "$monitor"
     monitor=
 )
+if [[ -n $tail_pair ]]; then
+    source "$controller_root/tests/operators/lifetch/support/bs20_tail_pair_loop.sh"
+    bs20_tail_pair_collect
+    exit 0
+fi
 if [[ $local_windows == 1 ]]; then
     trace=$(bash "$helpers/peer_g2_input.sh" "$work" 2)
     mkdir -p "$out/g2"
