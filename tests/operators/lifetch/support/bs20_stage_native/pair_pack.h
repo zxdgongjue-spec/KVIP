@@ -125,8 +125,11 @@ __aicore__ inline void RunFine(GM_ADDR binding,uint32_t first,uint32_t second,ui
     IndexBoth(binding,first,second,q,states,progress);
     if(timeIndex){
         const uint64_t indexEnd=GetSystemCycle();
-        indexProbe[1+first*4+q]=indexBegin;
-        indexProbe[1+second*4+q]=indexEnd;
+        // One writer per aligned 128-byte line. Make both device clocks visible to the host.
+        auto line=indexProbe+16*(1+first*4+q);
+        line[0]=indexBegin;
+        line[1]=indexEnd;
+        kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line),128);
     }
     progress.Finish(r,states);
 }

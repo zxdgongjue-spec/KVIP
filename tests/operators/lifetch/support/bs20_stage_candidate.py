@@ -98,7 +98,7 @@ def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None):
             else:
                 probe = prior_probe
                 if probe is None:
-                    probe = torch.zeros(1 + 4*batch, dtype=torch.int64, device=state.device)
+                    probe = torch.zeros(16*(1 + 4*batch), dtype=torch.int64, device=state.device)
                 else:
                     probe.zero_()
                 probe[0] = index_workers
