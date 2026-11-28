@@ -6,7 +6,7 @@ constexpr uint32_t kCreditOptionOffset = 224;
 constexpr uint32_t kScratchOffset = 232;
 constexpr uint32_t kWindowModeOffset = 240;
 constexpr uint32_t kScoreReassignOffset = 248;
-enum WindowMode : uint32_t { LastOnly = 0, AllCold = 1, AllWindows = 2, LastPair = 3, LastQ3Remap = 4 };
+enum WindowMode : uint32_t { LastOnly = 0, AllCold = 1, AllWindows = 2, LastPair = 3, LastQ3Remap = 4, LastDynamic = 5 };
 constexpr uint32_t kBanks = 2;
 
 __aicore__ inline bool DeferCredits(GM_ADDR workspace, const rotating::RuntimeShape& shape)
@@ -24,6 +24,10 @@ __aicore__ inline bool DeferInWindow(bool enabled, uint32_t ownerEpoch, uint32_t
 constexpr uint32_t kLineBytes = 128;
 constexpr uint32_t kQueries = 4;
 constexpr uint32_t kLinesPerRow = 5;
+constexpr uint32_t kDynamicAivs = 64;
+constexpr uint32_t kDynamicRows = 2;
+constexpr uint32_t kGrantJobBits = 8;
+static_assert(16 * kQueries < (1U << kGrantJobBits));
 
 struct Snapshot {
     uint64_t frontier[kQueries];
@@ -58,6 +62,7 @@ __aicore__ inline WindowMode Mode(GM_ADDR workspace)
     if (mode == AllWindows) return AllWindows;
     if (mode == LastPair) return LastPair;
     if (mode == LastQ3Remap) return LastQ3Remap;
+    if (mode == LastDynamic) return LastDynamic;
     return mode == AllCold ? AllCold : LastOnly;
 }
 
@@ -137,6 +142,65 @@ __aicore__ inline Assignment LastHelper(const rotating::RuntimeShape& shape, uin
     return task;
 }
 
+__aicore__ inline Assignment DynamicHelper(const rotating::RuntimeShape& shape, uint32_t aiv)
+{
+    // Fixed P4 has a second physical Score group for each logical group.
+    // Mirror only the Q1–Q3 helpers. The original Q0 stays with its owner.
+    return Helper(shape, aiv % (2 * shape.liCores));
+}
+
+__aicore__ inline bool DynamicDispatcher(const rotating::RuntimeShape& shape, uint32_t aiv,
+                                         Assignment task)
+{
+    const bool mirror = aiv >= 2 * shape.liCores;
+    return task.query == 1 && task.row % kDynamicRows == 0 && mirror == (shape.batch == 8);
+}
+
+// Keep snapshot and receipt offsets unchanged. Every dynamic mailbox has
+// one Cold writer and its own cacheline, separate from the two other arrays.
+__aicore__ inline GM_ADDR DynamicOffer(GM_ADDR scratch, uint32_t batch, uint32_t aiv)
+{
+    return scratch + (batch * kLinesPerRow + aiv) * kLineBytes;
+}
+
+__aicore__ inline GM_ADDR DynamicGrant(GM_ADDR scratch, uint32_t batch, uint32_t aiv)
+{
+    return DynamicOffer(scratch, batch, kDynamicAivs + aiv);
+}
+
+__aicore__ inline GM_ADDR DynamicClose(GM_ADDR scratch, uint32_t batch, uint32_t group)
+{
+    return DynamicOffer(scratch, batch, 2 * kDynamicAivs + group);
+}
+
+__aicore__ inline uint32_t LoadMailbox(GM_ADDR mailbox)
+{
+    kvaf_device::CleanCacheLines(mailbox, kLineBytes);
+    return *reinterpret_cast<__gm__ volatile uint32_t*>(mailbox);
+}
+
+__aicore__ inline void StoreMailbox(GM_ADDR mailbox, uint32_t word)
+{
+    *reinterpret_cast<__gm__ volatile uint32_t*>(mailbox) = word;
+    kvaf_device::CleanCacheLines(mailbox, kLineBytes);
+}
+
+__aicore__ inline uint32_t PackGrant(uint32_t token, uint32_t row, uint32_t query)
+{
+    return (token << kGrantJobBits) | (row * kQueries + query);
+}
+
+__aicore__ inline uint32_t GrantToken(uint32_t grant)
+{
+    return grant >> kGrantJobBits;
+}
+
+__aicore__ inline Assignment GrantJob(uint32_t grant)
+{
+    const uint32_t job = grant & ((1U << kGrantJobBits) - 1);
+    return {job / kQueries, job % kQueries};
+}
+
 __aicore__ inline GM_ADDR Line(GM_ADDR scratch, uint32_t row, uint32_t line)
 {
     return scratch + (row * kLinesPerRow + line) * kLineBytes;
@@ -170,9 +234,19 @@ __aicore__ inline void Publish(GM_ADDR scratch, uint32_t row, uint32_t q, uint32
 __aicore__ inline void Reset(GM_ADDR workspace, const rotating::RuntimeShape& shape, uint32_t aiv)
 {
     auto scratch = Scratch(workspace, shape);
-    if (!scratch || aiv >= shape.batch * kQueries) return;
+    const uint32_t thresholdAivs = shape.batch * kQueries;
+    if (!scratch || aiv >= thresholdAivs) return;
     const auto mode = Mode(workspace);
     for (uint32_t epoch = FirstEpoch(mode, shape.rounds); epoch < shape.rounds; ++epoch)
         Publish(EpochScratch(scratch, shape, mode, epoch), aiv / kQueries, aiv % kQueries, 0);
+    if (mode == LastDynamic && (shape.batch == 8 || shape.batch == 16)) {
+        // Threshold launches 4 AIVs per request, with fewer than 64 at BS8.
+        for (uint32_t lane = aiv; lane < kDynamicAivs; lane += thresholdAivs) {
+            StoreMailbox(DynamicOffer(scratch, shape.batch, lane), 0);
+            StoreMailbox(DynamicGrant(scratch, shape.batch, lane), 0);
+        }
+        if (aiv < shape.batch / kDynamicRows)
+            StoreMailbox(DynamicClose(scratch, shape.batch, aiv), 0);
+    }
 }
 }

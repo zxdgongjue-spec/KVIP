@@ -653,7 +653,6 @@ __aicore__ inline void BindFixedWindowQ() {
 #if KVIP_FIXED_SCORE_SHARDS
     constexpr bool fixedScore = true;
     if (extra && runtimeShape_.batch != 8) return;
-    if (extra && !fixed_window_q::LastHelper(runtimeShape_, aiv, fixed_window_q::LastQ3Remap).query) return;
 #else
     constexpr bool fixedScore = false;
     if (extra) return;
@@ -661,7 +660,11 @@ __aicore__ inline void BindFixedWindowQ() {
     const auto scratch = fixed_window_q::Scratch(streamingWorkspace_, runtimeShape_);
     if (!scratch) return;
     const auto mode = fixed_window_q::Mode(streamingWorkspace_);
-    if (mode == fixed_window_q::LastQ3Remap) {
+    if (mode == fixed_window_q::LastDynamic && extra &&
+        !fixed_window_q::DynamicHelper(runtimeShape_, aiv).query) return;
+    if (mode == fixed_window_q::LastQ3Remap && extra &&
+        !fixed_window_q::LastHelper(runtimeShape_, aiv, mode).query) return;
+    if (mode == fixed_window_q::LastQ3Remap || mode == fixed_window_q::LastDynamic) {
         if (!fixed_window_q::SupportsQ3Remap(runtimeShape_, fixedScore, GetBlockNum())) return;
     } else if (extra) {
         return;
@@ -772,8 +775,102 @@ __aicore__ inline void HelpFixedIntermediateWindowQ(uint32_t epoch) {
     PrepareRotationProgress();
 }
 
+__aicore__ inline void RunDynamicWindowDispatcher(uint32_t group) {
+    using namespace fixed_window_q;
+    const auto& shape = runtimeShape_;
+    const auto scratch = fixedWindowScratch_;
+    KVIP_TRACE_BEGIN(dispatch, KVIP_TRACE_WORKSPACE(streamingWorkspace_), Cold, WindowQDispatch,
+        shape.rounds - 1, group);
+
+    constexpr uint32_t maxWorkers = 2 * (kQueries - 1) * kDynamicRows - 1;
+    uint32_t workers[maxWorkers];
+    uint32_t granted[maxWorkers]{};
+    uint32_t count = 0;
+    const uint32_t parts = shape.batch == 8 ? 2U : 1U;
+    // W0–W2 owners become W3 helpers. Both members of a request pair
+    // belong to the same MIX group in each window.
+    for (uint32_t part = 0; part < parts; ++part) {
+        for (uint32_t window = 0; window < kQueries - 1; ++window) {
+            const uint32_t first = 2 * (rotating::ServiceCore(shape.batch, shape.splitQ,
+                shape.serviceAics, window, group) + part * shape.liCores);
+            for (uint32_t sub = 0; sub < kDynamicRows; ++sub) {
+                if (first + sub != uint32_t(blockId_)) workers[count++] = first + sub;
+            }
+        }
+    }
+
+    const uint32_t firstRow = group * kDynamicRows;
+    uint32_t next[kDynamicRows]{1, 1};
+    uint32_t readyRows = 0;
+    uint32_t cursor = 0;
+    for (uint32_t issued = 0; issued < kDynamicRows * (kQueries - 1);) {
+        uint32_t selected = kDynamicRows;
+        for (uint32_t i = 0; i < kDynamicRows; ++i) {
+            if (next[i] == kQueries) continue;
+            if (!(readyRows & (1U << i))) {
+                if (!LoadMailbox(Line(scratch, firstRow + i, 1))) continue;
+                readyRows |= 1U << i;
+            }
+            // Continue granting the already started row first, but skip
+            // an unpublished row so an available neighbor can make progress.
+            if (selected == kDynamicRows || next[i] > next[selected]) selected = i;
+        }
+        if (selected == kDynamicRows) continue;
+
+        for (uint32_t probed = 0; probed < count; ++probed) {
+            const uint32_t index = cursor;
+            if (++cursor == count) cursor = 0;
+            const uint32_t lane = workers[index];
+            const uint32_t token = LoadMailbox(DynamicOffer(scratch, shape.batch, lane));
+            if (token <= granted[index]) continue;
+            StoreMailbox(DynamicGrant(scratch, shape.batch, lane),
+                         PackGrant(token, firstRow + selected, next[selected]++));
+            granted[index] = token;
+            ++issued;
+            break;
+        }
+    }
+    // All grants are visible before closure. Owners are still responsible
+    // for joining their workers and completing each request's WQE.
+    StoreMailbox(DynamicClose(scratch, shape.batch, group), 1);
+}
+
+__aicore__ inline void RunDynamicWindowWorker(uint32_t group) {
+    using namespace fixed_window_q;
+    const uint32_t batch = runtimeShape_.batch;
+    const uint32_t epoch = runtimeShape_.rounds - 1;
+    const auto offer = DynamicOffer(fixedWindowScratch_, batch, blockId_);
+    const auto grant = DynamicGrant(fixedWindowScratch_, batch, blockId_);
+    const auto close = DynamicClose(fixedWindowScratch_, batch, group);
+    for (uint32_t token = 1;; ++token) {
+        StoreMailbox(offer, token);
+        uint32_t command;
+        for (;;) {
+            // Read the grant after acquiring closure. The final grant
+            // must run even when this lane observes closure first.
+            const bool closed = LoadMailbox(close) != 0;
+            command = LoadMailbox(grant);
+            if (GrantToken(command) == token) break;
+            if (closed) return;
+        }
+        RunFixedWindowHelper(GrantJob(command), epoch);
+    }
+}
+
 __aicore__ inline void HelpFixedWindowQ() {
     if (!fixedWindowScratch_) return;
+    if (fixedWindowMode_ == fixed_window_q::LastDynamic) {
+        const auto task = fixed_window_q::DynamicHelper(runtimeShape_, blockId_);
+        if (!task.query) return;
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID5); WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
+        const uint32_t group = task.row / fixed_window_q::kDynamicRows;
+        if (fixed_window_q::DynamicDispatcher(runtimeShape_, blockId_, task)) {
+            RunDynamicWindowDispatcher(group);
+        } else {
+            RunDynamicWindowWorker(group);
+        }
+        return;
+    }
     const auto task = fixed_window_q::LastHelper(runtimeShape_, blockId_, fixedWindowMode_);
     if (!task.query) return;
     // Native BS16 reuses the snapshot for Q1 and Q3 on the early Q1 helper.
