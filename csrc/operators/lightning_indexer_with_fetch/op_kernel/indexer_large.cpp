@@ -89,6 +89,12 @@ struct Inputs {
     __gm__ pipeline_ab::Args* stream;
     __gm__ uint32_t* flags;
     __gm__ uint32_t* stagedMisses;
+#if KVIP_BS20_COLD_ROSTER || KVIP_BS20_READY_CLOCKS
+    __gm__ uint32_t* roster;
+    __aicore__ inline __gm__ uint32_t* ScoreReady(uint32_t row, uint32_t lane) const {
+        return roster + 3 * 32 + (row * 2 + lane) * 32;
+    }
+#endif
     rotating::RuntimeShape shape;
     uint32_t core, vecLane, helpers;
 
@@ -99,6 +105,9 @@ struct Inputs {
         stream = reinterpret_cast<__gm__ pipeline_ab::Args*>(binding->pipeline);
         flags = reinterpret_cast<__gm__ uint32_t*>(binding->reserved[2]);
         stagedMisses = reinterpret_cast<__gm__ uint32_t*>(binding->reserved[4]);
+#if KVIP_BS20_COLD_ROSTER || KVIP_BS20_READY_CLOCKS
+        roster = reinterpret_cast<__gm__ uint32_t*>(binding->reserved[5]);
+#endif
         shape = rotating::LoadRuntimeShape(ctx);
         if ASCEND_IS_AIV {
             core = GetBlockIdx() / 2;
@@ -384,8 +393,48 @@ __aicore__ inline void FinishPair(const Inputs& input, const RowPlan& plan, Inde
                    (uint64_t(vec.incrementalCandidates_ + line[3]) << 40);
         kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(event), 128);
     }
+#if KVIP_BS20_COLD_ROSTER
+    vec.PostWindow(epoch, 0, plan.row);
+#else
     vec.PostWindow(epoch, 0);
+#endif
 }
+
+#if KVIP_BS20_COLD_ROSTER
+__aicore__ inline uint32_t Duty(const Inputs& input, uint32_t epoch) {
+    return input.roster[(epoch - 1) * 32 + input.core];
+}
+
+__aicore__ inline void ServiceDuty(const Inputs& input, uint32_t row, Indexer& op, uint32_t epoch) {
+    // Hot cleared the LI2 flags on the same stream. Q0 is signalled only
+    // after this invocation's owner reset both score-ready lines.
+    auto ready = input.ScoreReady(row, input.vecLane);
+    if (row != input.core) {
+        input.Wait(row, 0, 1);
+        do {
+            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(ready), 128);
+        } while (*reinterpret_cast<__gm__ volatile uint32_t*>(ready) < epoch);
+    }
+    const auto plan = RowCost<true>(input, row);
+    const auto span = large_li::Window(plan.start, plan.end, input.shape.rounds, epoch);
+    op.vectorService.AllocEventID();
+    op.vectorService.AdvanceLargeWindowPair(row, epoch, span.end * 128
+#if KVIP_TEST_SIBLING_TRACE
+        , reinterpret_cast<__gm__ uint64_t*>(ready)[1 + 3 * (epoch - 1)]
+        , reinterpret_cast<__gm__ uint64_t*>(ready)[2 + 3 * (epoch - 1)]
+#endif
+    );
+    // Publish only the service cursor. A score producer may already be a
+    // window ahead, but must never expose that later frontier to this Post.
+    PublishProgress(input, row, input.vecLane * 2, 2, span.end);
+    FinishPair(input, plan, op, epoch);
+    op.vectorService.FreeEventID();
+    if (!input.vecLane && epoch + 1 == input.shape.rounds && input.Trace()) {
+        const uint64_t end = GetSystemCycle();
+        for (uint32_t q = 0; q < 4; ++q) input.Stamp(row, q, 3, end);
+    }
+}
+#endif
 
 #if KVIP_BS32_SCORE_WINDOW_ROLES
 #include "indexer/large_bs_split_owner.h"
@@ -437,6 +486,21 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
             if (suffix) {
                 input.Wait(plan.row, 6 + input.vecLane, epoch);
             }
+#if KVIP_BS20_COLD_ROSTER || KVIP_BS20_READY_CLOCKS
+            auto ready = input.ScoreReady(plan.row, input.vecLane);
+#if KVIP_TEST_SIBLING_TRACE
+            auto clock = reinterpret_cast<__gm__ uint64_t*>(ready) + 1 + 3 * (epoch - 1);
+            clock[0] = scoreBegin;
+            clock[1] = scoreEnd;
+            clock[2] = GetSystemCycle();
+#endif
+            ready[0] = epoch;
+            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(ready), 128);
+#endif
+#if KVIP_BS20_COLD_ROSTER
+            const uint32_t row = Duty(input, epoch);
+            if (row < input.shape.batch) ServiceDuty(input, row, op, epoch);
+#else
             PublishProgress(input, plan.row, input.vecLane * 2, 2, span.end);
             op.vectorService.AllocEventID();
             op.vectorService.AdvanceLargeWindowPair(plan.row, epoch, span.end * 128
@@ -446,6 +510,7 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
             );
             FinishPair(input, plan, op, epoch);
             op.vectorService.FreeEventID();
+#endif
         }
     }
     if ASCEND_IS_AIV {
@@ -475,12 +540,14 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
     }
     pipe.Destroy();
     if ASCEND_IS_AIV {
+#if !KVIP_BS20_COLD_ROSTER
         if (!input.vecLane && input.Trace()) {
             uint64_t end = GetSystemCycle();
             for (uint32_t q = 0; q < 4; ++q) {
                 input.Stamp(plan.row, q, 3, end);
             }
         }
+#endif
     }
 }
 #endif
@@ -514,6 +581,17 @@ extern "C" __global__ __aicore__ void v9_li_large_threshold_cold(GM_ADDR binding
     Inputs input(bindings, terminal);
     bool helper = input.core >= input.shape.batch;
     uint32_t first = helper ? input.core - input.shape.batch : input.core;
+#if KVIP_BS20_COLD_ROSTER
+    if ASCEND_IS_AIV {
+        if (!helper && !input.vecLane) {
+            for (uint32_t lane = 0; lane < 2; ++lane) {
+                auto ready = input.ScoreReady(first, lane);
+                ready[0] = 0;
+                kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(ready), 128);
+            }
+        }
+    }
+#endif
     Threshold(input, first, helper);
     RowPlan plans[7];
     uint32_t own;
@@ -535,6 +613,20 @@ extern "C" __global__ __aicore__ void v9_li_large_threshold_cold(GM_ADDR binding
                 }
                 ColdHelper(input, plans[i], epoch, planCount);
             }
+#if KVIP_BS20_COLD_ROSTER
+            // Finish EVERY assigned suffix first. Never wait for another
+            // row's service with an unpublished suffix or a held result bank.
+            if ASCEND_IS_AIV {
+                const uint32_t row = Duty(input, epoch);
+                if (row < input.shape.batch) {
+                    TPipe pipe;
+                    Indexer op;
+                    input.Init(op, pipe, row, false);
+                    ServiceDuty(input, row, op, epoch);
+                    pipe.Destroy();
+                }
+            }
+#endif
         }
     }
 #endif

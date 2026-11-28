@@ -3276,7 +3276,7 @@ class FusedReplayState:
     """
     def __init__(self, torch, runtime, table, library, initial, pages, addresses,
                  *, transport, device, aics, windows, prefetch_tokens, soc, prefetch_rank_start=1024, lease=None, large_window_launch=None,
-                 carry_window_credit=False):
+                 carry_window_credit=False, roster_index=0):
         from kvip.adapters.kvaf import KvafGetLease, KvafQueueView, UbmemLease
         from kvip.cache.index_storage import IndexCacheStorage
         from kvip.operators.lifetch.binding import LIFetchBinding
@@ -3286,6 +3286,7 @@ class FusedReplayState:
         from kvip.operators.lifetch_ubmem.build import UbmemGeometry
 
         self.torch, self.device, self.pages, self.initial = torch, device, pages, initial
+        self.roster_index = roster_index
         self.logical_addresses = addresses
         g = initial.geometry
         self.batch, self.history, self.resident = g['batch'], g['history'], g['resident']
@@ -3345,6 +3346,9 @@ class FusedReplayState:
                 from large_two_cold import attach
                 attach(self, large_window_launch)
             self.reset()
+            if hasattr(large_window_launch, "bs20_arm"):
+                from bs20_roster_replay import bind
+                bind(self, large_window_launch.bs20_arm)
         except BaseException:
             if self.owns_lease:
                 self.lease.close()
@@ -4098,7 +4102,8 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                         transport=config.transport, device=device, aics=aics, windows=config.intermediate_fetches,
                         prefetch_tokens=config.prefetch_tokens, soc=soc,
                         prefetch_rank_start=getattr(config, 'prefetch_rank_start', 1024), lease=state.lease,
-                        large_window_launch=large_window_launch, carry_window_credit=carry_window_credit)
+                        large_window_launch=large_window_launch, carry_window_credit=carry_window_credit,
+                        roster_index=len(batch_states))
                     replica.failure_directory = directory
                 else:
                     replica = NativeReplayState(torch, torch_npu, runtime, expanded, initial, pages, device=device)

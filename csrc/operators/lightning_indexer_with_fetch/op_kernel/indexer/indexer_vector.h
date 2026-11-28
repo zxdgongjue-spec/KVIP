@@ -180,7 +180,11 @@ __aicore__ inline uint32_t TerminalQueryRuntime(uint32_t query, uint32_t scanHis
 #endif
         PostWindow(epoch, sequenceHalfWindow);
     }
-    __aicore__ inline void PostWindow(uint32_t epoch, uint32_t sequenceHalfWindow) {
+    __aicore__ inline void PostWindow(uint32_t epoch, uint32_t sequenceHalfWindow
+#if KVIP_BS20_COLD_ROSTER
+                                      , uint32_t serviceRow = UINT32_MAX
+#endif
+    ) {
         // Join this producer's hit publication. Other producers remain free.
         PipeBarrier<PIPE_ALL>();
 #if defined(V9_UBMEM) && V9_UBMEM
@@ -192,7 +196,11 @@ __aicore__ inline uint32_t TerminalQueryRuntime(uint32_t query, uint32_t scanHis
             topkSharedTmpLocal_, mrgValueLocal_, indicesOutLocal_, sequenceHalfWindow);
 #else
             topkSharedTmpLocal_, mrgValueLocal_, indicesOutLocal_, sequenceHalfWindow,
-            streamingWorkspace_ && (reinterpret_cast<__gm__ pipeline_ab::Args*>(streamingWorkspace_)->prefetchCount & 0x80000000U));
+            streamingWorkspace_ && (reinterpret_cast<__gm__ pipeline_ab::Args*>(streamingWorkspace_)->prefetchCount & 0x80000000U)
+#if KVIP_BS20_COLD_ROSTER
+            , serviceRow
+#endif
+            );
 #endif
     }
 #if KVIP_BS32_SHARE_FINAL

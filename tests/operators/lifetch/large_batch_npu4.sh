@@ -209,7 +209,10 @@ else
 fi
 host_tools="$out/host-tools"
 mkdir -p "$host_tools"
-if ! git -C "$root" cat-file -e "$support_rev^{commit}" 2>/dev/null; then
+if [[ -n ${BS20_ROSTER_ARM:-} ]] && git -C "$root" cat-file -e '9cb0e0923db26d956a983cff3c7e367ee1c0e3b8^{tree}' 2>/dev/null; then
+    # The standalone bundle carries exactly the five host files from support_rev.
+    support_rev=9cb0e0923db26d956a983cff3c7e367ee1c0e3b8
+elif ! git -C "$root" cat-file -e "$support_rev^{commit}" 2>/dev/null; then
     git -C "$root" fetch -q --no-tags https://gitcode.com/CacheOS/KVIP.git refs/heads/test/lifetch-pr30-fast-accounting
 fi
 git -C "$root" archive "$support_rev" tests/operators/lifetch/{peer_g2_input.sh,support/{workloads.py,peer_thp.py,query_owner_input.py,peer_node_prepare.sh}} | tar -x -C "$host_tools"
@@ -390,6 +393,7 @@ export PYTHON
 run_arm() (
     set -euo pipefail
     local group=$1 batch=$2 trace=$3 arm=$4 pair=$5 cohort=${6:-0}
+    if [[ -n ${BS20_ROSTER_ARM:-} ]]; then export BS20_ROSTER_GROUP=$group; fi
     dir="$pair/$arm"
     mkdir "$dir"
     port=$("$PYTHON" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
@@ -597,7 +601,12 @@ run_packed_cohort() {
     local group=$1 batch=$2 trace=$3 cohort=$4 pair=$5
     local block arm ref dir backup packed_oracle placement node adapter result
     local -a order
-    if [[ -n $follow_ref ]]; then
+    if [[ -n ${BS20_ROSTER_PLACEMENT_ROOT:-} ]]; then
+        ref="$BS20_ROSTER_PLACEMENT_ROOT/g$group/bs$batch/block1/fused/thp.json"
+        placement=$("$PYTHON" -B "$workers/large_batch_placement.py" get "$ref")
+        read -r planned_node planned_adapter <<<"$placement"
+        set_cpu_placement "$planned_node" "$planned_adapter" archived
+    elif [[ -n $follow_ref ]]; then
         ref="$follow_ref/g$group/bs$batch/block1/fused/thp.json"
         placement=$("$PYTHON" -B "$workers/large_batch_placement.py" get "$ref")
         read -r planned_node planned_adapter <<<"$placement"
@@ -653,7 +662,7 @@ run_packed_cohort() {
                 { (( packed_candidate && batch == 32 )) && [[ -n $bs32_li ]]; }; then
                 grep '^WINDOWS ' "$result/worker.log" | tee -a "$out/summary.txt" >&3
             fi
-            if [[ -n $follow_ref ]]; then
+            if [[ -n $follow_ref || -n ${BS20_ROSTER_PLACEMENT_ROOT:-} ]]; then
                 "$PYTHON" -B "$workers/large_batch_placement.py" compare "$ref" "$result/thp.json"
             elif (( standalone )); then
                 placement=$("$PYTHON" -B "$workers/large_batch_placement.py" get "$result/thp.json")

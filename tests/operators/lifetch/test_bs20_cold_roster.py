@@ -1,0 +1,167 @@
+# SPDX-License-Identifier: Apache-2.0
+from collections import Counter
+from graphlib import TopologicalSorter
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from bs20_cold_roster import compare, row_groups
+from bs20_roster import IDLE, TABLE, duties
+from bs20_roster_replay import bind, check_owners, work_hashes
+
+
+def test_whole_chip_rotation_exhausts_groups_per_job_without_collisions():
+    plans = [duties("global", s) for s in range(32)]
+    for s, global_plan in enumerate(plans):
+        fixed, team = duties("fixed", s), duties("team", s)
+        assert row_groups(fixed) == [list(range(20))]*3
+        for w in team:
+            assert all(w.index(r) in (r, 20+r%12) for r in range(20))
+        for plan in (global_plan, team):
+            assert all(sorted(v for v in w if v != IDLE) == list(range(20)) for w in plan)
+            assert Counter(sum(w[g] != IDLE for w in plan) for g in range(32)) == {1: 4, 2: 28}
+    for w in range(3):
+        for r in range(20):
+            assert {p[w].index(r) for p in plans} == set(range(32))
+        for start in range(0, 32, 8):
+            assert {sum(p[w][g] != IDLE for p in plans[start:start+8]) for g in range(32)} == {5}
+    slots = json.loads(TABLE.read_text())
+    slots["row_slots"][0][1] = slots["row_slots"][0][0]
+    with pytest.raises(ValueError, match="permutation"):
+        duties("global", 0, slots)
+    with pytest.raises(ValueError, match="phase"):
+        duties("team", 32)
+
+
+def test_no_wait_cycle_with_fixed_score_partitions_and_two_independent_lanes():
+    for mode in ("team", "global"):
+        for phase in range(32):
+            graph = TopologicalSorter()
+            last = {(g, lane): ("LI2", g, lane) for g in range(32) for lane in range(2)}
+            for w, row_to_group in enumerate(row_groups(duties(mode, phase)), 1):
+                for g in range(32):
+                    # Cube returns both credits before either lane publishes.
+                    graph.add(("banks", w, g), last[g, 0], last[g, 1])
+                    for lane in range(2):
+                        last[g, lane] = ("banks", w, g)
+                        if g >= 20:
+                            for r in range(g-20, 20, 12):
+                                node = ("suffix", w, r, lane)
+                                graph.add(node, last[g, lane])
+                                last[g, lane] = node
+                for r in range(20):
+                    for lane in range(2):
+                        node = ("ready", w, r, lane)
+                        graph.add(node, last[r, lane], ("suffix", w, r, lane))
+                        last[r, lane] = node
+                for r, g in enumerate(row_to_group):
+                    for lane in range(2):
+                        node = ("rank", w, r, lane)
+                        graph.add(node, last[g, lane], ("ready", w, r, lane), ("commit", w-1, r))
+                        last[g, lane] = node
+                    commit = ("commit", w, r)
+                    graph.add(commit, last[g, 0], last[g, 1])
+                    last[g, 0] = commit
+            order = list(graph.static_order())
+            assert sum(n[0] == "commit" and n[1] == 3 for n in order) == 20
+
+
+def test_binding_survives_replay_and_wraps_phase_in_independent_states(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setenv("BS20_ROSTER_PHASE", "31")
+    monkeypatch.delenv("BS20_ROSTER_FIXED_ROOT", raising=False)
+    states = []
+    for i in range(2):
+        words = torch.zeros(16, dtype=torch.int64)
+        state = SimpleNamespace(torch=torch, device="cpu", batch=20, roster_index=i,
+            rotating=SimpleNamespace(runtime_shape=SimpleNamespace(rounds=4)),
+            forward=SimpleNamespace(terminal=SimpleNamespace(workspace=words.view(torch.uint8))))
+        bind(state, "global")
+        states.append(state)
+        assert words[12].item() == state.bs20_buffer.data_ptr()
+        assert words.count_nonzero().item() == 1
+        assert state.bs20_buffer.is_contiguous() and state.bs20_buffer.numel() == 96+40*32
+        ready = state.bs20_buffer[96:].reshape(20, 2, 32)
+        ready[:, :, 0] = 3
+        ready[:, :, 0] = 0
+        assert state.bs20_buffer[:96].reshape(3, 32).tolist() == duties("global", (31+i)%32)
+        with pytest.raises(ValueError, match="reserved"):
+            bind(state, "global")
+    assert states[0].bs20_buffer.data_ptr() != states[1].bs20_buffer.data_ptr()
+
+
+def test_completed_events_identify_executing_groups_even_with_no_posts():
+    table = duties("global", 7)
+    groups = [list(range(20)), *row_groups(table)]
+    e = np.zeros((4, 20, 16), dtype=np.uint64)
+    for w in range(4):
+        e[w, :, 2] = np.array(groups[w], dtype=np.uint64) + (w << 32)
+    e[:, :, 3] = 1
+    assert check_owners(e, table) == groups
+    e[1, 0, 2] = e[1, 1, 2]
+    with pytest.raises(ValueError, match="scheduled"):
+        check_owners(e, table)
+
+
+def test_timed_slot_ledger_matches_actual_ordered_sources_and_rejects_reordering():
+    inp = SimpleNamespace(geometry={"token_bytes": 656}, logical_address_valid=np.ones((1, 256)),
+                          captured_layout=np.arange(256)[None, ::-1])
+    pages = SimpleNamespace(page_indices=np.array([[7, 9]]))
+    slots, layout = np.array([[3, 0, 2, 1]]), np.array([[129, 128, 37, 5]])
+    counts = [4], [[0, 2, 0, 0]], [[1, 0, 1, 0]]
+    journal = {f"r0_{k}{i}": np.empty((0, 5), dtype="<i4") for k in ("w", "q") for i in range(4)}
+    journal["r0_w1"] = np.array([[250, 5, 7, 5*656, 3], [126, 129, 9, 656, 0]])
+    journal["r0_q0"] = np.array([[127, 128, 9, 0, 1]])
+    journal["r0_q2"] = np.array([[218, 37, 7, 37*656, 2]])
+    trace = journal, np.array([[3, 0, 2, 0]])
+    expected = work_hashes(slots, layout, *counts, inp, pages, trace=trace)
+    actual = work_hashes(slots[:, [1, 0, 2, 3]], layout, *counts, inp, pages)
+    assert actual["windows"] != expected["windows"] and actual["tail"] == expected["tail"]
+    with pytest.raises(ValueError, match="pre-retirement"):
+        work_hashes(slots[:, [1, 0, 2, 3]], layout, *counts, inp, pages, trace=trace)
+    with pytest.raises(ValueError, match="repeated"):
+        work_hashes(np.array([[3, 0, 0, 1]]), layout, *counts, inp, pages)
+
+
+def test_comparison_does_not_infer_fixed_work_from_equal_counts_or_one_good_trace():
+    counts = dict(row_window_prefetch=[[0, 2, 0, 0]], row_query_final=[[1, 0, 1, 0]])
+    rec = dict(bs20_measured=[dict(work={"windows": "w", "tail": "t"}) for _ in range(10)],
+               traffic=[counts]*10, graph_mean_us=8., mean_us={"LI23": 3.}, bs20_window_sha256="w",
+               bs20_tail_sha256="t", bs20_window_us_by_group=[2.]*32,
+               bs20_clocks=[dict(window=2, score_begin_minus_prior_commit_us=[-2., 1.],
+                                 score_ready_to_useful_post_us=None)])
+    base = dict(rec, graph_mean_us=10.)
+    assert compare(base, rec)["fixed_work_graph_saved_us"] == 2.
+    new = dict(rec, bs20_measured=[*rec["bs20_measured"][:-1], dict(work={"windows": "w", "tail": "x"})])
+    assert compare(base, new)["paired_measured_work_calls"] == 9
+    assert compare(base, new)["fixed_work_graph_saved_us"] is None
+    assert compare(base, dict(rec, bs20_window_sha256="different"))["fixed_work_graph_saved_us"] is None
+
+
+def test_global_vs_team_uses_its_own_work_pair(monkeypatch, tmp_path):
+    import bs20_cold_roster as exp
+    roots = {k: tmp_path/k for k in exp.ARMS}
+    for path in roots.values():
+        path.mkdir()
+        for key in ("host", "machine_id", "physical_npu", "native", "kvaf", "kvaf_tree"):
+            (path/(key+".txt")).write_text("identical")
+    def read(root, g, arm, phase, guarded):
+        fixed = arm == "fixed"
+        image = "baseline" if fixed else "rotated"
+        rec = dict(identity={"group": g}, cold_build_fingerprint=image,
+                   bs20_measured=[{"work": image}]*10, traffic=[dict(row_window_prefetch=[], row_query_final=[])]*10,
+                   bs20_window_sha256=image, bs20_tail_sha256="tail", bs20_window_us_by_group=(
+                       [3.]*20 + [1.]*12 if arm == "team" else [2.]*32),
+                   bs20_clocks=[dict(window=3, score_ready_to_useful_post_us=None,
+                                     score_begin_minus_prior_commit_us=[-1., 2.])],
+                   graph_mean_us={"fixed": 9., "team": 8., "global": 7.}[arm], mean_us={"LI23": 3.})
+        return rec, ("0", "ub")
+    monkeypatch.setattr(exp, "load_arm", read)
+    rows = exp.report(roots, 0, False)
+    for row in (r for r in rows if r["arm"] == "global"):
+        assert row["fixed_work_graph_saved_us"] is None
+        assert row["vs_team"] == dict(paired_measured_work_calls=10, diagnostic_ordered_match=True,
+                                      fixed_work_graph_saved_us=1., peak_group_saved_us=1.,
+                                      primary_helper_gap_reduction_us=2.)

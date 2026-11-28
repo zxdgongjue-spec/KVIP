@@ -49,6 +49,9 @@ extern "C" uint32_t test_forward(
     }
 #endif
 #if defined(KVIP_TEST_WINDOW_RANK1)
+#if KVIP_TEST_BS20
+    if (shape->batch != 20) return 100000;
+#endif
     if (shape->history != 131328 || shape->resident != 16384 ||
         shape->indexHeads != 32 || shape->tokenBytes != 656 || shape->splitQ != 0) return 100000;
 #endif

@@ -2,6 +2,7 @@
 import ctypes
 import fcntl
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -26,6 +27,17 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
     # The normal build ID covers CANN, compiler, KVAF and all included operator sources.
     digest = hashlib.sha256()
     digest.update(f"{policy}:{soc}:trace_sibling={int(trace_sibling)}".encode())
+    arm = os.environ.get("BS20_ROSTER_ARM")
+    guarded = bool(os.environ.get("BS20_ROSTER_FIXED_ROOT"))
+    if arm is not None:
+        if arm not in ("fixed", "team", "global") or policy != "four-ranks":
+            raise ValueError("BS20 rotation requires the fixed four-rank experiment")
+        digest.update(f":bs20:rotated={arm != 'fixed'}:guarded={guarded}".encode())
+        if guarded:
+            guard = experiment_source.parent / "four_rank_guarded_jobs.inc"
+            digest.update(guard.read_bytes())
+    elif guarded:
+        raise ValueError("A frozen duty journal requires an explicit BS20 arm")
     if policy == "four-ranks":
         digest.update(repr(FOUR_WINDOW_RANKS).encode())
     if policy in SPLIT_ROLE_POLICIES:
@@ -62,6 +74,10 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
                 if policy == "four-ranks":
                     configure.extend([f"-DKVIP_TEST_WINDOW_RANK1={FOUR_WINDOW_RANKS[1]}",
                                       f"-DKVIP_TEST_WINDOW_RANK2={FOUR_WINDOW_RANKS[2]}"])
+                if arm is not None:
+                    configure.extend([f"-DKVIP_BS20_COLD_ROSTER={'OFF' if arm == 'fixed' else 'ON'}",
+                                      f"-DKVIP_BS20_READY_CLOCKS={'ON' if trace_sibling else 'OFF'}",
+                                      f"-DKVIP_BS20_GUARD_ORDER={'ON' if guarded else 'OFF'}"])
                 compile_kernel = ["cmake", "--build", tmp, "--target", "two_cold_bridge", "--parallel", "2"]
                 for command in (configure, compile_kernel):
                     result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT)
@@ -79,6 +95,10 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
     launch.window_policy = policy
     launch.window_limit = max(WINDOW_GRANTS[policy])
     launch.source_fingerprint = f"{normal_library.parent.name}/{build_id}"
+    if arm is not None:
+        launch.bs20_arm = arm
+        if guarded:
+            launch.frozen_guard_sha256 = hashlib.sha256(guard.read_bytes()).hexdigest()
     return launch
 
 

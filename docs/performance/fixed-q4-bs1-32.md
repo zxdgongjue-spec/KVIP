@@ -40,6 +40,34 @@
 
 G2、BS8 的一个半窗有 150 个冷区块，两个算分组各扫 75 块。矩阵核的一次 K 搬运能装两块。第 75 块算完时，如果按整份请求的结束位置才归还缓冲，核跳到下一窗时就会等待自己仍占用的缓冲。B20 的首次 eager 调用因此在同步时报告 AI Core 超时（507014）。修复后，每个算分组处理完自己当前这段的最后一块就归还 K 缓冲，四个 Q 的数据留到该请求的最后一段才释放。BS2、BS4 的奇数分片走相同规则。B24 命令从 G2、BS8 开始，覆盖发生故障的第 0 组请求。
 
+## B20/B24 NPU4：只轮换 BS20 冷窗服务
+
+该实验不改变默认算子。A 将实验分支发布到 C（GitCode `CacheOS/KVIP`）；B20 或 B24 从 C 拉取，不用从 A 传包。在 B 上进入 `vllm-cs` 容器后，确认物理 NPU4 可用于本次实验，执行：
+
+```bash
+bash <<'B'
+set -euo pipefail
+run=$(mktemp -d "$HOME/bs20-roster.XXXXXX")
+echo "RUN_LOG=$run/run.log"
+git clone -q --depth 1 -b test/lifetch-bs20-cold-roster \
+    https://gitcode.com/CacheOS/KVIP.git "$run/KVIP"
+cd "$run/KVIP"
+git rev-parse HEAD | tee "$run/revision.txt"
+export PEER_PHYSICAL_NPU=4 ASCEND_RT_VISIBLE_DEVICES=4
+unset KVAF_CPU_UB_DEVICE
+/usr/local/python3.12.13/bin/python3 -B tests/operators/lifetch/bs20_cold_roster.py 2>&1 | tee "$run/run.log"
+report=$(sed -n 's/^COMPARISON=//p' "$run/run.log")
+test -s "$report"
+printf 'docker cp "vllm-cs:%s" ./bs20-comparison.json\n' "$report"
+B
+```
+
+最后一行是可在 **B 宿主机**执行的取回命令。把 JSON 手动带回 A 即可，不必上传 C；如果中途失败，保留 `RUN_LOG` 和末尾的 `FAILED` 信息。
+
+默认在本机 G2/G7 依次运行固定主组、原帮手错峰接班、全芯加权接班。首窗、冷页分工、每 Q 排名 `1024/1568/1792/2048`、每行每窗 256 额度、原行队列、当班组偶核发单均不变。全芯权重仅来自 G4/G10/G17；`support/bs20_roster.py` 可从原始 `rank-evidence.tar.gz` 重建 `bs20_window_slots.json`。加 `--plan` 只看排班；`--phase 0..31` 设置图内十个独立状态的起始相位，预热和图重放均复用这些相位，不会自动推进。
+
+入口打印 `COMPARISON_ROOT`。其中 `comparison.json` 分开报告自然十调用整图和第一个状态的独立时钟诊断；每组累计的 rank→commit 跨度不是 AIV 总忙时。直接看 `global` 的 `vs_team`：整图节省、最忙组跨度下降、主组与帮手组平均跨度的绝对差缩小，均以正数表示改善。每次被计时调用用设备回执核对发单组、逐行逐窗有序 GET、目的槽、末段流量和最终结果；另外一次诊断直接读取逐 Q 尾单。计数相等但有序记录不同，仍给出自然整图绝对时间，不给固定工作量收益。`--guarded` 会额外在三组上统一启用固定清单成员核验和详细日志，只有实际发出的有序元组全部匹配才接受；该整图时间不能与自然运行混用。
+
 ## 如何在 B24 NPU3 看结果
 
 在本分支的干净检出目录执行：

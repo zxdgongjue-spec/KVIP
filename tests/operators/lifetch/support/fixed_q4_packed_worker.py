@@ -20,6 +20,7 @@ class FrozenPackedRound:
         self.fused = fused
         self.exact = 0
         self.traffic = []
+        self.roster_checks = []
         self.destinations = {}
         seen = set()
         first = states[0]
@@ -44,6 +45,8 @@ class FrozenPackedRound:
                 if state.lease is not first.lease:
                     raise ValueError("Expected one shared stream-ordered KVAF lease")
                 persistent += [state.workspace.topk, state.update.logical_output, terminal.owner.core_status]
+                if hasattr(state, "bs20_buffer"):
+                    persistent.append(state.bs20_buffer)
             else:
                 if state.native.owner.session.runtime is not first.native.owner.session.runtime:
                     raise ValueError("Expected one shared strong-serial GET runtime")
@@ -60,6 +63,9 @@ class FrozenPackedRound:
     def reset(self, state):
         for target, initial in zip(self.destinations[state], self.template, strict=True):
             target.copy_(initial)
+        if hasattr(state, "bs20_reference"):
+            from four_rank_controlled import clear_evidence
+            clear_evidence(state)
 
     def validate(self, state, inputs, index):
         if inputs is not self.inputs or index != len(self.traffic):
@@ -68,9 +74,13 @@ class FrozenPackedRound:
         self.exact += check_scores(inputs, selected, self.serial[index])
         state.validate(inputs)
         self.traffic.append(counts)
+        if hasattr(state, "bs20_buffer"):
+            from bs20_roster_replay import receipt
+            self.roster_checks.append(receipt(state, inputs, counts))
 
 
-def measure_packed(ex, proofs, serial, torch, states, sequence, config, directory, *, fused, window_density=False, carry_credit=False):
+def measure_packed(ex, proofs, serial, torch, states, sequence, config, directory, *, fused, window_density=False,
+                   carry_credit=False, roster_dir=None):
     from fixed_q4_packed_timing import profile_fixed_graph_batch
 
     if len(states) != CALLS or len(sequence.rounds) != 1 or config.warmup != WARMUP or config.mode != "bench":
@@ -99,6 +109,10 @@ def measure_packed(ex, proofs, serial, torch, states, sequence, config, director
     if result["correctness"] == "PASS" and len(frozen.traffic) != CALLS:
         raise ValueError("Missing packed-state verification or transport counts")
     proofs.update(exact_ID_sets=frozen.exact, traffic=frozen.traffic)
+    if roster_dir is not None:
+        if len(frozen.roster_checks) != CALLS:
+            raise ValueError("Missing measured BS20 owner receipts")
+        proofs["bs20_measured"] = frozen.roster_checks
     if window_density and result["correctness"] == "PASS":
         from large_batch_pair import check_ordered_index, li_intervals
         from window_density import summarize
@@ -154,6 +168,9 @@ def measure_packed(ex, proofs, serial, torch, states, sequence, config, director
         events = state.rotating.events.cpu().numpy().view("<u8").tolist()
         clocks = state.forward.times.cpu().numpy()
         li = li_intervals(clocks, state.batch, mhz)
+        if roster_dir is not None:
+            from bs20_roster_replay import diagnostic
+            proofs.update(diagnostic(state, inputs, traffic, li, events, roster_dir))
         if four_ranks:
             proofs["separate_LI_diagnostic"] = li
             proofs["separate_window_event_u64"] = events

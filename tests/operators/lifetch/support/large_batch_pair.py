@@ -830,11 +830,16 @@ def run(args):
             raise ValueError("Split-role requires a fixed-length BS32 Q4 128K capture")
     cfg = replay_configuration(args, policy)
     proofs = {}
+    roster = {}
+    if "BS20_ROSTER_ARM" in os.environ:
+        from bs20_roster_replay import preflight
+        preflight(args, identity, inputs, pages)
+        roster["roster_dir"] = args.output
     scratch_existed = (args.output / "export_only_prof_dir").exists()
     if args.packed_ten:
         from fixed_q4_packed_worker import measure_packed, save_packed
         benchmark = partial(measure_packed, ex, proofs, serial, window_density=args.window_density,
-                            carry_credit=args.carry_credit)
+                            carry_credit=args.carry_credit, **roster)
     else:
         benchmark = partial(measured_replays, ex, proofs, serial)
     result = ex.run_path(cfg, args.output / "path", sequence, pages, fused=fused, measure=benchmark,
