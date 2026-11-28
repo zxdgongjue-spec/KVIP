@@ -103,14 +103,17 @@ def plan(args):
         matrix['msprof_pair'] = dict(batch=4, miss_percent=trace_miss, baseline='fixed_q1',
                                     optimized='overlap_q1', measured_calls_per_arm=1)
     if suite := getattr(args, 'staged_suite', None):
-        trace = matrix.pop('msprof_pair')
+        trace = matrix.pop('msprof_pair', None)
+        staged_misses = (trace['miss_percent'],) if trace else tuple(dict.fromkeys(args.miss_percent or (15,)))
         selected = args.batch or ((4,) if suite == 'cold' else STAGED_BATCHES)
         matrix['cases'], matrix['staged_comparisons'] = [], {}
         for batch in dict.fromkeys(selected):
-            group, comparisons = staged_suite(suite, trace['miss_percent'], batch)
-            matrix['cases'].extend(group)
-            matrix['staged_comparisons'][str(batch)] = comparisons
-        matrix.update(trace_only=True, staged_suite=suite, iterations=1)
+            for miss in staged_misses:
+                group, comparisons = staged_suite(suite, miss, batch)
+                matrix['cases'].extend(group)
+                matrix['staged_comparisons'][str(batch)] = comparisons
+        matrix.update(staged_suite=suite, trace_only=trace is not None,
+                      event_only=trace is None, iterations=1 if trace else args.iterations)
     elif getattr(args, 'trace_only', False):
         trace = matrix['msprof_pair']
         matrix['cases'] = [case for case in cases if case['miss_percent'] == trace['miss_percent']
@@ -202,7 +205,7 @@ def read_stages(samples):
     return dict(zip(('hot_us', 'threshold_us', 'cold_service_us', 'terminal_us'), map(mean, zip(*times))))
 
 
-def read_arm(worker, case, iterations):
+def read_arm(worker, case, iterations, *, event_only=False):
     folder = worker / f"miss{case['miss_percent']}"
     case_dir = folder / f"case-b{case['batch']}"
     report = read_json(case_dir / 'report.json')
@@ -226,11 +229,15 @@ def read_arm(worker, case, iterations):
     if (timing['graph_calls'] != iterations or timing['measured_graphs'] != 1
             or not math.isfinite(event) or event <= 0):
         raise ValueError(f'Incomplete per-call Graph Event timing: {path}')
-    attribution = case_dir / 'fused/diagnose/round-1/full_attribution.json'
+    protocol = 'one_event_graph' if event_only else 'one_profiled_graph'
+    if timing['timing_protocol'] != protocol:
+        raise ValueError(f'Unexpected timing protocol in {path}: {timing["timing_protocol"]}')
+    filename = 'event_attribution.json' if event_only else 'full_attribution.json'
+    attribution = case_dir / 'fused/diagnose/round-1' / filename
     data = read_json(attribution)
     samples = data['samples']
     if data['graph_calls'] != iterations or len(samples) != iterations:
-        raise ValueError(f'Incomplete profiling samples: {attribution}')
+        raise ValueError(f'Incomplete graph accounting: {attribution}')
     counts = read_counters(samples, case, iterations)
     prefetch = mean(sum(sum(row['prefetch_per_window']) for row in call) for call in counts)
     final = mean(sum(sum(row['final_per_q']) for row in call) for call in counts)
@@ -239,12 +246,14 @@ def read_arm(worker, case, iterations):
                                            *(f'arg{i}.bin' for i in range(5)))]
     library = Path(route['library']).resolve()
     pool = read_json(worker / 'pool.json')
-    return dict(**case, correctness='PASS', kv_ready_us=event, profiler_p50_us=timing['p50_us'],
-                **read_stages(samples), prefetch_per_call=prefetch, final_get_per_call=final,
-                total_get_per_call=prefetch + final, fixture_sha256=files_digest(sources),
-                library_sha256=files_digest([library]), library=str(library), counts=counts,
-                put_shutdown_retries=pool.get('shutdown_retries', 0),
-                trace=data['trace'], report=str(path))
+    row = dict(**case, correctness='PASS', kv_ready_us=event, timing_protocol=protocol,
+               graph_calls=iterations, prefetch_per_call=prefetch, final_get_per_call=final,
+               total_get_per_call=prefetch + final, fixture_sha256=files_digest(sources),
+               library_sha256=files_digest([library]), library=str(library), counts=counts,
+               put_shutdown_retries=pool.get('shutdown_retries', 0), report=str(path))
+    if not event_only:
+        row.update(profiler_p50_us=timing['p50_us'], trace=data['trace'], **read_stages(samples))
+    return row
 
 
 def match_counts(left, right):
@@ -267,7 +276,7 @@ def match_counts(left, right):
 def verify_cell(arms):
     for field in ('fixture_sha256', 'library_sha256'):
         if len({value[field] for value in arms.values()}) != 1:
-            raise ValueError(f'The four arms used different {field}')
+            raise ValueError(f'The compared arms used different {field}')
 
 
 def compare_cell(arms):
@@ -307,13 +316,29 @@ def compare_pressure_cell(arms):
     return comparison
 
 
+def compare_staged_timing(arms, row, comparisons):
+    verify_cell(arms)
+    for group, names in comparisons.items():
+        if row['arm'] not in names[1:]:
+            continue
+        base = arms[names[0]]
+        baseline_us = base['kv_ready_us']
+        savings = baseline_us - row['kv_ready_us']
+        yield dict(batch=row['batch'], miss_percent=row['miss_percent'], group=group,
+                   baseline=base['arm'], arm=row['arm'], baseline_us=baseline_us,
+                   kv_ready_us=row['kv_ready_us'], savings_us=savings,
+                   savings_percent=100 * savings / baseline_us,
+                   get_match=match_counts(base['counts'], row['counts']))
+
+
+
 @contextmanager
 def case_environment(case, extra=None):
     # The existing subprocess launcher inherits its environment.
     arm = case.get('binding_arm', 'fixed_q1' if 'pressure_mode' in case else case['arm'])
     options = dict(KVIP_FIXED_Q4_COMBO_ARM=arm,
                    KVIP_FIXED_Q4_PRESSURE_MODE=case.get('pressure_mode'),
-                   KVIP_FIXED_Q4_PRESSURE_PROFILE=None)
+                   KVIP_FIXED_Q4_PRESSURE_PROFILE=None, KVIP_FIXED_Q4_EVENT_ONLY=None)
     options.update(extra or {})
     saved = {key: os.environ.get(key) for key in options}
     try:
@@ -398,16 +423,17 @@ def main(argv=None):
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--pressure', action='store_true',
                         help='compare BS4 Cold P4/P8 and deferred AIC result-bank credit, then capture one msprof pair')
-    parser.add_argument('--skip-msprof', action='store_true', help='run only pressure timing')
+    parser.add_argument('--skip-msprof', action='store_true', help='skip msprof; staged suites use NPU Event timing only')
     parser.add_argument('--trace-only', action='store_true', help='capture only the two checked staged pressure traces')
     parser.add_argument('--staged-suite', choices=('baseline', 'q1', 'cold', 'all'),
                         help='capture controlled Q1 and/or Cold split staged traces, or the standalone P2 baseline')
     parser.add_argument('--msprof-miss', type=int, choices=MISSES, help='override the paired trace miss rate')
     args = parser.parse_args(argv)
     if args.staged_suite:
-        if not args.pressure or args.skip_msprof:
-            parser.error('--staged-suite requires --pressure and msprof capture')
-        args.trace_only = True
+        if not args.pressure:
+            parser.error('--staged-suite requires --pressure')
+        if not args.skip_msprof:
+            args.trace_only = True
     if args.staged_suite == 'cold' and args.batch and set(args.batch) != {4}:
         parser.error('Cold P2/P4/P8 staged comparison requires BS4')
     if not args.staged_suite and args.pressure and args.batch and set(args.batch) != {4}:
@@ -448,14 +474,17 @@ def main(argv=None):
     commit = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
     kvaf = subprocess.check_output(['git', '-C', str(args.kvaf_root), 'rev-parse', 'HEAD'], text=True).strip()
     atomic_json(output / 'manifest.json', dict(matrix, commit=commit, kvaf_commit=kvaf))
-    rows, cells, arms = [], [], {}
+    rows, cells, arms, staged_arms = [], [], {}, {}
+    event_only = matrix.get('event_only', False)
 
     def launch_case(case, worker, *, env=None, iterations=1):
         config = configuration(native_arguments(args, case, iterations=iterations))
+        if event_only:
+            env = dict(env or {}, KVIP_FIXED_Q4_EVENT_ONLY='1')
         with case_environment(case, env):
             if launch(config, worker):
                 raise RuntimeError(f'Failed arm {case["arm"]}. See {worker / "summary.log"}')
-        return read_arm(worker, case, iterations)
+        return read_arm(worker, case, iterations, event_only=event_only)
 
     with kvaf_service(args, output):
         for case in (() if args.trace_only else matrix['cases']):
@@ -467,9 +496,14 @@ def main(argv=None):
             row = launch_case(case, worker, iterations=args.iterations)
             if rows and rows[0]['library_sha256'] != row['library_sha256']:
                 raise ValueError('The benchmark library changed within the matrix')
-            arms[arm] = row
             rows.append(row)
-            if len(arms) == len(ARMS):
+            if event_only:
+                peers = staged_arms.setdefault((batch, miss), {})
+                peers[arm] = row
+                cells.extend(compare_staged_timing(peers, row, matrix['staged_comparisons'][str(batch)]))
+            else:
+                arms[arm] = row
+            if not event_only and len(arms) == len(ARMS):
                 cell = compare_pressure_cell(arms) if args.pressure else compare_cell(arms)
                 cells.append(cell)
                 if args.pressure:
@@ -485,8 +519,9 @@ def main(argv=None):
             print(f"  KV ready {row['kv_ready_us']:.2f} µs, early/final "
                   f"{row['prefetch_per_call']:.2f}/{row['final_get_per_call']:.2f}", flush=True)
         if not args.trace_only:
-            print(f'Finished {len(rows)} checked arms. Comparisons: {output / "comparison.csv"}', flush=True)
-        if args.staged_suite:
+            table = 'comparison.csv' if cells else 'arms.csv'
+            print(f'Finished {len(rows)} checked arms. Results: {output / table}', flush=True)
+        if args.staged_suite and args.trace_only:
             from fixed_q4_pressure_msprof import collect_matrix
 
             groups = matrix['staged_comparisons']

@@ -244,3 +244,17 @@ For multiple batches, output under `staged_matrix/bs<B>/` includes each arm's
 `comparison.json`. A single batch writes these directly under
 `staged_matrix/`. The comparison reports per-request window prefetch and
 per-Q final Get counts. Marked traces are diagnostic replays.
+
+For a quick comparison on the same inputs without trace collection:
+
+```bash
+bash tests/operators/lifetch/run_fixed_q4_combo_a5.sh \
+  --pressure --staged-suite q1 --skip-msprof --miss-percent 15 --warmup 1 --iterations 1
+```
+
+The runner uses NPU Events around one checked graph replay per arm. KV ready
+is graph elapsed time divided by the number of independent invocations.
+Output and prefetch/final Get counts are checked after the replay. Each
+completed arm updates `arms.csv` and `summary.json`; `comparison.csv` records
+differences from the same-BS serial Q4 arm and compares Get counts.
+Per-stage timing and latency percentiles require the profiled path.

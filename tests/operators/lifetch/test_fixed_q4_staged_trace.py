@@ -176,3 +176,33 @@ def test_wide_matrix_keeps_q_policy_independent_of_score(batch, groups, windows)
         assert case['service_lanes'] == max(2, batch)
         assert supports_pressure_arm(case['binding_arm'], case['pressure_mode'])
         assert (case['hot_kernel'] == 'v9_li_kernel') == (batch == 16)
+
+
+def test_event_only_cli_uses_same_nineteen_arms(capsys):
+    from fixed_q4_combo_a5 import main
+
+    shared = ['--pressure', '--staged-suite', 'q1', '--warmup', '1', '--iterations', '3', '--dry-run']
+    assert main([*shared, '--msprof-miss', '15']) == 0
+    marked = json.loads(capsys.readouterr().out)
+    assert main([*shared, '--skip-msprof', '--miss-percent', '15']) == 0
+    event = json.loads(capsys.readouterr().out)
+    assert len(marked['cases']) == 19
+    assert event['cases'] == marked['cases']
+    assert event['trace_only'] is False and event['event_only'] is True
+    assert event['iterations'] == 3 and marked['iterations'] == 1
+    assert 'msprof_pair' not in event
+
+
+def test_event_only_bs1_comparison_does_not_require_four_arms():
+    from fixed_q4_combo_a5 import compare_staged_timing, staged_suite
+
+    cases, comparisons = staged_suite('q1', 15, 1)
+    arms = {}
+    completed = []
+    counts = [[dict(prefetch_per_window=[1, 2], final_per_q=[1, 0, 2, 0])]]
+    for case, elapsed in zip(cases, [200., 190., 180.], strict=True):
+        row = dict(case, kv_ready_us=elapsed, counts=counts, library_sha256='library', fixture_sha256='fixture')
+        arms[row['arm']] = row
+        completed.extend(compare_staged_timing(arms, row, comparisons))
+    assert [row['savings_us'] for row in completed] == [10, 20]
+    assert all(row['get_match'] == 'same_window_and_final_q_counts' for row in completed)
