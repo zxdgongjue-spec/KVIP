@@ -116,6 +116,14 @@ class VllmIndexSelector:
         self.inputs.pack(query, weights, query_scale)
         if self.tail_source is not None:
             self.rotating.tail_bounds.copy_(self.tail_source)
+        # The update status word is the per-round error signal, but no round-local
+        # reset covers it: InitializeRound clears the stage flags, worker status,
+        # row status and final status only. A single latched kCqTimeout would
+        # therefore fail every later round with a stale value. Clear it right
+        # before the launch so the ordering stays on the execution stream.
+        status = getattr(self.update, "status", None)
+        if status is not None and hasattr(status, "zero_"):
+            status.zero_()
         # v9_init owns round-local initialization inside the captured launch.
         self.forward()
 
