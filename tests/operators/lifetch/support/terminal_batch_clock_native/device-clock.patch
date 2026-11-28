@@ -1,18 +1,20 @@
 --- a/row_kernel.h
 +++ b/row_kernel.h
-@@ -295,9 +295,12 @@
+@@ -295,9 +295,14 @@
   ownError|=(indexError<<4);
   if(profile)ts[16]=GetSystemCycle();
 - uint64_t cqError=rotating::CompleteTerminalPost(args,post,batches,originalHead);
 + // The probe binds a second batch*4*32-word area immediately after the native clocks.
 + auto extra=reinterpret_cast<__gm__ uint64_t*>(runtime->times)+(s.batch*4+query)*32;
-+ uint64_t cqError=rotating::CompleteTerminalPost(args,post,batches,originalHead,extra);
++ auto observed=extra+uint64_t(s.batch)*4*32;
++ uint64_t cqError=rotating::CompleteTerminalPost(args,post,batches,originalHead,extra,observed);
   if(profile)ts[24]=GetSystemCycle();
 - if(q==1)rotating::CompleteTerminalPrefetch(ctx,b);
 + if(q==1)::CompletePrefetch(ctx,b,false,nullptr,nullptr,nullptr,extra+24);
   ownError|=uint32_t(cqError);
   if(profile)ts[17]=GetSystemCycle();
 + kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(extra),256);
++ kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(observed),32);
   if(profile)ts[9]=GetSystemCycle();
   uint32_t prefetchError=q==1?(reinterpret_cast<__gm__ rotating::Row*>(ctx->rows)+b)->error:0;
 --- a/terminal_transport.h
@@ -21,16 +23,17 @@
  __aicore__ inline uint64_t CompleteTerminalPost(
      const __gm__ KvafExecuteBatchGetKernelArgs* args, __gm__ FinalPost* post,
 -    const TerminalBatches& batches, uint64_t head) {
-+    const TerminalBatches& batches, uint64_t head, __gm__ uint64_t* clocks) {
++    const TerminalBatches& batches, uint64_t head, __gm__ uint64_t* clocks, __gm__ uint64_t* observed) {
      auto entity = reinterpret_cast<const __gm__ KvafBatchGetDirectUrmaEntity*>(args->channel_entity);
      auto queue = reinterpret_cast<__gm__ KvafBatchGetQueueState*>(args->queue_state);
+-    auto result = DrainQueue(entity, queue, post->pending);
 +    const bool nonempty = post->pending != 0;
 +    if (nonempty) {
 +        clocks[0] = batches.count;
 +        for (uint32_t i = 0; i < batches.count; ++i) clocks[1+i] = batches.ends[i];
 +        clocks[8+2] = GetSystemCycle();
 +    }
-     auto result = DrainQueue(entity, queue, post->pending);
++    auto result = DrainQueue(entity, queue, post->pending, observed);
 +    if (nonempty) clocks[8+3] = GetSystemCycle();
      uint32_t completed = result.completed;
      for (uint32_t batch = 1; batch < batches.count && !result.error; ++batch) {
@@ -40,8 +43,9 @@
          PublishTerminalPrefix(args, entity, head + end);
 +        clocks[offset+1] = GetSystemCycle();
          post->count = end;
+-        result = DrainQueue(entity, queue, 1);
 +        clocks[offset+2] = GetSystemCycle();
-         result = DrainQueue(entity, queue, 1);
++        result = DrainQueue(entity, queue, 1, observed + batch);
 +        clocks[offset+3] = GetSystemCycle();
          completed += result.completed;
      }

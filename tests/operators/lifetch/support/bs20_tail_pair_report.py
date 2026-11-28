@@ -28,6 +28,12 @@ def prefix_times(query, mhz):
             "CQ_drain_us": (b["drain_end"] - b["drain_begin"]) / mhz,
             "post_end_to_CQ_us": (b["drain_end"] - b["post_end"]) / mhz,
         })
+        if "cq_observed" in b:
+            seen = b["cq_observed"]
+            require(b["drain_begin"] <= seen <= b["drain_end"], "Private CQ observation outside drain")
+            result[-1].update(post_end_to_seen_us=(seen-b["post_end"])/mhz,
+                              poll_to_seen_us=(seen-b["drain_begin"])/mhz,
+                              seen_to_drain_end_us=(b["drain_end"]-seen)/mhz)
         previous = b["prefix_end"]
     return result
 
@@ -123,7 +129,10 @@ def paired_prefixes(left, right):
     batches = []
     for (count, index), pairs in sorted(buckets.items()):
         metrics = {}
-        for name in ("post_us", "before_poll_us", "CQ_drain_us", "post_end_to_CQ_us"):
+        metrics_to_report = ["post_us", "before_poll_us", "CQ_drain_us", "post_end_to_CQ_us"]
+        if all("poll_to_seen_us" in side for pair in pairs for side in pair):
+            metrics_to_report += ["post_end_to_seen_us", "poll_to_seen_us", "seen_to_drain_end_us"]
+        for name in metrics_to_report:
             a, b = zip(*((p[name], q[name]) for p, q in pairs))
             metrics[name] = dict(fixed=median(a), rolling=median(b),
                                  paired_delta=median(y-x for x, y in zip(a, b)))

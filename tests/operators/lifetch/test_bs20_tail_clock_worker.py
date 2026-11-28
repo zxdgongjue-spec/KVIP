@@ -29,6 +29,8 @@ class WorkerChecks(unittest.TestCase):
         fixed = dict(identity=identity, correctness="PASS", calls=10, bs20_guarded=False,
                      bs20_arm="fixed", bs20_window_sha256="W")
         data = dict(fixed, bs20_guarded=True, bs20_arm="rolling",
+                    full_KV_Index_checked_calls=10, bs20_measured=[{} for _ in range(10)],
+                    graph_protocol={"calls_per_graph": 10},
                     bs20_direct_control={"ordered_prefetch_match":True, "ordered_match":False})
         worker.archive_check(data, fixed, "rolling", "W")
         with self.assertRaises(ValueError):

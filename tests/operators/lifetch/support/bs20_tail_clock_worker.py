@@ -11,6 +11,7 @@ import sys
 
 import numpy as np
 
+import bs20_pure_get
 from bs20_tail_graph import CALLS, ORIGIN, WARMUPS, check_state_order, replay
 
 
@@ -130,8 +131,10 @@ def run(a):
     cfg = replay_configuration(a, "four-ranks")
     cfg.warmup, cfg.iterations = WARMUPS, CALLS
     proof = []
+    pure_get = None
 
     def benchmark(torch_mod, states, sequence, config, directory, *, fused):
+        nonlocal pure_get
         if not fused:
             raise ValueError("Expected one fused workload graph")
         receipts = guarded["bs20_measured"]
@@ -144,8 +147,10 @@ def run(a):
             state.rotating.rank_progress.zero_()
 
         mhz = replay(torch_mod, states, reset, probe, a.timed, ex.NativeFetchSession.quarantine)
+        journals = []
         for ordinal, (state, archived) in enumerate(zip(states, receipts, strict=True)):
-            tail = probe.read_bound_probe(state, mhz, group=a.group, verbose=False)
+            # device_journal below checks the complete ordered Index for this same call.
+            tail = probe.read_bound_probe(state, mhz, group=a.group, verbose=False, verify_index=False)
             stamp = np.asarray(tail["separate_terminal_query_stamps"], dtype=np.int64)
             if stamp.shape != (20, 4, 32):
                 raise ValueError(f"State {ordinal}: incomplete diagnostic stamps")
@@ -168,14 +173,20 @@ def run(a):
                 raise ValueError(f"State {ordinal}: four-window journal or ordered final sources changed")
             events = np.asarray(tail["separate_window_event_u64"], dtype="<u8")
             check_owners(events, state.bs20_duties)
+            journals.append(journal)
             proof.append(dict(ordinal=ordinal, phase=state.bs20_phase, tail=tail, traffic=traffic,
                               direct_guard=direct, final_q_fingerprints=fingerprints(journal),
                               archived_final_destination_match=direct["actual_final_destinations_sha256"]
                               == wanted["actual_final_destinations_sha256"]))
+        # Keep each state's registered output, remote table and private SQ/CQ
+        # alive until the transport-only control finishes on these exact buffers.
+        pure_get = bs20_pure_get.measure(torch_mod, states, journals, [call["tail"] for call in proof],
+                                        mhz, a.timed, ex.NativeFetchSession.quarantine)
         return dict(correctness="PASS", failures=[])
 
     result = ex.run_path(cfg, a.output/"path", seq, pages, fused=True, measure=benchmark, large_window_policy="four-ranks")
-    if result["correctness"] != "PASS" or result["failures"] or result["runtime_workers"] != 32 or len(proof) != CALLS:
+    if (result["correctness"] != "PASS" or result["failures"] or result["runtime_workers"] != 32
+            or len(proof) != CALLS or pure_get is None):
         raise ValueError("Original eager validation or private diagnostic failed")
     controller = Path(__file__).resolve().parents[4]
     controller_commit = subprocess.check_output(["git", "-C", controller, "rev-parse", "HEAD"], text=True).strip()
@@ -184,7 +195,7 @@ def run(a):
                 cold_build_fingerprint=guarded["cold_build_fingerprint"], diagnostics_origin=ORIGIN,
                 pre_capture_eager_calls=CALLS, warmup_graph_submissions=WARMUPS, captured_workload_graphs=1,
                 diagnostic_graph_submissions=1, measured_calls=0, diagnostic_calls=CALLS,
-                correctness="PASS", calls=proof))
+                correctness="PASS", calls=proof, pure_get=pure_get))
 
 
 if __name__ == "__main__":

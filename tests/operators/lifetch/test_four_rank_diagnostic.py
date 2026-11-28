@@ -40,6 +40,16 @@ class DiagnosticTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"chronology"):
             decode([t],[c],1)
 
+    def test_private_CQ_observed_inside_each_actual_poll_interval(self):
+        pairs = [query(0, []), query(1, [1]), query(2, [1, 2]), query(320, [20, 120, 220, 320])]
+        stamps, clocks = map(list, zip(*pairs))
+        seen = [[extra[8+i*4+2]+1 for i in range(extra[0])] + [0]*(32-extra[0]) for extra in clocks]
+        result = decode([stamps], [clocks], 1000, final_observations=[seen])
+        self.assertEqual(result["qs"][3]["batches"][2]["cq_observed"], seen[3][2])
+        seen[3][2] += 3000
+        with self.assertRaisesRegex(ValueError, "outside drain"):
+            decode([stamps], [clocks], 1000, final_observations=[seen])
+
     def test_reads_actual_team_and_predecessor_for_all_queries(self):
         successors = {16: (3, 3), 17: (5, 5), 18: (3, 16), 19: (11, 11)}
         stamps, details = [], []

@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().with_name("support")))
 from bs20_tail_graph import CALLS, WARMUPS, check_state_order, replay
-from bs20_tail_graph_report import matched_first
+from bs20_tail_graph_report import matched_first, query_detail, row_final_window
 
 
 def states_for_test():
@@ -67,6 +67,33 @@ class PackedClockTest(unittest.TestCase):
         states[-1] = states[0]
         with self.assertRaisesRegex(ValueError, "distinct"):
             check_state_order(states, phases, "normal-li", "fixed")
+
+    def test_last_row_preserves_each_issue_and_drain(self):
+        stamp = [0] * 32
+        stamp[11], stamp[14] = 110, 118
+        probe = dict(decoded=dict(origin=100), clock_mhz=2, separate_terminal_query_stamps=[[stamp]])
+        batch = lambda end, t: dict(prefix_end=end, post_begin=t, post_end=t+2, drain_begin=t+4, drain_end=t+8)
+        q = dict(query=1, row=0, own=7, phases_us={}, start_us=0, until_exit_us=21,
+                 batches=[batch(3, 120), batch(7, 130)])
+        result = query_detail(probe, q)
+        self.assertEqual((result["list_ready_us"], result["wqe_ready_us"]), (5, 9))
+        self.assertEqual([b["tokens"] for b in result["batches"]], [3, 4])
+        self.assertEqual([b["post_end_to_CQ_us"] for b in result["batches"]], [3, 3])
+        self.assertEqual((result["batches"][1]["post_begin_us"], result["batches"][1]["drain_end_us"]), (15, 19))
+
+    def test_last_window_uses_previous_observed_cqe_and_flags_missing_mapping(self):
+        receipt = dict(drain_begin=130, drain_end=155, window_mapping="ordered_one_CQE_per_nonempty_window",
+                       windows=[dict(window=1, tokens=5, observed_cq=140), dict(window=3, tokens=4, observed_cq=150)])
+        event = [0] * 10 + [4, 77, 80] + [0] * 3
+        probe = dict(clock_mhz=2, decoded=dict(origin=100, prefetch_by_row=[receipt]),
+                     separate_window_event_u64=[[], [], [], [event]])
+        result = row_final_window(probe, 0)
+        self.assertEqual((result["last_post_us"], result["cq_observe_step_us"], result["last_post_to_observed_us"]),
+                         (-10, 5, 35))
+        receipt.update(windows=None, window_mapping="prefetch_CQE_count_differs_from_nonempty_windows")
+        result = row_final_window(probe, 0)
+        self.assertIsNone(result["cq_observed_us"])
+        self.assertIsNone(result["cq_observe_step_us"])
 
     def test_first_batch_rejects_changed_slot_and_successor(self):
         def call(delta, slot, predecessor):

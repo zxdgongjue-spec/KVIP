@@ -132,8 +132,11 @@ def decode_prefetch(stamps, detail, mhz, window_events):
     return out
 
 
-def decode(stamps, detail, mhz, window_events=None):
+def decode(stamps, detail, mhz, window_events=None, final_observations=None):
     require(math.isfinite(mhz) and mhz > 0 and len(stamps) == len(detail), "Invalid clock calibration/shape")
+    if final_observations is not None:
+        require(len(final_observations) == len(stamps) and all(len(row) == 4 for row in final_observations),
+                "Invalid private CQ observation shape")
     origin = min(q[0] for row in stamps for q in row)
     last_row, last_q = max(((r, q) for r in range(len(stamps)) for q in range(4)),
                            key=lambda x: stamps[x[0]][x[1]][10])
@@ -148,6 +151,9 @@ def decode(stamps, detail, mhz, window_events=None):
             require(len(extra) == 32 and extra[0] == len(ends) and extra[1:1+len(ends)] == ends,
                     f"R{r} Q{q+1}: evaluated prefix counts do not match")
             windows = []
+            seen = None if final_observations is None else final_observations[r][q]
+            if seen is not None:
+                require(len(seen) == 32 and not any(seen[len(ends):]), f"R{r} Q{q+1}: stale private CQ clock")
             last = t[16]
             for b, end in enumerate(ends):
                 at = extra[8+4*b:12+4*b]
@@ -158,6 +164,9 @@ def decode(stamps, detail, mhz, window_events=None):
                         f"R{r} Q{q+1}: invalid Post/Index/CQ chronology")
                 windows.append(dict(prefix_end=end, post_begin=at[0], post_end=at[1],
                                     drain_begin=at[2], drain_end=at[3]))
+                if seen is not None:
+                    require(at[2] <= seen[b] <= at[3], f"R{r} Q{q+1} batch{b+1}: private CQ observation outside drain")
+                    windows[-1]["cq_observed"] = seen[b]
                 last = at[3]
             out.append(dict(row=r, query=q+1, own=own, phases_us={k:v/mhz for k,v in stages.items()},
                        start_us=(t[0]-origin)/mhz, until_exit_us=(t[10]-origin)/mhz,
@@ -172,13 +181,16 @@ def decode(stamps, detail, mhz, window_events=None):
 def attach_probe(state, repo, library=None):
     import torch
     launch = state.large_window_launch
-    _, normal, sdk_build, soc, policy = state.large_window_build_args
-    require(policy == "four-ranks" and not launch.trace_only, "Expected original timed LI")
-    lib = library if library is not None else build_probe(repo, normal, sdk_build, soc)
+    require(launch.window_policy == "four-ranks" and not launch.trace_only, "Expected original timed LI")
+    lib = library
+    if lib is None:
+        # Only the primary state built the image. All nine replicas reuse that image and live lease.
+        _, normal, sdk_build, soc, _ = state.large_window_build_args
+        lib = build_probe(repo, normal, sdk_build, soc)
     tail = ctypes.cast(lib.kvip_test_terminal_clocks, ctypes.c_void_p)
     hot = ctypes.cast(state.rotating.library.aclrtlaunch_v9_li_large_hot, ctypes.c_void_p)
     fwd, terminal = state.forward, state.forward.terminal
-    words = torch.zeros((2, state.batch, 4, 32), dtype=torch.int64, device=state.device)
+    words = torch.zeros((3, state.batch, 4, 32), dtype=torch.int64, device=state.device)
     pointer = torch.tensor(list(struct.pack("<Q", words.data_ptr())), dtype=torch.uint8, device=state.device)
     saved = fwd.terminal_function
     old_pointer = terminal.workspace[32:40].clone()
@@ -202,15 +214,16 @@ def restore_probe(state):
     fwd.set_diagnostics(False)
 
 
-def read_bound_probe(state, mhz, *, group=None, verbose=True):
+def read_bound_probe(state, mhz, *, group=None, verbose=True, verify_index=True):
     from large_batch_pair import check_ordered_index
 
     words = state._terminal_probe[0]
     fwd = state.forward
-    stamps, detail = words.cpu().tolist()
+    stamps, detail, observed = words.cpu().tolist()
     window_events = state.rotating.events.cpu().numpy().view("<u8").tolist()
-    report = decode(stamps, detail, mhz, window_events)
-    check_ordered_index(state, state.initial.captured_layout, state.initial.captured_hot_valid)
+    report = decode(stamps, detail, mhz, window_events, observed)
+    if verify_index:
+        check_ordered_index(state, state.initial.captured_layout, state.initial.captured_hot_valid)
     # The original Index journal separates initial window admissions from the final assignments.
     # Keep token/slot identities for later CPU comparisons of this specific diagnostic call.
     tokens = fwd.events_src.cpu().numpy()

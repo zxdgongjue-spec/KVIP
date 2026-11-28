@@ -15,11 +15,15 @@ bs20_tail_pair_package() {
         "$python" -B "$support/bs20_tail_graph_report.py" \
             "$source/g$group/fixed/tail-diagnostic.json" "$source/g$group/rolling/tail-diagnostic.json" \
             --output "$bundle_dir/g$group-summary.json"
+        "$python" -B "$support/bs20_pure_get_report.py" \
+            "$source/g$group/fixed/tail-diagnostic.json" "$source/g$group/rolling/tail-diagnostic.json" \
+            --output "$bundle_dir/g$group-pure-get.json"
         for arm in fixed rolling; do
             files+=("g$group/$arm/tail-diagnostic.json" "g$group/$arm/hbm.txt" "g$group/$arm/thp.json")
         done
     done
-    tar -czf "$bundle" -C "$source" "${files[@]}" -C "$bundle_dir" g4-summary.json g7-summary.json
+    tar -czf "$bundle" -C "$source" "${files[@]}" -C "$bundle_dir" \
+        g4-summary.json g7-summary.json g4-pure-get.json g7-pure-get.json
     "$python" -B - "$bundle" <<'PY'
 import hashlib
 from pathlib import Path
@@ -34,7 +38,7 @@ PY
 
 bs20_tail_pair_collect() {
     local group arm ref pair dir trace backup prep reference_placement prepared_bank node adapter
-    local requested=0 reused=0
+    local requested=0 reused=0 cell_start
     for group in 4 7; do
         trace=
         pair="$out/g$group"
@@ -74,6 +78,7 @@ bs20_tail_pair_collect() {
             read -r node adapter <<<"$placement"
             set_cpu_placement "$node" "$adapter" archived
             echo "DIAGNOSTIC_BEGIN G$group BS20 arm=$arm physical_NPU=$peer_physical_npu" >&3
+            cell_start=$SECONDS
             (
                 export BS20_TAIL_PAIR_ARCHIVE="$ref" BS20_ROSTER_ARM="$arm" BS20_SCORE_HELPERS=1
                 export BS20_SCORE_DONOR_PHASE=2 BS20_ROSTER_PHASE=0
@@ -83,6 +88,7 @@ bs20_tail_pair_collect() {
             [[ -s $dir/tail-diagnostic.json ]]
             "$PYTHON" -B "$workers/large_batch_placement.py" compare "$reference_placement" "$dir/thp.json"
             touch "$dir/placement_verified"
+            echo "DIAGNOSTIC_DONE G$group BS20 arm=$arm elapsed_s=$((SECONDS-cell_start))" >&3
             requested=$((requested+1))
         done
         if [[ -d $prepared_bank ]]; then rm -rf -- "$prepared_bank"; fi
