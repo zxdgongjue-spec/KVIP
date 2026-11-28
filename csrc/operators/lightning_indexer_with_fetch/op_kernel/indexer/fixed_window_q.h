@@ -4,6 +4,8 @@
 namespace fixed_window_q {
 constexpr uint32_t kCreditOptionOffset = 224;
 constexpr uint32_t kScratchOffset = 232;
+constexpr uint32_t kAllColdOptionOffset = 240;
+constexpr uint32_t kAllColdGroups = 32;
 constexpr uint32_t kBanks = 2;
 
 __aicore__ inline bool DeferCredits(GM_ADDR workspace, const rotating::RuntimeShape& shape)
@@ -35,7 +37,7 @@ struct Completion {
 };
 
 static_assert(sizeof(Snapshot) <= kLineBytes && sizeof(Completion) <= kLineBytes);
-static_assert(kScratchOffset + sizeof(uint64_t) <= sizeof(pipeline_ab::Args));
+static_assert(kAllColdOptionOffset + sizeof(uint64_t) <= sizeof(pipeline_ab::Args));
 
 __aicore__ inline GM_ADDR Scratch(GM_ADDR workspace, const rotating::RuntimeShape& shape)
 {
@@ -49,9 +51,35 @@ __aicore__ inline GM_ADDR Scratch(GM_ADDR workspace, const rotating::RuntimeShap
     return reinterpret_cast<GM_ADDR>(*reinterpret_cast<__gm__ const uint64_t*>(workspace + kScratchOffset));
 }
 
+__aicore__ inline bool AllColdWindows(GM_ADDR workspace, const rotating::RuntimeShape& shape)
+{
+    return workspace && shape.batch == 4 && shape.rounds == 4 && shape.liCores == 8 &&
+        *reinterpret_cast<__gm__ const uint64_t*>(workspace + kAllColdOptionOffset) == 1;
+}
+
+__aicore__ inline GM_ADDR EpochScratch(GM_ADDR scratch, const rotating::RuntimeShape& shape,
+                                      bool allCold, uint32_t epoch)
+{
+    // All-Cold W1..W3 each have an independent row-major mailbox block.
+    return allCold ? scratch + (epoch - 1) * shape.batch * kLinesPerRow * kLineBytes : scratch;
+}
+
 struct Assignment {
     uint32_t row, query;
 };
+
+__aicore__ inline Assignment ColdHelper(const rotating::RuntimeShape& shape, uint32_t aiv,
+                                        uint32_t epoch)
+{
+    const uint32_t physical = aiv / 2;
+    // The score partitions in a logical MIX group have disjoint ownership.
+    // Keep part zero as the rotating owner and map parts 1..3 to Q1..3.
+    const uint32_t query = physical / shape.liCores;
+    const uint32_t group = physical % shape.liCores;
+    const uint32_t ownerEpoch = rotating::ServiceRank(shape.batch, shape.splitQ, group) / shape.serviceAics;
+    if (!epoch || epoch != ownerEpoch || !query || query >= kQueries) return {0, 0};
+    return {rotating::ServiceLane(shape.batch, shape.splitQ, shape.serviceAics, group, aiv % 2), query};
+}
 
 __aicore__ inline Assignment Helper(const rotating::RuntimeShape& shape, uint32_t aiv)
 {
@@ -98,6 +126,10 @@ __aicore__ inline void Publish(GM_ADDR scratch, uint32_t row, uint32_t q, uint32
 __aicore__ inline void Reset(GM_ADDR workspace, const rotating::RuntimeShape& shape, uint32_t aiv)
 {
     auto scratch = Scratch(workspace, shape);
-    if (scratch && aiv < shape.batch * kQueries) Publish(scratch, aiv / kQueries, aiv % kQueries, 0);
+    if (!scratch || aiv >= shape.batch * kQueries) return;
+    const bool allCold = AllColdWindows(workspace, shape);
+    const uint32_t firstEpoch = allCold ? 1 : shape.rounds - 1;
+    for (uint32_t epoch = firstEpoch; epoch < shape.rounds; ++epoch)
+        Publish(EpochScratch(scratch, shape, allCold, epoch), aiv / kQueries, aiv % kQueries, 0);
 }
 }

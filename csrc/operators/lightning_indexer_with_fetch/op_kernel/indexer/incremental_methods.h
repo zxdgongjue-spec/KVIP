@@ -645,13 +645,43 @@ __aicore__ inline void DrainWindowCopies() {
 }
 #if KVIP_URMA_WINDOW_LI && !KVIP_LARGE_BATCH_LI
 GM_ADDR fixedWindowScratch_ = nullptr;
+#if KVIP_FIXED_SCORE_SHARDS
+bool allColdWindowQ_ = false;
+#endif
 
 __aicore__ inline void BindFixedWindowQ() {
-    if (uint32_t(blockId_) < runtimeShape_.liCores * 2)
-        fixedWindowScratch_ = fixed_window_q::Scratch(streamingWorkspace_, runtimeShape_);
+    const auto scratch = fixed_window_q::Scratch(streamingWorkspace_, runtimeShape_);
+    if (!scratch) return;
+    if (fixed_window_q::AllColdWindows(streamingWorkspace_, runtimeShape_)) {
+#if KVIP_FIXED_SCORE_SHARDS
+        if (GetBlockNum() == fixed_window_q::kAllColdGroups) {
+            fixedWindowScratch_ = scratch;
+            allColdWindowQ_ = true;
+        }
+#endif
+        return;
+    }
+    if (uint32_t(blockId_) < runtimeShape_.liCores * 2) fixedWindowScratch_ = scratch;
 }
 
-__aicore__ inline void RunFixedWindowQuery(uint32_t row, uint32_t q, uint32_t half, uint32_t epoch) {
+__aicore__ inline GM_ADDR FixedWindowScratch(uint32_t epoch) const {
+#if KVIP_FIXED_SCORE_SHARDS
+    return fixed_window_q::EpochScratch(fixedWindowScratch_, runtimeShape_, allColdWindowQ_, epoch);
+#else
+    return fixedWindowScratch_;
+#endif
+}
+
+__aicore__ inline bool UseFixedWindowQ(uint32_t epoch) const {
+    if (!fixedWindowScratch_) return false;
+#if KVIP_FIXED_SCORE_SHARDS
+    if (allColdWindowQ_) return epoch != 0;
+#endif
+    return epoch + 1 == runtimeShape_.rounds;
+}
+
+__aicore__ inline void RunFixedWindowQuery(GM_ADDR scratch, uint32_t row, uint32_t q,
+                                          uint32_t half, uint32_t epoch) {
 #if KVIP_STAGE_TRACE
     const auto stageBase = KVIP_TRACE_WORKSPACE(streamingWorkspace_);
 #endif
@@ -660,11 +690,11 @@ __aicore__ inline void RunFixedWindowQuery(uint32_t row, uint32_t q, uint32_t ha
     GlobalTensor<uint64_t> metadata;
     metadata.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(rotating::TopKHeader(ctx)));
     const uint32_t offset = row * 64 + q * 16;
-    auto snapshot = fixed_window_q::Frontier(fixedWindowScratch_, row);
+    auto snapshot = fixed_window_q::Frontier(scratch, row);
     if (q) {
         DataCopy(incrementalMetadata_[q * 16], metadata[offset], 16);
         SetFlag<HardEvent::MTE2_S>(EVENT_ID5); WaitFlag<HardEvent::MTE2_S>(EVENT_ID5);
-        kvaf_device::CleanCacheLines(fixed_window_q::Line(fixedWindowScratch_, row, 0), fixed_window_q::kLineBytes);
+        kvaf_device::CleanCacheLines(fixed_window_q::Line(scratch, row, 0), fixed_window_q::kLineBytes);
         windowCoveredEmpty_ = snapshot->coveredEmpty != 0;
     }
     const uint64_t ready = q ? snapshot->frontier[q] : incrementalMetadata_.GetValue(4);
@@ -696,25 +726,45 @@ __aicore__ inline void RunFixedWindowQuery(uint32_t row, uint32_t q, uint32_t ha
     exportWindowCold_ = false;
 }
 
-__aicore__ inline void HelpFixedWindowQ() {
-    if (!fixedWindowScratch_) return;
-    const auto task = fixed_window_q::Helper(runtimeShape_, blockId_);
-    if (!task.query) return;
-    SetFlag<HardEvent::MTE3_S>(EVENT_ID5); WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
+__aicore__ inline void RunFixedWindowHelper(fixed_window_q::Assignment task, uint32_t epoch) {
+    const auto scratch = FixedWindowScratch(epoch);
     KVIP_TRACE_BEGIN(snapshotWait, KVIP_TRACE_WORKSPACE(streamingWorkspace_), Cold, WindowQSnapshotWait,
-        runtimeShape_.rounds - 1, task.row * 4 + task.query);
-    fixed_window_q::Wait(fixedWindowScratch_, task.row, 0);
+        epoch, task.row * 4 + task.query);
+    fixed_window_q::Wait(scratch, task.row, 0);
     KVIP_TRACE_END(snapshotWait);
-    auto ctx = reinterpret_cast<__gm__ rotating::Context*>(rotationContext_);
-    auto ends = reinterpret_cast<__gm__ const uint32_t*>(ctx->queryEnds);
+    const auto ctx = reinterpret_cast<__gm__ rotating::Context*>(rotationContext_);
+    const auto ends = reinterpret_cast<__gm__ const uint32_t*>(ctx->queryEnds);
     const uint32_t scan = rotating::ActiveScanHistory(runtimeShape_, ends, task.row);
     const uint32_t half = rotating::SequenceHalfWindow(runtimeShape_, scan);
-    RunFixedWindowQuery(task.row, task.query, half, runtimeShape_.rounds - 1);
-    auto done = fixed_window_q::Signal(fixedWindowScratch_, task.row, task.query);
+    RunFixedWindowQuery(scratch, task.row, task.query, half, epoch);
+    auto done = fixed_window_q::Signal(scratch, task.row, task.query);
     done->calls = incrementalCalls_;
     done->scanned = incrementalScanned_;
     done->candidates = incrementalCandidates_;
-    fixed_window_q::Publish(fixedWindowScratch_, task.row, task.query, 1);
+    fixed_window_q::Publish(scratch, task.row, task.query, 1);
+}
+
+#if KVIP_FIXED_SCORE_SHARDS
+__aicore__ inline void HelpFixedColdWindowQ(uint32_t epoch) {
+    if (!allColdWindowQ_) return;
+    const auto task = fixed_window_q::ColdHelper(runtimeShape_, blockId_, epoch);
+    if (!task.query) return;
+    // Called after this AIV drained its score/predicate MTE3 and made its
+    // partition ready. Future scoring must not be required by this join.
+    // Additional partitions never use scoreOutLocal_ as the progress table.
+    RunFixedWindowHelper(task, epoch);
+}
+#endif
+
+__aicore__ inline void HelpFixedWindowQ() {
+    if (!fixedWindowScratch_) return;
+#if KVIP_FIXED_SCORE_SHARDS
+    if (allColdWindowQ_) return;
+#endif
+    const auto task = fixed_window_q::Helper(runtimeShape_, blockId_);
+    if (!task.query) return;
+    SetFlag<HardEvent::MTE3_S>(EVENT_ID5); WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
+    RunFixedWindowHelper(task, runtimeShape_.rounds - 1);
 }
 
 __aicore__ inline void JoinFixedWindowQueries(uint32_t row, uint32_t epoch, uint32_t half, bool empty) {
@@ -722,18 +772,19 @@ __aicore__ inline void JoinFixedWindowQueries(uint32_t row, uint32_t epoch, uint
     const auto stageBase = KVIP_TRACE_WORKSPACE(streamingWorkspace_);
 #endif
     KVIP_TRACE_BEGIN(snapshotScope, stageBase, Cold, WindowQSnapshot, epoch, row);
-    auto snapshot = fixed_window_q::Frontier(fixedWindowScratch_, row);
+    const auto scratch = FixedWindowScratch(epoch);
+    auto snapshot = fixed_window_q::Frontier(scratch, row);
     for (uint32_t q = 0; q < 4; ++q) snapshot->frontier[q] = incrementalMetadata_.GetValue(q * 16 + 4);
     windowCoveredEmpty_ = empty;
     snapshot->coveredEmpty = empty;
-    kvaf_device::CleanCacheLines(fixed_window_q::Line(fixedWindowScratch_, row, 0), fixed_window_q::kLineBytes);
-    fixed_window_q::Publish(fixedWindowScratch_, row, 0, 1);
+    kvaf_device::CleanCacheLines(fixed_window_q::Line(scratch, row, 0), fixed_window_q::kLineBytes);
+    fixed_window_q::Publish(scratch, row, 0, 1);
     KVIP_TRACE_END(snapshotScope);
-    RunFixedWindowQuery(row, 0, half, epoch);
+    RunFixedWindowQuery(scratch, row, 0, half, epoch);
     KVIP_TRACE_BEGIN(joinScope, stageBase, Cold, WindowQJoin, epoch, row);
     for (uint32_t q = 1; q < 4; ++q) {
-        fixed_window_q::Wait(fixedWindowScratch_, row, q);
-        auto done = fixed_window_q::Signal(fixedWindowScratch_, row, q);
+        fixed_window_q::Wait(scratch, row, q);
+        auto done = fixed_window_q::Signal(scratch, row, q);
         incrementalCalls_ += done->calls;
         incrementalScanned_ += done->scanned;
         incrementalCandidates_ += done->candidates;
@@ -802,8 +853,14 @@ __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
             incrementalMetadata_.SetValue(i*16+4,uint64_t(incrementalOld_.GetValue(i*32))|(uint64_t(incrementalOld_.GetValue(i*32+16))<<32));
     }
 #if KVIP_URMA_WINDOW_LI && !KVIP_LARGE_BATCH_LI
-    if (fixedWindowScratch_ && ownedQueries == 4 && epoch + 1 == runtimeShape_.rounds) {
+    if (ownedQueries == SIM_Q && UseFixedWindowQ(epoch)) {
         JoinFixedWindowQueries(lane, epoch, half, requests0 == 0);
+        // The owner's TopK overwrites its private progress lookup table.
+        // Restore the table only when this producer has another Score window.
+        if (epoch + 1 < runtimeShape_.rounds) {
+            KVIP_TRACE_BEGIN(restoreScope, stageBase, Cold, ColdProgressPrepare, epoch, lane);
+            PrepareRotationProgress();
+        }
         if (trace) RecordWindowAdvance(ctx, epoch, lane, begin);
         return true;
     }

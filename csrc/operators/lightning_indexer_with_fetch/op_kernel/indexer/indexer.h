@@ -983,10 +983,13 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
 #endif
                 if ASCEND_IS_AIV {
                     if (serviceEpoch == epoch) vectorService.RotateFetch(epoch, serviceHalf);
+#if KVIP_FIXED_SCORE_SHARDS && KVIP_URMA_WINDOW_LI && !KVIP_LARGE_BATCH_LI
+                    else if (part) vectorService.HelpFixedColdWindowQ(epoch);
+#endif
                 }
             }
 #if KVIP_URMA_WINDOW_LI && !KVIP_LARGE_BATCH_LI
-            // Helpers join only after the last MTE3 completion and half
+            // Last-only helpers join after the last MTE3 completion and half
             // publication, and after any Service already owned by this lane.
             if ASCEND_IS_AIV { vectorService.HelpFixedWindowQ(); }
 #endif
