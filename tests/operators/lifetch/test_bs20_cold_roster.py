@@ -47,24 +47,35 @@ def test_hbm_admission_uses_only_permitted_cards_and_pins_all_arms(monkeypatch, 
     assert calls == permitted[:1] + permitted and picked == [(arm, selected, selected) for arm in exp.ARMS]
 
 
-def test_hbm_probe_checks_container_mapping_before_opening_a_device():
+@pytest.mark.parametrize("mapping_api", ["get_phy_dev_id_by_user_dev_id", "get_phy_dev_id_by_logic_dev_id"])
+def test_hbm_probe_checks_container_mapping_before_opening_a_device(mapping_api):
     from support.packed_hbm import read_hbm
     from unittest.mock import Mock
-    rt = Mock()
-    rt.get_logic_dev_id_by_user_dev_id.return_value = (2, 0)
-    rt.get_phy_dev_id_by_logic_dev_id.return_value = (7, 0)
-    with pytest.raises(RuntimeError, match="logical 2 -> physical 7.*expected physical NPU0"):
+    def physical(user):
+        # B20's CANN rejects the container ID (7) as a user index after masking.
+        return (7, 0) if user == 0 else (0, 107001)
+
+    mapper = Mock(side_effect=physical)
+    rt = SimpleNamespace(set_device=Mock(return_value=0), get_mem_info=Mock(return_value=(5, 6, 0)),
+                         get_logic_dev_id_by_user_dev_id=Mock(return_value=(7, 0)), **{mapping_api: mapper})
+    with pytest.raises(RuntimeError, match="visible index 0 -> physical NPU7.*expected physical NPU0"):
+        read_hbm(rt, "0")
+    rt.get_logic_dev_id_by_user_dev_id.assert_not_called()
+    rt.set_device.assert_not_called()
+    rt.get_mem_info.assert_not_called()
+    assert read_hbm(rt, "7") == (5, 6)
+    mapper.assert_called_with(0)
+    rt.set_device.assert_called_once_with(0)
+    rt.set_device.reset_mock()
+    rt.get_mem_info.reset_mock()
+    mapper.side_effect = None
+    mapper.return_value = (0, 107001)
+    with pytest.raises(RuntimeError, match="ACL 107001"):
         read_hbm(rt, "0")
     rt.set_device.assert_not_called()
     rt.get_mem_info.assert_not_called()
-    rt.set_device.return_value = 0
-    rt.get_mem_info.return_value = (5, 6, 0)
-    assert read_hbm(rt, "7") == (5, 6)
-    rt.set_device.assert_called_once_with(0)
-    rt.set_device.reset_mock()
-    rt.get_phy_dev_id_by_logic_dev_id.return_value = (0, 0)
+    mapper.return_value = (0, 0)
     assert read_hbm(rt, "0") == (5, 6)
-    rt.get_phy_dev_id_by_logic_dev_id.assert_called_with(2)
     rt.set_device.assert_called_once_with(0)
 
 

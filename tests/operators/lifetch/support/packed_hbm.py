@@ -27,14 +27,17 @@ def allowed_cards(requested, env):
 
 
 def read_hbm(rt, card):
-    # Visible index 0, the container's logical ID, and the host's physical ID can all differ.
-    logic, rc = rt.get_logic_dev_id_by_user_dev_id(0)
+    # CANN's old GetPhyDevIdByLogicDevId name is misleading. Both APIs
+    # take the user index selected by set_device, which is 0 under this mask.
+    map_physical = getattr(rt, "get_phy_dev_id_by_user_dev_id", None)
+    if map_physical is None:
+        map_physical = rt.get_phy_dev_id_by_logic_dev_id
+    physical, rc = map_physical(0)
     if rc:
-        raise RuntimeError(f"Cannot map visible index 0 to a logical device (ACL {rc})")
-    physical, rc = rt.get_phy_dev_id_by_logic_dev_id(logic)
-    if rc or physical != int(card):
-        raise RuntimeError(f"NPU mapping mismatch: index 0 -> logical {logic} -> physical {physical} "
-                           f"(ACL {rc}); expected physical NPU{card}. Check devices mounted in vllm-cs.")
+        raise RuntimeError(f"Cannot map visible index 0 to a physical device (ACL {rc}); expected NPU{card}")
+    if physical != int(card):
+        raise RuntimeError(f"NPU mapping mismatch: visible index 0 -> physical NPU{physical}; "
+                           f"expected physical NPU{card}. Check devices mounted in vllm-cs.")
     rc = rt.set_device(0)
     if rc:
         raise RuntimeError(f"Cannot select physical NPU{card} (ACL {rc})")
