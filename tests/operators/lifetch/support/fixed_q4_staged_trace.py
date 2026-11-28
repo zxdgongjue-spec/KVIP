@@ -203,8 +203,9 @@ def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, pr
         # entering either of the sampled TopK input MTE2 branches (210).
         23: {1, 2, 160, 161, 163, 166, 169, 213, 214, 216},
     }
-    q_epochs = {'none': (), 'last': (windows - 1,), 'last_pair': (windows - 1,), 'all_cold': range(1, windows),
-                'all_windows': range(windows)}[q_policy]
+    last_only = (windows - 1,)
+    q_epochs = {'none': (), 'last': last_only, 'last_pair': last_only, 'last_q3_remap': last_only,
+                'all_cold': range(1, windows), 'all_windows': range(windows)}[q_policy]
     if fixed_score:
         required[22].add(218)
     if q_epochs:
@@ -254,7 +255,16 @@ def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, pr
             raise ValueError(f'{PHASES[phase]} must cover every Cold window')
     query_ids = range(batch * 4)
     paired = q_policy == 'last_pair'
-    helpers = (2,) if paired else (1, 2, 3)
+    remap = q_policy == 'last_q3_remap'
+    if remap and (batch not in (8, 16) or fixed_score != (batch == 8) or
+                  windows != 4 or service_lanes != batch or (hot_groups, cold_groups) != (32, 32)):
+        raise ValueError('Unexpected W3 Q3 remap geometry')
+    if paired:
+        helpers = (2,)
+    elif remap and not fixed_score:
+        helpers = (1, 2)
+    else:
+        helpers = (1, 2, 3)
     for phase, units in ((251, range(batch)), (252, range(batch)), (253, query_ids),
                          (254, [task for task in query_ids if task % 4 in helpers])):
         observed = Counter((event['iteration'], event['detail']) for event in cold if event['phase'] == phase)
@@ -266,7 +276,7 @@ def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, pr
              for phase in (150, 251, 252, 253, 254)}
     for epoch in q_epochs:
         workers = {lanes[253][epoch, query] for query in query_ids}
-        workers_per_request = 2 if paired else 4
+        workers_per_request = 2 if paired else len(helpers) + 1
         if len(workers) != batch * workers_per_request or any(lane >= cold_groups * 2 for lane in workers):
             raise ValueError(f'W{epoch} {q_policy} requires {workers_per_request} distinct AIVs per request')
         for row in range(batch):
@@ -276,10 +286,21 @@ def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, pr
                 raise ValueError(f'W{epoch} B{row} Q0 and publication must use the Service owner')
             if paired and (q0 != q1 or q2 != q3 or q0 == q2):
                 raise ValueError(f'W{epoch} B{row} Q2+Q2 requires owner Q0/Q1 and helper Q2/Q3')
+            if remap:
+                early_q1 = lanes[150][0, row]
+                unchanged_q2 = lanes[150][1, row]
+                remapped_q3 = early_q1 + (4 * batch if fixed_score else 0)
+                if (q1, q2, q3) != (early_q1, unchanged_q2, remapped_q3):
+                    raise ValueError(f'W{epoch} B{row} Q3 remap violates the expected worker mapping')
             for q in helpers:
                 query = row * 4 + q
                 if lanes[254][epoch, query] != lanes[253][epoch, query]:
                     raise ValueError(f'W{epoch} query {query} wait and work must use the same helper')
+    if remap:
+        for event in cold:
+            if event['phase'] == 154 and event['iteration'] == windows - 1:
+                if event['lane'] != lanes[150][windows - 1, event['detail']]:
+                    raise ValueError('W3 Q3 remap changed the WQE submission owner')
 
 
 def render(events, counter_mhz, kernels=KERNELS):

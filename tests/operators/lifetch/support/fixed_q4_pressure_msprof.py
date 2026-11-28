@@ -257,6 +257,58 @@ def last_window_scope_metrics(report, counts):
     return metrics
 
 
+def last_window_q_requests(trace, batch, epoch):
+    """Extract comparable W3 handoffs on the source clock, starting at Cold."""
+    cold = [event for event in trace['traceEvents']
+            if event['ph'] == 'X' and event['args'].get('kernel_id') == 22]
+    start = min(event['args']['begin_tick'] for event in cold if event['args']['phase_id'] == 1)
+    mhz = trace['metadata']['counter_mhz']
+    scopes, by_lane = {}, {}
+    for event in cold:
+        args = event['args']
+        if args['iteration'] != epoch:
+            continue
+        phase = args['phase_id']
+        for index, key in ((scopes, (phase, args['detail'])), (by_lane, (phase, event['tid']))):
+            previous = index.get(key)
+            if previous is None or previous['args']['end_tick'] < args['end_tick']:
+                index[key] = event
+
+    def elapsed(event, tick):
+        return (event['args'][tick] - start) / mhz if event else None
+
+    for request in range(batch):
+        q3 = request * 4 + 3
+        topk, worker = (scopes.get((phase, q3)) for phase in (155, 253))
+        owner = scopes[150, request]
+        placement = worker or topk
+        if placement is None:
+            raise ValueError(f'Missing W{epoch} Q3 placement for request {request}')
+        lane, raw_core = placement['tid'], placement['args']['raw_core_id']
+        score = by_lane.get((22, lane))
+        wait = by_lane.get((254, lane)) if worker else None
+        queries = [scopes[253, q] for q in range(q3 - 3, q3 + 1) if (253, q) in scopes]
+        tail = max(queries, key=lambda event: event['args']['end_tick'], default=None)
+        row = dict(request=request, owner_aiv=owner['tid'], q3_aiv=lane, q3_raw_core=raw_core,
+                   q3_aiv_score_request=score['args']['detail'] if score else None,
+                   q3_wait_for_query=wait['args']['detail'] % 4 if wait else None,
+                   last_worker_query=tail['args']['detail'] % 4 if tail else None,
+                   last_worker_aiv=tail['tid'] if tail else None,
+                   last_worker_raw_core=tail['args']['raw_core_id'] if tail else None,
+                   last_worker_end_us=elapsed(tail, 'end_tick'))
+        stages = (('q3_score_scan', score), ('q3_score_drain', by_lane.get((237, lane))),
+                  ('owner_snapshot', scopes.get((251, request))), ('q3_wait_for_snapshot', wait),
+                  ('q3_top2048', topk), ('q3_last_mte3', scopes.get((202, q3))), ('q3_worker', worker),
+                  ('join', scopes.get((252, request))), ('wqe', scopes.get((154, request))),
+                  ('service', owner))
+        for label, event in stages:
+            row[f'{label}_start_us'] = elapsed(event, 'begin_tick')
+            row[f'{label}_end_us'] = elapsed(event, 'end_tick')
+            row[f'{label}_duration_us'] = ((event['args']['end_tick'] - event['args']['begin_tick']) / mhz
+                                           if event else None)
+        yield row
+
+
 def collect_arm(route, label, case, *, launch_case, profiler):
     """Produce a standalone checked business trace and CANN timeline."""
     from fixed_q4_combo_a5 import read_counters
@@ -294,6 +346,9 @@ def collect_arm(route, label, case, *, launch_case, profiler):
         capture['cold_score_groups_by_window'] = observed
     if case.get('measure_last_window_q'):
         capture['last_window_q'] = last_window_scope_metrics(report, trace_counts)
+    if case.get('measure_last_window_q_requests'):
+        trace = json.loads(stage_trace.read_text())
+        capture['last_window_q_requests'] = list(last_window_q_requests(trace, case['batch'], report['windows'] - 1))
     business = route / 'lifetch_business_trace.json'
     shutil.copyfile(stage_trace, business)
     capture.update(q_policy=report['q_policy'], hot_score_groups=report['hot_score_groups'],
@@ -317,7 +372,7 @@ def collect_arm(route, label, case, *, launch_case, profiler):
 
 
 def _write_last_window_q_summary(matrix, captures, rows):
-    metrics = []
+    metrics, requests = [], []
     for arm, capture in captures.items():
         if 'last_window_q' not in capture:
             continue
@@ -328,6 +383,8 @@ def _write_last_window_q_summary(matrix, captures, rows):
                             **capture['last_window_q'], marked_terminal_us=terminal,
                             marked_prefetch=capture['total_prefetch'], marked_final_get=capture['total_final_get'],
                             unmarked_kv_ready_us=row['kv_ready_us']))
+        requests.extend(dict(batch=row['batch'], miss_percent=row['miss_percent'], arm=arm, **request)
+                        for request in capture.get('last_window_q_requests', ()))
     if not metrics:
         return
     report = matrix / 'last_window_q.csv'
@@ -336,6 +393,13 @@ def _write_last_window_q_summary(matrix, captures, rows):
         writer.writeheader()
         writer.writerows(metrics)
     print(f'Last-window Top2048, join, WQE and Terminal: {report}', flush=True)
+    if requests:
+        report = matrix / 'last_window_q_requests.csv'
+        with report.open('w', newline='') as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(requests[0]))
+            writer.writeheader()
+            writer.writerows(requests)
+        print(f'Last-window Q3 placement and handoff by request: {report}', flush=True)
 
 
 def collect_matrix(output, cases, comparisons, *, launch_case, directory='staged_matrix'):

@@ -17,6 +17,7 @@ NATIVE_PRESSURE_ARMS = {
     'native': 'p2_q4',
     'native_last_q2': 'p2_q2',
     'native_last_q1': 'p2_q1',
+    'native_last_q3_remap': 'p2_q1',
     'native_all_cold_q1': 'p2_q1',
     'native_all_windows_q1': 'p2_q1',
 }
@@ -27,7 +28,8 @@ FIXED_PRESSURE_VARIANTS = {
     'combined': (16, True),
     'score_reassign': (32, False),
 }
-WINDOW_POLICIES = {'all_cold_q1': 'all_cold', 'all_windows_q1': 'all_windows'}
+WINDOW_POLICIES = {'all_cold_q1': 'all_cold', 'all_windows_q1': 'all_windows',
+                   'last_q3_remap': 'last_q3_remap'}
 CREDIT_OFFSET = 224
 SCRATCH_OFFSET = 232
 WINDOW_POLICY_OFFSET = 240
@@ -68,9 +70,14 @@ def bind(state, arm, library, pressure_mode=None):
     q_policy = WINDOW_POLICIES.get(mode, 'last') if workers == 4 else 'none'
     if workers == 2:
         q_policy = 'last_pair'
+    if q_policy == 'last_q3_remap':
+        if shape.batch != (8 if fixed else 16) or shape.rounds != 4 or groups != 32:
+            raise ValueError('W3 Q3 remap requires BS8 Fixed P4 or BS16 native P2 with 32 MIX groups')
+        workers = 4 if fixed else 3
     if workers > 1:
         layout = (shape.batch, LINES, LINE_BYTES)
-        policy_mode = {'last': 0, 'all_cold': 1, 'all_windows': 2, 'last_pair': 3}[q_policy]
+        policy_mode = {'last': 0, 'all_cold': 1, 'all_windows': 2,
+                       'last_pair': 3, 'last_q3_remap': 4}[q_policy]
         if q_policy in ('all_cold', 'all_windows'):
             epochs = shape.rounds - (q_policy == 'all_cold')
             layout = (epochs, *layout)

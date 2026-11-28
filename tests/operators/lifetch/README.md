@@ -269,6 +269,33 @@ no prefetch. The scopes can overlap. Open
 `comparison_last_window_q_granularity_trace.json` for the aligned
 source scopes or each arm's `lifetch_msprof_trace.json` for device timing.
 
+### BS8 and BS16 last-window Q3 remap
+
+`--last-window-q3-remap` compares the fastest measured baseline, original
+four-way Q1, and Q3 remap. BS8 uses Fixed P4 with Q2+Q2 as the baseline.
+The remap places Q3 on the second physical Score shard of the existing
+Q1 lane, which has no rotating Service. BS16 uses native P2 with serial Q4
+as the baseline. The remap runs Q1 followed by Q3 on the same early helper
+because the original four-way layout already assigns all 64 AIVs. Both
+remaps remove the old W2 owner's W3 Q3 assignment. Score tiling, resident
+threshold, prefetch budget, and the W3 WQE owner stay fixed.
+
+```bash
+runner=tests/operators/lifetch/run_fixed_q4_combo_a5.sh
+bash "$runner" --last-window-q3-remap --dry-run
+bash "$runner" --last-window-q3-remap --warmup 2 --iterations 5
+bash "$runner" --last-window-q3-remap --trace-only --warmup 1
+```
+
+The timing run writes `comparison.csv` with KV ready savings relative to
+both controls and the actual Get counts. The trace run writes
+`staged_matrix/bs{8,16}/miss10/last_window_q.csv` with phase envelopes and
+`last_window_q_requests.csv` with per-request Q3 placement, Score
+completion, snapshot wait, latest Q worker, join and WQE timestamps. Source
+times are relative to the Cold kernel start. The phase envelopes can
+overlap. Use `comparison_last_window_q3_remap_trace.json` for the aligned
+timeline. An empty timestamp means its source scope was absent.
+
 ### Complete staged pressure trace
 
 In the same A5 container and with the same KVAF checkout, capture just the

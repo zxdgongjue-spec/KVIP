@@ -144,6 +144,60 @@ def test_last_window_q_granularity_keeps_score_geometry_fixed(capsys):
     assert error.value.code == 2
 
 
+def test_last_window_q3_remap_keeps_score_geometry_and_measured_baselines(capsys):
+    from fixed_q4_combo import supports_pressure_arm
+    from fixed_q4_combo_a5 import compare_window_q_cell, main
+
+    main(['--last-window-q3-remap', '--dry-run'])
+    timing = json.loads(capsys.readouterr().out)
+    main(['--last-window-q3-remap', '--trace-only', '--dry-run'])
+    trace = json.loads(capsys.readouterr().out)
+    assert timing['cases'] == trace['cases']
+    assert (timing['history'], timing['resident'], timing['queries']) == (131072, 16384, 4)
+    assert (timing['prefetch_tokens'], timing['prefetch_window_limit'], timing['prefetch_rank_start']) == (
+        512, 128, 1024)
+    presets = ((8, 'last_pair', 'fixed_last_q2', (2, 4, 4)),
+               (16, 'none', 'native_p2_q4', (1, 4, 3)))
+    for batch, best_policy, best_arm, workers in presets:
+        cases = [case for case in timing['cases'] if case['batch'] == batch]
+        assert [case['q_policy'] for case in cases] == [best_policy, 'last', 'last_q3_remap']
+        assert [case['q_workers'] for case in cases] == list(workers)
+        assert all(supports_pressure_arm(case['binding_arm'], case['pressure_mode']) for case in cases)
+        assert {(case['miss_percent'], case['windows'], case['score_groups'], case['cold_score_groups'])
+                for case in cases} == {(10, 4, 32, 32)}
+        metrics = dict.fromkeys(('hot_us', 'threshold_us', 'cold_service_us', 'terminal_us',
+                                 'prefetch_per_call', 'final_get_per_call', 'total_get_per_call'), 1)
+        arms = {case['arm']: dict(case, kv_ready_us=time, fixture_sha256='f', library_sha256='l',
+                                 counts=[], **metrics)
+                for case, time in zip(cases, (10, 14, 9), strict=True)}
+        result = compare_window_q_cell(arms)
+        assert result['best_baseline_arm'] == best_arm
+        assert (result['remap_vs_best_savings_us'], result['remap_vs_last_savings_us']) == (1, 5)
+    with pytest.raises(SystemExit, match='2'):
+        main(['--last-window-q3-remap', '--miss-percent', '5', '--dry-run'])
+
+
+def test_last_window_requests_keep_q3_local_score_and_shared_wait():
+    from fixed_q4_pressure_msprof import last_window_q_requests
+
+    def event(phase, detail, lane, begin, end, epoch=3):
+        return dict(ph='X', tid=lane, args=dict(kernel_id=22, phase_id=phase, detail=detail,
+                    iteration=epoch, begin_tick=begin, end_tick=end, raw_core_id=lane + 20))
+
+    trace = dict(metadata={'counter_mhz': 2}, traceEvents=[
+        event(1, 0, 0, 100, 300, epoch=0),
+        event(22, 5, 0, 110, 160), event(254, 1, 0, 162, 170),
+        event(253, 3, 0, 185, 220), event(155, 3, 0, 190, 211), event(202, 3, 0, 214, 218),
+        event(253, 2, 4, 177, 228), event(150, 0, 8, 115, 280),
+        event(251, 0, 8, 153, 157), event(252, 0, 8, 175, 230), event(154, 0, 8, 265, 279),
+    ])
+    row = next(last_window_q_requests(trace, 1, 3))
+    assert (row['owner_aiv'], row['q3_aiv'], row['q3_raw_core'], row['q3_aiv_score_request']) == (8, 0, 20, 5)
+    assert (row['q3_score_scan_end_us'], row['q3_wait_for_query'], row['q3_wait_for_snapshot_start_us']) == (30, 1, 31)
+    assert (row['q3_last_mte3_end_us'], row['q3_worker_end_us'], row['last_worker_query']) == (59, 60, 2)
+    assert (row['last_worker_end_us'], row['join_end_us'], row['wqe_end_us'], row['service_end_us']) == (64, 65, 89.5, 90)
+
+
 def test_last_window_scope_summary_covers_only_w3_and_preserves_absent_scopes():
     from fixed_q4_pressure_msprof import last_window_scope_metrics
 
@@ -229,17 +283,25 @@ def test_score_reassign_verifies_owner_groups_in_the_following_window():
         verify_score_reassignment(wrong + owner_scopes, 4, 32)
 
 
-@pytest.mark.parametrize(('policy', 'epochs'), [
-    ('none', ()), ('last', (3,)), ('last_pair', (3,)), ('all_cold', (1, 2, 3)), ('all_windows', (0, 1, 2, 3)),
+@pytest.mark.parametrize(('policy', 'epochs', 'batch'), [
+    ('none', (), 4), ('last', (3,), 4), ('last_pair', (3,), 4), ('all_cold', (1, 2, 3), 4),
+    ('all_windows', (0, 1, 2, 3), 4), ('last_q3_remap', (3,), 8), ('last_q3_remap', (3,), 16),
 ])
-def test_window_q_coverage_rejects_missing_or_wrong_epoch(policy, epochs):
+def test_window_q_coverage_rejects_missing_or_wrong_epoch(policy, epochs, batch):
     events = []
+    remap = policy == 'last_q3_remap'
+
+    def service_owner(window, row):
+        if not remap:
+            return row * 4
+        rank = window * (batch // 2) + row // 2
+        return 2 * (2 * (rank % batch) + rank // batch) + row % 2
 
     def add(kernel, phase, lane=0, epoch=0, detail=0):
         events.append(dict(kernel=kernel, phase=phase, lane=lane, iteration=epoch, detail=detail))
 
     mixes = [*range(64), *range(64, 96)]
-    for kernel, lanes in ((20, mixes), (21, range(16)), (22, mixes), (23, range(16))):
+    for kernel, lanes in ((20, mixes), (21, range(batch * 4)), (22, mixes), (23, range(batch * 4))):
         for lane in lanes:
             add(kernel, 1, lane)
     for phase in (2, 21, 22, 183, 184, 185, 191, 192):
@@ -250,25 +312,36 @@ def test_window_q_coverage_rejects_missing_or_wrong_epoch(policy, epochs):
         add(22, phase)
     for phase in (2, 163, 166, 169, 213, 214, 216):
         add(23, phase)
-    for query in range(16):
+    for query in range(batch * 4):
         for phase in (160, 161):
             add(23, phase, lane=query, detail=query)
     for window in range(4):
-        for row in range(4):
-            add(22, 150, lane=row * 4, epoch=window, detail=row)
+        for row in range(batch):
+            add(22, 150, lane=service_owner(window, row), epoch=window, detail=row)
         if window:
             for phase in (21, 22, 180, 192, 218):
                 add(22, phase, epoch=window)
     for window in epochs:
-        for row in range(4):
-            add(22, 251, lane=row * 4, epoch=window, detail=row)
-            add(22, 252, lane=row * 4, epoch=window, detail=row)
-            for query in range(4):
-                lane = row * 4 + (query // 2 if policy == 'last_pair' else query)
+        for row in range(batch):
+            owner = service_owner(window, row)
+            add(22, 251, lane=owner, epoch=window, detail=row)
+            add(22, 252, lane=owner, epoch=window, detail=row)
+            if remap:
+                q1, q2 = service_owner(0, row), service_owner(1, row)
+                worker_lanes = (owner, q1, q2, q1 + (32 if batch == 8 else 0))
+            elif policy == 'last_pair':
+                worker_lanes = (owner, owner, owner + 1, owner + 1)
+            else:
+                worker_lanes = range(owner, owner + 4)
+            helper_queries = (2,) if policy == 'last_pair' else (1, 2, 3)
+            if remap and batch == 16:
+                helper_queries = (1, 2)
+            for query, lane in enumerate(worker_lanes):
                 add(22, 253, lane=lane, epoch=window, detail=row * 4 + query)
-                if query in ((2,) if policy == 'last_pair' else (1, 2, 3)):
+                if query in helper_queries:
                     add(22, 254, lane=lane, epoch=window, detail=row * 4 + query)
-    options = dict(batch=4, windows=4, service_lanes=4, hot_groups=32, cold_groups=32, prefetch=0, final_get=0)
+    options = dict(batch=batch, windows=4, service_lanes=batch, hot_groups=32, cold_groups=32,
+                   prefetch=0, final_get=0, fixed_score=batch != 16)
     # Terminal can reuse the W3 ranked GM inputs with no sampled phase 210.
     verify(events, q_policy=policy, **options)
     incomplete_terminal = [event for event in events
@@ -277,12 +350,17 @@ def test_window_q_coverage_rejects_missing_or_wrong_epoch(policy, epochs):
         verify(incomplete_terminal, q_policy=policy, **options)
     if epochs:
         wrong = [dict(event, lane=0) if event['phase'] == 253 else event for event in events]
-        with pytest.raises(ValueError, match='requires [24] distinct AIVs'):
+        with pytest.raises(ValueError, match='requires [234] distinct AIVs'):
             verify(wrong, q_policy=policy, **options)
         if policy == 'last_pair':
             wrong = [dict(event, lane=1) if event['phase'] == 253 and event['detail'] == 1 else event
                      for event in events]
             with pytest.raises(ValueError, match='requires owner Q0/Q1 and helper Q2/Q3'):
+                verify(wrong, q_policy=policy, **options)
+        if remap:
+            wrong = [dict(event, lane=service_owner(2, 0)) if event['phase'] == 253 and event['detail'] == 3
+                     else event for event in events]
+            with pytest.raises(ValueError, match='Q3 remap violates|requires 3 distinct'):
                 verify(wrong, q_policy=policy, **options)
         events.pop()
     else:
