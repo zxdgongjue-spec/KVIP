@@ -80,7 +80,7 @@ source "$here/support/bs20_tail_pair_loop.sh"
 if [[ ! -L $pair_root ]] &&
     bs20_tail_pair_complete "$pair_root/g4/fixed" && bs20_tail_pair_complete "$pair_root/g4/rolling" &&
     bs20_tail_pair_complete "$pair_root/g7/fixed" && bs20_tail_pair_complete "$pair_root/g7/rolling"; then
-    bs20_tail_pair_package "$pair_root" "$work" "$PEER_REPLAY_PYTHON" "$here/support"
+    "$PEER_REPLAY_PYTHON" -B "$here/support/publish_bs20_tail.py" --source "$pair_root"
     echo "DIAGNOSTICS_COMPLETE new_cells=0 reused_cells=4 RESULT_ROOT=$pair_root"
     exit 0
 fi
