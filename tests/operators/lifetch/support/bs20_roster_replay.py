@@ -8,7 +8,10 @@ from pathlib import Path
 
 import numpy as np
 
-from bs20_roster import FOCUS, IDLE, SCORE_ARMS, SCORE_GROUPS, duties
+if __package__:
+    from .bs20_roster import FOCUS, IDLE, SCORE_ARMS, SCORE_GROUPS, duties
+else:
+    from bs20_roster import FOCUS, IDLE, SCORE_ARMS, SCORE_GROUPS, duties
 
 
 DUTY_WORDS = 3 * 32
@@ -51,7 +54,11 @@ def preflight(args, identity, inputs, pages):
     if root:
         from four_rank_controlled import validate_physical_operands
         rec, journal = reference(root, args.group)
-        if rec["identity"] != identity:
+        expected = identity
+        resumed_native = os.environ.get("BS20_RESUMED_NATIVE")
+        if score_helpers and resumed_native:
+            expected = dict(identity, native=resumed_native)
+        if rec["identity"] != expected:
             raise ValueError("Pinned journal differs in input, host, physical card, SDK, build or protocol")
         validate_physical_operands(journal, inputs, pages)
 
@@ -159,21 +166,34 @@ def committed(state, inputs, counts, *, trace=None, resolve_queries=False):
                        winners=state.workspace.topk.cpu().numpy().reshape(state.batch, 4, -1) if resolve_queries else None)
 
 
-def receipt(state, inputs, counts):
-    from four_rank_accept_worker import device_journal
+def guard_receipt(state, journal, counts, *, failure_path=None):
     from four_rank_controlled import evidence
+    score_helpers = os.environ.get("BS20_SCORE_HELPERS") == "1"
+    seen, status = state.frozen_binding[2], state.frozen_binding[4]
+    proof = evidence(state.bs20_reference, journal, np.asarray(counts["row_window_prefetch"]),
+                     seen.cpu().numpy(), status[:, :, 0].cpu().numpy())
+    gate = "ordered_prefetch_match" if score_helpers else "ordered_match"
+    if not proof[gate]:
+        if failure_path is not None:
+            from reporting import atomic_json
+            atomic_json(failure_path, proof)
+        raise ValueError(f"GET guard {gate}=False, first={proof['first_mismatch']} "
+                         f"guard={proof['guard_failures']} membership={proof['window_membership_mismatches']} "
+                         f"window={proof['ordered_prefetch_mismatches']} tail={proof['ordered_tail_mismatches']}")
+    return proof
+
+
+def receipt(state, inputs, counts, *, failure_path=None):
+    from four_rank_accept_worker import device_journal
     events = state.rotating.events.cpu().numpy().view("<u8")
-    natural_scoring = os.environ.get("BS20_SCORE_HELPERS") == "1" and not hasattr(state, "bs20_reference")
-    out = {"phase": state.bs20_phase, "owners": check_owners(events, state.bs20_duties),
-           "work": committed(state, inputs, counts, resolve_queries=natural_scoring)}
+    out = {"phase": state.bs20_phase, "owners": check_owners(events, state.bs20_duties)}
     if hasattr(state, "bs20_reference"):
-        actual = device_journal(state, inputs, state.pages, counts)
-        seen, status = state.frozen_binding[2], state.frozen_binding[4]
-        proof = evidence(state.bs20_reference, actual, np.asarray(counts["row_window_prefetch"]),
-                         seen.cpu().numpy(), status[:, :, 0].cpu().numpy())
-        if not proof["ordered_match"]:
-            raise ValueError(f"Cold-window membership, source/order/slot or tail differs: {proof}")
-        out["ordered"] = proof
+        journal = device_journal(state, inputs, state.pages, counts)
+        starts = state.forward.terminal.times.cpu().numpy()[:, :, 22]
+        out["work"] = committed(state, inputs, counts, trace=(journal, starts))
+        out["ordered"] = guard_receipt(state, journal, counts, failure_path=failure_path)
+    else:
+        out["work"] = committed(state, inputs, counts, resolve_queries=os.environ.get("BS20_SCORE_HELPERS") == "1")
     return out
 
 
@@ -214,6 +234,8 @@ def diagnostic(state, inputs, counts, li, events, out, score):
     from four_rank_controlled import list_digest
     journal = device_journal(state, inputs, state.pages, counts)
     committed(state, inputs, counts, trace=(journal, state.forward.terminal.times.cpu().numpy()[:, :, 22]))
+    guard = (guard_receipt(state, journal, counts, failure_path=out/"bs20-guard-diagnostic-failed.json")
+             if hasattr(state, "bs20_reference") else None)
     path = out/"bs20-journal.npz"
     np.savez_compressed(path, **journal)
     owners = check_owners(events, state.bs20_duties)
@@ -240,6 +262,9 @@ def diagnostic(state, inputs, counts, li, events, out, score):
                              score_begin_minus_prior_commit_us=[(int(t)-events[w][r][1])/mhz for t in begin],
                              score_ready_to_useful_post_us=(e[11]-ready)/mhz if useful else None,
                              eligible_to_useful_post_us=(e[11]-eligible)/mhz if useful else None))
-    return dict(bs20_arm=state.large_window_launch.bs20_arm, bs20_guarded=hasattr(state, "bs20_reference"),
+    result = dict(bs20_arm=state.large_window_launch.bs20_arm, bs20_guarded=hasattr(state, "bs20_reference"),
                 bs20_journal_sha256=sha(path), bs20_window_sha256=list_digest(journal, "w"),
                 bs20_tail_sha256=list_digest(journal, "q"), bs20_clocks=rows, bs20_window_us_by_group=group_us)
+    if guard is not None:
+        result["bs20_direct_control"] = guard
+    return result

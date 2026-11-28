@@ -102,7 +102,7 @@ def clear_evidence(state):
     f.terminal.times.zero_()
 
 
-def list_digest(records, kind):
+def list_digest(records, kind, columns=None):
     h = hashlib.sha256()
     for name in sorted(records):
         if name.split("_")[1][0] != kind:
@@ -110,6 +110,8 @@ def list_digest(records, kind):
         item = records[name]
         h.update(name.encode() + b"\0")
         h.update(len(item).to_bytes(4, "little"))
+        if columns is not None:
+            item = item[:, columns]
         h.update(item.astype("<i4", copy=False).tobytes())
     return h.hexdigest()
 
@@ -117,7 +119,10 @@ def list_digest(records, kind):
 def evidence(records, actual, counts, observed, status):
     """Compare every ordered tuple and separately audit pre-control membership and order."""
     result = dict(guard_failures=0, window_membership_mismatches=0, natural_window_order_mismatches=0,
-                  ordered_prefetch_mismatches=0, ordered_tail_mismatches=0, first_mismatch=None)
+                  ordered_prefetch_mismatches=0, ordered_tail_mismatches=0,
+                  ordered_tail_source_mismatches=0, ordered_tail_destination_mismatches=0, first_mismatch=None)
+    if records.keys() != actual.keys():
+        raise ValueError("Recorded and replayed GET journals have different row/window/Q segments")
     for name, ref in records.items():
         row, part = name.split("_")
         r, k = int(row[1:]), int(part[1:])
@@ -132,21 +137,32 @@ def evidence(records, actual, counts, observed, status):
             result["guard_failures"] += int(status[r, k] != expected_status or n != len(ref))
             result["window_membership_mismatches"] += int(not np.array_equal(np.sort(sources), np.sort(ref[:, 0])))
             result["natural_window_order_mismatches"] += int(not np.array_equal(sources, ref[:, 0]))
-        if np.array_equal(actual[name], ref):
+        cmp = actual[name]
+        if np.array_equal(cmp, ref):
             continue
+        if not is_window:
+            result["ordered_tail_source_mismatches"] += int(not np.array_equal(cmp[:, :4], ref[:, :4]))
+            result["ordered_tail_destination_mismatches"] += int(not np.array_equal(cmp[:, 4], ref[:, 4]))
         key = "ordered_prefetch_mismatches" if is_window else "ordered_tail_mismatches"
         result[key] += 1
         if result["first_mismatch"] is None:
-            cmp = actual[name]
             m = min(len(cmp), len(ref))
             bad = np.flatnonzero((cmp[:m] != ref[:m]).any(axis=1))
             i = int(bad[0]) if len(bad) else m
-            result["first_mismatch"] = dict(segment=name, ordinal=i, expected=ref[i].tolist() if i < len(ref) else None,
+            columns = ("input_position", "logical_token", "source_page", "source_byte_offset", "destination_slot")
+            differs = [columns[j] for j in np.flatnonzero(ref[i] != cmp[i])] if i < m else ["length"]
+            result["first_mismatch"] = dict(segment=name, ordinal=i, columns=differs, expected_count=len(ref),
+                                            actual_count=len(cmp), expected=ref[i].tolist() if i < len(ref) else None,
                                             actual=cmp[i].tolist() if i < len(cmp) else None)
     result["actual_window_sha256"] = list_digest(actual, "w")
     result["actual_final_sha256"] = list_digest(actual, "q")
-    result["ordered_match"] = not any(result[k] for k in (
-        "guard_failures", "window_membership_mismatches", "ordered_prefetch_mismatches", "ordered_tail_mismatches"))
+    result["actual_final_sources_sha256"] = list_digest(actual, "q", slice(0, 4))
+    result["actual_final_destinations_sha256"] = list_digest(actual, "q", slice(4, 5))
+    result["ordered_prefetch_match"] = not any(result[k] for k in (
+        "guard_failures", "window_membership_mismatches", "ordered_prefetch_mismatches"))
+    result["ordered_tail_source_match"] = result["ordered_tail_source_mismatches"] == 0
+    result["ordered_tail_destination_match"] = result["ordered_tail_destination_mismatches"] == 0
+    result["ordered_match"] = result["ordered_prefetch_match"] and result["ordered_tail_mismatches"] == 0
     return result
 
 

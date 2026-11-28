@@ -343,3 +343,70 @@ def test_score_helper_reports_separate_window_and_per_query_tail_counts():
     rolling = dict(traffic=traffic, bs20_measured=[record("q") for _ in range(8)] + [record(None), record("q", "x")])
     assert scorer_work_counts(fixed, rolling, False) == dict(windows=9, tail=9, both=8, ambiguous_tail=1)
     assert scorer_work_counts(fixed, rolling, True) == dict(windows=9, tail=10, both=9, ambiguous_tail=0)
+
+
+def test_score_helper_guard_reports_li_when_the_tail_differs(monkeypatch, tmp_path):
+    import bs20_cold_roster as exp
+
+    monkeypatch.setattr(exp, "same_card", lambda *_: True)
+    monkeypatch.setattr(exp, "field", lambda *_: "same")
+
+    def read(root, group, arm, phase, guarded, *, prefetch_only):
+        assert guarded and prefetch_only
+        fixed = arm == "fixed"
+        timing = dict(LI=290. if fixed else 284., LI1=37., LI23=253. if fixed else 247., tail=73. if fixed else 90.)
+        call = dict(work=dict(windows="fixed-prefetch", tail=arm),
+                    ordered=dict(actual_final_sha256=arm, ordered_tail_source_match=True,
+                                 ordered_tail_destination_match=fixed))
+        clocks = [dict(window=w, score_begin_minus_prior_commit_us=[-2., 1.],
+                       score_ready_to_useful_post_us=23., primary_prefix_score_us=[45., 46.],
+                       after_primary_prefix_to_ready_us=[.25, .28]) for w in range(1, 4)]
+        return dict(identity={"group": group}, cold_build_fingerprint=arm,
+                    measured_cold_symbol="v9_li_large_four_ranks" if fixed else exp.ROLLING_SYMBOL,
+                    diagnostic_cold_symbol="v9_li_large_four_ranks_trace" if fixed else exp.ROLLING_SYMBOL + "_trace",
+                    traffic=[dict(row_window_prefetch=[], row_query_final=[])]*10,
+                    bs20_measured=[call]*10, bs20_window_sha256="fixed-prefetch", bs20_tail_sha256=arm,
+                    bs20_clocks=clocks, bs20_window_us_by_group=[2.]*32,
+                    graph_mean_us=380. if fixed else 401., mean_us=timing, p50_us=timing), ("0", "ub")
+
+    monkeypatch.setattr(exp, "load_arm", read)
+    roots = {arm: tmp_path / arm for arm in exp.SCORE_ARMS}
+    rows = exp.report(roots, 0, True)
+    assert len(rows) == 10
+    for row in (r for r in rows if r["arm"] == "rolling"):
+        assert row["fixed_prefetch_saved_mean_us"] == dict(LI=6., LI1=0., LI23=6.)
+        assert row["ordered_work_matches"] == dict(windows=10, tail=0, both=0, ambiguous_tail=0)
+        assert row["tail_matches_natural_reference"] == dict(source=10, destination=0)
+        assert row["fixed_work_graph_saved_us"] is None
+
+
+def test_score_helper_resume_runs_only_guarded_arms(monkeypatch, tmp_path):
+    import sys
+    import bs20_cold_roster as exp
+    from support import bs20_guard_resume
+
+    archive = tmp_path / "archived.json"
+    archive.write_text('{"natural": ["proven archive"]}')
+    data = json.loads(archive.read_text())
+    monkeypatch.setenv("PEER_G2_WORK", str(tmp_path))
+    monkeypatch.setattr(exp, "admit", lambda *_: "0")
+    monkeypatch.setattr(bs20_guard_resume, "recover_natural", lambda *_: (data, tmp_path / "old_fixed"))
+    monkeypatch.setattr(exp, "field", lambda *_: bs20_guard_resume.ORIGINAL_SCORER)
+    calls = []
+
+    def run(env, arm, base, *, guarded):
+        assert env["BS20_RESUMED_NATIVE"] == bs20_guard_resume.ORIGINAL_SCORER
+        calls.append((arm, base, guarded))
+        return tmp_path / arm
+
+    monkeypatch.setattr(exp, "run_arm", run)
+    monkeypatch.setattr(exp, "report", lambda *_: [
+        dict(arm="rolling", fixed_prefetch_saved_mean_us={"LI": 6.}) for _ in exp.SCORE_GROUPS])
+    monkeypatch.setattr(sys, "argv", ["roster", "--score-helpers", "--guarded", "--resume-guard", str(archive)])
+    exp.main()
+    assert calls == [(arm, tmp_path / "old_fixed", True) for arm in exp.SCORE_ARMS]
+    result, = tmp_path.glob("peer-baseline/bs20-score-helpers.*/comparison.json")
+    saved = json.loads(result.read_text())
+    assert saved["natural"] == ["proven archive"]
+    assert saved["guarded_five_group_equal_weight_fixed_prefetch_saved_mean_us"] == {"LI": 6.}
+    assert json.loads(archive.read_text()) == {"natural": ["proven archive"]}

@@ -13,7 +13,7 @@ from reporting import atomic_json
 class FrozenPackedRound:
     """All invocations start with identical contents at distinct writable addresses."""
 
-    def __init__(self, states, inputs, serial, fused, carry_credit=False):
+    def __init__(self, states, inputs, serial, fused, carry_credit=False, roster_dir=None):
         self.carry_credit = carry_credit
         self.inputs = inputs
         self.serial = serial
@@ -21,6 +21,7 @@ class FrozenPackedRound:
         self.exact = 0
         self.traffic = []
         self.roster_checks = []
+        self.roster_dir = roster_dir
         self.stream_work = []
         self.stream_controls = []
         self.destinations = {}
@@ -49,7 +50,7 @@ class FrozenPackedRound:
                 persistent += [state.workspace.topk, state.update.logical_output, terminal.owner.core_status]
                 if hasattr(state, "bs20_buffer"):
                     persistent.append(state.bs20_buffer)
-                if hasattr(state, "bs32_reference"):
+                if hasattr(state, "bs20_reference") or hasattr(state, "bs32_reference"):
                     persistent.extend(state.frozen_binding[1:])
             else:
                 if state.native.owner.session.runtime is not first.native.owner.session.runtime:
@@ -84,7 +85,8 @@ class FrozenPackedRound:
         self.traffic.append(counts)
         if hasattr(state, "bs20_buffer"):
             from bs20_roster_replay import receipt
-            self.roster_checks.append(receipt(state, inputs, counts))
+            failure_path = self.roster_dir / f"bs20-guard-state-{index}-failed.json" if self.roster_dir else None
+            self.roster_checks.append(receipt(state, inputs, counts, failure_path=failure_path))
         if hasattr(getattr(state, "large_window_launch", None), "stream_rank_arm"):
             from bs20_roster_replay import committed
             if hasattr(state, "bs32_reference"):
@@ -119,7 +121,7 @@ def measure_packed(ex, proofs, serial, torch, states, sequence, config, director
 
     if len(states) != CALLS or len(sequence.rounds) != 1 or config.warmup != WARMUP or config.mode != "bench":
         raise ValueError("Expected a single frozen round, four graph warmups and ten independent measured states")
-    frozen = FrozenPackedRound(states, sequence.inputs, serial, fused, carry_credit)
+    frozen = FrozenPackedRound(states, sequence.inputs, serial, fused, carry_credit, roster_dir)
 
     launch = getattr(states[0], "large_window_launch", None)
     expected_li23 = "v9_li_large_four_window_credit" if carry_credit else None
@@ -179,13 +181,14 @@ def measure_packed(ex, proofs, serial, torch, states, sequence, config, director
             state.rotating.rank_progress.zero_()
         if stream_arm == "stream":
             state.rotating.incremental[:, :, 8:11].zero_()
-        if hasattr(state, "bs32_reference"):
+        if hasattr(state, "bs20_reference") or hasattr(state, "bs32_reference"):
             from four_rank_controlled import clear_evidence
             clear_evidence(state)
+        else:
+            state.forward.events_src.fill_(-1)
+            state.forward.events_dst.fill_(-1)
+            state.forward.terminal.times.zero_()
         state.forward.times.zero_()
-        state.forward.events_src.fill_(-1)
-        state.forward.events_dst.fill_(-1)
-        state.forward.terminal.times.zero_()
         stream = torch.npu.current_stream(state.device)
         stream.synchronize()
         sibling_checks = score_spans = None

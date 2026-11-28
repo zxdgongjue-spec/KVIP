@@ -3,14 +3,19 @@
 set -eo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 args=(--cards 0 --wait-seconds 600)
+usage() {
+    echo "Usage: bash $0 [20 [score-helpers [comparison.json]]|32]" >&2
+    exit 2
+}
 case ${1:-20} in
     20) entry=bs20_cold_roster.py ;;
     32) entry=bs32_stream_rank.py; args+=(--guarded) ;;
-    *) echo "Usage: bash $0 [20 [score-helpers]|32]" >&2; exit 2 ;;
+    *) usage ;;
 esac
 if (( $# > 1 )); then
-    [[ $# == 2 && $1 == 20 && $2 == score-helpers ]] || { echo "Usage: bash $0 [20 [score-helpers]|32]" >&2; exit 2; }
+    [[ $# -le 3 && $1 == 20 && $2 == score-helpers ]] || usage
     args+=(--score-helpers --guarded)
+    if (( $# == 3 )); then args+=(--resume-guard "$3"); fi
 fi
 
 if [[ -r /usr/local/Ascend/ascend-toolkit/set_env.sh ]]; then
