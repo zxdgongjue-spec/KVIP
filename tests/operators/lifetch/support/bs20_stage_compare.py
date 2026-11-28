@@ -7,6 +7,8 @@ from statistics import mean, median
 
 import numpy as np
 
+from bs20_stage_intervals import inspect_pair, phase_report
+
 
 def address_digest(state, counts, stamps):
     """Resolve each measured event's source and destination in its actual bound queue."""
@@ -61,6 +63,9 @@ def query_marks(stamps, count, origin, mhz, *, fine=False):
             marks[name] = None
             continue
         tick = int(stamps[slot])
+        if name == "index_done" and fine and int(stamps[8]) == 0 and tick == 0:
+            marks[name] = None  # Only two workers per row on the short Index path.
+            continue
         if not start <= tick <= end:
             raise ValueError(f"Missing guarded terminal clock {name}")
         marks[name] = (tick - origin) / mhz
@@ -94,6 +99,10 @@ def guarded_calls(states, traffic, receipts, schedules, arm):
             raise ValueError("Missing a measured row, query or route")
         t0 = ts[:,:,0].min()
         pair_clocks = []
+        if arm == "fine_order":
+            changes = state.rotating.change_count.cpu().numpy()
+            if not np.array_equal(changes, np.asarray(work["row_window_prefetch"]).sum(axis=1) + counts.sum(axis=1)):
+                raise ValueError("Index path does not agree with the actual recorded number of assignments")
         for a, b in pairs:
             q_clocks = [[query_marks(ts[row,q], counts[row,q], t0, mhz, fine=arm == "fine_order")
                          for q in range(4)] for row in (a,b)]
@@ -102,10 +111,17 @@ def guarded_calls(states, traffic, receipts, schedules, arm):
             pair_clocks.append(dict(first=a, second=b, per_query=q_clocks, first_post_us=first_posts[0],
                                     second_post_us=first_posts[1],
                                     finish_us=max(q["query_finished"] for row in q_clocks for q in row)))
+            if arm == "fine_order":
+                pair_clocks[-1]["phase_order"] = inspect_pair(
+                    ts, counts, (a,b), int(t0), mhz, require_team_order=True,
+                    row_totals=[int(changes[a]),int(changes[b])])
+        last = int(ts[:,:,10].max())
+        last_rows = np.flatnonzero(ts[:,:,10].max(axis=1) == last).tolist()
         ordered = rec["ordered"]
         calls.append(dict(phase=rec["phase"], owners=rec["owners"], pairs=pairs, singles=singles,
                           window=ordered["actual_window_sha256"], final=ordered["actual_final_sha256"],
-                          bound_private_GETs=address_digest(state, counts, ts), pair_clocks=pair_clocks))
+                          bound_private_GETs=address_digest(state, counts, ts), pair_clocks=pair_clocks,
+                          tail_last_exit_us=(last-int(t0))/mhz, last_rows=last_rows))
     return calls
 
 
@@ -118,19 +134,27 @@ def paired_result(row, stage):
         raise ValueError("Expected two distinct tail images on the same ten-call LI protocol")
     delta = {key: [] for key in ("first_post_us","second_post_us","finish_us")}
     query_delta = {role: {k: [] for k in QUERY_MARKS} for role in ("first", "second")}
+    row_index = {"first": [], "second": []}
+    last_exits = []
     for i, (a,b) in enumerate(zip(row["stage_calls"],stage["stage_calls"],strict=True)):
         for k in ("phase","owners","pairs","singles","window","final","bound_private_GETs"):
             if a[k] != b[k]:
                 raise ValueError(f"Scheduling arms differ in call {i}: {k}")
+        last_exits.append(a["tail_last_exit_us"] - b["tail_last_exit_us"])
         for left,right in zip(a["pair_clocks"],b["pair_clocks"],strict=True):
             if (left["first"], left["second"]) != (right["first"], right["second"]):
                 raise ValueError("Different rows in guarded team clock records")
             for role_index, role in enumerate(query_delta):
+                row_ends = [max(q["index_done"] for q in rec["per_query"][role_index]
+                                if q["index_done"] is not None) for rec in (left,right)]
+                row_index[role].append(row_ends[0]-row_ends[1])
                 for q in range(4):
                     for mark in QUERY_MARKS:
                         x = left["per_query"][role_index][q][mark]
                         y = right["per_query"][role_index][q][mark]
                         if (x is None) != (y is None):
+                            if mark == "index_done" and stage["stage_arm"] == "fine_order":
+                                continue
                             raise ValueError("Measured Post eligibility differs between scheduling arms")
                         if x is not None:
                             query_delta[role][mark].append(x-y)
@@ -143,6 +167,9 @@ def paired_result(row, stage):
     return dict(equal_registered_final_GETs_and_private_queues=10, identical_pairs_and_singles=10,
                 saved_mean_us={k:row["mean_us"][k]-stage["mean_us"][k] for k in ("graph","LI","tail")},
                 saved_P50_us={k:row["p50_us"][k]-stage["p50_us"][k] for k in ("LI","tail")},
+                last_exit_over_all_twenty_rows_saved_us=dict(mean=mean(last_exits),P50=median(last_exits)),
+                last_index_in_row_saved_us={r:dict(mean=mean(v),P50=median(v),matched=len(v))
+                                             for r,v in row_index.items()},
                 query_marks_saved_us={role:{k:dict(matched=len(v), mean=mean(v), P50=median(v))
                                                   if v else dict(matched=0) for k,v in samples.items()}
                                       for role,samples in query_delta.items()},
@@ -175,6 +202,7 @@ def measure(run, ex, torch, states, sequence, config, directory, args, oracle, c
     proof.update(records[target], matched_row=row, stage_over_row=paired_result(row,stage), execution_order=order)
     if fine:
         proof.update(matched_stage=stage, private_cq_timing_us=fine_cq_stats(records[target]["stage_calls"]),
+                     phase_order=phase_report(records[target]["stage_calls"]),
                      fine_over_row=paired_result(row, records[target]),
                      fine_over_stage=paired_result(stage, records[target]))
     return results[target]
@@ -230,3 +258,21 @@ def describe_stages(result):
             detail = " ".join(f"{k}={v['mean']:.2f}/{v['P50']:.2f}(n={v['matched']})"
                               for k,v in marks.items() if v["matched"])
             print(f"{tag} {role}_row fine_only_private_CQ_software_consumption_mean/P50_us {detail}")
+
+        print(f"{tag} fine strict_group_order=40/40 paired_Q_calls=160/160 "
+              "TopK_both -> dedup_and_WQE_both -> first_Post_both -> Index_both")
+        for name, rec in result["phase_order"].items():
+            overlap = rec["cross_q_overlap_us"]
+            span = rec["team_stage_span_us"]
+            delta = rec["same_q_envelope_overlap_us"]
+            def show(x):
+                return "NA" if x is None else f"{x['mean']:.2f}/{x['P50']:.2f}"
+            print(f"{tag} fine {name} distinct_AIV_interval_overlap_mean/P50_us={show(overlap)} "
+                  f"observed_pairs={rec['observed_cross_q_overlap_pairs']}/{rec['both_rows_active']} "
+                  f"same_AIV_interval_overlap_mean/P50_us={show(delta)} "
+                  f"team_wall_span_mean/P50_us={show(span)}")
+        last = fine["last_exit_over_all_twenty_rows_saved_us"]
+        ix = fine["last_index_in_row_saved_us"]
+        print(f"{tag} stage_minus_fine all_row_latest_exit_mean/P50_us={last['mean']:+.2f}/{last['P50']:+.2f} "
+              f"first_row_latest_Index_mean/P50_us={ix['first']['mean']:+.2f}/{ix['first']['P50']:+.2f} "
+              f"second_row_latest_Index_mean/P50_us={ix['second']['mean']:+.2f}/{ix['second']['P50']:+.2f}")

@@ -10,6 +10,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().with_name("support")))
 from bs20_stage_compare import QUERY_MARKS, address_digest, fine_cq_stats, measure, paired_result, query_marks
+from bs20_stage_intervals import inspect_pair
+from test_bs20_stage_intervals import example
 from bs20_tail_recovery import promotion
 from fixed_q4_packed_timing import packed_account
 from test_fixed_q4_packed_timing import fixture
@@ -27,6 +29,14 @@ def record(arm):
         calls.append(dict(phase=i, owners=list(range(20)), pairs=pairs, singles=list(range(12)), window="W", final="Q",
                           bound_private_GETs=f"registered{i}", pair_clocks=[dict(first=r,second=s,per_query=copy.deepcopy(values),first_post_us=None,
                           second_post_us=14.,finish_us=33.) for r,s in pairs]))
+    for call in calls:
+        call["tail_last_exit_us"] = 48.0
+    if arm == "fine_order":
+        ts, ns = example()
+        thresholds = inspect_pair(ts,ns,(12,19),100,2.,require_team_order=True)
+        for call in calls:
+            for pair in call["pair_clocks"]:
+                pair["phase_order"] = thresholds
     return dict(stage_arm=arm,symbol=arm,li_build_fingerprint="li",graph_protocol={"calls":10},stage_calls=calls,
                 mean_us={"graph":100.,"LI":60.,"tail":36.},p50_us={"LI":59.,"tail":35.})
 
@@ -74,6 +84,10 @@ class StageComparison(unittest.TestCase):
         self.assertEqual(query_marks(ts,9,100,2,fine=True)["last_private_cq_consumed"],19.)
         with self.assertRaisesRegex(ValueError,"empty"):
             query_marks(ts,0,100,2,fine=True)
+        # A real last CQ can retire before the end of Index.
+        ts[4], ts[23], ts[16] = 123,124,137
+        self.assertLess(query_marks(ts,9,100,2,fine=True)["last_private_cq_consumed"],
+                        query_marks(ts,9,100,2,fine=True)["index_done"])
         ts[23] = 0
         with self.assertRaisesRegex(ValueError,"CQ"):
             query_marks(ts,9,100,2,fine=True)
@@ -88,7 +102,10 @@ class StageComparison(unittest.TestCase):
         fine["stage_calls"][2]["pair_clocks"][0]["per_query"][1][3]["index_done"] -= 16
         self.assertEqual(fine_cq_stats(fine["stage_calls"])["first"]["first_post_to_last_private_cq"],
                          {"matched":160, "mean":0., "P50":0.})
+        fine["stage_calls"][2]["pair_clocks"][0]["per_query"][0][2]["index_done"] = None
         result = paired_result(stage, fine)
+        self.assertEqual(result["query_marks_saved_us"]["first"]["index_done"]["matched"],159)
+        self.assertEqual(result["last_index_in_row_saved_us"]["first"]["matched"],40)
         self.assertEqual(result["query_marks_saved_us"]["second"]["index_done"],
                          {"matched":160,"mean":0.1,"P50":0.})
 
