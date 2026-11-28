@@ -15,6 +15,46 @@ def union_ticks(intervals):
     return total
 
 
+def joint_dedup(stamps, rows, origin, mhz):
+    path = set()
+    bounds = []
+    reused = []
+    vector_intervals = {"claims": [], "compact": []}
+    for row in rows:
+        receipts = [int(x) for x in stamps[row,:,18]]
+        if any(x & ~7 or (x & 3) not in (1,2) for x in receipts):
+            raise ValueError("Missing real paired dedup path receipt")
+        path.update(x & 3 for x in receipts)
+        reused.append([bool(x & 4) for x in receipts])
+        limits = set(int(x) for x in stamps[row,:,25])
+        if len(limits) != 1 or next(iter(limits)) < 0:
+            raise ValueError("Inconsistent same-row candidate capacity")
+        bounds.append(limits.pop())
+    fast = max(bounds) <= 2048
+    if path != {1 if fast else 2}:
+        raise ValueError("Measured paired dedup path differs from the live capacity check")
+    for q in range(4):
+        a,b = rows
+        cols = [27,28,29,31]
+        clocks = tuple(map(int,stamps[a,q,cols]))
+        if clocks != tuple(map(int,stamps[b,q,cols])):
+            raise ValueError("Two logical rows report different clocks for a shared vector call")
+        if not fast:
+            if any(clocks):
+                raise ValueError("Fallback path reported a paired vector call")
+            continue
+        lo = max(int(stamps[r,q,3]) for r in rows)
+        hi = min(int(stamps[r,q,14]) for r in rows)
+        if not 0 < lo <= clocks[0] <= clocks[1] <= clocks[2] <= clocks[3] <= hi:
+            raise ValueError("Invalid shared claim/compact clocks")
+        vector_intervals["claims"].append(clocks[0:2])
+        vector_intervals["compact"].append(clocks[2:4])
+    return dict(paired_vector=fast, row_candidate_upper=bounds, reused_topk_by_row_query=reused,
+                shared_VF_intervals_by_Q_us={
+                    k:[[(start-origin)/mhz,(end-origin)/mhz] for start,end in v] for k,v in vector_intervals.items()},
+                shared_VF_union_us={k:union_ticks(v)/mhz for k,v in vector_intervals.items()})
+
+
 def inspect_pair(stamps, counts, rows, origin, mhz, *, require_team_order, row_totals=None):
     """Times are scalar observations on the original four per-Q workers."""
     ticks = {}
@@ -39,6 +79,11 @@ def inspect_pair(stamps, counts, rows, origin, mhz, *, require_team_order, row_t
             by_row.append(by_query)
             movement.append(performed)
         left, right = by_row
+        if require_team_order and name in ("topk","first_post"):
+            for q in range(4):
+                lead, follow = (left[q],right[q]) if q < 2 else (right[q],left[q])
+                if lead[1] > follow[0]:
+                    raise ValueError(f"Q{q+1} did not process the two {name} operations in assigned order")
         if name == "index" and row_totals is not None:
             active = [[i for i,v in enumerate(row) if v is not None] for row in by_row]
             expected = [[0,1,2,3],[0,1,2,3]] if max(row_totals)>2048 else [[0,1],[2,3]]
@@ -82,8 +127,11 @@ def inspect_pair(stamps, counts, rows, origin, mhz, *, require_team_order, row_t
         )
         ticks[name] = [[None if v is None else [(v[0]-origin)/mhz,(v[1]-origin)/mhz] for v in row]
                        for row in by_row]
-    return dict(query_order_verified=4, require_team_order=require_team_order,
-                intervals_from_tail_entry_us=ticks, phase_summary=metrics)
+    result = dict(query_order_verified=4, require_team_order=require_team_order,
+                  intervals_from_tail_entry_us=ticks, phase_summary=metrics)
+    if require_team_order:
+        result["dedup_execution"] = joint_dedup(stamps,rows,origin,mhz)
+    return result
 
 
 def phase_report(calls):
@@ -105,3 +153,15 @@ def phase_report(calls):
                              all_queries_prior_stage_done_pairs=sum(p["team_transition_gap_us"]>=0 for p in active),
                              stage_active_pairs=len(active), **rows)
     return summary
+
+
+def shared_dedup_report(calls):
+    rows = [p["phase_order"]["dedup_execution"] for c in calls for p in c["pair_clocks"]]
+    fast = [x for x in rows if x["paired_vector"]]
+    reused = sum(sum(sum(row) for row in x["reused_topk_by_row_query"]) for x in rows)
+    stats = {}
+    for name in ("claims","compact"):
+        values = [r["shared_VF_union_us"][name] for r in fast]
+        stats[name] = dict(mean=mean(values), P50=median(values)) if values else None
+    return dict(shared_vector_pairs=len(fast), fallback_pairs=len(rows)-len(fast),
+                topk_from_LI=reused, topk_computed=8*len(rows)-reused, shared_VF_union_us=stats)

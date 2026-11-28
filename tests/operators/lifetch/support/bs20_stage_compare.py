@@ -7,7 +7,7 @@ from statistics import mean, median
 
 import numpy as np
 
-from bs20_stage_intervals import inspect_pair, phase_report
+from bs20_stage_intervals import inspect_pair, phase_report, shared_dedup_report
 
 
 def address_digest(state, counts, stamps):
@@ -203,6 +203,7 @@ def measure(run, ex, torch, states, sequence, config, directory, args, oracle, c
     if fine:
         proof.update(matched_stage=stage, private_cq_timing_us=fine_cq_stats(records[target]["stage_calls"]),
                      phase_order=phase_report(records[target]["stage_calls"]),
+                     shared_dedup=shared_dedup_report(records[target]["stage_calls"]),
                      fine_over_row=paired_result(row, records[target]),
                      fine_over_stage=paired_result(stage, records[target]))
     return results[target]
@@ -276,3 +277,11 @@ def describe_stages(result):
         print(f"{tag} stage_minus_fine all_row_latest_exit_mean/P50_us={last['mean']:+.2f}/{last['P50']:+.2f} "
               f"first_row_latest_Index_mean/P50_us={ix['first']['mean']:+.2f}/{ix['first']['P50']:+.2f} "
               f"second_row_latest_Index_mean/P50_us={ix['second']['mean']:+.2f}/{ix['second']['P50']:+.2f}")
+        dedup = result["shared_dedup"]
+        print(f"{tag} fine guarded shared_dedup_pairs={dedup['shared_vector_pairs']}/40 "
+              f"capacity_fallback_pairs={dedup['fallback_pairs']}/40 "
+              f"topk_reused_from_LI/recomputed_Q={dedup['topk_from_LI']}/{dedup['topk_computed']}")
+        for name, data in dedup["shared_VF_union_us"].items():
+            if data:
+                print(f"{tag} shared_{name}_one_launch_both_rows "
+                      f"team_interval_union_mean/P50_us={data['mean']:.2f}/{data['P50']:.2f}")
