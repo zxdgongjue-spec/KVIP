@@ -70,7 +70,7 @@ def identities(root, group):
 def verify(source, refs, expected):
     if len(refs) != 8 or [r.dp_rank for r in refs] != list(range(8)) or len(source.identities) != 16:
         raise ValueError("Expected sixteen requests from eight captured DPs")
-    for b in BATCHES:
+    for b in expected:
         inputs, ids = expand(source, b)
         pages = ReplayPagePlan(FrozenRound(inputs, refs))
         if (ids != expected[b]["donor_rows"] or pages.page_count != expected[b]["registered_pages"]
