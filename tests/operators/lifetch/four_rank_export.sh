@@ -5,7 +5,10 @@ repo=${1:?expected KVIP checkout}
 rev=$(git -C "$repo" rev-parse --verify "${2:?expected exact exporter commit}^{commit}")
 shift 2
 exporter=export_four_rank_inputs.py
-if [[ ${1:-} == --g2-bs28 ]]; then
+if [[ ${1:-} == --g2-bs28-critical ]]; then
+    exporter=export_g2_bs28_critical.py
+    shift
+elif [[ ${1:-} == --g2-bs28 ]]; then
     exporter=export_g2_bs28_li.py
     shift
 elif [[ ${1:-} == --critical-rows ]]; then
