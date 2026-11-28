@@ -20,6 +20,7 @@ def test_trace_metrics_uses_same_lane_and_original_score_groups():
             row[13:15] = [stamp + 3, stamp + 8]
     events[5][10:13] = [3, 316, 318]
     score = [[[0] * 16 for _ in range(4)] for _ in range(32)]
+    score[0][0][0] = 100
     for group in range(16):
         score[group][3][:3] = [400, 400 + group, 500 + group]
     metrics = trace_metrics(batch, epoch, lanes, events, score)

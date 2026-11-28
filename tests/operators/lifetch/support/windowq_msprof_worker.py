@@ -92,7 +92,7 @@ def main():
 
     import execution
     from fixed_q4_packed_archive import PACKED, load_archived_oracle
-    from fixed_q4_packed_worker import window_q_rows_by_width
+    from fixed_q4_packed_worker import verify_early_window_q1, window_q_rows_by_width
     from large_batch_pair import CALLS, WARMUP, check_scores, read_selected, selected_device
     from large_batch_input import SYNTHETIC_GROUP, input_digest, load_synthetic
     import numpy as np
@@ -197,16 +197,17 @@ def main():
                 print(f"COLD_SCORE_GROUPS BS{args.batch} {groups}", flush=True)
             if args.target_epoch is not None:
                 if early_epoch is not None:
-                    early = terminal.early_window_q1_scratch.cpu().numpy()
-                    q_done = early[:5 * state.batch].reshape(state.batch, 5, 32)[:, 1:5, 0]
-                    if not np.all(q_done == 1) or not np.all(early[5 * state.batch:, :2] == 1):
-                        raise ValueError("Missing independent Service trigger, Q completion or post receipt")
+                    verify_early_window_q1(terminal.early_window_q1_scratch.cpu().numpy(), state.batch)
                 from early_q1_trace_report import trace_metrics
                 metrics = trace_metrics(
                     state.batch, args.target_epoch, state.rotating.service_lanes,
                     state.rotating.events.cpu().numpy().reshape(-1, 128).copy().view("<u8").tolist(),
                     terminal.early_q1_score_trace.cpu().tolist(),
                 )
+                if early_epoch is not None:
+                    owners = [row["service_core"] for row in metrics["service"] if row["epoch"] == early_epoch]
+                    if owners != [8 * state.batch + 2 * lane for lane in range(state.batch)]:
+                        raise ValueError(f"Unexpected dedicated WQE owner groups: {owners}")
                 output.mkdir(parents=True, exist_ok=True)
                 (output / "early_q1_trace.json").write_text(json.dumps(metrics, indent=2) + "\n")
                 print(f"EARLY_Q1_TRACE target=W{args.target_epoch} {output / 'early_q1_trace.json'}", flush=True)

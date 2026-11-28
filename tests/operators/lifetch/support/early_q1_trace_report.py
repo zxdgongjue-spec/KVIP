@@ -35,10 +35,9 @@ def trace_metrics(batch, epoch, service_lanes, events, score):
                 last_doorbell_tick=last or None, service_end_tick=row[1],
             ))
 
-    # Anchor to an observed timestamp in both arms. This is not the true kernel entry.
-    starts = [row[4] for row in events if row[4] > 0]
-    starts += [sample[1][0] for sample in score[:groups] if sample[1][0] > 0]
-    anchor = min(starts)
+    anchor = score[0][0][0]  # AIC0's stamp before dispatch and initialization
+    if not anchor:
+        raise ValueError("Missing AIC0 Cold-entry time reference")
     ranks = [epoch * (service_lanes // 2) + lane // 2 for lane in range(batch)]
     owners = sorted({2 * (rank % batch) + rank // batch for rank in ranks})
     return dict(batch=batch, target_epoch=epoch, next_score_epoch=next_epoch, anchor_tick=anchor,
