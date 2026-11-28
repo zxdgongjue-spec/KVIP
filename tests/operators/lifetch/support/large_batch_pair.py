@@ -688,9 +688,8 @@ def run(args):
     if args.native_window:
         os.environ["KVIP_LIFETCH_WINDOW_Q"] = "0"
     elif args.window_q1 or args.large_window_queries_per_worker is not None:
-        # Small Q1 and large AUTO exercise the production default without an override.
-        os.environ.pop("KVIP_LIFETCH_WINDOW_Q", None)
-        if args.large_window_queries_per_worker not in (None, 0):
+        os.environ["KVIP_LIFETCH_WINDOW_Q"] = "1"
+        if args.large_window_queries_per_worker is not None:
             os.environ["KVIP_LARGE_WINDOW_QUERIES_PER_WORKER"] = str(args.large_window_queries_per_worker)
     device, physical_npu = selected_device(args.device, args.physical_npu)
     import execution as ex

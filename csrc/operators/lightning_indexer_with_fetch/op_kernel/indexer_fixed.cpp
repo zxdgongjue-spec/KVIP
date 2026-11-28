@@ -11,7 +11,7 @@
 #if defined(__CCE_AICORE__)
 namespace {
 template <SequenceLiPhase Phase>
-__aicore__ inline void FixedLi(GM_ADDR bindings, GM_ADDR terminal) {
+__aicore__ inline void FixedLi(GM_ADDR bindings, GM_ADDR terminal, uint32_t coldGroups = 0) {
     auto args = reinterpret_cast<__gm__ terminal_runtime::Binding*>(terminal);
     auto ready = reinterpret_cast<__gm__ uint32_t*>(args->reserved[3]);
     auto windowQ1 = reinterpret_cast<GM_ADDR>(args->reserved[5]);
@@ -20,6 +20,14 @@ __aicore__ inline void FixedLi(GM_ADDR bindings, GM_ADDR terminal) {
             auto line = ready + AscendC::GetBlockIdx() * 32;
             *line = 0;
             kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+            const uint32_t hotAivs = 2 * AscendC::GetBlockNum();
+            if (2 * coldGroups > hotAivs) {
+                // BS1 launches twice as many Cold groups as Hot. Clear every
+                // additional ready line on each replay before Cold starts.
+                auto extra = line + hotAivs * 32;
+                *extra = 0;
+                kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(extra), 128);
+            }
             if (windowQ1) {
                 auto bindingsWords = reinterpret_cast<__gm__ const uint64_t*>(bindings);
                 auto ctx = reinterpret_cast<__gm__ rotating::Context*>(bindingsWords[14]);
@@ -31,10 +39,10 @@ __aicore__ inline void FixedLi(GM_ADDR bindings, GM_ADDR terminal) {
 }
 }
 #endif
-extern "C" __global__ __aicore__ void v9_li_fixed_hot(GM_ADDR bindings, GM_ADDR terminal) {
+extern "C" __global__ __aicore__ void v9_li_fixed_hot(GM_ADDR bindings, GM_ADDR terminal, uint32_t coldGroups) {
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    FixedLi<SequenceLiPhase::Hot>(bindings, terminal);
+    FixedLi<SequenceLiPhase::Hot>(bindings, terminal, coldGroups);
 #endif
 }
 

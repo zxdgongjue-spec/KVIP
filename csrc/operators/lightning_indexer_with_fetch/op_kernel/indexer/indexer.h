@@ -787,7 +787,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
     uint32_t batch = splitCoreInfo.bN2Start;
     uint32_t shard = aiCoreIdx % 2;
 #if KVIP_FIXED_SCORE_SHARDS
-    const uint32_t parts = fixed_score::GroupsPerRow(runtimeShape_.batch) / 2;
+    const uint32_t parts = Phase == SequenceLiPhase::Cold ? GetBlockNum() / runtimeShape_.liCores
+                                                         : fixed_score::GroupsPerRow(runtimeShape_.batch) / 2;
     const uint32_t part = aiCoreIdx / runtimeShape_.liCores;
     const uint32_t recentPart = shard * parts + part, recentParts = 2 * parts;
 #else

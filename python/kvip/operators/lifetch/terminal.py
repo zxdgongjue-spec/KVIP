@@ -75,7 +75,7 @@ class TerminalLeaseBinding:
         self.entity_base = entity_base
         self.queue_views = tuple(binding.view for binding in self.bindings)
 
-    def attach_workspace(self, forward):
+    def attach_workspace(self, forward, *, fixed_score_groups=None):
         """Allocate private request-local publication state before capture.
 
         This method does not replace forward.function or change LI bindings.
@@ -103,14 +103,16 @@ class TerminalLeaseBinding:
         self.large_staged_misses = (
             torch.empty((shape.batch, 4, 2048), dtype=torch.int32, device=device) if shape.batch > 16 else None
         )
-        groups_fn = getattr(self.rotating.library, "kvip_fixed_q4_score_groups", None)
-        self.fixed_score_ready = None
-        if groups_fn is not None:
-            groups_fn.argtypes = [ctypes.POINTER(type(shape))]
-            groups_fn.restype = ctypes.c_uint32
-            groups = groups_fn(ctypes.byref(shape))
-            if groups:
-                self.fixed_score_ready = torch.empty((2 * groups, 32), dtype=torch.int32, device=device)
+        if fixed_score_groups is None:
+            groups_fn = getattr(self.rotating.library, "kvip_fixed_q4_score_groups", None)
+            if groups_fn is not None:
+                groups_fn.argtypes = [ctypes.POINTER(type(shape))]
+                groups_fn.restype = ctypes.c_uint32
+                fixed_score_groups = groups_fn(ctypes.byref(shape))
+        self.fixed_score_ready = (
+            torch.empty((2 * fixed_score_groups, 32), dtype=torch.int32, device=device)
+            if fixed_score_groups else None
+        )
         blob = struct.pack(
             "<6Q2I9Q",
             forward.workspace.data_ptr(),

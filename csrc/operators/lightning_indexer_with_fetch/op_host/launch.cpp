@@ -123,7 +123,7 @@ extern "C" uint32_t kvip_streaming_resolver_cores(){return pipeline_ab::kResolve
 extern "C" uint32_t kvip_streaming_flag_count(){return pipeline_ab::kFlagCount;}
 
 extern "C" uint32_t aclrtlaunch_v9_parallel_terminal(uint32_t,void*,void*);
-extern "C" uint32_t aclrtlaunch_v9_li_fixed_hot(uint32_t,void*,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_li_fixed_hot(uint32_t,void*,void*,void*,uint32_t);
 extern "C" uint32_t aclrtlaunch_v9_li_fixed_cold(uint32_t,void*,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_li_window_q1_threshold(uint32_t,void*,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_li_window_q1_cold(uint32_t,void*,void*,void*);
@@ -140,6 +140,10 @@ extern "C" uint32_t kvip_fixed_q4_window_q1_supported(const rotating::RuntimeSha
         return 0;
     }
     return fixed_score::LaunchGroups(s) || (s.batch == 16 && s.rounds == 4);
+}
+extern "C" uint32_t kvip_fixed_q4_reassign_cold_groups(const rotating::RuntimeShape* shape) {
+    if (!shape || shape->batch != 1 || !kvip_fixed_q4_window_q1_supported(shape)) return 0;
+    return 2 * fixed_score::LaunchGroups(*shape);
 }
 extern "C" uint32_t aclrtlaunch_v9_li_large_hot(uint32_t,void*,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_li_large_threshold_cold(uint32_t,void*,void*,void*);
@@ -160,16 +164,22 @@ extern "C" uint32_t kvip_parallel_tail_supported(const rotating::RuntimeShape* s
 }
 // This launch requires the extended terminal binding with ready lines. Old
 // captured callers keep using kvip_parallel_tail_forward and its original ABI.
+namespace {
+uint32_t LaunchFixedSmall(void* bindings, void* terminal, void* stream,
+    const rotating::RuntimeShape* shape, uint32_t hotGroups, uint32_t coldGroups) {
+    uint32_t result = aclrtlaunch_v9_li_fixed_hot(hotGroups, stream, bindings, terminal, coldGroups);
+    if (!result) result = aclrtlaunch_v9_li_kernel_1(shape->liCores, stream, bindings);
+    if (!result) result = aclrtlaunch_v9_li_fixed_cold(coldGroups, stream, bindings, terminal);
+    if (!result) result = aclrtlaunch_v9_parallel_terminal(shape->batch * 4, stream, terminal);
+    return result;
+}
+}
 extern "C" uint32_t kvip_fixed_q4_small_forward(void* bindings, void* terminal,
     void* stream, const rotating::RuntimeShape* shape) {
     if (!bindings || !terminal || !stream || !shape) return 100000;
     uint32_t groups = fixed_score::LaunchGroups(*shape);
     if (!groups || !kvip_parallel_tail_supported(shape)) return 100000;
-    uint32_t result = aclrtlaunch_v9_li_fixed_hot(groups, stream, bindings, terminal);
-    if (!result) result = aclrtlaunch_v9_li_kernel_1(shape->liCores, stream, bindings);
-    if (!result) result = aclrtlaunch_v9_li_fixed_cold(groups, stream, bindings, terminal);
-    if (!result) result = aclrtlaunch_v9_parallel_terminal(shape->batch * 4, stream, terminal);
-    return result;
+    return LaunchFixedSmall(bindings, terminal, stream, shape, groups, groups);
 }
 extern "C" uint32_t kvip_fixed_q4_window_q1_forward(void* bindings, void* terminal,
     void* stream, const rotating::RuntimeShape* shape) {
@@ -180,6 +190,12 @@ extern "C" uint32_t kvip_fixed_q4_window_q1_forward(void* bindings, void* termin
     if (!result) result = aclrtlaunch_v9_li_window_q1_cold(shape->liCores, stream, bindings, terminal);
     if (!result) result = aclrtlaunch_v9_parallel_terminal(shape->batch * 4, stream, terminal);
     return result;
+}
+extern "C" uint32_t kvip_fixed_q4_window_q1_reassign_forward(void* bindings, void* terminal,
+    void* stream, const rotating::RuntimeShape* shape) {
+    const uint32_t coldGroups = kvip_fixed_q4_reassign_cold_groups(shape);
+    if (!bindings || !terminal || !stream || !coldGroups) return 100000;
+    return LaunchFixedSmall(bindings, terminal, stream, shape, coldGroups / 2, coldGroups);
 }
 extern "C" uint32_t kvip_large_window_final_supported(const rotating::RuntimeShape* shape) {
     return shape && rotating::NativeLargeBatch(shape->batch, shape->aicCount) &&
