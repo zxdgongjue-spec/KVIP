@@ -722,7 +722,13 @@ def run(args):
     import torch_npu
 
     npu = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
-    if npu not in ("0", "3", "4") or os.environ.get("PEER_PHYSICAL_NPU", npu) != npu:
+    allowed_npus = ("0", "3", "4")
+    if os.environ.get("PEER_PORTABLE_FOUR_RANKS") == "1":
+        if (args.batch not in (24, 28, 32) or args.arm != "fused" or not args.packed_ten
+                or not args.captured_score_oracle or args.large_window_policy != "four-ranks"):
+            raise ValueError("B12 requires captured-score candidate-only four-window replay")
+        allowed_npus = tuple(map(str, range(8)))
+    if npu not in allowed_npus or os.environ.get("PEER_PHYSICAL_NPU", npu) != npu:
         raise ValueError("Set PEER_PHYSICAL_NPU and ASCEND_RT_VISIBLE_DEVICES to the selected physical NPU")
     repo = Path(__file__).resolve().parents[4]
     revision = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()

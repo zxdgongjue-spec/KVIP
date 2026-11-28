@@ -2,6 +2,7 @@
 """Report a timed four-rank candidate when this host has no same-card reference."""
 import argparse
 import json
+import os
 from pathlib import Path
 
 from fixed_q4_window_ranks import read_blocks
@@ -53,7 +54,11 @@ def main():
               f"calls=10/10 queries={args.batch * 40}/{args.batch * 40}")
         print(f"{tag} fused graph_mean_us={times['graph']:.2f} " + " ".join(
             f"{k}_mean/P50_us={times[k]:.2f}/{p50[k]:.2f}" for k in ("LI", "LI1", "LI23", "tail")))
-        print(f"{tag} RANK actual={row['ranks']['ranks']} vs_serial/previous_fused=UNAVAILABLE no_same_card_archive")
+        if os.environ.get("PEER_PORTABLE_FOUR_RANKS") == "1":
+            print(f"{tag} graph_event_total_us={row['graph_event_us']:.2f} official_graph_P50=UNAVAILABLE "
+                  f"archive={args.root / f'g{args.group}/bs{args.batch}/block1/fused/packed_result.json'}")
+        else:
+            print(f"{tag} RANK actual={row['ranks']['ranks']} vs_serial/previous_fused=UNAVAILABLE no_same_card_archive")
         return
     rows = [cell(args.root, group, batch) for group in args.groups for batch in args.batches]
     if len({tuple(r["measured_NUMA_UB"]) for r in rows}) != 1:

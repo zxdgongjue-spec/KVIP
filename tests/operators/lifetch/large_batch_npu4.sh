@@ -79,11 +79,18 @@ if [[ -n $bs32_li ]]; then
     fi
 fi
 peer_physical_npu=4
+portable_four_ranks=${PEER_PORTABLE_FOUR_RANKS:-0}
+if [[ $portable_four_ranks != 0 ]]; then
+    [[ $portable_four_ranks == 1 && $standalone == 1 && ${batches[*]} == '24 28 32' &&
+       ${groups[*]} == '10 4 17 7 2' && $controller_root == "$root" && ${PEER_LOCAL_ONLY:-0} == 1 ]] ||
+        { echo 'Invalid portable four-window replay; use run_b12_four_ranks.sh' >&2; exit 2; }
+fi
 if (( fixed )); then
     peer_physical_npu=${PEER_PHYSICAL_NPU:-${ASCEND_RT_VISIBLE_DEVICES:-4}}
-    if [[ $peer_physical_npu != 3 && $peer_physical_npu != 4 ]] ||
+    if [[ $peer_physical_npu != 3 && $peer_physical_npu != 4 &&
+          ! ( $portable_four_ranks == 1 && $peer_physical_npu =~ ^[0-7]$ ) ]] ||
         [[ -n ${ASCEND_RT_VISIBLE_DEVICES:-} && $ASCEND_RT_VISIBLE_DEVICES != "$peer_physical_npu" ]]; then
-        echo "Select one matching physical card (3 or 4) for PEER_PHYSICAL_NPU and ASCEND_RT_VISIBLE_DEVICES" >&2
+        echo 'Select one matching physical card. Use run_b12_four_ranks.sh for B12.' >&2
         exit 2
     fi
 elif [[ ${PEER_PHYSICAL_NPU:-4} == 3 || ${ASCEND_RT_VISIBLE_DEVICES:-4} == 3 ]]; then
@@ -113,6 +120,7 @@ if [[ $four_ranks != 0 ]]; then
 fi
 if [[ -n $bs32_li ]]; then prefix="$prefix-bs32-$bs32_li"; fi
 if (( packed_blocks == 1 )); then prefix="$prefix-one-block"; fi
+if (( portable_four_ranks )); then prefix=b12-four-ranks; fi
 sdk_rev=813f1750a50b7e6c92d5f5397f2fbc05befef6da
 sdk_tree=1de18e8315137d7a0227c3ae4c82afd45b5fe743
 native=$(git -C "$root" rev-parse HEAD)
@@ -152,17 +160,22 @@ exec 3>&1
 exec >>"$log" 2>&1
 trap 'rc=$?; if ((rc)); then tail -25 "$log" >&3; printf "FAILED rc=%s LOG=%s\n" "$rc" "$log" >&3; fi' EXIT
 export PEER_LOCAL_ONLY=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-export PATH="/usr/local/python3.12.13/bin:$PATH"
+if (( !portable_four_ranks )); then export PATH="/usr/local/python3.12.13/bin:$PATH"; fi
 unset PEER_RANKED_INPUT PEER_RANKED_HASH_FILE
-if [[ -r /usr/local/Ascend/ascend-toolkit/set_env.sh ]]; then
+if (( portable_four_ranks )); then
+    source "$controller_root/tests/operators/lifetch/support/peer_cann_env.sh"
+elif [[ -r /usr/local/Ascend/ascend-toolkit/set_env.sh ]]; then
     source /usr/local/Ascend/ascend-toolkit/set_env.sh
 else
     source /usr/local/Ascend/cann-9.2.0/set_env.sh
 fi
-if [[ -r /usr/local/Ascend/nnal/atb/set_env.sh ]]; then source /usr/local/Ascend/nnal/atb/set_env.sh; fi
+if (( !portable_four_ranks )) && [[ -r /usr/local/Ascend/nnal/atb/set_env.sh ]]; then
+    source /usr/local/Ascend/nnal/atb/set_env.sh
+fi
 set -u
 support_rev=e34e8e0411d6f3decb3fd6aabff877e3a419b4f9
 sdk="$sources/unified-sdk-813f1750-d6cfd392"
+sdk_lock="$sdk.lock"
 workers="$root/tests/operators/lifetch/support"
 # Protect this run against a second invocation using the same physical card.
 card_lock="$sources/largebs-$(</proc/sys/kernel/random/boot_id)-npu$peer_physical_npu.lock"
@@ -171,20 +184,56 @@ if (( packed_candidate )); then
     if ! flock -n 9; then
         echo "WAITING_FOR_CARD physical_NPU=$peer_physical_npu lock=$card_lock" >&3
         if command -v lslocks >/dev/null; then lslocks -n -o PID,COMMAND,PATH | grep -F -- "$card_lock" >&3 || true; fi
-        flock 9
+        if (( portable_four_ranks )); then
+            flock -w "${PEER_PACKED_HBM_WAIT:-0}" 9 ||
+                { echo "CARD_BUSY physical_NPU=$peer_physical_npu" >&3; exit 1; }
+        else
+            flock 9
+        fi
     fi
 else
     flock -n 9 || { echo "A large-batch replay is already running on NPU$peer_physical_npu"; exit 1; }
 fi
 host_tools="$out/host-tools"
 mkdir -p "$host_tools"
-if ! git -C "$root" cat-file -e "$support_rev^{commit}" 2>/dev/null; then
+if (( portable_four_ranks )); then
+    : "${PEER_REPLAY_PYTHON:?Use run_b12_four_ranks.sh to select the serving Python}"
+    export PATH="${PEER_REPLAY_PYTHON%/*}:$PATH"
+    if [[ $PEER_REPLAY_PYTHON != "$area/python-da318bdb/bin/python" ]]; then
+        py_key=$("$PEER_REPLAY_PYTHON" -c 'import hashlib, sys, sysconfig; print(hashlib.sha256((sys.executable + ":" + sysconfig.get_config_var("SOABI")).encode()).hexdigest()[:16])')
+        sdk="$sdk-$py_key"
+    fi
+    support_rev=45a5521b722788907ef1856e454cd593898bb33c
+    if ! git -C "$root" cat-file -e "$support_rev^{commit}" 2>/dev/null; then
+        git -C "$root" -c http.version=HTTP/1.1 fetch -q --no-tags --depth=1 \
+            https://gitcode.com/CacheOS/KVIP.git "$support_rev"
+    fi
+elif ! git -C "$root" cat-file -e "$support_rev^{commit}" 2>/dev/null; then
     git -C "$root" fetch -q --no-tags https://gitcode.com/CacheOS/KVIP.git refs/heads/test/lifetch-pr30-fast-accounting
 fi
 git -C "$root" archive "$support_rev" tests/operators/lifetch/{peer_g2_input.sh,support/{workloads.py,peer_thp.py,query_owner_input.py,peer_node_prepare.sh}} | tar -x -C "$host_tools"
 helpers="$host_tools/tests/operators/lifetch"
 source "$helpers/support/peer_node_prepare.sh"
-exec 8>"$sdk.lock"
+trace_paths=()
+if (( portable_four_ranks )); then
+    for group in "${groups[@]}"; do
+        if ! trace_paths[$group]=$(
+            PYTHON="$PEER_REPLAY_PYTHON" bash "$helpers/peer_g2_input.sh" "$work" "$group"
+        ); then
+            if [[ -n ${PEER_TRACE_SOURCE_HOST:-} ]]; then
+                printf 'INPUT_REMOTE_OPT_IN G%s trace_host=%s\n' "$group" "$PEER_TRACE_SOURCE_HOST" >&3
+                trace_paths[$group]=$(
+                    PEER_LOCAL_ONLY=0 PEER_G2_SOURCE_HOST="$PEER_TRACE_SOURCE_HOST" PYTHON="$PEER_REPLAY_PYTHON" \
+                        bash "$helpers/peer_g2_input.sh" "$work" "$group"
+                ) || { echo "INPUT_TRANSFER_FAILED G$group" >&3; exit 1; }
+            else
+                echo "INPUT_MISSING_OR_INVALID G$group; set PEER_SUITE_ROOT to the local five-capture collection or prepare it under $work/peer-inputs." >&3
+                exit 1
+            fi
+        fi
+    done
+fi
+exec 8>"$sdk_lock"
 flock 8
 baseline="$work/adaptive-sources/peer-serial-da318bdb"
 clean="$area/KVAF-de4fd37e"
@@ -287,7 +336,6 @@ placement="auto auto"
 if [[ -z $archive && -z $fixed_archive && -z $packed_archive ]]; then
     placement=$("$PYTHON" -B "$workers/large_batch_placement.py" find "$out")
 fi
-trace_paths=()
 if (( standalone && resuming )); then
     verified=$("$PYTHON" -B "$controller_root/tests/operators/lifetch/support/fixed_q4_resume.py" \
         "$out" "$root" "$helpers" "$work" "$KVAF_BATCH_GET_KERNEL" 2>&3)
@@ -336,6 +384,9 @@ export PYTHON
 run_arm() (
     set -euo pipefail
     local group=$1 batch=$2 trace=$3 arm=$4 pair=$5 cohort=${6:-0}
+    if (( portable_four_ranks )); then
+        "$PYTHON" -B "$workers/packed_hbm.py" --batch 32 --wait "${PEER_PACKED_HBM_WAIT:-0}" >&3
+    fi
     dir="$pair/$arm"
     mkdir "$dir"
     port=$("$PYTHON" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
@@ -478,7 +529,7 @@ run_packed_cohort() {
             printf 'CASE_BEGIN G%s BS%s cohort=%s block=%s arm=%s\n' "$group" "$batch" "$cohort" "$block" "$arm" >&3
             run_arm "$group" "$batch" "$trace" "$arm" "$dir" "$cohort"
             [[ -s $result/packed_result.json ]]
-            if (( packed_candidate && (batch == 32 || four_ranks) && block == 1 )); then
+            if (( !portable_four_ranks && packed_candidate && (batch == 32 || four_ranks) && block == 1 )); then
                 grep ' WINDOW_DIAG ' "$result/worker.log" | tee -a "$out/summary.txt" >&3
                 if [[ -n $bs32_li ]]; then
                     grep ' SPLIT_ROLE_DIAG ' "$result/worker.log" | tee -a "$out/summary.txt" >&3
@@ -490,7 +541,7 @@ run_packed_cohort() {
             if (( carry_credit )); then
                 grep '^CREDIT ' "$result/worker.log" | tee -a "$out/summary.txt" >&3
             fi
-            if (( four_ranks || (packed_candidate && batch > 16 && large_cold_windows == 2) )) ||
+            if (( !portable_four_ranks && (four_ranks || (packed_candidate && batch > 16 && large_cold_windows == 2)) )) ||
                 { (( packed_candidate && batch == 32 )) && [[ -n $bs32_li ]]; }; then
                 grep '^WINDOWS ' "$result/worker.log" | tee -a "$out/summary.txt" >&3
             fi
