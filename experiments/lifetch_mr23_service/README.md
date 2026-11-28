@@ -798,3 +798,14 @@ bash "$runner" --window-probe bs2-w3 --trace
 计时输出在 `Run output` 所示路径的 `summary.csv`，包含 Graph Event KV ready 与预取、最终 Get、总 Get。trace 输出中的 `window_probe_comparison.json` 给出逐请求逐窗的游标及 ready-load、前窗等待、Top2048 header 提前投递、预取 token 及其提交顺序、最终 Get token 和原生 kernel interval。每一臂的 `lifetch_msprof_trace.json` 可打开查看。trace 时钟与独立 Graph Event 计时分别报告。
 
 BS2 W3 首版只把已发布的 512B Top2048 header 搬到后窗的私有 UB。实时游标、候选筛选、覆盖图和 WQE 仍按原前窗 `complete` 推进。报告中的 `early_header_enqueues` 为零时，此 trace 没有捕获实际提前搬运。游标或取样时序变化可能影响逐窗 token，报告保留差异和实际 Get 计数。
+
+## 已有 trace 的交接摘要
+
+在 A5 容器内对单臂已有的 trace 运行以下命令。脚本离线读取 JSON，仅输出阶段名、逻辑 lane 和耗时。
+
+```bash
+python3 -B experiments/lifetch_mr23_service/analyze_handoff_trace.py \
+  "$TRACE_ARM/lifetch_business_trace.json" | tee /tmp/lifetch_handoff_summary.txt
+```
+
+`TRACE_ARM` 是放置该臂 `lifetch_business_trace.json` 的目录。加上 `--msprof "$TRACE_ARM/lifetch_msprof_trace.json"` 可同时查看原生设备间隔的 mark 分段和记录到的设备任务覆盖。仅提供业务 trace 时，脚本优先读取其自带的设备边界。源码核体间隔和原生设备间隔各自保留原有时钟。
