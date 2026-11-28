@@ -662,7 +662,7 @@ __aicore__ inline bool UseFixedWindowQ(uint32_t epoch) const {
 }
 
 __aicore__ inline void RunFixedWindowQuery(GM_ADDR scratch, uint32_t row, uint32_t q,
-                                          uint32_t half, uint32_t epoch) {
+                                          uint32_t half, uint32_t epoch, bool metadataLoaded) {
 #if KVIP_STAGE_TRACE
     const auto stageBase = KVIP_TRACE_WORKSPACE(streamingWorkspace_);
 #endif
@@ -672,13 +672,13 @@ __aicore__ inline void RunFixedWindowQuery(GM_ADDR scratch, uint32_t row, uint32
     metadata.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(rotating::TopKHeader(ctx)));
     const uint32_t offset = row * 64 + q * 16;
     auto snapshot = fixed_window_q::Frontier(scratch, row);
-    if (q) {
+    if (!metadataLoaded) {
         DataCopy(incrementalMetadata_[q * 16], metadata[offset], 16);
         SetFlag<HardEvent::MTE2_S>(EVENT_ID5); WaitFlag<HardEvent::MTE2_S>(EVENT_ID5);
         kvaf_device::CleanCacheLines(fixed_window_q::Line(scratch, row, 0), fixed_window_q::kLineBytes);
         windowCoveredEmpty_ = snapshot->coveredEmpty != 0;
     }
-    const uint64_t ready = q ? snapshot->frontier[q] : incrementalMetadata_.GetValue(4);
+    const uint64_t ready = metadataLoaded ? incrementalMetadata_.GetValue(q * 16 + 4) : snapshot->frontier[q];
     const uint32_t cap = rotating::SequenceWindowEnd(runtimeShape_.history, runtimeShape_.resident, half, epoch);
     rankReady_ = ready;
     rankHalf_ = half;
@@ -707,7 +707,16 @@ __aicore__ inline void RunFixedWindowQuery(GM_ADDR scratch, uint32_t row, uint32
     exportWindowCold_ = false;
 }
 
-__aicore__ inline void RunFixedWindowHelper(fixed_window_q::Assignment task, uint32_t epoch) {
+__aicore__ inline void PublishFixedWindowQuery(GM_ADDR scratch, uint32_t row, uint32_t q) {
+    auto done = fixed_window_q::Signal(scratch, row, q);
+    done->calls = incrementalCalls_;
+    done->scanned = incrementalScanned_;
+    done->candidates = incrementalCandidates_;
+    fixed_window_q::Publish(scratch, row, q, 1);
+}
+
+__aicore__ inline void RunFixedWindowHelper(fixed_window_q::Assignment task, uint32_t epoch,
+                                            uint32_t queryCount = 1) {
     const auto scratch = FixedWindowScratch(epoch);
     KVIP_TRACE_BEGIN(snapshotWait, KVIP_TRACE_WORKSPACE(streamingWorkspace_), Cold, WindowQSnapshotWait,
         epoch, task.row * 4 + task.query);
@@ -717,12 +726,10 @@ __aicore__ inline void RunFixedWindowHelper(fixed_window_q::Assignment task, uin
     const auto ends = reinterpret_cast<__gm__ const uint32_t*>(ctx->queryEnds);
     const uint32_t scan = rotating::ActiveScanHistory(runtimeShape_, ends, task.row);
     const uint32_t half = rotating::SequenceHalfWindow(runtimeShape_, scan);
-    RunFixedWindowQuery(scratch, task.row, task.query, half, epoch);
-    auto done = fixed_window_q::Signal(scratch, task.row, task.query);
-    done->calls = incrementalCalls_;
-    done->scanned = incrementalScanned_;
-    done->candidates = incrementalCandidates_;
-    fixed_window_q::Publish(scratch, task.row, task.query, 1);
+    for (uint32_t q = task.query; q < task.query + queryCount; ++q) {
+        RunFixedWindowQuery(scratch, task.row, q, half, epoch, false);
+        PublishFixedWindowQuery(scratch, task.row, q);
+    }
 }
 
 __aicore__ inline void HelpFixedIntermediateWindowQ(uint32_t epoch) {
@@ -749,9 +756,11 @@ __aicore__ inline void HelpFixedIntermediateWindowQ(uint32_t epoch) {
 __aicore__ inline void HelpFixedWindowQ() {
     if (!fixedWindowScratch_) return;
     const auto task = fixed_window_q::Helper(runtimeShape_, blockId_);
-    if (!task.query) return;
+    const bool pair = fixedWindowMode_ == fixed_window_q::LastPair;
+    // The existing Q2 lane handles both Q2 and Q3 after its last Score drain.
+    if (!task.query || (pair && task.query != 2)) return;
     SetFlag<HardEvent::MTE3_S>(EVENT_ID5); WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
-    RunFixedWindowHelper(task, runtimeShape_.rounds - 1);
+    RunFixedWindowHelper(task, runtimeShape_.rounds - 1, pair ? 2 : 1);
 }
 
 __aicore__ inline void JoinFixedWindowQueries(uint32_t row, uint32_t epoch, uint32_t half, bool empty) {
@@ -767,9 +776,20 @@ __aicore__ inline void JoinFixedWindowQueries(uint32_t row, uint32_t epoch, uint
     kvaf_device::CleanCacheLines(fixed_window_q::Line(scratch, row, 0), fixed_window_q::kLineBytes);
     fixed_window_q::Publish(scratch, row, 0, 1);
     KVIP_TRACE_END(snapshotScope);
-    RunFixedWindowQuery(scratch, row, 0, half, epoch);
+    RunFixedWindowQuery(scratch, row, 0, half, epoch, true);
+    const bool pair = fixedWindowMode_ == fixed_window_q::LastPair;
+    if (pair) {
+        const uint32_t calls = incrementalCalls_;
+        const uint32_t scanned = incrementalScanned_;
+        const uint32_t candidates = incrementalCandidates_;
+        RunFixedWindowQuery(scratch, row, 1, half, epoch, true);
+        PublishFixedWindowQuery(scratch, row, 1);
+        incrementalCalls_ += calls;
+        incrementalScanned_ += scanned;
+        incrementalCandidates_ += candidates;
+    }
     KVIP_TRACE_BEGIN(joinScope, stageBase, Cold, WindowQJoin, epoch, row);
-    for (uint32_t q = 1; q < 4; ++q) {
+    for (uint32_t q = pair ? 2 : 1; q < 4; ++q) {
         fixed_window_q::Wait(scratch, row, q);
         auto done = fixed_window_q::Signal(scratch, row, q);
         incrementalCalls_ += done->calls;

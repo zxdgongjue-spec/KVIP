@@ -6,7 +6,7 @@ constexpr uint32_t kCreditOptionOffset = 224;
 constexpr uint32_t kScratchOffset = 232;
 constexpr uint32_t kWindowModeOffset = 240;
 constexpr uint32_t kScoreReassignOffset = 248;
-enum WindowMode : uint32_t { LastOnly = 0, AllCold = 1, AllWindows = 2 };
+enum WindowMode : uint32_t { LastOnly = 0, AllCold = 1, AllWindows = 2, LastPair = 3 };
 constexpr uint32_t kBanks = 2;
 
 __aicore__ inline bool DeferCredits(GM_ADDR workspace, const rotating::RuntimeShape& shape)
@@ -56,6 +56,7 @@ __aicore__ inline WindowMode Mode(GM_ADDR workspace)
 {
     const auto mode = *reinterpret_cast<__gm__ const uint64_t*>(workspace + kWindowModeOffset);
     if (mode == AllWindows) return AllWindows;
+    if (mode == LastPair) return LastPair;
     return mode == AllCold ? AllCold : LastOnly;
 }
 
@@ -73,8 +74,8 @@ __aicore__ inline uint32_t FirstColdPart(bool enabled, uint32_t ownerEpoch, uint
 
 __aicore__ inline uint32_t FirstEpoch(WindowMode mode, uint32_t rounds)
 {
-    if (mode == LastOnly) return rounds - 1;
-    return mode == AllCold ? 1 : 0;
+    if (mode == AllWindows) return 0;
+    return mode == AllCold ? 1 : rounds - 1;
 }
 
 __aicore__ inline GM_ADDR EpochScratch(GM_ADDR scratch, const rotating::RuntimeShape& shape,
