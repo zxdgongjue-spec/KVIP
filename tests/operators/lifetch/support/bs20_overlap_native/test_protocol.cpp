@@ -60,6 +60,12 @@ int main(){
         assert(s.completed==log_.observed-(fail>=0 && int(log_.observed)>fail));
         assert(s.count==batches.ends[log_.issued-1] && s.error==rc && p.error==rc && q.poisoned==bool(rc));
         if(fail==-1 && timeout==-1)assert(log_.issued==n && p.pending==0 && !rc);
+        if(rc) {
+            const auto priorPending=p.pending;
+            const auto priorConsumer=q.cq_consumer_index, priorProducer=q.sq_producer_index;
+            assert(RejectTerminalPost(&a,&p)==rc && s.completed==0 && s.count==0);
+            assert(p.pending==priorPending && priorConsumer==q.cq_consumer_index && priorProducer==q.sq_producer_index);
+        }
         ++count;
     }
     std::cout << "PASS " << count << " exact ordered prefix/error/timeout/CQ ownership cases\n";

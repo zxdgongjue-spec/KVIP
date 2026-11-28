@@ -16,12 +16,24 @@ def prepare(base, out):
 template<bool LargeBatch>
 __aicore__ inline void RunTerminalRow(GM_ADDR binding, uint32_t b, uint32_t q,
   joint_tail::Saved* saved=nullptr, uint32_t* child=nullptr, uint32_t team=16){''')
+    pack = (base / 'parallel_post.h').read_text()
+    # The same KVAF state and SQ head are already loaded here. Read poison
+    # before staging ANY WQE, including later invocations in a packed graph.
+    mark = 'uint64_t head=asc_ldcg(&queue->sq_producer_index);'
+    pack = replace(pack, mark, mark+'counter[15]=asc_ldcg(&queue->poisoned)!=0;')
+    (out / 'parallel_post.h').write_text(pack)
+    row = replace(row,' if(own){\n  if(profile)ts[13]', ''' const bool transportSafe=!postControl.GetValue(15) &&
+     (!own || (own<postWork.GetValue(6144+17) && originalHead<=UINT64_MAX-own));
+ if(own && transportSafe){
+  if(profile)ts[13]''')
+    bell = ' rotating::CommitTerminalPost(args,originalHead,batches.ends[0],post);'
+    row = replace(row,bell,' if(transportSafe)'+bell)
     anchor = ' uint64_t cqError=rotating::CompleteTerminalPost(args,post,batches,originalHead);'
     row = replace(row,anchor,''' if constexpr(LargeBatch) {
   if(saved){
    const auto e=reinterpret_cast<__gm__ KvafBatchGetDirectUrmaEntity*>(args->channel_entity);
    const auto cursor=queue->cq_consumer_index;
-   const bool valid=!queue->poisoned && e->cq_depth>1 && own<e->sq_depth &&
+   const bool valid=transportSafe && e->cq_depth>1 && own<e->sq_depth &&
        originalHead<=UINT64_MAX-own && cursor<=UINT64_MAX-batches.count &&
        args->queue_state && (!own || queue->sq_producer_index==originalHead+batches.ends[0]);
    bool park=(team==16); // already-claimed child owes no scheduling vote
@@ -48,9 +60,15 @@ __aicore__ inline void RunTerminalRow(GM_ADDR binding, uint32_t b, uint32_t q,
    }
   }
  }
- uint64_t cqError=LargeBatch && s.batch==20 && KVIP_BS20_CREDIT && batches.count>1
-     ? rotating::CompleteWithLookahead(args,post,batches,originalHead)
-     : rotating::CompleteTerminalPost(args,post,batches,originalHead);''')
+ uint64_t cqError;
+ if(!transportSafe) {
+    cqError=rotating::RejectTerminalPost(args,post);
+ }else{
+    cqError=LargeBatch && s.batch==20 && KVIP_BS20_CREDIT && batches.count>1
+      ? rotating::CompleteWithLookahead(args,post,batches,originalHead)
+      : rotating::CompleteTerminalPost(args,post,batches,originalHead);
+    if(cqError){queue->poisoned=1;kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue),sizeof(*queue));}
+ }''')
     (out / 'row_kernel.h').write_text(row)
     sched = (base / 'terminal_schedule.h').read_text()
     sched = replace(sched,'__gm__ rotating::Context* ctx, uint32_t batch) {',

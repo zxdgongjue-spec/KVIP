@@ -42,3 +42,19 @@ __aicore__ inline uint64_t CompleteWithLookahead(
     kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(post),sizeof(*post));
     return error;
 }
+
+// A previous invocation on this same lease can time out inside a ten-call
+// graph. Preserve its consumer/producer and unresolved receipts. No WQE from
+// the next invocation may touch the SQ even if host code cannot run yet.
+__aicore__ inline uint64_t RejectTerminalPost(
+    const __gm__ KvafExecuteBatchGetKernelArgs* args, __gm__ FinalPost* post) {
+    auto queue=reinterpret_cast<__gm__ KvafBatchGetQueueState*>(args->queue_state);
+    auto status=reinterpret_cast<__gm__ KvafBatchGetCoreStatus*>(args->core_status);
+    const uint64_t error=queue->last_error?queue->last_error:kvaf_device::kInvalidArgs;
+    queue->last_error=error;queue->poisoned=1;post->error=uint32_t(error);
+    kvaf_device::WriteStatus(status,error,0,0,queue->sq_producer_index,queue->cq_consumer_index,UINT64_MAX,0);
+    kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue),sizeof(*queue));
+    kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(status),sizeof(*status));
+    kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(post),sizeof(*post));
+    return error;
+}
