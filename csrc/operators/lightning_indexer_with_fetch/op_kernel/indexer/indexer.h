@@ -96,6 +96,7 @@ public:
 #if KVIP_FIXED_SCORE_SHARDS
     __gm__ uint32_t* fixedReady_ = nullptr;
     bool fixedDeferCredit_ = false;
+    bool fixedScoreReassign_ = false;
 #endif
     bool sequenceTopKOnly_ = false;
 #if !V9_UBMEM
@@ -903,10 +904,14 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
 #endif
             uint32_t halfTokens = rotating::SequenceHalfWindow(runtimeShape_, scanEnd);
             uint32_t half = halfTokens / S2_BASE_SIZE;
-            uint32_t serviceEpoch = rotating::ServiceRank(runtimeShape_.batch, runtimeShape_.splitQ,
-                                                          aiCoreIdx) / runtimeShape_.serviceAics;
 #if KVIP_FIXED_SCORE_SHARDS
-            if (part != 0) serviceEpoch = runtimeShape_.rounds;
+            const uint32_t logicalCore = aiCoreIdx % runtimeShape_.liCores;
+            const uint32_t ownerEpoch = rotating::ServiceRank(runtimeShape_.batch, runtimeShape_.splitQ,
+                                                              logicalCore) / runtimeShape_.serviceAics;
+            const uint32_t serviceEpoch = part == 0 ? ownerEpoch : runtimeShape_.rounds;
+#else
+            const uint32_t serviceEpoch = rotating::ServiceRank(runtimeShape_.batch, runtimeShape_.splitQ,
+                                                                aiCoreIdx) / runtimeShape_.serviceAics;
 #endif
             uint32_t serviceHalf = halfTokens;
             if ASCEND_IS_AIV {
@@ -945,14 +950,25 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
             for (uint32_t epoch = 1; epoch < runtimeShape_.rounds; ++epoch, begin += 2 * half) {
                 uint32_t end = begin + half;
                 if (end > scanEnd / S2_BASE_SIZE) end = scanEnd / S2_BASE_SIZE;
+#if KVIP_FIXED_SCORE_SHARDS
+                const uint32_t firstPart = fixed_window_q::FirstColdPart(fixedScoreReassign_, ownerEpoch, epoch);
+                const uint32_t previousFirst = fixed_window_q::FirstColdPart(fixedScoreReassign_, ownerEpoch, epoch - 1);
+                if (part < firstPart) continue;
+                if ASCEND_IS_AIV {
+                    // At a producer handoff, let Score run independently and
+                    // publish only after the old half's contiguous end.
+                    if (fixedScoreReassign_) vectorService.fixedHelper_ = part != 0 || firstPart != previousFirst;
+                }
+#endif
 #if KVIP_STAGE_TRACE
                 traceWindow_ = epoch;
 #endif
                 KVIP_TRACE_RECORD(scan, stageTrace_, traceKernel_, kvip_trace::ScanPhase(), epoch, batch);
 #if KVIP_FIXED_SCORE_SHARDS
-                auto slice = fixed_score::Split(begin, end, part, parts);
-                ScanSequenceHalf(slice.begin, slice.end, shard, loop, scaleLoop,
-                    epoch + 1 == runtimeShape_.rounds, false, epoch, serviceEpoch);
+                auto slice = fixed_score::Split(begin, end, part - firstPart, parts - firstPart);
+                const bool lastScore = epoch + 1 == runtimeShape_.rounds || (epoch + 2 == runtimeShape_.rounds &&
+                    part < fixed_window_q::FirstColdPart(fixedScoreReassign_, ownerEpoch, epoch + 1));
+                ScanSequenceHalf(slice.begin, slice.end, shard, loop, scaleLoop, lastScore, false, epoch, serviceEpoch);
                 KVIP_TRACE_END(scan);
                 if ASCEND_IS_AIV {
                     // Each original half has multiple disjoint producers. Make
@@ -963,15 +979,21 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
                     WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
                     KVIP_TRACE_END(drain);
                     uint32_t lane = tmpBlockIdx % 2;
-                    if (part) {
+                    if (part != firstPart) {
                         auto line = fixedReady_ + tmpBlockIdx * 32;
                         *line = epoch;
                         kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
                     } else {
                         KVIP_TRACE_BEGIN(peers, stageTrace_, Cold, ColdPartitionWait, epoch,
                             kvip_trace::PipeDetail(batch, lane * 2, shard));
-                        for (uint32_t other = 1; other < parts; ++other) {
-                            auto line = fixedReady_ + ((aiCoreIdx + other * runtimeShape_.liCores) * 2 + lane) * 32;
+                        if (firstPart != previousFirst) {
+                            auto prior = fixedReady_ + ((logicalCore + previousFirst * runtimeShape_.liCores) * 2 + lane) * 32;
+                            do {
+                                kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(prior), 128);
+                            } while (*reinterpret_cast<__gm__ volatile uint32_t*>(prior) < epoch - 1);
+                        }
+                        for (uint32_t other = firstPart + 1; other < parts; ++other) {
+                            auto line = fixedReady_ + ((logicalCore + other * runtimeShape_.liCores) * 2 + lane) * 32;
                             do {
                                 kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
                             } while (*reinterpret_cast<__gm__ volatile uint32_t*>(line) < epoch);
@@ -980,6 +1002,15 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
                         KVIP_TRACE_BEGIN(publish, stageTrace_, Cold, AivScoreMte3, epoch,
                             kvip_trace::PipeDetail(batch, lane * 2, kvip_trace::kNoTile));
                         vectorService.PublishFixedHalf(batch, lane, shard, end * S2_BASE_SIZE);
+                        if (fixedScoreReassign_) {
+                            // A leader uses its normal ready line only after
+                            // the whole half is visible to the window consumer.
+                            SetFlag<HardEvent::MTE3_S>(EVENT_ID5);
+                            WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
+                            auto line = fixedReady_ + tmpBlockIdx * 32;
+                            *line = epoch;
+                            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+                        }
                     }
                 }
 #else

@@ -77,6 +77,8 @@ __aicore__ inline void RunLi(GM_ADDR bindings
     op.fixedReady_ = reinterpret_cast<__gm__ uint32_t*>(ready);
     if constexpr (Phase == SequenceLiPhase::Cold) {
         op.fixedDeferCredit_ = splitSequence && fixed_window_q::DeferCredits(P(15), shape);
+        op.fixedScoreReassign_ = splitSequence && GetBlockNum() == 32 && !op.fixedDeferCredit_ &&
+            fixed_window_q::ReassignScores(P(15), shape);
     }
     op.vectorService.fixedHelper_ = splitSequence && physical >= shape.liCores;
 #endif

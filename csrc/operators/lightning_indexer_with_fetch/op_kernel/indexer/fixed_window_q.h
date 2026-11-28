@@ -5,6 +5,7 @@ namespace fixed_window_q {
 constexpr uint32_t kCreditOptionOffset = 224;
 constexpr uint32_t kScratchOffset = 232;
 constexpr uint32_t kWindowModeOffset = 240;
+constexpr uint32_t kScoreReassignOffset = 248;
 enum WindowMode : uint32_t { LastOnly = 0, AllCold = 1, AllWindows = 2 };
 constexpr uint32_t kBanks = 2;
 
@@ -37,7 +38,7 @@ struct Completion {
 };
 
 static_assert(sizeof(Snapshot) <= kLineBytes && sizeof(Completion) <= kLineBytes);
-static_assert(kWindowModeOffset + sizeof(uint64_t) <= sizeof(pipeline_ab::Args));
+static_assert(kScoreReassignOffset + sizeof(uint64_t) <= sizeof(pipeline_ab::Args));
 
 __aicore__ inline GM_ADDR Scratch(GM_ADDR workspace, const rotating::RuntimeShape& shape)
 {
@@ -56,6 +57,18 @@ __aicore__ inline WindowMode Mode(GM_ADDR workspace)
     const auto mode = *reinterpret_cast<__gm__ const uint64_t*>(workspace + kWindowModeOffset);
     if (mode == AllWindows) return AllWindows;
     return mode == AllCold ? AllCold : LastOnly;
+}
+
+__aicore__ inline bool ReassignScores(GM_ADDR workspace, const rotating::RuntimeShape& shape)
+{
+    return shape.batch == 4 && Scratch(workspace, shape) && Mode(workspace) == LastOnly &&
+        *reinterpret_cast<__gm__ const uint64_t*>(workspace + kScoreReassignOffset) == 1;
+}
+
+// After W1/W2 Service, physical parts 1..3 cover the same logical half.
+__aicore__ inline uint32_t FirstColdPart(bool enabled, uint32_t ownerEpoch, uint32_t window)
+{
+    return enabled && (window == 2 || window == 3) && ownerEpoch + 1 == window ? 1U : 0U;
 }
 
 __aicore__ inline uint32_t FirstEpoch(WindowMode mode, uint32_t rounds)
