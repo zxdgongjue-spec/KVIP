@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REVISION = "813f1750a50b7e6c92d5f5397f2fbc05befef6da"
+REVISION = "54b5fd0b4703ed849467f357cfaca9f499236798"
 
 
 def call(command, cwd=None, env=None):
@@ -56,7 +56,6 @@ def prepare_dependency(root, transport):
     if head != REVISION:
         raise RuntimeError(f"Expected KVAF main revision {REVISION}, found {head}")
     patches = [
-        (ROOT / "scripts/patches/kvaf-aiv-direct-get-capacity.patch", ()),
         (ROOT / "scripts/patches/kvaf-main-fused-device.patch", ()),
     ]
     lease_fix = ROOT / "scripts/patches/kvaf-prepared-get-lease.patch"
@@ -85,6 +84,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kvaf-root", type=Path, help="existing checkout; otherwise download to third_party/KVAF")
     parser.add_argument("--prepare-only", action="store_true", help="prepare pinned source, without CANN builds")
+    parser.add_argument("--with-aicpu", action="store_true", help="build and install KVAF AICPU backends")
     parser.add_argument("--skip-kvaf-build", action="store_true", help="use an already rebuilt KVAF")
     parser.add_argument("--skip-lidu-build", action="store_true", help="reuse existing LIDU vendor/Python libraries")
     parser.add_argument("--cann", type=Path, default=Path("/usr/local/Ascend/cann"))
@@ -115,19 +115,30 @@ def main():
         NANOVLLM_A5_OPS_PYTHON=sys.executable,
     )
     if not args.skip_kvaf_build:
-        for target in ("cpu", "npu"):
-            call(
-                [
-                    "bash",
-                    dependency / "build.sh",
-                    target,
-                    "--jobs",
-                    args.jobs,
-                    *(["--without-aicpu"] if target == "npu" else []),
-                ],
-                cwd=dependency,
-                env=env,
-            )
+        call(["bash", dependency / "build.sh", "cpu", "--jobs", args.jobs], cwd=dependency, env=env)
+        # Deployment builds do not need KVAF's host model tests. The pinned
+        # script hardcodes BUILD_TESTING, so override that CMake argument only.
+        npu_build = """
+cmake() {
+    local -a args=()
+    local arg
+    for arg in "$@"; do
+        if [[ "$arg" == -DBUILD_TESTING=ON ]]; then arg=-DBUILD_TESTING=OFF; fi
+        args+=("$arg")
+    done
+    command cmake "${args[@]}"
+}
+export -f cmake
+exec bash "$@"
+"""
+        call(
+            [
+                "bash", "-c", npu_build, "kvaf-npu-build",
+                dependency / "build.sh", "npu", "--jobs", args.jobs,
+                *([] if args.with_aicpu else ["--without-aicpu"]),
+            ],
+            cwd=dependency, env=env,
+        )
     for kind in ("get", "put"):
         kernel = build_dir / "bin" / f"kvaf_execute_batch_{kind}_kernels.o"
         if not kernel.is_file():
