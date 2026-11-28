@@ -105,6 +105,9 @@ class FrozenPackedRound:
                 window_q1_scratch = getattr(terminal, "window_q1_scratch", None)
                 if window_q1_scratch is not None:
                     persistent.append(window_q1_scratch)
+                early_scratch = getattr(terminal, "early_window_q1_scratch", None)
+                if early_scratch is not None:
+                    persistent.append(early_scratch)
                 if capture_topk:
                     terminal.attach_topk_snapshots()
                     self.snapshots[state] = terminal.topk_snapshots
@@ -169,7 +172,54 @@ class FrozenPackedRound:
                 mode = getattr(terminal, "large_window_queries_per_worker", None)
                 if mode is not None and mode != 2:
                     counts["window_q_rows_by_width"] = window_q_rows_by_width(receipts[:, :, 4], mode)
+            early_scratch = getattr(terminal, "early_window_q1_scratch", None)
+            if early_scratch is not None:
+                counts["early_window_q1_ready_flags"] = verify_early_window_q1(early_scratch.cpu().numpy(), state.batch)
         self.traffic.append(counts)
+
+
+def verify_early_window_q1(scratch, batch):
+    if scratch.shape != (6 * batch, 32):
+        raise ValueError("Unexpected early Q1 scratch shape")
+    ready = scratch[:5 * batch].reshape(batch, 5, 32)[:, 1:5, 0]
+    posted = scratch[5 * batch:, :2]
+    if not np.all(ready == 1) or not np.all(posted == 1):
+        raise ValueError("Missing early Q1 query completion or dedicated Service post receipts")
+    return int(ready.size)
+
+
+def middle_window_incremental_cycles(events, lanes):
+    """Read maximum per-request advance duration for each middle window."""
+    words = np.asarray(events).reshape(-1, 128).copy().view("<u8").reshape(-1, 16)
+    if lanes != 2 or len(words) != 4 * lanes:
+        raise ValueError("Expected four two-lane Service windows in the BS2 control")
+    measured = {}
+    for epoch in (1, 2):
+        durations = []
+        for event in words[epoch * lanes:(epoch + 1) * lanes]:
+            if int(event.view("<u4")[5]) != epoch or not 0 < int(event[13]) < int(event[14]):
+                raise ValueError(f"Missing BS2 control incremental stamps for W{epoch}")
+            durations.append(int(event[14]) - int(event[13]))
+        measured[f"w{epoch}"] = max(durations)
+    return measured
+
+
+def measure_middle_window_baseline(ex, state, frozen):
+    frozen.reset(state)
+    state.rotating.events.zero_()
+    state.forward.set_diagnostics(True)
+    try:
+        state.forward()
+        state.torch.npu.current_stream(state.device).synchronize()
+    except BaseException as error:
+        ex.NativeFetchSession.quarantine("middle_window_baseline_completion_unknown", error)
+        raise
+    finally:
+        state.forward.set_diagnostics(False)
+    selected, _ = read_selected(state, frozen.inputs, True)
+    check_scores(frozen.inputs, selected, frozen.serial[0])
+    state.validate(frozen.inputs)
+    return middle_window_incremental_cycles(state.rotating.events.cpu().numpy(), state.rotating.service_lanes)
 
 
 def window_q_rows_by_width(widths, mode):
@@ -189,7 +239,8 @@ def window_q_rows_by_width(widths, mode):
 
 
 def measure_packed(ex, proofs, serial, torch, states, sequence, config, directory, *, fused,
-                   large_window_queries_per_worker=None, topk_output=None, score_reassign=False):
+                   large_window_queries_per_worker=None, topk_output=None, score_reassign=False,
+                   early_window_q1=False, measure_middle_windows=False):
     from fixed_q4_packed_timing import profile_fixed_graph_batch
 
     if len(states) != CALLS or len(sequence.rounds) != 1 or config.warmup != WARMUP or config.mode != "bench":
@@ -204,14 +255,17 @@ def measure_packed(ex, proofs, serial, torch, states, sequence, config, director
     def profile(*args, **kwargs):
         result = profile_fixed_graph_batch(*args, batch=states[0].batch,
                                            large_window_queries_per_worker=large_window_queries_per_worker,
-                                           score_reassign=score_reassign, **kwargs)
+                                           score_reassign=score_reassign, early_window_q1=early_window_q1, **kwargs)
         proofs.update(result["packed"])
         return result
 
     result = ex.measure_replay_batch(torch, states, sequence, config, directory,
                                      fused=fused, profile=profile, frozen=frozen)
-    if result["correctness"] == "PASS" and len(frozen.traffic) != CALLS:
-        raise ValueError("Missing packed-state verification or transport counts")
+    if result["correctness"] == "PASS":
+        if len(frozen.traffic) != CALLS:
+            raise ValueError("Missing packed-state verification or transport counts")
+        if measure_middle_windows:
+            proofs["baseline_incremental_cycles_by_window"] = measure_middle_window_baseline(ex, states[0], frozen)
     proofs.update(exact_ID_sets=frozen.exact, traffic=frozen.traffic)
     return result
 

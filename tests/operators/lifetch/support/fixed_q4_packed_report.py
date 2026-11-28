@@ -56,12 +56,16 @@ Q1_STAGES = (*STAGES, "LI1", "LI2", "LI3")
 
 
 def read_q1_pair(pair, group, batch, cohort, root, *, with_q2=False, with_reassign=False):
-    rows, contexts, bridges = {}, [], []
     widths = {"off": 0, "on": 1}
     if with_q2:
         widths["q2"] = 2
     if with_reassign:
         widths["reassign"] = 1
+    return read_q1_arms(pair, group, batch, cohort, root, widths)
+
+
+def read_q1_arms(pair, group, batch, cohort, root, widths, *, early_epochs=None):
+    rows, contexts, bridges = {}, [], []
     for arm, width in widths.items():
         directory = pair / arm
         row, times, context = packed_arm(directory, "fused", group, batch, cohort, root)
@@ -70,6 +74,9 @@ def read_q1_pair(pair, group, batch, cohort, root, *, with_q2=False, with_reassi
             raise ValueError(f"Packed fused result did not complete in its requested Q1 mode: {directory}")
         if bool(row.get("score_reassign")) != (arm == "reassign"):
             raise ValueError(f"Packed fused result did not bind the requested Cold Score policy: {directory}")
+        early_epoch = (early_epochs or {}).get(arm)
+        if row.get("early_window_q1_epoch") != early_epoch:
+            raise ValueError(f"Packed fused result did not bind the requested early Q1 window: {directory}")
         if width == 2 and row.get("small_window_queries_per_worker") != 2:
             raise ValueError(f"Packed fused result did not bind BS16 Window Q2: {directory}")
         bridge = row.get("fused_bridge_sha256")
@@ -81,6 +88,9 @@ def read_q1_pair(pair, group, batch, cohort, root, *, with_q2=False, with_reassi
         traffic = row["traffic"]
         if len(traffic) != 10 or any(call.get("window_q1_ready_flags", 0) != 4 * batch * bool(width) for call in traffic):
             raise ValueError(f"Missing or unexpected Q1 completion receipts: {directory}")
+        expected_early_ready = 4 * batch * (early_epoch is not None)
+        if any(call.get("early_window_q1_ready_flags", 0) != expected_early_ready for call in traffic):
+            raise ValueError(f"Missing or unexpected early Q1 completion receipts: {directory}")
         if width == 2 and any(call.get("small_window_queries_per_worker") != 2 for call in traffic):
             raise ValueError(f"Missing BS16 Q2 width receipts: {directory}")
         if any(
@@ -90,6 +100,8 @@ def read_q1_pair(pair, group, batch, cohort, root, *, with_q2=False, with_reassi
         ):
             raise ValueError(f"Missing packed per-request GET counts: {directory}")
         rows[arm] = dict(mean_us={**times, **stages}, traffic=traffic)
+        if "baseline_incremental_cycles_by_window" in row:
+            rows[arm]["baseline_incremental_cycles_by_window"] = row["baseline_incremental_cycles_by_window"]
         contexts.append(context)
         bridges.append(bridge)
     if any(ctx != contexts[0] for ctx in contexts[1:]) or any(bridge != bridges[0] for bridge in bridges[1:]):

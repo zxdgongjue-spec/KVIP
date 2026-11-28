@@ -5,8 +5,11 @@ import sys
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parent / "support"))
 from fixed_q4_packed_timing import _profile_result, packed_account
+from fixed_q4_packed_worker import middle_window_incremental_cycles, verify_early_window_q1
 
 
 def fixture(names):
@@ -38,6 +41,33 @@ class PackedAttribution(unittest.TestCase):
         self.assertEqual(data["packed"]["mean_us"]["LI3"], 5)
         with self.assertRaises(ValueError):
             packed_account(events, "scope", 1000, batch=4, fused=True)
+
+    def test_early_q1_needs_distinct_cold_kernel(self):
+        names = ["v9_li_fixed_early_q1_hot", "v9_li_kernel_1", "v9_li_fixed_early_q1_cold", "v9_parallel_terminal"]
+        events = fixture(names)
+        data = _profile_result(events, "scope", 1000, batch=2, fused=True, calls=10, early_window_q1=True)
+        self.assertEqual(data["packed"]["mean_us"]["LI3"], 5)
+        with self.assertRaises(ValueError):
+            packed_account(events, "scope", 1000, batch=2, fused=True)
+
+    def test_middle_windows_use_largest_request_interval(self):
+        stamps = np.zeros((8, 16), dtype=np.uint64)
+        stamps.view(np.uint32)[2:6, 5] = [1, 1, 2, 2]
+        stamps[2:6, 13] = [100, 90, 200, 230]
+        stamps[2:6, 14] = [135, 145, 290, 300]
+        self.assertEqual(middle_window_incremental_cycles(stamps.view(np.uint8), 2), {"w1": 55, "w2": 90})
+        stamps[2, 14] = 0
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            middle_window_incremental_cycles(stamps.view(np.uint8), 2)
+
+    def test_early_q1_checks_dedicated_submit_and_all_four_queries(self):
+        scratch = np.zeros((12, 32), dtype=np.int32)
+        scratch[:10].reshape(2, 5, 32)[:, 1:, 0] = 1
+        scratch[10:, :2] = 1
+        self.assertEqual(verify_early_window_q1(scratch, 2), 8)
+        scratch[11, 1] = 0
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            verify_early_window_q1(scratch, 2)
 
     def test_fused_by_batch_and_native(self):
         cases = [

@@ -192,6 +192,58 @@ def test_window_q1_switch_dry_run_and_batch_filter():
     assert invalid.returncode == 2 and "supports batch 1, 2, 4, 8, 16 or 32" in invalid.stderr
 
 
+def test_early_q1_dry_run():
+    script = Path(__file__).resolve().parent / "support/fixed_q4_a5_12.py"
+    command = [sys.executable, "-B", script, "--synthetic", "--early-q1-study", "--dry-run"]
+    plan = json.loads(subprocess.check_output(command, text=True))
+    assert plan["batch_sizes"] == [1, 2]
+    assert plan["oracles"] == 2 and plan["measured_graphs"] == 10
+    study = plan["early_q1_study"]
+    assert study["untimed_diagnostic_replays"] == 2
+    assert study["blocks_by_batch"] == {
+        "1": [["on", "early_w0"], ["early_w0", "on"]],
+        "2": [["on", "early_w1", "early_w2"], ["early_w2", "early_w1", "on"]],
+    }
+    invalid = subprocess.run([*command, "--batch", "4"], capture_output=True, text=True)
+    assert invalid.returncode == 2 and "BS1 and BS2" in invalid.stderr
+
+
+def test_early_q1_selects_longest_middle_window_from_baseline(tmp_path, monkeypatch):
+    launched = []
+
+    def run_arm(_args, destination, batch, arm, *_rest, **kwargs):
+        assert batch == 2 and arm == "fused"
+        launched.append((destination.name, kwargs["early_window_q1_epoch"], kwargs["measure_middle_windows"]))
+
+    def read_q1_arms(block, _group, _batch, _cohort, _out, widths, *, early_epochs):
+        assert widths == {"on": 1, "early_w1": 1, "early_w2": 1}
+        assert early_epochs == {"early_w1": 1, "early_w2": 2}
+        traffic = dict(prefetch=5, final=10, prefetch_by_request=[3, 2], final_by_request=[6, 4])
+        arms = {
+            arm: dict(mean_us={stage: graph for stage in runner.Q1_STAGES}, traffic=[traffic] * 10)
+            for arm, graph in (("on", 300), ("early_w1", 280), ("early_w2", 290))
+        }
+        stamps = {"w1": 250, "w2": 100} if block.name == "block1" else {"w1": 100, "w2": 300}
+        arms["on"]["baseline_incremental_cycles_by_window"] = stamps
+        return dict(context=("context",), fused_bridge_sha256="bridge", arms=arms)
+
+    monkeypatch.setattr(runner, "run_arm", run_arm)
+    monkeypatch.setattr(runner, "read_q1_arms", read_q1_arms)
+    row = runner.early_q1_cell(None, tmp_path, tmp_path, 2, None, [], 0, None, None, None)
+    assert launched == [("on", None, True), ("early_w1", 1, False), ("early_w2", 2, False),
+                        ("early_w2", 2, False), ("early_w1", 1, False), ("on", None, True)]
+    assert row["selected_early_window"] == 2
+    assert row["baseline_incremental_cycles_by_window"] == {"w1": 175, "w2": 200}
+    assert row["comparisons"]["early_w2"]["graph_saved_us"] == 10
+    assert row["comparisons"]["early_w2"]["changed_request_records"] == 0
+
+    runner.write_early_q1_summary(tmp_path, [row], runner.plan(synthetic=True, early_q1_study=True, batch_filter=[2]))
+    assert json.loads((tmp_path / "packed_summary.json").read_text())["complete"]
+    with (tmp_path / "summary.csv").open(newline="") as stream:
+        results = {result["candidate"]: result for result in csv.DictReader(stream)}
+    assert results["early_w1"]["selected"] == "False" and results["early_w2"]["selected"] == "True"
+
+
 def test_window_q1_switch_uses_current_oracle_and_matched_routes(tmp_path, monkeypatch):
     kvaf = tmp_path / "kvaf"
     cpu = kvaf / "build-cpu/runtime/kvaf_cpu_service"
