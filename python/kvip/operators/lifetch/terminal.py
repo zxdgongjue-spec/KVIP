@@ -6,6 +6,11 @@ import struct
 from kvip.operators.lifetch.terminal_queues import ENTITY_BYTES, TEMPLATE_WORDS, bind_queues
 
 
+# Experimental score scheduling uses the existing terminal Binding reserve.
+_FIXED_SCORE_READY_OFFSET = 56 + 3 * 8
+_SCORE_MATRIX_MODE_OFFSET = 56 + 7 * 8
+
+
 class TerminalLeaseBinding:
     """Own capture-lifetime templates and row-major copies of real KVAF args.
 
@@ -133,3 +138,23 @@ class TerminalLeaseBinding:
         self.workspace = torch.tensor(list(blob), dtype=torch.uint8, device=device)
         self.forward = forward
         return self.workspace
+
+    def enable_score_matrix(self):
+        """Select the experimental Cold layout before graph capture."""
+        shape = self.rotating.runtime_shape
+        layout = self.rotating.library.kvip_lifetch_score_matrix_groups
+        layout.argtypes = [ctypes.POINTER(type(shape))]
+        layout.restype = ctypes.c_uint32
+        groups = layout(ctypes.byref(shape))
+        if not groups:
+            raise ValueError("Unsupported LIFetch score matrix shape")
+        torch, device = self.rotating.torch, self.rotating.device
+        if shape.batch <= 2 and not hasattr(self, "score_matrix_ready"):
+            self.score_matrix_ready = torch.empty((2 * groups, 32), dtype=torch.int32, device=device)
+            pointer = struct.pack("<Q", self.score_matrix_ready.data_ptr())
+            offset = _FIXED_SCORE_READY_OFFSET
+            self.workspace[offset:offset + 8].copy_(torch.tensor(list(pointer), dtype=torch.uint8, device=device))
+        offset = _SCORE_MATRIX_MODE_OFFSET
+        mode = struct.pack("<Q", 1)
+        self.workspace[offset:offset + 8].copy_(torch.tensor(list(mode), dtype=torch.uint8, device=device))
+        return groups

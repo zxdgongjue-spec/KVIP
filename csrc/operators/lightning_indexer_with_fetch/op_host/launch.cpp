@@ -152,16 +152,16 @@ static uint32_t FixedStage(void* stream, const char* begin, const char* end, boo
 
 static uint32_t LaunchSmallPhases(void* bindings, void* terminal, void* stream,
     const rotating::RuntimeShape* shape, uint32_t hotGroups, uint32_t coldGroups,
-    bool fixedScore, bool profile) {
+    bool fixedHot, bool fixedCold, bool profile) {
     uint32_t result = FixedStage(stream, "KVIP_LIFETCH_HOT_BEGIN", "KVIP_LIFETCH_HOT_END", profile, [&] {
-        if (!fixedScore) return aclrtlaunch_v9_li_kernel(hotGroups, stream, bindings);
+        if (!fixedHot) return aclrtlaunch_v9_li_kernel(hotGroups, stream, bindings);
         return aclrtlaunch_v9_li_fixed_hot(hotGroups, stream, bindings, terminal);
     });
     if (!result) result = FixedStage(stream, "KVIP_LIFETCH_THRESHOLD_BEGIN", "KVIP_LIFETCH_THRESHOLD_END", profile, [&] {
         return aclrtlaunch_v9_li_kernel_1(shape->liCores, stream, bindings);
     });
     if (!result) result = FixedStage(stream, "KVIP_LIFETCH_COLD_SERVICE_BEGIN", "KVIP_LIFETCH_COLD_SERVICE_END", profile, [&] {
-        if (!fixedScore) return aclrtlaunch_v9_li_kernel_2(coldGroups, stream, bindings);
+        if (!fixedCold) return aclrtlaunch_v9_li_kernel_2(coldGroups, stream, bindings);
         return aclrtlaunch_v9_li_fixed_cold(coldGroups, stream, bindings, terminal);
     });
     if (!result) result = FixedStage(stream, "KVIP_LIFETCH_TERMINAL_BEGIN", "KVIP_LIFETCH_TERMINAL_END", profile, [&] {
@@ -174,7 +174,7 @@ extern "C" uint32_t kvip_lifetch_native_small_profile_forward(void* bindings, vo
     void* stream, const rotating::RuntimeShape* shape) {
     if (!bindings || !terminal || !stream || !shape || shape->batch > 16 ||
         !kvip_parallel_tail_supported(shape)) return 100000;
-    return LaunchSmallPhases(bindings, terminal, stream, shape, shape->liCores, shape->liCores, false, true);
+    return LaunchSmallPhases(bindings, terminal, stream, shape, shape->liCores, shape->liCores, false, false, true);
 }
 
 // Normal fixed-Q4 keeps the original launch geometry and ABI.
@@ -183,7 +183,7 @@ extern "C" uint32_t kvip_fixed_q4_small_forward(void* bindings, void* terminal,
     if (!bindings || !terminal || !stream || !shape) return 100000;
     const uint32_t groups = fixed_score::LaunchGroups(*shape);
     if (!groups || !kvip_parallel_tail_supported(shape)) return 100000;
-    return LaunchSmallPhases(bindings, terminal, stream, shape, groups, groups, true, false);
+    return LaunchSmallPhases(bindings, terminal, stream, shape, groups, groups, true, true, false);
 }
 
 extern "C" uint32_t kvip_fixed_q4_pressure_forward(void* bindings, void* terminal,
@@ -193,8 +193,22 @@ extern "C" uint32_t kvip_fixed_q4_pressure_forward(void* bindings, void* termina
     const bool smallerCold = shape->batch == 4 && (coldGroups == shape->liCores || coldGroups == 16);
     if (!groups || (coldGroups != groups && !smallerCold) ||
         profile > 1 || !kvip_parallel_tail_supported(shape)) return 100000;
-    return LaunchSmallPhases(bindings, terminal, stream, shape, groups, coldGroups, true, profile != 0);
+    return LaunchSmallPhases(bindings, terminal, stream, shape, groups, coldGroups, true, true, profile != 0);
 }
+
+extern "C" uint32_t kvip_lifetch_score_matrix_groups(const rotating::RuntimeShape* shape) {
+    return shape ? fixed_score::MatrixColdGroups(*shape) : 0;
+}
+
+extern "C" uint32_t kvip_lifetch_score_matrix_forward(void* bindings, void* terminal,
+    void* stream, const rotating::RuntimeShape* shape, uint32_t profile) {
+    const auto coldGroups = kvip_lifetch_score_matrix_groups(shape);
+    if (!bindings || !terminal || !stream || !coldGroups || profile > 1) return 100000;
+    const auto hotGroups = fixed_score::LaunchGroups(*shape);
+    return LaunchSmallPhases(bindings, terminal, stream, shape, hotGroups ? hotGroups : shape->liCores,
+        coldGroups, hotGroups != 0, true, profile != 0);
+}
+
 extern "C" uint32_t kvip_parallel_tail_forward(void* bindings,void* terminal,
     void* stream,const rotating::RuntimeShape* shape) {
     if(!bindings || !terminal || !stream || !kvip_parallel_tail_supported(shape))return 100000;

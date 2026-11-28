@@ -31,7 +31,7 @@ __aicore__ inline bool HasUniformLengths(const rotating::RuntimeShape& shape, GM
 template <SequenceLiPhase Phase>
 __aicore__ inline void RunLi(GM_ADDR bindings
 #if KVIP_FIXED_SCORE_SHARDS
-                             , GM_ADDR ready
+                             , GM_ADDR ready, bool scoreMatrix = false
 #endif
 ) {
     using namespace AscendC; using namespace QLICommon;
@@ -77,8 +77,12 @@ __aicore__ inline void RunLi(GM_ADDR bindings
     op.fixedReady_ = reinterpret_cast<__gm__ uint32_t*>(ready);
     if constexpr (Phase == SequenceLiPhase::Cold) {
         op.fixedDeferCredit_ = splitSequence && fixed_window_q::DeferCredits(P(15), shape);
+        const bool matrixCold = splitSequence && scoreMatrix &&
+            fixed_score::MatrixColdGroups(shape) == GetBlockNum();
         op.fixedScoreReassign_ = splitSequence && GetBlockNum() == 32 && !op.fixedDeferCredit_ &&
-            fixed_window_q::ReassignScores(P(15), shape);
+            (fixed_window_q::ReassignScores(P(15), shape) ||
+                (matrixCold && (shape.batch == 4 || shape.batch == 8)));
+        op.fixedNativeTransfer_ = matrixCold && shape.batch == 16 && !op.fixedDeferCredit_;
     }
     op.vectorService.fixedHelper_ = splitSequence && physical >= shape.liCores;
 #endif

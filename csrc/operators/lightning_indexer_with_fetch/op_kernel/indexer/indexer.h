@@ -97,6 +97,7 @@ public:
     __gm__ uint32_t* fixedReady_ = nullptr;
     bool fixedDeferCredit_ = false;
     bool fixedScoreReassign_ = false;
+    bool fixedNativeTransfer_ = false;
 #endif
     bool sequenceTopKOnly_ = false;
 #if !V9_UBMEM
@@ -170,6 +171,10 @@ protected:
                                            );
     __aicore__ inline bool ScoreRecent(uint32_t& loop, uint32_t qScaleLoop,
                                       uint32_t shard = 0, uint32_t shards = 1, bool reuseRetained = false);
+#if KVIP_FIXED_SCORE_SHARDS
+    __aicore__ inline void ScanTransferredHalf(uint32_t begin, uint32_t end, uint32_t previousEnd,
+        uint32_t half, uint32_t& loop, uint32_t& scaleLoop, bool last, uint32_t epoch, bool newPublisher);
+#endif
     __aicore__ inline void FinishBaseBlock(const QLICommon::RunInfo& runInfo);
 #else
                                            uint32_t& loop, uint32_t& scaleLoop, bool last);
@@ -814,6 +819,38 @@ __aicore__ inline bool QuantLightningIndexerKernel<QLIT>::ScoreRecent(
 #endif
 }
 
+#if KVIP_FIXED_SCORE_SHARDS
+template <typename QLIT>
+__aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanTransferredHalf(
+    uint32_t begin, uint32_t end, uint32_t previousEnd, uint32_t half,
+    uint32_t& loop, uint32_t& scaleLoop, bool last, uint32_t epoch, bool newPublisher)
+{
+    const uint32_t row = tempLoopInfo.bIdx;
+    const uint32_t lane = tmpBlockIdx % 2;
+    if ASCEND_IS_AIV { vectorService.fixedHelper_ = newPublisher; }
+    KVIP_TRACE_RECORD(scan, stageTrace_, traceKernel_, kvip_trace::ScanPhase(), epoch, row);
+    ScanSequenceHalf(begin, end, half, loop, scaleLoop, last);
+    KVIP_TRACE_END(scan);
+    if ASCEND_IS_AIV {
+        KVIP_TRACE_BEGIN(drain, stageTrace_, Cold, LiScoreOutputDrain, epoch, row);
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID5);
+        WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
+        KVIP_TRACE_END(drain);
+        if (newPublisher) {
+            // Wait only after scoring. The preceding publisher writes the
+            // old cursor before entering Service or taking another span.
+            KVIP_TRACE_BEGIN(join, stageTrace_, Cold, ColdPartitionWait, epoch,
+                kvip_trace::PipeDetail(row, lane * 2, half));
+            vectorService.WaitFixedHalf(row, lane, half, previousEnd * S2_BASE_SIZE);
+            KVIP_TRACE_END(join);
+            KVIP_TRACE_BEGIN(publish, stageTrace_, Cold, AivScoreMte3, epoch,
+                kvip_trace::PipeDetail(row, lane * 2, kvip_trace::kNoTile));
+            vectorService.PublishFixedHalf(row, lane, half, end * S2_BASE_SIZE);
+        }
+    }
+}
+#endif
+
 template <typename QLIT>
 template <SequenceLiPhase Phase>
 __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
@@ -951,6 +988,33 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
                 uint32_t end = begin + half;
                 if (end > scanEnd / S2_BASE_SIZE) end = scanEnd / S2_BASE_SIZE;
 #if KVIP_FIXED_SCORE_SHARDS
+                if (fixedNativeTransfer_) {
+                    if (fixed_score::NativeHalfMoves(batch, shard, epoch)) continue;
+                    const uint32_t peer = 1 - shard;
+                    const bool takePeer = fixed_score::NativeHalfMoves(batch, peer, epoch);
+                    const bool returns = fixed_score::NativeHalfMoves(batch, shard, epoch - 1);
+                    const bool last = epoch + 1 == runtimeShape_.rounds ||
+                        (epoch + 2 == runtimeShape_.rounds && fixed_score::NativeHalfMoves(batch, shard, epoch + 1));
+#if KVIP_STAGE_TRACE
+                    traceWindow_ = epoch;
+#endif
+                    // Reuse the row's Q and scales across both spans. Lagging
+                    // W1/W2 Service stays on its original logical owner.
+                    ScanTransferredHalf(begin, end, begin - half, shard,
+                        loop, scaleLoop, last && !takePeer, epoch, returns);
+                    if (takePeer) {
+                        const uint32_t peerBegin = begin - shard * half + peer * half;
+                        const uint32_t peerLimit = peerBegin + half;
+                        const uint32_t peerEnd = peerLimit < scanEnd / S2_BASE_SIZE ? peerLimit : scanEnd / S2_BASE_SIZE;
+                        ScanTransferredHalf(peerBegin, peerEnd, peerBegin - half, peer,
+                            loop, scaleLoop, last, epoch, true);
+                    }
+                    if ASCEND_IS_AIV {
+                        if (serviceEpoch == epoch) vectorService.RotateFetch(epoch, serviceHalf);
+                        vectorService.HelpFixedIntermediateWindowQ(epoch);
+                    }
+                    continue;
+                }
                 const uint32_t firstPart = fixed_window_q::FirstColdPart(fixedScoreReassign_, ownerEpoch, epoch);
                 const uint32_t previousFirst = fixed_window_q::FirstColdPart(fixedScoreReassign_, ownerEpoch, epoch - 1);
                 if (part < firstPart) continue;

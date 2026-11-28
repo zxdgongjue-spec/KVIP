@@ -76,6 +76,19 @@ public:
         // Regenerate it before the first tile of the next contiguous prefix.
         rotationProgressBase_ = UINT32_MAX;
     }
+
+    __aicore__ inline void WaitFixedHalf(uint32_t row, uint32_t lane, uint32_t half, uint32_t end) {
+        auto ctx = reinterpret_cast<__gm__ rotating::Context*>(rotationContext_);
+        const uint32_t offset = (row * SIM_Q + lane * 2) * 32 + half * 16;
+        auto cursor = reinterpret_cast<__gm__ uint32_t*>(ctx->progress) + offset;
+        do {
+            // The old producer's MTE3 has one block per query. Both blocks
+            // must be visible before a new producer can advance this half.
+            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(cursor), 64);
+            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(cursor + 32), 64);
+        } while (*reinterpret_cast<__gm__ volatile uint32_t*>(cursor) < end ||
+            *reinterpret_cast<__gm__ volatile uint32_t*>(cursor + 32) < end);
+    }
 #endif
     __aicore__ inline void PrepareRotationProgress() {
         // Prefix scores have been published; this 4KB output is dead until final TopK.
