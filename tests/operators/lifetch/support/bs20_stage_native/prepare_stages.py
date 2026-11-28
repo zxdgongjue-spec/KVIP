@@ -18,7 +18,9 @@ def slice_(text, start, stop):
     return text.split(start, 1)[1].split(stop, 1)[0]
 
 
-def prepare(base, out):
+def prepare(base, out, batch=20):
+    if batch not in (20, 24, 28, 32):
+        raise ValueError("Unsupported fixed Q4 batch")
     row = (base/'row_kernel.h').read_text()
     pack = (base/'parallel_post.h').read_text()
     pack = replace(pack,'uint64_t head=asc_ldcg(&queue->sq_producer_index);',
@@ -183,6 +185,14 @@ struct RowState {
     (out/'stage_rows.h').write_text(generated)
     # Reuse the fixed-BS20 per-call owner-route guard, with the original rank/order initializer.
     row=replace(row,'#include "terminal_schedule.h"', '#include "near_row.h"\n#include "terminal_schedule.h"')
+    if batch != 20:
+        # This warp rechecks the live identity routing for every device call.
+        near = Path(__file__).with_name('near_row.h')
+        if not near.is_file():
+            near = Path(__file__).resolve().parent.parent / 'bs20_overlap_native' / 'near_row.h'
+        direct = replace(near.read_text(), 'kBatch = 20;', f'kBatch = {batch};')
+        (out/'paired_batch_route.h').write_text(direct)
+        row=replace(row, '#include "near_row.h"', '#include "paired_batch_route.h"')
     (out/'row_kernel.h').write_text(row)
     sched=(base/'terminal_schedule.h').read_text()
     sched=replace(sched,'__gm__ rotating::Context* ctx, uint32_t batch) {','__gm__ rotating::Context* ctx, uint32_t batch, __gm__ pipeline_ab::Args* probe=nullptr) {')
@@ -196,4 +206,4 @@ struct RowState {
 
 
 if __name__=='__main__':
-    prepare(Path(sys.argv[1]),Path(sys.argv[2]))
+    prepare(Path(sys.argv[1]),Path(sys.argv[2]),int(sys.argv[3]) if len(sys.argv)>3 else 20)

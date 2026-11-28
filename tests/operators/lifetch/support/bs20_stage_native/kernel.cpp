@@ -8,10 +8,14 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void Record(__gm__ TerminalRowSch
         uint32_t team,uint32_t q,uint32_t first,uint32_t second,bool staged) {
     if(threadIdx.x==0) {
         asc_atomic_add(s->arrivals+first,1U<<q);
-        if(second<20)asc_atomic_add(s->arrivals+second,1U<<q);
+        if(second<KVIP_STAGE_BATCH)asc_atomic_add(s->arrivals+second,1U<<q);
         if(!q) {
             asc_stcg(s->successor+first,second+1U);
-            asc_stcg(s->reserved+team,1U+first+(second+1U)*32U+uint32_t(staged)*KVIP_STAGE_ORDER*1024U);
+#if KVIP_STAGE_ORDER==2
+            asc_stcg(s->reserved+team,1U+first+(second+1U)*32U+uint32_t(staged)*2048U);
+#else
+            asc_stcg(s->reserved+team,1U+first+(second+1U)*32U+uint32_t(staged)*1024U);
+#endif
         }
         asc_threadfence();
     }
@@ -21,7 +25,7 @@ __aicore__ inline void Dispatch(GM_ADDR binding,uint32_t team,uint32_t q) {
     auto a=reinterpret_cast<__gm__ pipeline_ab::Args*>(r->pipeline);
     auto c=reinterpret_cast<__gm__ rotating::Context*>(a->context);
     auto schedule=reinterpret_cast<__gm__ TerminalRowSchedule*>(r->reserved[1]);
-    constexpr uint32_t batch=20;
+    constexpr uint32_t batch=KVIP_STAGE_BATCH;
     if(!team && !q){
         Simt::VF_CALL<PrepareTerminalTeams>(Simt::Dim3{32,1,1},schedule,c,batch,a);
         SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
@@ -48,14 +52,16 @@ __aicore__ inline void Dispatch(GM_ADDR binding,uint32_t team,uint32_t q) {
 }
 }
 #endif
+#define STAGE_NAME_RAW(bs, mode) v9_parallel_terminal_large_bs##bs##_##mode
+#define STAGE_NAME(bs, mode) STAGE_NAME_RAW(bs, mode)
 #if KVIP_STAGE_ORDER==2
-#define STAGE_ENTRY v9_parallel_terminal_large_bs20_fine_order
+#define ENTRY STAGE_NAME(KVIP_STAGE_BATCH, fine_order)
 #elif KVIP_STAGE_ORDER==1
-#define STAGE_ENTRY v9_parallel_terminal_large_bs20_stage_order
+#define ENTRY STAGE_NAME(KVIP_STAGE_BATCH, stage_order)
 #else
-#define STAGE_ENTRY v9_parallel_terminal_large_bs20_row_order
+#define ENTRY STAGE_NAME(KVIP_STAGE_BATCH, row_order)
 #endif
-extern "C" __global__ __aicore__ void STAGE_ENTRY(GM_ADDR binding){
+extern "C" __global__ __aicore__ void ENTRY(GM_ADDR binding){
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     if ASCEND_IS_AIV { bs20_stages::Dispatch(binding,GetBlockIdx()/4,GetBlockIdx()%4); }

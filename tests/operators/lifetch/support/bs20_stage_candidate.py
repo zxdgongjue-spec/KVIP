@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bind an isolated BS20 tail to the timed graph; LI and transport leases stay resident."""
+"""Bind an isolated fixed-batch Q4 tail to the timed graph; LI and transport leases stay resident."""
 import ctypes
 import fcntl
 import hashlib
@@ -12,10 +12,11 @@ import numpy as np
 
 from terminal_two_row_native.lease_guard import checked_workspace
 
+BATCHES = (20, 24, 28, 32)
 ARMS = {"row_order": 0, "stage_order": 1, "fine_order": 2}
 
 
-def build(timed_repo, normal, sdk_build, soc, arm):
+def build(timed_repo, normal, sdk_build, soc, arm, batch=20):
     from kvip.runtime.build import build_failure, kvaf_build_paths
 
     cann, headers = kvaf_build_paths(sdk_build)
@@ -27,7 +28,7 @@ def build(timed_repo, normal, sdk_build, soc, arm):
     sources += [support / "bs20_overlap_native" / n for n in ("near_row.h","ahead.h")]
     sources += [support / "terminal_two_row_native" / n for n in ("resume.h","device.h","binding_guard.h")]
     key = hashlib.sha256()
-    for item in (str(normal), str(cann), str(headers), str(soc), arm):
+    for item in (str(normal), str(cann), str(headers), str(soc), arm, str(batch)):
         key.update(item.encode() + b"\0")
     for source in (*sources, *sorted(p for p in op.rglob("*") if p.is_file())):
         key.update(source.relative_to(op if source.is_relative_to(op) else support).as_posix().encode() + b"\0")
@@ -47,35 +48,36 @@ def build(timed_repo, normal, sdk_build, soc, arm):
                 for cmd in (
                     ["cmake", "-S", ".", "-B", "build", f"-DOP={op}", f"-DSOC_VERSION={soc}",
                      f"-DASCEND_CANN_PACKAGE_PATH={cann}", f"-DKVAF_INCLUDE={headers}",
-                     f"-DKVIP_STAGE_ORDER={ARMS[arm]}"],
+                     f"-DKVIP_STAGE_ORDER={ARMS[arm]}", f"-DKVIP_STAGE_BATCH={batch}"],
                     ["cmake", "--build", "build", "--target", "bs20_stages", "--parallel", "2"],
                 ):
                     status = subprocess.run(cmd, cwd=stage, stdout=output, stderr=subprocess.STDOUT)
                     if status.returncode:
                         output.flush()
-                        raise build_failure(log, "BS20 paired stages", status.returncode)
+                        raise build_failure(log, f"BS{batch} paired stages", status.returncode)
                 (stage / "build" / lib.name).replace(lib)
     return ctypes.CDLL(str(lib)), identity
 
 
-def expected_table(values):
+def expected_table(values, batch=20):
     counts = np.asarray(values)
-    if counts.shape != (20,4) or counts.dtype.kind not in "iu" or np.any(counts<0) or np.any(counts>2048):
-        raise ValueError("Expected twenty rows with four valid final GET counts")
-    table = np.zeros((20,4,4),dtype=np.int32)
+    if batch not in BATCHES or counts.shape != (batch,4) or counts.dtype.kind not in "iu" or np.any(counts<0) or np.any(counts>2048):
+        raise ValueError(f"Expected {batch} rows with four valid final GET counts")
+    table = np.zeros((batch,4,4),dtype=np.int32)
     table[:,:,0] = counts
     table[:,1:,1] = np.cumsum(counts[:,:3],axis=1)
     return table
 
 
 def attach(states,timed_repo,arm,final_counts=None):
-    if arm not in ARMS or not states or any(s.batch!=20 or s.large_window_launch.window_policy!="four-ranks"
+    batch=states[0].batch if states else 0
+    if arm not in ARMS or batch not in BATCHES or any(s.batch!=batch or s.large_window_launch.window_policy!="four-ranks"
                          or s.large_window_launch.trace_only for s in states):
-        raise ValueError("Expected BS20 Q4 four-window candidate or matched-pair control")
+        raise ValueError("Expected fixed large-batch Q4 four-window candidate or matched-pair control")
     if final_counts is not None and len(final_counts)!=len(states):
         raise ValueError("Missing per-state guarded GET counts")
     _, normal, sdk, soc, _ = states[0].large_window_build_args
-    lib, identity = build(timed_repo,normal,sdk,soc,arm)
+    lib, identity = build(timed_repo,normal,sdk,soc,arm,batch)
     tail = ctypes.cast(lib.kvip_bs20_tail,ctypes.c_void_p)
     for idx,state in enumerate(states):
         torch=state.torch
@@ -83,11 +85,11 @@ def attach(states,timed_repo,arm,final_counts=None):
         prior=getattr(state,"_bs20_stage_guard",None)
         if target.numel()!=16 or int(target[15].item())!=(prior.data_ptr() if prior is not None else 0):
             raise ValueError("Terminal binding reserved[8] is occupied")
-        checked_workspace(state.forward,batch=20,validate_only=True)
+        checked_workspace(state.forward,batch=batch,validate_only=True)
         if final_counts is None:
             guard=None
         else:
-            guard=torch.tensor(expected_table(final_counts[idx]),device=state.device)
+            guard=torch.tensor(expected_table(final_counts[idx],batch),device=state.device)
         target[15] = guard.data_ptr() if guard is not None else 0
         state._bs20_stage_guard = guard
         keep=getattr(state,"_bs20_stage_libraries",None)
@@ -97,33 +99,33 @@ def attach(states,timed_repo,arm,final_counts=None):
         hot=ctypes.cast(state.rotating.library.aclrtlaunch_v9_li_large_hot,ctypes.c_void_p)
         launch=state.large_window_launch
         state.forward.terminal_function=lambda a,b,s,shape,launch=launch,hot=hot:launch(a,b,s,shape,hot,tail)
-    return "v9_parallel_terminal_large_bs20_"+arm,identity
+    return f"v9_parallel_terminal_large_bs{batch}_{arm}",identity
 
 
-def decode_schedule(raw,arm):
-    if arm not in ARMS or len(raw)!=128:
+def decode_schedule(raw,arm,batch=20):
+    if arm not in ARMS or batch not in BATCHES or len(raw)!=128:
         raise ValueError("Unknown paired terminal schedule")
     meta,order,done,successor=(raw[i:i+32] for i in range(0,128,32))
-    if meta[0]!=0 or meta[2]!=16 or meta[19]!=1 or sorted(order[:20])!=list(range(20)):
+    if meta[0]!=0 or meta[2]!=16 or meta[19]!=1 or sorted(order[:batch])!=list(range(batch)):
         raise ValueError("Unretired team, non-direct route, or invalid row permutation")
-    if done[:20]!=[15]*20 or any(done[20:]):
+    if done[:batch]!=[15]*batch or any(done[batch:]):
         raise ValueError("Missing a member of a completed four-Q team")
     pairs=[]; singles=[]
     for team in range(16):
         first=order[team]
-        child=order[31-team] if team>=12 else 20
-        staged=team>=12 and ARMS[arm]
+        child=order[31-team] if team>=32-batch else batch
+        staged=team>=32-batch and ARMS[arm]
         if successor[first]!=child+1 or meta[3+team]!=1+first+32*(child+1)+1024*int(staged):
             raise ValueError(f"Team {team} took the wrong row or stage path")
-        if child<20:
+        if child<batch:
             if successor[child]!=0:
                 raise ValueError("Second request was also a first request")
             pairs.append([first,child])
         else:
             singles.append(first)
     return dict(pairs=pairs,singles=singles,retired_queries=sum(x.bit_count() for x in done),
-                staged_pairs=4*bool(ARMS[arm]),direct_owners_and_public_outputs=True)
+                staged_pairs=(batch-16)*bool(ARMS[arm]),direct_owners_and_public_outputs=True)
 
 
 def read_schedule(state,arm):
-    return decode_schedule(state.forward.terminal.row_schedule.cpu().reshape(-1).tolist(),arm)
+    return decode_schedule(state.forward.terminal.row_schedule.cpu().reshape(-1).tolist(),arm,state.batch)

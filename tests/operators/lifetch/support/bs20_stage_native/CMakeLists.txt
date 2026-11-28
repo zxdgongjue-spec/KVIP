@@ -1,9 +1,13 @@
 cmake_minimum_required(VERSION 3.16)
 project(kvip_bs20_stages LANGUAGES CXX C)
 set(CMAKE_BUILD_TYPE Release)
+set(KVIP_STAGE_BATCH 20 CACHE STRING "Captured fixed Q4 batch")
+if(NOT KVIP_STAGE_BATCH MATCHES "^(20|24|28|32)$")
+    message(FATAL_ERROR "Expected BS20, BS24, BS28 or BS32")
+endif()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/prepare_stages.py
-    ${OP}/op_kernel/terminal ${CMAKE_CURRENT_BINARY_DIR} RESULT_VARIABLE overlay_result)
+    ${OP}/op_kernel/terminal ${CMAKE_CURRENT_BINARY_DIR} ${KVIP_STAGE_BATCH} RESULT_VARIABLE overlay_result)
 if(overlay_result)
     message(FATAL_ERROR "Pinned row preparation does not match")
 endif()
@@ -15,10 +19,10 @@ ascendc_include_directories(staged_kernel PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${
   ${OP}/include ${OP}/op_kernel ${OP}/op_kernel/indexer ${KVAF_INCLUDE}
   ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/asc/include)
 ascendc_compile_options(staged_kernel PRIVATE -DKVIP_PARALLEL_TERMINAL=1
-  -DKVIP_STAGE_ORDER=${KVIP_STAGE_ORDER}
+  -DKVIP_STAGE_ORDER=${KVIP_STAGE_ORDER} -DKVIP_STAGE_BATCH=${KVIP_STAGE_BATCH}
   -O2 -g --cce-auto-sync=off -mllvm -user-reserved-ub-size=223232
   -DV9_USER_UB_BYTES=223232 -DV9_BATCH_POST=2 -DSIM_Q=4 -DSIM_CAPTURE_HITS=1
   -DV9_SIMULATION=0 -DKVIP_STREAMING_LI=1 -DKVIP_OUTPUT_WORKER=1 -DROTATION_PUBLISH_TILES=1)
 add_library(bs20_stages SHARED bridge.cpp)
-target_compile_definitions(bs20_stages PRIVATE KVIP_STAGE_ORDER=${KVIP_STAGE_ORDER})
+target_compile_definitions(bs20_stages PRIVATE KVIP_STAGE_ORDER=${KVIP_STAGE_ORDER} KVIP_STAGE_BATCH=${KVIP_STAGE_BATCH})
 target_link_libraries(bs20_stages PRIVATE staged_kernel host_intf_pub ascendcl)

@@ -15,7 +15,7 @@ def check_lease(entities,args,required_rows,status_bytes,batch=32):
     count=batch*5
     if status_bytes < 64 or required_rows<1:
         raise ValueError("Missing queue or row bounds")
-    if batch not in (20,32) or len(entities)!=count*192 or len(args)!=count*112:
+    if batch not in (20,24,28,32) or len(entities)!=count*192 or len(args)!=count*112:
         raise ValueError(f"Expected a BS{batch} lease with {count} live views")
     extents=[]; common=None; sources=set()
     for i in range(count):
@@ -52,7 +52,8 @@ def checked_workspace(fwd, counter_mhz=None, *, batch=32, validate_only=False):
     """Call once outside graph capture. Workspace and lease must live through graph completion."""
     rot=fwd.rotating;term=fwd.terminal;torch=rot.torch
     count=batch*5
-    if (batch not in (20,32) or fwd.batch!=batch or term is None or term.rotating is not rot or
+    permitted = (20,24,28,32) if validate_only else (20,32)
+    if (batch not in permitted or fwd.batch!=batch or term is None or term.rotating is not rot or
         rot.runtime_shape.finalWorkers!=4 or len(term.queue_views)!=batch*4):
         raise ValueError(f"Expected fixed BS{batch} Q4 direct lease")
     stream=rot.owner.lease.check_stream();stream.synchronize()
