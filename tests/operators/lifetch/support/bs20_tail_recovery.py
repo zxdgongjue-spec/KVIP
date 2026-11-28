@@ -73,7 +73,7 @@ def scheduling_receipt(schedule, final_counts):
     return dict(direct_layout=direct, early_successors=successors, multi_prefix_queries=int(eligible))
 
 
-def measure_candidate(ex, torch, states, sequence, config, directory, args, oracle, control, scope, proof, *, stage_arm=None):
+def measure_candidate(ex, torch, states, sequence, config, directory, args, oracle, control, scope, proof, *, stage_arm=None, index_workers=None):
     from fixed_q4_packed_worker import FrozenPackedRound
 
     if len(states) != 10 or len(sequence.rounds) != 1 or config.warmup != 4 or config.mode != "bench":
@@ -81,10 +81,14 @@ def measure_candidate(ex, torch, states, sequence, config, directory, args, orac
     if stage_arm:
         from bs20_stage_candidate import attach as attach_stage, read_schedule
         final_counts = [t["row_query_final"] for t in control["traffic"]] if scope == "guarded" else None
-        symbol, fingerprint = attach_stage(states, args.timed, stage_arm, final_counts=final_counts)
+        options = {"index_workers": index_workers} if index_workers else {}
+        symbol, fingerprint = attach_stage(states, args.timed, stage_arm, final_counts=final_counts, **options)
     else:
         symbol, fingerprint = attach(states, args.timed)
     frozen = FrozenPackedRound(states, sequence.inputs, oracle, True, roster_dir=args.output)
+    if stage_arm and scope == "guarded":
+        from bs20_stage_diagnostic import collect_at_validation_end
+        collect_at_validation_end(torch, states, frozen, stage_arm, index_workers, read_schedule, proof)
     cold = control["measured_cold_symbol"]
 
     def profile(*pargs, **kwargs):
@@ -107,10 +111,11 @@ def measure_candidate(ex, torch, states, sequence, config, directory, args, orac
         for state in states:
             check_natural_index(state, sequence.inputs)
     if stage_arm:
-        from bs20_stage_compare import guarded_calls
-        proof.update(stage_arm=stage_arm, scheduling=[read_schedule(s,stage_arm) for s in states])
-        if scope == "guarded":
-            proof["stage_calls"] = guarded_calls(states, frozen.traffic, frozen.roster_checks, proof["scheduling"], stage_arm)
+        proof.update(stage_arm=stage_arm, index_workers=index_workers)
+        if scope == "natural":
+            proof["scheduling"] = [read_schedule(s,stage_arm) for s in states]
+        elif len(proof.get("stage_calls",[])) != 10:
+            raise ValueError("Missing confirmed guarded stage clocks")
     else:
         proof["scheduling"] = [
             scheduling_receipt(state.forward.terminal.row_schedule.cpu().numpy(), traffic["row_query_final"])
@@ -133,12 +138,15 @@ def read_result(path):
     if os.environ.get("BS20_TAIL_STAGES") == "1":
         expected_arm = "fine_order" if os.environ.get("BS20_TAIL_FINE") == "1" else "stage_order"
     if (rec["correctness"] != "PASS" or rec["controller"] != os.environ["BS20_TAIL_CONTROLLER_REV"]
-            or rec.get("stage_arm") != expected_arm):
+            or rec.get("stage_arm") != expected_arm
+            or bool(rec.get("index_pair")) != (os.environ.get("BS20_TAIL_INDEX") == "1")):
         raise ValueError(f"Incomplete or stale candidate: {path}")
     return rec
 
 
 def promotion(result):
+    if result.get('index_pair'):
+        return None
     control = result["natural_control"]
     arm = result.get("stage_arm")
     comparisons = {"stage_order": ("stage_over_row",), "fine_order": ("fine_over_stage","fine_over_row")}
@@ -176,6 +184,8 @@ def publish(root, target):
     for g in (4,7):
         guarded = read_result(root/f"g{g}/rolling/candidate.json")
         records.append(guarded)
+        if guarded.get("index_pair"):
+            continue
         ref = promotion(guarded)
         if not ref:
             print(f"G{g} natural skipped: guarded graph/tail did not both improve, or no matched natural archive")

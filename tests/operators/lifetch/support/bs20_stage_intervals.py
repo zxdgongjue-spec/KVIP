@@ -55,7 +55,7 @@ def joint_dedup(stamps, rows, origin, mhz):
                 shared_VF_union_us={k:union_ticks(v)/mhz for k,v in vector_intervals.items()})
 
 
-def inspect_pair(stamps, counts, rows, origin, mhz, *, require_team_order, row_totals=None):
+def inspect_pair(stamps, counts, rows, origin, mhz, *, require_team_order, row_totals=None, index_workers=2):
     """Times are scalar observations on the original four per-Q workers."""
     ticks = {}
     prior_q = [int(origin)] * 4
@@ -86,7 +86,7 @@ def inspect_pair(stamps, counts, rows, origin, mhz, *, require_team_order, row_t
                     raise ValueError(f"Q{q+1} did not process the two {name} operations in assigned order")
         if name == "index" and row_totals is not None:
             active = [[i for i,v in enumerate(row) if v is not None] for row in by_row]
-            expected = [[0,1,2,3],[0,1,2,3]] if max(row_totals)>2048 else [[0,1],[2,3]]
+            expected = [[0,1,2,3],[0,1,2,3]] if index_workers==4 or max(row_totals)>2048 else [[0,1],[2,3]]
             if active != expected:
                 raise ValueError(f"Unexpected Index worker sets {active} for row totals {row_totals}")
         points = [interval for row in by_row for interval in row if interval is not None]

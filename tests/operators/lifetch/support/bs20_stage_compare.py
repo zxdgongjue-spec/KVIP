@@ -84,7 +84,7 @@ def query_marks(stamps, count, origin, mhz, *, fine=False):
     return marks
 
 
-def guarded_calls(states, traffic, receipts, schedules, arm):
+def guarded_calls(states, traffic, receipts, schedules, arm, *, index_workers=None):
     calls = []
     mhz = states[0].forward.calibrate_counter_mhz()
     if mhz is None or not np.isfinite(mhz) or mhz <= 0:
@@ -114,7 +114,11 @@ def guarded_calls(states, traffic, receipts, schedules, arm):
             if arm == "fine_order":
                 pair_clocks[-1]["phase_order"] = inspect_pair(
                     ts, counts, (a,b), int(t0), mhz, require_team_order=True,
-                    row_totals=[int(changes[a]),int(changes[b])])
+                    row_totals=[int(changes[a]),int(changes[b])], index_workers=index_workers or 2)
+                if index_workers:
+                    from bs20_stage_diagnostic import index_envelope
+                    pair_clocks[-1]["index_envelope"] = index_envelope(
+                        state._bs20_index_probe.cpu().numpy(), (a,b), ts, mhz, index_workers)
         last = int(ts[:,:,10].max())
         last_rows = np.flatnonzero(ts[:,:,10].max(axis=1) == last).tolist()
         ordered = rec["ordered"]
@@ -178,12 +182,59 @@ def paired_result(row, stage):
                     for k,v in delta.items()})
 
 
+def compare_index(four, two):
+    if (four["index_workers"], two["index_workers"]) != (4,2) or any(
+        four[k]!=two[k] for k in ("symbol","tail_build_fingerprint","li_build_fingerprint","graph_protocol")):
+        raise ValueError("Expected one common tail/LI binary and graph, with only Index workers changed")
+    if (four["stage_arm"],two["stage_arm"]) != ("fine_order","fine_order"):
+        raise ValueError("The two requests must use the same strict phases for both Index settings")
+    for arm in (four,two):
+        if len(arm["stage_calls"])!=10 or arm["stage_evidence"]["additional_untimed_submissions"]!=1:
+            raise ValueError("Missing independent same-graph Index clocks")
+    deltas, end_deltas, fallback = [], [], 0
+    for a,b in zip(four["stage_calls"],two["stage_calls"],strict=True):
+        for key in ("phase","owners","pairs","singles","window","final","bound_private_GETs"):
+            if a[key]!=b[key]:
+                raise ValueError(f"Changing Index workers changed {key}")
+        end_deltas.append(a["tail_last_exit_us"]-b["tail_last_exit_us"])
+        if len(a["pair_clocks"]) != 4 or len(b["pair_clocks"]) != 4:
+            raise ValueError("Missing measured Index team")
+        for x,y in zip(a["pair_clocks"],b["pair_clocks"],strict=True):
+            if (x["first"],x["second"])!=(y["first"],y["second"]):
+                raise ValueError("Index clocks belong to different request pairs")
+            for stage in ("topk", "dedup_wqe", "first_post"):
+                if x["phase_order"]["phase_summary"][stage]["work_qs"] != y["phase_order"]["phase_summary"][stage]["work_qs"]:
+                    raise ValueError("Changing Index workers changed an earlier stage's active Qs")
+            if x["phase_order"]["dedup_execution"]["paired_vector"] != y["phase_order"]["dedup_execution"]["paired_vector"]:
+                raise ValueError("Changing Index scheduling changed the packing path")
+            fallback += y["phase_order"]["phase_summary"]["index"]["work_qs"] == [[0,1,2,3],[0,1,2,3]]
+            deltas.append(x["index_envelope"]["team_join_span_us"] - y["index_envelope"]["team_join_span_us"])
+    return dict(saved_mean_us={k:four["mean_us"][k]-two["mean_us"][k] for k in ("graph","LI","tail")},
+                saved_P50_us={k:four["p50_us"][k]-two["p50_us"][k] for k in ("LI","tail")},
+                team_join_span_saved_us=dict(mean=mean(deltas),P50=median(deltas),n=len(deltas)),
+                all_rows_last_exit_saved_us=dict(mean=mean(end_deltas),P50=median(end_deltas),n=len(end_deltas)),
+                same_address_queue_route_calls=10, two_worker_fallback_pairs=fallback)
+
+
 def measure(run, ex, torch, states, sequence, config, directory, args, oracle, control, scope, proof):
     fine = os.environ.get("BS20_TAIL_FINE") == "1"
     target = "fine_order" if fine else "stage_order"
     if scope == "natural":
         return run(ex,torch,states,sequence,config,directory,args,oracle,control,scope,proof,stage_arm=target)
     site = os.environ["BS20_TAIL_SITE"]
+    if os.environ.get("BS20_TAIL_INDEX") == "1":
+        if not fine or scope!="guarded":
+            raise ValueError("Index comparison requires the strict paired guarded graph")
+        order = (4,2) if (site=="B20")== (args.group==4) else (2,4)
+        records, results = {}, {}
+        for workers in order:
+            records[workers]={}
+            results[workers]=run(ex,torch,states,sequence,config,Path(directory)/f"index-{workers}",
+                                 args,oracle,control,scope,records[workers],
+                                 stage_arm="fine_order",index_workers=workers)
+        comparison=compare_index(records[4], records[2])
+        proof.update(records[2], matched_four_workers=records[4], index_pair=comparison, index_order=order)
+        return results[2]
     if fine:
         orders = {("B20",4): ("row_order","stage_order","fine_order"),
                   ("B20",7): ("fine_order","row_order","stage_order"),
@@ -230,6 +281,22 @@ def fine_cq_stats(calls):
 
 def describe_stages(result):
     if result["scope"] != "guarded":
+        return
+    if "index_pair" in result:
+        tag=f"G{result['group']} BS20"
+        comp=result["index_pair"]
+        for workers, rec in ((4,result["matched_four_workers"]),(2,result)):
+            means=rec["mean_us"]
+            print(f"{tag} workers_per_request={workers} graph/LI/tail_mean_us=" +
+                  "/".join(f"{means[k]:.2f}" for k in ("graph","LI","tail")))
+        print(f"{tag} Index_4_to_2 saved_graph/LI/tail_mean_us=" +
+              "/".join(f"{comp['saved_mean_us'][k]:+.2f}" for k in ("graph","LI","tail")))
+        span=comp["team_join_span_saved_us"]
+        whole=comp["all_rows_last_exit_saved_us"]
+        print(f"{tag} untimed_same_graph matched_GET_addresses_queues_routes=10/10 "
+              f"Index_including_join_saved_mean/P50_us={span['mean']:+.2f}/{span['P50']:+.2f} groups={span['n']} "
+              f"all_rows_last_exit_saved_mean/P50_us={whole['mean']:+.2f}/{whole['P50']:+.2f} "
+              f"capacity_fallback_pairs={comp['two_worker_fallback_pairs']}/40")
         return
     row = result["matched_row"]
     comp = result["stage_over_row"]

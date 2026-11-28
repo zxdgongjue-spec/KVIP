@@ -13,6 +13,7 @@ bs20_tail_pair_collect() {
     local -a phases=(fixed rolling)
     if [[ ${BS20_TAIL_RECOVERY:-0} == 1 ]]; then
         phases=(guarded natural)
+        if [[ ${BS20_TAIL_INDEX:-0} == 1 ]]; then phases=(guarded); fi
         artifact=candidate.json
     fi
     for group in 4 7; do
