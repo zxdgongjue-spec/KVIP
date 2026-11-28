@@ -2,6 +2,7 @@
 """Launch one isolated four-rank arm and retain its device transcript."""
 from pathlib import Path
 import subprocess
+import sys
 
 
 HERE = Path(__file__).resolve().parents[1]
@@ -12,7 +13,8 @@ def run_four_ranks(env, label):
     print(f"\nBEGIN {label}", flush=True)
     roots = []
     with subprocess.Popen(["bash", str(HERE/"large_batch_npu4.sh"), "--four-ranks-candidate-only"],
-                          env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
+                          env=dict(env, PEER_REPLAY_PYTHON=sys.executable),
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
         for line in proc.stdout:
             print(line, end="", flush=True)
             if line.startswith("RESULT_ROOT="):

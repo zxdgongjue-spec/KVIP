@@ -8,7 +8,7 @@ from tempfile import mkdtemp
 
 from support.four_rank_launch import DEFAULT_WORK, HERE, run_four_ranks
 from support.large_batch_placement import field, placement, same_card
-from support.packed_hbm import admit, allowed_cards
+from support.packed_hbm import CARDS, admit, allowed_cards
 from support.reporting import atomic_json
 
 
@@ -90,7 +90,7 @@ def paired(fixed, stream, card, guarded):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--cards", choices=("4", "3"), nargs="+", help="ordered, permitted physical cards")
+    p.add_argument("--cards", choices=CARDS, nargs="+", help="ordered, permitted physical cards")
     p.add_argument("--wait-seconds", type=int, default=600)
     p.add_argument("--guarded", action="store_true", help="also time two checked fixed-order controls, reported separately")
     p.add_argument("--plan", action="store_true", help="show the run protocol without accessing a device")

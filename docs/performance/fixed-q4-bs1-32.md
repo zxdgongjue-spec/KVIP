@@ -42,29 +42,34 @@ G2、BS8 的一个半窗有 150 个冷区块，两个算分组各扫 75 块。�
 
 ## B20/B24：只轮换 BS20 冷窗服务
 
-该实验不改变默认算子。A 将实验分支发布到 C（GitCode `CacheOS/KVIP`）；B20 或 B24 从 C 拉取，不用从 A 传包。在 B 上进入 `vllm-cs` 容器后，确认物理 NPU4 可用于本次实验，执行：
+该实验不改变默认算子。**在 B20 或 B24 已经进入的 `vllm-cs` 容器内**运行下面这段；两种实验共用 `test/lifetch-npu0-replay`。`bs=20` 比较三种轮班；改为 `bs=32` 则比较原四窗、就地候选及两组有序 GET 对照。
 
 ```bash
 bash <<'B'
 set -euo pipefail
-run=$(mktemp -d "$HOME/bs20-roster.XXXXXX")
+bs=20
+run=$(mktemp -d "$HOME/bs${bs}-npu0.XXXXXX")
 echo "RUN_LOG=$run/run.log"
-git clone -q --depth 1 -b test/lifetch-bs20-cold-roster \
-    https://gitcode.com/CacheOS/KVIP.git "$run/KVIP"
-cd "$run/KVIP"
-git rev-parse HEAD | tee "$run/revision.txt"
-export PEER_PHYSICAL_NPU=4 ASCEND_RT_VISIBLE_DEVICES=4
-unset KVAF_CPU_UB_DEVICE
-/usr/local/python3.12.13/bin/python3 -B tests/operators/lifetch/bs20_cold_roster.py 2>&1 | tee "$run/run.log"
-report=$(sed -n 's/^COMPARISON=//p' "$run/run.log")
-test -s "$report"
-printf 'docker cp "vllm-cs:%s" ./bs20-comparison.json\n' "$report"
+exec > >(tee "$run/run.log") 2>&1
+cd "$run"
+git init -q
+git remote add origin https://gitcode.com/CacheOS/KVIP.git
+tools=45a5521b722788907ef1856e454cd593898bb33c
+for delay in 0 2 5; do
+    sleep "$delay"
+    git -c http.version=HTTP/1.1 -c http.maxRequests=1 fetch --no-tags --depth=1 origin \
+        refs/heads/test/lifetch-npu0-replay:refs/heads/run "$tools:refs/heads/host-tools" && break
+    [[ $delay != 5 ]] || exit 1
+done
+git checkout -q --detach refs/heads/run
+echo "SOURCE_READY=$(git rev-parse HEAD)"
+bash tests/operators/lifetch/run_npu0.sh "$bs"
 B
 ```
 
-最后一行是可在 **B 宿主机**执行的取回命令。把 JSON 手动带回 A 即可，不必上传 C；如果中途失败，保留 `RUN_LOG` 和末尾的 `FAILED` 信息。
+成功只认 `COMPARISON=` 打印的 JSON 路径；中途失败保留本次 `RUN_LOG` 和（若有）`WORKER_FAILED` 的 `worker_log`。手动带回 A，无需上传到 C。
 
-单卡命令可把两个 `4` 都换为获准使用的 `3`。若两张卡都分配给本实验，设置 `ASCEND_RT_VISIBLE_DEVICES=4,3`、取消 `PEER_PHYSICAL_NPU`，并给入口加 `--cards 4 3 --wait-seconds 600`。启动前按许可顺序查实际空闲 HBM，选中后固定在该卡；每格取得回放锁后再次检查。24 GiB 是 BS20 十独立状态的保守准入预算，不是实测峰值或显存预留。超时打印 `HBM_NOT_READY` 并退出，不杀进程、不重置设备、不减少调用数。准备阶段把 Index 直接写入预分配的目标；只用于计时外恢复的备份留在 CPU，图内可写状态和私有 CQ 仍独立。
+这条入口只用物理 **NPU0**。先加载容器 CANN、选择能导入 `torch`、`torch_npu`、`numpy`、`acl` 的 Python ≥3.12（也可预先 `export PEER_REPLAY_PYTHON=/绝对路径/bin/python`）。该解释器贯穿准入、数据准备、编译和 worker，不要求宿主机有 Python，不创建或更改服务 venv。启动和每格回放前通过 ACL 检查可见索引 0→容器逻辑 ID→宿主物理 ID；不匹配直接退出。BS20/32 分别需要 **24/32 GiB** 空闲 HBM，这是准入预算，不是预留或峰值。每次最多等 600 秒；不会降为单调用、转去 NPU3/4 或重置设备。其他卡原有的历史对照不能当成 NPU0 的基线。
 
 默认在本机 G2/G7 依次运行固定主组、原帮手错峰接班、全芯加权接班。首窗、冷页分工、每 Q 排名 `1024/1568/1792/2048`、每行每窗 256 额度、原行队列、当班组偶核发单均不变。全芯权重仅来自 G4/G10/G17；`support/bs20_roster.py` 可从原始 `rank-evidence.tar.gz` 重建 `bs20_window_slots.json`。加 `--plan` 只看排班；`--phase 0..31` 设置图内十个独立状态的起始相位，预热和图重放均复用这些相位，不会自动推进。
 
@@ -80,15 +85,7 @@ BS32 每行仍是两颗 AIV，各算两个 Q，偶核合并去重并 Post。64 �
 - 快路按原物理位置顺序应用上一窗严格截止分，与完整旧 Top2048 用原算法合并。没有新入选分数也照常用新排名线和覆盖位图从旧赢家提名。不交换 Q 核、不跳过首窗 GET、不将诊断写入自然计时镜像。
 - 每臂五组（G10/G4/G17/G7/G2），同机同卡、同输入、同 CPU NUMA/UB 适配器。一图十独立可写状态，预热四次，正式一次图事件，再作独立打点。准入检查须有 32 GiB 空闲 HBM；这是预算，不是预留或峰值。
 
-在 B 的 `vllm-cs` 容器中，从本分支的干净检出执行：
-
-```bash
-export PEER_PHYSICAL_NPU=4 ASCEND_RT_VISIBLE_DEVICES=4  # 仅在 4 获准时
-unset KVAF_CPU_UB_DEVICE
-/usr/local/python3.12.13/bin/python3 -u -B tests/operators/lifetch/bs32_stream_rank.py --wait-seconds 600
-```
-
-可先加 `--plan`，不访问设备。获准使用两卡时，像 BS20 一样显式给出许可列表，起跑后不得换卡。打印 `COMPARISON=` 才算完成；在 B 宿主机用 `docker cp "vllm-cs:打印出的绝对路径" ./bs32-comparison.json` 取回，结果不用上传仓库。
+使用上方同一段容器命令，将 `bs=20` 改为 `bs=32` 即可。只看计划，可用 `python3 -B tests/operators/lifetch/bs32_stream_rank.py --plan --cards 0`，不访问设备。NPU0 入口已包括下面的 `--guarded` 对照。
 
 要检验**固定原逐笔 GET/目的槽**的计算开销，加 `--guarded`。它先跑上面的自然两臂、保留原版逐行逐窗日志，再跑相同两种实现的受控图。两边先照常产生候选并去重，仅在成员经过设备核验后才按记录顺序发单；核验失败不强发不同成员。十个状态都直接检查实际的源、目的槽、逐 Q 尾单和守卫状态。`guarded_cells` 单独报告这些带检查的时间，不拿它减自然图时间。不对自然的原子分配次序做假设。
 

@@ -79,15 +79,17 @@ if [[ -n $bs32_li ]]; then
     fi
 fi
 peer_physical_npu=4
+paired_arm=${BS20_ROSTER_ARM:-}${BS32_STREAM_ARM:-}
 if (( fixed )); then
     peer_physical_npu=${PEER_PHYSICAL_NPU:-${ASCEND_RT_VISIBLE_DEVICES:-4}}
-    if [[ $peer_physical_npu != 3 && $peer_physical_npu != 4 ]] ||
+    if [[ $peer_physical_npu != 3 && $peer_physical_npu != 4 &&
+          ! ( $peer_physical_npu == 0 && $standalone == 1 && -n $paired_arm ) ]] ||
         [[ -n ${ASCEND_RT_VISIBLE_DEVICES:-} && $ASCEND_RT_VISIBLE_DEVICES != "$peer_physical_npu" ]]; then
-        echo "Select one matching physical card (3 or 4) for PEER_PHYSICAL_NPU and ASCEND_RT_VISIBLE_DEVICES" >&2
+        echo "Select one matching physical card: 3 or 4, or 0 for the standalone BS20/BS32 paired experiments" >&2
         exit 2
     fi
-elif [[ ${PEER_PHYSICAL_NPU:-4} == 3 || ${ASCEND_RT_VISIBLE_DEVICES:-4} == 3 ]]; then
-    echo "Use --fixed-q4 to run the matrix on physical NPU3" >&2
+elif [[ ${PEER_PHYSICAL_NPU:-4} != 4 || ${ASCEND_RT_VISIBLE_DEVICES:-4} != 4 ]]; then
+    echo "This entry requires physical NPU4; refusing to change the requested device" >&2
     exit 2
 fi
 export PEER_PHYSICAL_NPU="$peer_physical_npu" ASCEND_RT_VISIBLE_DEVICES="$peer_physical_npu"
@@ -190,7 +192,7 @@ exec 3>&1
 exec >>"$log" 2>&1
 trap 'rc=$?; if ((rc)); then tail -25 "$log" >&3; printf "FAILED rc=%s LOG=%s\n" "$rc" "$log" >&3; fi' EXIT
 export PEER_LOCAL_ONLY=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-export PATH="/usr/local/python3.12.13/bin:$PATH"
+if [[ -z $paired_arm ]]; then export PATH="/usr/local/python3.12.13/bin:$PATH"; fi
 unset PEER_RANKED_INPUT PEER_RANKED_HASH_FILE
 if [[ -r /usr/local/Ascend/ascend-toolkit/set_env.sh ]]; then
     source /usr/local/Ascend/ascend-toolkit/set_env.sh
@@ -201,6 +203,7 @@ if [[ -r /usr/local/Ascend/nnal/atb/set_env.sh ]]; then source /usr/local/Ascend
 set -u
 support_rev=e34e8e0411d6f3decb3fd6aabff877e3a419b4f9
 sdk="$sources/unified-sdk-813f1750-d6cfd392"
+sdk_lock="$sdk.lock"
 workers="$root/tests/operators/lifetch/support"
 # Protect this run against a second invocation using the same physical card.
 card_lock="$sources/largebs-$(</proc/sys/kernel/random/boot_id)-npu$peer_physical_npu.lock"
@@ -221,16 +224,25 @@ else
 fi
 host_tools="$out/host-tools"
 mkdir -p "$host_tools"
-if [[ -n ${BS20_ROSTER_ARM:-}${BS32_STREAM_ARM:-} ]] && git -C "$root" cat-file -e '9cb0e0923db26d956a983cff3c7e367ee1c0e3b8^{tree}' 2>/dev/null; then
-    # The standalone bundle carries exactly the five host files from support_rev.
-    support_rev=9cb0e0923db26d956a983cff3c7e367ee1c0e3b8
+if [[ -n $paired_arm ]]; then
+    : "${PEER_REPLAY_PYTHON:?launch the paired experiment with its serving Python}"
+    export PATH="${PEER_REPLAY_PYTHON%/*}:$PATH"
+    if [[ $PEER_REPLAY_PYTHON != "$area/python-da318bdb/bin/python" ]]; then
+        # Do not relink the shared SDK's Python extension against a different interpreter.
+        py_key=$("$PEER_REPLAY_PYTHON" -c 'import hashlib, sys, sysconfig; print(hashlib.sha256((sys.executable + ":" + sysconfig.get_config_var("SOABI")).encode()).hexdigest()[:16])')
+        sdk="$sdk-$py_key"
+    fi
+    support_rev=45a5521b722788907ef1856e454cd593898bb33c
+    if ! git -C "$root" cat-file -e "$support_rev^{commit}" 2>/dev/null; then
+        git -C "$root" -c http.version=HTTP/1.1 fetch -q --no-tags --depth=1 https://gitcode.com/CacheOS/KVIP.git "$support_rev"
+    fi
 elif ! git -C "$root" cat-file -e "$support_rev^{commit}" 2>/dev/null; then
     git -C "$root" fetch -q --no-tags https://gitcode.com/CacheOS/KVIP.git refs/heads/test/lifetch-pr30-fast-accounting
 fi
 git -C "$root" archive "$support_rev" tests/operators/lifetch/{peer_g2_input.sh,support/{workloads.py,peer_thp.py,query_owner_input.py,peer_node_prepare.sh}} | tar -x -C "$host_tools"
 helpers="$host_tools/tests/operators/lifetch"
 source "$helpers/support/peer_node_prepare.sh"
-exec 8>"$sdk.lock"
+exec 8>"$sdk_lock"
 flock 8
 baseline="$work/adaptive-sources/peer-serial-da318bdb"
 clean="$area/KVAF-de4fd37e"

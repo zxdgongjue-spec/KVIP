@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -eo pipefail
+here=$(cd "$(dirname "$0")" && pwd -P)
+args=(--cards 0 --wait-seconds 600)
+case ${1:-20} in
+    20) entry=bs20_cold_roster.py ;;
+    32) entry=bs32_stream_rank.py; args+=(--guarded) ;;
+    *) echo "Usage (inside vllm-cs): bash $0 [20|32]" >&2; exit 2 ;;
+esac
+(( $# <= 1 )) || { echo "Expected only the batch size (20 or 32)" >&2; exit 2; }
+
+if [[ -r /usr/local/Ascend/ascend-toolkit/set_env.sh ]]; then
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh
+elif [[ -r /usr/local/Ascend/cann-9.2.0/set_env.sh ]]; then
+    source /usr/local/Ascend/cann-9.2.0/set_env.sh
+else
+    echo "CANN set_env.sh not found in this container; replay not started" >&2; exit 1
+fi
+if [[ -r /usr/local/Ascend/nnal/atb/set_env.sh ]]; then source /usr/local/Ascend/nnal/atb/set_env.sh; fi
+set -u
+export PEER_PHYSICAL_NPU=0 ASCEND_RT_VISIBLE_DEVICES=0
+unset KVAF_CPU_UB_DEVICE
+work=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
+if [[ -n ${PEER_REPLAY_PYTHON:-} ]]; then
+    candidates=("$PEER_REPLAY_PYTHON")
+else
+    candidates=("$work/peer-baseline/python-da318bdb/bin/python" "${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}"
+                "${PYTHON:-}" python3 python3.12 python /usr/local/python3.12.13/bin/python3)
+fi
+for candidate in "${candidates[@]}"; do
+    [[ -n $candidate ]] && py=$(type -P -- "$candidate") && [[ -x $py ]] || continue
+    echo "Checking replay interpreter: $py" >&2
+    if "$py" -B -c '
+import sys
+if sys.version_info < (3, 12):
+    sys.exit(f"Requires Python >=3.12; found {sys.version.split()[0]}")
+import torch, torch_npu, numpy, acl
+print(f"REPLAY_PYTHON={sys.executable} ({sys.version.split()[0]})", flush=True)
+'; then
+        exec "$py" -u -B "$here/$entry" "${args[@]}"
+    fi
+done
+echo "No usable replay Python (>=3.12 with torch, torch_npu, numpy and acl). Set PEER_REPLAY_PYTHON to the serving interpreter inside vllm-cs." >&2
+exit 1

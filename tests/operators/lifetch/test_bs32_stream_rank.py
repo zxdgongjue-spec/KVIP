@@ -10,27 +10,30 @@ from bs32_stream_rank import compare
 from bs32_stream_work import paths_by_window, tail_partition
 
 
-def test_guarded_pair_uses_natural_fixed_journal_and_one_admitted_card(monkeypatch, tmp_path):
+@pytest.mark.parametrize("visible,selected", [("4,3", "3"), ("0", "0")])
+def test_guarded_pair_uses_natural_fixed_journal_and_one_admitted_card(monkeypatch, tmp_path, visible, selected):
     import bs32_stream_rank as exp
     from support import packed_hbm as h
     monkeypatch.delenv("PEER_PHYSICAL_NPU", raising=False)
-    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "4,3")
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", visible)
+    if visible == "0":
+        monkeypatch.setenv("PEER_PHYSICAL_NPU", "0")
     monkeypatch.setenv("PEER_G2_WORK", str(tmp_path))
     monkeypatch.setattr(h, "probe", lambda card: ((30 if card == "4" else 32) * h.GIB, 92 * h.GIB))
     seen = []
     def run(env, label):
-        assert env["PEER_PHYSICAL_NPU"] == env["ASCEND_RT_VISIBLE_DEVICES"] == "3"
+        assert env["PEER_PHYSICAL_NPU"] == env["ASCEND_RT_VISIBLE_DEVICES"] == selected
         seen.append((env["BS32_STREAM_ARM"], env.get("BS32_STREAM_FIXED_ROOT"), env.get("BS32_STREAM_PLACEMENT_ROOT")))
         return tmp_path/label
     monkeypatch.setattr(exp, "run_four_ranks", run)
     monkeypatch.setattr(exp, "paired", lambda a, b, card, guarded: [guarded])
-    monkeypatch.setattr(sys, "argv", ["stream", "--guarded", "--wait-seconds", "0"])
+    monkeypatch.setattr(sys, "argv", ["stream", "--guarded", "--wait-seconds", "0", "--cards", *visible.split(",")])
     exp.main()
     root = str(tmp_path/"BS32/fixed")
     assert seen == [("fixed", None, None), ("stream", None, root), ("fixed", root, root), ("stream", root, root)]
     report, = tmp_path.glob("peer-baseline/*/comparison.json")
     result = json.loads(report.read_bytes())
-    assert result["cells"] == [False] and result["guarded_cells"] == [True]
+    assert result["physical_npu"] == int(selected) and result["cells"] == [False] and result["guarded_cells"] == [True]
 
 
 def test_tail_queue_is_reconstructed_only_when_proven():

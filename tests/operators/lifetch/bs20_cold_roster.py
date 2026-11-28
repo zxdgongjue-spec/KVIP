@@ -10,7 +10,7 @@ from tempfile import mkdtemp
 from support.bs20_roster import FOCUS, IDLE, TABLE, duties
 from support.four_rank_launch import DEFAULT_WORK, run_four_ranks
 from support.large_batch_placement import field, placement, same_card
-from support.packed_hbm import admit, allowed_cards
+from support.packed_hbm import CARDS, admit, allowed_cards
 
 
 HERE = Path(__file__).resolve().parent
@@ -127,7 +127,7 @@ def main():
     parser.add_argument("--phase", type=int, choices=range(32), default=0, metavar="0..31")
     parser.add_argument("--plan", action="store_true", help="print the CPU schedule without accessing any device")
     parser.add_argument("--guarded", action="store_true", help="also run checked ordered-GET controls; not natural timing")
-    parser.add_argument("--cards", choices=("4", "3"), nargs="+", help="permitted physical cards in preference order")
+    parser.add_argument("--cards", choices=CARDS, nargs="+", help="permitted physical cards in preference order")
     parser.add_argument("--wait-seconds", type=int, default=300, help="bounded wait for free HBM (default 300)")
     args = parser.parse_args()
     plan(args.phase)

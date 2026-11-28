@@ -12,34 +12,57 @@ from bs20_roster import IDLE, TABLE, duties
 from bs20_roster_replay import DUTY_WORDS, SCORE_END, TRACE_END, bind, check_owners, clock_inputs, work_hashes
 
 
-def test_hbm_admission_uses_only_permitted_cards_and_pins_all_arms(monkeypatch, tmp_path):
+@pytest.mark.parametrize("permitted,selected", [(["4", "3"], "3"), (["0"], "0")])
+def test_hbm_admission_uses_only_permitted_cards_and_pins_all_arms(monkeypatch, tmp_path, permitted, selected):
     import sys
     import bs20_cold_roster as exp
     from support import packed_hbm as h
-    env = {"ASCEND_RT_VISIBLE_DEVICES": "4,3"}
     for key in ("PEER_PHYSICAL_NPU", "BS20_ROSTER_FIXED_ROOT", "BS20_ROSTER_PLACEMENT_ROOT"):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", env["ASCEND_RT_VISIBLE_DEVICES"])
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", ",".join(permitted))
+    if permitted == ["0"]:
+        monkeypatch.setenv("PEER_PHYSICAL_NPU", "0")
     monkeypatch.setenv("PEER_G2_WORK", str(tmp_path))
     with pytest.raises(ValueError, match="permitted"):
         h.allowed_cards(["3"], {"ASCEND_RT_VISIBLE_DEVICES": "4"})
     assert h.allowed_cards(None, {}) == ["4"]
     calls = []
+    busy = True
     def probe(card):
         calls.append(card)
-        return (int(29.25*2**20) if card == "4" else 24*h.GIB), 92*h.GIB
+        return (int(29.25*2**20) if busy or card != selected else 24*h.GIB), 92*h.GIB
     monkeypatch.setattr(h, "probe", probe)
     with pytest.raises(SystemExit, match="HBM_NOT_READY"):
-        h.admit(["4"], 20, 0)
+        h.admit(h.allowed_cards(permitted[:1], exp.os.environ), 20, 0)
+    assert calls == permitted[:1]
+    busy = False
     picked = []
     def run(env, arm, base, *, guarded):
         picked.append((arm, env["PEER_PHYSICAL_NPU"], env["ASCEND_RT_VISIBLE_DEVICES"]))
         return tmp_path/arm
     monkeypatch.setattr(exp, "run_arm", run)
     monkeypatch.setattr(exp, "report", lambda *args: [])
-    monkeypatch.setattr(sys, "argv", ["roster", "--cards", "4", "3", "--wait-seconds", "0"])
+    monkeypatch.setattr(sys, "argv", ["roster", "--cards", *permitted, "--wait-seconds", "0"])
     exp.main()
-    assert calls == ["4", "4", "3"] and picked == [(arm, "3", "3") for arm in exp.ARMS]
+    assert calls == permitted[:1] + permitted and picked == [(arm, selected, selected) for arm in exp.ARMS]
+
+
+def test_hbm_probe_checks_container_mapping_before_opening_a_device():
+    from support.packed_hbm import read_hbm
+    from unittest.mock import Mock
+    rt = Mock()
+    rt.get_logic_dev_id_by_user_dev_id.return_value = (2, 0)
+    rt.get_phy_dev_id_by_logic_dev_id.return_value = (7, 0)
+    with pytest.raises(RuntimeError, match="logical 2 -> physical 7.*expected physical NPU0"):
+        read_hbm(rt, "0")
+    rt.set_device.assert_not_called()
+    rt.get_mem_info.assert_not_called()
+    rt.get_phy_dev_id_by_logic_dev_id.return_value = (0, 0)
+    rt.set_device.return_value = 0
+    rt.get_mem_info.return_value = (5, 6, 0)
+    assert read_hbm(rt, "0") == (5, 6)
+    rt.get_phy_dev_id_by_logic_dev_id.assert_called_with(2)
+    rt.set_device.assert_called_once_with(0)
 
 
 def test_roster_upload_does_not_allocate_an_intermediate_device_tensor():

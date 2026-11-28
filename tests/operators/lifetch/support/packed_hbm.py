@@ -9,6 +9,7 @@ import time
 
 
 GIB = 1 << 30
+CARDS = ("4", "3", "0")
 # Admission budgets, not measured peaks: independent states, reset snapshot,
 # transport and graph/profiler pools must coexist on this card.
 REQUIRED = {20: 24 * GIB, 32: 32 * GIB}
@@ -18,11 +19,29 @@ def allowed_cards(requested, env):
     visible = env.get("ASCEND_RT_VISIBLE_DEVICES")
     pinned = env.get("PEER_PHYSICAL_NPU")
     cards = requested or ([pinned] if pinned else visible.split(",") if visible else ["4"])
-    if (len(set(cards)) != len(cards) or any(c not in ("3", "4") for c in cards)
+    if (len(set(cards)) != len(cards) or any(c not in CARDS for c in cards)
             or visible and not set(cards) <= set(visible.split(","))
             or pinned and cards != [pinned]):
         raise ValueError(f"Invalid permitted cards {cards}; visible={visible!r} pinned={pinned!r}")
     return cards
+
+
+def read_hbm(rt, card):
+    # Visible index 0, the container's logical ID, and the host's physical ID can all differ.
+    logic, rc = rt.get_logic_dev_id_by_user_dev_id(0)
+    if rc:
+        raise RuntimeError(f"Cannot map visible index 0 to a logical device (ACL {rc})")
+    physical, rc = rt.get_phy_dev_id_by_logic_dev_id(logic)
+    if rc or physical != int(card):
+        raise RuntimeError(f"NPU mapping mismatch: index 0 -> logical {logic} -> physical {physical} "
+                           f"(ACL {rc}); expected physical NPU{card}. Check devices mounted in vllm-cs.")
+    rc = rt.set_device(0)
+    if rc:
+        raise RuntimeError(f"Cannot select physical NPU{card} (ACL {rc})")
+    free, total, rc = rt.get_mem_info(1)  # ACL_HBM_MEM
+    if rc:
+        raise RuntimeError(f"acl.rt.get_mem_info(ACL_HBM_MEM) failed: {rc}")
+    return free, total
 
 
 def probe(card):
@@ -83,14 +102,16 @@ if __name__ == "__main__":
     args = cli.parse_args()
     if args.probe:
         import acl
-        import torch
-        import torch_npu  # registers torch.npu
-        if os.environ["ASCEND_RT_VISIBLE_DEVICES"] != os.environ["PEER_PHYSICAL_NPU"]:
+        card = os.environ["PEER_PHYSICAL_NPU"]
+        if os.environ["ASCEND_RT_VISIBLE_DEVICES"] != card:
             raise ValueError("HBM probe and selected physical card differ")
-        torch.npu.set_device(0)
-        free, total, status = acl.rt.get_mem_info(1)  # ACL_HBM_MEM
+        status = acl.init()
         if status:
-            raise RuntimeError(f"acl.rt.get_mem_info(ACL_HBM_MEM) failed: {status}")
+            raise RuntimeError(f"acl.init failed: {status}")
+        free, total = read_hbm(acl.rt, card)
+        status = acl.finalize()
+        if status:
+            raise RuntimeError(f"acl.finalize failed: {status}")
         print(f"HBM_BYTES {free} {total}")
     else:
         if args.batch is None:
