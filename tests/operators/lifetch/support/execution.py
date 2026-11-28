@@ -4003,13 +4003,13 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
 
 
 def run_path(config, directory, sequence, pages, *, fused, round_check=None, shared_pool=None):
-    from fixed_q4_combo import ARMS, PRESSURE_MODES, bind as bind_combo
+    from fixed_q4_combo import ARMS, bind as bind_combo, supports_pressure_arm
 
     combo_arm = os.environ.get('KVIP_FIXED_Q4_COMBO_ARM')
     pressure_mode = os.environ.get('KVIP_FIXED_Q4_PRESSURE_MODE')
     pressure_profile = os.environ.get('KVIP_FIXED_Q4_PRESSURE_PROFILE')
-    if pressure_mode and (pressure_mode not in PRESSURE_MODES or combo_arm != 'fixed_q1'):
-        raise ValueError('The pressure experiment requires fixed_q1 and a known pressure mode')
+    if pressure_mode and not supports_pressure_arm(combo_arm, pressure_mode):
+        raise ValueError('Unsupported fixed-Q4 staged arm and pressure mode combination')
     if pressure_profile and (not pressure_mode or config.iterations != 1):
         raise ValueError('A scoped pressure trace requires one checked pressure invocation')
     if combo_arm and (combo_arm not in ARMS or config.mode != 'diagnose'

@@ -214,3 +214,25 @@ The source timeline records sampled instruction-issue and existing
 synchronization scopes. It uses an independently calibrated device clock.
 Use the unmarked performance matrix for end-to-end latency. The old
 kernel-only comparison is available in `kernel_comparison_trace.json`.
+
+#### Independent Q1 and Cold split comparisons
+
+Capture BS4/Q4/128K/4 windows with the same resident threshold and prefetch policy:
+
+```bash
+bash tests/operators/lifetch/run_fixed_q4_combo_a5.sh --pressure --staged-suite all --msprof-miss 15 --warmup 1
+```
+
+- `baseline` captures the native P2/Q4 route with 8 Hot and 8 Cold MIX groups.
+- `q1` fixes both Score launches at 32 MIX groups and compares serial Q4, W3-only
+  Q1, and one Q per AIV in each of W1–W3. W0 retains the existing serial owner.
+- `cold` fixes Hot at 32 MIX groups and parallel Q1 at W3. Only the Cold scoring
+  partition count varies, with P8/P4/P2 using 32/16/8 MIX groups respectively.
+- `all` captures all six distinct routes. Deferred AIC credit is off in all six.
+
+Every arm has a standalone `lifetch_business_trace.json`,
+`lifetch_msprof_trace.json`, and `lifetch_handoff_report.json` under
+`staged_matrix/<arm>/`. Open `staged_matrix/comparison_q1_trace.json` and
+`staged_matrix/comparison_cold_trace.json` for the independent comparisons.
+The accompanying `comparison.json` checks per-request prefetch and final Get
+counts by window and query. Marked traces are diagnostic replays.

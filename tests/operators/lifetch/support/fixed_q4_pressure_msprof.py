@@ -81,11 +81,12 @@ def _launch(tasks, label):
     return begin, end
 
 
-def _stage_intervals(document, cold_kernel='v9_li_fixed_cold'):
-    phases = tuple((stage, cold_kernel if stage == 'COLD_SERVICE' else kernel, label)
-                   for stage, kernel, label in PHASES)
+def _stage_intervals(document, hot_kernel='v9_li_fixed_hot', cold_kernel='v9_li_fixed_cold'):
+    selected = {'HOT': hot_kernel, 'COLD_SERVICE': cold_kernel}
+    phases = tuple((stage, selected.get(stage, kernel), label) for stage, kernel, label in PHASES)
+    kernels = sorted((kernel for _, kernel, _ in phases), key=len, reverse=True)
     pattern = {kernel: re.compile(re.escape(kernel) + r'(?:(?:_\d+)|(?:_mix_ai[cv])|(?:_ai[cv]))*', re.I)
-               for _, kernel, _ in phases}
+               for kernel in kernels}
     mark_names = {f'KVIP_LIFETCH_{stage}_{side}' for stage, _, _ in phases for side in ('BEGIN', 'END')}
     marks, tasks = {}, []
     for event in _events(document):
@@ -186,7 +187,8 @@ def _label_capture(paths, route, caption, case, save):
     for path in paths:
         try:
             vendor = json.loads(path.read_text())
-            intervals = _stage_intervals(vendor, case.get('cold_kernel', 'v9_li_fixed_cold'))
+            intervals = _stage_intervals(
+                vendor, case.get('hot_kernel', 'v9_li_fixed_hot'), case.get('cold_kernel', 'v9_li_fixed_cold'))
         except (ValueError, OSError) as error:
             failures[str(path)] = str(error)
             continue
@@ -227,18 +229,105 @@ def _source_comparison(captures):
             events.append(remapped)
     return dict(traceEvents=events, displayTimeUnit='us',
                 metadata=dict(alignment='Independent staged replay clocks aligned at their first recorded scope',
-                              baseline=captures['baseline']['business_trace'],
-                              optimized=captures['optimized']['business_trace']))
+                              routes={label: capture['business_trace'] for label, capture in captures.items()}))
+
+
+def _profiler_path():
+    profiler = shutil.which(os.environ.get('KVIP_MSPROF', 'msprof'))
+    if not profiler:
+        raise FileNotFoundError('msprof is missing from the active CANN environment')
+    return profiler
+
+
+def collect_arm(route, label, case, *, launch_case, profiler):
+    """Produce a standalone checked business trace and CANN timeline."""
+    from fixed_q4_combo_a5 import read_counters
+    from reporting import atomic_json
+
+    raw = route / 'msprof'
+    raw.mkdir(parents=True)
+    print(f'Collecting one msprof replay for {label} {case["arm"]}', flush=True)
+    row = launch_case(case, route / 'worker', env={'KVIP_FIXED_Q4_PRESSURE_PROFILE': str(raw)})
+    receipt = raw / 'capture.json'
+    check = json.loads(receipt.read_text())
+    if check.get('correctness') != 'PASS' or check.get('status') != dict.fromkeys(STEPS, 0):
+        raise ValueError(f'Unchecked scoped replay for {label}, see {receipt}')
+    timelines = _export(profiler, raw, route / 'msprof-export.log')
+    capture = dict(arm=case['arm'], receipt=str(receipt), raw=[str(path) for path in timelines],
+                   fixture_sha256=row['fixture_sha256'], library_sha256=row['library_sha256'])
+    cycle_report = raw / 'window_cycles.json'
+    detail = json.loads(cycle_report.read_text())
+    trace_counts = read_counters(
+        [{'accounting': {'invocation': 0}, 'algorithm': detail['algorithm']}], case, 1
+    )
+    stage_report = route / 'baseline_stage_report.json'
+    stage_trace = route / 'baseline_stage_trace.json'
+    stage_raw = route / 'baseline_stage_trace.bin'
+    report = json.loads(stage_report.read_text())
+    if (report.get('correctness') != 'PASS' or report.get('execution') != 'COMPLETED'
+            or report.get('traced_invocations') != 1 or not stage_raw.is_file()
+            or (report['total_prefetch'], report['total_final_get']) != (
+                detail['algorithm']['totals']['prefetch'], detail['algorithm']['totals']['final'])):
+        raise ValueError(f'Unchecked staged capture for {label}, see {stage_report}')
+    business = route / 'lifetch_business_trace.json'
+    shutil.copyfile(stage_trace, business)
+    capture.update(q_policy=report['q_policy'], hot_score_groups=report['hot_score_groups'],
+                   cold_score_groups=report['cold_score_groups'], total_prefetch=report['total_prefetch'],
+                   total_final_get=report['total_final_get'], window_cycles=str(cycle_report),
+                   business_trace=str(business),
+                   stage_report=str(stage_report), stage_trace=str(stage_trace), stage_raw=str(stage_raw))
+    capture.update(_label_capture(timelines, route, label, case, atomic_json))
+    handoff_report = route / 'lifetch_handoff_report.json'
+    atomic_json(handoff_report, dict(source_clock=report['clock'], source_handoffs=report['source_handoffs'],
+                                     device_clock='CANN msprof device task timestamps',
+                                     device_attribution=capture.get('attribution_source'),
+                                     device_handoffs=capture.get('device_handoffs', [])))
+    capture['handoff_report'] = str(handoff_report)
+    atomic_json(route / 'capture_summary.json', capture)
+    path = capture.get('trace', capture['raw'][0])
+    print(f'{label} staged business trace: {business}', flush=True)
+    print(f'{label} msprof trace: {path}', flush=True)
+
+    return capture, row, trace_counts
+
+
+def collect_matrix(output, cases, comparisons, *, launch_case):
+    from fixed_q4_combo_a5 import match_counts
+    from reporting import atomic_json
+
+    profiler = _profiler_path()
+    matrix = Path(output).resolve() / 'staged_matrix'
+    matrix.mkdir()
+    captures, rows, counters = {}, {}, {}
+    for case in cases:
+        arm = case['arm']
+        captures[arm], rows[arm], counters[arm] = collect_arm(
+            matrix / arm, arm, case, launch_case=launch_case, profiler=profiler)
+        atomic_json(matrix / 'captures.json', captures)
+    for field in ('fixture_sha256', 'library_sha256'):
+        if len({row[field] for row in rows.values()}) != 1:
+            raise ValueError(f'Staged routes used different {field}')
+
+    groups = {}
+    for group, arms in comparisons.items():
+        arm_captures = {arm: captures[arm] for arm in arms}
+        view = matrix / f'comparison_{group}_trace.json'
+        atomic_json(view, _source_comparison(arm_captures))
+        base = arms[0]
+        groups[group] = dict(baseline=base, comparison_trace=str(view),
+                             profiler_get_match={arm: match_counts(counters[base], counters[arm]) for arm in arms[1:]})
+        print(f'Open {group} staged comparison: {view}', flush=True)
+    atomic_json(matrix / 'comparison.json', dict(groups=groups, routes=captures))
+    if any(capture['attribution'] != 'VERIFIED' for capture in captures.values()):
+        raise ValueError(f'A full capture requires attributable CANN device stages, see {matrix / "comparison.json"}')
 
 
 def collect_pair(output, baseline_case, optimized_case, *, launch_case, profiler=None):
     """Run one selected case per route, then publish raw and compared traces."""
-    from fixed_q4_combo_a5 import match_counts, read_counters
+    from fixed_q4_combo_a5 import match_counts
     from reporting import atomic_json
 
-    profiler = profiler or shutil.which(os.environ.get('KVIP_MSPROF', 'msprof'))
-    if not profiler:
-        raise FileNotFoundError('msprof is missing from the active CANN environment')
+    profiler = profiler or _profiler_path()
     geometry = ('batch', 'miss_percent', 'windows', 'score_groups', 'cold_score_groups',
                 'service_lanes', 'q_workers')
     if any(baseline_case[key] != optimized_case[key] for key in geometry):
@@ -247,48 +336,10 @@ def collect_pair(output, baseline_case, optimized_case, *, launch_case, profiler
     pair.mkdir()
     captures, rows, trace_counts = {}, [], []
     for label, case in (('baseline', baseline_case), ('optimized', optimized_case)):
-        route = pair / label
-        raw = route / 'msprof'
-        raw.mkdir(parents=True)
-        print(f'Collecting one msprof replay for {label} {case["arm"]}', flush=True)
-        row = launch_case(case, route / 'worker', env={'KVIP_FIXED_Q4_PRESSURE_PROFILE': str(raw)})
+        captures[label], row, counts = collect_arm(pair / label, label, case, launch_case=launch_case,
+                                                  profiler=profiler)
         rows.append(row)
-        receipt = raw / 'capture.json'
-        check = json.loads(receipt.read_text())
-        if check.get('correctness') != 'PASS' or check.get('status') != dict.fromkeys(STEPS, 0):
-            raise ValueError(f'Unchecked scoped replay for {label}, see {receipt}')
-        timelines = _export(profiler, raw, route / 'msprof-export.log')
-        capture = dict(arm=case['arm'], receipt=str(receipt), raw=[str(path) for path in timelines])
-        cycle_report = raw / 'window_cycles.json'
-        detail = json.loads(cycle_report.read_text())
-        trace_counts.append(read_counters(
-            [{'accounting': {'invocation': 0}, 'algorithm': detail['algorithm']}], case, 1
-        ))
-        stage_report = route / 'baseline_stage_report.json'
-        stage_trace = route / 'baseline_stage_trace.json'
-        stage_raw = route / 'baseline_stage_trace.bin'
-        report = json.loads(stage_report.read_text())
-        if (report.get('correctness') != 'PASS' or report.get('execution') != 'COMPLETED'
-                or report.get('traced_invocations') != 1 or not stage_raw.is_file()
-                or (report['total_prefetch'], report['total_final_get']) != (
-                    detail['algorithm']['totals']['prefetch'], detail['algorithm']['totals']['final'])):
-            raise ValueError(f'Unchecked staged capture for {label}, see {stage_report}')
-        business = route / 'lifetch_business_trace.json'
-        shutil.copyfile(stage_trace, business)
-        capture.update(window_cycles=str(cycle_report), business_trace=str(business),
-                       stage_report=str(stage_report), stage_trace=str(stage_trace), stage_raw=str(stage_raw))
-        capture.update(_label_capture(timelines, route, label, case, atomic_json))
-        handoff_report = route / 'lifetch_handoff_report.json'
-        atomic_json(handoff_report, dict(source_clock=report['clock'], source_handoffs=report['source_handoffs'],
-                                         device_clock='CANN msprof device task timestamps',
-                                         device_attribution=capture.get('attribution_source'),
-                                         device_handoffs=capture.get('device_handoffs', [])))
-        capture['handoff_report'] = str(handoff_report)
-        captures[label] = capture
-        atomic_json(route / 'capture_summary.json', capture)
-        path = capture.get('trace', capture['raw'][0])
-        print(f'{label} staged business trace: {business}', flush=True)
-        print(f'{label} msprof trace: {path}', flush=True)
+        trace_counts.append(counts)
 
     for field in ('fixture_sha256', 'library_sha256'):
         if rows[0][field] != rows[1][field]:

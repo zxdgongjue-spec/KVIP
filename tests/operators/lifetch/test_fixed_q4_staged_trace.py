@@ -78,3 +78,76 @@ def test_pair_preserves_vendor_payload_and_all_source_lane_events(tmp_path, mark
 def test_four_phase_only_capture_is_rejected():
     with pytest.raises(ValueError, match='Hot Score missing staged scopes'):
         verify([], batch=4, windows=4, service_lanes=4, hot_groups=32, cold_groups=32, prefetch=1, final_get=1)
+
+
+def test_staged_suite_keeps_q_policy_and_cold_split_separate():
+    from fixed_q4_combo import supports_pressure_arm
+    from fixed_q4_combo_a5 import staged_suite
+
+    cases, comparisons = staged_suite('all', 15)
+    arms = {case['arm']: case for case in cases}
+    assert len(arms) == len(cases) == 6
+    assert [arms[arm]['q_policy'] for arm in comparisons['q1']] == ['none', 'last', 'all_cold']
+    assert {arms[arm]['cold_score_groups'] for arm in comparisons['q1']} == {32}
+    assert [arms[arm]['cold_score_groups'] for arm in comparisons['cold']] == [32, 16, 8]
+    assert {arms[arm]['q_policy'] for arm in comparisons['cold']} == {'last'}
+    assert all(supports_pressure_arm(case['binding_arm'], case['pressure_mode']) for case in cases)
+    assert not supports_pressure_arm('fixed_q4', 'all_cold_q1')
+    native = arms['native_p2_q4']
+    assert (native['score_groups'], native['cold_score_groups'], native['hot_kernel'], native['cold_kernel']) == (
+        8, 8, 'v9_li_kernel', 'v9_li_kernel_2')
+
+
+@pytest.mark.parametrize(('policy', 'epochs'), [('none', ()), ('last', (3,)), ('all_cold', (1, 2, 3))])
+def test_window_q_coverage_rejects_missing_or_wrong_epoch(policy, epochs):
+    events = []
+
+    def add(kernel, phase, lane=0, epoch=0, detail=0):
+        events.append(dict(kernel=kernel, phase=phase, lane=lane, iteration=epoch, detail=detail))
+
+    mixes = [*range(64), *range(64, 96)]
+    for kernel, lanes in ((20, mixes), (21, range(16)), (22, mixes), (23, range(16))):
+        for lane in lanes:
+            add(kernel, 1, lane)
+    for phase in (2, 21, 22, 183, 184, 185, 191, 192):
+        add(20, phase)
+    for phase in (2, 23, 196, 197, 198):
+        add(21, phase)
+    for phase in (2, 25, 151, 152, 155, 183, 184, 185, 191):
+        add(22, phase)
+    for phase in (2, 160, 161, 163, 166, 169, 210, 213, 214, 216):
+        add(23, phase)
+    for window in range(4):
+        for row in range(4):
+            add(22, 150, epoch=window, detail=row)
+        if window:
+            for phase in (21, 22, 180, 192, 218):
+                add(22, phase, epoch=window)
+    for window in epochs:
+        for row in range(4):
+            add(22, 251, epoch=window, detail=row)
+            add(22, 252, epoch=window, detail=row)
+            for query in range(4):
+                add(22, 253, epoch=window, detail=row * 4 + query)
+                if query:
+                    add(22, 254, epoch=window, detail=row * 4 + query)
+    options = dict(batch=4, windows=4, service_lanes=4, hot_groups=32, cold_groups=32, prefetch=0, final_get=0)
+    verify(events, q_policy=policy, **options)
+    if epochs:
+        events.pop()
+    else:
+        add(22, 253, epoch=3, detail=0)
+    with pytest.raises(ValueError, match='disagrees with Q1 policy'):
+        verify(events, q_policy=policy, **options)
+
+
+def test_native_baseline_distinguishes_numbered_kernel_stems():
+    from fixed_q4_pressure_msprof import _stage_intervals
+
+    kernels = ('v9_li_kernel', 'v9_li_kernel_1', 'v9_li_kernel_2', 'v9_parallel_terminal')
+    suffixes = ('_mix_aic', '_mix_aiv', '_mix_aic_0', '')
+    timeline = [dict(name=kernel + suffix, ph='X', cat='Kernel', pid=10, tid=2,
+                     ts=1000 + n * 20, dur=8, args={})
+                for n, (kernel, suffix) in enumerate(zip(kernels, suffixes, strict=True))]
+    assert tuple(row['kernel'] for row in _stage_intervals(
+        timeline, hot_kernel=kernels[0], cold_kernel=kernels[2])) == kernels

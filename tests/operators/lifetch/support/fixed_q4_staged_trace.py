@@ -65,10 +65,10 @@ PHASES = {1: 'Kernel body',
  248: 'Dynamically assigned Score fragment',
  249: 'Dynamically assigned Service window',
  250: 'P8 bulk cursor GM to UB',
- 251: 'Last-window TopK snapshot',
- 252: 'Join last-window TopK workers',
- 253: 'Last-window TopK worker',
- 254: 'Wait for last-window TopK snapshot'}
+ 251: 'Window TopK snapshot',
+ 252: 'Join window TopK workers',
+ 253: 'Window TopK worker',
+ 254: 'Wait for window TopK snapshot'}
 PIPE_SCOPES = {180: ('AIC', 'WAIT', 'Wait for AIV credit'),
  181: ('AIC', 'MTE2', 'K GM to L1 with ready wait'),
  182: ('AIC', 'MTE2', 'Q GM to L1 with ready wait'),
@@ -174,14 +174,20 @@ def decode(raw):
     return sorted(events, key=lambda event: (event['begin'], -event['end'], event['lane']))
 
 
-def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, prefetch, final_get):
+def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, prefetch, final_get,
+           fixed_score=True, q_policy='last'):
     # Required scopes cover business phases independently of optional branches.
     required = {
         20: {1, 2, 21, 22, 183, 184, 185, 191, 192},
         21: {1, 2, 23, 196, 197, 198},
-        22: {1, 2, 21, 22, 25, 150, 151, 152, 155, 180, 183, 184, 185, 191, 192, 218, 251, 252, 253, 254},
+        22: {1, 2, 21, 22, 25, 150, 151, 152, 155, 180, 183, 184, 185, 191, 192},
         23: {1, 2, 160, 161, 163, 166, 169, 210, 213, 214, 216},
     }
+    q_epochs = {'none': (), 'last': (windows - 1,), 'all_cold': range(1, windows)}[q_policy]
+    if fixed_score:
+        required[22].add(218)
+    if q_epochs:
+        required[22].update({251, 252, 253, 254})
     if prefetch:
         required[22].update({153, 154, 204, 205, 223})
         required[23].add(168)
@@ -210,19 +216,19 @@ def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, pr
     service = Counter((event['iteration'], event['detail']) for event in cold if event['phase'] == 150)
     if service != Counter((epoch, lane) for epoch in range(windows) for lane in range(service_lanes)):
         raise ValueError('Cold Service must cover each window and lane exactly once')
-    for phase in (21, 22, 180, 192, 218):
+    for phase in ((21, 22, 180, 192, 218) if fixed_score else (21, 22, 180, 192)):
         epochs = {event['iteration'] for event in cold if event['phase'] == phase}
         if epochs != set(range(1, windows)):
             raise ValueError(f'{PHASES[phase]} must cover every Cold window')
     query_ids = range(batch * 4)
     for phase, units in ((251, range(batch)), (252, range(batch)), (253, query_ids),
-                         (254, (task for task in query_ids if task % 4))):
+                         (254, [task for task in query_ids if task % 4])):
         observed = Counter((event['iteration'], event['detail']) for event in cold if event['phase'] == phase)
-        if observed != Counter((windows - 1, unit) for unit in units):
-            raise ValueError(f'{PHASES[phase]} has missing or duplicate last-window work')
+        if observed != Counter((epoch, unit) for epoch in q_epochs for unit in units):
+            raise ValueError(f'{PHASES[phase]} disagrees with Q1 policy {q_policy}')
 
 
-def render(events, counter_mhz):
+def render(events, counter_mhz, kernels=KERNELS):
     if not math.isfinite(counter_mhz) or counter_mhz <= 0:
         raise ValueError('Invalid measured device counter frequency')
     origin = min(event['begin'] for event in events)
@@ -246,7 +252,7 @@ def render(events, counter_mhz):
 
     for event in events:
         lane, kernel, phase = (event[key] for key in ('lane', 'kernel', 'phase'))
-        phase_name, kernel_entry = PHASES[phase], KERNELS[kernel][1]
+        phase_name, kernel_entry = PHASES[phase], kernels[kernel][1]
         core_type = event['core_type']
         window_epoch = event['iteration'] if kernel == 22 and phase not in (1, 2) else None
         pipe = PIPE_SCOPES[phase][1] if phase in PIPE_SCOPES else None
@@ -271,7 +277,7 @@ def render(events, counter_mhz):
                 details['cold_part'] = packed & ((1 << 20) - 1)
             elif (packed & ((1 << 20) - 1)) != (1 << 20) - 1:
                 details['tile_index'] = packed & ((1 << 20) - 1)
-        span(phase_name, f'KVIP source {pipe}' if pipe else KERNELS[kernel][0],
+        span(phase_name, f'KVIP source {pipe}' if pipe else kernels[kernel][0],
              1 if core_type == 'AIC' else 2, lane, event['begin'], event['end'], details)
         groups[(kernel, phase, window_epoch)].append(event)
 
@@ -281,7 +287,7 @@ def render(events, counter_mhz):
     stages, envelopes, handoffs = [], {}, []
     for (kernel, phase, epoch), items in sorted(groups.items()):
         begin, end = bounds(items)
-        stages.append(dict(kernel_id=kernel, kernel_entry=KERNELS[kernel][1], phase_id=phase,
+        stages.append(dict(kernel_id=kernel, kernel_entry=kernels[kernel][1], phase_id=phase,
                            phase=PHASES[phase], window_epoch=epoch,
                            logical_aic_lanes=len({e['lane'] for e in items if e['lane'] >= 64}),
                            logical_aiv_lanes=len({e['lane'] for e in items if e['lane'] < 64}),
@@ -290,16 +296,16 @@ def render(events, counter_mhz):
                            sum_per_core_scope_us=sum(e['end'] - e['begin'] for e in items) / counter_mhz))
         if phase == 1:
             envelopes[kernel] = (begin, end)
-            metadata('thread_name', 0, kernel, KERNELS[kernel][1])
-            span(KERNELS[kernel][0], 'LIFetch source envelope', 0, kernel, begin, end,
-                 dict(kernel_entry=KERNELS[kernel][1], begin_tick=begin, end_tick=end))
+            metadata('thread_name', 0, kernel, kernels[kernel][1])
+            span(kernels[kernel][0], 'LIFetch source envelope', 0, kernel, begin, end,
+                 dict(kernel_entry=kernels[kernel][1], begin_tick=begin, end_tick=end))
 
     dependencies = ('Score and hit publication to resident TopK',
                     'Resident threshold and seed to Cold',
                     'Cold windows and prefetch handoff to Terminal')
     for kernel, title in enumerate(dependencies, 20):
         before, after = envelopes[kernel][1], envelopes[kernel + 1][0]
-        handoff = dict(name=title, before=KERNELS[kernel][1], after=KERNELS[kernel + 1][1],
+        handoff = dict(name=title, before=kernels[kernel][1], after=kernels[kernel + 1][1],
                        begin_tick=before, end_tick=after, duration_us=(after - before) / counter_mhz)
         handoffs.append(handoff)
         if after > before:
@@ -319,13 +325,19 @@ def write_trace(directory, tracker, counter_mhz, state, algorithm, capture):
     shape = state.rotating.runtime_shape
     combo = state.forward.fixed_q4_pressure
     totals = algorithm['totals']
+    fixed_score = combo['pressure_mode'] != 'native'
+    kernels = KERNELS if fixed_score else KERNELS.copy()
+    if not fixed_score:
+        kernels.update({20: ('Hot Score', 'v9_li_kernel'), 22: ('Cold Score + Service', 'v9_li_kernel_2')})
     verify(events, batch=shape.batch, windows=shape.rounds, service_lanes=shape.serviceLanes,
            hot_groups=combo['score_groups'], cold_groups=combo['cold_score_groups'],
-           prefetch=totals['prefetch'], final_get=totals['final'])
-    trace, stages = render(events, counter_mhz)
+           prefetch=totals['prefetch'], final_get=totals['final'],
+           fixed_score=fixed_score, q_policy=combo['q_policy'])
+    trace, stages = render(events, counter_mhz, kernels)
     report = dict(correctness='PASS', execution='COMPLETED', traced_invocations=1,
                   batch=shape.batch, windows=shape.rounds, service_lanes=shape.serviceLanes,
                   hot_score_groups=combo['score_groups'], cold_score_groups=combo['cold_score_groups'],
+                  q_policy=combo['q_policy'], fixed_score=fixed_score,
                   total_prefetch=totals['prefetch'], total_final_get=totals['final'],
                   msprof_capture=capture, events=len(events), stages=stages, **trace['metadata'])
     atomic_json(directory / 'baseline_stage_trace.json', trace)
