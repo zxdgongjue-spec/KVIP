@@ -51,6 +51,15 @@ __aicore__ inline void RunLi(GM_ADDR bindings
     }
 #if KVIP_FIXED_SCORE_SHARDS
     uint32_t physical = GetBlockIdx();
+    if constexpr (Phase == SequenceLiPhase::Cold) {
+        if ASCEND_IS_AIC {
+            if (scoreTrace && physical == 0) {
+                // Unused epoch-zero Score line anchors both Cold trace routes.
+                *reinterpret_cast<__gm__ uint64_t*>(scoreTrace) = GetSystemCycle();
+                kvaf_device::CleanCacheLines(scoreTrace, 128);
+            }
+        }
+    }
     if ASCEND_IS_AIV { physical /= 2; }
     if (!splitSequence && physical >= shape.liCores) return;
     uint32_t scoreGroups = 0;
