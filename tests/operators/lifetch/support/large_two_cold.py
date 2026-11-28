@@ -33,6 +33,8 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
         if arm not in ("fixed", "team", "global") or policy != "four-ranks":
             raise ValueError("BS20 rotation requires the fixed four-rank experiment")
         digest.update(f":bs20:rotated={arm != 'fixed'}:guarded={guarded}".encode())
+        if trace_sibling:
+            digest.update(b":bs20-clock-layout=producer-duty-v2")
         if guarded:
             guard = experiment_source.parent / "four_rank_guarded_jobs.inc"
             digest.update(guard.read_bytes())

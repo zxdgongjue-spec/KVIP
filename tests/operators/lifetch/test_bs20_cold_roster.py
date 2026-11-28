@@ -9,7 +9,7 @@ import pytest
 
 from bs20_cold_roster import compare, row_groups
 from bs20_roster import IDLE, TABLE, duties
-from bs20_roster_replay import bind, check_owners, work_hashes
+from bs20_roster_replay import DUTY_WORDS, SCORE_END, TRACE_END, bind, check_owners, clock_inputs, work_hashes
 
 
 def test_whole_chip_rotation_exhausts_groups_per_job_without_collisions():
@@ -82,14 +82,49 @@ def test_binding_survives_replay_and_wraps_phase_in_independent_states(monkeypat
         states.append(state)
         assert words[12].item() == state.bs20_buffer.data_ptr()
         assert words.count_nonzero().item() == 1
-        assert state.bs20_buffer.is_contiguous() and state.bs20_buffer.numel() == 96+40*32
-        ready = state.bs20_buffer[96:].reshape(20, 2, 32)
+        assert state.bs20_buffer.is_contiguous() and state.bs20_buffer.numel() == TRACE_END
+        ready = state.bs20_buffer[DUTY_WORDS:SCORE_END].reshape(20, 2, 32)
         ready[:, :, 0] = 3
         ready[:, :, 0] = 0
         assert state.bs20_buffer[:96].reshape(3, 32).tolist() == duties("global", (31+i)%32)
         with pytest.raises(ValueError, match="reserved"):
             bind(state, "global")
     assert states[0].bs20_buffer.data_ptr() != states[1].bs20_buffer.data_ptr()
+
+
+def test_rotating_last_window_uses_producer_not_aliased_query_trace_and_rejects_bad_evidence():
+    from window_density import summarize
+    buf = np.zeros(TRACE_END, dtype=np.int32)
+    producer = buf[DUTY_WORDS:SCORE_END].view("<u8").reshape(20, 2, 16)
+    service = buf[SCORE_END:].view("<u8").reshape(3, 20, 2, 16)
+    clocks = np.zeros(128*20, dtype=np.uint64)
+    public = clocks[64*20:].reshape(20, 4, 16)
+    public[:, :, :2] = [10, 20]
+    producer[:, 0, 10] = 150
+    service[-1, :, 0, 2] = 550
+    events = []
+    for w in range(4):
+        now = 200 + 100*w
+        events.append([[now+8, now+28, w << 32, 1, now, 0, 0, 0, 0, 0, 0, 0, 0, now+4, now+8, 0]
+                       for _ in range(20)])
+        if w:
+            producer[:, :, 1+3*(w-1):4+3*(w-1)] = [now-75, now-5, now-4]
+            service[w-1, :, 1, :2] = [now+1, now+5]
+            public[:, 0, 4*w:4*w+2] = [now-75, now-5]
+    public[11, 0, 12:14] = [600, 610]  # Third-epoch mirror is not the producer's receipt.
+    full, _, checks, spans = clock_inputs(buf, clocks, events)
+    li = dict(clock_mhz=1., per_query_cycle_stamps=full[64*20:].reshape(20, 4, 16)[:, :, :4].tolist())
+    with pytest.raises(ValueError, match="epoch=3 row=11 lane=post_owner"):
+        summarize(events, li, 656, score_spans=dict(post_owner=public[:, 0, 4:16].reshape(20, 3, 4)[:, :, :2]))
+    density = summarize(events, li, 656, sibling_checks=checks, score_spans=spans)
+    assert density["epochs"][-1]["producer_even_mean_score_overlap_previous_service_us"] == 3
+    assert li["per_query_cycle_stamps"][11][0] == [10, 20, 150, 550]
+    service[2, 11, 1, 1] = 0
+    with pytest.raises(ValueError, match="duty R11 epoch=3"):
+        clock_inputs(buf, clocks, events)
+    producer[11, 0, 8] = 610
+    with pytest.raises(ValueError, match=r"producer R11 epoch=3 lane=0: begin=425 end=610"):
+        clock_inputs(buf, clocks, events)
 
 
 def test_completed_events_identify_executing_groups_even_with_no_posts():

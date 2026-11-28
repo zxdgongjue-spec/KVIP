@@ -122,6 +122,9 @@ def measure_packed(ex, proofs, serial, torch, states, sequence, config, director
         state = states[0]
         inputs = sequence.inputs
         state.reset()
+        if roster_dir is not None:
+            from bs20_roster_replay import DUTY_WORDS
+            state.bs20_buffer[DUTY_WORDS:].zero_()
         mhz = state.forward.calibrate_counter_mhz()
         four_ranks = launch is not None and launch.window_policy == "four-ranks"
         if four_ranks:
@@ -167,10 +170,13 @@ def measure_packed(ex, proofs, serial, torch, states, sequence, config, director
         check_ordered_index(state, inputs.captured_layout, inputs.captured_hot_valid)
         events = state.rotating.events.cpu().numpy().view("<u8").tolist()
         clocks = state.forward.times.cpu().numpy()
+        if roster_dir is not None:
+            from bs20_roster_replay import clock_inputs
+            clocks, producer, sibling_checks, score_spans = clock_inputs(state.bs20_buffer.cpu().numpy(), clocks, events)
         li = li_intervals(clocks, state.batch, mhz)
         if roster_dir is not None:
             from bs20_roster_replay import diagnostic
-            proofs.update(diagnostic(state, inputs, traffic, li, events, roster_dir))
+            proofs.update(diagnostic(state, inputs, traffic, li, events, roster_dir, producer))
         if four_ranks:
             proofs["separate_LI_diagnostic"] = li
             proofs["separate_window_event_u64"] = events
@@ -182,12 +188,19 @@ def measure_packed(ex, proofs, serial, torch, states, sequence, config, director
             count = len(events) - 1
             if not 1 <= count <= 3:
                 raise ValueError("16 timestamp words per query support at most three instrumented cold windows")
-            words = clocks[state.batch * 64:state.batch * 128].reshape(state.batch, 4, 16)
-            lane_times = words[:, :, 4:4 + 4 * count].reshape(state.batch, 4, count, 4)
-            sibling_checks = lane_times[:, 3, :, 2:].tolist()
-            score_spans = {name: lane_times[:, q, :, :2].tolist() for name, q in (("post_owner", 0), ("sibling", 3))}
+            if roster_dir is None:
+                words = clocks[state.batch * 64:state.batch * 128].reshape(state.batch, 4, 16)
+                lane_times = words[:, :, 4:4 + 4 * count].reshape(state.batch, 4, count, 4)
+                sibling_checks = lane_times[:, 3, :, 2:].tolist()
+                score_spans = {name: lane_times[:, q, :, :2].tolist() for name, q in (("post_owner", 0), ("sibling", 3))}
             if four_ranks:
-                proofs["separate_score_span_cycles"] = score_spans
+                if roster_dir is None:
+                    proofs["separate_score_span_cycles"] = score_spans
+                else:
+                    proofs["bs20_producer_score_span_cycles"] = score_spans
+                    if launch.bs20_arm == "fixed":
+                        proofs["separate_score_span_cycles"] = dict(post_owner=score_spans["producer_even"],
+                                                                   sibling=score_spans["producer_odd"])
                 proofs["separate_sibling_predecessor_cycles"] = sibling_checks
         winners = state.workspace.topk.cpu().numpy().reshape(state.batch, -1)
         sources = state.forward.events_src.cpu().numpy()
@@ -230,12 +243,14 @@ def save_packed(args, identity, inputs, proofs, workers, scratch_existed):
         useful = "/".join(str(w["used_by_final_topk"]) for w in windows)
         concurrent = "/".join(f"{v:.2f}" for v in density["adjacent_epochs_distinct_row_service_overlap_us"])
         sibling = "/".join(str(w.get("sibling_rows_arrived_before_previous_end", "NA")) for w in windows[1:])
-        scored = "/".join(str(w.get("sibling_score_overlaps_previous_service_rows", "NA")) for w in windows[1:])
+        lane = "producer_odd" if "bs20_measured" in proofs else "sibling"
+        scored = "/".join(str(w.get(f"{lane}_score_overlaps_previous_service_rows", "NA")) for w in windows[1:])
         detailed = ""
         if all("mean_sibling_exposed_previous_us" in w for w in windows[1:]):
             waits = "/".join(f"{w['mean_sibling_exposed_previous_us']:.2f}" for w in windows[1:])
-            scored_time = "/".join(f"{w['sibling_mean_score_overlap_previous_service_us']:.2f}" for w in windows[1:])
-            detailed = f" sibling_mean_exposed_wait_us={waits} sibling_mean_score_span_overlap_us={scored_time}"
+            key = f"{lane}_mean_score_overlap_previous_service_us"
+            scored_time = "/".join(f"{w[key]:.2f}" for w in windows[1:])
+            detailed = f" sibling_mean_exposed_wait_us={waits} {lane}_mean_score_span_overlap_us={scored_time}"
         if "split_role" in density:
             roles = density["split_role"]
             row = roles["rows"][roles["last_li3_row"]]
@@ -256,7 +271,7 @@ def save_packed(args, identity, inputs, proofs, workers, scratch_existed):
         print(f"G{args.group} BS{args.batch} WINDOW_DIAG posted_tokens={tokens} "
               f"useful_tokens={useful} first_useful_post_us={first_text} "
               f"post_owner_rows_arrived_before_previous_end={blocked} "
-              f"sibling_rows_arrived_before_previous_end={sibling} sibling_score_span_overlaps_previous_service_rows={scored} "
+              f"sibling_rows_arrived_before_previous_end={sibling} {lane}_score_span_overlaps_previous_service_rows={scored} "
               f"distinct_row_service_overlap_us={concurrent} "
               f"longest_gap_between_posts_us={gap}{detailed}")
     if proofs.get("large_window_policy") == "four-window-carry":

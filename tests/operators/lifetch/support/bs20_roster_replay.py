@@ -11,6 +11,11 @@ import numpy as np
 from bs20_roster import FOCUS, IDLE, duties
 
 
+DUTY_WORDS = 3 * 32
+SCORE_END = DUTY_WORDS + 20 * 2 * 32
+TRACE_END = SCORE_END + 3 * 20 * 2 * 32
+
+
 def sha(path):
     with path.open("rb") as src:
         return hashlib.file_digest(src, "sha256").hexdigest()
@@ -56,8 +61,8 @@ def bind(state, arm):
     words = state.forward.terminal.workspace.view(torch.int64)
     if words.numel() != 16 or int(words[12].item()) != 0:
         raise ValueError("Expected free terminal binding reserved[5]")
-    buf = torch.zeros(3*32 + 20*2*32, dtype=torch.int32, device=state.device)
-    buf[:96].copy_(torch.tensor(table, dtype=torch.int32, device=state.device).reshape(-1))
+    buf = torch.zeros(TRACE_END, dtype=torch.int32, device=state.device)
+    buf[:DUTY_WORDS].copy_(torch.tensor(table, dtype=torch.int32, device=state.device).reshape(-1))
     state.bs20_buffer, state.bs20_duties, state.bs20_phase = buf, table, phase
     words[12] = buf.data_ptr()
     root = os.environ.get("BS20_ROSTER_FIXED_ROOT")
@@ -146,7 +151,39 @@ def receipt(state, inputs, counts):
     return out
 
 
-def diagnostic(state, inputs, counts, li, events, out):
+def clock_inputs(buffer, clocks, events):
+    """Decode producer and duty clocks without reading another owner's cache line."""
+    if buffer.shape != (TRACE_END,) or buffer.dtype != np.int32:
+        raise ValueError(f"Unexpected BS20 clock buffer: {buffer.shape} {buffer.dtype}")
+    producer = buffer[DUTY_WORDS:SCORE_END].view("<u8").reshape(20, 2, 16)
+    duty = buffer[SCORE_END:].view("<u8").reshape(3, 20, 2, 16)
+    score = producer[:, :, 1:10].reshape(20, 2, 3, 3)
+    row_clocks = clocks.copy()
+    query = row_clocks[64*20:128*20].reshape(20, 4, 16)
+    query[:, :, 2] = producer[:, 0, 10, None]
+    query[:, :, 3] = duty[-1, :, 0, 2, None]
+    for r in range(20):
+        start, finish = map(int, query[r, 0, 2:4])
+        if not 0 < start <= events[0][r][0] <= events[-1][r][1] <= finish:
+            raise ValueError(f"Invalid BS20 LI3 boundary R{r}: start={start} finish={finish} "
+                             f"first_service={events[0][r][0]} last_commit={events[-1][r][1]}")
+        for w in range(3):
+            arrived, joined = map(int, duty[w, r, 1, :2])
+            event = events[w+1][r]
+            for lane, arrival in enumerate((event[4], arrived)):
+                begin, end, ready = map(int, score[r, lane, w])
+                if not 0 < begin <= end <= ready <= arrival <= event[1]:
+                    raise ValueError(f"Invalid BS20 producer R{r} epoch={w+1} lane={lane}: "
+                                     f"begin={begin} end={end} ready={ready} arrival={arrival} commit={event[1]}")
+            if not max(events[w][r][1], arrived) <= joined <= event[1]:
+                raise ValueError(f"Invalid BS20 duty R{r} epoch={w+1}: arrival={arrived} joined={joined} "
+                                 f"previous_commit={events[w][r][1]} commit={event[1]}")
+    checks = duty[:, :, 1, :2].transpose(1, 0, 2).tolist()
+    spans = {name: score[:, lane, :, :2].tolist() for lane, name in enumerate(("producer_even", "producer_odd"))}
+    return row_clocks, score, checks, spans
+
+
+def diagnostic(state, inputs, counts, li, events, out, score):
     from four_rank_accept_worker import device_journal
     from four_rank_controlled import list_digest
     journal = device_journal(state, inputs, state.pages, counts)
@@ -154,7 +191,6 @@ def diagnostic(state, inputs, counts, li, events, out):
     path = out/"bs20-journal.npz"
     np.savez_compressed(path, **journal)
     owners = check_owners(events, state.bs20_duties)
-    stamps = state.bs20_buffer[96:].cpu().numpy().view("<u8").reshape(20, 2, 16)
     mhz = li["clock_mhz"]
     origin = min(q[2] for row in li["per_query_cycle_stamps"] for q in row)
     winners = state.workspace.topk.cpu().numpy().reshape(20, -1)
@@ -163,11 +199,9 @@ def diagnostic(state, inputs, counts, li, events, out):
     for w in range(3):
         for r in range(20):
             e = events[w+1][r]
-            ready = max(int(v) for v in stamps[r, :, 3+3*w])
-            begin = stamps[r, :, 1+3*w]
-            end = stamps[r, :, 2+3*w]
-            if (np.any(begin == 0) or np.any(end < begin) or np.any(stamps[r, :, 3+3*w] < end)
-                    or not origin <= ready <= e[1]):
+            ready = int(score[r, :, w, 2].max())
+            begin = score[r, :, w, 0]
+            if not origin <= ready <= e[1]:
                 raise ValueError(f"Invalid producer clock R{r} cold window {w+1}")
             eligible = max(ready, events[w][r][1])
             useful = bool(np.isin(journal[f"r{r}_w{w+1}"][:, 0], winners[r]).any())

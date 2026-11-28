@@ -94,6 +94,12 @@ struct Inputs {
     __aicore__ inline __gm__ uint32_t* ScoreReady(uint32_t row, uint32_t lane) const {
         return roster + 3 * 32 + (row * 2 + lane) * 32;
     }
+#if KVIP_BS20_READY_CLOCKS
+    __aicore__ inline __gm__ uint64_t* DutyClock(uint32_t row, uint32_t epoch, uint32_t lane) const {
+        return reinterpret_cast<__gm__ uint64_t*>(roster + 3 * 32 + 20 * 2 * 32)
+               + (((epoch - 1) * 20 + row) * 2 + lane) * 16;
+    }
+#endif
 #endif
     rotating::RuntimeShape shape;
     uint32_t core, vecLane, helpers;
@@ -195,6 +201,16 @@ struct Inputs {
         auto times = reinterpret_cast<__gm__ uint64_t*>(stream->times) + shape.batch * 64 + (row * 4 + q) * 16;
         times[slot] = value;
         kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(times), 128);
+    }
+
+    __aicore__ inline void EndLI3(uint32_t row, uint64_t value) const {
+#if KVIP_BS20_READY_CLOCKS
+        auto line = DutyClock(row, shape.rounds - 1, 0);
+        line[2] = value;
+        kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+#else
+        for (uint32_t q = 0; q < 4; ++q) Stamp(row, q, 3, value);
+#endif
     }
 };
 
@@ -419,7 +435,9 @@ __aicore__ inline void ServiceDuty(const Inputs& input, uint32_t row, Indexer& o
     const auto span = large_li::Window(plan.start, plan.end, input.shape.rounds, epoch);
     op.vectorService.AllocEventID();
     op.vectorService.AdvanceLargeWindowPair(row, epoch, span.end * 128
-#if KVIP_TEST_SIBLING_TRACE
+#if KVIP_BS20_READY_CLOCKS
+        , input.DutyClock(row, epoch, input.vecLane)
+#elif KVIP_TEST_SIBLING_TRACE
         , reinterpret_cast<__gm__ uint64_t*>(ready)[1 + 3 * (epoch - 1)]
         , reinterpret_cast<__gm__ uint64_t*>(ready)[2 + 3 * (epoch - 1)]
 #endif
@@ -430,8 +448,7 @@ __aicore__ inline void ServiceDuty(const Inputs& input, uint32_t row, Indexer& o
     FinishPair(input, plan, op, epoch);
     op.vectorService.FreeEventID();
     if (!input.vecLane && epoch + 1 == input.shape.rounds && input.Trace()) {
-        const uint64_t end = GetSystemCycle();
-        for (uint32_t q = 0; q < 4; ++q) input.Stamp(row, q, 3, end);
+        input.EndLI3(row, GetSystemCycle());
     }
 }
 #endif
@@ -450,9 +467,15 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
         if (!input.vecLane) {
             if (input.Trace()) {
                 uint64_t start = GetSystemCycle();
+#if KVIP_BS20_READY_CLOCKS
+                auto line = reinterpret_cast<__gm__ uint64_t*>(input.ScoreReady(plan.row, 0));
+                line[10] = start;
+                kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+#else
                 for (uint32_t q = 0; q < 4; ++q) {
                     input.Stamp(plan.row, q, 2, start);
                 }
+#endif
             }
             PublishProgress(input, plan.row, 0, 4, plan.start);
             op.vectorService.AllocEventID();
@@ -504,7 +527,9 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
             PublishProgress(input, plan.row, input.vecLane * 2, 2, span.end);
             op.vectorService.AllocEventID();
             op.vectorService.AdvanceLargeWindowPair(plan.row, epoch, span.end * 128
-#if KVIP_TEST_SIBLING_TRACE
+#if KVIP_BS20_READY_CLOCKS
+                                                    , input.DutyClock(plan.row, epoch, input.vecLane)
+#elif KVIP_TEST_SIBLING_TRACE
                                                     , scoreBegin, scoreEnd
 #endif
             );
@@ -542,10 +567,7 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
     if ASCEND_IS_AIV {
 #if !KVIP_BS20_COLD_ROSTER
         if (!input.vecLane && input.Trace()) {
-            uint64_t end = GetSystemCycle();
-            for (uint32_t q = 0; q < 4; ++q) {
-                input.Stamp(plan.row, q, 3, end);
-            }
+            input.EndLI3(plan.row, GetSystemCycle());
         }
 #endif
     }

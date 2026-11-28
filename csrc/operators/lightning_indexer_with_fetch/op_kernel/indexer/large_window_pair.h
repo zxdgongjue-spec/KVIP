@@ -2,7 +2,9 @@
 // A vector lane owns two disjoint 128-byte TopK headers and two winner lists.
 // The original single writer still consumes all four lists and updates covered.
 __aicore__ inline void AdvanceLargeWindowPair(uint32_t row, uint32_t epoch, uint32_t ready
-#if KVIP_TEST_SIBLING_TRACE
+#if KVIP_BS20_READY_CLOCKS
+                                              , __gm__ uint64_t* dutyClock
+#elif KVIP_TEST_SIBLING_TRACE
                                               , uint64_t scoreBegin, uint64_t scoreEnd
 #elif KVIP_BS32_SHARE_FINAL && KVIP_TEST_SPLIT_ROLE_TRACE
                                               , uint64_t* rankBegin
@@ -33,7 +35,15 @@ __aicore__ inline void AdvanceLargeWindowPair(uint32_t row, uint32_t epoch, uint
 #if KVIP_BS32_SHARE_FINAL && KVIP_TEST_SPLIT_ROLE_TRACE
     *rankBegin = begin;
 #endif
-#if KVIP_TEST_SIBLING_TRACE
+#if KVIP_BS20_READY_CLOCKS
+    if (trace && first) {
+        // A different group can own this row in each epoch. Never mirror into
+        // the producer's per-Q line (its final-window slots also serve LI2).
+        dutyClock[0] = siblingArrival;
+        dutyClock[1] = begin;
+        kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(dutyClock), 128);
+    }
+#elif KVIP_TEST_SIBLING_TRACE
     if (trace) {
         // Two cold epochs, two separate cache lines. Store only after all
         // clocks so publishing a stamp cannot lengthen the measured wait.
