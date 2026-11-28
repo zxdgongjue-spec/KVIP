@@ -33,7 +33,7 @@ __aicore__ inline void RunLi(GM_ADDR bindings
                              , GM_ADDR ready
 #endif
 #if KVIP_WINDOW_Q1
-                             , GM_ADDR windowQ1 = nullptr
+                             , GM_ADDR windowQ1 = nullptr, bool windowQ2 = false
 #endif
 ) {
     using namespace AscendC; using namespace QLICommon;
@@ -73,6 +73,7 @@ __aicore__ inline void RunLi(GM_ADDR bindings
         op.vectorService.SetRotationContext(P(14));
 #if KVIP_WINDOW_Q1
         op.vectorService.windowQ1_ = splitSequence ? windowQ1 : nullptr;
+        op.vectorService.windowQ2_ = windowQ2;
 #endif
     }
     if constexpr (Phase == SequenceLiPhase::Hot) {
