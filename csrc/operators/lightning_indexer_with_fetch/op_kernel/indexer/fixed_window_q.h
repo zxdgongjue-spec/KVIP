@@ -6,7 +6,7 @@ constexpr uint32_t kCreditOptionOffset = 224;
 constexpr uint32_t kScratchOffset = 232;
 constexpr uint32_t kWindowModeOffset = 240;
 constexpr uint32_t kScoreReassignOffset = 248;
-enum WindowMode : uint32_t { LastOnly = 0, AllCold = 1, AllWindows = 2, LastPair = 3 };
+enum WindowMode : uint32_t { LastOnly = 0, AllCold = 1, AllWindows = 2, LastPair = 3, LastQ3Remap = 4 };
 constexpr uint32_t kBanks = 2;
 
 __aicore__ inline bool DeferCredits(GM_ADDR workspace, const rotating::RuntimeShape& shape)
@@ -57,7 +57,13 @@ __aicore__ inline WindowMode Mode(GM_ADDR workspace)
     const auto mode = *reinterpret_cast<__gm__ const uint64_t*>(workspace + kWindowModeOffset);
     if (mode == AllWindows) return AllWindows;
     if (mode == LastPair) return LastPair;
+    if (mode == LastQ3Remap) return LastQ3Remap;
     return mode == AllCold ? AllCold : LastOnly;
+}
+
+__aicore__ inline bool SupportsQ3Remap(const rotating::RuntimeShape& shape, bool fixedScore, uint32_t groups)
+{
+    return groups == 32 && (fixedScore ? shape.batch == 8 : shape.batch == 16);
 }
 
 __aicore__ inline bool ReassignScores(GM_ADDR workspace, const rotating::RuntimeShape& shape)
@@ -87,13 +93,15 @@ __aicore__ inline GM_ADDR EpochScratch(GM_ADDR scratch, const rotating::RuntimeS
 
 struct Assignment {
     uint32_t row, query;
+    uint32_t secondQuery = 0;
 };
 
 __aicore__ inline Assignment Helper(const rotating::RuntimeShape& shape, uint32_t aiv,
                                     uint32_t epoch)
 {
     // Original logical scorer lanes are sufficient at every supported batch.
-    // Extra physical history partitions never enter the window rendezvous.
+    // This maps the original logical partitions. A remapped helper can reuse
+    // that row assignment from a second physical Score partition below.
     if (aiv >= shape.liCores * 2) return {0, 0};
     if (shape.batch == 1) {
         // Service row zero owns AIV0 in W0 and AIV2 in W1. Its three
@@ -110,9 +118,27 @@ __aicore__ inline Assignment Helper(const rotating::RuntimeShape& shape, uint32_
     return {row, (ownerEpoch + shape.rounds - epoch) % shape.rounds};
 }
 
-__aicore__ inline Assignment Helper(const rotating::RuntimeShape& shape, uint32_t aiv)
+__aicore__ inline Assignment LastHelper(const rotating::RuntimeShape& shape, uint32_t aiv, WindowMode mode)
 {
-    return Helper(shape, aiv, shape.rounds - 1);
+    const uint32_t logicalAivs = 2 * shape.liCores;
+    const uint32_t epoch = shape.rounds - 1;
+    if (mode == LastQ3Remap && shape.batch == 8 && aiv >= logicalAivs) {
+        // Reuse part 1 of the original Q1 lane's Score group. This partition
+        // finishes its own Score work without doing rotating Service.
+        const auto task = Helper(shape, aiv - logicalAivs, epoch);
+        return task.query == 1 ? Assignment{task.row, 3} : Assignment{};
+    }
+    auto task = Helper(shape, aiv, epoch);
+    if (mode == LastPair) {
+        if (task.query != 2) return {};
+        task.secondQuery = 3;
+    } else if (mode == LastQ3Remap) {
+        if (task.query == 3) return {};
+        // Native BS16 uses all 64 AIVs for Score. Let the early Q1 helper
+        // publish Q1 and then compute Q3 with the same owner snapshot.
+        if (shape.batch == 16 && task.query == 1) task.secondQuery = 3;
+    }
+    return task;
 }
 
 __aicore__ inline GM_ADDR Line(GM_ADDR scratch, uint32_t row, uint32_t line)

@@ -648,9 +648,26 @@ GM_ADDR fixedWindowScratch_ = nullptr;
 fixed_window_q::WindowMode fixedWindowMode_ = fixed_window_q::LastOnly;
 
 __aicore__ inline void BindFixedWindowQ() {
-    if (uint32_t(blockId_) >= runtimeShape_.liCores * 2) return;
-    fixedWindowScratch_ = fixed_window_q::Scratch(streamingWorkspace_, runtimeShape_);
-    if (fixedWindowScratch_) fixedWindowMode_ = fixed_window_q::Mode(streamingWorkspace_);
+    const uint32_t aiv = blockId_;
+    const bool extra = aiv >= runtimeShape_.liCores * 2;
+#if KVIP_FIXED_SCORE_SHARDS
+    constexpr bool fixedScore = true;
+    if (extra && runtimeShape_.batch != 8) return;
+    if (extra && !fixed_window_q::LastHelper(runtimeShape_, aiv, fixed_window_q::LastQ3Remap).query) return;
+#else
+    constexpr bool fixedScore = false;
+    if (extra) return;
+#endif
+    const auto scratch = fixed_window_q::Scratch(streamingWorkspace_, runtimeShape_);
+    if (!scratch) return;
+    const auto mode = fixed_window_q::Mode(streamingWorkspace_);
+    if (mode == fixed_window_q::LastQ3Remap) {
+        if (!fixed_window_q::SupportsQ3Remap(runtimeShape_, fixedScore, GetBlockNum())) return;
+    } else if (extra) {
+        return;
+    }
+    fixedWindowMode_ = mode;
+    fixedWindowScratch_ = scratch;
 }
 
 __aicore__ inline GM_ADDR FixedWindowScratch(uint32_t epoch) const {
@@ -715,8 +732,7 @@ __aicore__ inline void PublishFixedWindowQuery(GM_ADDR scratch, uint32_t row, ui
     fixed_window_q::Publish(scratch, row, q, 1);
 }
 
-__aicore__ inline void RunFixedWindowHelper(fixed_window_q::Assignment task, uint32_t epoch,
-                                            uint32_t queryCount = 1) {
+__aicore__ inline void RunFixedWindowHelper(fixed_window_q::Assignment task, uint32_t epoch) {
     const auto scratch = FixedWindowScratch(epoch);
     KVIP_TRACE_BEGIN(snapshotWait, KVIP_TRACE_WORKSPACE(streamingWorkspace_), Cold, WindowQSnapshotWait,
         epoch, task.row * 4 + task.query);
@@ -726,9 +742,11 @@ __aicore__ inline void RunFixedWindowHelper(fixed_window_q::Assignment task, uin
     const auto ends = reinterpret_cast<__gm__ const uint32_t*>(ctx->queryEnds);
     const uint32_t scan = rotating::ActiveScanHistory(runtimeShape_, ends, task.row);
     const uint32_t half = rotating::SequenceHalfWindow(runtimeShape_, scan);
-    for (uint32_t q = task.query; q < task.query + queryCount; ++q) {
-        RunFixedWindowQuery(scratch, task.row, q, half, epoch, false);
-        PublishFixedWindowQuery(scratch, task.row, q);
+    RunFixedWindowQuery(scratch, task.row, task.query, half, epoch, false);
+    PublishFixedWindowQuery(scratch, task.row, task.query);
+    if (task.secondQuery) {
+        RunFixedWindowQuery(scratch, task.row, task.secondQuery, half, epoch, false);
+        PublishFixedWindowQuery(scratch, task.row, task.secondQuery);
     }
 }
 
@@ -755,12 +773,10 @@ __aicore__ inline void HelpFixedIntermediateWindowQ(uint32_t epoch) {
 
 __aicore__ inline void HelpFixedWindowQ() {
     if (!fixedWindowScratch_) return;
-    const auto task = fixed_window_q::Helper(runtimeShape_, blockId_);
-    const bool pair = fixedWindowMode_ == fixed_window_q::LastPair;
-    // The existing Q2 lane handles both Q2 and Q3 after its last Score drain.
-    if (!task.query || (pair && task.query != 2)) return;
+    const auto task = fixed_window_q::LastHelper(runtimeShape_, blockId_, fixedWindowMode_);
+    if (!task.query) return;
     SetFlag<HardEvent::MTE3_S>(EVENT_ID5); WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
-    RunFixedWindowHelper(task, runtimeShape_.rounds - 1, pair ? 2 : 1);
+    RunFixedWindowHelper(task, runtimeShape_.rounds - 1);
 }
 
 __aicore__ inline void JoinFixedWindowQueries(uint32_t row, uint32_t epoch, uint32_t half, bool empty) {
