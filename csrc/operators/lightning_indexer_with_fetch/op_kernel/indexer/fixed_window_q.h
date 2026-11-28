@@ -4,8 +4,8 @@
 namespace fixed_window_q {
 constexpr uint32_t kCreditOptionOffset = 224;
 constexpr uint32_t kScratchOffset = 232;
-constexpr uint32_t kAllColdOptionOffset = 240;
-constexpr uint32_t kAllColdGroups = 32;
+constexpr uint32_t kWindowModeOffset = 240;
+enum WindowMode : uint32_t { LastOnly = 0, AllCold = 1, AllWindows = 2 };
 constexpr uint32_t kBanks = 2;
 
 __aicore__ inline bool DeferCredits(GM_ADDR workspace, const rotating::RuntimeShape& shape)
@@ -37,7 +37,7 @@ struct Completion {
 };
 
 static_assert(sizeof(Snapshot) <= kLineBytes && sizeof(Completion) <= kLineBytes);
-static_assert(kAllColdOptionOffset + sizeof(uint64_t) <= sizeof(pipeline_ab::Args));
+static_assert(kWindowModeOffset + sizeof(uint64_t) <= sizeof(pipeline_ab::Args));
 
 __aicore__ inline GM_ADDR Scratch(GM_ADDR workspace, const rotating::RuntimeShape& shape)
 {
@@ -45,52 +45,60 @@ __aicore__ inline GM_ADDR Scratch(GM_ADDR workspace, const rotating::RuntimeShap
     if (!workspace || !shape.splitQ || shape.aicCount != 32 || shape.indexHeads != 32 ||
         shape.finalWorkers != 4 || shape.liCores != 2 * batch ||
         shape.serviceAics != (batch + 1) / 2 || shape.serviceLanes != 2 * shape.serviceAics ||
-        (batch != 1 && batch != 2 && batch != 4 && batch != 8) ||
+        (batch != 1 && batch != 2 && batch != 4 && batch != 8 && batch != 16) ||
         shape.rounds != (batch == 1 ? 2U : 4U) || shape.resident != 16384 ||
         (shape.history != 131072 && shape.history != 131328) || shape.tokenBytes != 656) return nullptr;
     return reinterpret_cast<GM_ADDR>(*reinterpret_cast<__gm__ const uint64_t*>(workspace + kScratchOffset));
 }
 
-__aicore__ inline bool AllColdWindows(GM_ADDR workspace, const rotating::RuntimeShape& shape)
+__aicore__ inline WindowMode Mode(GM_ADDR workspace)
 {
-    return workspace && shape.batch == 4 && shape.rounds == 4 && shape.liCores == 8 &&
-        *reinterpret_cast<__gm__ const uint64_t*>(workspace + kAllColdOptionOffset) == 1;
+    const auto mode = *reinterpret_cast<__gm__ const uint64_t*>(workspace + kWindowModeOffset);
+    if (mode == AllWindows) return AllWindows;
+    return mode == AllCold ? AllCold : LastOnly;
+}
+
+__aicore__ inline uint32_t FirstEpoch(WindowMode mode, uint32_t rounds)
+{
+    if (mode == LastOnly) return rounds - 1;
+    return mode == AllCold ? 1 : 0;
 }
 
 __aicore__ inline GM_ADDR EpochScratch(GM_ADDR scratch, const rotating::RuntimeShape& shape,
-                                      bool allCold, uint32_t epoch)
+                                      WindowMode mode, uint32_t epoch)
 {
-    // All-Cold W1..W3 each have an independent row-major mailbox block.
-    return allCold ? scratch + (epoch - 1) * shape.batch * kLinesPerRow * kLineBytes : scratch;
+    return scratch + (epoch - FirstEpoch(mode, shape.rounds)) *
+        shape.batch * kLinesPerRow * kLineBytes;
 }
 
 struct Assignment {
     uint32_t row, query;
 };
 
-__aicore__ inline Assignment ColdHelper(const rotating::RuntimeShape& shape, uint32_t aiv,
-                                        uint32_t epoch)
+__aicore__ inline Assignment Helper(const rotating::RuntimeShape& shape, uint32_t aiv,
+                                    uint32_t epoch)
 {
-    const uint32_t physical = aiv / 2;
-    // The score partitions in a logical MIX group have disjoint ownership.
-    // Keep part zero as the rotating owner and map parts 1..3 to Q1..3.
-    const uint32_t query = physical / shape.liCores;
-    const uint32_t group = physical % shape.liCores;
-    const uint32_t ownerEpoch = rotating::ServiceRank(shape.batch, shape.splitQ, group) / shape.serviceAics;
-    if (!epoch || epoch != ownerEpoch || !query || query >= kQueries) return {0, 0};
-    return {rotating::ServiceLane(shape.batch, shape.splitQ, shape.serviceAics, group, aiv % 2), query};
+    // Original logical scorer lanes are sufficient at every supported batch.
+    // Extra physical history partitions never enter the window rendezvous.
+    if (aiv >= shape.liCores * 2) return {0, 0};
+    if (shape.batch == 1) {
+        // Service row zero owns AIV0 in W0 and AIV2 in W1. Its three
+        // helpers include the current epoch's empty-lane Service AIV.
+        const uint32_t owner = epoch * 2;
+        if (aiv == owner) return {0, 0};
+        return {0, aiv < owner ? aiv + 1 : aiv};
+    }
+    const uint32_t group = aiv / 2;
+    const uint32_t ownerEpoch =
+        rotating::ServiceRank(shape.batch, shape.splitQ, group) / shape.serviceAics;
+    const uint32_t row =
+        rotating::ServiceLane(shape.batch, shape.splitQ, shape.serviceAics, group, aiv % 2);
+    return {row, (ownerEpoch + shape.rounds - epoch) % shape.rounds};
 }
 
 __aicore__ inline Assignment Helper(const rotating::RuntimeShape& shape, uint32_t aiv)
 {
-    // Both score variants use the original logical AIVs for window work.
-    // Additional physical K producers never join the window rendezvous.
-    if (aiv >= shape.liCores * 2) return {0, 0};
-    if (shape.batch == 1) return {0, aiv < 2 ? aiv + 1 : aiv == 3 ? 3U : 0U};
-    const auto group = aiv / 2;
-    const auto epoch = rotating::ServiceRank(shape.batch, shape.splitQ, group) / shape.serviceAics;
-    const auto row = rotating::ServiceLane(shape.batch, shape.splitQ, shape.serviceAics, group, aiv % 2);
-    return {row, epoch == shape.rounds - 1 ? 0U : epoch + 1};
+    return Helper(shape, aiv, shape.rounds - 1);
 }
 
 __aicore__ inline GM_ADDR Line(GM_ADDR scratch, uint32_t row, uint32_t line)
@@ -127,9 +135,8 @@ __aicore__ inline void Reset(GM_ADDR workspace, const rotating::RuntimeShape& sh
 {
     auto scratch = Scratch(workspace, shape);
     if (!scratch || aiv >= shape.batch * kQueries) return;
-    const bool allCold = AllColdWindows(workspace, shape);
-    const uint32_t firstEpoch = allCold ? 1 : shape.rounds - 1;
-    for (uint32_t epoch = firstEpoch; epoch < shape.rounds; ++epoch)
-        Publish(EpochScratch(scratch, shape, allCold, epoch), aiv / kQueries, aiv % kQueries, 0);
+    const auto mode = Mode(workspace);
+    for (uint32_t epoch = FirstEpoch(mode, shape.rounds); epoch < shape.rounds; ++epoch)
+        Publish(EpochScratch(scratch, shape, mode, epoch), aiv / kQueries, aiv % kQueries, 0);
 }
 }

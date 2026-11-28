@@ -935,6 +935,11 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
                     vectorService.PrepareRotationProgress();
                 }
                 if (serviceEpoch == 0) vectorService.RotateFetch(0, serviceHalf);
+#if KVIP_URMA_WINDOW_LI && !KVIP_LARGE_BATCH_LI
+                // Preserve even the BS1 empty lane's Service completion.
+                // Its AIV joins row zero's Q work only after publishing it.
+                vectorService.HelpFixedIntermediateWindowQ(0);
+#endif
             }
             uint32_t begin = resident_ / S2_BASE_SIZE + shard * half;
             for (uint32_t epoch = 1; epoch < runtimeShape_.rounds; ++epoch, begin += 2 * half) {
@@ -983,8 +988,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
 #endif
                 if ASCEND_IS_AIV {
                     if (serviceEpoch == epoch) vectorService.RotateFetch(epoch, serviceHalf);
-#if KVIP_FIXED_SCORE_SHARDS && KVIP_URMA_WINDOW_LI && !KVIP_LARGE_BATCH_LI
-                    else if (part) vectorService.HelpFixedColdWindowQ(epoch);
+#if KVIP_URMA_WINDOW_LI && !KVIP_LARGE_BATCH_LI
+                    vectorService.HelpFixedIntermediateWindowQ(epoch);
 #endif
                 }
             }

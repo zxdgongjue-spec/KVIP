@@ -645,39 +645,20 @@ __aicore__ inline void DrainWindowCopies() {
 }
 #if KVIP_URMA_WINDOW_LI && !KVIP_LARGE_BATCH_LI
 GM_ADDR fixedWindowScratch_ = nullptr;
-#if KVIP_FIXED_SCORE_SHARDS
-bool allColdWindowQ_ = false;
-#endif
+fixed_window_q::WindowMode fixedWindowMode_ = fixed_window_q::LastOnly;
 
 __aicore__ inline void BindFixedWindowQ() {
-    const auto scratch = fixed_window_q::Scratch(streamingWorkspace_, runtimeShape_);
-    if (!scratch) return;
-    if (fixed_window_q::AllColdWindows(streamingWorkspace_, runtimeShape_)) {
-#if KVIP_FIXED_SCORE_SHARDS
-        if (GetBlockNum() == fixed_window_q::kAllColdGroups) {
-            fixedWindowScratch_ = scratch;
-            allColdWindowQ_ = true;
-        }
-#endif
-        return;
-    }
-    if (uint32_t(blockId_) < runtimeShape_.liCores * 2) fixedWindowScratch_ = scratch;
+    if (uint32_t(blockId_) >= runtimeShape_.liCores * 2) return;
+    fixedWindowScratch_ = fixed_window_q::Scratch(streamingWorkspace_, runtimeShape_);
+    if (fixedWindowScratch_) fixedWindowMode_ = fixed_window_q::Mode(streamingWorkspace_);
 }
 
 __aicore__ inline GM_ADDR FixedWindowScratch(uint32_t epoch) const {
-#if KVIP_FIXED_SCORE_SHARDS
-    return fixed_window_q::EpochScratch(fixedWindowScratch_, runtimeShape_, allColdWindowQ_, epoch);
-#else
-    return fixedWindowScratch_;
-#endif
+    return fixed_window_q::EpochScratch(fixedWindowScratch_, runtimeShape_, fixedWindowMode_, epoch);
 }
 
 __aicore__ inline bool UseFixedWindowQ(uint32_t epoch) const {
-    if (!fixedWindowScratch_) return false;
-#if KVIP_FIXED_SCORE_SHARDS
-    if (allColdWindowQ_) return epoch != 0;
-#endif
-    return epoch + 1 == runtimeShape_.rounds;
+    return fixedWindowScratch_ && epoch >= fixed_window_q::FirstEpoch(fixedWindowMode_, runtimeShape_.rounds);
 }
 
 __aicore__ inline void RunFixedWindowQuery(GM_ADDR scratch, uint32_t row, uint32_t q,
@@ -744,18 +725,26 @@ __aicore__ inline void RunFixedWindowHelper(fixed_window_q::Assignment task, uin
     fixed_window_q::Publish(scratch, task.row, task.query, 1);
 }
 
-#if KVIP_FIXED_SCORE_SHARDS
-__aicore__ inline void HelpFixedColdWindowQ(uint32_t epoch) {
-    // Keep the existing W3 helper mapping for both Q1 variants.
-    if (!allColdWindowQ_ || epoch + 1 == runtimeShape_.rounds) return;
-    const auto task = fixed_window_q::ColdHelper(runtimeShape_, blockId_, epoch);
+__aicore__ inline void HelpFixedIntermediateWindowQ(uint32_t epoch) {
+    // W0 consumes resident state from Threshold. For later windows the fixed
+    // scorer has already drained and published its own progress at this point.
+    // Finish any native Score publication before waiting for the owner.
+    if (epoch + 1 == runtimeShape_.rounds || !UseFixedWindowQ(epoch)) return;
+    const auto task = fixed_window_q::Helper(runtimeShape_, blockId_, epoch);
     if (!task.query) return;
-    // Called after this AIV drained its score/predicate MTE3 and made its
-    // partition ready. Future scoring must not be required by this join.
-    // Additional partitions never use scoreOutLocal_ as the progress table.
-    RunFixedWindowHelper(task, epoch);
-}
+#if !KVIP_FIXED_SCORE_SHARDS
+    if (epoch) {
+        KVIP_TRACE_BEGIN(drain, KVIP_TRACE_WORKSPACE(streamingWorkspace_), Cold,
+            LiScoreOutputDrain, epoch, task.row);
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID5);
+        WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
+    }
 #endif
+    RunFixedWindowHelper(task, epoch);
+    KVIP_TRACE_BEGIN(restoreScope, KVIP_TRACE_WORKSPACE(streamingWorkspace_), Cold,
+        ColdProgressPrepare, epoch, task.row);
+    PrepareRotationProgress();
+}
 
 __aicore__ inline void HelpFixedWindowQ() {
     if (!fixedWindowScratch_) return;
