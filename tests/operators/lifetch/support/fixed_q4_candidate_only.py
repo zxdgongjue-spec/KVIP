@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from fixed_q4_window_ranks import read_blocks
+from large_batch_input import donor_rows, parse_bs20_donor_phase
 from large_batch_placement import field
 from reporting import atomic_json
 
@@ -28,7 +29,13 @@ def cell(root, group, batch):
     record = json.loads(path.read_text())
     if record.get("selection_oracle") != "captured_logical_scores" or record.get("serial_oracle") is not None:
         raise ValueError(f"Unexpected correctness oracle at {path}")
-    expected_donors = list(range(16)) + [i * 16 // (batch - 16) for i in range(batch - 16)]
+    phase_file = root / "bs20_score_donor_phase.txt"
+    donor_phase = 0
+    if phase_file.is_file():
+        if batch != 20 or roster_arm not in ("fixed", "rolling"):
+            raise ValueError(f"Unexpected BS20 donor phase at {root}")
+        donor_phase = parse_bs20_donor_phase(phase_file.read_text().strip())
+    expected_donors = donor_rows(batch, donor_phase=donor_phase)
     if identity["donor_rows"] != expected_donors or identity["protocol"] != "ten_independent_states_one_graph_one_event_v1":
         raise ValueError(f"Unexpected donor requests or protocol at {path}")
     graph = observed["graph"]

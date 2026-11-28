@@ -390,7 +390,7 @@ def test_score_helper_resume_runs_only_guarded_arms(monkeypatch, tmp_path):
     data = json.loads(archive.read_text())
     monkeypatch.setenv("PEER_G2_WORK", str(tmp_path))
     monkeypatch.setattr(exp, "admit", lambda *_: "0")
-    monkeypatch.setattr(bs20_guard_resume, "recover_natural", lambda *_: (data, tmp_path / "old_fixed"))
+    monkeypatch.setattr(bs20_guard_resume, "recover_natural", lambda *_, **__: (data, tmp_path / "old_fixed"))
     monkeypatch.setattr(exp, "field", lambda *_: bs20_guard_resume.ORIGINAL_SCORER)
     calls = []
 

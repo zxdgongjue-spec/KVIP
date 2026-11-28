@@ -72,3 +72,16 @@ def test_fused_only_report_requires_ten_validated_calls_and_local_mapping(tmp_pa
     path.write_text(json.dumps(row))
     with pytest.raises(ValueError, match="mismatched packed result"):
         cell(root, group, batch)
+
+    path = root / "g2/bs20/block1/fused/packed_result.json"
+    row = json.loads(path.read_text())
+    row["identity"]["donor_rows"] = [*range(16), 2, 6, 10, 14]
+    path.write_text(json.dumps(row))
+    with pytest.raises(ValueError, match="Unexpected donor requests"):
+        cell(root, 2, 20)
+    (root / "bs20_roster_arm.txt").write_text("fixed\n")
+    (root / "bs20_score_donor_phase.txt").write_text("2\n")
+    assert cell(root, 2, 20)["correctness"] == "PASS"
+    (root / "bs20_score_donor_phase.txt").write_text("3\n")
+    with pytest.raises(ValueError, match="Unexpected donor requests"):
+        cell(root, 2, 20)

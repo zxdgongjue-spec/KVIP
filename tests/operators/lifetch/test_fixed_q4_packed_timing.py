@@ -209,3 +209,60 @@ def test_shared_final_timing_image_cannot_be_used_for_trace():
         state.forward.diagnostics_enabled = not trace
         with pytest.raises(ValueError, match="diagnostic flag"):
             state.forward.terminal_function(1, 2, 3, 4)
+
+def test_official_graph_protocol_uses_same_submission_for_profiler_and_event_pair(monkeypatch, tmp_path):
+    import json
+    from contextlib import nullcontext
+    from fixed_q4_packed_timing import profile_fixed_graph_batch
+
+    names = ["v9_li_large_hot", "v9_li_large_four_ranks", "v9_parallel_terminal_large"]
+    events = fixture(names)
+    events[0]["name"] = "lifetch_measured_graph"
+    observed = []
+
+    class Profiler:
+        def __enter__(self):
+            observed.append("profile_begin")
+
+        def __exit__(self, *args):
+            observed.append("profile_end")
+
+        def export_chrome_trace(self, path):
+            Path(path).write_text(json.dumps(events))
+
+    class Event:
+        def __init__(self, *, enable_timing):
+            assert enable_timing
+
+        def record(self, stream):
+            observed.append("event")
+
+        def synchronize(self):
+            observed.append("event_done")
+
+        def elapsed_time(self, end):
+            return 1.0
+
+    class Graph:
+        def replay(self):
+            observed.append("replay")
+
+        def completed(self):
+            observed.append("replay_done")
+
+        def submission_receipt(self):
+            return dict(captured_graphs=1, calls_per_graph=10, independent_states=10, warmup_graph_submissions=4,
+                        official_graph_submissions=observed.count("replay"), official_calls=10*observed.count("replay"))
+
+    npu_prof = SimpleNamespace(profile=lambda **kw: Profiler(), ProfilerActivity=SimpleNamespace(CPU=0, NPU=1))
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(profiler=npu_prof))
+    monkeypatch.setitem(sys.modules, "torch.profiler", SimpleNamespace(record_function=lambda _: nullcontext()))
+    result = profile_fixed_graph_batch(SimpleNamespace(npu=SimpleNamespace(Event=Event)), Graph(), batch=20, calls=10,
+        folder=tmp_path, stream=SimpleNamespace(synchronize=lambda: None), expected_li23=names[1])
+    assert observed == ["profile_begin", "event", "replay", "event", "event_done", "replay_done", "profile_end"]
+    packed = result["packed"]
+    assert packed["graph_event_us"] == 1000 and packed["graph_mean_us"] == 100
+    assert packed["graph_protocol"] == dict(captured_graphs=1, calls_per_graph=10, independent_states=10,
+        warmup_graph_submissions=4, official_graph_submissions=1, official_calls=10, device_event_pairs=1,
+        profiled_official_submission=True, separate_profiler_submissions=0, profiled_calls=10)
+    assert json.loads((tmp_path / "graph_profile.json").read_text())["packed"] == packed

@@ -16,7 +16,7 @@ import subprocess
 
 import numpy as np
 
-from large_batch_input import FIXED_BATCHES, GROUPS, input_digest, load
+from large_batch_input import FIXED_BATCHES, GROUPS, input_digest, load, parse_bs20_donor_phase
 from large_batch_reference import compute_reference, reference_identity, stage_serial
 from reporting import atomic_json
 from workloads import ReplayPagePlan, configuration
@@ -745,7 +745,13 @@ def run(args):
         raise ValueError("The captured-score oracle requires a standalone four-rank fused packed replay")
     if args.arm == "fused" and not args.captured_score_oracle and args.serial_result is None:
         raise ValueError("The fused arm requires the matching strong serial result")
-    sequence, donors = load(args.trace.resolve(), args.group, args.round, args.batch, args.cohort, args.prepared)
+    donor_phase = parse_bs20_donor_phase(os.environ.get("BS20_SCORE_DONOR_PHASE", "0"))
+    if donor_phase and (args.batch != 20 or not args.captured_score_oracle
+                        or os.environ.get("BS20_SCORE_HELPERS") != "1"
+                        or os.environ.get("BS20_ROSTER_ARM") not in ("fixed", "rolling")):
+        raise ValueError("A shifted donor phase requires the BS20 scoring-helper experiment")
+    sequence, donors = load(args.trace.resolve(), args.group, args.round, args.batch, args.cohort, args.prepared,
+                            donor_phase=donor_phase)
     inputs = sequence.inputs
     pages = ReplayPagePlan(sequence)
     fingerprint = input_digest(inputs, pages, donors)

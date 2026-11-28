@@ -27,15 +27,19 @@ def _local_identity(root, card):
     return boot.is_file() and field(root, "boot_id") == boot.read_text().strip()
 
 
-def recover_natural(path, card, phase, repo, load_arm):
+def recover_natural(path, card, phase, repo, load_arm, donor_phase=0):
     """Return the verified natural comparison and its fixed-owner journal root."""
     from .bs20_roster_replay import reference, sha
+    from .large_batch_input import donor_rows
 
     data = json.loads(Path(path).read_text())
+    expected_donors = donor_rows(20, donor_phase=donor_phase)
     if (data.get("physical_npu") != int(card) or data.get("phase_base") != phase
             or data.get("groups") != list(SCORE_GROUPS) or data.get("measured_arms") != list(SCORE_ARMS)
             or data.get("post_owners") != "fixed"):
         raise ValueError("Expected the natural five-trace BS20 scoring comparison on this card and phase")
+    if data.get("donor_phase", 0) != donor_phase:
+        raise ValueError("Natural BS20 comparison was measured with a different donor phase")
     rows = data.get("natural", [])
     expected = {(g, arm) for g in SCORE_GROUPS for arm in SCORE_ARMS}
     cells = {(row["group"], row["arm"]): row for row in rows}
@@ -52,6 +56,10 @@ def recover_natural(path, card, phase, repo, load_arm):
                 or field(root, "selection_oracle") != "captured_logical_scores"
                 or field(root, "candidate_blocks") != "1" or not _local_identity(root, card)):
             raise ValueError(f"Natural {arm} result is incomplete or belongs to a different host or card: {root}")
+        phase_file = root / "bs20_score_donor_phase.txt"
+        archive_phase = phase_file.read_text().strip() if phase_file.is_file() else "0"
+        if archive_phase != str(donor_phase):
+            raise ValueError(f"Natural {arm} archive has a different BS20 donor phase: {root}")
         roots[arm] = root
 
     fixed_root, rolling_root = (roots[arm] for arm in SCORE_ARMS)
@@ -72,7 +80,8 @@ def recover_natural(path, card, phase, repo, load_arm):
         rolling, rolling_placement = load_arm(rolling_root, g, "rolling", phase, False)
         if (fixed["identity"] != rolling["identity"] or fixed_placement != rolling_placement
                 or fixed["identity"]["native"] != archived or fixed["identity"]["host"] != os.uname().nodename
-                or fixed["identity"]["physical_npu"] != int(card)):
+                or fixed["identity"]["physical_npu"] != int(card)
+                or fixed["identity"]["donor_rows"] != expected_donors):
             raise ValueError(f"Natural BS20 G{g} inputs or actual placement differ")
         for arm, record, symbol in (("fixed", fixed, "v9_li_large_four_ranks"), ("rolling", rolling, ROLLING_SYMBOL)):
             row = cells[g, arm]

@@ -8,7 +8,10 @@ from pathlib import Path
 
 import numpy as np
 
-from workloads import CaptureReference, ReplayRound, ReplaySequence
+if __package__:
+    from .workloads import CaptureReference, ReplayRound, ReplaySequence
+else:
+    from workloads import CaptureReference, ReplayRound, ReplaySequence
 
 
 BATCHES = (20, 24, 28, 32)
@@ -25,9 +28,17 @@ class FrozenRound:
         yield self.inputs
 
 
-def expand(source, batch, cohort=0):
-    if source.geometry["batch"] != 16 or batch not in FIXED_BATCHES:
-        raise ValueError("Expected a BS16 donor and a supported target batch")
+def parse_bs20_donor_phase(value):
+    if value not in ("0", "1", "2", "3"):
+        raise ValueError("BS20 donor phase must be 0, 1, 2 or 3")
+    return int(value)
+
+
+def donor_rows(batch, cohort=0, donor_phase=0):
+    if batch not in FIXED_BATCHES:
+        raise ValueError(f"Unsupported target batch: {batch}")
+    if donor_phase not in range(4) or (donor_phase and batch != 20):
+        raise ValueError("Only BS20 can shift the four appended donors by 0 to 3 rows")
     # Sample donor rows across the entire capture rather than concentrating the
     # additional requests on its first few DPs. Both arms use the same order.
     cohorts = max(1, 16 // batch)
@@ -35,10 +46,15 @@ def expand(source, batch, cohort=0):
         raise ValueError(f"BS{batch} cohort {cohort} outside 0..{cohorts - 1}")
     if batch <= 16:
         # Round-robin cohorts preserve every BS16 donor exactly once per BS.
-        donors = list(range(cohort, 16, cohorts))
-    else:
-        extra = batch - 16
-        donors = list(range(16)) + [i * 16 // extra for i in range(extra)]
+        return list(range(cohort, 16, cohorts))
+    extra = batch - 16
+    return list(range(16)) + [i * 16 // extra + donor_phase for i in range(extra)]
+
+
+def expand(source, batch, cohort=0, *, donor_phase=0):
+    if source.geometry["batch"] != 16:
+        raise ValueError("Expected a BS16 donor")
+    donors = donor_rows(batch, cohort, donor_phase)
     arrays = {
         f.name: getattr(source, f.name)[donors]
         for f in fields(source)
@@ -123,12 +139,12 @@ def mapped_source(directory, trace, group, source_round):
     return ReplayRound(**values), refs
 
 
-def load(trace, group, source_round, batch, cohort=0, prepared=None):
+def load(trace, group, source_round, batch, cohort=0, prepared=None, *, donor_phase=0):
     if prepared is None:
         source, refs = read_source(trace, group, source_round)
     else:
         source, refs = mapped_source(prepared, trace, group, source_round)
-    inputs, donors = expand(source, batch, cohort)
+    inputs, donors = expand(source, batch, cohort, donor_phase=donor_phase)
     return FrozenRound(inputs, refs), donors
 
 

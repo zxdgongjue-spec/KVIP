@@ -80,6 +80,17 @@ if [[ -n $bs32_li ]]; then
 fi
 peer_physical_npu=4
 paired_arm=${BS20_ROSTER_ARM:-}${BS32_STREAM_ARM:-}
+score_donor_phase=${BS20_SCORE_DONOR_PHASE:-0}
+case $score_donor_phase in
+    0|1|2|3) ;;
+    *) echo "Expected BS20_SCORE_DONOR_PHASE=0, 1, 2 or 3" >&2; exit 2 ;;
+esac
+if [[ $score_donor_phase != 0 || ${BS20_SCORE_HELPERS:-0} == 1 ]]; then
+    [[ $standalone == 1 && ${batches[*]} == 20 && ${BS20_SCORE_HELPERS:-0} == 1 &&
+       ( ${BS20_ROSTER_ARM:-} == fixed || ${BS20_ROSTER_ARM:-} == rolling ) && -z ${BS32_STREAM_ARM:-} ]] ||
+        { echo 'Donor phase applies only to the BS20 scoring-helper experiment' >&2; exit 2; }
+    export BS20_SCORE_DONOR_PHASE="$score_donor_phase"
+fi
 if (( fixed )); then
     peer_physical_npu=${PEER_PHYSICAL_NPU:-${ASCEND_RT_VISIBLE_DEVICES:-4}}
     if [[ $peer_physical_npu != 3 && $peer_physical_npu != 4 &&
@@ -163,6 +174,12 @@ if [[ -n ${PEER_PACKED_RESUME:-} ]]; then
        $(<"$out/host.txt") == "$(uname -n)" &&
        $(<"$out/kvaf.txt") == "$sdk_rev" && $(<"$out/kvaf_tree.txt") == "$sdk_tree" ]] ||
         { echo "Resume source, host, card or SDK mismatch: $out" >&2; exit 2; }
+    archived_donor_phase=0
+    if [[ -f $out/bs20_score_donor_phase.txt ]]; then
+        archived_donor_phase=$(<"$out/bs20_score_donor_phase.txt")
+    fi
+    [[ $archived_donor_phase == "$score_donor_phase" ]] ||
+        { echo "Resume BS20 donor phase mismatch: $out" >&2; exit 2; }
     if [[ -n $follow_ref && ( ! -s $out/followup_reference.txt || $(<"$out/followup_reference.txt") != "$follow_ref" ) ]]; then
         echo "Interrupted candidate used another comparison archive: $out" >&2
         exit 2
@@ -298,6 +315,9 @@ fi
 if (( !resuming )); then
     printf '%s\n' "$native" > "$out/native.txt"
     if [[ -n ${BS20_ROSTER_ARM:-} ]]; then printf '%s\n' "$BS20_ROSTER_ARM" > "$out/bs20_roster_arm.txt"; fi
+    if [[ ${BS20_SCORE_HELPERS:-0} == 1 ]]; then
+        printf '%s\n' "$score_donor_phase" > "$out/bs20_score_donor_phase.txt"
+    fi
     if [[ -n ${BS32_STREAM_ARM:-} ]]; then printf '%s\n' "$BS32_STREAM_ARM" > "$out/bs32_stream_arm.txt"; fi
     if [[ -r /etc/machine-id ]]; then cat /etc/machine-id > "$out/machine_id.txt"; fi
     printf '%s\n' "$peer_physical_npu" > "$out/physical_npu.txt"

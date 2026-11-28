@@ -233,7 +233,8 @@ def diagnostic(state, inputs, counts, li, events, out, score):
     from four_rank_accept_worker import device_journal
     from four_rank_controlled import list_digest
     journal = device_journal(state, inputs, state.pages, counts)
-    committed(state, inputs, counts, trace=(journal, state.forward.terminal.times.cpu().numpy()[:, :, 22]))
+    terminal_stamps = state.forward.terminal.times.cpu().numpy()
+    committed(state, inputs, counts, trace=(journal, terminal_stamps[:, :, 22]))
     guard = (guard_receipt(state, journal, counts, failure_path=out/"bs20-guard-diagnostic-failed.json")
              if hasattr(state, "bs20_reference") else None)
     path = out/"bs20-journal.npz"
@@ -265,6 +266,9 @@ def diagnostic(state, inputs, counts, li, events, out, score):
     result = dict(bs20_arm=state.large_window_launch.bs20_arm, bs20_guarded=hasattr(state, "bs20_reference"),
                 bs20_journal_sha256=sha(path), bs20_window_sha256=list_digest(journal, "w"),
                 bs20_tail_sha256=list_digest(journal, "q"), bs20_clocks=rows, bs20_window_us_by_group=group_us)
+    if os.environ.get("BS20_SCORE_HELPERS") == "1":
+        result["separate_terminal_query_stamps"] = terminal_stamps.tolist()
+        result["separate_staged_final_markers"] = state.forward.terminal.li_ready[:, :4, 0].cpu().tolist()
     if guard is not None:
         result["bs20_direct_control"] = guard
     return result

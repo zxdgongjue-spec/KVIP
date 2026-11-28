@@ -3754,6 +3754,9 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused, p
     capture = torch.npu.Stream()
     checks = CorrectnessRecorder()
     pending = False
+    captured_states = [] if frozen is not None else None
+    captured_graphs = 0
+    warmup_submissions = 0
     def replay():
         nonlocal pending
         pending = True
@@ -3764,6 +3767,29 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused, p
         def completed(self):
             nonlocal pending
             pending = False
+    class PackedGraph(TrackedGraph):
+        # The profiler receives this wrapper only during its official event pair.
+        # A second replay would run all ten mutable states a second time.
+        submissions = 0
+        completions = 0
+        def replay(self):
+            if self.submissions:
+                raise ValueError("Packed profile must submit its captured graph exactly once")
+            super().replay()
+            self.submissions += 1
+
+        def completed(self):
+            if self.submissions != 1 or self.completions:
+                raise ValueError("Unexpected packed profile completion")
+            super().completed()
+            self.completions += 1
+
+        def submission_receipt(self):
+            if self.submissions != 1 or self.completions != 1:
+                raise ValueError("Packed profile did not complete its single official graph submission")
+            return dict(captured_graphs=captured_graphs, calls_per_graph=len(captured_states),
+                        independent_states=len(set(captured_states)), warmup_graph_submissions=warmup_submissions,
+                        official_graph_submissions=self.submissions, official_calls=len(captured_states)*self.submissions)
     # Multi-round validation also advances the host LRU for the next input.
     compact = config.mode == "bench" and len(sequence.rounds) == 1
 
@@ -3805,9 +3831,11 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused, p
             pending = False
             reset(state)
         stream.synchronize()
-        def forward_batch():
+        def forward_batch(capture_ids=None):
             for state in states:
                 state.forward()
+                if capture_ids is not None:
+                    capture_ids.append(id(state))
 
         with ExitStack() as scopes:
             pending = True
@@ -3821,9 +3849,12 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused, p
                 for state in states:
                     reset(state)
             with torch.npu.graph(graph, stream=capture):
-                forward_batch()
+                forward_batch(captured_states)
+            captured_graphs += 1
             capture.synchronize()
         pending = False
+        if frozen is not None and (len(captured_states) != 10 or len(set(captured_states)) != 10):
+            raise ValueError("Packed measurement requires ten independent calls inside one graph capture")
         if fused:
             for lease in {id(state.lease): state.lease for state in states}.values():
                 if hasattr(lease, "retain_graph"):
@@ -3837,6 +3868,7 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused, p
                 stream.synchronize()
                 replay()
                 stream.synchronize()
+                warmup_submissions += 1
                 validate_all(inputs, f'warmup{warmup}')
         for state in states:
             reset(state)
@@ -3851,8 +3883,11 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused, p
                     before.append(initial)
             stream.synchronize()
             folder = directory / 'diagnose' / f'round-{inputs.source_round}'
-            measured = profile(torch, TrackedGraph(), calls=len(states), folder=folder,
-                                           serial=not fused, transport=config.transport, stream=stream)
+            tracked = PackedGraph() if frozen is not None else TrackedGraph()
+            measured = profile(torch, tracked, calls=len(states), folder=folder,
+                               serial=not fused, transport=config.transport, stream=stream)
+            if frozen is not None:
+                tracked.submission_receipt()
             validate_all(inputs, 'measured')
             rounds[inputs.source_round] = measured['timing']
             samples = []

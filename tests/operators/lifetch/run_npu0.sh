@@ -4,7 +4,7 @@ set -eo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 args=(--cards 0 --wait-seconds 600)
 usage() {
-    echo "Usage: bash $0 [20 [score-helpers [comparison.json]]|32]" >&2
+    echo "Usage: bash $0 [20 [score-helpers [donor-0|donor-1|donor-2|donor-3] [comparison.json]]|32]" >&2
     exit 2
 }
 case ${1:-20} in
@@ -13,9 +13,15 @@ case ${1:-20} in
     *) usage ;;
 esac
 if (( $# > 1 )); then
-    [[ $# -le 3 && $1 == 20 && $2 == score-helpers ]] || usage
+    [[ $1 == 20 && $2 == score-helpers ]] || usage
     args+=(--score-helpers --guarded)
-    if (( $# == 3 )); then args+=(--resume-guard "$3"); fi
+    shift 2
+    case ${1:-} in
+        donor-[0-3]) args+=(--donor-phase "${1#donor-}"); shift ;;
+        donor-*) usage ;;
+    esac
+    (( $# <= 1 )) || usage
+    if (( $# == 1 )); then args+=(--resume-guard "$1"); fi
 fi
 
 if [[ -r /usr/local/Ascend/ascend-toolkit/set_env.sh ]]; then

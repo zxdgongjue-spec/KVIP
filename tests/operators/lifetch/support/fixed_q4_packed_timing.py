@@ -2,7 +2,6 @@
 """Device attribution for the fixed-Q4 serial/fused, single-graph comparison."""
 
 from collections import defaultdict
-from functools import partial
 from math import isfinite
 from statistics import mean, median
 
@@ -76,6 +75,16 @@ def packed_account(events, scope, elapsed_us, *, fused, batch, calls=10, expecte
 
 def profile_fixed_graph_batch(torch, graph, *, batch, calls, folder, serial=False, transport="urma", stream=None,
                               expected_li23=None):
-    parser = partial(_profile_result, fused=not serial, batch=batch, calls=calls, expected_li23=expected_li23)
+    def parser(events, scope, elapsed_us):
+        receipt = graph.submission_receipt()
+        if receipt["captured_graphs"] != 1 or calls != 10 or receipt["official_calls"] != calls:
+            raise ValueError(f"Unexpected packed graph protocol: calls={calls} {receipt}")
+        result = _profile_result(events, scope, elapsed_us, fused=not serial, batch=batch,
+                                 calls=calls, expected_li23=expected_li23)
+        # performance.profile_graph_batch records both events inside this one profiler scope.
+        # The parser independently partitions this submission into ten observed device invocations.
+        result["packed"]["graph_protocol"] = dict(**receipt, device_event_pairs=1, profiled_official_submission=True,
+                                                  separate_profiler_submissions=0, profiled_calls=len(result["packed"]["samples"]))
+        return result
     return profile_graph_batch(torch, graph, calls=calls, folder=folder, serial=serial,
                                transport=transport, stream=stream, result_parser=parser)

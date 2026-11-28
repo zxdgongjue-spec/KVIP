@@ -159,6 +159,14 @@ def report(roots, phase, guarded):
             if score_helpers:
                 stages = ("LI", "LI1", "LI23", "tail")
                 row["mode"] = "guarded" if guarded else "natural"
+                protocol = rec.get("graph_protocol")
+                if protocol is not None:
+                    row["graph_protocol"] = protocol
+                    print(f"G{g} {arm} {row['mode']} GRAPH_PROTOCOL "
+                          f"captures={protocol['captured_graphs']} calls_in_graph={protocol['calls_per_graph']} "
+                          f"warmup_submissions={protocol['warmup_graph_submissions']} "
+                          f"timed_submissions={protocol['official_graph_submissions']} "
+                          f"event_pairs={protocol['device_event_pairs']} profiled_calls={protocol['profiled_calls']}")
                 row["mean_us"] = {key: rec["mean_us"][key] for key in stages}
                 row["p50_us"] = {key: rec["p50_us"][key] for key in stages}
                 traced = rec["bs20_clocks"]
@@ -208,6 +216,8 @@ def main():
     parser.add_argument("--score-helpers", action="store_true",
                         help="compare fixed vs epoch-dependent scoring helpers on all five traces; fixed Post owners")
     parser.add_argument("--phase", type=int, choices=range(32), default=0, metavar="0..31")
+    parser.add_argument("--donor-phase", type=int, choices=range(4), default=0,
+                        help="shift the four extra BS20 donor rows, using the same inputs in both arms")
     parser.add_argument("--plan", action="store_true", help="print the CPU schedule without accessing any device")
     parser.add_argument("--guarded", action="store_true", help="also run checked ordered-GET controls; not natural timing")
     parser.add_argument("--resume-guard", type=Path, metavar="COMPARISON_JSON",
@@ -217,11 +227,13 @@ def main():
     args = parser.parse_args()
     if args.resume_guard and not (args.score_helpers and args.guarded):
         parser.error("--resume-guard requires --score-helpers --guarded")
+    if args.donor_phase and not args.score_helpers:
+        parser.error("--donor-phase requires --score-helpers")
     arms = SCORE_ARMS if args.score_helpers else ARMS
     groups = SCORE_GROUPS if args.score_helpers else FOCUS
     plan(args.phase, arms)
     if args.score_helpers:
-        print(f"BS20 score helpers: groups={groups}; unchanged row/window Post owners, ranks and limits")
+        print(f"BS20 score helpers: groups={groups} donor_phase={args.donor_phase}; fixed Post owners, ranks and limits")
     if args.plan:
         return
     conflicts = ("BS20_ROSTER_FIXED_ROOT", "BS20_ROSTER_PLACEMENT_ROOT", "BS20_RESUMED_NATIVE", "PEER_PACKED_RESUME",
@@ -234,18 +246,20 @@ def main():
                ASCEND_RT_VISIBLE_DEVICES=card, PEER_PACKED_HBM_WAIT=str(args.wait_seconds),
                FIXED_Q4_BATCHES="20", FIXED_Q4_GROUPS=" ".join(map(str, groups)),
                BS20_SCORE_HELPERS="1" if args.score_helpers else "0",
+               BS20_SCORE_DONOR_PHASE=str(args.donor_phase),
                BS20_ROSTER_PHASE=str(args.phase), PEER_FOUR_WINDOW_CARRY="0", PEER_LOCAL_WINDOW_CLOCKS="0")
     base = None
     if args.resume_guard:
         from support.bs20_guard_resume import recover_natural
-        data, base = recover_natural(args.resume_guard, card, args.phase, HERE.parents[2], load_arm)
+        data, base = recover_natural(args.resume_guard, card, args.phase, HERE.parents[2], load_arm,
+                                     donor_phase=args.donor_phase)
         env["BS20_RESUMED_NATIVE"] = field(base, "native")
         data["natural_archive"] = str(args.resume_guard.resolve())
         print(f"NATURAL_REUSED={data['natural_archive']}", flush=True)
     else:
         data = {"physical_npu": int(card), "phase_base": args.phase}
         if args.score_helpers:
-            data.update(groups=list(groups), post_owners="fixed", measured_arms=list(arms))
+            data.update(groups=list(groups), post_owners="fixed", measured_arms=list(arms), donor_phase=args.donor_phase)
         else:
             data["schedule"] = json.loads(TABLE.read_bytes())
     area = Path(env.get("PEER_G2_WORK", DEFAULT_WORK)).resolve()/"peer-baseline"

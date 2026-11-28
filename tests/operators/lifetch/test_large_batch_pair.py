@@ -152,6 +152,24 @@ class LargeBatchReplay(unittest.TestCase):
             with self.assertRaises(ValueError):
                 expand(fixture(), batch, cohort=cohorts)
 
+    def test_bs20_donor_phases_cover_each_original_row_in_the_appended_bank(self):
+        source = fixture()
+        fingerprints = set()
+        appended = []
+        for phase in range(4):
+            replay, donors = expand(source, 20, donor_phase=phase)
+            self.assertEqual(donors, [*range(16), *range(phase, 16, 4)])
+            np.testing.assert_array_equal(replay.logical_keys.ravel(), donors)
+            pages = ReplayPagePlan(FrozenRound(replay, []))
+            self.assertFalse(np.intersect1d(pages.page_indices[:16], pages.page_indices[16:]).size)
+            fingerprints.add(input_digest(replay, pages, donors))
+            appended.extend(donors[16:])
+        self.assertEqual(sorted(appended), list(range(16)))
+        self.assertEqual(len(fingerprints), 4)
+        for batch in (16, 24, 28, 32):
+            with self.assertRaisesRegex(ValueError, "Only BS20"):
+                expand(source, batch, donor_phase=1)
+
     def test_prepared_bank_preserves_operand_and_page_fingerprint(self):
         from workloads import CaptureReference
         source = fixture()
@@ -160,9 +178,9 @@ class LargeBatchReplay(unittest.TestCase):
             bank = Path(d) / "donors"
             trace = Path(d) / "source"
             save_source(bank, trace, 10, 1, source, [ref])
-            for b, cohort in ((1, 14), (8, 1), (16, 0), (32, 0)):
-                stream, donors = load(trace, 10, 1, b, cohort, bank)
-                raw, expected_rows = expand(source, b, cohort)
+            for b, cohort, phase in ((1, 14, 0), (8, 1, 0), (16, 0, 0), (20, 0, 3), (32, 0, 0)):
+                stream, donors = load(trace, 10, 1, b, cohort, bank, donor_phase=phase)
+                raw, expected_rows = expand(source, b, cohort, donor_phase=phase)
                 self.assertEqual(donors, expected_rows)
                 self.assertEqual(stream.rounds, ((ref,),))
                 self.assertEqual(input_digest(raw, ReplayPagePlan(FrozenRound(raw, [ref])), donors),
