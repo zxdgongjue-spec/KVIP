@@ -183,7 +183,8 @@ def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, pr
         22: {1, 2, 21, 22, 25, 150, 151, 152, 155, 180, 183, 184, 185, 191, 192},
         23: {1, 2, 160, 161, 163, 166, 169, 210, 213, 214, 216},
     }
-    q_epochs = {'none': (), 'last': (windows - 1,), 'all_cold': range(1, windows)}[q_policy]
+    q_epochs = {'none': (), 'last': (windows - 1,), 'all_cold': range(1, windows),
+                'all_windows': range(windows)}[q_policy]
     if fixed_score:
         required[22].add(218)
     if q_epochs:
@@ -325,7 +326,7 @@ def write_trace(directory, tracker, counter_mhz, state, algorithm, capture):
     shape = state.rotating.runtime_shape
     combo = state.forward.fixed_q4_pressure
     totals = algorithm['totals']
-    fixed_score = combo['pressure_mode'] != 'native'
+    fixed_score = combo['fixed_score']
     kernels = KERNELS if fixed_score else KERNELS.copy()
     if not fixed_score:
         kernels.update({20: ('Hot Score', 'v9_li_kernel'), 22: ('Cold Score + Service', 'v9_li_kernel_2')})

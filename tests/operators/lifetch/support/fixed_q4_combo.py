@@ -11,14 +11,19 @@ ARMS = {
     'p2_q1': (False, 4),
     'fixed_q1': (True, 4),
 }
-PRESSURE_MODES = {
-    'baseline': (32, False),
+NATIVE_PRESSURE_ARMS = {
+    'native': 'p2_q4',
+    'native_last_q1': 'p2_q1',
+    'native_all_cold_q1': 'p2_q1',
+    'native_all_windows_q1': 'p2_q1',
+}
+FIXED_PRESSURE_VARIANTS = {
     'cold_p2': (8, False),
-    'all_cold_q1': (32, False),
     'cold_p4': (16, False),
     'overlap': (32, True),
     'combined': (16, True),
 }
+WINDOW_POLICIES = {'all_cold_q1': 'all_cold', 'all_windows_q1': 'all_windows'}
 CREDIT_OFFSET = 224
 SCRATCH_OFFSET = 232
 WINDOW_POLICY_OFFSET = 240
@@ -27,11 +32,11 @@ LINE_BYTES = 128
 
 
 def supports_pressure_arm(arm, mode):
-    if mode == 'native':
-        return arm == 'p2_q4'
+    if mode in NATIVE_PRESSURE_ARMS:
+        return arm == NATIVE_PRESSURE_ARMS[mode]
     if mode == 'baseline':
         return arm in ('fixed_q4', 'fixed_q1')
-    return mode in PRESSURE_MODES and arm == 'fixed_q1'
+    return arm == 'fixed_q1' and (mode in FIXED_PRESSURE_VARIANTS or mode in WINDOW_POLICIES)
 
 
 def bind(state, arm, library, pressure_mode=None):
@@ -39,19 +44,22 @@ def bind(state, arm, library, pressure_mode=None):
     forward = state.forward
     shape = state.rotating.runtime_shape
     terminal = forward.terminal
-    if terminal is None or terminal.fixed_score_ready is None:
+    if terminal is None or (fixed and terminal.fixed_score_ready is None):
         raise ValueError('Fixed-Q4 score groups are unavailable for this experimental shape')
-    groups = terminal.fixed_score_ready.shape[0] // 2
+    groups = terminal.fixed_score_ready.shape[0] // 2 if fixed else shape.liCores
     if not fixed:
         launch = state.rotating.library.kvip_parallel_tail_forward
         launch.argtypes = [ctypes.c_void_p] * 4
         launch.restype = ctypes.c_uint32
         forward.terminal_function = launch
-        groups = shape.liCores
-    all_cold = pressure_mode == 'all_cold_q1'
-    q_policy = ('all_cold' if all_cold else 'last') if workers == 4 else 'none'
+    mode = (pressure_mode or '').removeprefix('native_')
+    q_policy = WINDOW_POLICIES.get(mode, 'last') if workers == 4 else 'none'
     if workers == 4:
-        layout = (shape.rounds - 1, shape.batch, LINES, LINE_BYTES) if all_cold else (shape.batch, LINES, LINE_BYTES)
+        layout = (shape.batch, LINES, LINE_BYTES)
+        policy_mode = {'last': 0, 'all_cold': 1, 'all_windows': 2}[q_policy]
+        if policy_mode:
+            epochs = shape.rounds - (q_policy == 'all_cold')
+            layout = (epochs, *layout)
         scratch = state.torch.zeros(layout, dtype=state.torch.uint8, device=state.device)
         address = scratch.data_ptr()
         if not address or address % LINE_BYTES:
@@ -59,24 +67,26 @@ def bind(state, arm, library, pressure_mode=None):
         pointer = np.asarray([address], dtype='<u8').view('u1')
         forward.workspace[SCRATCH_OFFSET:SCRATCH_OFFSET + 8].copy_(state.torch.from_numpy(pointer))
         forward.fixed_q4_window_scratch = scratch
-        if all_cold:
-            mode = np.asarray([1], dtype='<u8').view('u1')
-            forward.workspace[WINDOW_POLICY_OFFSET:WINDOW_POLICY_OFFSET + 8].copy_(state.torch.from_numpy(mode))
+        if policy_mode:
+            option = np.asarray([policy_mode], dtype='<u8').view('u1')
+            forward.workspace[WINDOW_POLICY_OFFSET:WINDOW_POLICY_OFFSET + 8].copy_(state.torch.from_numpy(option))
     route = dict(arm=arm, score_groups=groups, windows=shape.rounds, service_lanes=shape.serviceLanes,
                  q_workers=workers, q_policy=q_policy, library=str(library))
-    if pressure_mode == 'native':
-        if arm != 'p2_q4' or shape.batch != 4 or shape.rounds != 4:
-            raise ValueError('Native staged baseline requires BS4/W4/P2 with serial Q4')
+    if pressure_mode is not None and (
+            shape.batch not in (1, 2, 4, 8, 16) or shape.rounds != (2 if shape.batch == 1 else 4)
+            or not supports_pressure_arm(arm, pressure_mode)):
+        raise ValueError('Unsupported staged A5 route or launch geometry')
+    if pressure_mode in NATIVE_PRESSURE_ARMS:
         profile = state.rotating.library.kvip_lifetch_native_small_profile_forward
         profile.argtypes = [ctypes.c_void_p] * 4
         profile.restype = ctypes.c_uint32
         forward.pressure_profile_launcher = profile
-        route.update(pressure_mode=pressure_mode, cold_score_groups=groups, deferred_credit=False)
+        route.update(pressure_mode=pressure_mode, cold_score_groups=groups, deferred_credit=False, fixed_score=False)
         forward.fixed_q4_pressure = route
     elif pressure_mode is not None:
-        if shape.batch != 4 or shape.rounds != 4 or groups != 32 or not supports_pressure_arm(arm, pressure_mode):
-            raise ValueError('The fixed staged experiment requires a supported BS4/W4 route and 32 Hot MIX groups')
-        cold_groups, deferred = PRESSURE_MODES[pressure_mode]
+        if pressure_mode in FIXED_PRESSURE_VARIANTS and (shape.batch != 4 or groups != 32):
+            raise ValueError('Cold split and credit variants require BS4 with 32 Hot MIX groups')
+        cold_groups, deferred = FIXED_PRESSURE_VARIANTS.get(pressure_mode, (groups, False))
         option = np.asarray([int(deferred)], dtype='<u8').view('u1')
         forward.workspace[CREDIT_OFFSET:CREDIT_OFFSET + 8].copy_(state.torch.from_numpy(option))
         pressure_launch = state.rotating.library.kvip_fixed_q4_pressure_forward
@@ -91,7 +101,7 @@ def bind(state, arm, library, pressure_mode=None):
 
         forward.terminal_function = launch
         forward.pressure_profile_launcher = profile_launch
-        route.update(pressure_mode=pressure_mode, cold_score_groups=cold_groups, deferred_credit=deferred)
+        route.update(pressure_mode=pressure_mode, cold_score_groups=cold_groups, deferred_credit=deferred, fixed_score=True)
         forward.fixed_q4_pressure = route
     return route
 

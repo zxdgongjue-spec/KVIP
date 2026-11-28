@@ -291,13 +291,13 @@ def collect_arm(route, label, case, *, launch_case, profiler):
     return capture, row, trace_counts
 
 
-def collect_matrix(output, cases, comparisons, *, launch_case):
+def collect_matrix(output, cases, comparisons, *, launch_case, directory='staged_matrix'):
     from fixed_q4_combo_a5 import match_counts
     from reporting import atomic_json
 
     profiler = _profiler_path()
-    matrix = Path(output).resolve() / 'staged_matrix'
-    matrix.mkdir()
+    matrix = Path(output).resolve() / directory
+    matrix.mkdir(parents=True)
     captures, rows, counters, groups = {}, {}, {}, {}
     for case in cases:
         arm = case['arm']

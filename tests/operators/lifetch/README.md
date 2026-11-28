@@ -217,23 +217,30 @@ kernel-only comparison is available in `kernel_comparison_trace.json`.
 
 #### Independent Q1 and Cold split comparisons
 
-Capture BS4/Q4/128K/4 windows with the same resident threshold and prefetch policy:
+Capture Q4/128K with the same resident threshold and prefetch policy. The Q1
+suite defaults to batch 1, 2, 4, 8 and 16. Use repeatable `--batch` to select
+a smaller run:
 
 ```bash
-bash tests/operators/lifetch/run_fixed_q4_combo_a5.sh --pressure --staged-suite all --msprof-miss 15 --warmup 1
+bash tests/operators/lifetch/run_fixed_q4_combo_a5.sh --pressure --staged-suite q1 --msprof-miss 15 --warmup 1
 ```
 
-- `baseline` captures the native P2/Q4 route with 8 Hot and 8 Cold MIX groups.
-- `q1` fixes both Score launches at 32 MIX groups and compares serial Q4, W3-only
-  Q1, and one Q per AIV in each of W1–W3. W0 retains the existing serial owner.
-  W3 uses the same helper mapping in both Q1 variants.
-- `cold` fixes Hot at 32 MIX groups and parallel Q1 at W3. Only the Cold scoring
-  partition count varies, with P8/P4/P2 using 32/16/8 MIX groups respectively.
-- `all` captures all six distinct routes. Deferred AIC credit is off in all six.
+Within each batch, Hot and Cold Score launches stay fixed at P8 for BS1/2/4,
+P4 for BS8, and native P2 for BS16. Compare serial Q4, last-window Q1, every
+Cold window Q1, and Q1 in all windows including W0. BS1 has just W0 and W1,
+so the last-window arm also covers every Cold window. In the all-window arm
+W0 parallelizes candidate preparation and publication using the resident
+ranking. The original owner still deduplicates and submits prefetch.
 
-Every arm has a standalone `lifetch_business_trace.json`,
-`lifetch_msprof_trace.json`, and `lifetch_handoff_report.json` under
-`staged_matrix/<arm>/`. Open `staged_matrix/comparison_q1_trace.json` and
-`staged_matrix/comparison_cold_trace.json` for the independent comparisons.
-The accompanying `comparison.json` checks per-request prefetch and final Get
-counts by window and query. Marked traces are diagnostic replays.
+`--staged-suite baseline` captures the standalone native P2/Q4 route for the
+selected batch sizes. The previous `--staged-suite cold` stays a BS4 P2/P4/P8
+experiment with 32 Hot MIX groups and fixed W3 Q1. `--staged-suite all`
+combines Q1, native baselines, and the Cold split comparison when BS4 is
+selected. Deferred AIC credit is off in these suites.
+
+For multiple batches, output under `staged_matrix/bs<B>/` includes each arm's
+`lifetch_business_trace.json`, `lifetch_msprof_trace.json`, and
+`lifetch_handoff_report.json`, plus `comparison_q1_trace.json` and
+`comparison.json`. A single batch writes these directly under
+`staged_matrix/`. The comparison reports per-request window prefetch and
+per-Q final Get counts. Marked traces are diagnostic replays.

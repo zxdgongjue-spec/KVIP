@@ -84,10 +84,10 @@ def test_staged_suite_keeps_q_policy_and_cold_split_separate():
     from fixed_q4_combo import supports_pressure_arm
     from fixed_q4_combo_a5 import staged_suite
 
-    cases, comparisons = staged_suite('all', 15)
+    cases, comparisons = staged_suite('all', 15, 4)
     arms = {case['arm']: case for case in cases}
-    assert len(arms) == len(cases) == 6
-    assert [arms[arm]['q_policy'] for arm in comparisons['q1']] == ['none', 'last', 'all_cold']
+    assert len(arms) == len(cases) == 7
+    assert [arms[arm]['q_policy'] for arm in comparisons['q1']] == ['none', 'last', 'all_cold', 'all_windows']
     assert {arms[arm]['cold_score_groups'] for arm in comparisons['q1']} == {32}
     assert [arms[arm]['cold_score_groups'] for arm in comparisons['cold']] == [32, 16, 8]
     assert {arms[arm]['q_policy'] for arm in comparisons['cold']} == {'last'}
@@ -98,7 +98,9 @@ def test_staged_suite_keeps_q_policy_and_cold_split_separate():
         8, 8, 'v9_li_kernel', 'v9_li_kernel_2')
 
 
-@pytest.mark.parametrize(('policy', 'epochs'), [('none', ()), ('last', (3,)), ('all_cold', (1, 2, 3))])
+@pytest.mark.parametrize(('policy', 'epochs'), [
+    ('none', ()), ('last', (3,)), ('all_cold', (1, 2, 3)), ('all_windows', (0, 1, 2, 3)),
+])
 def test_window_q_coverage_rejects_missing_or_wrong_epoch(policy, epochs):
     events = []
 
@@ -151,3 +153,23 @@ def test_native_baseline_distinguishes_numbered_kernel_stems():
                 for n, (kernel, suffix) in enumerate(zip(kernels, suffixes, strict=True))]
     assert tuple(row['kernel'] for row in _stage_intervals(
         timeline, hot_kernel=kernels[0], cold_kernel=kernels[2])) == kernels
+
+
+@pytest.mark.parametrize(('batch', 'groups', 'windows'), [(1, 8, 2), (2, 16, 4), (4, 32, 4), (8, 32, 4), (16, 32, 4)])
+def test_wide_matrix_keeps_q_policy_independent_of_score(batch, groups, windows):
+    from fixed_q4_combo import supports_pressure_arm
+    from fixed_q4_combo_a5 import staged_suite
+
+    cases, comparisons = staged_suite('q1', 15, batch)
+    expected_policies = ['none', 'last']
+    if windows == 4:
+        expected_policies.append('all_cold')
+    expected_policies.append('all_windows')
+    assert [case['q_policy'] for case in cases] == expected_policies
+    assert comparisons == {'q1': tuple(case['arm'] for case in cases)}
+    for case in cases:
+        assert case['score_groups'] == case['cold_score_groups'] == groups
+        assert case['windows'] == windows
+        assert case['service_lanes'] == max(2, batch)
+        assert supports_pressure_arm(case['binding_arm'], case['pressure_mode'])
+        assert (case['hot_kernel'] == 'v9_li_kernel') == (batch == 16)

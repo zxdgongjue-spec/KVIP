@@ -28,41 +28,49 @@ PRESSURE_ARMS = (
 )
 FIXED_GROUPS_PER_REQUEST = {1: 8, 2: 8, 4: 8, 8: 4}
 MISSES = (5, 10, 15, 20)
+STAGED_BATCHES = (1, 2, 4, 8, 16)
 
 
-# BS4 P2/P4/P8 are 8/16/32 Cold MIX groups. The Q1 comparison holds both
-# Score launches fixed. The Cold comparison holds Hot and last-window Q1 fixed.
-STAGED_ARMS = (
-    ('native_p2_q4', 'p2_q4', 'native', 8, 8, 'none'),
-    ('fixed_q4', 'fixed_q4', 'baseline', 32, 32, 'none'),
-    ('fixed_q1', 'fixed_q1', 'baseline', 32, 32, 'last'),
-    ('cold_p4_q1', 'fixed_q1', 'cold_p4', 32, 16, 'last'),
-    ('cold_p2_q1', 'fixed_q1', 'cold_p2', 32, 8, 'last'),
-    ('all_cold_q1', 'fixed_q1', 'all_cold_q1', 32, 32, 'all_cold'),
-)
-STAGED_Q = ('fixed_q4', 'fixed_q1', 'all_cold_q1')
-STAGED_COLD = ('fixed_q1', 'cold_p4_q1', 'cold_p2_q1')
+def staged_suite(suite, miss, batch):
+    windows = 2 if batch == 1 else 4
+    native_groups = 2 * batch
+    fixed = batch in FIXED_GROUPS_PER_REQUEST
+    same_score_groups = batch * FIXED_GROUPS_PER_REQUEST.get(batch, 2)
+    cases, comparisons = [], {}
 
-
-def staged_suite(suite, miss):
-    comparisons = {}
-    if suite in ('q1', 'all'):
-        comparisons['q1'] = STAGED_Q
-    if suite in ('cold', 'all'):
-        comparisons['cold'] = STAGED_COLD
-    selected = {arm for arms in comparisons.values() for arm in arms}
-    if suite in ('baseline', 'all'):
-        selected.add('native_p2_q4')
-    cases = []
-    for arm, binding, mode, hot, cold, policy in STAGED_ARMS:
-        if arm not in selected:
-            continue
-        native = mode == 'native'
-        cases.append(dict(arm=arm, binding_arm=binding, pressure_mode=mode, batch=4,
-                          miss_percent=miss, windows=4, service_lanes=4, score_groups=hot,
-                          cold_score_groups=cold, q_policy=policy, q_workers=1 if policy == 'none' else 4,
+    def arm(name, *, native, policy='none', mode, cold=None):
+        groups = native_groups if native else same_score_groups
+        binding = ('p2' if native else 'fixed') + ('_q4' if policy == 'none' else '_q1')
+        cases.append(dict(arm=name, binding_arm=binding, pressure_mode=mode, batch=batch,
+                          miss_percent=miss, windows=windows, service_lanes=max(2, batch),
+                          score_groups=groups, cold_score_groups=groups if cold is None else cold,
+                          q_policy=policy, q_workers=1 if policy == 'none' else 4,
                           hot_kernel='v9_li_kernel' if native else 'v9_li_fixed_hot',
                           cold_kernel='v9_li_kernel_2' if native else 'v9_li_fixed_cold'))
+
+    q = suite in ('q1', 'all')
+    split = batch == 4 and suite in ('cold', 'all')
+    if suite in ('baseline', 'all') or (q and not fixed):
+        arm('native_p2_q4', native=True, mode='native')
+    if q and fixed:
+        arm('fixed_q4', native=False, mode='baseline')
+    if q or split:
+        arm('fixed_q1' if fixed else 'native_last_q1', native=not fixed, policy='last',
+            mode='baseline' if fixed else 'native_last_q1')
+    if split:
+        arm('cold_p4_q1', native=False, policy='last', mode='cold_p4', cold=16)
+        arm('cold_p2_q1', native=False, policy='last', mode='cold_p2', cold=8)
+        comparisons['cold'] = ('fixed_q1', 'cold_p4_q1', 'cold_p2_q1')
+    if q:
+        base = ('fixed_q4', 'fixed_q1') if fixed else ('native_p2_q4', 'native_last_q1')
+        earlier = ()
+        if windows > 2:
+            arm('all_cold_q1', native=not fixed, policy='all_cold',
+                mode='all_cold_q1' if fixed else 'native_all_cold_q1')
+            earlier = ('all_cold_q1',)
+        arm('all_windows_q1', native=not fixed, policy='all_windows',
+            mode='all_windows_q1' if fixed else 'native_all_windows_q1')
+        comparisons['q1'] = (*base, *earlier, 'all_windows_q1')
     return cases, comparisons
 
 
@@ -96,7 +104,12 @@ def plan(args):
                                     optimized='overlap_q1', measured_calls_per_arm=1)
     if suite := getattr(args, 'staged_suite', None):
         trace = matrix.pop('msprof_pair')
-        matrix['cases'], matrix['staged_comparisons'] = staged_suite(suite, trace['miss_percent'])
+        selected = args.batch or ((4,) if suite == 'cold' else STAGED_BATCHES)
+        matrix['cases'], matrix['staged_comparisons'] = [], {}
+        for batch in dict.fromkeys(selected):
+            group, comparisons = staged_suite(suite, trace['miss_percent'], batch)
+            matrix['cases'].extend(group)
+            matrix['staged_comparisons'][str(batch)] = comparisons
         matrix.update(trace_only=True, staged_suite=suite, iterations=1)
     elif getattr(args, 'trace_only', False):
         trace = matrix['msprof_pair']
@@ -374,7 +387,7 @@ def kvaf_service(args, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--batch', type=int, action='append', choices=tuple(FIXED_GROUPS_PER_REQUEST))
+    parser.add_argument('--batch', type=int, action='append', choices=STAGED_BATCHES)
     parser.add_argument('--miss-percent', type=int, action='append', choices=MISSES)
     parser.add_argument('--warmup', type=int, default=2)
     parser.add_argument('--iterations', type=int, default=5)
@@ -395,8 +408,12 @@ def main(argv=None):
         if not args.pressure or args.skip_msprof:
             parser.error('--staged-suite requires --pressure and msprof capture')
         args.trace_only = True
-    if args.pressure and args.batch and set(args.batch) != {4}:
-        parser.error('--pressure currently requires BS4')
+    if args.staged_suite == 'cold' and args.batch and set(args.batch) != {4}:
+        parser.error('Cold P2/P4/P8 staged comparison requires BS4')
+    if not args.staged_suite and args.pressure and args.batch and set(args.batch) != {4}:
+        parser.error('The original credit-pressure experiment requires BS4')
+    if not args.pressure and args.batch and 16 in args.batch:
+        parser.error('BS16 requires a staged suite')
     if not args.pressure and (args.skip_msprof or args.msprof_miss or args.trace_only):
         parser.error('--skip-msprof, --msprof-miss, and --trace-only require --pressure')
     if args.trace_only and args.skip_msprof:
@@ -472,7 +489,11 @@ def main(argv=None):
         if args.staged_suite:
             from fixed_q4_pressure_msprof import collect_matrix
 
-            collect_matrix(output, matrix['cases'], matrix['staged_comparisons'], launch_case=launch_case)
+            groups = matrix['staged_comparisons']
+            for batch, comparisons in groups.items():
+                batch_cases = [case for case in matrix['cases'] if case['batch'] == int(batch)]
+                directory = 'staged_matrix' if len(groups) == 1 else f'staged_matrix/bs{batch}'
+                collect_matrix(output, batch_cases, comparisons, launch_case=launch_case, directory=directory)
         trace = matrix.get('msprof_pair')
         if trace:
             from fixed_q4_pressure_msprof import collect_pair

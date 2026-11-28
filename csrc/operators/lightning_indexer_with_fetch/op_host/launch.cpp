@@ -172,7 +172,7 @@ static uint32_t LaunchSmallPhases(void* bindings, void* terminal, void* stream,
 
 extern "C" uint32_t kvip_lifetch_native_small_profile_forward(void* bindings, void* terminal,
     void* stream, const rotating::RuntimeShape* shape) {
-    if (!bindings || !terminal || !stream || !shape || shape->batch != 4 ||
+    if (!bindings || !terminal || !stream || !shape || shape->batch > 16 ||
         !kvip_parallel_tail_supported(shape)) return 100000;
     return LaunchSmallPhases(bindings, terminal, stream, shape, shape->liCores, shape->liCores, false, true);
 }
@@ -188,9 +188,10 @@ extern "C" uint32_t kvip_fixed_q4_small_forward(void* bindings, void* terminal,
 
 extern "C" uint32_t kvip_fixed_q4_pressure_forward(void* bindings, void* terminal,
     void* stream, const rotating::RuntimeShape* shape, uint32_t coldGroups, uint32_t profile) {
-    if (!bindings || !terminal || !stream || !shape || shape->batch != 4) return 100000;
+    if (!bindings || !terminal || !stream || !shape) return 100000;
     const uint32_t groups = fixed_score::LaunchGroups(*shape);
-    if (groups != 32 || (coldGroups != shape->liCores && coldGroups != 16 && coldGroups != groups) ||
+    const bool smallerCold = shape->batch == 4 && (coldGroups == shape->liCores || coldGroups == 16);
+    if (!groups || (coldGroups != groups && !smallerCold) ||
         profile > 1 || !kvip_parallel_tail_supported(shape)) return 100000;
     return LaunchSmallPhases(bindings, terminal, stream, shape, groups, coldGroups, true, profile != 0);
 }
