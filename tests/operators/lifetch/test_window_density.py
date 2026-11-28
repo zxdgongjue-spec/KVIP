@@ -35,6 +35,7 @@ def test_overlap_and_link_backlog_are_separate():
     informative = summarize(events, li, 16000, winners=[[2, 4], []], sources=[[1, 5, 0, 2, 4], []])
     assert [w["used_by_final_topk"] for w in informative["epochs"]] == [0, 2]
     assert informative["first_useful_post_us"] == 42
+    assert [w["first_useful_post_us"] for w in informative["epochs"]] == [None, 42]
     assert informative["mean_useful_lead_to_li_end_us"] == 18
     assert stats["ideal_link_by_payload_GBps"][16]["busy_during_li_us"] == 5
     assert stats["ideal_link_by_payload_GBps"][16]["drain_after_li_us"] == 0

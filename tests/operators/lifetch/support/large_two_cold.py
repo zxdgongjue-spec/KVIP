@@ -29,6 +29,18 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
     digest.update(f"{policy}:{soc}:trace_sibling={int(trace_sibling)}".encode())
     arm = os.environ.get("BS20_ROSTER_ARM")
     guarded = bool(os.environ.get("BS20_ROSTER_FIXED_ROOT"))
+    stream_arm = os.environ.get("BS32_STREAM_ARM")
+    stream_guard = bool(os.environ.get("BS32_STREAM_FIXED_ROOT"))
+    if stream_guard and not stream_arm:
+        raise ValueError("A BS32 ordered control requires an explicit fixed or stream arm")
+    if stream_arm is not None:
+        if stream_arm not in ("fixed", "stream") or arm or guarded or policy != "four-ranks":
+            raise ValueError("BS32 stream rank requires unmixed four-rank arms")
+        if stream_arm == "stream":
+            digest.update(b":bs32-stream-rank")
+        if stream_guard:
+            guard = experiment_source.parent / "four_rank_guarded_jobs.inc"
+            digest.update(b":bs32-ordered-control:" + guard.read_bytes())
     if arm is not None:
         if arm not in ("fixed", "team", "global") or policy != "four-ranks":
             raise ValueError("BS20 rotation requires the fixed four-rank experiment")
@@ -76,6 +88,10 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
                 if policy == "four-ranks":
                     configure.extend([f"-DKVIP_TEST_WINDOW_RANK1={FOUR_WINDOW_RANKS[1]}",
                                       f"-DKVIP_TEST_WINDOW_RANK2={FOUR_WINDOW_RANKS[2]}"])
+                if stream_arm == "stream":
+                    configure.append("-DKVIP_BS32_STREAM_RANK=ON")
+                if stream_guard:
+                    configure.append("-DKVIP_BS32_GUARD_ORDER=ON")
                 if arm is not None:
                     configure.extend([f"-DKVIP_BS20_COLD_ROSTER={'OFF' if arm == 'fixed' else 'ON'}",
                                       f"-DKVIP_BS20_READY_CLOCKS={'ON' if trace_sibling else 'OFF'}",
@@ -97,6 +113,10 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
     launch.window_policy = policy
     launch.window_limit = max(WINDOW_GRANTS[policy])
     launch.source_fingerprint = f"{normal_library.parent.name}/{build_id}"
+    if stream_arm:
+        launch.stream_rank_arm = stream_arm
+        if stream_guard:
+            launch.frozen_guard_sha256 = hashlib.sha256(guard.read_bytes()).hexdigest()
     if arm is not None:
         launch.bs20_arm = arm
         if guarded:

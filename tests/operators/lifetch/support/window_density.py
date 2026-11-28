@@ -35,6 +35,7 @@ def summarize(events, li, token_bytes, *, winners=None, sources=None, sibling_ch
     cursors = [0] * len(rows)
     selected = [set(map(int, row)) for row in winners] if winners is not None else None
     for epoch, records in enumerate(events):
+        first_useful = len(useful_posts)
         starts, ends, rank_service, prior_wait = [], [], [], []
         sibling_exposed, sibling_poll = [], []
         service = []
@@ -87,6 +88,7 @@ def summarize(events, li, token_bytes, *, winners=None, sources=None, sibling_ch
                              mean_rank_and_service_us=mean(rank_service)))
         if selected is not None:
             by_epoch[-1]["used_by_final_topk"] = useful_count
+            by_epoch[-1]["first_useful_post_us"] = min((t for t, _ in useful_posts[first_useful:]), default=None)
         if sibling_exposed:
             by_epoch[-1].update(sibling_rows_arrived_before_previous_end=sum(v > 0 for v in sibling_exposed),
                                 mean_sibling_exposed_previous_us=mean(sibling_exposed),

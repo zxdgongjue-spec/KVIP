@@ -112,6 +112,13 @@ if [[ $four_ranks != 0 ]]; then
     prefix=fixed-q4-four-ranks
 fi
 if [[ -n $bs32_li ]]; then prefix="$prefix-bs32-$bs32_li"; fi
+paired_placement=${BS20_ROSTER_PLACEMENT_ROOT:-${BS32_STREAM_PLACEMENT_ROOT:-}}
+if [[ -n ${BS32_STREAM_ARM:-} ]]; then
+    [[ $standalone == 1 && ${batches[*]} == 32 && -z ${BS20_ROSTER_ARM:-} &&
+       ( $BS32_STREAM_ARM == fixed || $BS32_STREAM_ARM == stream ) ]] ||
+        { echo "Invalid BS32 stream-rank configuration" >&2; exit 2; }
+    prefix="bs32-stream-$BS32_STREAM_ARM"
+fi
 if (( packed_blocks == 1 )); then prefix="$prefix-one-block"; fi
 sdk_rev=813f1750a50b7e6c92d5f5397f2fbc05befef6da
 sdk_tree=1de18e8315137d7a0227c3ae4c82afd45b5fe743
@@ -202,7 +209,7 @@ if (( packed_candidate )); then
     if ! flock -n 9; then
         echo "WAITING_FOR_CARD physical_NPU=$peer_physical_npu lock=$card_lock" >&3
         if command -v lslocks >/dev/null; then lslocks -n -o PID,COMMAND,PATH | grep -F -- "$card_lock" >&3 || true; fi
-        if [[ -n ${BS20_ROSTER_ARM:-} ]]; then
+        if [[ -n ${BS20_ROSTER_ARM:-}${BS32_STREAM_ARM:-} ]]; then
             flock -w "${PEER_PACKED_HBM_WAIT:-0}" 9 ||
                 { echo "CARD_BUSY physical_NPU=$peer_physical_npu; replay not started" >&3; exit 1; }
         else
@@ -214,7 +221,7 @@ else
 fi
 host_tools="$out/host-tools"
 mkdir -p "$host_tools"
-if [[ -n ${BS20_ROSTER_ARM:-} ]] && git -C "$root" cat-file -e '9cb0e0923db26d956a983cff3c7e367ee1c0e3b8^{tree}' 2>/dev/null; then
+if [[ -n ${BS20_ROSTER_ARM:-}${BS32_STREAM_ARM:-} ]] && git -C "$root" cat-file -e '9cb0e0923db26d956a983cff3c7e367ee1c0e3b8^{tree}' 2>/dev/null; then
     # The standalone bundle carries exactly the five host files from support_rev.
     support_rev=9cb0e0923db26d956a983cff3c7e367ee1c0e3b8
 elif ! git -C "$root" cat-file -e "$support_rev^{commit}" 2>/dev/null; then
@@ -278,6 +285,7 @@ if [[ $ASCEND_RT_VISIBLE_DEVICES != "$peer_physical_npu" || $PEER_PHYSICAL_NPU !
 fi
 if (( !resuming )); then
     printf '%s\n' "$native" > "$out/native.txt"
+    if [[ -n ${BS32_STREAM_ARM:-} ]]; then printf '%s\n' "$BS32_STREAM_ARM" > "$out/bs32_stream_arm.txt"; fi
     if [[ -r /etc/machine-id ]]; then cat /etc/machine-id > "$out/machine_id.txt"; fi
     printf '%s\n' "$peer_physical_npu" > "$out/physical_npu.txt"
     cat /proc/sys/kernel/random/boot_id > "$out/boot_id.txt"
@@ -400,6 +408,11 @@ run_arm() (
     local group=$1 batch=$2 trace=$3 arm=$4 pair=$5 cohort=${6:-0}
     if [[ -n ${BS20_ROSTER_ARM:-} ]]; then
         export BS20_ROSTER_GROUP=$group
+    fi
+    if [[ -n ${BS32_STREAM_FIXED_ROOT:-} ]]; then
+        export BS32_STREAM_GROUP=$group
+    fi
+    if [[ -n ${BS20_ROSTER_ARM:-}${BS32_STREAM_ARM:-} ]]; then
         "$PYTHON" -B "$workers/packed_hbm.py" --batch "$batch" --wait "${PEER_PACKED_HBM_WAIT:-0}" >&3
     fi
     dir="$pair/$arm"
@@ -609,8 +622,8 @@ run_packed_cohort() {
     local group=$1 batch=$2 trace=$3 cohort=$4 pair=$5
     local block arm ref dir backup packed_oracle placement node adapter result
     local -a order
-    if [[ -n ${BS20_ROSTER_PLACEMENT_ROOT:-} ]]; then
-        ref="$BS20_ROSTER_PLACEMENT_ROOT/g$group/bs$batch/block1/fused/thp.json"
+    if [[ -n $paired_placement ]]; then
+        ref="$paired_placement/g$group/bs$batch/block1/fused/thp.json"
         placement=$("$PYTHON" -B "$workers/large_batch_placement.py" get "$ref")
         read -r planned_node planned_adapter <<<"$placement"
         set_cpu_placement "$planned_node" "$planned_adapter" archived
@@ -670,7 +683,7 @@ run_packed_cohort() {
                 { (( packed_candidate && batch == 32 )) && [[ -n $bs32_li ]]; }; then
                 grep '^WINDOWS ' "$result/worker.log" | tee -a "$out/summary.txt" >&3
             fi
-            if [[ -n $follow_ref || -n ${BS20_ROSTER_PLACEMENT_ROOT:-} ]]; then
+            if [[ -n $follow_ref || -n $paired_placement ]]; then
                 "$PYTHON" -B "$workers/large_batch_placement.py" compare "$ref" "$result/thp.json"
             elif (( standalone )); then
                 placement=$("$PYTHON" -B "$workers/large_batch_placement.py" get "$result/thp.json")

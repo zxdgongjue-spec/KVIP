@@ -12,9 +12,11 @@ from reporting import atomic_json
 def cell(root, group, batch):
     if field(root, "selection_oracle") != "captured_logical_scores" or field(root, "candidate_blocks") != "1":
         raise ValueError(f"Unexpected candidate-only source at {root}")
-    observed, (identity, placement), ranks = read_blocks(
-        root, group, batch, "four-ranks", "v9_li_large_four_ranks", 1
-    )
+    arm = field(root, "bs32_stream_arm")
+    if arm and (arm not in ("fixed", "stream") or batch != 32):
+        raise ValueError(f"Unexpected BS32 stream arm at {root}")
+    symbol = "v9_li_large_bs32_stream_rank" if arm == "stream" else "v9_li_large_four_ranks"
+    observed, (identity, placement), ranks = read_blocks(root, group, batch, "four-ranks", symbol, 1)
     path = root / f"g{group}/bs{batch}/block1/fused/packed_result.json"
     record = json.loads(path.read_text())
     if record.get("selection_oracle") != "captured_logical_scores" or record.get("serial_oracle") is not None:

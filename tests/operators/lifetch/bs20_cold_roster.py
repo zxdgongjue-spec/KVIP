@@ -5,17 +5,16 @@ import json
 import os
 from pathlib import Path
 from statistics import median
-import subprocess
 from tempfile import mkdtemp
 
 from support.bs20_roster import FOCUS, IDLE, TABLE, duties
+from support.four_rank_launch import DEFAULT_WORK, run_four_ranks
 from support.large_batch_placement import field, placement, same_card
 from support.packed_hbm import admit, allowed_cards
 
 
 HERE = Path(__file__).resolve().parent
 ARMS = ("fixed", "team", "global")
-DEFAULT_WORK = "/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold"
 
 
 def row_groups(table):
@@ -36,19 +35,7 @@ def run_arm(env, arm, base=None, *, guarded=False):
         child["BS20_ROSTER_PLACEMENT_ROOT"] = str(base)
         if guarded:
             child["BS20_ROSTER_FIXED_ROOT"] = str(base)
-    print(f"\nBEGIN {'guarded' if guarded else 'natural'}/{arm}", flush=True)
-    roots = []
-    with subprocess.Popen(["bash", str(HERE/"large_batch_npu4.sh"), "--four-ranks-candidate-only"],
-                          env=child, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
-        for line in proc.stdout:
-            print(line, end="", flush=True)
-            if line.startswith("RESULT_ROOT="):
-                roots.append(Path(line.removeprefix("RESULT_ROOT=").strip()))
-        if proc.wait():
-            raise SystemExit(f"{arm} failed (exit {proc.returncode}); see the worker log above")
-    if len(roots) != 1 or not (roots[0]/"packed_summary.json").is_file():
-        raise ValueError(f"Incomplete replay for {arm}: {roots}")
-    return roots[0]
+    return run_four_ranks(child, f"{'guarded' if guarded else 'natural'}/{arm}")
 
 
 def load_arm(root, group, arm, phase, guarded):

@@ -22,12 +22,13 @@ def sha(path):
 
 
 @lru_cache(maxsize=2)
-def reference(root, group):
-    cell = Path(root) / f"g{group}/bs20/block1/fused"
+def reference(root, group, batch=20):
+    prefix = f"bs{batch}"
+    cell = Path(root) / f"g{group}/{prefix}/block1/fused"
     rec = json.loads((cell/"packed_result.json").read_bytes())
-    path = cell/"bs20-journal.npz"
-    if (rec["correctness"] != "PASS" or rec["bs20_arm"] != "fixed" or rec["bs20_guarded"]
-            or rec["bs20_journal_sha256"] != sha(path)):
+    path = cell/f"{prefix}-journal.npz"
+    if (rec["correctness"] != "PASS" or rec["bs20_arm" if batch == 20 else "bs32_stream_arm"] != "fixed"
+            or rec[f"{prefix}_guarded"] or rec[f"{prefix}_journal_sha256"] != sha(path)):
         raise ValueError(f"Expected a verified natural fixed-owner journal in {cell}")
     with np.load(path, allow_pickle=False) as archive:
         journal = {k: archive[k] for k in archive.files}
@@ -48,8 +49,15 @@ def preflight(args, identity, inputs, pages):
         validate_physical_operands(journal, inputs, pages)
 
 
-def bind(state, arm):
+def bind_ordered(state, records):
     from four_rank_controlled import clear_evidence, extend_state, validate_bound_addresses, window_inputs
+    validate_bound_addresses(state, records)
+    ids, counts = window_inputs(records, state.batch, state.history)
+    extend_state(state, ids, counts)
+    clear_evidence(state)
+
+
+def bind(state, arm):
     phase_base = int(os.environ["BS20_ROSTER_PHASE"])
     if not 0 <= phase_base < 32 or not 0 <= state.roster_index < 10:
         raise ValueError("Invalid phase base or graph state index")
@@ -68,10 +76,7 @@ def bind(state, arm):
     root = os.environ.get("BS20_ROSTER_FIXED_ROOT")
     if root:
         _, records = reference(root, int(os.environ["BS20_ROSTER_GROUP"]))
-        validate_bound_addresses(state, records)
-        ids, counts = window_inputs(records, 20, state.history)
-        extend_state(state, ids, counts)
-        clear_evidence(state)
+        bind_ordered(state, records)
         state.bs20_reference = records
 
 
@@ -90,10 +95,11 @@ def check_owners(events, table):
     return owners
 
 
-def work_hashes(slots, layout, totals, windows, tails, inputs, pages, *, trace=None):
+def work_hashes(slots, layout, totals, windows, tails, inputs, pages, *, trace=None, winners=None):
     """After retirement sources are erased, but dst[ordinal] and committed Index[dst] survive."""
     from four_rank_controlled import list_digest
     chunks = {}
+    queries, ambiguous = {}, []
     for r, (win, tail) in enumerate(zip(windows, tails, strict=True)):
         n = int(totals[r])
         if n != sum(win) + sum(tail) or n > slots.shape[1]:
@@ -118,20 +124,32 @@ def work_hashes(slots, layout, totals, windows, tails, inputs, pages, *, trace=N
                 raise ValueError(f"{name}: committed ledger differs from pre-retirement GET journal")
             off += count
         chunks[f"r{r}_qall"] = records[off:]
+        if winners is not None:
+            from bs32_stream_work import tail_partition
+            partition = tail_partition(records[off:, 0], tail, winners[r])
+            if partition is None:
+                ambiguous.append(r)
+            else:
+                for q, begin in enumerate(partition):
+                    queries[f"r{r}_q{q}"] = records[off+begin:off+begin+tail[q]]
         if trace:
             journal, starts = trace
             for q, count in enumerate(tail):
                 begin = int(starts[r, q])
                 if not np.array_equal(records[begin:begin+count], journal[f"r{r}_q{q}"]):
                     raise ValueError(f"R{r} Q{q} terminal ledger differs from direct journal")
-    return {k: list_digest(chunks, kind) for k, kind in (("windows", "w"), ("tail", "q"))}
+    out = {k: list_digest(chunks, kind) for k, kind in (("windows", "w"), ("tail", "q"))}
+    if winners is not None:
+        out.update(tail_by_q=None if ambiguous else list_digest(queries, "q"), ambiguous_rows=ambiguous)
+    return out
 
 
-def committed(state, inputs, counts, *, trace=None):
+def committed(state, inputs, counts, *, trace=None, resolve_queries=False):
     return work_hashes(state.rotating.change_slots.cpu().numpy(),
                        state.storage.logical_ids[1:, :state.resident].cpu().numpy(),
                        state.rotating.change_count.cpu().numpy(), counts["row_window_prefetch"],
-                       counts["row_query_final"], inputs, state.pages, trace=trace)
+                       counts["row_query_final"], inputs, state.pages, trace=trace,
+                       winners=state.workspace.topk.cpu().numpy().reshape(state.batch, 4, -1) if resolve_queries else None)
 
 
 def receipt(state, inputs, counts):

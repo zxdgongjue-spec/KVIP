@@ -90,8 +90,8 @@ def fixed_stage_records(events, scope, *, fused, batch, strict_bounds=False, exp
     if expected_li23 is not None:
         if not fused or batch not in (20, 24, 28, 32):
             raise ValueError("An experimental cold kernel requires a large fused batch")
-        if expected_li23 in ("v9_li_large_bs32_split_role", "v9_li_large_bs32_shared_final") and batch != 32:
-            raise ValueError("Split-role requires BS32")
+        if expected_li23.startswith("v9_li_large_bs32_") and batch != 32:
+            raise ValueError("This experimental cold kernel requires BS32")
         names["LI23"] = (expected_li23,)
     if batch == 16 and fused:
         names = {"pr30_li": ("v9_li_kernel",), "tail": ("v9_parallel_terminal", "v9_parallel_terminal_fixed")}
@@ -829,12 +829,26 @@ def run(args):
                 or np.unique((inputs.query_ends[:, -1] + 127) // 128).size != 1):
             raise ValueError("Split-role requires a fixed-length BS32 Q4 128K capture")
     cfg = replay_configuration(args, policy)
+    if os.environ.get("BS32_STREAM_ARM") and (
+        args.batch != 32 or policy != "four-ranks" or not args.window_density or not args.captured_score_oracle
+        or inputs.geometry["history"] != 131328 or args.group not in (2, 4, 7, 10, 17)
+    ):
+        raise ValueError("Stream-rank comparison requires the frozen BS32 Q4 four-window replay")
     proofs = {}
     roster = {}
     if "BS20_ROSTER_ARM" in os.environ:
         from bs20_roster_replay import preflight
         preflight(args, identity, inputs, pages)
         roster["roster_dir"] = args.output
+    if os.environ.get("BS32_STREAM_ARM") == "fixed" and not os.environ.get("BS32_STREAM_FIXED_ROOT"):
+        roster["stream_reference_dir"] = args.output
+    if os.environ.get("BS32_STREAM_FIXED_ROOT"):
+        from bs20_roster_replay import reference
+        from four_rank_controlled import validate_physical_operands
+        ref, records = reference(os.environ["BS32_STREAM_FIXED_ROOT"], args.group, 32)
+        if ref["identity"] != identity or os.environ["BS32_STREAM_GROUP"] != str(args.group):
+            raise ValueError("BS32 ordered control input, placement, SDK or protocol mismatch")
+        validate_physical_operands(records, inputs, pages)
     scratch_existed = (args.output / "export_only_prof_dir").exists()
     if args.packed_ten:
         from fixed_q4_packed_worker import measure_packed, save_packed

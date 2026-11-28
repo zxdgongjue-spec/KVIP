@@ -16,7 +16,11 @@ constexpr uint32_t kWindows = 4;
 #elif defined(KVIP_TEST_WINDOW_RANK1)
 constexpr uint32_t kWindows = 4;
 #define test_forward kvip_test_four_ranks_forward
-#if KVIP_TEST_SIBLING_TRACE
+#if KVIP_BS32_STREAM_RANK && KVIP_TEST_SIBLING_TRACE
+#define launch_cold aclrtlaunch_v9_li_large_bs32_stream_rank_trace
+#elif KVIP_BS32_STREAM_RANK
+#define launch_cold aclrtlaunch_v9_li_large_bs32_stream_rank
+#elif KVIP_TEST_SIBLING_TRACE
 #define launch_cold aclrtlaunch_v9_li_large_four_ranks_trace
 #else
 #define launch_cold aclrtlaunch_v9_li_large_four_ranks
@@ -51,6 +55,9 @@ extern "C" uint32_t test_forward(
 #if defined(KVIP_TEST_WINDOW_RANK1)
 #if KVIP_TEST_BS20
     if (shape->batch != 20) return 100000;
+#endif
+#if KVIP_BS32_STREAM_RANK || KVIP_BS32_GUARD_ORDER
+    if (shape->batch != 32 || shape->aicCount != 32) return 100000;
 #endif
     if (shape->history != 131328 || shape->resident != 16384 ||
         shape->indexHeads != 32 || shape->tokenBytes != 656 || shape->splitQ != 0) return 100000;

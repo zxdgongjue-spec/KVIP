@@ -3349,6 +3349,11 @@ class FusedReplayState:
             if hasattr(large_window_launch, "bs20_arm"):
                 from bs20_roster_replay import bind
                 bind(self, large_window_launch.bs20_arm)
+            elif hasattr(large_window_launch, "stream_rank_arm") and os.environ.get("BS32_STREAM_FIXED_ROOT"):
+                from bs20_roster_replay import bind_ordered, reference
+                _, self.bs32_reference = reference(os.environ["BS32_STREAM_FIXED_ROOT"],
+                                                   int(os.environ["BS32_STREAM_GROUP"]), 32)
+                bind_ordered(self, self.bs32_reference)
         except BaseException:
             if self.owns_lease:
                 self.lease.close()
@@ -3358,7 +3363,8 @@ class FusedReplayState:
         value = self.torch.from_numpy(np.ascontiguousarray(array))
         # Roster setup imports a full Index K for each state. Copy directly
         # into its bound storage instead of allocating a second K on the NPU.
-        if not hasattr(getattr(self, "large_window_launch", None), "bs20_arm"):
+        launch = getattr(self, "large_window_launch", None)
+        if not hasattr(launch, "bs20_arm") and not hasattr(launch, "stream_rank_arm"):
             value = value.to(self.device)
         target.copy_(value.reshape(target.shape))
 

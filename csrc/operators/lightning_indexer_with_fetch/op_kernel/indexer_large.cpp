@@ -489,6 +489,9 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
         const auto span = large_li::Window(plan.start, plan.end, input.shape.rounds, epoch);
         const uint32_t suffix = large_li::LaterSuffix(span, plan.start, plan.tiles, plan.quota, planCount, epoch);
         const uint32_t cut = span.end - suffix;
+#if KVIP_BS32_STREAM_RANK
+        if ASCEND_IS_AIV { op.vectorService.BeginStreamRank(span.begin, cut); }
+#endif
 #if KVIP_TEST_SIBLING_TRACE
         uint64_t scoreBegin = 0, scoreEnd = 0;
         if ASCEND_IS_AIV { scoreBegin = GetSystemCycle(); }

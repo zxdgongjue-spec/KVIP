@@ -21,6 +21,8 @@ class FrozenPackedRound:
         self.exact = 0
         self.traffic = []
         self.roster_checks = []
+        self.stream_work = []
+        self.stream_controls = []
         self.destinations = {}
         seen = set()
         first = states[0]
@@ -47,6 +49,8 @@ class FrozenPackedRound:
                 persistent += [state.workspace.topk, state.update.logical_output, terminal.owner.core_status]
                 if hasattr(state, "bs20_buffer"):
                     persistent.append(state.bs20_buffer)
+                if hasattr(state, "bs32_reference"):
+                    persistent.extend(state.frozen_binding[1:])
             else:
                 if state.native.owner.session.runtime is not first.native.owner.session.runtime:
                     raise ValueError("Expected one shared strong-serial GET runtime")
@@ -57,7 +61,7 @@ class FrozenPackedRound:
             seen.update(pointers)
         # Save only one copy for all ten destinations. The live queue pointers
         # and registered outputs remain bound; queue cursors must never rewind.
-        if hasattr(first, "bs20_buffer"):
+        if hasattr(first, "bs20_buffer") or hasattr(getattr(first, "large_window_launch", None), "stream_rank_arm"):
             # Reset runs outside capture and the timer; no kernel reads this backup.
             self.template = [tensor.to("cpu", copy=True) for tensor in self.destinations[first]]
         else:
@@ -67,7 +71,7 @@ class FrozenPackedRound:
     def reset(self, state):
         for target, initial in zip(self.destinations[state], self.template, strict=True):
             target.copy_(initial)
-        if hasattr(state, "bs20_reference"):
+        if hasattr(state, "bs20_reference") or hasattr(state, "bs32_reference"):
             from four_rank_controlled import clear_evidence
             clear_evidence(state)
 
@@ -81,10 +85,36 @@ class FrozenPackedRound:
         if hasattr(state, "bs20_buffer"):
             from bs20_roster_replay import receipt
             self.roster_checks.append(receipt(state, inputs, counts))
+        if hasattr(getattr(state, "large_window_launch", None), "stream_rank_arm"):
+            from bs20_roster_replay import committed
+            if hasattr(state, "bs32_reference"):
+                work, guard = checked_stream_work(state, inputs, counts)
+                self.stream_controls.append(guard)
+            else:
+                work = committed(state, inputs, counts, resolve_queries=True)
+            self.stream_work.append(work)
+
+
+def checked_stream_work(state, inputs, counts):
+    from bs20_roster_replay import committed
+    from four_rank_accept_worker import device_journal
+    from four_rank_controlled import list_digest
+    journal = device_journal(state, inputs, state.pages, counts)
+    starts = state.forward.terminal.times.cpu().numpy()[:, :, 22]
+    work = committed(state, inputs, counts, trace=(journal, starts))
+    work.update(tail_by_q=list_digest(journal, "q"), ambiguous_rows=[])
+    return work, stream_guard_receipt(state, journal, counts)
+
+
+def stream_guard_receipt(state, journal, counts):
+    from four_rank_controlled import evidence
+    seen, status = state.frozen_binding[2], state.frozen_binding[4]
+    return evidence(state.bs32_reference, journal, np.asarray(counts["row_window_prefetch"]),
+                    seen.cpu().numpy(), status[:, :, 0].cpu().numpy())
 
 
 def measure_packed(ex, proofs, serial, torch, states, sequence, config, directory, *, fused, window_density=False,
-                   carry_credit=False, roster_dir=None):
+                   carry_credit=False, roster_dir=None, stream_reference_dir=None):
     from fixed_q4_packed_timing import profile_fixed_graph_batch
 
     if len(states) != CALLS or len(sequence.rounds) != 1 or config.warmup != WARMUP or config.mode != "bench":
@@ -100,6 +130,8 @@ def measure_packed(ex, proofs, serial, torch, states, sequence, config, director
         if any(getattr(state, "large_window_launch", None) is not launch for state in states):
             raise ValueError("The packed graph contains different experimental kernels")
         expected_li23 = COLD_SYMBOL[launch.window_policy]
+        if getattr(launch, "stream_rank_arm", None) == "stream":
+            expected_li23 = "v9_li_large_bs32_stream_rank"
         proofs.update(large_window_policy=launch.window_policy, measured_cold_symbol=expected_li23,
                       cold_build_fingerprint=launch.source_fingerprint)
 
@@ -113,6 +145,15 @@ def measure_packed(ex, proofs, serial, torch, states, sequence, config, director
     if result["correctness"] == "PASS" and len(frozen.traffic) != CALLS:
         raise ValueError("Missing packed-state verification or transport counts")
     proofs.update(exact_ID_sets=frozen.exact, traffic=frozen.traffic)
+    stream_arm = getattr(launch, "stream_rank_arm", None)
+    if stream_arm:
+        if len(frozen.stream_work) != CALLS:
+            raise ValueError("Missing measured BS32 ordered-work ledger")
+        guarded = hasattr(states[0], "bs32_reference")
+        if guarded and len(frozen.stream_controls) != CALLS:
+            raise ValueError("Missing BS32 guarded measured journals")
+        proofs.update(bs32_stream_arm=stream_arm, bs32_work=frozen.stream_work, bs32_guarded=guarded,
+                      bs32_controls=frozen.stream_controls)
     if roster_dir is not None:
         if len(frozen.roster_checks) != CALLS:
             raise ValueError("Missing measured BS20 owner receipts")
@@ -133,6 +174,11 @@ def measure_packed(ex, proofs, serial, torch, states, sequence, config, director
         four_ranks = launch is not None and launch.window_policy == "four-ranks"
         if four_ranks:
             state.rotating.rank_progress.zero_()
+        if stream_arm == "stream":
+            state.rotating.incremental[:, :, 8:11].zero_()
+        if hasattr(state, "bs32_reference"):
+            from four_rank_controlled import clear_evidence
+            clear_evidence(state)
         state.forward.times.zero_()
         state.forward.events_src.fill_(-1)
         state.forward.events_dst.fill_(-1)
@@ -188,6 +234,24 @@ def measure_packed(ex, proofs, serial, torch, states, sequence, config, director
             from large_two_cold import FOUR_WINDOW_RANKS
             proofs["diagnostic_ranks"] = decode_ranks(state.rotating.rank_progress.cpu().numpy(),
                                                        state.rotating.query_ends.cpu().numpy(), FOUR_WINDOW_RANKS)
+        if stream_arm:
+            from bs20_roster_replay import committed
+            from four_rank_accept_worker import device_journal
+            from four_rank_controlled import list_digest
+            journal = device_journal(state, inputs, state.pages, traffic)
+            starts = state.forward.terminal.times.cpu().numpy()[:, :, 22]
+            committed(state, inputs, traffic, trace=(journal, starts))
+            proofs["bs32_direct_work"] = {part: list_digest(journal, part) for part in ("w", "q")}
+            if stream_reference_dir is not None:
+                from bs20_roster_replay import sha
+                path = stream_reference_dir/"bs32-journal.npz"
+                np.savez_compressed(path, **journal)
+                proofs["bs32_journal_sha256"] = sha(path)
+            if hasattr(state, "bs32_reference"):
+                proofs["bs32_direct_control"] = stream_guard_receipt(state, journal, traffic)
+            if stream_arm == "stream":
+                from bs32_stream_work import paths_by_window
+                proofs["bs32_path_counts"] = paths_by_window(state.rotating.incremental.cpu().numpy()[:, :, 8:11])
         if trace_args and not split_trace:
             count = len(events) - 1
             if not 1 <= count <= 3:

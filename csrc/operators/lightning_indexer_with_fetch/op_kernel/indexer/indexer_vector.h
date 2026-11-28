@@ -32,6 +32,9 @@
 #include "recent_seed.h"
 #include "incremental_vector_helpers.h"
 #include "window_fast_vector.h"
+#if KVIP_BS32_STREAM_RANK
+#include "stream_rank_tiles.h"
+#endif
 #if KVIP_URMA_WINDOW_LI
 #include "window_rank_pair.h"
 #endif
@@ -899,6 +902,15 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
                                         gSize_, curAivS1ProcNum,
         (__ubuf__ uint16_t *)prefixThreshold_.GetPhyAddr() + (curAivS1Idx % 2) * 128,
         (__ubuf__ uint16_t *)classifyUB_.GetPhyAddr() + pingpong * 256);
+#if KVIP_BS32_STREAM_RANK
+    if (streamCapture_) {
+        PipeBarrier<PIPE_V>();
+        stream_rank::Record(reinterpret_cast<__ubuf__ uint16_t*>(outBase.GetPhyAddr()),
+            UB_BANK_DEPTH_STRIDE / sizeof(SCORE_T),
+            reinterpret_cast<__ubuf__ uint16_t*>(classifyUB_[pingpong * 256].GetPhyAddr()),
+            StreamPacket(0, uint32_t(info.s2Idx) - streamFirstTile_));
+    }
+#endif
 #endif
     } else {
     vector1::BatchMulWeightAndReduceSum(outBase, UB_BANK_DEPTH_STRIDE / sizeof(SCORE_T),

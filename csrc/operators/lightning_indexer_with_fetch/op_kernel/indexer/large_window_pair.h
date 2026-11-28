@@ -85,6 +85,13 @@ __aicore__ inline void AdvanceLargeWindowPair(uint32_t row, uint32_t epoch, uint
                                                        runtimeShape_.rounds, epoch) * 128);
     rankHalf_ = 0;
     rankReady_ = ready;
+#if KVIP_BS32_STREAM_RANK
+    uint32_t path = SelectStreamPair(row, first, end);
+    streamUse_ = path == 1;
+#if KVIP_TEST_SIBLING_TRACE
+    if (trace) for (uint32_t i=0; i<2; ++i) incrementalMetadata_.SetValue(i*16+7+epoch, path);
+#endif
+#endif
     for (uint32_t i = 0; i < 2; ++i) {
         incrementalMetadata_.SetValue(i * 16 + 4, ready);
         incrementalMetadataIndex_ = i;
@@ -96,6 +103,9 @@ __aicore__ inline void AdvanceLargeWindowPair(uint32_t row, uint32_t epoch, uint
         AdvanceIncremental(row * 4 + first + i, end, 0, 0);
     }
     DrainWindowCopies();
+#if KVIP_BS32_STREAM_RANK
+    streamUse_ = false;
+#endif
     SetFlag<HardEvent::S_MTE3>(EVENT_ID5);
     WaitFlag<HardEvent::S_MTE3>(EVENT_ID5);
     DataCopy(header, incrementalMetadata_, 32);

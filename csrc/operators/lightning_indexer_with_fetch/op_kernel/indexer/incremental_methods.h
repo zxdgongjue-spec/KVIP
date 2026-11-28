@@ -202,6 +202,49 @@ uint32_t incrementalFinalValid_=0;
 uint32_t incrementalInputQuery_=0,incrementalInputBase_=0,incrementalInputCount_=0;
 uint32_t incrementalNextQuery_=0,incrementalNextIndex_=0,incrementalNextEnd0_=0,incrementalNextEnd1_=0;
 bool incrementalHasNext_=false;
+#if KVIP_BS32_STREAM_RANK
+uint32_t streamFirstTile_=0,streamEndTile_=0;
+bool streamCapture_=false,streamUse_=false;
+__aicore__ inline __ubuf__ uint16_t* StreamPacket(uint32_t q, uint32_t tile) {
+    return reinterpret_cast<__ubuf__ uint16_t*>(incrementalInput_.GetPhyAddr()) +
+           q * stream_rank::LaneWords + tile * stream_rank::Words;
+}
+__aicore__ inline void BeginStreamRank(uint32_t first, uint32_t end) {
+    static_assert(2 * stream_rank::LaneWords * sizeof(uint16_t) == kIncrementalInputBytes);
+    streamFirstTile_=first; streamEndTile_=end;
+    streamCapture_=incrementalPipeline_ && end>first && end-first<=stream_rank::Tiles &&
+        (end-first)*stream_rank::Entries<=trunkLen_ &&
+        topkOp_.GetSharedTmpBufferSize()>=(stream_rank::ScratchWords*2+32);
+}
+__aicore__ inline uint32_t StreamOffset(uint32_t position) {
+    uint32_t base=streamFirstTile_*128;
+    return position>base ? Min(position-base,(streamEndTile_-streamFirstTile_)*128) : 0;
+}
+__aicore__ inline uint32_t SelectStreamPair(uint32_t row, uint32_t first, uint32_t end) {
+    // Both Qs share this bank with PreloadIncremental. Commit to one path
+    // for the whole pair before a fallback DMA or a TopK mutation can start.
+    if (!streamCapture_) return 2;
+    uint32_t begin=streamFirstTile_*128;
+    if (end!=streamEndTile_*128 || incrementalInputPending_ ||
+        !incrementalMetadata_.GetValue(0) || !incrementalMetadata_.GetValue(16) ||
+        uint32_t(incrementalMetadata_.GetValue(1))!=begin ||
+        uint32_t(incrementalMetadata_.GetValue(17))!=begin) return 3;
+    auto ctx=reinterpret_cast<__gm__ rotating::Context*>(rotationContext_);
+    uint32_t validPair=0,abcBegins=0,abcEnds=0;
+    for (uint32_t i=0;i<2;++i) {
+        uint32_t valid=runtimeShape_.history;
+        if (ctx->queryEnds) valid=Min(valid,reinterpret_cast<__gm__ uint32_t*>(ctx->queryEnds)[row*4+first+i]);
+        auto abc=kvip_recent_index::RecentRange(ctx,row,valid);
+        validPair |= StreamOffset(valid)<<(i*16);
+        abcBegins |= StreamOffset(abc.begin)<<(i*16);
+        abcEnds |= StreamOffset(abc.end)<<(i*16);
+    }
+    stream_rank::CheckPair(StreamPacket(0,0),streamEndTile_-streamFirstTile_,validPair,abcBegins,abcEnds,
+        reinterpret_cast<__ubuf__ uint32_t*>(topkSharedTmpLocal_.GetPhyAddr()));
+    SetFlag<HardEvent::V_S>(EVENT_ID5); WaitFlag<HardEvent::V_S>(EVENT_ID5);
+    return topkSharedTmpLocal_.GetValue(0) ? 4 : 1;
+}
+#endif
 __aicore__ inline __gm__ uint64_t* IncrementalMeta(uint32_t query) {
     auto ctx=reinterpret_cast<__gm__ rotating::Context*>(rotationContext_);
     return reinterpret_cast<__gm__ uint64_t*>(rotating::TopKHeader(ctx))+query*16;
@@ -327,6 +370,9 @@ __aicore__ inline bool PreviousServiceReady(uint32_t epoch,uint32_t lane) {
 // Snapshot the next Q before submitting any DMA. The owner of this service
 // lane is the only writer of these incremental states until the window ends.
 __aicore__ inline void PreloadIncremental(uint32_t half) {
+#if KVIP_BS32_STREAM_RANK
+    if (streamUse_) return;
+#endif
     if(!incrementalPipeline_ || !incrementalHasNext_)return;
     uint32_t mi=incrementalNextIndex_*16;
     uint64_t source=incrementalMetadata_.GetValue(mi);
@@ -452,6 +498,25 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
     const uint16_t cutoff=uint16_t(incrementalMetadataActive_?incrementalMetadata_.GetValue(mi+2):meta[2]);
 #if !KVIP_LARGE_BATCH_LI
     Duplicate(mrgValueLocal_[2048],uint16_t(0),trunkLen_);
+#endif
+#if KVIP_BS32_STREAM_RANK
+    if(streamUse_) {
+        JoinColdOutput();
+        packBase=prior[0];
+        uint32_t n=end0-packBase;
+        auto abc=kvip_recent_index::RecentRange(ctx,batch,mappedValid_);
+        auto scratch=topkSharedTmpLocal_.template ReinterpretCast<uint16_t>();
+        auto count=scratch[stream_rank::ScratchWords].template ReinterpretCast<uint32_t>();
+        stream_rank::Unpack(StreamPacket(q%2,0),n/128,StreamOffset(mappedValid_),
+            StreamOffset(abc.begin),StreamOffset(abc.end),cutoff,
+            reinterpret_cast<__ubuf__ uint16_t*>(mrgValueLocal_[2048].GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint16_t*>(incrementalNew_.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint16_t*>(scratch.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint32_t*>(count.GetPhyAddr()));
+        SetFlag<HardEvent::V_S>(EVENT_ID5); WaitFlag<HardEvent::V_S>(EVENT_ID5);
+        packed=count.GetValue(0); incrementalScanned_+=n; incrementalCandidates_+=packed;
+        prior[0]=prior[1]=end0;
+    } else
 #endif
     for (uint32_t base=Min(prior[0],half?prior[1]:prior[0]);base<Max(end0,half?end1:end0);) {
         uint32_t shard=0,limit=end0;
@@ -610,6 +675,11 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
     }
     rankEnd0_=prior[0];rankEnd1_=prior[1];
     if(exportWindowCold_)ExportWindowCold<LargeFinal>(query,threshold);
+#if KVIP_BS32_STREAM_RANK
+    // No new winner input: still nominate from the old list at the NEW rank,
+    // but that same dense TopK is already present in its published GM prefix.
+    if (!streamUse_ || packed) {
+#endif
     SetFlag<HardEvent::V_MTE3>(EVENT_ID5);WaitFlag<HardEvent::V_MTE3>(EVENT_ID5);
     if(incrementalPipeline_ && incrementalMetadataActive_) {
         if(incrementalOutputPending_) {
@@ -626,6 +696,9 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
         DataCopy(stateScores,scoreOutLocal_,2048);DataCopy(stateIds,indicesOutLocal_,2048);
         SetFlag<HardEvent::MTE3_S>(EVENT_ID5);WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
     }
+#if KVIP_BS32_STREAM_RANK
+    }
+#endif
     if(incrementalMetadataActive_) {
         incrementalMetadata_.SetValue(mi+1,uint64_t(prior[0])|(uint64_t(prior[1])<<32));
         incrementalMetadata_.SetValue(mi+2,threshold);

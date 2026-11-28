@@ -5,7 +5,15 @@
 #error "Split-role device implementation is required"
 #endif
 #elif defined(KVIP_TEST_WINDOW_RANK1)
-#if KVIP_TEST_SIBLING_TRACE
+#if KVIP_BS32_STREAM_RANK && KVIP_TEST_SIBLING_TRACE
+#define QLIKernel StreamRankTraceQLIKernel
+#define v9_li_large_hot v9_li_bs32_stream_trace_unused_hot
+#define v9_li_large_threshold_cold v9_li_large_bs32_stream_rank_trace
+#elif KVIP_BS32_STREAM_RANK
+#define QLIKernel StreamRankQLIKernel
+#define v9_li_large_hot v9_li_bs32_stream_unused_hot
+#define v9_li_large_threshold_cold v9_li_large_bs32_stream_rank
+#elif KVIP_TEST_SIBLING_TRACE
 #define QLIKernel FixedRankTraceQLIKernel
 #define v9_li_large_hot v9_li_four_ranks_trace_unused_hot
 #define v9_li_large_threshold_cold v9_li_large_four_ranks_trace

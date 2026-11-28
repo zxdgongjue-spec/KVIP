@@ -726,7 +726,7 @@ if (rt_batchedRows) {
                 GlobalTensor<uint32_t> jobs;
                 jobs.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->locations)+b*8192);
                 SetFlag<HardEvent::S_MTE3>(EVENT_ID0);WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-#if KVIP_BS20_GUARD_ORDER
+#if KVIP_BS20_GUARD_ORDER || KVIP_BS32_GUARD_ORDER
 #include "four_rank_guarded_jobs.inc"
 #else
                 DataCopy(jobs,ids,((count+7)/8)*8);
