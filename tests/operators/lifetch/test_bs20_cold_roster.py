@@ -280,3 +280,66 @@ def test_global_vs_team_uses_its_own_work_pair(monkeypatch, tmp_path):
         assert row["vs_team"] == dict(paired_measured_work_calls=10, diagnostic_ordered_match=True,
                                       fixed_work_graph_saved_us=1., peak_group_saved_us=1.,
                                       primary_helper_gap_reduction_us=2.)
+
+
+def test_score_helper_mode_keeps_post_owners_and_saves_natural_results_before_guard(monkeypatch, tmp_path):
+    import sys
+    import bs20_cold_roster as exp
+    from bs20_roster import SCORE_GROUPS
+    assert all(duties("rolling", i) == duties("fixed", i) for i in range(32))
+    monkeypatch.setenv("PEER_G2_WORK", str(tmp_path))
+    monkeypatch.setenv("PEER_PHYSICAL_NPU", "0")
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0")
+    monkeypatch.setattr(exp, "admit", lambda *_: "0")
+    calls = []
+    def run(env, arm, base, *, guarded):
+        assert tuple(map(int, env["FIXED_Q4_GROUPS"].split())) == SCORE_GROUPS
+        assert env["BS20_SCORE_HELPERS"] == "1" and env["PEER_PHYSICAL_NPU"] == "0"
+        calls.append((arm, base, guarded))
+        if guarded:
+            saved, = tmp_path.glob("peer-baseline/bs20-score-helpers.*/comparison.json")
+            obj = json.loads(saved.read_text())
+            assert "natural" in obj and "guarded" not in obj
+            raise SystemExit("frozen ordered GET mismatch")
+        return tmp_path / arm
+    monkeypatch.setattr(exp, "run_arm", run)
+    monkeypatch.setattr(exp, "report", lambda roots, *_: [
+        {"group": g, "arm": "rolling", "observed_fixed_minus_rolling_mean_us": {"LI": 5.}} for g in SCORE_GROUPS])
+    monkeypatch.setattr(sys, "argv", ["roster", "--cards", "0", "--score-helpers", "--guarded"])
+    with pytest.raises(SystemExit, match="ordered GET mismatch"):
+        exp.main()
+    assert calls == [("fixed", None, False), ("rolling", tmp_path / "fixed", False), ("fixed", tmp_path / "fixed", True)]
+
+
+def test_score_helper_preflight_accepts_all_five_fixed_length_traces_only(monkeypatch):
+    from bs20_roster import SCORE_GROUPS
+    from bs20_roster_replay import preflight
+    args = SimpleNamespace(group=10, batch=20, window_density=True, captured_score_oracle=True,
+                           large_window_policy="four-ranks")
+    inputs = SimpleNamespace(query_ends=np.full((20, 4), 128_000), geometry={"resident": 16_384})
+    monkeypatch.delenv("BS20_ROSTER_FIXED_ROOT", raising=False)
+    for arm in ("fixed", "rolling"):
+        monkeypatch.setenv("BS20_ROSTER_ARM", arm)
+        monkeypatch.setenv("BS20_SCORE_HELPERS", "1")
+        for group in SCORE_GROUPS:
+            args.group = group
+            monkeypatch.setenv("BS20_ROSTER_GROUP", str(group))
+            preflight(args, {}, inputs, None)
+    monkeypatch.setenv("BS20_ROSTER_ARM", "team")
+    with pytest.raises(ValueError, match="Expected arms"):
+        preflight(args, {}, inputs, None)
+    monkeypatch.setenv("BS20_ROSTER_ARM", "rolling")
+    inputs.query_ends.fill(16_384)
+    with pytest.raises(ValueError, match="24 cold tiles"):
+        preflight(args, {}, inputs, None)
+
+
+def test_score_helper_reports_separate_window_and_per_query_tail_counts():
+    from bs20_cold_roster import scorer_work_counts
+    traffic = [dict(row_window_prefetch=[1], row_query_final=[0])] * 10
+    def record(q, w="w"):
+        return dict(work=dict(windows=w, tail="same-row", tail_by_q=q), ordered={"actual_final_sha256": "frozen"})
+    fixed = dict(traffic=traffic, bs20_measured=[record("q") for _ in range(10)])
+    rolling = dict(traffic=traffic, bs20_measured=[record("q") for _ in range(8)] + [record(None), record("q", "x")])
+    assert scorer_work_counts(fixed, rolling, False) == dict(windows=9, tail=9, both=8, ambiguous_tail=1)
+    assert scorer_work_counts(fixed, rolling, True) == dict(windows=9, tail=10, both=9, ambiguous_tail=0)

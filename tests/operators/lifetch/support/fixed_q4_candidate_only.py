@@ -16,6 +16,13 @@ def cell(root, group, batch):
     if arm and (arm not in ("fixed", "stream") or batch != 32):
         raise ValueError(f"Unexpected BS32 stream arm at {root}")
     symbol = "v9_li_large_bs32_stream_rank" if arm == "stream" else "v9_li_large_four_ranks"
+    roster_arm = field(root, "bs20_roster_arm")
+    if roster_arm:
+        if arm or batch != 20 or roster_arm not in ("fixed", "team", "global", "rolling"):
+            raise ValueError(f"Unexpected BS20 roster arm at {root}")
+        if roster_arm == "rolling":
+            from bs20_roster import ROLLING_SYMBOL
+            symbol = ROLLING_SYMBOL
     observed, (identity, placement), ranks = read_blocks(root, group, batch, "four-ranks", symbol, 1)
     path = root / f"g{group}/bs{batch}/block1/fused/packed_result.json"
     record = json.loads(path.read_text())

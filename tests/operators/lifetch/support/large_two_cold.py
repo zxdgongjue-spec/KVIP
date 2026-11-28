@@ -42,9 +42,12 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
             guard = experiment_source.parent / "four_rank_guarded_jobs.inc"
             digest.update(b":bs32-ordered-control:" + guard.read_bytes())
     if arm is not None:
-        if arm not in ("fixed", "team", "global") or policy != "four-ranks":
+        if arm not in ("fixed", "team", "global", "rolling") or policy != "four-ranks":
             raise ValueError("BS20 rotation requires the fixed four-rank experiment")
-        digest.update(f":bs20:rotated={arm != 'fixed'}:guarded={guarded}".encode())
+        rotate = arm in ("team", "global")
+        digest.update(f":bs20:rotated={rotate}:guarded={guarded}".encode())
+        if arm == "rolling":
+            digest.update(b":bs20:rolling-score-helpers")
         if trace_sibling:
             digest.update(b":bs20-clock-layout=producer-duty-v2")
         if guarded:
@@ -93,7 +96,9 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
                 if stream_guard:
                     configure.append("-DKVIP_BS32_GUARD_ORDER=ON")
                 if arm is not None:
-                    configure.extend([f"-DKVIP_BS20_COLD_ROSTER={'OFF' if arm == 'fixed' else 'ON'}",
+                    if arm == "rolling":
+                        configure.append("-DKVIP_EXPERIMENT_BS20_ROLL=ON")
+                    configure.extend([f"-DKVIP_BS20_COLD_ROSTER={'ON' if rotate else 'OFF'}",
                                       f"-DKVIP_BS20_READY_CLOCKS={'ON' if trace_sibling else 'OFF'}",
                                       f"-DKVIP_BS20_GUARD_ORDER={'ON' if guarded else 'OFF'}"])
                 compile_kernel = ["cmake", "--build", tmp, "--target", "two_cold_bridge", "--parallel", "2"]

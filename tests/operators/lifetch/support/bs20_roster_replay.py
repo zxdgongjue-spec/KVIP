@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from bs20_roster import FOCUS, IDLE, duties
+from bs20_roster import FOCUS, IDLE, SCORE_ARMS, SCORE_GROUPS, duties
 
 
 DUTY_WORDS = 3 * 32
@@ -36,10 +36,17 @@ def reference(root, group, batch=20):
 
 
 def preflight(args, identity, inputs, pages):
-    if (args.group not in FOCUS or args.batch != 20 or not args.window_density or not args.captured_score_oracle
+    score_helpers = os.environ.get("BS20_SCORE_HELPERS") == "1"
+    groups = SCORE_GROUPS if score_helpers else FOCUS
+    arms = SCORE_ARMS if score_helpers else ("fixed", "team", "global")
+    ends = (np.max(inputs.query_ends, axis=1) + 127) // 128
+    if (os.environ.get("BS20_ROSTER_ARM") not in arms or args.group not in groups or args.batch != 20
+            or not args.window_density or not args.captured_score_oracle
             or os.environ["BS20_ROSTER_GROUP"] != str(args.group) or args.large_window_policy != "four-ranks"
-            or len(set((np.max(inputs.query_ends, axis=1)+127)//128)) != 1):
-        raise ValueError("Duty experiment requires an equal-tile G2/G7 BS20 four-window capture")
+            or np.unique(ends).size != 1):
+        raise ValueError(f"Expected arms={arms}, groups={groups} with equal-tile BS20 four-window inputs")
+    if score_helpers and int(ends[0]) - inputs.geometry["resident"] // 128 < 24:
+        raise ValueError("Rolling scoring helpers require at least 24 cold tiles per row")
     root = os.environ.get("BS20_ROSTER_FIXED_ROOT")
     if root:
         from four_rank_controlled import validate_physical_operands
@@ -156,8 +163,9 @@ def receipt(state, inputs, counts):
     from four_rank_accept_worker import device_journal
     from four_rank_controlled import evidence
     events = state.rotating.events.cpu().numpy().view("<u8")
+    natural_scoring = os.environ.get("BS20_SCORE_HELPERS") == "1" and not hasattr(state, "bs20_reference")
     out = {"phase": state.bs20_phase, "owners": check_owners(events, state.bs20_duties),
-           "work": committed(state, inputs, counts)}
+           "work": committed(state, inputs, counts, resolve_queries=natural_scoring)}
     if hasattr(state, "bs20_reference"):
         actual = device_journal(state, inputs, state.pages, counts)
         seen, status = state.frozen_binding[2], state.frozen_binding[4]
@@ -227,6 +235,8 @@ def diagnostic(state, inputs, counts, li, events, out, score):
                 raise ValueError("Useful GET doorbell outside eligible service")
             group_us[owners[w+1][r]] += (e[1]-e[13])/mhz
             rows.append(dict(row=r, window=w+1, group=owners[w+1][r], ready_us=(ready-origin)/mhz,
+                             primary_prefix_score_us=[(int(end)-int(start))/mhz for start, end in score[r, :, w, :2]],
+                             after_primary_prefix_to_ready_us=[(int(join)-int(end))/mhz for end, join in score[r, :, w, 1:]],
                              score_begin_minus_prior_commit_us=[(int(t)-events[w][r][1])/mhz for t in begin],
                              score_ready_to_useful_post_us=(e[11]-ready)/mhz if useful else None,
                              eligible_to_useful_post_us=(e[11]-eligible)/mhz if useful else None))

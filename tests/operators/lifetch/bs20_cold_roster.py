@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Same-card G2/G7 BS20 replay. --plan is offline; --guarded adds three controlled arms."""
+"""Compare BS20 cold-window schedules or cold-score helpers on one physical card."""
 import argparse
 import json
 import os
 from pathlib import Path
-from statistics import median
+from statistics import mean, median
 from tempfile import mkdtemp
 
-from support.bs20_roster import FOCUS, IDLE, TABLE, duties
+from support.bs20_roster import FOCUS, IDLE, ROLLING_SYMBOL, SCORE_ARMS, SCORE_GROUPS, TABLE, duties
 from support.four_rank_launch import DEFAULT_WORK, run_four_ranks
 from support.large_batch_placement import field, placement, same_card
 from support.packed_hbm import CARDS, admit, allowed_cards
@@ -21,8 +21,8 @@ def row_groups(table):
     return [[win.index(r) for r in range(20)] for win in table]
 
 
-def plan(phase):
-    for arm in ARMS:
+def plan(phase, arms=ARMS):
+    for arm in arms:
         table = duties(arm, phase)
         busy = [sum(win[g] != IDLE for win in table) for g in range(32)]
         print(f"{arm}: duties/group histogram={ {n: busy.count(n) for n in sorted(set(busy))} } "
@@ -76,17 +76,47 @@ def compare(control, rec):
                                 primary_mean_us=sum(loads[:20])/20, helper_mean_us=sum(loads[20:])/12))
 
 
+def scorer_work_counts(control, treatment, guarded):
+    counts = dict(windows=0, tail=0, both=0, ambiguous_tail=0)
+    for a, b, ta, tb in zip(control["bs20_measured"], treatment["bs20_measured"],
+                            control["traffic"], treatment["traffic"], strict=True):
+        windows = ta["row_window_prefetch"] == tb["row_window_prefetch"] and a["work"]["windows"] == b["work"]["windows"]
+        if guarded:
+            # The device journal names the issuing Q for each ordered GET.
+            qa, qb = (call["ordered"]["actual_final_sha256"] for call in (a, b))
+        else:
+            # A retired slot can belong to a token selected by several Qs. Treat
+            # ambiguous reconstruction as unknown even when both digests are null.
+            qa, qb = (call["work"]["tail_by_q"] for call in (a, b))
+        counts["ambiguous_tail"] += int(qa is None or qb is None)
+        tail = (qa is not None and qa == qb and ta["row_query_final"] == tb["row_query_final"]
+                and a["work"]["tail"] == b["work"]["tail"])
+        counts["windows"] += int(windows)
+        counts["tail"] += int(tail)
+        counts["both"] += int(windows and tail)
+    return counts
+
+
 def report(roots, phase, guarded):
     rows = []
-    for g in FOCUS:
+    score_helpers = "rolling" in roots
+    arms = SCORE_ARMS if score_helpers else ARMS
+    groups = SCORE_GROUPS if score_helpers else FOCUS
+    for g in groups:
         fixed, target = load_arm(roots["fixed"], g, "fixed", phase, guarded)
         team = None
-        for arm in ARMS:
+        for arm in arms:
             root = roots[arm]
             rec, actual = load_arm(root, g, arm, phase, guarded)
             if (not same_card(root, roots["fixed"]) or rec["identity"] != fixed["identity"] or target != actual
                     or any(field(root, k) != field(roots["fixed"], k) for k in ("kvaf_tree", "kvaf", "native"))):
                 raise ValueError("Cross-card, source, SDK, input or placement mismatch")
+            if score_helpers:
+                symbol = ROLLING_SYMBOL if arm == "rolling" else "v9_li_large_four_ranks"
+                if rec["measured_cold_symbol"] != symbol or rec["diagnostic_cold_symbol"] != symbol + "_trace":
+                    raise ValueError(f"Unexpected score kernel in {root}")
+                if arm == "rolling" and rec["cold_build_fingerprint"] == fixed["cold_build_fingerprint"]:
+                    raise ValueError("Fixed and rolling scorer used the same timing image")
             if arm == "team":
                 team = rec
                 if team["cold_build_fingerprint"] == fixed["cold_build_fingerprint"]:
@@ -94,6 +124,14 @@ def report(roots, phase, guarded):
             if arm == "global" and rec["cold_build_fingerprint"] != team["cold_build_fingerprint"]:
                 raise ValueError("Team and global must differ only in the duty table")
             row = dict(group=g, arm=arm, root=str(root), **compare(fixed, rec))
+            if score_helpers:
+                work = scorer_work_counts(fixed, rec, guarded)
+                row["ordered_work_matches"] = work
+                row["paired_measured_work_calls"] = work["both"]
+                if work["both"] != 10:
+                    row["fixed_work_graph_saved_us"] = None
+                print(f"G{g} {arm} ordered GET calls windows={work['windows']}/10 tail={work['tail']}/10 "
+                      f"both={work['both']}/10 ambiguous_tail={work['ambiguous_tail']}/10")
             delta = row["fixed_work_graph_saved_us"]
             status = f"{delta:+.2f}" if delta is not None else "N/A (ordered work differs)"
             print(f"G{g} {arm:6} graph={row['graph_mean_us']:.2f} us/call "
@@ -105,6 +143,28 @@ def report(roots, phase, guarded):
                   f"primary/helper means={d['primary_mean_us']:.2f}/{d['helper_mean_us']:.2f} "
                   f"ready->useful Post P50={'N/A' if useful is None else format(useful, '.2f')} "
                   f"next score start - prior commit P50={d['next_score_start_minus_prior_commit_p50_us']:+.2f}")
+            if score_helpers:
+                stages = ("LI", "LI1", "LI23", "tail")
+                row["mode"] = "guarded" if guarded else "natural"
+                row["mean_us"] = {key: rec["mean_us"][key] for key in stages}
+                row["p50_us"] = {key: rec["p50_us"][key] for key in stages}
+                traced = rec["bs20_clocks"]
+                for key in ("primary_prefix_score_us", "after_primary_prefix_to_ready_us"):
+                    d[key + "_p50_by_cold_window"] = [
+                        median(v for event in traced if event["window"] == w for v in event[key]) for w in range(1, 4)]
+                print(f"  {row['mode']} " + " ".join(
+                    f"{s}_mean/P50_us={row['mean_us'][s]:.2f}/{row['p50_us'][s]:.2f}" for s in stages))
+                print("  separate diagnostic P50 per cold window (us): " + " ".join(
+                    f"{k}=" + "/".join(f"{t:.2f}" for t in d[k + "_p50_by_cold_window"])
+                    for k in ("primary_prefix_score_us", "after_primary_prefix_to_ready_us")))
+                if arm == "rolling":
+                    savings = dict(graph=fixed["graph_mean_us"] - rec["graph_mean_us"],
+                                   **{s: fixed["mean_us"][s] - rec["mean_us"][s] for s in stages})
+                    if guarded and delta is None:
+                        raise ValueError(f"Guarded arms disagree on their measured GET work for G{g}")
+                    row["observed_fixed_minus_rolling_mean_us"] = savings
+                    print(f"  {row['mode']} observed fixed-minus-rolling mean us: " + " ".join(
+                        f"{s}={t:+.2f}" for s, t in savings.items()))
             if arm == "global":
                 # Team and global can match one another even if neither matched fixed.
                 paired = compare(team, rec)
@@ -124,13 +184,19 @@ def report(roots, phase, guarded):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--score-helpers", action="store_true",
+                        help="compare fixed vs epoch-dependent scoring helpers on all five traces; fixed Post owners")
     parser.add_argument("--phase", type=int, choices=range(32), default=0, metavar="0..31")
     parser.add_argument("--plan", action="store_true", help="print the CPU schedule without accessing any device")
     parser.add_argument("--guarded", action="store_true", help="also run checked ordered-GET controls; not natural timing")
     parser.add_argument("--cards", choices=CARDS, nargs="+", help="permitted physical cards in preference order")
     parser.add_argument("--wait-seconds", type=int, default=300, help="bounded wait for free HBM (default 300)")
     args = parser.parse_args()
-    plan(args.phase)
+    arms = SCORE_ARMS if args.score_helpers else ARMS
+    groups = SCORE_GROUPS if args.score_helpers else FOCUS
+    plan(args.phase, arms)
+    if args.score_helpers:
+        print(f"BS20 score helpers: groups={groups}; unchanged row/window Post owners, ranks and limits")
     if args.plan:
         return
     conflicts = ("BS20_ROSTER_FIXED_ROOT", "BS20_ROSTER_PLACEMENT_ROOT", "PEER_PACKED_RESUME",
@@ -141,22 +207,38 @@ def main():
     print(f"SELECTED_PHYSICAL_NPU={card} (pinned for every arm)", flush=True)
     env = dict(os.environ, PEER_TIMED_SOURCE=str(HERE.parents[2]), PEER_PHYSICAL_NPU=card,
                ASCEND_RT_VISIBLE_DEVICES=card, PEER_PACKED_HBM_WAIT=str(args.wait_seconds),
-               FIXED_Q4_BATCHES="20", FIXED_Q4_GROUPS="2 7",
+               FIXED_Q4_BATCHES="20", FIXED_Q4_GROUPS=" ".join(map(str, groups)),
+               BS20_SCORE_HELPERS="1" if args.score_helpers else "0",
                BS20_ROSTER_PHASE=str(args.phase), PEER_FOUR_WINDOW_CARRY="0", PEER_LOCAL_WINDOW_CLOCKS="0")
     area = Path(env.get("PEER_G2_WORK", DEFAULT_WORK)).resolve()/"peer-baseline"
     area.mkdir(exist_ok=True, parents=True)
-    out = Path(mkdtemp(prefix="bs20-cold-roster.", dir=area))
+    out = Path(mkdtemp(prefix="bs20-score-helpers." if args.score_helpers else "bs20-cold-roster.", dir=area))
     print(f"COMPARISON_ROOT={out}", flush=True)
-    data = {"physical_npu": int(card), "phase_base": args.phase, "schedule": json.loads(TABLE.read_bytes())}
+    data = {"physical_npu": int(card), "phase_base": args.phase}
+    if args.score_helpers:
+        data.update(groups=list(groups), post_owners="fixed", measured_arms=list(arms))
+    else:
+        data["schedule"] = json.loads(TABLE.read_bytes())
     base = None
+    result_path = out / "comparison.json"
     for guarded in ([False, True] if args.guarded else [False]):
+        if guarded:
+            print(f"GUARDED_CHECK natural_results={result_path} (a failing GET comparison stops this run)", flush=True)
         roots = {}
-        for arm in ARMS:
+        for arm in arms:
             roots[arm] = run_arm(env, arm, base, guarded=guarded)
             if base is None:
                 base = roots[arm]
-        data["guarded" if guarded else "natural"] = report(roots, args.phase, guarded)
-        (out/"comparison.json").write_text(json.dumps(data, indent=2)+"\n")
+        label = "guarded" if guarded else "natural"
+        data[label] = report(roots, args.phase, guarded)
+        if args.score_helpers:
+            rows = [r["observed_fixed_minus_rolling_mean_us"] for r in data[label] if r["arm"] == "rolling"]
+            totals = {k: mean(row[k] for row in rows) for k in rows[0]}
+            data[label + "_five_group_equal_weight_fixed_minus_rolling_mean_us"] = totals
+            print(f"FIVE_GROUP_EQUAL_WEIGHT {label} observed fixed-minus-rolling mean us: " + " ".join(
+                f"{stage}={delta:+.2f}" for stage, delta in totals.items()))
+        result_path.write_text(json.dumps(data, indent=2)+"\n")
+        print(f"COMPARISON_{label.upper()}={result_path}", flush=True)
     print(f"COMPARISON={out/'comparison.json'}")
 
 

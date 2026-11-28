@@ -10,6 +10,9 @@ from statistics import mean
 
 TRAIN = (4, 10, 17)
 FOCUS = (2, 7)
+SCORE_GROUPS = (10, 4, 17, 7, 2)
+SCORE_ARMS = ("fixed", "rolling")
+ROLLING_SYMBOL = "v9_li_large_rolling20"
 IDLE = 20
 RING = tuple(g for i in range(4) for g in
              (5*i, 20+3*i, 5*i+1, 5*i+2, 21+3*i, 5*i+3, 22+3*i, 5*i+4))
@@ -79,7 +82,7 @@ def fit(archive):
 
 
 def duties(mode, phase, table=None):
-    if mode not in ("fixed", "team", "global") or not 0 <= phase < 32:
+    if mode not in ("fixed", "team", "global", "rolling") or not 0 <= phase < 32:
         raise ValueError(f"Invalid duty mode or phase: {mode}, {phase}")
     if mode == "global":
         table = json.loads(TABLE.read_text()) if table is None else table

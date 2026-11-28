@@ -6,9 +6,12 @@ args=(--cards 0 --wait-seconds 600)
 case ${1:-20} in
     20) entry=bs20_cold_roster.py ;;
     32) entry=bs32_stream_rank.py; args+=(--guarded) ;;
-    *) echo "Usage (inside vllm-cs): bash $0 [20|32]" >&2; exit 2 ;;
+    *) echo "Usage: bash $0 [20 [score-helpers]|32]" >&2; exit 2 ;;
 esac
-(( $# <= 1 )) || { echo "Expected only the batch size (20 or 32)" >&2; exit 2; }
+if (( $# > 1 )); then
+    [[ $# == 2 && $1 == 20 && $2 == score-helpers ]] || { echo "Usage: bash $0 [20 [score-helpers]|32]" >&2; exit 2; }
+    args+=(--score-helpers --guarded)
+fi
 
 if [[ -r /usr/local/Ascend/ascend-toolkit/set_env.sh ]]; then
     source /usr/local/Ascend/ascend-toolkit/set_env.sh

@@ -3,6 +3,9 @@
 #define KVIP_URMA_WINDOW_LI 1
 #define KVIP_LARGE_BATCH_LI 1
 #include "large_batch_li.h"
+#if KVIP_EXPERIMENT_BS20_ROLL
+#include "rolling20.h"
+#endif
 #include "terminal/window_types.h"
 #include "terminal/terminal_runtime_abi.h"
 
@@ -224,6 +227,9 @@ __aicore__ inline void Score(const Inputs& input, uint32_t row, large_li::Slice 
 struct RowPlan {
     uint32_t row, start, end, tiles, quota;
     large_li::Slice recent;
+#if KVIP_EXPERIMENT_BS20_ROLL
+    bool rollingHelpers;
+#endif
 };
 
 template <bool Cold> __aicore__ inline RowPlan RowCost(const Inputs& input, uint32_t row) {
@@ -270,6 +276,9 @@ __aicore__ inline uint32_t Plan(const Inputs& input, bool helper, RowPlan* plans
                 plan.start = input.shape.resident / 128;
                 plan.tiles = costs[0];
                 plan.end = plan.start + plan.tiles;
+#if KVIP_EXPERIMENT_BS20_ROLL
+                plan.rollingHelpers = rolling20::Eligible(input.shape.batch, input.shape.rounds, plan.tiles);
+#endif
             } else {
                 plan = RowCost<false>(input, row);
                 maxFixed = Max(maxFixed, plan.recent.end - plan.recent.begin);
@@ -487,7 +496,11 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
     bool thresholdLoaded = false;
     for (uint32_t epoch = 1; epoch < input.shape.rounds; ++epoch) {
         const auto span = large_li::Window(plan.start, plan.end, input.shape.rounds, epoch);
-        const uint32_t suffix = large_li::LaterSuffix(span, plan.start, plan.tiles, plan.quota, planCount, epoch);
+        const uint32_t suffix =
+#if KVIP_EXPERIMENT_BS20_ROLL
+            plan.rollingHelpers ? rolling20::Suffix(plan.row, epoch, plan.start, plan.end) :
+#endif
+            large_li::LaterSuffix(span, plan.start, plan.tiles, plan.quota, planCount, epoch);
         const uint32_t cut = span.end - suffix;
 #if KVIP_BS32_STREAM_RANK
         if ASCEND_IS_AIV { op.vectorService.BeginStreamRank(span.begin, cut); }
@@ -584,6 +597,28 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
     }
 }
 #endif
+#if KVIP_EXPERIMENT_BS20_ROLL
+__aicore__ inline void ScoreRollingSuffixes(const Inputs& input, const RowPlan& range) {
+    const uint32_t helper = input.core - input.shape.batch;
+    for (uint32_t epoch = 1; epoch < input.shape.rounds; ++epoch) {
+        const auto span = large_li::Window(range.start, range.end, input.shape.rounds, epoch);
+        for (uint32_t visit = 0; visit < 2; ++visit) {
+            const uint32_t row = rolling20::Row(helper, epoch, visit);
+            if (row == input.shape.batch) break;
+            const uint32_t suffix = rolling20::Suffix(row, epoch, range.start, range.end);
+            if (epoch == 1) {
+                JoinThreshold(input, row);
+            } else if (rolling20::Helper(row, epoch - 1) != helper) {
+                // Complete the previous writer's per-lane publication before
+                // replacing its epoch, even if our own score range is ready.
+                if ASCEND_IS_AIV { input.Wait(row, 6 + input.vecLane, epoch - 1); }
+            }
+            Score(input, row, {span.end - suffix, span.end}, true);
+            if ASCEND_IS_AIV { input.Signal(row, 6 + input.vecLane, epoch); }
+        }
+    }
+}
+#endif
 } // namespace
 #endif
 
@@ -632,6 +667,12 @@ extern "C" __global__ __aicore__ void v9_li_large_threshold_cold(GM_ADDR binding
     if (!helper) {
         ColdOwner(input, plans[own], planCount);
     } else {
+#if KVIP_EXPERIMENT_BS20_ROLL
+        if (plans[0].rollingHelpers) {
+            ScoreRollingSuffixes(input, plans[0]);
+            return;
+        }
+#endif
         // Finish the current window for every assigned row before moving to
         // the next window. Rows with no suffix never wait for this helper.
         bool ready[7]{};

@@ -132,6 +132,9 @@ def measure_packed(ex, proofs, serial, torch, states, sequence, config, director
         expected_li23 = COLD_SYMBOL[launch.window_policy]
         if getattr(launch, "stream_rank_arm", None) == "stream":
             expected_li23 = "v9_li_large_bs32_stream_rank"
+        if getattr(launch, "bs20_arm", None) == "rolling":
+            from bs20_roster import ROLLING_SYMBOL
+            expected_li23 = ROLLING_SYMBOL
         proofs.update(large_window_policy=launch.window_policy, measured_cold_symbol=expected_li23,
                       cold_build_fingerprint=launch.source_fingerprint)
 
@@ -266,7 +269,7 @@ def measure_packed(ex, proofs, serial, torch, states, sequence, config, director
                     proofs["separate_score_span_cycles"] = score_spans
                 else:
                     proofs["bs20_producer_score_span_cycles"] = score_spans
-                    if launch.bs20_arm == "fixed":
+                    if launch.bs20_arm in ("fixed", "rolling"):
                         proofs["separate_score_span_cycles"] = dict(post_owner=score_spans["producer_even"],
                                                                    sibling=score_spans["producer_odd"])
                 proofs["separate_sibling_predecessor_cycles"] = sibling_checks

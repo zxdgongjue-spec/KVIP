@@ -297,6 +297,7 @@ if [[ $ASCEND_RT_VISIBLE_DEVICES != "$peer_physical_npu" || $PEER_PHYSICAL_NPU !
 fi
 if (( !resuming )); then
     printf '%s\n' "$native" > "$out/native.txt"
+    if [[ -n ${BS20_ROSTER_ARM:-} ]]; then printf '%s\n' "$BS20_ROSTER_ARM" > "$out/bs20_roster_arm.txt"; fi
     if [[ -n ${BS32_STREAM_ARM:-} ]]; then printf '%s\n' "$BS32_STREAM_ARM" > "$out/bs32_stream_arm.txt"; fi
     if [[ -r /etc/machine-id ]]; then cat /etc/machine-id > "$out/machine_id.txt"; fi
     printf '%s\n' "$peer_physical_npu" > "$out/physical_npu.txt"

@@ -13,6 +13,14 @@
 #define QLIKernel StreamRankQLIKernel
 #define v9_li_large_hot v9_li_bs32_stream_unused_hot
 #define v9_li_large_threshold_cold v9_li_large_bs32_stream_rank
+#elif KVIP_EXPERIMENT_BS20_ROLL && KVIP_TEST_SIBLING_TRACE
+#define QLIKernel Rolling20TraceQLIKernel
+#define v9_li_large_hot v9_li_rolling20_trace_unused_hot
+#define v9_li_large_threshold_cold v9_li_large_rolling20_trace
+#elif KVIP_EXPERIMENT_BS20_ROLL
+#define QLIKernel Rolling20QLIKernel
+#define v9_li_large_hot v9_li_rolling20_unused_hot
+#define v9_li_large_threshold_cold v9_li_large_rolling20
 #elif KVIP_TEST_SIBLING_TRACE
 #define QLIKernel FixedRankTraceQLIKernel
 #define v9_li_large_hot v9_li_four_ranks_trace_unused_hot

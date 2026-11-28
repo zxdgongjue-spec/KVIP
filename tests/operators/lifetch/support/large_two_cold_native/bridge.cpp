@@ -20,6 +20,10 @@ constexpr uint32_t kWindows = 4;
 #define launch_cold aclrtlaunch_v9_li_large_bs32_stream_rank_trace
 #elif KVIP_BS32_STREAM_RANK
 #define launch_cold aclrtlaunch_v9_li_large_bs32_stream_rank
+#elif KVIP_EXPERIMENT_BS20_ROLL && KVIP_TEST_SIBLING_TRACE
+#define launch_cold aclrtlaunch_v9_li_large_rolling20_trace
+#elif KVIP_EXPERIMENT_BS20_ROLL
+#define launch_cold aclrtlaunch_v9_li_large_rolling20
 #elif KVIP_TEST_SIBLING_TRACE
 #define launch_cold aclrtlaunch_v9_li_large_four_ranks_trace
 #else
