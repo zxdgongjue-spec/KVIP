@@ -732,7 +732,8 @@ __aicore__ inline void PublishFixedWindowQuery(GM_ADDR scratch, uint32_t row, ui
     fixed_window_q::Publish(scratch, row, q, 1);
 }
 
-__aicore__ inline void RunFixedWindowHelper(fixed_window_q::Assignment task, uint32_t epoch) {
+__aicore__ inline void RunFixedWindowHelper(fixed_window_q::Assignment task, uint32_t epoch,
+                                            uint32_t secondQuery = 0) {
     const auto scratch = FixedWindowScratch(epoch);
     KVIP_TRACE_BEGIN(snapshotWait, KVIP_TRACE_WORKSPACE(streamingWorkspace_), Cold, WindowQSnapshotWait,
         epoch, task.row * 4 + task.query);
@@ -744,9 +745,9 @@ __aicore__ inline void RunFixedWindowHelper(fixed_window_q::Assignment task, uin
     const uint32_t half = rotating::SequenceHalfWindow(runtimeShape_, scan);
     RunFixedWindowQuery(scratch, task.row, task.query, half, epoch, false);
     PublishFixedWindowQuery(scratch, task.row, task.query);
-    if (task.secondQuery) {
-        RunFixedWindowQuery(scratch, task.row, task.secondQuery, half, epoch, false);
-        PublishFixedWindowQuery(scratch, task.row, task.secondQuery);
+    if (secondQuery) {
+        RunFixedWindowQuery(scratch, task.row, secondQuery, half, epoch, false);
+        PublishFixedWindowQuery(scratch, task.row, secondQuery);
     }
 }
 
@@ -775,8 +776,11 @@ __aicore__ inline void HelpFixedWindowQ() {
     if (!fixedWindowScratch_) return;
     const auto task = fixed_window_q::LastHelper(runtimeShape_, blockId_, fixedWindowMode_);
     if (!task.query) return;
+    // Native BS16 reuses the snapshot for Q1 and Q3 on the early Q1 helper.
+    const bool twoQueries = fixedWindowMode_ == fixed_window_q::LastPair ||
+        (fixedWindowMode_ == fixed_window_q::LastQ3Remap && runtimeShape_.batch == 16 && task.query == 1);
     SetFlag<HardEvent::MTE3_S>(EVENT_ID5); WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
-    RunFixedWindowHelper(task, runtimeShape_.rounds - 1);
+    RunFixedWindowHelper(task, runtimeShape_.rounds - 1, twoQueries ? 3U : 0U);
 }
 
 __aicore__ inline void JoinFixedWindowQueries(uint32_t row, uint32_t epoch, uint32_t half, bool empty) {

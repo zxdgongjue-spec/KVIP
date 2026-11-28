@@ -93,7 +93,6 @@ __aicore__ inline GM_ADDR EpochScratch(GM_ADDR scratch, const rotating::RuntimeS
 
 struct Assignment {
     uint32_t row, query;
-    uint32_t secondQuery = 0;
 };
 
 __aicore__ inline Assignment Helper(const rotating::RuntimeShape& shape, uint32_t aiv,
@@ -118,26 +117,23 @@ __aicore__ inline Assignment Helper(const rotating::RuntimeShape& shape, uint32_
     return {row, (ownerEpoch + shape.rounds - epoch) % shape.rounds};
 }
 
+__aicore__ inline Assignment Helper(const rotating::RuntimeShape& shape, uint32_t aiv)
+{
+    return Helper(shape, aiv, shape.rounds - 1);
+}
+
 __aicore__ inline Assignment LastHelper(const rotating::RuntimeShape& shape, uint32_t aiv, WindowMode mode)
 {
     const uint32_t logicalAivs = 2 * shape.liCores;
-    const uint32_t epoch = shape.rounds - 1;
     if (mode == LastQ3Remap && shape.batch == 8 && aiv >= logicalAivs) {
         // Reuse part 1 of the original Q1 lane's Score group. This partition
         // finishes its own Score work without doing rotating Service.
-        const auto task = Helper(shape, aiv - logicalAivs, epoch);
+        const auto task = Helper(shape, aiv - logicalAivs);
         return task.query == 1 ? Assignment{task.row, 3} : Assignment{};
     }
-    auto task = Helper(shape, aiv, epoch);
-    if (mode == LastPair) {
-        if (task.query != 2) return {};
-        task.secondQuery = 3;
-    } else if (mode == LastQ3Remap) {
-        if (task.query == 3) return {};
-        // Native BS16 uses all 64 AIVs for Score. Let the early Q1 helper
-        // publish Q1 and then compute Q3 with the same owner snapshot.
-        if (shape.batch == 16 && task.query == 1) task.secondQuery = 3;
-    }
+    const auto task = Helper(shape, aiv);
+    if (mode == LastPair && task.query != 2) return {};
+    if (mode == LastQ3Remap && task.query == 3) return {};
     return task;
 }
 
