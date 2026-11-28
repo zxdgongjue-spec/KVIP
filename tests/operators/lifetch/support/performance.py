@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,6 +13,24 @@ from reporting import CorrectnessRecorder, timing_summary
 TOKEN_BYTES = 656
 
 TOPK = 2048
+
+
+def time_graph_batch(torch, graph, *, calls, stream):
+    """Time one already-warmed graph with device events on its replay stream."""
+    if calls < 1:
+        raise ValueError('A measured graph must contain at least one invocation')
+    begin, end = [torch.npu.Event(enable_timing=True) for _ in range(2)]
+    with torch.npu.stream(stream):
+        begin.record(stream)
+        graph.replay()
+        end.record(stream)
+    end.synchronize()
+    graph.completed()
+    elapsed = begin.elapsed_time(end) * 1000
+    if not math.isfinite(elapsed) or elapsed <= 0:
+        raise ValueError(f'Invalid NPU graph event duration: {elapsed}')
+    return dict(graph_event_us=elapsed, event_mean_us=elapsed / calls, mean_us=elapsed / calls,
+                graph_calls=calls, measured_graphs=1, timing_protocol='one_event_graph')
 
 
 def profile_graph_batch(torch, graph, *, calls, folder, serial=False, transport='urma', stream=None):

@@ -3730,10 +3730,10 @@ class NativeReplayState:
         pass  # No lease: caller owns the ordinary KVAF Runtime and table.
 
 
-def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
+def measure_replay_batch(torch, states, sequence, config, directory, *, fused, event_only=False):
     """One graph contains iterations independent cache states, reused per round."""
     from diagnostics import algorithm_before, algorithm_after
-    from performance import profile_graph_batch
+    from performance import profile_graph_batch, time_graph_batch
     directory = Path(directory)
     stream = torch.npu.current_stream(states[0].device)
     graph = torch.npu.NPUGraph()
@@ -3834,25 +3834,38 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                     before.append(initial)
             stream.synchronize()
             folder = directory / 'diagnose' / f'round-{inputs.source_round}'
-            measured = profile_graph_batch(torch, TrackedGraph(), calls=len(states), folder=folder,
-                                           serial=not fused, transport=config.transport, stream=stream)
+            if event_only:
+                timing = time_graph_batch(torch, TrackedGraph(), calls=len(states), stream=stream)
+            else:
+                measured = profile_graph_batch(torch, TrackedGraph(), calls=len(states), folder=folder,
+                                               serial=not fused, transport=config.transport, stream=stream)
+                timing = measured['timing']
             validate_all(inputs, 'measured')
-            rounds[inputs.source_round] = measured['timing']
+            rounds[inputs.source_round] = timing
             samples = []
-            for i, item in enumerate(measured['samples']):
-                accounting = dict(item, kernel_span_us=item['us'], event_us=None,
-                                  boundary_residual_us=None, timing_source='profiler invocation')
-                sample = dict(round=i, repeat=i, source_round=inputs.source_round,
-                              us=item['us'], accounting=accounting)
+            for i, state in enumerate(states):
+                sample = dict(round=i, repeat=i, source_round=inputs.source_round)
+                if event_only:
+                    sample['accounting'] = dict(invocation=i)
+                else:
+                    item = measured['samples'][i]
+                    sample.update(us=item['us'], accounting=dict(
+                        item, kernel_span_us=item['us'], event_us=None,
+                        boundary_residual_us=None, timing_source='profiler invocation'))
                 if before:
-                    sample['algorithm'] = algorithm_after(states[i].rotating, before[i])
+                    sample['algorithm'] = algorithm_after(state.rotating, before[i])
                     totals = sample['algorithm'].get('totals', {})
                     sample.update(prefetch=totals.get('prefetch'), final=totals.get('final'))
                 samples.append(sample)
-            atomic_json(folder / ('full_attribution.json' if fused else 'native_attribution.json'),
-                        dict(path='fused' if fused else 'serial', samples=samples,
-                             graph_accounting=measured['accounting'], graph_calls=len(states),
-                             timing=measured['timing'], trace=measured['trace']))
+            attribution = dict(path='fused' if fused else 'serial', samples=samples,
+                               graph_calls=len(states), timing=timing)
+            if event_only:
+                atomic_json(folder / 'event_attribution.json', attribution)
+                return dict(rounds=rounds, all_rounds=timing, correctness=checks.status,
+                            failures=checks.failures, sequence_graph_sum=dict(
+                                mean_us=timing['event_mean_us'], samples=1))
+            attribution.update(graph_accounting=measured['accounting'], trace=measured['trace'])
+            atomic_json(folder / ('full_attribution.json' if fused else 'native_attribution.json'), attribution)
         profile_path = os.environ.get('KVIP_FIXED_Q4_PRESSURE_PROFILE')
         if profile_path:
             import acl
@@ -4008,6 +4021,9 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
     combo_arm = os.environ.get('KVIP_FIXED_Q4_COMBO_ARM')
     pressure_mode = os.environ.get('KVIP_FIXED_Q4_PRESSURE_MODE')
     pressure_profile = os.environ.get('KVIP_FIXED_Q4_PRESSURE_PROFILE')
+    event_only = os.environ.get('KVIP_FIXED_Q4_EVENT_ONLY') == '1'
+    if event_only and (not pressure_mode or pressure_profile or len(sequence.rounds) != 1):
+        raise ValueError('Event-only timing requires one staged input round and no pressure trace')
     if pressure_mode and not supports_pressure_arm(combo_arm, pressure_mode):
         raise ValueError('Unsupported fixed-Q4 staged arm and pressure mode combination')
     if pressure_profile and (not pressure_mode or config.iterations != 1):
@@ -4149,8 +4165,10 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                 else:
                     replica = NativeReplayState(torch, torch_npu, runtime, expanded, initial, pages, device=device)
                 batch_states.append(replica)
-            replay_stage(f'one graph with {len(batch_states)} independent inputs; event + profiler')
-            result = measure_replay_batch(torch, batch_states, sequence, config, directory, fused=fused)
+            timing_kind = 'device events' if event_only else 'event + profiler'
+            replay_stage(f'one graph with {len(batch_states)} independent inputs; {timing_kind}')
+            result = measure_replay_batch(torch, batch_states, sequence, config, directory,
+                                          fused=fused, event_only=event_only)
             if checks.failures:
                 result['correctness'] = 'FAIL'
                 result['failures'] = checks.failures + result['failures']
