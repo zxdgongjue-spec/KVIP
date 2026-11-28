@@ -3,6 +3,8 @@
 
 // Unit is one physical 128-token tile, including the last partially valid tile.
 namespace large_li {
+// BS30 has two extra MIX groups. Each balances at most fifteen rows.
+constexpr uint32_t kMaxRowsPerHelper = 15;
 #if defined(__CCE_AICORE__)
 #define LARGE_LI_DEVICE __aicore__
 #else
@@ -60,7 +62,7 @@ LARGE_LI_DEVICE inline void RankRows(const uint32_t* costs, uint32_t batch, uint
 
 // Solve a small load-balancing problem once per LI phase. An owner's ABC
 // work stays local, while cold/hot tile prefixes are freely divisible. A
-// helper serves at most seven rows at these four supported batch sizes.
+// helper serves at most kMaxRowsPerHelper rows at the supported batch sizes.
 LARGE_LI_DEVICE constexpr uint32_t OwnerBudget(const uint32_t* total, const uint32_t* fixed, uint32_t count) {
     uint32_t low = 0, high = 0;
     for (uint32_t i = 0; i < count; ++i) {

@@ -195,6 +195,35 @@ extern "C" uint32_t kvip_fixed_q4_pressure_forward(void* bindings, void* termina
         profile > 1 || !kvip_parallel_tail_supported(shape)) return 100000;
     return LaunchSmallPhases(bindings, terminal, stream, shape, groups, coldGroups, true, profile != 0);
 }
+extern "C" uint32_t aclrtlaunch_v9_li_large_deferred_cold(uint32_t, void*, void*, void*);
+extern "C" uint32_t aclrtlaunch_v9_li_large_final_q1(uint32_t, void*, void*, void*);
+extern "C" uint32_t aclrtlaunch_v9_li_large_final_pair_dense(uint32_t, void*, void*, void*);
+extern "C" uint32_t aclrtlaunch_v9_li_large_final_q4(uint32_t, void*, void*, void*);
+
+extern "C" uint32_t kvip_large_window_final_supported(const rotating::RuntimeShape* shape) {
+    return shape && rotating::NativeLargeBatch(shape->batch, shape->aicCount) &&
+        kvip_parallel_tail_supported(shape) && shape->rounds == 4 && !shape->splitQ &&
+        shape->history == 131072 && shape->resident == 16384 && shape->tokenBytes == 656;
+}
+
+extern "C" uint32_t kvip_large_window_final_forward(void* bindings, void* terminal,
+    void* stream, const rotating::RuntimeShape* shape, uint32_t mode) {
+    if (!bindings || !terminal || !stream || !kvip_large_window_final_supported(shape)) return 100000;
+    using Launch = uint32_t (*)(uint32_t, void*, void*, void*);
+    Launch lastWindow;
+    switch (mode) {
+        case 1: lastWindow = aclrtlaunch_v9_li_large_final_q1; break;
+        case 3: lastWindow = aclrtlaunch_v9_li_large_final_pair_dense; break;
+        case 4: lastWindow = aclrtlaunch_v9_li_large_final_q4; break;
+        default: return 100000;
+    }
+    uint32_t result = aclrtlaunch_v9_li_large_hot(shape->liCores, stream, bindings, terminal);
+    if (!result) result = aclrtlaunch_v9_li_large_deferred_cold(shape->liCores, stream, bindings, terminal);
+    if (!result) result = lastWindow(64, stream, bindings, terminal);
+    if (!result) result = aclrtlaunch_v9_parallel_terminal_large(64, stream, terminal);
+    return result;
+}
+
 extern "C" uint32_t kvip_parallel_tail_forward(void* bindings,void* terminal,
     void* stream,const rotating::RuntimeShape* shape) {
     if(!bindings || !terminal || !stream || !kvip_parallel_tail_supported(shape))return 100000;

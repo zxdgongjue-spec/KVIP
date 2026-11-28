@@ -3,8 +3,8 @@
 #define KVIP_URMA_WINDOW_LI 1
 #define KVIP_LARGE_BATCH_LI 1
 #include "large_batch_li.h"
-#include "terminal/window_types.h"
-#include "terminal/terminal_runtime_abi.h"
+#include "indexer/large_li_inputs.h"
+#include "indexer/large_window_receipts.h"
 
 #if defined(__CCE_AICORE__)
 namespace QLIKernel {
@@ -71,118 +71,6 @@ __aicore__ inline void QuantLightningIndexerKernel<T>::ProcessLargeScore(uint32_
 } // namespace QLIKernel
 
 namespace {
-using namespace AscendC;
-using namespace QLICommon;
-using Type = QLIType<fp8_e4m3fn_t, fp8_e4m3fn_t, int32_t, true, LI_LAYOUT::BSND, LI_LAYOUT::PA_BSND, bfloat16_t,
-                     float, float, uint16_t>;
-using Indexer = QLIKernel::QuantLightningIndexerKernel<Type>;
-
-struct Inputs {
-    __gm__ uint64_t* ptrs;
-    __gm__ rotating::Context* ctx;
-    __gm__ pipeline_ab::Args* stream;
-    __gm__ uint32_t* flags;
-    __gm__ uint32_t* stagedMisses;
-    rotating::RuntimeShape shape;
-    uint32_t core, vecLane, helpers;
-
-    __aicore__ inline Inputs(GM_ADDR bindings, GM_ADDR terminal) {
-        ptrs = reinterpret_cast<__gm__ uint64_t*>(bindings);
-        ctx = reinterpret_cast<__gm__ rotating::Context*>(ptrs[14]);
-        auto binding = reinterpret_cast<__gm__ terminal_runtime::Binding*>(terminal);
-        stream = reinterpret_cast<__gm__ pipeline_ab::Args*>(binding->pipeline);
-        flags = reinterpret_cast<__gm__ uint32_t*>(binding->reserved[2]);
-        stagedMisses = reinterpret_cast<__gm__ uint32_t*>(binding->reserved[4]);
-        shape = rotating::LoadRuntimeShape(ctx);
-        if ASCEND_IS_AIV {
-            core = GetBlockIdx() / 2;
-            vecLane = GetBlockIdx() % 2;
-        } else {
-            core = GetBlockIdx();
-            vecLane = 0;
-        }
-        helpers = shape.liCores - shape.batch;
-    }
-
-    __aicore__ inline GM_ADDR P(uint32_t i) const {
-        return reinterpret_cast<GM_ADDR>(ptrs[i]);
-    }
-
-    __aicore__ inline uint32_t End(uint32_t row) const {
-        uint32_t end = shape.history;
-        if (ptrs[6]) {
-            end = Min(end, reinterpret_cast<__gm__ uint32_t*>(ptrs[6])[row]);
-        }
-        if (ctx->queryEnds) {
-            uint32_t upper = 0;
-            auto q = reinterpret_cast<__gm__ uint32_t*>(ctx->queryEnds) + 4 * row;
-            for (uint32_t j = 0; j < 4; ++j) {
-                upper = Max(upper, q[j]);
-            }
-            end = Min(end, upper);
-        }
-        return end;
-    }
-
-    __aicore__ inline __gm__ uint32_t* Line(uint32_t row, uint32_t slot) const {
-        return flags + (row * 8 + slot) * 32;
-    }
-
-    __aicore__ inline void Signal(uint32_t row, uint32_t slot, uint32_t value) const {
-        auto p = Line(row, slot);
-        *p = value;
-        kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(p), 128);
-    }
-
-    __aicore__ inline void Wait(uint32_t row, uint32_t slot, uint32_t value) const {
-        auto p = Line(row, slot);
-        do {
-            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(p), 128);
-        } while (*reinterpret_cast<__gm__ volatile uint32_t*>(p) < value);
-    }
-
-    __aicore__ inline void Init(Indexer& op, TPipe& pipe, uint32_t row, bool threshold) const {
-        QLITilingData tiling{shape.batch,
-                             shape.batch * 4,
-                             shape.indexHeads,
-                             4,
-                             shape.history,
-                             2048,
-                             shape.liCores,
-                             128,
-                             shape.history / 128,
-                             0,
-                             16384,
-                             128,
-                             shape.resident,
-                             0,
-                             shape.aicCount};
-        op.runtimeShape_ = shape;
-        op.rotationContext_ = P(14);
-        op.assignedRow_ = row;
-        op.sequenceSplit_ = true;
-        op.sequenceTopKOnly_ = threshold;
-        if ASCEND_IS_AIV {
-            op.vectorService.SetStreamingWorkspace(P(15));
-        }
-        op.Init(P(0), P(1), P(2), P(3), P(4), P(5), P(6), P(7), P(9), P(12), &tiling, &pipe);
-        if ASCEND_IS_AIV {
-            op.vectorService.SetPrefixStorage(P(13));
-            op.vectorService.SetRotationContext(P(14));
-        }
-    }
-
-    __aicore__ inline bool Trace() const {
-        return stream->times && (stream->prefetchCount & 0x80000000U);
-    }
-
-    __aicore__ inline void Stamp(uint32_t row, uint32_t q, uint32_t slot, uint64_t value) const {
-        auto times = reinterpret_cast<__gm__ uint64_t*>(stream->times) + shape.batch * 64 + (row * 4 + q) * 16;
-        times[slot] = value;
-        kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(times), 128);
-    }
-};
-
 __aicore__ inline void Score(const Inputs& input, uint32_t row, large_li::Slice slice, bool cold) {
     if (slice.begin == slice.end) {
         return;
@@ -217,7 +105,7 @@ template <bool Cold> __aicore__ inline RowPlan RowCost(const Inputs& input, uint
 
 // Read the immutable per-request lengths at kernel entry, without waiting for
 // a peer. Rank active work across the batch, then balance each helper and its
-// at most seven rows. Owners and helpers derive identical physical boundaries.
+// assigned rows. Owners and helpers derive identical physical boundaries.
 template <bool Cold>
 __aicore__ inline uint32_t Plan(const Inputs& input, bool helper, RowPlan* plans, uint32_t& own) {
     own = 0;
@@ -264,7 +152,7 @@ __aicore__ inline uint32_t Plan(const Inputs& input, bool helper, RowPlan* plans
         }
     }
     uint32_t first = helper ? input.core - input.shape.batch : rank % input.helpers;
-    uint32_t total[7], fixed[7], count = 0;
+    uint32_t total[large_li::kMaxRowsPerHelper], fixed[large_li::kMaxRowsPerHelper], count = 0;
     for (uint32_t i = first; i < input.shape.batch; i += input.helpers) {
         auto& plan = plans[count];
         plan = RowCost<Cold>(input, order[i]);
@@ -381,7 +269,9 @@ __aicore__ inline void FinishPair(const Inputs& input, const RowPlan& plan, Inde
     vec.PostWindow(epoch, 0);
 }
 
-__aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint32_t planCount) {
+template<bool DeferLastWindow>
+__aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint32_t planCount,
+                                GM_ADDR deferredReady) {
     JoinThreshold(input, plan.row);
     TPipe pipe;
     Indexer op;
@@ -390,6 +280,10 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
     if ASCEND_IS_AIV {
         if (overlap) QLIKernel::PrimeLargeBanks();
         if (!input.vecLane) {
+            if constexpr (DeferLastWindow) {
+                for (uint32_t q = 0; q < large_window::kQueries; ++q)
+                    large_window::Publish(deferredReady, plan.row, q, 0);
+            }
             if (input.Trace()) {
                 uint64_t start = GetSystemCycle();
                 for (uint32_t q = 0; q < 4; ++q) {
@@ -422,34 +316,40 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
                 input.Wait(plan.row, 6 + input.vecLane, epoch);
             }
             PublishProgress(input, plan.row, input.vecLane * 2, 2, span.end);
+            if constexpr (DeferLastWindow) {
+                // The following AIV-only launch consumes fully published W3.
+                if (epoch + 1 == input.shape.rounds) break;
+            }
             op.vectorService.AllocEventID();
             op.vectorService.AdvanceLargeWindowPair(plan.row, epoch, span.end * 128);
             FinishPair(input, plan, op, epoch);
             op.vectorService.FreeEventID();
         }
     }
-    if ASCEND_IS_AIV {
-        if (input.stagedMisses) {
-            // Probe once; a late row, an outstanding own Post or an ineligible Q
-            // simply defers its exact classification to its original tail owner.
-            auto last = reinterpret_cast<__gm__ rotating::Event*>(input.ctx->events) +
-                        (input.shape.rounds - 1) * input.shape.serviceLanes;
-            const uint32_t peer = (plan.row + input.shape.batch / 2) % input.shape.batch;
-            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(last + peer), 128);
-            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(last + plan.row), 128);
-            auto events = reinterpret_cast<__gm__ volatile rotating::Event*>(last);
-            if (!events[peer].complete && events[plan.row].complete) {
-                auto ends = reinterpret_cast<__gm__ const uint32_t*>(input.ctx->queryEnds);
-                const uint32_t scan = large_li::ScanHistory(input.shape, ends, plan.row);
-                op.vectorService.AllocEventID();
-                for (uint32_t q = 2 * input.vecLane; q < 2 * input.vecLane + 2; ++q) {
-                    const uint32_t query = plan.row * 4 + q;
-                    const uint32_t valid = ends ? Min(ends[query], input.shape.history) : input.shape.history;
-                    const uint32_t staged = op.vectorService.StagePublishedLargeMisses(
-                        query, scan, valid, input.stagedMisses);
-                    if (staged) input.Signal(plan.row, q, staged);
+    if constexpr (!DeferLastWindow) {
+        if ASCEND_IS_AIV {
+            if (input.stagedMisses) {
+                // Probe once; a late row, an outstanding own Post or an ineligible Q
+                // simply defers its exact classification to its original tail owner.
+                auto last = reinterpret_cast<__gm__ rotating::Event*>(input.ctx->events) +
+                            (input.shape.rounds - 1) * input.shape.serviceLanes;
+                const uint32_t peer = (plan.row + input.shape.batch / 2) % input.shape.batch;
+                kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(last + peer), 128);
+                kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(last + plan.row), 128);
+                auto events = reinterpret_cast<__gm__ volatile rotating::Event*>(last);
+                if (!events[peer].complete && events[plan.row].complete) {
+                    auto ends = reinterpret_cast<__gm__ const uint32_t*>(input.ctx->queryEnds);
+                    const uint32_t scan = large_li::ScanHistory(input.shape, ends, plan.row);
+                    op.vectorService.AllocEventID();
+                    for (uint32_t q = 2 * input.vecLane; q < 2 * input.vecLane + 2; ++q) {
+                        const uint32_t query = plan.row * 4 + q;
+                        const uint32_t valid = ends ? Min(ends[query], input.shape.history) : input.shape.history;
+                        const uint32_t staged = op.vectorService.StagePublishedLargeMisses(
+                            query, scan, valid, input.stagedMisses);
+                        if (staged) input.Signal(plan.row, q, staged);
+                    }
+                    op.vectorService.FreeEventID();
                 }
-                op.vectorService.FreeEventID();
             }
         }
     }
@@ -463,6 +363,40 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
         }
     }
 }
+template<bool DeferLastWindow>
+__aicore__ inline void ThresholdCold(GM_ADDR bindings, GM_ADDR terminal) {
+    Inputs input(bindings, terminal);
+    GM_ADDR deferredReady = nullptr;
+    if constexpr (DeferLastWindow) {
+        deferredReady = DeferredWindowScratch(terminal);
+        if (!deferredReady) return;
+    }
+    bool helper = input.core >= input.shape.batch;
+    uint32_t first = helper ? input.core - input.shape.batch : input.core;
+    Threshold(input, first, helper);
+    RowPlan plans[large_li::kMaxRowsPerHelper];
+    uint32_t own;
+    uint32_t planCount = Plan<true>(input, helper, plans, own);
+    if (!helper) {
+        ColdOwner<DeferLastWindow>(input, plans[own], planCount, deferredReady);
+    } else {
+        // Finish the current window for every assigned row before moving to
+        // the next window. Rows with no suffix never wait for this helper.
+        bool ready[large_li::kMaxRowsPerHelper]{};
+        for (uint32_t epoch = 1; epoch < input.shape.rounds; ++epoch) {
+            for (uint32_t i = 0; i < planCount; ++i) {
+                if (!plans[i].quota) {
+                    continue;
+                }
+                if (!ready[i]) {
+                    JoinThreshold(input, plans[i].row);
+                    ready[i] = true;
+                }
+                ColdHelper(input, plans[i], epoch, planCount);
+            }
+        }
+    }
+}
 } // namespace
 #endif
 
@@ -471,7 +405,7 @@ extern "C" __global__ __aicore__ void v9_li_large_hot(GM_ADDR bindings, GM_ADDR 
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     Inputs input(bindings, terminal);
     bool helper = input.core >= input.shape.batch;
-    RowPlan plans[7];
+    RowPlan plans[large_li::kMaxRowsPerHelper];
     uint32_t own;
     uint32_t planCount = Plan<false>(input, helper, plans, own);
     if (helper) {
@@ -487,31 +421,13 @@ extern "C" __global__ __aicore__ void v9_li_large_hot(GM_ADDR bindings, GM_ADDR 
 extern "C" __global__ __aicore__ void v9_li_large_threshold_cold(GM_ADDR bindings, GM_ADDR terminal) {
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    Inputs input(bindings, terminal);
-    bool helper = input.core >= input.shape.batch;
-    uint32_t first = helper ? input.core - input.shape.batch : input.core;
-    Threshold(input, first, helper);
-    RowPlan plans[7];
-    uint32_t own;
-    uint32_t planCount = Plan<true>(input, helper, plans, own);
-    if (!helper) {
-        ColdOwner(input, plans[own], planCount);
-    } else {
-        // Finish the current window for every assigned row before moving to
-        // the next window. Rows with no suffix never wait for this helper.
-        bool ready[7]{};
-        for (uint32_t epoch = 1; epoch < input.shape.rounds; ++epoch) {
-            for (uint32_t i = 0; i < planCount; ++i) {
-                if (!plans[i].quota) {
-                    continue;
-                }
-                if (!ready[i]) {
-                    JoinThreshold(input, plans[i].row);
-                    ready[i] = true;
-                }
-                ColdHelper(input, plans[i], epoch, planCount);
-            }
-        }
-    }
+    ThresholdCold<false>(bindings, terminal);
+#endif
+}
+
+extern "C" __global__ __aicore__ void v9_li_large_deferred_cold(GM_ADDR bindings, GM_ADDR terminal) {
+#if defined(__CCE_AICORE__)
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    ThresholdCold<true>(bindings, terminal);
 #endif
 }

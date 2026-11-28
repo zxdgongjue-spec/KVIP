@@ -30,7 +30,7 @@ struct RuntimeShape {
 };
 static_assert(sizeof(RuntimeShape)==80,"Runtime shape ABI");
 inline bool NativeLargeBatch(uint32_t batch, uint32_t aicCount) {
-    return aicCount == 32 && (batch == 20 || batch == 24 || batch == 28 || batch == 32);
+    return aicCount == 32 && (batch == 20 || batch == 24 || batch == 28 || batch == 30 || batch == 32);
 }
 // Same geometry formulas formerly evaluated by CMake. Called on the host once.
 inline uint32_t PrepareShape(RuntimeShape* s) {

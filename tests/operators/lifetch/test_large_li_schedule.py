@@ -62,7 +62,7 @@ int main() {
         for (uint32_t rounds=2;rounds<=8;++rounds) if (large_li::CanOverlapBanks(n,quota,rounds))
             for (uint32_t e=1;e<rounds;++e) {
                 auto span=large_li::Window(128,128+n,rounds,e);
-                for (uint32_t rows=1;rows<=7;++rows)
+                for (uint32_t rows=1;rows<=large_li::kMaxRowsPerHelper;++rows)
                     assert(large_li::LaterSuffix(span,128,n,quota,rows,e)<span.end-span.begin);
             }
     // 890 cold pages on a pair of owners plus their helper.
@@ -71,7 +71,7 @@ int main() {
         auto span=large_li::Window(128,1018,4,e);
         assert(large_li::LaterSuffix(span,128,890,296,2,e)==expected[e-1]);
     }
-    for (uint32_t b : {20,24,28,32}) for (uint32_t history : {131328,524544}) {
+    for (uint32_t b : {20,24,28,30,32}) for (uint32_t history : {131328,524544}) {
         rotating::RuntimeShape s{};
         s.batch=b; s.aicCount=32; s.splitQ=1; s.rounds=4; s.history=history;
         s.resident=16384; s.indexHeads=32; s.tokenBytes=656;
@@ -91,7 +91,8 @@ int main() {
                 for(uint32_t j=r%helpers;j<b;j+=helpers) ++served;
                 assert(shares==served);
             }
-            uint32_t fixed[7]{},cost[7]{};
+            assert(shares<=large_li::kMaxRowsPerHelper);
+            uint32_t fixed[large_li::kMaxRowsPerHelper]{},cost[large_li::kMaxRowsPerHelper]{};
             for(uint32_t i=0;i<(shares?shares:1);++i) {
                 const auto peer=helpers?r%helpers+i*helpers:r;
                 const auto end=large_li::CeilDiv(std::max(ends[4*peer+3],s.resident),128);
