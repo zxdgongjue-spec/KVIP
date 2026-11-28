@@ -7,14 +7,14 @@ WARMUPS = 4
 ORIGIN = "one_diagnostic_graph_ten_independent_states"
 
 
-def check_state_order(states, phases, source_fingerprint, arm):
+def check_state_order(states, phases, source_fingerprint, arm, *, guarded=True):
     if len(states) != CALLS or len({id(state) for state in states}) != CALLS or len(phases) != CALLS:
         raise ValueError("Expected ten distinct states and ten archived duty receipts")
     for ordinal, (state, phase) in enumerate(zip(states, phases, strict=True)):
         launch = state.large_window_launch
         if (state.roster_index != ordinal or state.bs20_phase != phase
                 or launch.source_fingerprint != source_fingerprint
-                or launch.bs20_arm != arm or not hasattr(state, "bs20_reference")):
+                or launch.bs20_arm != arm or hasattr(state, "bs20_reference") != guarded):
             raise ValueError(f"State {ordinal}: duty phase, original LI image or four-window control differs")
     if len({id(state.lease) for state in states}) != 1:
         raise ValueError("Packed replay must use one shared stream-ordered lease")

@@ -3,27 +3,46 @@
 # Shared helpers for selective collection and a small, JSON-only export.
 
 bs20_tail_pair_complete() {
-    [[ -f $1/placement_verified && -s $1/tail-diagnostic.json && -s $1/thp.json && -s $1/hbm.txt ]]
+    [[ -f $1/placement_verified && -s $1/${2:-tail-diagnostic.json} && -s $1/thp.json && -s $1/hbm.txt ]]
 }
 
 bs20_tail_pair_collect() {
     local group arm ref pair dir trace backup prep reference_placement prepared_bank node adapter
-    local requested=0 reused=0 cell_start
+    local requested=0 reused=0 cell_start phase artifact=tail-diagnostic.json dest
+    local recovery_tool="$controller_root/tests/operators/lifetch/support/bs20_tail_recovery.py"
+    local -a phases=(fixed rolling)
+    if [[ ${BS20_TAIL_RECOVERY:-0} == 1 ]]; then
+        phases=(guarded natural)
+        artifact=candidate.json
+    fi
     for group in 4 7; do
         trace=
         pair="$out/g$group"
         prepared_bank="$pair/donors"
         mkdir -p "$pair"
-        for arm in fixed rolling; do
-            case $arm in
+        for phase in "${phases[@]}"; do
+            arm=$phase
+            dest=$pair
+            case $phase in
+                guarded) arm=rolling; ref=$BS20_TAIL_PAIR_ROLLING_ROOT ;;
+                natural)
+                    arm=rolling
+                    ref=$("$PYTHON" -B "$recovery_tool" promote "$pair/rolling/candidate.json")
+                    [[ -n $ref ]] || continue
+                    dest="$pair/natural"
+                    mkdir -p "$dest"
+                    ;;
                 fixed) ref=$BS20_TAIL_PAIR_FIXED_ROOT ;;
                 rolling) ref=$BS20_TAIL_PAIR_ROLLING_ROOT ;;
             esac
-            dir="$pair/$arm"
+            dir="$dest/$arm"
             reference_placement="$ref/g$group/bs20/block1/fused/thp.json"
-            if bs20_tail_pair_complete "$dir"; then
+            if bs20_tail_pair_complete "$dir" "$artifact"; then
                 "$PYTHON" -B "$workers/large_batch_placement.py" compare "$reference_placement" "$dir/thp.json"
                 echo "DIAGNOSTIC_REUSED G$group BS20 arm=$arm source=$dir" >&3
+                if [[ $artifact == candidate.json ]]; then
+                    "$PYTHON" -B "$recovery_tool" describe "$dir/$artifact" >&3
+                fi
                 reused=$((reused+1))
                 continue
             fi
@@ -47,22 +66,34 @@ bs20_tail_pair_collect() {
             placement=$("$PYTHON" -B "$workers/large_batch_placement.py" get "$reference_placement")
             read -r node adapter <<<"$placement"
             set_cpu_placement "$node" "$adapter" archived
-            echo "DIAGNOSTIC_BEGIN G$group BS20 arm=$arm physical_NPU=$peer_physical_npu" >&3
+            echo "CELL_BEGIN G$group BS20 arm=$arm phase=$phase physical_NPU=$peer_physical_npu" >&3
             cell_start=$SECONDS
             (
                 export BS20_TAIL_PAIR_ARCHIVE="$ref" BS20_ROSTER_ARM="$arm" BS20_SCORE_HELPERS=1
                 export BS20_SCORE_DONOR_PHASE=2 BS20_ROSTER_PHASE=0
                 export BS20_ROSTER_FIXED_ROOT="$BS20_TAIL_PAIR_NATURAL_ROOT"
-                run_arm "$group" 20 "$trace" "$arm" "$pair"
+                if [[ $artifact == candidate.json ]]; then
+                    export BS20_TAIL_RECOVERY_SCOPE=$phase
+                    if [[ $phase == natural ]]; then unset BS20_ROSTER_FIXED_ROOT; fi
+                fi
+                run_arm "$group" 20 "$trace" "$arm" "$dest"
             )
-            [[ -s $dir/tail-diagnostic.json ]]
+            [[ -s $dir/$artifact ]]
             "$PYTHON" -B "$workers/large_batch_placement.py" compare "$reference_placement" "$dir/thp.json"
             touch "$dir/placement_verified"
-            echo "DIAGNOSTIC_DONE G$group BS20 arm=$arm elapsed_s=$((SECONDS-cell_start))" >&3
+            if [[ $artifact == candidate.json ]]; then
+                "$PYTHON" -B "$recovery_tool" describe "$dir/$artifact" >&3
+            fi
+            echo "CELL_DONE G$group BS20 arm=$arm phase=$phase elapsed_s=$((SECONDS-cell_start))" >&3
             requested=$((requested+1))
         done
         if [[ -d $prepared_bank ]]; then rm -rf -- "$prepared_bank"; fi
     done
+    if [[ $artifact == candidate.json ]]; then
+        "$PYTHON" -B "$recovery_tool" publish "$out" "$work/$BS20_TAIL_SITE-NPU$peer_physical_npu-BS20-tail-recovery-${BS20_TAIL_CONTROLLER_REV:0:8}.json" >&3
+        echo "RECOVERY_COMPLETE new_cells=$requested reused_cells=$reused RESULT_ROOT=$out" >&3
+        return
+    fi
     "$PYTHON" -B "$controller_root/tests/operators/lifetch/support/publish_bs20_tail.py" --source "$out" >&3
     echo "DIAGNOSTICS_COMPLETE new_cells=$requested reused_cells=$reused RESULT_ROOT=$out" >&3
 }

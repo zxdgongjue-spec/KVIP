@@ -2,12 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # Capture G4 and G7 BS20 CQ clocks across ten independent states on the archived physical card.
 set -eo pipefail
-case ${1:-}:$# in
-    B20:1)
+case "${2:-clocks}:$#" in
+    clocks:1) export BS20_TAIL_RECOVERY=0 ;;
+    recovery:2) export BS20_TAIL_RECOVERY=1 ;;
+    *) echo "Usage: bash $0 B20|B24 [recovery]" >&2; exit 2 ;;
+esac
+unset BS20_TAIL_RECOVERY_SCOPE
+case ${1:-} in
+    B20)
         site=B20; card=7; fixed=VSzDkz; rolling=CBsBCo; natural=Na9NlR
         archive_native=ecf059b92220ef7d8282bda6c749f6cefdcc4276
         ;;
-    B24:1)
+    B24)
         site=B24; card=0; fixed=32ruQa; rolling=x1RM7U; natural=Yc1TjU
         archive_native=8ab1f1f90dd3e5aaa9acb121ff8185c996da15f6
         ;;
@@ -76,8 +82,12 @@ unset BS20_ROSTER_ARM BS20_ROSTER_FIXED_ROOT BS20_ROSTER_PLACEMENT_ROOT BS20_SCO
 unset BS20_ROSTER_PHASE BS20_RESUMED_NATIVE
 
 pair_root="$area/bs20-tail-packed-$site-$controller_rev"
+if [[ $BS20_TAIL_RECOVERY == 1 ]]; then
+    pair_root="$area/bs20-tail-packed-recovery-$site-$controller_rev"
+    export BS20_TAIL_CONTROLLER_REV="$controller_rev" BS20_TAIL_SITE="$site"
+fi
 source "$here/support/bs20_tail_pair_loop.sh"
-if [[ ! -L $pair_root ]] &&
+if [[ $BS20_TAIL_RECOVERY == 0 && ! -L $pair_root ]] &&
     bs20_tail_pair_complete "$pair_root/g4/fixed" && bs20_tail_pair_complete "$pair_root/g4/rolling" &&
     bs20_tail_pair_complete "$pair_root/g7/fixed" && bs20_tail_pair_complete "$pair_root/g7/rolling"; then
     "$PEER_REPLAY_PYTHON" -B "$here/support/publish_bs20_tail.py" --source "$pair_root"

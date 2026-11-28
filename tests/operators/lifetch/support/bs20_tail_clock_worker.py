@@ -12,6 +12,7 @@ import sys
 import numpy as np
 
 import bs20_pure_get
+from bs20_tail_recovery import measure_candidate
 from bs20_tail_graph import CALLS, ORIGIN, WARMUPS, check_state_order, replay
 
 
@@ -81,16 +82,26 @@ def run(a):
 
     arm = os.environ["BS20_ROSTER_ARM"]
     card = os.environ["PEER_PHYSICAL_NPU"]
-    if (arm not in ("fixed", "rolling") or a.group not in (4, 7) or card != os.environ["ASCEND_RT_VISIBLE_DEVICES"]
+    scope = os.environ.get("BS20_TAIL_RECOVERY_SCOPE")
+    frozen_get = scope != "natural"
+    guard_root = os.environ.get("BS20_ROSTER_FIXED_ROOT")
+    if (scope not in (None, "guarded", "natural") or (scope and arm != "rolling")
+            or (bool(guard_root) != frozen_get) or (guard_root and Path(guard_root).resolve() != a.fixed)
+            or arm not in ("fixed", "rolling") or a.group not in (4, 7) or card != os.environ["ASCEND_RT_VISIBLE_DEVICES"]
             or os.environ["BS20_SCORE_HELPERS"] != "1" or os.environ["BS20_SCORE_DONOR_PHASE"] != "2"
             or os.environ["BS20_ROSTER_GROUP"] != str(a.group)
-            or Path(os.environ["BS20_ROSTER_FIXED_ROOT"]).resolve() != a.fixed or a.fixed == a.guarded):
+            or a.fixed == a.guarded):
         raise ValueError("Expected G4/G7 BS20 donor phase 2, one guarded arm and its natural fixed root")
     source = cell_path(a.guarded, a.group)
     guarded = json.loads(source.read_bytes())
     fixed, original = reference(str(a.fixed), a.group)
     window_hash = list_digest(original, "w")
-    archive_check(guarded, fixed, arm, window_hash)
+    if frozen_get:
+        archive_check(guarded, fixed, arm, window_hash)
+    elif (guarded.get("bs20_guarded") is not False or guarded.get("bs20_arm") != arm
+          or guarded["identity"] != fixed["identity"]):
+        raise ValueError("Expected matched natural rolling archive")
+
     if (not same_card(a.fixed, a.guarded) or not all(
             field(root, "bs20_score_donor_phase") == "2" and field(root, "physical_npu") == card
             for root in (a.guarded, a.fixed))):
@@ -132,13 +143,18 @@ def run(a):
     cfg.warmup, cfg.iterations = WARMUPS, CALLS
     proof = []
     pure_get = None
+    candidate = {}
 
     def benchmark(torch_mod, states, sequence, config, directory, *, fused):
         nonlocal pure_get
         if not fused:
             raise ValueError("Expected one fused workload graph")
         receipts = guarded["bs20_measured"]
-        check_state_order(states, [r["phase"] for r in receipts], guarded["cold_build_fingerprint"], arm)
+        check_state_order(states, [r["phase"] for r in receipts], guarded["cold_build_fingerprint"],
+                          arm, guarded=frozen_get)
+        if scope:
+            return measure_candidate(ex, torch_mod, states, sequence, config, directory,
+                                     a, oracle, guarded, scope, candidate)
         frozen = FrozenPackedRound(states, inputs, oracle, True)
 
         def reset(state):
@@ -185,6 +201,12 @@ def run(a):
         return dict(correctness="PASS", failures=[])
 
     result = ex.run_path(cfg, a.output/"path", seq, pages, fused=True, measure=benchmark, large_window_policy="four-ranks")
+    if scope:
+        if result["correctness"] != "PASS" or result["failures"] or result["runtime_workers"] != 32 or not candidate:
+            raise ValueError("Candidate graph or transport validation failed")
+        atomic_json(a.output/"candidate.json", dict(**candidate, control_root=str(a.guarded), identity=identity,
+                    controller=os.environ["BS20_TAIL_CONTROLLER_REV"], correctness="PASS"))
+        return
     if (result["correctness"] != "PASS" or result["failures"] or result["runtime_workers"] != 32
             or len(proof) != CALLS or pure_get is None):
         raise ValueError("Original eager validation or private diagnostic failed")

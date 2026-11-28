@@ -340,7 +340,9 @@ if (( !resuming )); then
     printf '%s\n' "$actual" > "$out/kvaf_tree.txt"
     printf '%s\n' "$sdk_rev" > "$out/kvaf.txt"
 fi
-if [[ -n $tail_pair ]]; then
+if [[ -n $tail_pair && ${BS20_TAIL_RECOVERY:-0} == 1 ]]; then
+    echo "CONFIG physical_NPU=$peer_physical_npu BS20 groups=4,7 calls_per_graph=10 official_submissions=1 warmup_graphs=4 archived_controls=1" >&3
+elif [[ -n $tail_pair ]]; then
     echo "CONFIG physical_NPU=$peer_physical_npu BS20 groups=4,7 timed_calls=0 diagnostic_graphs_per_arm=1 calls_per_graph=10 diagnostic_warmup_graphs=4 baseline_runs=0" >&3
 elif [[ $local_windows == 1 ]]; then
     echo "LOCAL_WINDOW_CLOCKS physical_NPU=4 measured_calls=0 diagnostic_calls=1 per_shape=1 baseline_runs=0" >&3

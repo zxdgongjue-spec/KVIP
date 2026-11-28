@@ -21,10 +21,11 @@ def _terminal_finishes(records):
     return finishes
 
 
-def _profile_result(events, scope, elapsed_us, *, fused, batch, calls, expected_li23=None):
+def _profile_result(events, scope, elapsed_us, *, fused, batch, calls, expected_li23=None, expected_tail=None):
     if calls < 1 or not isfinite(elapsed_us) or elapsed_us <= 0:
         raise ValueError("Expected a positive graph event time and invocation count")
-    records = fixed_stage_records(events, scope, fused=fused, batch=batch, strict_bounds=True, expected_li23=expected_li23)
+    records = fixed_stage_records(events, scope, fused=fused, batch=batch, strict_bounds=True,
+                                  expected_li23=expected_li23, expected_tail=expected_tail)
     finishes = _terminal_finishes(records["tail" if fused else "fetch"])
     if len(finishes) != calls:
         raise ValueError(f"{scope}: expected {calls} terminal launches, found {len(finishes)}")
@@ -63,24 +64,24 @@ def _profile_result(events, scope, elapsed_us, *, fused, batch, calls, expected_
     return profile
 
 
-def packed_account(events, scope, elapsed_us, *, fused, batch, calls=10, expected_li23=None):
+def packed_account(events, scope, elapsed_us, *, fused, batch, calls=10, expected_li23=None, expected_tail=None):
     """Graph event/calls, device-stage means and percentiles from these same calls.
 
     For each arm the graph mean comprises LI, tail, gaps between kernels in
     one call, gaps between calls, and graph edges. Only the graph as a whole
     has device timing events. Each invocation has its own observed kernel span.
     """
-    return _profile_result(events, scope, elapsed_us, fused=fused, batch=batch, calls=calls, expected_li23=expected_li23)["packed"]
+    return _profile_result(events, scope, elapsed_us, fused=fused, batch=batch, calls=calls, expected_li23=expected_li23, expected_tail=expected_tail)["packed"]
 
 
 def profile_fixed_graph_batch(torch, graph, *, batch, calls, folder, serial=False, transport="urma", stream=None,
-                              expected_li23=None):
+                              expected_li23=None, expected_tail=None):
     def parser(events, scope, elapsed_us):
         receipt = graph.submission_receipt()
         if receipt["captured_graphs"] != 1 or calls != 10 or receipt["official_calls"] != calls:
             raise ValueError(f"Unexpected packed graph protocol: calls={calls} {receipt}")
         result = _profile_result(events, scope, elapsed_us, fused=not serial, batch=batch,
-                                 calls=calls, expected_li23=expected_li23)
+                                 calls=calls, expected_li23=expected_li23, expected_tail=expected_tail)
         # performance.profile_graph_batch records both events inside this one profiler scope.
         # The parser independently partitions this submission into ten observed device invocations.
         result["packed"]["graph_protocol"] = dict(**receipt, device_event_pairs=1, profiled_official_submission=True,

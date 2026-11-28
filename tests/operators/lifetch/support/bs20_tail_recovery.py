@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Time the candidate tail on one ten-call graph against the local archived schedule."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+from statistics import mean
+
+import numpy as np
+
+from bs20_tail_pair_report import natural_graphs
+from export_large_rank_evidence import observation
+from fixed_q4_packed_timing import profile_fixed_graph_batch
+from large_batch_pair import verify_assignments
+from reporting import atomic_json
+
+
+def compare_gets(archived, measured):
+    if len(archived) != 10 or len(measured) != 10:
+        raise ValueError("Missing ordered GET receipts from the ten graph calls")
+    identical_destinations = 0
+    for i, (left, right) in enumerate(zip(archived, measured, strict=True)):
+        a, b = left["ordered"], right["ordered"]
+        if (left["phase"] != right["phase"] or left["owners"] != right["owners"]
+                or not a["ordered_prefetch_match"] or not b["ordered_prefetch_match"]
+                or a["actual_window_sha256"] != b["actual_window_sha256"]
+                or a["actual_final_sources_sha256"] != b["actual_final_sources_sha256"]):
+            raise ValueError(f"Call {i}: window ownership, ordered window GETs or per-Q tail sources changed")
+        identical_destinations += a["actual_final_destinations_sha256"] == b["actual_final_destinations_sha256"]
+    return dict(exact_window_calls=10, exact_per_Q_source_calls=10,
+                exact_final_destination_calls=identical_destinations)
+
+
+def check_natural_index(state, inputs):
+    # The production image keeps ordered destination slots. Resolve their source from
+    # the completed map and independently reconstruct all entries and valid bits.
+    layout = state.storage.logical_ids[1:].cpu().numpy()
+    valid = state.storage.hot_valid[1:].cpu().numpy()
+    slots = state.rotating.change_slots.cpu().numpy()
+    counts = state.rotating.change_count.cpu().numpy()
+    for row, n in enumerate(counts):
+        start = inputs.captured_layout[row]
+        inverse = np.empty_like(start)
+        inverse[start] = np.arange(len(start), dtype=start.dtype)
+        dst = slots[row, :int(n)].astype(np.int64)
+        src = inverse[layout[row, dst]]
+        verify_assignments(start, layout[row], inputs.captured_hot_valid[row], valid[row], src, dst)
+
+
+def measure_candidate(ex, torch, states, sequence, config, directory, args, oracle, control, scope, proof):
+    from bs20_tail_candidate import attach
+    from fixed_q4_packed_worker import FrozenPackedRound
+
+    if len(states) != 10 or len(sequence.rounds) != 1 or config.warmup != 4 or config.mode != "bench":
+        raise ValueError("Expected four warmups and one graph containing ten independent states")
+    symbol, fingerprint = attach(states, args.timed)
+    frozen = FrozenPackedRound(states, sequence.inputs, oracle, True, roster_dir=args.output)
+    cold = control["measured_cold_symbol"]
+
+    def profile(*pargs, **kwargs):
+        result = profile_fixed_graph_batch(*pargs, **kwargs, batch=20, expected_li23=cold, expected_tail=symbol)
+        proof.update(result["packed"])
+        return result
+
+    measured = ex.measure_replay_batch(torch, states, sequence, config, directory, fused=True, profile=profile, frozen=frozen)
+    if measured["correctness"] != "PASS" or measured["failures"] or len(frozen.roster_checks) != 10:
+        raise ValueError(f"Candidate measured states failed: {measured['failures']}")
+    if proof["graph_protocol"] != control["graph_protocol"]:
+        raise ValueError("Archived and candidate graph protocols differ")
+
+    if scope == "guarded":
+        proof["get_control"] = compare_gets(control["bs20_measured"], frozen.roster_checks)
+        fixed, rolling = (Path(os.environ[k]) for k in ("BS20_TAIL_PAIR_FIXED_ROOT", "BS20_TAIL_PAIR_ROLLING_ROOT"))
+        _, key = observation(rolling, rolling/f"g{args.group}/bs20/block1", args.group, 20, "fused")
+        proof["natural_control"] = natural_graphs((None,fixed,None,key), (None,rolling,None,key), args.group)
+    else:
+        for state in states:
+            check_natural_index(state, sequence.inputs)
+    old = control["mean_us"]
+    proof.update(scope=scope, group=args.group, symbol=symbol, tail_build_fingerprint=fingerprint,
+                 li_build_fingerprint=control["cold_build_fingerprint"], checked_queries=800, checked_rows=200,
+                 private_CQ_checked_queries=800, exact_score_ID_sets=frozen.exact, control_mean_us=old,
+                 control_P50_us=control["p50_us"],
+                 saved_us={k:old[k]-proof["mean_us"][k] for k in ("graph","LI","tail")},
+                 traffic={k:mean(c[k] for c in frozen.traffic) for k in ("prefetch","final")},
+                 archived_traffic={k:mean(c[k] for c in control["traffic"]) for k in ("prefetch","final")})
+    return measured
+
+
+def read_result(path):
+    rec = json.loads(path.read_bytes())
+    if rec["correctness"] != "PASS" or rec["controller"] != os.environ["BS20_TAIL_CONTROLLER_REV"]:
+        raise ValueError(f"Incomplete or stale candidate: {path}")
+    return rec
+
+
+def promotion(result):
+    control = result["natural_control"]
+    if control and all(result["saved_us"][k] > 0 for k in ("graph","tail")):
+        return control["arms"]["rolling"]["archive"]
+
+
+def describe(result):
+    group, scope = result["group"], result["scope"]
+    print(f"G{group} BS20 {scope} TopK_score/KV/Index/private_CQ=PASS calls=10/10 rows=200/200 queries=800/800")
+    if "get_control" in result:
+        checks = result["get_control"]
+        print(f"G{group} frozen_window_GETs=10/10 per_Q_ordered_final_sources=10/10 "
+              f"exact_final_destinations={checks['exact_final_destination_calls']}/10")
+    for name, data in (("archive",result["control_mean_us"]),("candidate",result["mean_us"]),("saved",result["saved_us"])):
+        print(f"G{group} {scope} {name} graph/LI/tail_mean_us=" + "/".join(f"{data[k]:.2f}" for k in ("graph","LI","tail")))
+    for name, data in (("archive",result["control_P50_us"]),("candidate",result["p50_us"])):
+        print(f"G{group} {scope} {name} LI/tail_P50_us={data['LI']:.2f}/{data['tail']:.2f}")
+
+
+def publish(root, target):
+    records = []
+    for g in (4,7):
+        guarded = read_result(root/f"g{g}/rolling/candidate.json")
+        records.append(guarded)
+        ref = promotion(guarded)
+        if not ref:
+            print(f"G{g} natural skipped: guarded graph/tail did not both improve, or no matched natural archive")
+            continue
+        rec = read_result(root/f"g{g}/natural/rolling/candidate.json")
+        if Path(ref) != Path(rec["control_root"]):
+            raise ValueError("Natural run belongs to another rolling control")
+        serial = guarded["natural_control"]["serial"]
+        if serial:
+            t, s = rec["mean_us"]["graph"], serial["graph"]
+            rec["vs_serial"] = dict(**serial, saved_graph_us=s-t, gain_pct=100*(1-t/s),
+                                    gap_to_15_us=t-.85*s, gap_to_20_us=t-.80*s)
+            print(f"G{g} natural vs_same_card_serial graph_saved_us={s-t:+.2f} gain_pct={100*(1-t/s):+.2f} "
+                  f"gap_to_15/20_us={t-.85*s:+.2f}/{t-.80*s:+.2f}")
+        else:
+            print(f"G{g} natural vs_same_card_serial=UNAVAILABLE missing_matching_archive")
+        records.append(rec)
+    atomic_json(target, dict(result_root=str(root), records=records))
+    target.chmod(0o644)
+    if not target.is_file() or not target.stat().st_size:
+        raise ValueError(f"Export missing: {target}")
+    with target.open("rb") as stream:
+        checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+    print(f"EXPORT_VERIFIED bytes={target.stat().st_size} sha256={checksum}")
+    print(f"RETURN_FILE={target.resolve()}")
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser()
+    cli.add_argument("command", choices=("promote","describe","publish"))
+    cli.add_argument("path", type=Path)
+    cli.add_argument("target", type=Path, nargs="?")
+    a = cli.parse_args()
+    if a.command == "publish":
+        publish(a.path, a.target)
+    else:
+        result = read_result(a.path)
+        if a.command == "promote":
+            print(promotion(result) or "")
+        else:
+            describe(result)
