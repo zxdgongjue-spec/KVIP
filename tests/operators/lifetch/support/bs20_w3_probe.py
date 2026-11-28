@@ -118,7 +118,9 @@ def publish(path, dest):
             raise ValueError("Missing W3 observations")
         print(f"G7 BS20 call={call['ordinal']+1} W3_ready/pending/unknown="
               f"{w3['READY']}/{w3['PENDING']}/{w3['UNKNOWN']} earlier_windows_ready/pending/unknown="
-              f"{w012['READY']}/{w012['PENDING']}/{w012['UNKNOWN']}")
+              f"{w012['READY']}/{w012['PENDING']}/{w012['UNKNOWN']} "
+              f"last_W3_to_first_final_us={call['last_w3_to_first_final_us'][0]:.2f}.."
+              f"{call['last_w3_to_first_final_us'][1]:.2f} longest_single_observation_us={call['longest_snapshot_us']:.2f}")
     dest=dest.resolve()
     with NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
         try:

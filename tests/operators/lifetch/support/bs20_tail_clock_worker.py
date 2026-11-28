@@ -224,8 +224,17 @@ def run(a):
             raise ValueError("Window first-CQ probe requires rolling G7")
         calls = []
         for entry in proof:
-            observation = entry["tail"]["decoded"]["window_cq_at_first_final"]
-            calls.append(dict(ordinal=entry["ordinal"], clock_mhz=entry["tail"]["clock_mhz"],
+            timing = entry["tail"]["decoded"]
+            observation = timing["window_cq_at_first_final"]
+            mhz = entry["tail"]["clock_mhz"]
+            late_doorbell = max(w["last_post"] for row in timing["prefetch_by_row"]
+                                for w in row["windows"] if w["window"] == 3)
+            probes = [s for row in observation["rows"] for s in row["snapshots"]]
+            longest_observation = max(s["cycles"][1]-s["cycles"][0] for s in probes)/mhz
+            cut = observation["first_final_cycle_bounds"]
+            calls.append(dict(ordinal=entry["ordinal"], clock_mhz=mhz,
+                              last_w3_to_first_final_us=[(tick-late_doorbell)/mhz for tick in cut],
+                              longest_snapshot_us=longest_observation,
                               window_hash=entry["direct_guard"]["actual_window_sha256"],
                               final_source_hash=entry["direct_guard"]["actual_final_sources_sha256"],
                               final_destination_hash=entry["direct_guard"]["actual_final_destinations_sha256"],
