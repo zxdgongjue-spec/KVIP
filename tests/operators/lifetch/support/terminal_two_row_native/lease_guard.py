@@ -1,4 +1,4 @@
-"""Pre-capture lease check for the isolated, fixed-shape BS32 trial."""
+"""Pre-capture bounds and alias checks for isolated four-Q tail trials."""
 import ctypes
 import struct
 import weakref
@@ -11,13 +11,14 @@ def disjoint(spans):
             raise ValueError(f"Invalid or aliased terminal span {name}")
         prev_end=start+size
 
-def check_lease(entities,args,required_rows,status_bytes):
+def check_lease(entities,args,required_rows,status_bytes,batch=32):
+    count=batch*5
     if status_bytes < 64 or required_rows<1:
         raise ValueError("Missing queue or row bounds")
-    if len(entities)!=160*192 or len(args)!=160*112:
-        raise ValueError("Expected one current lease with 160 live views")
+    if batch not in (20,32) or len(entities)!=count*192 or len(args)!=count*112:
+        raise ValueError(f"Expected a BS{batch} lease with {count} live views")
     extents=[]; common=None; sources=set()
-    for i in range(160):
+    for i in range(count):
         arg=struct.unpack_from("<10Q8I",args,112*i)
         e=entities[192*i:192*(i+1)]
         sq,sqd=struct.unpack_from("<QQ",e,56)
@@ -47,20 +48,21 @@ def span(t,name):
         raise ValueError(f"Expected contiguous fixed-batch buffer {name}")
     return t.data_ptr(),t.numel()*t.element_size(),name
 
-def checked_workspace(fwd, counter_mhz=None):
+def checked_workspace(fwd, counter_mhz=None, *, batch=32, validate_only=False):
     """Call once outside graph capture. Workspace and lease must live through graph completion."""
     rot=fwd.rotating;term=fwd.terminal;torch=rot.torch
-    if (fwd.batch!=32 or term is None or term.rotating is not rot or
-        rot.runtime_shape.finalWorkers!=4 or len(term.queue_views)!=128):
-        raise ValueError("Expected fixed BS32 Q4 direct lease")
+    count=batch*5
+    if (batch not in (20,32) or fwd.batch!=batch or term is None or term.rotating is not rot or
+        rot.runtime_shape.finalWorkers!=4 or len(term.queue_views)!=batch*4):
+        raise ValueError(f"Expected fixed BS{batch} Q4 direct lease")
     stream=rot.owner.lease.check_stream();stream.synchronize()
-    raw=rot.owner.device_args[:160].cpu().contiguous().numpy().tobytes()
-    if any(struct.unpack_from("<Q",raw,112*i+64)[0] != term.entity_base+i*192 for i in range(160)):
+    raw=rot.owner.device_args[:count].cpu().contiguous().numpy().tobytes()
+    if any(struct.unpack_from("<Q",raw,112*i+64)[0] != term.entity_base+i*192 for i in range(count)):
         raise ValueError("Current lease has unexpected entity addresses")
     copied=term.args.cpu().contiguous().numpy().tobytes()
     if copied!=b"".join(raw[112*i:112*(i+1)] for i in term.queue_views):
         raise ValueError("Terminal binding belongs to a different lease")
-    e=torch.empty(160*192,device=rot.device,dtype=torch.uint8)
+    e=torch.empty(count*192,device=rot.device,dtype=torch.uint8)
     snapshot=rot.owner.lease.library.kvip_transport_snapshot
     if snapshot(term.entity_base,e.data_ptr(),e.numel(),stream.npu_stream):
         raise ValueError("Live entity snapshot failed")
@@ -69,10 +71,10 @@ def checked_workspace(fwd, counter_mhz=None):
     if not isinstance(stride,int) or stride <= 0:
         raise ValueError("Missing verified per-owner output stride")
     output_rows=struct.unpack_from("<I",raw,88)[0]
-    if output_rows not in (32*stride,33*stride) or any(
-        struct.unpack_from("<I",raw,112*i+88)[0]!=output_rows for i in range(160)):
-        raise ValueError("Fixed BS32 requires exactly 32 or 33 registered owner rows")
-    ports,hbm,sources=check_lease(e.cpu().numpy().tobytes(),raw,output_rows,rot.owner.abi_sizes["status"])
+    if output_rows not in (batch*stride,(batch+1)*stride) or any(
+        struct.unpack_from("<I",raw,112*i+88)[0]!=output_rows for i in range(count)):
+        raise ValueError(f"Unexpected registered row count for BS{batch}")
+    ports,hbm,sources=check_lease(e.cpu().numpy().tobytes(),raw,output_rows,rot.owner.abi_sizes["status"],batch)
     keys,scales,addresses,logical=fwd.update.storage[:4]
     owner_count=output_rows//stride
     if any(t.shape[0]!=owner_count for t in (keys,scales,addresses,logical,rot.hot_valid)):
@@ -92,6 +94,14 @@ def checked_workspace(fwd, counter_mhz=None):
     for name,value,base in (("public IDs",fwd.update.logical_output,rot.arguments[9]),
                             ("public slots",fwd.update.slot_output,rot.locations)):
         if value.data_ptr()!=base.data_ptr():buffers.append(span(value,name))
+    if validate_only:
+        if (u[9]!=fwd.update.storage[4].data_ptr() or
+            u[22]!=fwd.update.logical_output.data_ptr() or u[23]!=fwd.update.slot_output.data_ptr()):
+            raise ValueError("Owner or public output binding differs from validated storage")
+        disjoint(ports+buffers+[(hbm[0],hbm[1],"registered HBM")])
+        for remote,size in sources:
+            disjoint(buffers+[(remote,size,"remote source")])
+        return
     work=torch.zeros(128*(1+32*26),device=rot.device,dtype=torch.uint8)
     disjoint(ports+buffers+[span(work,"scheduling mailbox"),(hbm[0],hbm[1],"registered HBM")])
     for remote,size in sources:
