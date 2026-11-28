@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "row_kernel.h"
+#include "stage_rows.h"
+#include "route.h"
+#if defined(__CCE_AICORE__)
+namespace bs20_stages {
+__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void Record(__gm__ TerminalRowSchedule* s,
+        uint32_t team,uint32_t q,uint32_t first,uint32_t second,bool staged) {
+    if(threadIdx.x==0) {
+        asc_atomic_add(s->arrivals+first,1U<<q);
+        if(second<20)asc_atomic_add(s->arrivals+second,1U<<q);
+        if(!q) {
+            asc_stcg(s->successor+first,second+1U);
+            asc_stcg(s->reserved+team,1U+first+(second+1U)*32U+uint32_t(staged)*1024U);
+        }
+        asc_threadfence();
+    }
+}
+__aicore__ inline void Dispatch(GM_ADDR binding,uint32_t team,uint32_t q) {
+    auto r=reinterpret_cast<__gm__ terminal_runtime::Binding*>(binding);
+    auto a=reinterpret_cast<__gm__ pipeline_ab::Args*>(r->pipeline);
+    auto c=reinterpret_cast<__gm__ rotating::Context*>(a->context);
+    auto schedule=reinterpret_cast<__gm__ TerminalRowSchedule*>(r->reserved[1]);
+    constexpr uint32_t batch=20;
+    if(!team && !q){
+        Simt::VF_CALL<PrepareTerminalTeams>(Simt::Dim3{32,1,1},schedule,c,batch,a);
+        SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
+    }
+    while(!LoadScheduleWord(&schedule->ready)){}
+    const auto first=LoadScheduleWord(schedule->order+team);
+    const auto secondRank=stage_route::SecondRank(batch,team);
+    const auto second=secondRank<batch?LoadScheduleWord(schedule->order+secondRank):batch;
+    const bool safe=LoadScheduleWord(schedule->reserved+16)!=0;
+#if KVIP_STAGE_ORDER
+    if(second<batch && safe)RunRows(binding,first,second,q);
+    else
+#endif
+    for(uint32_t i=0;i<(second<batch?2U:1U);++i)RunTerminalRow<true>(binding,i?second:first,q);
+    Simt::VF_CALL<Record>(Simt::Dim3{32,1,1},schedule,team,q,first,second,safe && second<batch && KVIP_STAGE_ORDER);
+    SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
+    if(!q){
+        Simt::VF_CALL<RetireTerminalTeam>(Simt::Dim3{32,1,1},schedule);
+        SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
+    }
+}
+}
+#endif
+#if KVIP_STAGE_ORDER
+#define STAGE_ENTRY v9_parallel_terminal_large_bs20_stage_order
+#else
+#define STAGE_ENTRY v9_parallel_terminal_large_bs20_row_order
+#endif
+extern "C" __global__ __aicore__ void STAGE_ENTRY(GM_ADDR binding){
+#if defined(__CCE_AICORE__)
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    if ASCEND_IS_AIV { bs20_stages::Dispatch(binding,GetBlockIdx()/4,GetBlockIdx()%4); }
+#endif
+}
