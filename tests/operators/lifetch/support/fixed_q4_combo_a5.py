@@ -31,6 +31,7 @@ FIXED_GROUPS_PER_REQUEST = {1: 8, 2: 8, 4: 8, 8: 4}
 MISSES = (5, 10, 15, 20)
 STAGED_BATCHES = (1, 2, 4, 8, 16)
 SCORE_REASSIGN_ARMS = ('fixed_q1', 'score_reassign_q1')
+Q_GRANULARITY_BATCHES = (8, 16)
 
 
 def staged_suite(suite, miss, batch, *, include_resident=True):
@@ -42,13 +43,26 @@ def staged_suite(suite, miss, batch, *, include_resident=True):
 
     def arm(name, *, native, policy='none', mode, cold=None):
         groups = native_groups if native else same_score_groups
-        binding = ('p2' if native else 'fixed') + ('_q4' if policy == 'none' else '_q1')
+        workers = {'none': 1, 'last_pair': 2}.get(policy, 4)
+        binding = f"{'p2' if native else 'fixed'}_q{4 // workers}"
         cases.append(dict(arm=name, binding_arm=binding, pressure_mode=mode, batch=batch,
                           miss_percent=miss, windows=windows, service_lanes=max(2, batch),
                           score_groups=groups, cold_score_groups=groups if cold is None else cold,
-                          q_policy=policy, q_workers=1 if policy == 'none' else 4,
+                          q_policy=policy, q_workers=workers,
                           hot_kernel='v9_li_kernel' if native else 'v9_li_fixed_hot',
                           cold_kernel='v9_li_kernel_2' if native else 'v9_li_fixed_cold'))
+
+    if suite == 'last_window_granularity':
+        prefix = 'fixed' if fixed else 'native'
+        serial = 'fixed_q4' if fixed else 'native_p2_q4'
+        arm(serial, native=not fixed, mode='baseline' if fixed else 'native')
+        arm(f'{prefix}_last_q2', native=not fixed, policy='last_pair',
+            mode='last_q2' if fixed else 'native_last_q2')
+        arm(f'{prefix}_last_q1', native=not fixed, policy='last',
+            mode='baseline' if fixed else 'native_last_q1')
+        for case in cases:
+            case.update(measure_last_window_q=True, expected_cold_score_groups_by_window=[32, 32, 32])
+        return cases, {'q1': tuple(case['arm'] for case in cases)}
 
     q = suite in ('q1', 'all')
     split = batch == 4 and suite in ('cold', 'all')
@@ -82,7 +96,8 @@ def plan(args):
     cases = []
     window_matrix = getattr(args, 'window_q_matrix', False)
     reassign = getattr(args, 'score_reassign', False)
-    misses = tuple(dict.fromkeys(args.miss_percent or ((10,) if window_matrix or reassign else (5, 15))))
+    granularity = getattr(args, 'last_window_q_granularity', False)
+    misses = tuple(dict.fromkeys(args.miss_percent or ((10,) if window_matrix or reassign or granularity else (5, 15))))
     matrix = dict(base_commit=PRESSURE_BASE if args.pressure else BASE,
                   cases=cases, device=args.device, history=131072, resident=16384, queries=4,
                   index_heads=32, requested_windows=4, prefetch_tokens=512, prefetch_window_limit=128,
@@ -100,14 +115,18 @@ def plan(args):
         if args.trace_only:
             matrix.update(trace_only=True, iterations=1)
         return matrix
-    if window_matrix:
+    if window_matrix or granularity:
+        suite = 'last_window_granularity' if granularity else 'q1'
+        batches = Q_GRANULARITY_BATCHES if granularity else STAGED_BATCHES
         comparisons = {}
-        for batch in dict.fromkeys(args.batch or STAGED_BATCHES):
+        for batch in dict.fromkeys(args.batch or batches):
             for miss in misses:
-                group, comparison = staged_suite('q1', miss, batch, include_resident=False)
+                group, comparison = staged_suite(suite, miss, batch, include_resident=False)
                 cases.extend(group)
                 comparisons[f'{batch}:{miss}'] = comparison['q1']
         matrix['window_q_comparisons'] = comparisons
+        if granularity:
+            matrix['last_window_q_granularity'] = True
         if args.trace_only:
             matrix.update(trace_only=True, iterations=1)
         return matrix
@@ -308,7 +327,13 @@ def compare_window_q_cell(arms):
     comparison = {key: base[key] for key in ('batch', 'miss_percent', 'windows', 'score_groups')}
     for policy, row in by_policy.items():
         comparison[f'{policy}_kv_ready_us'] = row['kv_ready_us']
+        if 'last_pair' in by_policy:
+            for metric in ('hot_us', 'threshold_us', 'cold_service_us', 'terminal_us',
+                           'prefetch_per_call', 'final_get_per_call', 'total_get_per_call'):
+                comparison[f'{policy}_{metric}'] = row[metric]
     pairs = [('last_vs_serial', base, last)]
+    if last_pair := by_policy.get('last_pair'):
+        pairs.extend([('last_pair_vs_serial', base, last_pair), ('last_vs_last_pair', last_pair, last)])
     if all_cold := by_policy.get('all_cold'):
         pairs.extend([('all_cold_vs_last', last, all_cold), ('all_cold_vs_serial', base, all_cold)])
     for label, before, after in pairs:
@@ -463,6 +488,8 @@ def main(argv=None):
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--window-q-matrix', action='store_true',
                         help='compare serial Q4, last-window Q1, and every Cold window Q1 on BS1/2/4/8/16')
+    parser.add_argument('--last-window-q-granularity', action='store_true',
+                        help='compare serial Q4, last-window Q2+Q2 and last-window four Q1 on BS8/16 at miss 10%%')
     parser.add_argument('--score-reassign', action='store_true',
                         help='compare BS4 Fixed Q1 against next-window Score reassignment')
     parser.add_argument('--pressure', action='store_true',
@@ -473,6 +500,15 @@ def main(argv=None):
                         help='capture controlled Q1 and/or Cold split staged traces, or the standalone P2 baseline')
     parser.add_argument('--msprof-miss', type=int, choices=MISSES, help='override the paired trace miss rate')
     args = parser.parse_args(argv)
+    if args.last_window_q_granularity:
+        if (args.window_q_matrix or args.score_reassign or args.pressure or args.staged_suite
+                or args.skip_msprof or args.msprof_miss):
+            parser.error('--last-window-q-granularity is a standalone timing or --trace-only comparison')
+        if args.batch and not set(args.batch).issubset(Q_GRANULARITY_BATCHES):
+            parser.error('--last-window-q-granularity requires BS8 or BS16')
+        if args.miss_percent and set(args.miss_percent) != {10}:
+            parser.error('--last-window-q-granularity requires miss 10%')
+    window_matrix = args.window_q_matrix or args.last_window_q_granularity
     if args.score_reassign:
         if args.window_q_matrix or args.pressure or args.staged_suite or args.skip_msprof or args.msprof_miss:
             parser.error('--score-reassign uses --miss-percent and --trace-only to select capture')
@@ -488,11 +524,12 @@ def main(argv=None):
         parser.error('Cold P2/P4/P8 staged comparison requires BS4')
     if not args.staged_suite and args.pressure and args.batch and set(args.batch) != {4}:
         parser.error('The original credit-pressure experiment requires BS4')
-    if not (args.pressure or args.window_q_matrix) and args.batch and 16 in args.batch:
-        parser.error('BS16 requires a staged suite or --window-q-matrix')
-    if not (args.pressure or args.window_q_matrix or args.score_reassign) and (
+    if not (args.pressure or window_matrix) and args.batch and 16 in args.batch:
+        parser.error('BS16 requires a staged suite, --window-q-matrix, or --last-window-q-granularity')
+    if not (args.pressure or window_matrix or args.score_reassign) and (
             args.skip_msprof or args.msprof_miss or args.trace_only):
-        parser.error('Capture controls require --pressure, --window-q-matrix, or --score-reassign')
+        parser.error('Capture controls require --pressure, --window-q-matrix, --score-reassign, '
+                     'or --last-window-q-granularity')
     if args.trace_only and args.skip_msprof:
         parser.error('--trace-only and --skip-msprof are mutually exclusive')
     if args.trace_only and args.msprof_miss is not None and not args.miss_percent:
@@ -548,14 +585,14 @@ def main(argv=None):
             rows.append(row)
             if args.score_reassign:
                 expected = SCORE_REASSIGN_ARMS
-            elif args.window_q_matrix:
+            elif window_matrix:
                 expected = matrix['window_q_comparisons'][f'{batch}:{miss}']
             else:
                 expected = ARMS
             if len(arms) == len(expected):
                 if args.score_reassign:
                     cell = compare_score_reassign_cell(arms)
-                elif args.window_q_matrix:
+                elif window_matrix:
                     cell = compare_window_q_cell(arms)
                 else:
                     cell = compare_pressure_cell(arms) if args.pressure else compare_cell(arms)
@@ -564,12 +601,17 @@ def main(argv=None):
                     print(f"  Score reassignment KV ready {cell['kv_ready_savings_percent']:+.2f}%, "
                           f"Cold + Service {cell['cold_service_savings_us']:+.2f} µs ({cell['get_match']})",
                           flush=True)
-                elif args.window_q_matrix:
+                elif window_matrix:
                     print(f"  Last Q1 vs serial {cell['last_vs_serial_savings_percent']:+.2f}% "
                           f"({cell['last_vs_serial_get_match']})", flush=True)
                     if 'all_cold_vs_last_savings_percent' in cell:
                         print(f"  All Cold Q1 vs last {cell['all_cold_vs_last_savings_percent']:+.2f}% "
                               f"({cell['all_cold_vs_last_get_match']})", flush=True)
+                    if args.last_window_q_granularity:
+                        print(f"  Last Q2+Q2 vs serial {cell['last_pair_vs_serial_savings_percent']:+.2f}% "
+                              f"({cell['last_pair_vs_serial_get_match']}); "
+                              f"last Q1 vs Q2+Q2 {cell['last_vs_last_pair_savings_percent']:+.2f}% "
+                              f"({cell['last_vs_last_pair_get_match']})", flush=True)
                 elif args.pressure:
                     print(f"  Cold P4 {cell['cold_p4_savings_us']:+.2f} µs, "
                           f"deferred credit {cell['overlap_savings_us']:+.2f} µs, "
@@ -592,14 +634,15 @@ def main(argv=None):
                 batch_cases = [case for case in matrix['cases'] if case['batch'] == int(batch)]
                 directory = 'staged_matrix' if len(groups) == 1 else f'staged_matrix/bs{batch}'
                 collect_matrix(output, batch_cases, comparisons, launch_case=launch_case, directory=directory)
-        if args.window_q_matrix and args.trace_only:
+        if window_matrix and args.trace_only:
             from fixed_q4_pressure_msprof import collect_matrix
 
             for cell, comparison in matrix['window_q_comparisons'].items():
                 batch, miss = map(int, cell.split(':'))
                 cell_cases = [case for case in matrix['cases']
                               if (case['batch'], case['miss_percent']) == (batch, miss)]
-                collect_matrix(output, cell_cases, {'q1': comparison}, launch_case=launch_case,
+                group = 'last_window_q_granularity' if args.last_window_q_granularity else 'q1'
+                collect_matrix(output, cell_cases, {group: comparison}, launch_case=launch_case,
                                directory=f'staged_matrix/bs{batch}/miss{miss}')
         if args.score_reassign and args.trace_only:
             from fixed_q4_pressure_msprof import collect_matrix

@@ -203,7 +203,7 @@ def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, pr
         # entering either of the sampled TopK input MTE2 branches (210).
         23: {1, 2, 160, 161, 163, 166, 169, 213, 214, 216},
     }
-    q_epochs = {'none': (), 'last': (windows - 1,), 'all_cold': range(1, windows),
+    q_epochs = {'none': (), 'last': (windows - 1,), 'last_pair': (windows - 1,), 'all_cold': range(1, windows),
                 'all_windows': range(windows)}[q_policy]
     if fixed_score:
         required[22].add(218)
@@ -252,24 +252,31 @@ def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, pr
         if epochs != set(range(1, windows)):
             raise ValueError(f'{PHASES[phase]} must cover every Cold window')
     query_ids = range(batch * 4)
+    paired = q_policy == 'last_pair'
+    helpers = (2,) if paired else (1, 2, 3)
     for phase, units in ((251, range(batch)), (252, range(batch)), (253, query_ids),
-                         (254, [task for task in query_ids if task % 4])):
+                         (254, [task for task in query_ids if task % 4 in helpers])):
         observed = Counter((event['iteration'], event['detail']) for event in cold if event['phase'] == phase)
         if observed != Counter((epoch, unit) for epoch in q_epochs for unit in units):
-            raise ValueError(f'{PHASES[phase]} disagrees with Q1 policy {q_policy}')
+            raise ValueError(f'{PHASES[phase]} disagrees with window TopK policy {q_policy}')
 
     lanes = {phase: {(event['iteration'], event['detail']): event['lane']
                      for event in cold if event['phase'] == phase}
              for phase in (150, 251, 252, 253, 254)}
     for epoch in q_epochs:
         workers = {lanes[253][epoch, query] for query in query_ids}
-        if len(workers) != batch * 4 or any(lane >= 64 for lane in workers):
-            raise ValueError(f'W{epoch} Q1 requires four distinct AIVs per request')
+        workers_per_request = 2 if paired else 4
+        if len(workers) != batch * workers_per_request or any(lane >= cold_groups * 2 for lane in workers):
+            raise ValueError(f'W{epoch} {q_policy} requires {workers_per_request} distinct AIVs per request')
         for row in range(batch):
             owner = lanes[150][epoch, row]
-            if not owner == lanes[251][epoch, row] == lanes[252][epoch, row] == lanes[253][epoch, row * 4]:
+            q0, q1, q2, q3 = (lanes[253][epoch, row * 4 + q] for q in range(4))
+            if not owner == lanes[251][epoch, row] == lanes[252][epoch, row] == q0:
                 raise ValueError(f'W{epoch} B{row} Q0 and publication must use the Service owner')
-            for query in range(row * 4 + 1, row * 4 + 4):
+            if paired and (q0 != q1 or q2 != q3 or q0 == q2):
+                raise ValueError(f'W{epoch} B{row} Q2+Q2 requires owner Q0/Q1 and helper Q2/Q3')
+            for q in helpers:
+                query = row * 4 + q
                 if lanes[254][epoch, query] != lanes[253][epoch, query]:
                     raise ValueError(f'W{epoch} query {query} wait and work must use the same helper')
 
@@ -333,12 +340,17 @@ def render(events, counter_mhz, kernels=KERNELS):
     stages, envelopes, handoffs = [], {}, []
     for (kernel, phase, epoch), items in sorted(groups.items()):
         begin, end = bounds(items)
+        per_core = defaultdict(list)
+        for event in items:
+            per_core[event['lane']].append(event)
+        longest_core = max(finish - start for start, finish in map(bounds, per_core.values()))
         stages.append(dict(kernel_id=kernel, kernel_entry=kernels[kernel][1], phase_id=phase,
                            phase=PHASES[phase], window_epoch=epoch,
                            logical_aic_lanes=len({e['lane'] for e in items if e['lane'] >= 64}),
                            logical_aiv_lanes=len({e['lane'] for e in items if e['lane'] < 64}),
                            events=len(items), first_us=(begin - origin) / counter_mhz,
                            last_us=(end - origin) / counter_mhz, envelope_us=(end - begin) / counter_mhz,
+                           max_core_envelope_us=longest_core / counter_mhz,
                            sum_per_core_scope_us=sum(e['end'] - e['begin'] for e in items) / counter_mhz))
         if phase == 1:
             envelopes[kernel] = (begin, end)
@@ -385,7 +397,7 @@ def write_trace(directory, tracker, counter_mhz, state, algorithm, capture):
                   batch=shape.batch, windows=shape.rounds, service_lanes=shape.serviceLanes,
                   hot_score_groups=combo['score_groups'], cold_score_groups=combo['cold_score_groups'],
                   cold_score_groups_by_window=[len(groups) for groups in cold_aic_score_groups(cold, shape.rounds)],
-                  q_policy=combo['q_policy'], fixed_score=fixed_score,
+                  q_policy=combo['q_policy'], q_workers=combo['q_workers'], fixed_score=fixed_score,
                   total_prefetch=totals['prefetch'], total_final_get=totals['final'],
                   msprof_capture=capture, events=len(events), stages=stages, **trace['metadata'])
     atomic_json(directory / 'baseline_stage_trace.json', trace)

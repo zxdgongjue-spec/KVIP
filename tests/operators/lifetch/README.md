@@ -242,6 +242,33 @@ selected physical NPU (the launcher defaults to 2) and use
 `run_score_reassign_a5_12.sh` resolves the physical NPU with ACL. The host
 entry also accepts `--dry-run`, `--timing-only`, and `--trace-only`.
 
+### BS8 and BS16 last-window query granularity
+
+`--last-window-q-granularity` runs six arms at Q4, 128K history, 16K
+resident, W4 and miss 10%. Within each batch all arms use the same fixture,
+threshold, 32 Hot and Cold MIX groups, and prefetch limits of 512 tokens per
+request, 128 per window and rank start 1024. BS8 uses Fixed P4 and BS16 uses
+native P2. The three W3 Top2048 layouts are one AIV for Q0–Q3, two AIVs for
+Q0/Q1 and Q2/Q3, and four AIVs for one Q each. One owner per request still
+deduplicates candidates across Q and submits WQE.
+
+```bash
+runner=tests/operators/lifetch/run_fixed_q4_combo_a5.sh
+bash "$runner" --last-window-q-granularity --dry-run
+bash "$runner" --last-window-q-granularity --warmup 2 --iterations 5
+bash "$runner" --last-window-q-granularity --trace-only --warmup 1
+```
+
+Read `comparison.csv` for unmarked KV ready, kernel-stage means and Get
+counts, including per-request count equivalence. Under
+`staged_matrix/bs{8,16}/miss10/`, `last_window_q.csv` gives W3 Top2048, join
+and WQE submission envelopes across AIVs, the longest single AIV envelope,
+marked Terminal time and unmarked single-call KV ready. Empty scope cells
+indicate absent work, such as a join for serial Q4 or WQE when W3 submits
+no prefetch. The scopes can overlap. Open
+`comparison_last_window_q_granularity_trace.json` for the aligned
+source scopes or each arm's `lifetch_msprof_trace.json` for device timing.
+
 ### Complete staged pressure trace
 
 In the same A5 container and with the same KVAF checkout, capture just the

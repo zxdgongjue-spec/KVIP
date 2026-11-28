@@ -239,6 +239,22 @@ def _profiler_path():
     return profiler
 
 
+def last_window_scope_metrics(report, counts):
+    """Report wall-clock envelopes across AIVs for the W3 source scopes."""
+    epoch = report['windows'] - 1
+    stages = {stage['phase_id']: stage for stage in report['stages']
+              if stage['kernel_id'] == 22 and stage['window_epoch'] == epoch}
+    metrics = dict(window_epoch=epoch, query_workers_per_request=report['q_workers'])
+    for phase, label in ((155, 'top2048'), (252, 'join'), (154, 'wqe_submit')):
+        scope = stages.get(phase)
+        metrics[f'{label}_envelope_us'] = scope['envelope_us'] if scope else None
+        metrics[f'{label}_max_core_us'] = scope['max_core_envelope_us'] if scope else None
+        metrics[f'{label}_events'] = scope['events'] if scope else 0
+        metrics[f'{label}_aivs'] = scope['logical_aiv_lanes'] if scope else 0
+    metrics['window_prefetch'] = sum(request['prefetch_per_window'][epoch] for request in counts[0])
+    return metrics
+
+
 def collect_arm(route, label, case, *, launch_case, profiler):
     """Produce a standalone checked business trace and CANN timeline."""
     from fixed_q4_combo_a5 import read_counters
@@ -274,6 +290,8 @@ def collect_arm(route, label, case, *, launch_case, profiler):
         if observed != case['expected_cold_score_groups_by_window']:
             raise ValueError(f'Unexpected active Cold Score groups {observed} for {label}, see {stage_report}')
         capture['cold_score_groups_by_window'] = observed
+    if case.get('measure_last_window_q'):
+        capture['last_window_q'] = last_window_scope_metrics(report, trace_counts)
     business = route / 'lifetch_business_trace.json'
     shutil.copyfile(stage_trace, business)
     capture.update(q_policy=report['q_policy'], hot_score_groups=report['hot_score_groups'],
@@ -294,6 +312,28 @@ def collect_arm(route, label, case, *, launch_case, profiler):
     print(f'{label} msprof trace: {path}', flush=True)
 
     return capture, row, trace_counts
+
+
+def _write_last_window_q_summary(matrix, captures, rows):
+    metrics = []
+    for arm, capture in captures.items():
+        if 'last_window_q' not in capture:
+            continue
+        row = rows[arm]
+        terminal = next((stage['duration_us'] for stage in capture.get('intervals', [])
+                         if stage['stage'] == 'TERMINAL'), None)
+        metrics.append(dict(batch=row['batch'], miss_percent=row['miss_percent'], arm=arm,
+                            **capture['last_window_q'], marked_terminal_us=terminal,
+                            marked_prefetch=capture['total_prefetch'], marked_final_get=capture['total_final_get'],
+                            unmarked_kv_ready_us=row['kv_ready_us']))
+    if not metrics:
+        return
+    report = matrix / 'last_window_q.csv'
+    with report.open('w', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(metrics[0]))
+        writer.writeheader()
+        writer.writerows(metrics)
+    print(f'Last-window Top2048, join, WQE and Terminal: {report}', flush=True)
 
 
 def collect_matrix(output, cases, comparisons, *, launch_case, directory='staged_matrix'):
@@ -330,6 +370,7 @@ def collect_matrix(output, cases, comparisons, *, launch_case, directory='staged
                         for name, row in rows.items()}
         atomic_json(matrix / 'comparison.json', dict(groups=groups, routes=captures,
                     single_unmarked_graph_per_arm=measurements, marked_counts=counters))
+    _write_last_window_q_summary(matrix, captures, rows)
     if any(capture['attribution'] != 'VERIFIED' for capture in captures.values()):
         raise ValueError(f'A full capture requires attributable CANN device stages, see {matrix / "comparison.json"}')
 

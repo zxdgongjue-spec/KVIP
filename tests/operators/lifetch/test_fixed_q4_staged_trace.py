@@ -117,6 +117,51 @@ def test_cold_window_q_matrix_uses_same_cases_for_timing_and_trace(capsys):
         assert {(case['score_groups'], case['cold_score_groups']) for case in arms} == {(groups, groups)}
 
 
+def test_last_window_q_granularity_keeps_score_geometry_fixed(capsys):
+    from fixed_q4_combo import supports_pressure_arm
+    from fixed_q4_combo_a5 import main
+
+    main(['--last-window-q-granularity', '--dry-run'])
+    timing = json.loads(capsys.readouterr().out)
+    main(['--last-window-q-granularity', '--trace-only', '--dry-run'])
+    capture = json.loads(capsys.readouterr().out)
+    assert timing['iterations'] == 5 and capture['iterations'] == 1
+    assert timing['cases'] == capture['cases']
+    assert sorted(timing['window_q_comparisons']) == ['16:10', '8:10']
+    assert (timing['history'], timing['resident'], timing['queries']) == (131072, 16384, 4)
+    assert (timing['prefetch_tokens'], timing['prefetch_window_limit'], timing['prefetch_rank_start']) == (
+        512, 128, 1024)
+    for batch, prefix in ((8, 'fixed'), (16, 'p2')):
+        arms = [case for case in timing['cases'] if case['batch'] == batch]
+        assert [case['binding_arm'] for case in arms] == [f'{prefix}_q4', f'{prefix}_q2', f'{prefix}_q1']
+        assert [case['q_policy'] for case in arms] == ['none', 'last_pair', 'last']
+        assert [case['q_workers'] for case in arms] == [1, 2, 4]
+        assert {(case['windows'], case['service_lanes'], case['score_groups'], case['cold_score_groups'])
+                for case in arms} == {(4, batch, 32, 32)}
+        assert all(supports_pressure_arm(case['binding_arm'], case['pressure_mode']) for case in arms)
+    with pytest.raises(SystemExit) as error:
+        main(['--last-window-q-granularity', '--batch', '4', '--dry-run'])
+    assert error.value.code == 2
+
+
+def test_last_window_scope_summary_covers_only_w3_and_preserves_absent_scopes():
+    from fixed_q4_pressure_msprof import last_window_scope_metrics
+
+    def scope(kernel, phase, epoch, total, critical):
+        return dict(kernel_id=kernel, phase_id=phase, window_epoch=epoch, envelope_us=total,
+                    max_core_envelope_us=critical, events=4, logical_aiv_lanes=2)
+
+    report = dict(windows=4, q_workers=2, stages=[
+        scope(22, 155, 2, 80, 45), scope(22, 155, 3, 60, 30), scope(22, 252, 3, 20, 12),
+        scope(22, 154, 2, 10, 4), scope(23, 155, 3, 90, 50),
+    ])
+    metrics = last_window_scope_metrics(report, [[dict(prefetch_per_window=[0, 4, 9, 0])]])
+    assert (metrics['window_epoch'], metrics['query_workers_per_request']) == (3, 2)
+    assert (metrics['top2048_envelope_us'], metrics['top2048_max_core_us']) == (60, 30)
+    assert (metrics['join_envelope_us'], metrics['join_max_core_us']) == (20, 12)
+    assert metrics['wqe_submit_envelope_us'] is None and metrics['window_prefetch'] == 0
+
+
 def test_cold_window_q_comparison_separates_last_and_earlier_window_savings():
     from fixed_q4_combo_a5 import compare_window_q_cell
 
@@ -185,7 +230,7 @@ def test_score_reassign_verifies_owner_groups_in_the_following_window():
 
 
 @pytest.mark.parametrize(('policy', 'epochs'), [
-    ('none', ()), ('last', (3,)), ('all_cold', (1, 2, 3)), ('all_windows', (0, 1, 2, 3)),
+    ('none', ()), ('last', (3,)), ('last_pair', (3,)), ('all_cold', (1, 2, 3)), ('all_windows', (0, 1, 2, 3)),
 ])
 def test_window_q_coverage_rejects_missing_or_wrong_epoch(policy, epochs):
     events = []
@@ -219,9 +264,10 @@ def test_window_q_coverage_rejects_missing_or_wrong_epoch(policy, epochs):
             add(22, 251, lane=row * 4, epoch=window, detail=row)
             add(22, 252, lane=row * 4, epoch=window, detail=row)
             for query in range(4):
-                add(22, 253, lane=row * 4 + query, epoch=window, detail=row * 4 + query)
-                if query:
-                    add(22, 254, lane=row * 4 + query, epoch=window, detail=row * 4 + query)
+                lane = row * 4 + (query // 2 if policy == 'last_pair' else query)
+                add(22, 253, lane=lane, epoch=window, detail=row * 4 + query)
+                if query in ((2,) if policy == 'last_pair' else (1, 2, 3)):
+                    add(22, 254, lane=lane, epoch=window, detail=row * 4 + query)
     options = dict(batch=4, windows=4, service_lanes=4, hot_groups=32, cold_groups=32, prefetch=0, final_get=0)
     # Terminal can reuse the W3 ranked GM inputs with no sampled phase 210.
     verify(events, q_policy=policy, **options)
@@ -231,12 +277,17 @@ def test_window_q_coverage_rejects_missing_or_wrong_epoch(policy, epochs):
         verify(incomplete_terminal, q_policy=policy, **options)
     if epochs:
         wrong = [dict(event, lane=0) if event['phase'] == 253 else event for event in events]
-        with pytest.raises(ValueError, match='requires four distinct AIVs'):
+        with pytest.raises(ValueError, match='requires [24] distinct AIVs'):
             verify(wrong, q_policy=policy, **options)
+        if policy == 'last_pair':
+            wrong = [dict(event, lane=1) if event['phase'] == 253 and event['detail'] == 1 else event
+                     for event in events]
+            with pytest.raises(ValueError, match='requires owner Q0/Q1 and helper Q2/Q3'):
+                verify(wrong, q_policy=policy, **options)
         events.pop()
     else:
         add(22, 253, epoch=3, detail=0)
-    with pytest.raises(ValueError, match='disagrees with Q1 policy'):
+    with pytest.raises(ValueError, match='disagrees with window TopK policy'):
         verify(events, q_policy=policy, **options)
 
 
