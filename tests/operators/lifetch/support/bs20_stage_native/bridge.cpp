@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <cstdint>
-#if KVIP_STAGE_ORDER
+#if KVIP_STAGE_ORDER==2
+#define HOST_ENTRY aclrtlaunch_v9_parallel_terminal_large_bs20_fine_order
+#elif KVIP_STAGE_ORDER==1
 #define HOST_ENTRY aclrtlaunch_v9_parallel_terminal_large_bs20_stage_order
 #else
 #define HOST_ENTRY aclrtlaunch_v9_parallel_terminal_large_bs20_row_order

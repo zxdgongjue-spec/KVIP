@@ -20,13 +20,13 @@ class BS20Stages(unittest.TestCase):
         for t in range(16):
             first=order[t]
             child=order[31-t] if t>=12 else 20
-            words[3+t]=1+first+(child+1)*32+int(stage and t>=12)*1024
+            words[3+t]=1+first+(child+1)*32+(stage if t>=12 else 0)*1024
             words[96+first]=child+1
         return words
 
     def test_gate(self):
-        for arm in ("stage_order","row_order"):
-            raw=self.schedule(arm=="stage_order")
+        for mode,arm in enumerate(("row_order","stage_order","fine_order")):
+            raw=self.schedule(mode)
             receipt=decode_schedule(raw,arm)
             self.assertEqual(len(receipt["singles"]),12)
             self.assertEqual(len(receipt["pairs"]),4)

@@ -42,7 +42,9 @@ __aicore__ inline void DrainPair(__gm__ terminal_runtime::Binding* r,
     }
 }
 __aicore__ inline void RunRows(GM_ADDR binding,uint32_t first,uint32_t second,uint32_t q) {
-#if KVIP_STAGE_ORDER
+#if KVIP_STAGE_ORDER==2
+    RunFine(binding,first,second,q);
+#elif KVIP_STAGE_ORDER==1
     const uint32_t rows[2]={first,second};
     RowState states[2]{};
     auto r=reinterpret_cast<__gm__ terminal_runtime::Binding*>(binding);

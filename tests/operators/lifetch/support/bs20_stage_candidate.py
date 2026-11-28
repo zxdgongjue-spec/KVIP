@@ -12,7 +12,7 @@ import numpy as np
 
 from terminal_two_row_native.lease_guard import checked_workspace
 
-ARMS = {"row_order": 0, "stage_order": 1}
+ARMS = {"row_order": 0, "stage_order": 1, "fine_order": 2}
 
 
 def build(timed_repo, normal, sdk_build, soc, arm):
@@ -22,7 +22,8 @@ def build(timed_repo, normal, sdk_build, soc, arm):
     op = Path(timed_repo).resolve() / "csrc/operators/lightning_indexer_with_fetch"
     support = Path(__file__).resolve().parent
     owned = support / "bs20_stage_native"
-    sources = [owned / n for n in ("kernel.cpp","bridge.cpp","CMakeLists.txt","prepare_stages.py","route.h","run_rows.h")]
+    sources = [owned / n for n in ("kernel.cpp","bridge.cpp","CMakeLists.txt","prepare_stages.py",
+                                   "route.h","run_rows.h","fine_index.py","fine_progress.h","pair_index.h","pair_pack.h")]
     sources += [support / "bs20_overlap_native" / n for n in ("near_row.h","ahead.h")]
     sources += [support / "terminal_two_row_native" / n for n in ("resume.h","device.h","binding_guard.h")]
     key = hashlib.sha256()
@@ -121,7 +122,7 @@ def decode_schedule(raw,arm):
         else:
             singles.append(first)
     return dict(pairs=pairs,singles=singles,retired_queries=sum(x.bit_count() for x in done),
-                staged_pairs=4*ARMS[arm],direct_owners_and_public_outputs=True)
+                staged_pairs=4*bool(ARMS[arm]),direct_owners_and_public_outputs=True)
 
 
 def read_schedule(state,arm):

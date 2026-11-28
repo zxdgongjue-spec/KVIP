@@ -11,7 +11,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void Record(__gm__ TerminalRowSch
         if(second<20)asc_atomic_add(s->arrivals+second,1U<<q);
         if(!q) {
             asc_stcg(s->successor+first,second+1U);
-            asc_stcg(s->reserved+team,1U+first+(second+1U)*32U+uint32_t(staged)*1024U);
+            asc_stcg(s->reserved+team,1U+first+(second+1U)*32U+uint32_t(staged)*KVIP_STAGE_ORDER*1024U);
         }
         asc_threadfence();
     }
@@ -31,7 +31,10 @@ __aicore__ inline void Dispatch(GM_ADDR binding,uint32_t team,uint32_t q) {
     const auto secondRank=stage_route::SecondRank(batch,team);
     const auto second=secondRank<batch?LoadScheduleWord(schedule->order+secondRank):batch;
     const bool safe=LoadScheduleWord(schedule->reserved+16)!=0;
-#if KVIP_STAGE_ORDER
+#if KVIP_STAGE_ORDER==2
+    if(second<batch && safe)RunFine(binding,first,second,q);
+    else
+#elif KVIP_STAGE_ORDER==1
     if(second<batch && safe)RunRows(binding,first,second,q);
     else
 #endif
@@ -45,7 +48,9 @@ __aicore__ inline void Dispatch(GM_ADDR binding,uint32_t team,uint32_t q) {
 }
 }
 #endif
-#if KVIP_STAGE_ORDER
+#if KVIP_STAGE_ORDER==2
+#define STAGE_ENTRY v9_parallel_terminal_large_bs20_fine_order
+#elif KVIP_STAGE_ORDER==1
 #define STAGE_ENTRY v9_parallel_terminal_large_bs20_stage_order
 #else
 #define STAGE_ENTRY v9_parallel_terminal_large_bs20_row_order

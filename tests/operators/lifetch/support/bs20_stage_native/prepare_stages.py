@@ -3,6 +3,8 @@
 from pathlib import Path
 import sys
 
+from fine_index import instrument_index, two_worker_support
+
 
 def replace(text, before, after):
     if text.count(before) != 1:
@@ -137,6 +139,9 @@ struct RowState {
  auto args=reinterpret_cast<__gm__ KvafExecuteBatchGetKernelArgs*>(r->queueArgs)+b*4+q;
  auto c=reinterpret_cast<__gm__ rotating::Context*>(reinterpret_cast<__gm__ pipeline_ab::Args*>(r->pipeline)->context);
  auto post=reinterpret_cast<__gm__ rotating::FinalPost*>(c->owners+c->shape.finalPostOffset)+b*4+q;
+#if KVIP_STAGE_ORDER == 2
+ if(r->options&1U)ts[15]=GetSystemCycle();
+#endif
  if(saved.safe)rotating::CommitTerminalPost(args,saved.head,saved.batches.ends[0],post);
  if((r->options&1U) || r->reserved[8])ts[4]=GetSystemCycle();
 }
@@ -149,13 +154,31 @@ struct RowState {
         return ('template<bool LargeBatch=true>\n__aicore__ inline void '+name+
                 '(GM_ADDR binding,uint32_t b,uint32_t q,RowState& saved){\n')
     generated=prefix+phase('Top')+setup+top_context+top_setup+top_compute+top_commit
-    generated+=phase('Pack')+setup+captured+top_setup.replace('if(profile)ts[1]=GetSystemCycle();','')+pack_restore+pack_list+save
+    pack_function=phase('Pack')+setup+captured+top_setup.replace('if(profile)ts[1]=GetSystemCycle();','')+pack_restore+pack_list+save
+    generated+='#if KVIP_STAGE_ORDER != 2\n'+pack_function+'#else\n'
+    # On the bounded common path the paired VF preclaims and compacts each
+    # row before its original slot assignment. Large capacity retries keep the
+    # native, unmodified four-Q protocol and the original pre-filtered lists.
+    fine_pack=replace(pack_function,'RowState& saved){','RowState& saved,bool precompacted){')
+    fine_pack=replace(fine_pack,'if(count)DataCopy(op.TerminalCompact(),misses,','''if(precompacted){
+  count=LoadScheduleWord(flags+(12+q)*32+19);
+  misses.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->locations)+query*2048);
+ }
+ if(count)DataCopy(op.TerminalCompact(),misses,''')
+    fine_pack=replace(fine_pack,'bool capacityCounted=false;','bool capacityCounted=precompacted;')
+    fine_pack=replace(fine_pack,'if(profile)ts[3]=GetSystemCycle();','if(precompacted)candidates=count;')
+    generated+=fine_pack+'#endif\n'
     generated+='__aicore__ inline void Post(__gm__ terminal_runtime::Binding* r,uint32_t b,uint32_t q,RowState& saved){\n'+post
-    generated+=phase('Index')+setup+captured+' const auto total=saved.total;auto queue=reinterpret_cast<__gm__ KvafBatchGetQueueState*>(args->queue_state);\n'+scratch+index+'''
+    original_index=phase('Index')+setup+captured+' const auto total=saved.total;auto queue=reinterpret_cast<__gm__ KvafBatchGetQueueState*>(args->queue_state);\n'+scratch+index+'''
  saved.indexError=indexError;saved.first=first;saved.n=n;
  if(profile)ts[16]=GetSystemCycle();pipe.Destroy();
 }
 '''
+    generated+=original_index
+    generated+='#if KVIP_STAGE_ORDER == 2\n#include "fine_progress.h"\n'
+    generated+=instrument_index(original_index)
+    generated+=two_worker_support(base,original_index)+'\n#include "pair_index.h"\n'
+    generated+='#include "pair_pack.h"\n#endif\n'
     generated+=(Path(__file__).with_name('run_rows.h')).read_text()+'\n}\n#endif\n'
     (out/'stage_rows.h').write_text(generated)
     # Reuse the fixed-BS20 per-call owner-route guard, with the original rank/order initializer.
