@@ -98,6 +98,38 @@ def test_staged_suite_keeps_q_policy_and_cold_split_separate():
         8, 8, 'v9_li_kernel', 'v9_li_kernel_2')
 
 
+def test_cold_window_q_matrix_uses_same_cases_for_timing_and_trace(capsys):
+    from fixed_q4_combo_a5 import main
+
+    main(['--window-q-matrix', '--dry-run'])
+    timing = json.loads(capsys.readouterr().out)
+    main(['--window-q-matrix', '--trace-only', '--dry-run'])
+    capture = json.loads(capsys.readouterr().out)
+    assert timing['iterations'] == 5 and capture['iterations'] == 1 and capture['trace_only']
+    assert timing['cases'] == capture['cases'] and len(timing['cases']) == 14
+    assert (timing['prefetch_tokens'], timing['prefetch_window_limit']) == (512, 128)
+    for batch, groups in {1: 8, 2: 16, 4: 32, 8: 32, 16: 32}.items():
+        arms = [case for case in timing['cases'] if case['batch'] == batch]
+        assert [case['q_policy'] for case in arms] == (
+            ['none', 'last'] if batch == 1 else ['none', 'last', 'all_cold'])
+        assert {case['windows'] for case in arms} == {2 if batch == 1 else 4}
+        assert {case['miss_percent'] for case in arms} == {10}
+        assert {(case['score_groups'], case['cold_score_groups']) for case in arms} == {(groups, groups)}
+
+
+def test_cold_window_q_comparison_separates_last_and_earlier_window_savings():
+    from fixed_q4_combo_a5 import compare_window_q_cell
+
+    arm = dict(batch=4, miss_percent=10, windows=4, score_groups=32, fixture_sha256='test-fixture',
+               library_sha256='test-library', counts=[[dict(prefetch_per_window=[0, 20, 8, 8],
+                                                         final_per_q=[1, 2, 3, 4])]])
+    result = compare_window_q_cell({policy: dict(arm, q_policy=policy, kv_ready_us=time)
+                                    for policy, time in [('none', 100), ('last', 85), ('all_cold', 90)]})
+    assert result['last_vs_serial_savings_us'] == 15
+    assert result['all_cold_vs_last_savings_us'] == -5
+    assert result['all_cold_vs_serial_get_match'] == 'same_window_and_final_q_counts'
+
+
 @pytest.mark.parametrize(('policy', 'epochs'), [
     ('none', ()), ('last', (3,)), ('all_cold', (1, 2, 3)), ('all_windows', (0, 1, 2, 3)),
 ])

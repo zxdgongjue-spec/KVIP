@@ -189,6 +189,30 @@ the original trace and reports the attribution error. Use the main
 `comparison.csv` for Graph Event latency and per-request Get comparability.
 
 
+### Matched Cold-window Q matrix
+
+Inside the A5 container, use the same built KVAF checkout described above and
+select the visible logical device. This comparison defaults to miss 10% with
+14 arms across BS1/2/4/8/16. Its serial Q4, last Cold window Q1, and all Cold
+windows Q1 arms keep Score geometry and prefetch fixed within each batch.
+BS1 has a single Cold window, so it runs two distinct arms. Resident W0 keeps
+its original policy for every arm.
+
+```bash
+runner=tests/operators/lifetch/run_fixed_q4_combo_a5.sh
+bash "$runner" --window-q-matrix --dry-run
+bash "$runner" --window-q-matrix --warmup 2 --iterations 5
+bash "$runner" --window-q-matrix --trace-only --batch 4 --batch 16 --warmup 1
+```
+
+Repeat `--batch` or `--miss-percent` to select the test cells. Unmarked timings
+save per-arm Graph Event KV ready, stage times, and Get counts in `arms.csv`.
+The `comparison.csv` reports last-window versus serial and all Cold versus
+last-window with per-request Get-count agreement. Trace-only mode saves a
+separate checked replay per arm and the aligned per-cell
+`staged_matrix/bs<B>/miss<M>/comparison_q1_trace.json`. Use its individual
+`lifetch_msprof_trace.json` exports to inspect the original device tasks.
+
 ### Complete staged pressure trace
 
 In the same A5 container and with the same KVAF checkout, capture just the

@@ -31,7 +31,7 @@ MISSES = (5, 10, 15, 20)
 STAGED_BATCHES = (1, 2, 4, 8, 16)
 
 
-def staged_suite(suite, miss, batch):
+def staged_suite(suite, miss, batch, *, include_resident=True):
     windows = 2 if batch == 1 else 4
     native_groups = 2 * batch
     fixed = batch in FIXED_GROUPS_PER_REQUEST
@@ -68,15 +68,34 @@ def staged_suite(suite, miss, batch):
             arm('all_cold_q1', native=not fixed, policy='all_cold',
                 mode='all_cold_q1' if fixed else 'native_all_cold_q1')
             earlier = ('all_cold_q1',)
-        arm('all_windows_q1', native=not fixed, policy='all_windows',
-            mode='all_windows_q1' if fixed else 'native_all_windows_q1')
-        comparisons['q1'] = (*base, *earlier, 'all_windows_q1')
+        comparisons['q1'] = (*base, *earlier)
+        if include_resident:
+            arm('all_windows_q1', native=not fixed, policy='all_windows',
+                mode='all_windows_q1' if fixed else 'native_all_windows_q1')
+            comparisons['q1'] += ('all_windows_q1',)
     return cases, comparisons
 
 
 def plan(args):
     cases = []
-    misses = tuple(dict.fromkeys(args.miss_percent or (5, 15)))
+    window_matrix = getattr(args, 'window_q_matrix', False)
+    misses = tuple(dict.fromkeys(args.miss_percent or ((10,) if window_matrix else (5, 15))))
+    matrix = dict(base_commit=PRESSURE_BASE if args.pressure else BASE,
+                  cases=cases, device=args.device, history=131072, resident=16384, queries=4,
+                  index_heads=32, requested_windows=4, prefetch_tokens=512, prefetch_window_limit=128,
+                  prefetch_rank_start=1024, seed=43, warmup=args.warmup, iterations=args.iterations,
+                  timeout_seconds=args.timeout_seconds)
+    if window_matrix:
+        comparisons = {}
+        for batch in dict.fromkeys(args.batch or STAGED_BATCHES):
+            for miss in misses:
+                group, comparison = staged_suite('q1', miss, batch, include_resident=False)
+                cases.extend(group)
+                comparisons[f'{batch}:{miss}'] = comparison['q1']
+        matrix['window_q_comparisons'] = comparisons
+        if args.trace_only:
+            matrix.update(trace_only=True, iterations=1)
+        return matrix
     batches = dict.fromkeys(args.batch or ((4,) if args.pressure else (1, 4)))
     for batch in batches:
         windows = 2 if batch == 1 else 4
@@ -93,11 +112,6 @@ def plan(args):
                                   score_groups=batch * (FIXED_GROUPS_PER_REQUEST[batch]
                                                         if arm.startswith('fixed_') else 2),
                                   service_lanes=service_lanes, q_workers=4 if arm.endswith('_q1') else 1))
-    matrix = dict(base_commit=PRESSURE_BASE if args.pressure else BASE,
-                  cases=cases, device=args.device, history=131072, resident=16384, queries=4,
-                  index_heads=32, requested_windows=4, prefetch_tokens=512, prefetch_window_limit=128,
-                  prefetch_rank_start=1024, seed=43, warmup=args.warmup, iterations=args.iterations,
-                  timeout_seconds=args.timeout_seconds)
     if args.pressure and not args.skip_msprof:
         trace_miss = args.msprof_miss or (15 if 15 in misses else misses[0])
         matrix['msprof_pair'] = dict(batch=4, miss_percent=trace_miss, baseline='fixed_q1',
@@ -267,7 +281,25 @@ def match_counts(left, right):
 def verify_cell(arms):
     for field in ('fixture_sha256', 'library_sha256'):
         if len({value[field] for value in arms.values()}) != 1:
-            raise ValueError(f'The four arms used different {field}')
+            raise ValueError(f'The comparison arms used different {field}')
+
+
+def compare_window_q_cell(arms):
+    verify_cell(arms)
+    by_policy = {row['q_policy']: row for row in arms.values()}
+    base, last = by_policy['none'], by_policy['last']
+    comparison = {key: base[key] for key in ('batch', 'miss_percent', 'windows', 'score_groups')}
+    for policy, row in by_policy.items():
+        comparison[f'{policy}_kv_ready_us'] = row['kv_ready_us']
+    pairs = [('last_vs_serial', base, last)]
+    if all_cold := by_policy.get('all_cold'):
+        pairs.extend([('all_cold_vs_last', last, all_cold), ('all_cold_vs_serial', base, all_cold)])
+    for label, before, after in pairs:
+        saved = before['kv_ready_us'] - after['kv_ready_us']
+        comparison[f'{label}_savings_us'] = saved
+        comparison[f'{label}_savings_percent'] = 100 * saved / before['kv_ready_us']
+        comparison[f'{label}_get_match'] = match_counts(before['counts'], after['counts'])
+    return comparison
 
 
 def compare_cell(arms):
@@ -337,7 +369,7 @@ def write_reports(output, arms, cells):
     atomic_json(output / 'summary.json', dict(arms=arms, cells=cells))
     for name, rows in (('arms', arms), ('comparison', cells)):
         if rows:
-            keys = [key for key in rows[0] if key != 'counts']
+            keys = list(dict.fromkeys(key for row in rows for key in row if key != 'counts'))
             with (output / f'{name}.csv').open('w', newline='') as file:
                 writer = csv.DictWriter(file, keys, extrasaction='ignore')
                 writer.writeheader()
@@ -396,14 +428,18 @@ def main(argv=None):
     parser.add_argument('--kvaf-server', default=os.environ.get('KVIP_KVAF_SERVER', '127.0.0.1:28986'))
     parser.add_argument('--output', type=Path, default=os.environ.get('KVIP_AB_OUTPUT', ROOT / 'tests/results/lifetch-combo'))
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--window-q-matrix', action='store_true',
+                        help='compare serial Q4, last-window Q1, and every Cold window Q1 on BS1/2/4/8/16')
     parser.add_argument('--pressure', action='store_true',
                         help='compare BS4 Cold P4/P8 and deferred AIC result-bank credit, then capture one msprof pair')
     parser.add_argument('--skip-msprof', action='store_true', help='run only pressure timing')
-    parser.add_argument('--trace-only', action='store_true', help='capture only the two checked staged pressure traces')
+    parser.add_argument('--trace-only', action='store_true', help='capture one checked msprof replay per selected arm')
     parser.add_argument('--staged-suite', choices=('baseline', 'q1', 'cold', 'all'),
                         help='capture controlled Q1 and/or Cold split staged traces, or the standalone P2 baseline')
     parser.add_argument('--msprof-miss', type=int, choices=MISSES, help='override the paired trace miss rate')
     args = parser.parse_args(argv)
+    if args.window_q_matrix and (args.pressure or args.staged_suite or args.skip_msprof or args.msprof_miss):
+        parser.error('--window-q-matrix uses --batch, --miss-percent and --trace-only to select cases and capture')
     if args.staged_suite:
         if not args.pressure or args.skip_msprof:
             parser.error('--staged-suite requires --pressure and msprof capture')
@@ -412,10 +448,10 @@ def main(argv=None):
         parser.error('Cold P2/P4/P8 staged comparison requires BS4')
     if not args.staged_suite and args.pressure and args.batch and set(args.batch) != {4}:
         parser.error('The original credit-pressure experiment requires BS4')
-    if not args.pressure and args.batch and 16 in args.batch:
-        parser.error('BS16 requires a staged suite')
-    if not args.pressure and (args.skip_msprof or args.msprof_miss or args.trace_only):
-        parser.error('--skip-msprof, --msprof-miss, and --trace-only require --pressure')
+    if not (args.pressure or args.window_q_matrix) and args.batch and 16 in args.batch:
+        parser.error('BS16 requires a staged suite or --window-q-matrix')
+    if not (args.pressure or args.window_q_matrix) and (args.skip_msprof or args.msprof_miss or args.trace_only):
+        parser.error('Capture controls require --pressure or --window-q-matrix')
     if args.trace_only and args.skip_msprof:
         parser.error('--trace-only and --skip-msprof are mutually exclusive')
     if args.trace_only and args.msprof_miss is not None and not args.miss_percent:
@@ -462,17 +498,27 @@ def main(argv=None):
             batch, miss, arm = case['batch'], case['miss_percent'], case['arm']
             worker = output / f'bs{batch}' / f'miss{miss}' / arm
             groups = (f'{case["score_groups"]} Hot/{case["cold_score_groups"]} Cold'
-                      if args.pressure else case['score_groups'])
+                      if 'cold_score_groups' in case else case['score_groups'])
             print(f'BS{batch} miss{miss} {arm}: {groups} MIX, W{case["windows"]}', flush=True)
             row = launch_case(case, worker, iterations=args.iterations)
             if rows and rows[0]['library_sha256'] != row['library_sha256']:
                 raise ValueError('The benchmark library changed within the matrix')
             arms[arm] = row
             rows.append(row)
-            if len(arms) == len(ARMS):
-                cell = compare_pressure_cell(arms) if args.pressure else compare_cell(arms)
+            expected = matrix['window_q_comparisons'][f'{batch}:{miss}'] if args.window_q_matrix else ARMS
+            if len(arms) == len(expected):
+                if args.window_q_matrix:
+                    cell = compare_window_q_cell(arms)
+                else:
+                    cell = compare_pressure_cell(arms) if args.pressure else compare_cell(arms)
                 cells.append(cell)
-                if args.pressure:
+                if args.window_q_matrix:
+                    print(f"  Last Q1 vs serial {cell['last_vs_serial_savings_percent']:+.2f}% "
+                          f"({cell['last_vs_serial_get_match']})", flush=True)
+                    if 'all_cold_vs_last_savings_percent' in cell:
+                        print(f"  All Cold Q1 vs last {cell['all_cold_vs_last_savings_percent']:+.2f}% "
+                              f"({cell['all_cold_vs_last_get_match']})", flush=True)
+                elif args.pressure:
                     print(f"  Cold P4 {cell['cold_p4_savings_us']:+.2f} µs, "
                           f"deferred credit {cell['overlap_savings_us']:+.2f} µs, "
                           f"combined {cell['combined_savings_us']:+.2f} µs ({cell['combined_get_match']})",
@@ -494,6 +540,15 @@ def main(argv=None):
                 batch_cases = [case for case in matrix['cases'] if case['batch'] == int(batch)]
                 directory = 'staged_matrix' if len(groups) == 1 else f'staged_matrix/bs{batch}'
                 collect_matrix(output, batch_cases, comparisons, launch_case=launch_case, directory=directory)
+        if args.window_q_matrix and args.trace_only:
+            from fixed_q4_pressure_msprof import collect_matrix
+
+            for cell, comparison in matrix['window_q_comparisons'].items():
+                batch, miss = map(int, cell.split(':'))
+                cell_cases = [case for case in matrix['cases']
+                              if (case['batch'], case['miss_percent']) == (batch, miss)]
+                collect_matrix(output, cell_cases, {'q1': comparison}, launch_case=launch_case,
+                               directory=f'staged_matrix/bs{batch}/miss{miss}')
         trace = matrix.get('msprof_pair')
         if trace:
             from fixed_q4_pressure_msprof import collect_pair
