@@ -9,6 +9,7 @@
 #if defined(__CCE_AICORE__)
 #include "indexer/large_window_policy.h"
 #include "indexer/window_q1.h"
+#include "indexer/topk_snapshots.h"
 
 namespace QLIKernel {
 template <class T> __aicore__ inline void QuantLightningIndexerKernel<T>::ProcessLargeThreshold(uint32_t q) {
@@ -87,6 +88,7 @@ struct Inputs {
     __gm__ uint32_t* flags;
     __gm__ uint32_t* stagedMisses;
     GM_ADDR deferredReady;
+    __gm__ uint32_t* topkSnapshots;
     rotating::RuntimeShape shape;
     uint32_t core, vecLane, helpers;
 
@@ -98,6 +100,7 @@ struct Inputs {
         flags = reinterpret_cast<__gm__ uint32_t*>(binding->reserved[2]);
         stagedMisses = reinterpret_cast<__gm__ uint32_t*>(binding->reserved[4]);
         deferredReady = reinterpret_cast<GM_ADDR>(binding->reserved[5]);
+        topkSnapshots = reinterpret_cast<__gm__ uint32_t*>(binding->reserved[6]);
         shape = rotating::LoadRuntimeShape(ctx);
         if ASCEND_IS_AIV {
             core = GetBlockIdx() / 2;
@@ -561,7 +564,19 @@ __aicore__ inline void FinishDeferredRow(const Inputs& input, uint32_t row, uint
     input.Init(op, pipe, row, false);
     auto& vec = op.vectorService;
     vec.AllocEventID();
+    if (input.topkSnapshots) {
+        for (uint32_t q = first; q < first + Queries; ++q) {
+            topk_snapshots::Capture(input.ctx, input.topkSnapshots, row * rowQueries + q,
+                                    topk_snapshots::BeforeLastWindow);
+        }
+    }
     vec.template AdvanceLargeWindowQueries<Queries>(row, epoch, ready, first);
+    if (input.topkSnapshots) {
+        for (uint32_t q = first; q < first + Queries; ++q) {
+            topk_snapshots::Capture(input.ctx, input.topkSnapshots, row * rowQueries + q,
+                                    topk_snapshots::AfterLastWindow);
+        }
+    }
     if (trace) {
         auto result = fixed_window_q1::Signal(input.deferredReady, row, first);
         result->calls = vec.incrementalCalls_;

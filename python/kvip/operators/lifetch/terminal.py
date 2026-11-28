@@ -148,3 +148,18 @@ class TerminalLeaseBinding:
         encoded = torch.tensor(list(struct.pack("<Q", address)), dtype=torch.uint8, device=device)
         self.workspace[offset : offset + encoded.numel()].copy_(encoded)
         self.window_q1_scratch = scratch
+
+    def attach_topk_snapshots(self):
+        """Bind opt-in GM snapshots before capturing the packed graph."""
+        shape = self.rotating.runtime_shape
+        if shape.batch != 32 or getattr(self, "large_window_queries_per_worker", None) != 1:
+            raise ValueError("TopK snapshots require BS32 with fixed large-window Q1")
+        if hasattr(self, "topk_snapshots"):
+            raise ValueError("Terminal TopK snapshots are already attached")
+        torch, device = self.rotating.torch, self.rotating.device
+        # Each phase contains one 128-byte header and 2048 physical IDs.
+        snapshots = torch.zeros((shape.batch, 4, 3, 32 + 2048), dtype=torch.int32, device=device)
+        offset = struct.calcsize("<6Q2I6Q")  # terminal_runtime::Binding::reserved[6]
+        encoded = torch.tensor(list(struct.pack("<Q", snapshots.data_ptr())), dtype=torch.uint8, device=device)
+        self.workspace[offset : offset + encoded.numel()].copy_(encoded)
+        self.topk_snapshots = snapshots

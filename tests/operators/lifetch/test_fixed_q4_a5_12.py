@@ -256,3 +256,30 @@ def test_window_q1_switch_uses_current_oracle_and_matched_routes(tmp_path, monke
     assert native["batch"] == "32" and native["on_route"] == "deferred_q1"
     assert native["on_mean_rows_q1"] == "32" and native["on_last_window_us"] == "90"
     assert native["graph_gain_pct"] == "10.0" and native["changed_total_records"] == "0"
+
+
+def test_bs32_topk_failure_repeats_only_failed_arm_outside_measurements(tmp_path, monkeypatch):
+    calls = []
+
+    def arm(_args, directory, batch, route, *context, large_window_queries_per_worker, topk_snapshots=False, **kwargs):
+        assert (batch, route) == (32, "fused")
+        calls.append((directory.relative_to(tmp_path).as_posix(), large_window_queries_per_worker, topk_snapshots))
+        if large_window_queries_per_worker == 1 and not topk_snapshots:
+            directory.mkdir(parents=True)
+            (directory / "topk_failure.json").write_text("{}")
+            raise RuntimeError("original TopK failure")
+
+    def reject(*_args, **_kwargs):
+        pytest.fail("A diagnostic replay cannot validate the failed comparison block")
+
+    monkeypatch.setattr(runner, "run_arm", arm)
+    monkeypatch.setattr(runner, "read_large_q1_block", reject)
+    with pytest.raises(RuntimeError, match="original TopK failure"):
+        runner.large_q1_cell(SimpleNamespace(window_q1_switch=True), tmp_path, tmp_path, 32,
+                             tmp_path / "oracle", [], 0, 0, "0", "test-adapter",
+                             policy_modes=runner.large_policy_modes(("q1",)))
+    assert calls == [
+        ("large_window/block1/native", None, False),
+        ("large_window/block1/deferred_q1", 1, False),
+        ("large_window/block1/deferred_q1/topk-diagnostic", 1, True),
+    ]

@@ -161,7 +161,7 @@ def wait_for_service(process, log, port):
 
 
 def run_arm(args, directory, batch, arm, source_options, group, node, cpus, *,
-            oracle=None, adapter=None, window_q1=False, large_window_queries_per_worker=None):
+            oracle=None, adapter=None, window_q1=False, large_window_queries_per_worker=None, topk_snapshots=False):
     small_trial = args.window_q1_pair or (args.window_q1_switch and batch in Q1_BATCHES)
     large_trial = args.large_window_q1_pair or args.large_window_q_policy or (args.window_q1_switch and batch == 32)
     directory.mkdir(parents=True)
@@ -200,10 +200,10 @@ def run_arm(args, directory, batch, arm, source_options, group, node, cpus, *,
         switch = f" window_route={directory.name}"
     print(f"CASE_BEGIN {label} BS{batch} cohort={COHORT} arm={arm}{switch} output={directory}", flush=True)
     with ExitStack() as stack:
-        def launch(command, log):
+        def launch(command, log, *, env=None):
             output = stack.enter_context(log.open("w"))
             process = subprocess.Popen(command, cwd=directory, stdin=subprocess.DEVNULL,
-                                       stdout=output, stderr=subprocess.STDOUT)
+                                       stdout=output, stderr=subprocess.STDOUT, env=env)
             stack.callback(stop, process)
             return process
 
@@ -217,7 +217,8 @@ def run_arm(args, directory, batch, arm, source_options, group, node, cpus, *,
             monitor_log,
         )
         worker_log = directory / "worker.log"
-        job = launch(worker, worker_log)
+        worker_env = dict(os.environ, KVIP_A5_BS32_TOPK_SNAPSHOTS="1" if topk_snapshots else "0")
+        job = launch(worker, worker_log, env=worker_env)
         exit_code = job.wait(timeout=args.timeout_seconds)
         if exit_code:
             with worker_log.open("rb") as log:
@@ -308,8 +309,23 @@ def large_q1_cell(args, out, cell, batch, oracle, source_options, group, node, c
     for index, order in enumerate(blocks, 1):
         block = cell / "large_window" / f"block{index}"
         for arm in order:
-            run_arm(args, block / arm, batch, "fused", source_options, group, node, cpus, oracle=oracle,
-                    adapter=adapter, large_window_queries_per_worker=modes[arm])
+            directory = block / arm
+            mode = modes[arm]
+            try:
+                run_arm(args, directory, batch, "fused", source_options, group, node, cpus, oracle=oracle,
+                        adapter=adapter, large_window_queries_per_worker=mode)
+            except RuntimeError:
+                if args.window_q1_switch and batch == 32 and mode == 1 and (directory / "topk_failure.json").is_file():
+                    diagnose = directory / "topk-diagnostic"
+                    print(f"TOPK_DIAGNOSTIC_BEGIN {diagnose} (excluded from performance)", flush=True)
+                    try:
+                        run_arm(args, diagnose, batch, "fused", source_options, group, node, cpus, oracle=oracle,
+                                adapter=adapter, large_window_queries_per_worker=mode, topk_snapshots=True)
+                    except (RuntimeError, subprocess.TimeoutExpired) as error:
+                        print(f"TOPK_DIAGNOSTIC_END {error}", file=sys.stderr, flush=True)
+                    else:
+                        print("TOPK_DIAGNOSTIC_END original failure did not reproduce", flush=True)
+                raise
         checked = read_large_q1_block(block, group, batch, COHORT, out, modes=modes,
                                      require_widths=policy_modes is not None)
         observations.append(dict(order=order, **checked))
