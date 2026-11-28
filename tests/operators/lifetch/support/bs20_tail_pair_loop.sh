@@ -10,7 +10,7 @@ bs20_tail_pair_package() {
     local source=$1 workdir=$2 python=$3 support=$4 bundle_dir bundle group arm
     local -a files=()
     bundle_dir=$(mktemp -d "$workdir/bs20-tail-packed.XXXXXX")
-    bundle="$bundle_dir/bs20-tail-packed.tar.gz"
+    bundle="$bundle_dir/bs20-tail-clock-pure-get-npu${PEER_PHYSICAL_NPU}.tar.gz"
     for group in 4 7; do
         "$python" -B "$support/bs20_tail_graph_report.py" \
             "$source/g$group/fixed/tail-diagnostic.json" "$source/g$group/rolling/tail-diagnostic.json" \
