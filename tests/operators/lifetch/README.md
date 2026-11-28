@@ -234,6 +234,14 @@ prefetch/final Get counts. Trace mode checks the prior Service owner groups
 against the following window's Score lanes, preserves both full timelines,
 and saves `staged_matrix/bs4/miss10/comparison_score_reassign_trace.json`.
 
+On the a5-12 host, `run_score_reassign_a5_12_host.sh` fetches the current
+MR44 head, imports a Git bundle into `kvaf_vllm_ascend`, and runs the timing
+and trace comparison in that container. Set `KVIP_A5_PHYSICAL_NPU` to the
+selected physical NPU (the launcher defaults to 2) and use
+`KVIP_A5_CONTAINER` to override the container name. The container entry point
+`run_score_reassign_a5_12.sh` resolves the physical NPU with ACL. The host
+entry also accepts `--dry-run`, `--timing-only`, and `--trace-only`.
+
 ### Complete staged pressure trace
 
 In the same A5 container and with the same KVAF checkout, capture just the
