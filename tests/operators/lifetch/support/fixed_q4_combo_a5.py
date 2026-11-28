@@ -19,6 +19,7 @@ import time
 ROOT = Path(__file__).resolve().parents[4]
 BASE = 'af52a02b97daddadd5d93b9d100f2ff1b03b499d'
 PRESSURE_BASE = '20d3b82601b48d5986b8b83d5359eaf0d5619168'
+SCORE_REASSIGN_BASE = '1a60ca381b9502f5960a5e23c4f7eccb474b83fd'
 ARMS = ('p2_q4', 'fixed_q4', 'p2_q1', 'fixed_q1')
 PRESSURE_ARMS = (
     ('fixed_q1', 'baseline', 32),
@@ -29,6 +30,7 @@ PRESSURE_ARMS = (
 FIXED_GROUPS_PER_REQUEST = {1: 8, 2: 8, 4: 8, 8: 4}
 MISSES = (5, 10, 15, 20)
 STAGED_BATCHES = (1, 2, 4, 8, 16)
+SCORE_REASSIGN_ARMS = ('fixed_q1', 'score_reassign_q1')
 
 
 def staged_suite(suite, miss, batch, *, include_resident=True):
@@ -79,12 +81,25 @@ def staged_suite(suite, miss, batch, *, include_resident=True):
 def plan(args):
     cases = []
     window_matrix = getattr(args, 'window_q_matrix', False)
-    misses = tuple(dict.fromkeys(args.miss_percent or ((10,) if window_matrix else (5, 15))))
+    reassign = getattr(args, 'score_reassign', False)
+    misses = tuple(dict.fromkeys(args.miss_percent or ((10,) if window_matrix or reassign else (5, 15))))
     matrix = dict(base_commit=PRESSURE_BASE if args.pressure else BASE,
                   cases=cases, device=args.device, history=131072, resident=16384, queries=4,
                   index_heads=32, requested_windows=4, prefetch_tokens=512, prefetch_window_limit=128,
                   prefetch_rank_start=1024, seed=43, warmup=args.warmup, iterations=args.iterations,
                   timeout_seconds=args.timeout_seconds)
+    if reassign:
+        matrix.update(base_commit=SCORE_REASSIGN_BASE, score_reassign=True)
+        for miss in misses:
+            group, _ = staged_suite('q1', miss, 4, include_resident=False)
+            baseline = next(case for case in group if case['arm'] == 'fixed_q1')
+            baseline.update(score_reassign=False, expected_cold_score_groups_by_window=[32, 32, 32])
+            candidate = dict(baseline, arm='score_reassign_q1', pressure_mode='score_reassign',
+                             score_reassign=True, expected_cold_score_groups_by_window=[32, 30, 30])
+            cases.extend((baseline, candidate))
+        if args.trace_only:
+            matrix.update(trace_only=True, iterations=1)
+        return matrix
     if window_matrix:
         comparisons = {}
         for batch in dict.fromkeys(args.batch or STAGED_BATCHES):
@@ -232,6 +247,8 @@ def read_arm(worker, case, iterations):
                         cold_score_groups=case['cold_score_groups'])
     if 'q_policy' in case:
         expected['q_policy'] = case['q_policy']
+    if 'score_reassign' in case:
+        expected['score_reassign'] = case['score_reassign']
     for field, value in expected.items():
         if route[field] != value:
             raise ValueError(f"Unexpected {field} {route[field]!r} for {case['arm']}, expected {value!r}")
@@ -299,6 +316,22 @@ def compare_window_q_cell(arms):
         comparison[f'{label}_savings_us'] = saved
         comparison[f'{label}_savings_percent'] = 100 * saved / before['kv_ready_us']
         comparison[f'{label}_get_match'] = match_counts(before['counts'], after['counts'])
+    return comparison
+
+
+def compare_score_reassign_cell(arms):
+    verify_cell(arms)
+    baseline, optimized = (arms[arm] for arm in SCORE_REASSIGN_ARMS)
+    comparison = {key: baseline[key] for key in ('batch', 'miss_percent', 'windows', 'score_groups')}
+    for stage in ('kv_ready_us', 'hot_us', 'threshold_us', 'cold_service_us', 'terminal_us'):
+        comparison[f'baseline_{stage}'] = baseline[stage]
+        comparison[f'reassign_{stage}'] = optimized[stage]
+        comparison[stage.removesuffix('_us') + '_savings_us'] = baseline[stage] - optimized[stage]
+    comparison['kv_ready_savings_percent'] = 100 * comparison['kv_ready_savings_us'] / baseline['kv_ready_us']
+    for metric in ('prefetch_per_call', 'final_get_per_call', 'total_get_per_call'):
+        comparison[f'baseline_{metric}'] = baseline[metric]
+        comparison[f'reassign_{metric}'] = optimized[metric]
+    comparison['get_match'] = match_counts(baseline['counts'], optimized['counts'])
     return comparison
 
 
@@ -430,6 +463,8 @@ def main(argv=None):
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--window-q-matrix', action='store_true',
                         help='compare serial Q4, last-window Q1, and every Cold window Q1 on BS1/2/4/8/16')
+    parser.add_argument('--score-reassign', action='store_true',
+                        help='compare BS4 Fixed Q1 against next-window Score reassignment')
     parser.add_argument('--pressure', action='store_true',
                         help='compare BS4 Cold P4/P8 and deferred AIC result-bank credit, then capture one msprof pair')
     parser.add_argument('--skip-msprof', action='store_true', help='run only pressure timing')
@@ -438,6 +473,11 @@ def main(argv=None):
                         help='capture controlled Q1 and/or Cold split staged traces, or the standalone P2 baseline')
     parser.add_argument('--msprof-miss', type=int, choices=MISSES, help='override the paired trace miss rate')
     args = parser.parse_args(argv)
+    if args.score_reassign:
+        if args.window_q_matrix or args.pressure or args.staged_suite or args.skip_msprof or args.msprof_miss:
+            parser.error('--score-reassign uses --miss-percent and --trace-only to select capture')
+        if args.batch and set(args.batch) != {4}:
+            parser.error('--score-reassign requires BS4')
     if args.window_q_matrix and (args.pressure or args.staged_suite or args.skip_msprof or args.msprof_miss):
         parser.error('--window-q-matrix uses --batch, --miss-percent and --trace-only to select cases and capture')
     if args.staged_suite:
@@ -450,8 +490,9 @@ def main(argv=None):
         parser.error('The original credit-pressure experiment requires BS4')
     if not (args.pressure or args.window_q_matrix) and args.batch and 16 in args.batch:
         parser.error('BS16 requires a staged suite or --window-q-matrix')
-    if not (args.pressure or args.window_q_matrix) and (args.skip_msprof or args.msprof_miss or args.trace_only):
-        parser.error('Capture controls require --pressure or --window-q-matrix')
+    if not (args.pressure or args.window_q_matrix or args.score_reassign) and (
+            args.skip_msprof or args.msprof_miss or args.trace_only):
+        parser.error('Capture controls require --pressure, --window-q-matrix, or --score-reassign')
     if args.trace_only and args.skip_msprof:
         parser.error('--trace-only and --skip-msprof are mutually exclusive')
     if args.trace_only and args.msprof_miss is not None and not args.miss_percent:
@@ -505,14 +546,25 @@ def main(argv=None):
                 raise ValueError('The benchmark library changed within the matrix')
             arms[arm] = row
             rows.append(row)
-            expected = matrix['window_q_comparisons'][f'{batch}:{miss}'] if args.window_q_matrix else ARMS
+            if args.score_reassign:
+                expected = SCORE_REASSIGN_ARMS
+            elif args.window_q_matrix:
+                expected = matrix['window_q_comparisons'][f'{batch}:{miss}']
+            else:
+                expected = ARMS
             if len(arms) == len(expected):
-                if args.window_q_matrix:
+                if args.score_reassign:
+                    cell = compare_score_reassign_cell(arms)
+                elif args.window_q_matrix:
                     cell = compare_window_q_cell(arms)
                 else:
                     cell = compare_pressure_cell(arms) if args.pressure else compare_cell(arms)
                 cells.append(cell)
-                if args.window_q_matrix:
+                if args.score_reassign:
+                    print(f"  Score reassignment KV ready {cell['kv_ready_savings_percent']:+.2f}%, "
+                          f"Cold + Service {cell['cold_service_savings_us']:+.2f} µs ({cell['get_match']})",
+                          flush=True)
+                elif args.window_q_matrix:
                     print(f"  Last Q1 vs serial {cell['last_vs_serial_savings_percent']:+.2f}% "
                           f"({cell['last_vs_serial_get_match']})", flush=True)
                     if 'all_cold_vs_last_savings_percent' in cell:
@@ -549,6 +601,13 @@ def main(argv=None):
                               if (case['batch'], case['miss_percent']) == (batch, miss)]
                 collect_matrix(output, cell_cases, {'q1': comparison}, launch_case=launch_case,
                                directory=f'staged_matrix/bs{batch}/miss{miss}')
+        if args.score_reassign and args.trace_only:
+            from fixed_q4_pressure_msprof import collect_matrix
+
+            for miss in dict.fromkeys(case['miss_percent'] for case in matrix['cases']):
+                cell_cases = [case for case in matrix['cases'] if case['miss_percent'] == miss]
+                collect_matrix(output, cell_cases, {'score_reassign': SCORE_REASSIGN_ARMS}, launch_case=launch_case,
+                               directory=f'staged_matrix/bs4/miss{miss}')
         trace = matrix.get('msprof_pair')
         if trace:
             from fixed_q4_pressure_msprof import collect_pair

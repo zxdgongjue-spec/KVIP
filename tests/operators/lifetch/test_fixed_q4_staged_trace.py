@@ -130,6 +130,60 @@ def test_cold_window_q_comparison_separates_last_and_earlier_window_savings():
     assert result['all_cold_vs_serial_get_match'] == 'same_window_and_final_q_counts'
 
 
+def test_score_reassign_uses_same_pair_for_timing_and_trace(capsys):
+    from fixed_q4_combo import supports_pressure_arm
+    from fixed_q4_combo_a5 import main
+
+    main(['--score-reassign', '--dry-run'])
+    timing = json.loads(capsys.readouterr().out)
+    main(['--score-reassign', '--trace-only', '--dry-run'])
+    trace = json.loads(capsys.readouterr().out)
+    assert timing['iterations'] == 5 and trace['iterations'] == 1 and trace['trace_only']
+    assert timing['cases'] == trace['cases']
+    baseline, candidate = timing['cases']
+    assert (baseline['arm'], candidate['arm']) == ('fixed_q1', 'score_reassign_q1')
+    assert {arm['binding_arm'] for arm in timing['cases']} == {'fixed_q1'}
+    for key, value in {'batch': 4, 'miss_percent': 10, 'q_policy': 'last', 'windows': 4,
+                       'score_groups': 32, 'cold_score_groups': 32}.items():
+        assert all(arm[key] == value for arm in timing['cases'])
+    assert baseline['expected_cold_score_groups_by_window'] == [32, 32, 32]
+    assert candidate['expected_cold_score_groups_by_window'] == [32, 30, 30]
+    assert baseline['score_reassign'] is False and candidate['score_reassign'] is True
+    assert supports_pressure_arm('fixed_q1', candidate['pressure_mode'])
+    assert not supports_pressure_arm('fixed_q4', candidate['pressure_mode'])
+
+
+def test_score_reassign_comparison_keeps_stage_and_get_deltas():
+    from fixed_q4_combo_a5 import compare_score_reassign_cell
+
+    baseline = dict(batch=4, miss_percent=10, windows=4, score_groups=32, fixture_sha256='fixture',
+                    library_sha256='library', kv_ready_us=200, hot_us=20, threshold_us=20,
+                    cold_service_us=120, terminal_us=40, prefetch_per_call=20, final_get_per_call=8,
+                    total_get_per_call=28,
+                    counts=[[dict(prefetch_per_window=[0, 8, 6, 6], final_per_q=[2, 2, 2, 2])]])
+    candidate = dict(baseline, kv_ready_us=190, cold_service_us=110)
+    result = compare_score_reassign_cell({'fixed_q1': baseline, 'score_reassign_q1': candidate})
+    assert result['kv_ready_savings_percent'] == 5
+    assert result['cold_service_savings_us'] == 10
+    assert result['baseline_total_get_per_call'] == result['reassign_total_get_per_call'] == 28
+    assert result['get_match'] == 'same_window_and_final_q_counts'
+
+
+def test_score_reassign_verifies_owner_groups_in_the_following_window():
+    from fixed_q4_staged_trace import verify_score_reassignment
+
+    skipping = ((), (2, 3), (4, 5))
+    scans = [dict(phase=21, iteration=epoch, lane=64 + group)
+             for epoch, skipped in enumerate(skipping, 1) for group in range(32) if group not in skipped]
+    owner_scopes = [dict(phase=150, iteration=epoch, lane=group * 2 + lane)
+                    for epoch, groups in enumerate(skipping[1:], 1) for group in groups for lane in (0, 1)]
+    verify_score_reassignment(scans + owner_scopes, 4, 32)
+    wrong = [dict(event, lane=64 + 2) if event == dict(phase=21, iteration=2, lane=64 + 4)
+             else event for event in scans]
+    with pytest.raises(ValueError, match='W2 Score lanes'):
+        verify_score_reassignment(wrong + owner_scopes, 4, 32)
+
+
 @pytest.mark.parametrize(('policy', 'epochs'), [
     ('none', ()), ('last', (3,)), ('all_cold', (1, 2, 3)), ('all_windows', (0, 1, 2, 3)),
 ])

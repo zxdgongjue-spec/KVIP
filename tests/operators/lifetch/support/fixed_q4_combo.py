@@ -22,11 +22,13 @@ FIXED_PRESSURE_VARIANTS = {
     'cold_p4': (16, False),
     'overlap': (32, True),
     'combined': (16, True),
+    'score_reassign': (32, False),
 }
 WINDOW_POLICIES = {'all_cold_q1': 'all_cold', 'all_windows_q1': 'all_windows'}
 CREDIT_OFFSET = 224
 SCRATCH_OFFSET = 232
 WINDOW_POLICY_OFFSET = 240
+SCORE_REASSIGN_OFFSET = 248
 LINES = 5
 LINE_BYTES = 128
 
@@ -85,10 +87,14 @@ def bind(state, arm, library, pressure_mode=None):
         forward.fixed_q4_pressure = route
     elif pressure_mode is not None:
         if pressure_mode in FIXED_PRESSURE_VARIANTS and (shape.batch != 4 or groups != 32):
-            raise ValueError('Cold split and credit variants require BS4 with 32 Hot MIX groups')
+            raise ValueError('Cold scheduling variants require BS4 with 32 Hot MIX groups')
         cold_groups, deferred = FIXED_PRESSURE_VARIANTS.get(pressure_mode, (groups, False))
         option = np.asarray([int(deferred)], dtype='<u8').view('u1')
         forward.workspace[CREDIT_OFFSET:CREDIT_OFFSET + 8].copy_(state.torch.from_numpy(option))
+        score_reassign = pressure_mode == 'score_reassign'
+        if score_reassign:
+            option = np.asarray([1], dtype='<u8').view('u1')
+            forward.workspace[SCORE_REASSIGN_OFFSET:SCORE_REASSIGN_OFFSET + 8].copy_(state.torch.from_numpy(option))
         pressure_launch = state.rotating.library.kvip_fixed_q4_pressure_forward
         pressure_launch.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_uint32] * 2
         pressure_launch.restype = ctypes.c_uint32
@@ -101,7 +107,8 @@ def bind(state, arm, library, pressure_mode=None):
 
         forward.terminal_function = launch
         forward.pressure_profile_launcher = profile_launch
-        route.update(pressure_mode=pressure_mode, cold_score_groups=cold_groups, deferred_credit=deferred, fixed_score=True)
+        route.update(pressure_mode=pressure_mode, cold_score_groups=cold_groups, deferred_credit=deferred,
+                     fixed_score=True, score_reassign=score_reassign)
         forward.fixed_q4_pressure = route
     return route
 

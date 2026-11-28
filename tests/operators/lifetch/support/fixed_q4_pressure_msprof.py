@@ -269,6 +269,11 @@ def collect_arm(route, label, case, *, launch_case, profiler):
             or (report['total_prefetch'], report['total_final_get']) != (
                 detail['algorithm']['totals']['prefetch'], detail['algorithm']['totals']['final'])):
         raise ValueError(f'Unchecked staged capture for {label}, see {stage_report}')
+    if 'expected_cold_score_groups_by_window' in case:
+        observed = report['cold_score_groups_by_window']
+        if observed != case['expected_cold_score_groups_by_window']:
+            raise ValueError(f'Unexpected active Cold Score groups {observed} for {label}, see {stage_report}')
+        capture['cold_score_groups_by_window'] = observed
     business = route / 'lifetch_business_trace.json'
     shutil.copyfile(stage_trace, business)
     capture.update(q_policy=report['q_policy'], hot_score_groups=report['hot_score_groups'],

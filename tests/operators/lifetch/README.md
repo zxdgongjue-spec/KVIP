@@ -213,6 +213,27 @@ separate checked replay per arm and the aligned per-cell
 `staged_matrix/bs<B>/miss<M>/comparison_q1_trace.json`. Use its individual
 `lifetch_msprof_trace.json` exports to inspect the original device tasks.
 
+### BS4 next-window Score reassignment
+
+`--score-reassign` compares `fixed_q1` against `score_reassign_q1` at BS4,
+Q4, W4, 128K history and miss 10% by default. Both arms launch 32 MIX
+groups and use four independent Q workers only in W3. The candidate moves
+next-window Score off the two MIX groups whose AIVs own the previous Cold
+window's Service. Its active Cold Score groups are 32/30/30 across W1–W3.
+The rotating WQE owners and prefetch budget are the same for both arms.
+
+```bash
+runner=tests/operators/lifetch/run_fixed_q4_combo_a5.sh
+bash "$runner" --score-reassign --dry-run
+bash "$runner" --score-reassign --warmup 2 --iterations 5
+bash "$runner" --score-reassign --trace-only --warmup 1
+```
+
+The timing comparison includes KV ready, all four kernel stages and actual
+prefetch/final Get counts. Trace mode checks the prior Service owner groups
+against the following window's Score lanes, preserves both full timelines,
+and saves `staged_matrix/bs4/miss10/comparison_score_reassign_trace.json`.
+
 ### Complete staged pressure trace
 
 In the same A5 container and with the same KVAF checkout, capture just the

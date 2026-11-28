@@ -174,8 +174,26 @@ def decode(raw):
     return sorted(events, key=lambda event: (event['begin'], -event['end'], event['lane']))
 
 
+def cold_aic_score_groups(cold, windows):
+    groups = [set() for _ in range(windows - 1)]
+    for event in cold:
+        epoch = event['iteration']
+        if event['phase'] == 21 and event['lane'] >= 64 and 1 <= epoch < windows:
+            groups[epoch - 1].add(event['lane'] - 64)
+    return groups
+
+
+def verify_score_reassignment(cold, windows, cold_groups):
+    physical_groups = set(range(cold_groups))
+    for epoch, observed in enumerate(cold_aic_score_groups(cold, windows), 1):
+        previous_owners = {event['lane'] // 2 for event in cold
+                           if event['phase'] == 150 and event['iteration'] == epoch - 1} if epoch > 1 else set()
+        if (epoch > 1 and len(previous_owners) != 2) or observed != physical_groups - previous_owners:
+            raise ValueError(f'W{epoch} Score lanes disagree with previous-window Service owners')
+
+
 def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, prefetch, final_get,
-           fixed_score=True, q_policy='last'):
+           fixed_score=True, q_policy='last', score_reassign=False):
     # Required scopes cover business phases independently of optional branches.
     required = {
         20: {1, 2, 21, 22, 183, 184, 185, 191, 192},
@@ -217,6 +235,8 @@ def verify(events, *, batch, windows, service_lanes, hot_groups, cold_groups, pr
     service = Counter((event['iteration'], event['detail']) for event in cold if event['phase'] == 150)
     if service != Counter((epoch, lane) for epoch in range(windows) for lane in range(service_lanes)):
         raise ValueError('Cold Service must cover each window and lane exactly once')
+    if score_reassign:
+        verify_score_reassignment(cold, windows, cold_groups)
     for phase in ((21, 22, 180, 192, 218) if fixed_score else (21, 22, 180, 192)):
         epochs = {event['iteration'] for event in cold if event['phase'] == phase}
         if epochs != set(range(1, windows)):
@@ -348,11 +368,13 @@ def write_trace(directory, tracker, counter_mhz, state, algorithm, capture):
     verify(events, batch=shape.batch, windows=shape.rounds, service_lanes=shape.serviceLanes,
            hot_groups=combo['score_groups'], cold_groups=combo['cold_score_groups'],
            prefetch=totals['prefetch'], final_get=totals['final'],
-           fixed_score=fixed_score, q_policy=combo['q_policy'])
+           fixed_score=fixed_score, q_policy=combo['q_policy'], score_reassign=combo.get('score_reassign', False))
     trace, stages = render(events, counter_mhz, kernels)
+    cold = [event for event in events if event['kernel'] == 22]
     report = dict(correctness='PASS', execution='COMPLETED', traced_invocations=1,
                   batch=shape.batch, windows=shape.rounds, service_lanes=shape.serviceLanes,
                   hot_score_groups=combo['score_groups'], cold_score_groups=combo['cold_score_groups'],
+                  cold_score_groups_by_window=[len(groups) for groups in cold_aic_score_groups(cold, shape.rounds)],
                   q_policy=combo['q_policy'], fixed_score=fixed_score,
                   total_prefetch=totals['prefetch'], total_final_get=totals['final'],
                   msprof_capture=capture, events=len(events), stages=stages, **trace['metadata'])
