@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Add a passive prefetch probe to the same guarded ten-state diagnostic graph."""
 from pathlib import Path
+from statistics import median
 import argparse
 from collections import Counter
 import hashlib
@@ -33,7 +34,26 @@ def instrument(stage, src):
  if(initialObserver)SnapshotWindowQueue(ctx,(observer+10)%s.batch,snap+20);
  kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(snap),256);
 ''')
-    path.write_text(text)
+    flush = 'kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(observed),32);'
+    if text.count(flush) != 1:
+        raise ValueError("Missing native private CQ writeback")
+    path.write_text(text.replace(flush, flush.replace('32);','128);')))
+    # Both front ends now hold the untouched native shared drain implementation.
+    # Only the first private final batch uses the decorated Read. Prefetch keeps
+    # its original exclusive reader, and later batches keep the old fast drain.
+    shutil.copyfile(src/'private_ready.h',stage/'private_ready.h')
+    drain=stage/'staged_fetch_worker.h'
+    s=drain.read_text()
+    next_fn='__aicore__ inline void CompletePrefetch('
+    if s.count(next_fn)!=1:
+        raise ValueError("Missing original private CQ context")
+    drain.write_text(s.replace(next_fn,'#include "private_ready.h"\n'+next_fn))
+    transport=stage/'terminal_transport.h'
+    s=transport.read_text()
+    original='DrainQueue(entity, queue, post->pending, observed)'
+    if s.count(original)!=1:
+        raise ValueError("Cannot identify first real private CQ drain")
+    transport.write_text(s.replace(original,'DrainPrivateFirst(entity, queue, post->pending, observed)'))
 
 
 def decode(peeks, clocks):
@@ -104,6 +124,32 @@ def decode(peeks, clocks):
     return dict(first_final_cycle_bounds=[cut_lo,cut_hi],rows=result)
 
 
+def private_evidence(plane, clocks, mhz):
+    """Extract a lower and upper bound for first-CQE visibility. No timestamp is assigned to packet transmission."""
+    entries=[]
+    initial={a['row'] for a in clocks['team_assignments'] if a['predecessor'] is None}
+    for row in clocks['qs']:
+        r,q=row['row'],row['query']-1
+        miss,first,last,polls,clock_ticks=plane[r][q][4:9]
+        if not row['batches']:
+            if any((miss,first,last,polls,clock_ticks)):
+                raise ValueError("Empty private queue has a poll receipt")
+            continue
+        b=row['batches'][0]
+        post_begin,post_end,begin,ready=(b[k] for k in ('post_begin','post_end','drain_begin','cq_observed'))
+        if (polls!=miss+1 or not post_begin<=post_end<=begin<=ready
+                or (miss and not begin<=first<=last<=ready) or (not miss and (first or last))):
+            raise ValueError(f"R{r} Q{q+1} private CQ phase, poll count or chronology inconsistent")
+        entries.append(dict(row=r,query=q+1,initial_row=r in initial,paired_clock_read_ticks=clock_ticks,
+                            extra_cycle_reads=miss//32+3,first_batch_tokens=b['prefix_end'],batches=len(row['batches']),
+                            negative_polls=miss,post_cycles=[post_begin,post_end],first_poll_start=begin,
+                            first_negative_lower_bound=first,last_sampled_negative_lower_bound=last,
+                            first_positive_upper_bound=ready,post_to_poll_us=(begin-post_end)/mhz,
+                            post_to_visible_us=[max(0,last-post_end)/mhz,(ready-post_begin)/mhz],
+                            exposed_after_poll_visible_us=[max(0,last-begin)/mhz,(ready-begin)/mhz]))
+    return entries
+
+
 def publish(path, dest):
     payload = path.read_bytes()
     result = json.loads(payload)
@@ -116,11 +162,21 @@ def publish(path, dest):
         w012 = Counter(w["at_first_final_post"] for w in states if w["window"] < 3)
         if sum(w3.values()) != 20:
             raise ValueError("Missing W3 observations")
+        private=call['private_first_CQ']
+        negative=[q for q in private if q['negative_polls']]
+        clock_count = sum(q['extra_cycle_reads'] for q in private)
+        clock_empty_us = median(q['paired_clock_read_ticks'] for q in private)/call['clock_mhz']
+        busiest = max(q['extra_cycle_reads'] for q in private)
+        bounds=[median(q['exposed_after_poll_visible_us'][idx] for q in private) for idx in range(2)]
         print(f"G7 BS20 call={call['ordinal']+1} W3_ready/pending/unknown="
               f"{w3['READY']}/{w3['PENDING']}/{w3['UNKNOWN']} earlier_windows_ready/pending/unknown="
               f"{w012['READY']}/{w012['PENDING']}/{w012['UNKNOWN']} "
               f"last_W3_to_first_final_us={call['last_w3_to_first_final_us'][0]:.2f}.."
-              f"{call['last_w3_to_first_final_us'][1]:.2f} longest_single_observation_us={call['longest_snapshot_us']:.2f}")
+              f"{call['last_w3_to_first_final_us'][1]:.2f} longest_single_observation_us={call['longest_snapshot_us']:.2f} "
+              f"first_private_CQ_with_real_negative={len(negative)}/{len(private)} "
+              f"first_private_unready_after_poll_P50_bounds_us={bounds[0]:.2f}..{bounds[1]:.2f} "
+              f"added_private_clock_reads={clock_count} max_per_Q={busiest} "
+              f"clock_read_interval_P50_us={clock_empty_us:.4f}")
     dest=dest.resolve()
     with NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
         try:

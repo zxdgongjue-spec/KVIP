@@ -22,7 +22,7 @@ def build_probe(repo, normal_library, sdk_build, soc):
     digest = hashlib.sha256(normal_library.parent.name.encode())
     observe_windows = os.environ.get("BS20_WINDOW_CQ_PROBE") == "1"
     for file in sorted(src.iterdir()):
-        if file.is_file() and (observe_windows or file.name != "window_ready.h"):
+        if file.is_file() and (observe_windows or file.name not in ("window_ready.h","private_ready.h")):
             digest.update(file.read_bytes())
     if observe_windows:
         digest.update(Path(__file__).with_name("bs20_w3_probe.py").read_bytes())
@@ -230,10 +230,15 @@ def read_bound_probe(state, mhz, *, group=None, verbose=True, verify_index=True)
     planes = words.cpu().tolist()
     stamps, detail, observed = planes[:3]
     window_events = state.rotating.events.cpu().numpy().view("<u8").tolist()
-    report = decode(stamps, detail, mhz, window_events, observed)
+    standard = observed
     if len(planes) == 4:
-        from bs20_w3_probe import decode as decode_window_observations
-        report["window_cq_at_first_final"] = decode_window_observations(planes[3], report)
+        standard = [[row[:4] + [0]*5 + row[9:] for row in qs] for qs in observed]
+    report = decode(stamps, detail, mhz, window_events, standard)
+    if len(planes) == 4:
+        from bs20_w3_probe import decode as decode_window_observations, private_evidence
+        observation = decode_window_observations(planes[3], report)
+        observation["private_first_CQ"] = private_evidence(observed,report,mhz)
+        report["window_cq_at_first_final"] = observation
     if verify_index:
         check_ordered_index(state, state.initial.captured_layout, state.initial.captured_hot_valid)
     # The original Index journal separates initial window admissions from the final assignments.
