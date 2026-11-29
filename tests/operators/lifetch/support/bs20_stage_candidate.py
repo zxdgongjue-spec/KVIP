@@ -24,7 +24,8 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20):
     support = Path(__file__).resolve().parent
     owned = support / "bs20_stage_native"
     sources = [owned / n for n in ("kernel.cpp","bridge.cpp","CMakeLists.txt","prepare_stages.py",
-                                   "route.h","run_rows.h","fine_index.py","fine_progress.h","pair_index.h","pair_pack.h")]
+                                   "route.h","run_rows.h","fine_index.py","fine_progress.h","pair_index.h","pair_pack.h",
+                                   "retained_top.h")]
     sources += [support / "bs20_overlap_native" / n for n in ("near_row.h","ahead.h")]
     sources += [support / "terminal_two_row_native" / n for n in ("resume.h","device.h","binding_guard.h")]
     key = hashlib.sha256()

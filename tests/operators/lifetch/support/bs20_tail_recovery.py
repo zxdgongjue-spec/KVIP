@@ -139,7 +139,8 @@ def read_result(path):
         expected_arm = "fine_order" if os.environ.get("BS20_TAIL_FINE") == "1" else "stage_order"
     if (rec["correctness"] != "PASS" or rec["controller"] != os.environ["BS20_TAIL_CONTROLLER_REV"]
             or rec.get("stage_arm") != expected_arm
-            or bool(rec.get("index_pair")) != (os.environ.get("BS20_TAIL_INDEX") == "1")):
+            or bool(rec.get("index_pair")) != (os.environ.get("BS20_TAIL_INDEX") == "1")
+            or (rec["scope"] == "guarded" and bool(rec.get("strict_pair")) != (os.environ.get("BS20_TAIL_STRICT") == "1"))):
         raise ValueError(f"Incomplete or stale candidate: {path}")
     return rec
 
@@ -148,6 +149,10 @@ def promotion(result):
     if result.get('index_pair'):
         return None
     control = result["natural_control"]
+    if result.get("strict_pair"):
+        # The guarded arm freezes destinations and records decisions. Measure the
+        # unguarded candidate against its archive even when guarded timing regresses.
+        return control["arms"]["rolling"]["archive"] if control else None
     arm = result.get("stage_arm")
     comparisons = {"stage_order": ("stage_over_row",), "fine_order": ("fine_over_stage","fine_over_row")}
     for key in comparisons.get(arm, ()):

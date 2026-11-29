@@ -189,6 +189,35 @@ class StageComparison(unittest.TestCase):
         g["fine_over_stage"]["saved_mean_us"]["graph"] = -.1
         self.assertIsNone(promotion(g))
 
+    def test_strict_uses_same_states_and_measures_natural_after_guarded_regression(self):
+        for site in ("B20", "B24"):
+            for group in (4, 7):
+                seen = []
+                states = object()
+                def run(ex, torch, active, seq, cfg, directory, args, oracle, control, scope, proof, *, stage_arm):
+                    self.assertIs(active, states)
+                    seen.append(stage_arm)
+                    proof.update(record(stage_arm))
+                    return stage_arm
+
+                env = {"BS20_TAIL_SITE": site, "BS20_TAIL_FINE": "1", "BS20_TAIL_STRICT": "1"}
+                with patch.dict("os.environ", env):
+                    proof = {}
+                    measure(run, None, None, states, None, None, Path("out"), NS(group=group), None, None,
+                            "guarded", proof)
+                    expected = ["row_order","fine_order"] if (site=="B20") == (group==4) else ["fine_order","row_order"]
+                    self.assertEqual(seen, expected)
+                    self.assertTrue(proof["strict_pair"])
+                    self.assertNotIn("fine_over_stage", proof)
+                    self.assertEqual(proof["fine_over_row"]["equal_registered_final_GETs_and_private_queues"], 10)
+                    proof.update(natural_control={"arms":{"rolling":{"archive":"local"}}}, saved_us={"graph":-5,"tail":-4})
+                    self.assertEqual(promotion(proof), "local")
+                    self.assertIsNone(promotion(dict(proof, natural_control=None)))
+                    seen.clear()
+                    measure(run, None, None, states, None, None, Path("out"), NS(group=group), None, None,
+                            "natural", {})
+                    self.assertEqual(seen, ["fine_order"])
+
     def test_natural_promotion_checks_both_effects(self):
         g=dict(stage_arm="stage_order",natural_control={"arms":{"rolling":{"archive":"paired"}}},
                saved_us={"graph":2,"tail":1},stage_over_row={"saved_mean_us":{"graph":4,"tail":3}})

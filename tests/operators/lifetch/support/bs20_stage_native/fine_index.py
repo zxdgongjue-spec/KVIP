@@ -59,7 +59,13 @@ def two_worker_support(base, index_function):
                       "RowState& saved,FineProgress& progress)")
     idx = change_once(idx, "QueryTraceOffset(b,q)", "QueryTraceOffset(b,physicalQ)")
     idx = change_once(idx, "first=total*q/4,last=total*(q+1)/4", "first=total*q/2,last=total*(q+1)/2")
-    idx = change_once(idx, "if(total>kSmallIndexChanges)", "if(total>kSmallIndexChanges/2)")
+    # Two workers split at most 2 * total moves. Even with no shared source
+    # and destination, each worker saves at most total rows in its private UB.
+    idx = change_once(idx, "if(total>kSmallIndexChanges)", """
+  constexpr uint32_t localCapacity =
+      (kParallelIndexWords - 128U - 2U * kParallelSet) / (4U + kIndexRowWords);
+  static_assert(localCapacity >= kSmallIndexChanges / 2, "paired Index UB capacity");
+  if(total>localCapacity)""")
     if idx.count("VF_CALL<UpdateIndex>") != 2 or idx.count("VF_CALL<ApplyParallelIndex<") != 2:
         raise ValueError("Native Index update/alias planner unexpectedly changed")
     idx = idx.replace("VF_CALL<UpdateIndex>", "VF_CALL<UpdateOnTwoWorkers>")

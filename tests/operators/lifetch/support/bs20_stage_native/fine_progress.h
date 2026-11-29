@@ -8,12 +8,11 @@ struct FineProgress {
     __gm__ uint64_t* clock[2]{};
     uint32_t refillMask{};
 
-    __aicore__ inline void Attach(__gm__ terminal_runtime::Binding* r, uint32_t row,
+    __aicore__ inline void Prepare(__gm__ terminal_runtime::Binding* r, uint32_t row,
                                   uint32_t q, const RowState& state, uint32_t i) {
         auto a = reinterpret_cast<__gm__ pipeline_ab::Args*>(r->pipeline);
         auto ctx = reinterpret_cast<__gm__ rotating::Context*>(a->context);
         port[i] = joint_tail::Bind(r, ctx, row, q);
-        auto& p = port[i];
         auto& s = saved[i];
         joint_tail::Begin(s, row, q);
         s.owner = ctx->rowOwners ? reinterpret_cast<__gm__ uint32_t*>(ctx->rowOwners)[row] : row;
@@ -25,6 +24,11 @@ struct FineProgress {
         if (r->reserved[8]) {
             clock[i] = reinterpret_cast<__gm__ uint64_t*>(r->times) + terminal_runtime::QueryTraceOffset(row, q);
         }
+    }
+
+    __aicore__ inline void Confirm(const RowState& state, uint32_t i) {
+        auto& s = saved[i];
+        auto& p = port[i];
         const uint32_t batches = state.own ? state.batches.count : 0;
         const uint64_t pushed = state.own ? state.batches.ends[0] : 0;
         const bool consistent = state.safe && p.Depth() >= 2 && !p.queue->poisoned &&

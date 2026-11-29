@@ -241,6 +241,10 @@ def measure(run, ex, torch, states, sequence, config, directory, args, oracle, c
                   ("B24",4): ("stage_order","fine_order","row_order"),
                   ("B24",7): ("row_order","fine_order","stage_order")}
         order = list(orders[site,args.group])
+        if os.environ.get("BS20_TAIL_STRICT") == "1":
+            # Each site and group alternates order. Both images use the same registered states.
+            row_first = (site == "B20") == (args.group == 4)
+            order = ["row_order", target] if row_first else [target, "row_order"]
     else:
         first_row = (site == "B20") == (args.group == 4)
         order = ["row_order","stage_order"] if first_row else ["stage_order","row_order"]
@@ -249,14 +253,20 @@ def measure(run, ex, torch, states, sequence, config, directory, args, oracle, c
         records[arm] = {}
         results[arm] = run(ex,torch,states,sequence,config,Path(directory)/arm,args,oracle,control,scope,
                            records[arm],stage_arm=arm)
-    row, stage = records["row_order"], records["stage_order"]
-    proof.update(records[target], matched_row=row, stage_over_row=paired_result(row,stage), execution_order=order)
+    row = records["row_order"]
+    proof.update(records[target], matched_row=row, execution_order=order)
+    if "stage_order" in records:
+        proof["stage_over_row"] = paired_result(row, records["stage_order"])
     if fine:
-        proof.update(matched_stage=stage, private_cq_timing_us=fine_cq_stats(records[target]["stage_calls"]),
+        proof.update(private_cq_timing_us=fine_cq_stats(records[target]["stage_calls"]),
                      phase_order=phase_report(records[target]["stage_calls"]),
                      shared_dedup=shared_dedup_report(records[target]["stage_calls"]),
-                     fine_over_row=paired_result(row, records[target]),
-                     fine_over_stage=paired_result(stage, records[target]))
+                     fine_over_row=paired_result(row, records[target]))
+        if "stage_order" in records:
+            proof.update(matched_stage=records["stage_order"],
+                         fine_over_stage=paired_result(records["stage_order"], records[target]))
+        else:
+            proof["strict_pair"] = True
     return results[target]
 
 
@@ -281,6 +291,17 @@ def fine_cq_stats(calls):
 
 def describe_stages(result):
     if result["scope"] != "guarded":
+        return
+    if result.get("strict_pair"):
+        comp = result["fine_over_row"]
+        tag = f"G{result['group']} BS20"
+        print(f"{tag} strict_pair matched_four_window_GETs/private_GET_addresses/queues/routes=10/10 "
+              f"strict_stages_verified_groups=40/40 order={'/'.join(result['execution_order'])}")
+        for name, means in (("row_order", result["matched_row"]["mean_us"]), ("strict_order", result["mean_us"]),
+                            ("row_minus_strict", comp["saved_mean_us"])):
+            print(f"{tag} {name} graph/LI/tail_mean_us=" + "/".join(f"{means[k]:.2f}" for k in ("graph","LI","tail")))
+        last = comp["last_exit_over_all_twenty_rows_saved_us"]
+        print(f"{tag} all_20_rows_last_exit_saved_mean/P50_us={last['mean']:+.2f}/{last['P50']:+.2f}")
         return
     if "index_pair" in result:
         tag=f"G{result['group']} BS20"

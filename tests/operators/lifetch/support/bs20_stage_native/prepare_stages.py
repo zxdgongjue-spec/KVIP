@@ -18,9 +18,52 @@ def slice_(text, start, stop):
     return text.split(start, 1)[1].split(stop, 1)[0]
 
 
+def retained_vector(base, out):
+    indexer = base.parent / "indexer"
+    vector = (indexer / "indexer_vector.h").read_text()
+    methods = (indexer / "incremental_methods.h").read_text()
+    native = "__aicore__ inline void LoadPublishedLargeIds(uint32_t query) {"
+    loader = replace(native + slice_(methods, native, "}\n#endif\n\n// Included in QLIVector.") + "}",
+                     native, "__aicore__ inline void LoadPairWinners(uint32_t query, LocalTensor<uint32_t> dst) {")
+    loader = replace(loader, "DataCopy(indicesOutLocal_, ids, 2048);", "DataCopy(dst, ids, 2048);")
+    anchor = "    __aicore__ inline LocalTensor<uint32_t> TerminalIds()"
+    # Only the separately built terminal includes this overlay. No cube writes to its AIV.
+    bank = """    __aicore__ inline LocalTensor<uint32_t> PairInputBank() {
+        static_assert(sizeof(typename QLIT::qkType) == sizeof(uint32_t), "paired tail cube buffer");
+        return resMm1UB_.template ReinterpretCast<uint32_t>();
+    }
+"""
+    (out / "indexer_vector.h").write_text(replace(vector, anchor, bank + loader + "\n" + anchor))
+
+
+def retained_pack(pack_function, setup, captured):
+    signature = """template<bool LargeBatch=true>
+__aicore__ inline void PackBounded(GM_ADDR binding, uint32_t b, uint32_t q, RowState& saved,
+        uint32_t count, LocalTensor<uint32_t> fullWinners, LocalTensor<uint32_t> postIds,
+        LocalTensor<uint32_t> postWork, LocalTensor<uint32_t> postScratch){
+"""
+    anchor = " auto mapping="
+    if pack_function.count(anchor) != 1:
+        raise ValueError("Missing native slot mapping")
+    body = anchor + pack_function.split(anchor)[1]
+    capacity = " uint32_t candidates="
+    body = replace(body, capacity + slice_(body, capacity, " auto tailBounds="), " const uint32_t candidates=count;\n")
+    # The caller already compacted the two private lists and proved every raw miss fits.
+    retry = " for(uint32_t capacityPass="
+    body = replace(body, retry + slice_(body, retry, " // Consume the original"), "")
+    body = replace(body, "bool capacityCounted=false;", "const bool capacityCounted=true;")
+    body = replace(body, "capacityCounted,capacityPass==0,headers", "capacityCounted,false,headers")
+    body = replace(body, " if(!postControl.GetValue(14))break;\n }", "")
+    body = body.replace("op.TerminalIds()", "fullWinners")
+    release = " // The descriptor writes must become visible before this Q destroys its pipe."
+    body = replace(body, release + "\n PipeBarrier<PIPE_ALL>();op.FreeEventID();pipe.Destroy();", "")
+    return signature + setup + captured + body
+
+
 def prepare(base, out, batch=20):
     if batch not in (20, 24, 28, 32):
         raise ValueError("Unsupported fixed Q4 batch")
+    retained_vector(base, out)
     row = (base/'row_kernel.h').read_text()
     pack = (base/'parallel_post.h').read_text()
     pack = replace(pack,'uint64_t head=asc_ldcg(&queue->sq_producer_index);',
@@ -70,7 +113,7 @@ def prepare(base, out, batch=20):
 namespace bs20_stages {
 struct RowState {
  uint32_t generation{},priorJournalCount{},priorSlots{},scan{},topError{},packError{},indexError{};
- uint32_t total{},first{},n{},own{};
+ uint32_t total{},first{},n{},own{},candidateCount{};
  uint64_t head{};
  rotating::TerminalBatches batches{};
  bool safe{},staged{};
@@ -157,19 +200,9 @@ struct RowState {
                 '(GM_ADDR binding,uint32_t b,uint32_t q,RowState& saved){\n')
     generated=prefix+phase('Top')+setup+top_context+top_setup+top_compute+top_commit
     pack_function=phase('Pack')+setup+captured+top_setup.replace('if(profile)ts[1]=GetSystemCycle();','')+pack_restore+pack_list+save
+    fallback_pack=replace(pack_function, 'if(profile)ts[3]=GetSystemCycle();', '')
     generated+='#if KVIP_STAGE_ORDER != 2\n'+pack_function+'#else\n'
-    # On the bounded common path the paired VF preclaims and compacts each
-    # row before its original slot assignment. Large capacity retries keep the
-    # native, unmodified four-Q protocol and the original pre-filtered lists.
-    fine_pack=replace(pack_function,'RowState& saved){','RowState& saved,bool precompacted){')
-    fine_pack=replace(fine_pack,'if(count)DataCopy(op.TerminalCompact(),misses,','''if(precompacted){
-  count=LoadScheduleWord(flags+(12+q)*32+19);
-  misses.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->locations)+query*2048);
- }
- if(count)DataCopy(op.TerminalCompact(),misses,''')
-    fine_pack=replace(fine_pack,'bool capacityCounted=false;','bool capacityCounted=precompacted;')
-    fine_pack=replace(fine_pack,'if(profile)ts[3]=GetSystemCycle();','if(precompacted)candidates=count;')
-    generated+=fine_pack+'#endif\n'
+    generated+=fallback_pack + retained_pack(pack_function, setup, captured) + '#endif\n'
     generated+='__aicore__ inline void Post(__gm__ terminal_runtime::Binding* r,uint32_t b,uint32_t q,RowState& saved){\n'+post
     original_index=phase('Index')+setup+captured+' const auto total=saved.total;auto queue=reinterpret_cast<__gm__ KvafBatchGetQueueState*>(args->queue_state);\n'+scratch+index+'''
  saved.indexError=indexError;saved.first=first;saved.n=n;
