@@ -189,13 +189,14 @@ def attach_probe(state, repo, library=None):
     return bind_probe_image(state, lib, "kvip_test_terminal_clocks")
 
 
-def bind_probe_image(state, lib, symbol):
+def bind_probe_image(state, lib, symbol, *, planes=3):
     import torch
     launch = state.large_window_launch
     tail = ctypes.cast(getattr(lib, symbol), ctypes.c_void_p)
     hot = ctypes.cast(state.rotating.library.aclrtlaunch_v9_li_large_hot, ctypes.c_void_p)
     fwd, terminal = state.forward, state.forward.terminal
-    words = torch.zeros((3, state.batch, 4, 32), dtype=torch.int64, device=state.device)
+    require(planes in (3, 4), "Unknown diagnostic mailbox size")
+    words = torch.zeros((planes, state.batch, 4, 32), dtype=torch.int64, device=state.device)
     pointer = torch.tensor(list(struct.pack("<Q", words.data_ptr())), dtype=torch.uint8, device=state.device)
     saved = fwd.terminal_function
     old_pointer = terminal.workspace[32:40].clone()

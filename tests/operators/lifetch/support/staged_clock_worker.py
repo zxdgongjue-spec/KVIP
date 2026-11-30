@@ -99,7 +99,7 @@ def decode_call(stamps, extra, observed, window_events, traffic, schedule, mhz):
                 last_finishing=dict(row=r, query=q, team=routes[r][0], exit_us=us(latest), ties=ties))
 
 
-def measure(ex, proofs, oracle, torch, states, inputs, timed):
+def measure(ex, proofs, oracle, torch, states, inputs, timed, *, visibility=False):
     from types import SimpleNamespace
     from bs20_stage_candidate import build, read_schedule
     from bs20_tail_graph import replay
@@ -110,11 +110,16 @@ def measure(ex, proofs, oracle, torch, states, inputs, timed):
 
     first = states[0]
     _, normal, sdk, soc, _ = first.large_window_build_args
-    lib, fingerprint = build(timed, normal, sdk, soc, "fine_order", first.batch, clocks=True)
+    if visibility and first.batch != 32:
+        raise ValueError("First-wave visibility is defined for the G7 BS32 staged graph")
+    options = {"clocks": True}
+    if visibility:
+        options["visibility"] = True
+    lib, fingerprint = build(timed, normal, sdk, soc, "fine_order", first.batch, **options)
     frozen = FrozenPackedRound(states, inputs, oracle, True)
 
     def bind(state, repo, shared):
-        return bind_probe_image(state, lib, "kvip_bs20_tail")
+        return bind_probe_image(state, lib, "kvip_bs20_tail", planes=4 if visibility else 3)
 
     def reset(state):
         frozen.reset(state)
@@ -133,9 +138,14 @@ def measure(ex, proofs, oracle, torch, states, inputs, timed):
         frozen.validate(state, inputs, n)
         traffic = frozen.traffic[-1]
         schedule = read_schedule(state, "fine_order")
-        stamps, extra, observed = words.cpu().tolist()
+        planes = words.cpu().tolist()
+        require(len(planes) == (4 if visibility else 3), "Unexpected staged clock planes")
+        stamps, extra, observed = planes[:3]
         events = state.rotating.events.cpu().numpy().view("<u8").tolist()
         call = decode_call(stamps, extra, observed, events, traffic, schedule, mhz)
+        if visibility:
+            from first_wave_visibility_report import add_snapshots
+            add_snapshots(call, planes[3], stamps, extra, observed, mhz)
         call["work"] = work_digests(device_journal(state, inputs, state.pages, traffic))
         calls.append(call)
     proofs.update(diagnostic_protocol="one_diagnostic_graph_ten_independent_states", clock_mhz=mhz, calls=calls,
@@ -143,4 +153,7 @@ def measure(ex, proofs, oracle, torch, states, inputs, timed):
                   clock_tail_build_fingerprint=fingerprint, clock_tail_binary_sha256=sha256(lib._name),
                   tail_profile="fine_order_with_per_prefix_clocks", exact_ID_sets=frozen.exact,
                   checked_queries=40*first.batch, checked_rows=10*first.batch)
+    if visibility:
+        from first_wave_visibility_report import SCHEMA
+        proofs.update(first_wave_visibility_schema=SCHEMA, tail_profile="fine_order_with_first_wave_visibility")
     return dict(correctness="PASS", failures=[])

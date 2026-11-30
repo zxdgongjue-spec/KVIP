@@ -32,6 +32,59 @@ def prior_pair(out):
     return max(eligible, key=lambda r: (field(r, "boot_id") == field(out, "boot_id"), r.stat().st_mtime_ns))
 
 
+def staged_reference(out, batch):
+    site, card = field(out, "site"), field(out, "physical_npu")
+    candidates = sorted(out.parent.glob(f"large-q4-staged-clocks-{site}-NPU{card}-*"),
+                        key=lambda path: path.stat().st_mtime_ns, reverse=True)
+    for root in candidates:
+        cell = root / f"g7/bs{batch}/block1/fused"
+        # The container's machine-id can change on the same running host.
+        boot = field(out, "boot_id")
+        same_boot = bool(boot and field(root, "boot_id") == boot and field(root, "host") == field(out, "host"))
+        if (root != out and field(root, "site") == site and field(root, "physical_npu") == card
+                and (same_card(root, out) or same_boot)
+                and (cell / "placement_verified").is_file() and (cell / "staged_clocks.json").is_file()):
+            return root
+    return None
+
+
+def compare_visibility_reference(out, current_data):
+    """Find the same card's earlier unmodified diagnostic and compare the actual work."""
+    root = staged_reference(out, 32)
+    if root is None:
+        return dict(available=False, reason="missing_same_card_staged_graph")
+    old, old_placement = read_cell(root, 32)
+    new_placement = placement(out / "g7/bs32/block1/fused/thp.json")
+    keys = ("group", "batch", "donor_rows", "sequence_sha256", "host", "physical_npu",
+            "hardware", "cann", "kvaf_get_kernel_sha256", "token_bytes", "calls", "protocol")
+    changed = [k for k in keys if old["identity"][k] != current_data["identity"][k]]
+    if changed or old_placement != new_placement:
+        return dict(available=False, reason="different_input_runtime_or_placement", fields=changed,
+                    old_placement=old_placement, new_placement=new_placement, root=str(root))
+
+    def ordered_work(call):
+        return tuple(call["work"][key]["ordered_GET"] for key in ("windows", "tail_by_q"))
+
+    def counts_and_route(call):
+        return {r["row"]: (r["team"], r["role"], r["windows"],
+                           [q["final_tokens"] for q in r["queries"]]) for r in call["rows"]}
+
+    def first_wave_gap(call):
+        batches = [q["batches"][0] for r in call["rows"] for q in r["queries"] if q["batches"]]
+        return min(b["cq_seen_us"] for b in batches) - max(b["first_poll_us"] for b in batches)
+
+    a, b = old["calls"], current_data["calls"]
+    before, now = list(map(ordered_work, a)), list(map(ordered_work, b))
+    return dict(available=True, root=str(root),
+                counts_and_route=sum(counts_and_route(x) == counts_and_route(y) for x, y in zip(a, b, strict=True)),
+                same_ordinal=sum(x == y for x, y in zip(before, now, strict=True)),
+                rematched=sum((Counter(before) & Counter(now)).values()),
+                same_LI_fingerprint=old["li_build_fingerprint"] == current_data["li_build_fingerprint"],
+                same_LI_binary=old["li_binary_sha256"] == current_data["li_binary_sha256"],
+                previous_first_wave_gap_us=list(map(first_wave_gap, a)),
+                current_first_wave_gap_us=list(map(first_wave_gap, b)))
+
+
 def read_cell(out, batch):
     cell = out / f"g7/bs{batch}/block1/fused"
     if not (cell / "placement_verified").is_file():
@@ -177,13 +230,22 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("command", choices=("placement", "report"))
     p.add_argument("root", type=Path)
+    p.add_argument("--batch", type=int, choices=BATCHES, default=20)
     args = p.parse_args()
     root = args.root.resolve()
     if args.command == "report":
         write_bundle(root)
     else:
-        prior = prior_pair(root)
-        if prior:
-            receipt = prior / "fine_order/g7/bs20/block1/fused/thp.json"
+        # A finished staged run on the selected card is the closest placement reference.
+        archived = staged_reference(root, args.batch)
+        if archived:
+            receipt = archived / f"g7/bs{args.batch}/block1/fused/thp.json"
             placement(receipt)
             print(receipt)
+        else:
+            prior = prior_pair(root)
+            if prior:
+                receipt = prior / f"fine_order/g7/bs{args.batch}/block1/fused/thp.json"
+                if receipt.is_file():
+                    placement(receipt)
+                    print(receipt)

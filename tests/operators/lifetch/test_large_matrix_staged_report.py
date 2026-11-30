@@ -79,11 +79,16 @@ def test_digest_join_compares_complete_calls_and_input():
     assert not report.compare_work(d, historical)["available"]
 
 
-def test_three_device_graphs_and_no_resubmission_on_resume(tmp_path):
+@pytest.mark.parametrize(("study", "batches"), [
+    ("staged-clocks", (20, 24, 32)), ("first-wave-visibility", (32,)),
+])
+def test_device_graph_count_and_no_resubmission_on_resume(tmp_path, study, batches):
     shell = r"""
 set -euo pipefail
 out=$1 workers=$2 matrix_archive="$1/no_archive.json" peer_physical_npu=5 PYTHON=dispatch
-batches=(20 24 32)
+PEER_MATRIX_STUDY=$3
+shift 3
+batches=("$@")
 exec 3>/dev/null
 matrix_prepare_group() { trace=G7; prepared_bank=original; }
 matrix_local_placement() { true; }
@@ -93,7 +98,8 @@ dispatch() {
         large_matrix_staged_report.py-placement) true ;;
         large_batch_placement.py-get) [[ -s $4 ]]; echo "3 HCA" ;;
         large_batch_placement.py-compare) cmp "$4" "$5" ;;
-        large_matrix_staged_report.py-report) echo summary >>"$out/events" ;;
+        large_matrix_staged_report.py-report) echo staged-clocks >>"$out/events" ;;
+        first_wave_visibility_report.py-"$out") echo first-wave-visibility >>"$out/events" ;;
         *) return 99 ;;
     esac
 }
@@ -108,8 +114,8 @@ source "$workers/large_matrix_staged_clocks.sh"
 run_large_matrix_staged_clocks
 run_large_matrix_staged_clocks
 """
-    subprocess.run(["bash","-c",shell,"test",str(tmp_path),str(SUPPORT)],check=True)
-    assert (tmp_path/"events").read_text().splitlines() == ["20 fused","24 fused","32 fused","summary","summary"]
+    subprocess.run(["bash", "-c", shell, "test", str(tmp_path), str(SUPPORT), study, *map(str, batches)],check=True)
+    assert (tmp_path/"events").read_text().splitlines() == [*(f"{b} fused" for b in batches), study, study]
 
 
 

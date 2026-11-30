@@ -2,7 +2,8 @@
 # One diagnostic graph per batch with the fixed two-row schedule and natural GETs.
 run_large_matrix_staged_clocks() {
     local group=7 batch trace prepared_bank pair cell receipt placement backup
-    local first="$out/g7/bs20/block1/fused"
+    local first_batch=${batches[0]}
+    local first="$out/g7/bs$first_batch/block1/fused"
     matrix_prepare_group "$group"
     for batch in "${batches[@]}"; do
         pair="$out/g7/bs$batch/block1"
@@ -11,13 +12,13 @@ run_large_matrix_staged_clocks() {
             echo "REUSED G7 BS$batch staged_clocks" >&3
             continue
         fi
-        if [[ $batch != 20 ]]; then
+        if [[ $batch != "$first_batch" ]]; then
             receipt="$first/thp.json"
         elif [[ -d $matrix_archive ]]; then
-            receipt="$matrix_archive/g7/bs20/block1/fused/thp.json"
+            receipt="$matrix_archive/g7/bs$batch/block1/fused/thp.json"
         else
-            receipt=$("$PYTHON" -B "$workers/large_matrix_staged_report.py" placement "$out")
-            if [[ -z $receipt ]]; then receipt=$(matrix_local_placement 7 20 1); fi
+            receipt=$("$PYTHON" -B "$workers/large_matrix_staged_report.py" placement "$out" --batch "$batch")
+            if [[ -z $receipt ]]; then receipt=$(matrix_local_placement 7 "$batch" 1); fi
         fi
         if [[ -n $receipt ]]; then
             placement=$("$PYTHON" -B "$workers/large_batch_placement.py" get "$receipt")
@@ -42,5 +43,9 @@ run_large_matrix_staged_clocks() {
         fi
         touch "$cell/placement_verified"
     done
-    "$PYTHON" -B "$workers/large_matrix_staged_report.py" report "$out" >&3
+    if [[ ${PEER_MATRIX_STUDY:-} == first-wave-visibility ]]; then
+        "$PYTHON" -B "$workers/first_wave_visibility_report.py" "$out" >&3
+    else
+        "$PYTHON" -B "$workers/large_matrix_staged_report.py" report "$out" >&3
+    fi
 }

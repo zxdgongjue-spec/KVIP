@@ -16,7 +16,7 @@ BATCHES = (20, 24, 28, 32)
 ARMS = {"row_order": 0, "stage_order": 1, "fine_order": 2}
 
 
-def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, clocks=False):
+def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, clocks=False, visibility=False):
     from kvip.runtime.build import build_failure, kvaf_build_paths
 
     cann, headers = kvaf_build_paths(sdk_build)
@@ -33,6 +33,10 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
             raise ValueError("Staged clock build expects the natural BS20/24/32 fine-order tail")
         sources += [owned / "clock_overlay.py", owned / "stage_clock.cmake",
                     support / "terminal_batch_clock_native" / "device-clock.patch"]
+    if visibility:
+        if not clocks:
+            raise ValueError("First-wave visibility requires the staged clock ABI")
+        sources += [owned / "visibility_overlay.py", owned / "visibility.h"]
     key = hashlib.sha256()
     for item in (str(normal), str(cann), str(headers), str(soc), arm, str(batch), str(int(flow))):
         key.update(item.encode() + b"\0")
@@ -55,6 +59,11 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
                 if clocks:
                     with (stage / "CMakeLists.txt").open("a") as cmake:
                         cmake.write('\ninclude("${CMAKE_CURRENT_SOURCE_DIR}/stage_clock.cmake")\n')
+                        if visibility:
+                            cmake.write('execute_process(COMMAND ${Python3_EXECUTABLE} '
+                                        '"${CMAKE_CURRENT_SOURCE_DIR}/visibility_overlay.py" '
+                                        '"${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}" '
+                                        'COMMAND_ERROR_IS_FATAL ANY)\n')
                 for cmd in (
                     ["cmake", "-S", ".", "-B", "build", f"-DOP={op}", f"-DSOC_VERSION={soc}",
                      f"-DASCEND_CANN_PACKAGE_PATH={cann}", f"-DKVAF_INCLUDE={headers}",

@@ -20,12 +20,12 @@ case "$mode" in
     b20) site=B20; card=${4-7} ;;
     b20-npu0) [[ $# == 3 ]] || exit 2; site=B20; card=0 ;;
     b24) site=B24; card=${4-3} ;;
-    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION b20|b24 PHYSICAL_CARD [tail-pair|staged-clocks]" >&2; exit 2 ;;
+    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION b20|b24 PHYSICAL_CARD [tail-pair|staged-clocks|first-wave-visibility]" >&2; exit 2 ;;
 esac
 [[ $card =~ ^[0-7]$ ]] || { echo "Select one physical NPU, 0 through 7: $card" >&2; exit 2; }
 unset PEER_MATRIX_TAIL PEER_MATRIX_STUDY
 if (( $# == 5 )); then
-    [[ $5 == tail-pair || $5 == staged-clocks ]] || { echo "Unknown matrix study: $5" >&2; exit 2; }
+    [[ $5 == tail-pair || $5 == staged-clocks || $5 == first-wave-visibility ]] || { echo "Unknown matrix study: $5" >&2; exit 2; }
     export PEER_MATRIX_STUDY="$5"
 fi
 archive=
@@ -56,6 +56,15 @@ fi
 export PEER_MATRIX_SITE="$site" PEER_G2_WORK="$work" PEER_LOCAL_ONLY=1 PEER_PHYSICAL_NPU="$card" ASCEND_RT_VISIBLE_DEVICES="$card"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 export PEER_REPLAY_PYTHON=${PEER_REPLAY_PYTHON:-$work/peer-baseline/python-da318bdb/bin/python}
+# A repeated invocation can export a verified receipt without acquiring the device again.
+if [[ ${PEER_MATRIX_STUDY:-} == first-wave-visibility ]]; then
+    previous="$work/peer-baseline/large-q4-first-wave-visibility-$site-NPU$card-$rev-$(</proc/sys/kernel/random/boot_id)"
+    if [[ -f $previous/g7/bs32/block1/fused/placement_verified && -s $previous/g7/bs32/block1/fused/staged_clocks.json ]]; then
+        report_python=$PEER_REPLAY_PYTHON
+        [[ -x $report_python ]] || report_python=/usr/local/python3.12.13/bin/python3
+        exec "$report_python" -B "$run/tests/operators/lifetch/support/first_wave_visibility_report.py" "$previous"
+    fi
+fi
 export FIXED_Q4_BATCHES='32 28 24 20' FIXED_Q4_GROUPS='7 2 10 4 17'
 unset PEER_TIMED_SOURCE KVAF_CPU_UB_DEVICE PEER_LARGE_COLD_WINDOWS PEER_FOUR_WINDOW_RANKS PEER_FOUR_WINDOW_CARRY PEER_PACKED_RESUME PEER_BS32_LI
 unset PEER_FOUR_RANK_AUDIT PEER_FOUR_RANK_FOLLOWUP PEER_RANK_DIAG_SOURCE PEER_LOCAL_WINDOW_CLOCKS
