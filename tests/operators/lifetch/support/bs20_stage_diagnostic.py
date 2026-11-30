@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Read official GET receipts before an optional untimed replay of the same graph."""
 import copy
+from contextlib import contextmanager
+from unittest.mock import patch
+
 import numpy as np
 
 
@@ -25,20 +28,33 @@ def missing_stage_clocks(state, schedule, arm):
     return any(np.any(ts[rows,:,slot] == 0) for slot in slots)
 
 
+@contextmanager
 def collect_at_validation_end(torch, states, frozen, arm, index_workers, read_schedule, proof):
-    """Install a callback after the last official validation, while its leased graph is alive."""
+    """Observe this arm's capture and collect clocks after the ten official validations."""
     from bs20_stage_compare import guarded_calls
-    lease = states[0].lease
-    if len(states)!=10 or any(s.lease is not lease for s in states):
+    if len(states) != 10:
         raise ValueError("Expected ten states sharing one capture lease")
-    retained_before = len(lease.graphs)
+    lease = states[0].lease
+    if any(s.lease is not lease for s in states):
+        raise ValueError("Expected ten states sharing one capture lease")
+    graph = None
+    original_retain = getattr(lease, "retain_graph", None)
     official_validate = frozen.validate
+
+    def on_capture(captured):
+        nonlocal graph
+        if graph is not None:
+            raise ValueError("Strict pair captured multiple graphs for one timed arm")
+        if original_retain is not None:
+            original_retain(captured)
+        graph = captured
+
     def validate(state, inputs, ordinal):
         official_validate(state, inputs, ordinal)
         if ordinal != len(states)-1:
             return
-        if len(lease.graphs)!=retained_before+1:
-            raise ValueError("Unable to identify the graph retained for this timed arm")
+        if graph is None:
+            raise ValueError("Strict pair received no captured graph for this timed arm")
         schedules = [read_schedule(s,arm) for s in states]
         proof["scheduling"] = schedules
         detail = frozen
@@ -46,7 +62,6 @@ def collect_at_validation_end(torch, states, frozen, arm, index_workers, read_sc
                                              for s,sched in zip(states,schedules,strict=True))
         if separate:
             expected = signatures(states, frozen, schedules)
-            graph = lease.graphs[-1]
             stream = torch.npu.current_stream(states[0].device)
             detail = copy.copy(frozen)
             del detail.validate  # The second ledger uses the original class validator.
@@ -80,7 +95,10 @@ def collect_at_validation_end(torch, states, frozen, arm, index_workers, read_sc
         if index_workers:
             for s in states:
                 s._bs20_index_probe[0] = index_workers
-    frozen.validate = validate
+    # The archived capture code passes its actual graph to the optional lease hook.
+    # Scope both callbacks to this measurement so consecutive arms cannot share a graph.
+    with patch.object(lease, "retain_graph", on_capture, create=True), patch.object(frozen, "validate", validate):
+        yield
 
 
 def index_envelope(words, rows, timestamps, frequency, workers):

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Time the candidate tail on one ten-call graph against the local archived schedule."""
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -86,9 +87,10 @@ def measure_candidate(ex, torch, states, sequence, config, directory, args, orac
     else:
         symbol, fingerprint = attach(states, args.timed)
     frozen = FrozenPackedRound(states, sequence.inputs, oracle, True, roster_dir=args.output)
+    diagnostics = nullcontext()
     if stage_arm and scope == "guarded":
         from bs20_stage_diagnostic import collect_at_validation_end
-        collect_at_validation_end(torch, states, frozen, stage_arm, index_workers, read_schedule, proof)
+        diagnostics = collect_at_validation_end(torch, states, frozen, stage_arm, index_workers, read_schedule, proof)
     cold = control["measured_cold_symbol"]
 
     def profile(*pargs, **kwargs):
@@ -96,7 +98,8 @@ def measure_candidate(ex, torch, states, sequence, config, directory, args, orac
         proof.update(result["packed"])
         return result
 
-    measured = ex.measure_replay_batch(torch, states, sequence, config, directory, fused=True, profile=profile, frozen=frozen)
+    with diagnostics:
+        measured = ex.measure_replay_batch(torch, states, sequence, config, directory, fused=True, profile=profile, frozen=frozen)
     if measured["correctness"] != "PASS" or measured["failures"] or len(frozen.roster_checks) != 10:
         raise ValueError(f"Candidate measured states failed: {measured['failures']}")
     if proof["graph_protocol"] != control["graph_protocol"]:

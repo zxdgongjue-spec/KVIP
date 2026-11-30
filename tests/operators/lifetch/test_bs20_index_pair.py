@@ -86,7 +86,7 @@ def test_reuses_exact_official_graph(monkeypatch,workers,missing,extra):
     import bs20_stage_diagnostic as d
     count=[]
     graph=NS(replay=lambda:count.append("replay"))
-    lease=NS(graphs=[])
+    lease=NS()
     stream=NS(synchronize=lambda:None)
     torch=NS(npu=NS(current_stream=lambda device:stream))
     frozen=Ledger()
@@ -98,9 +98,36 @@ def test_reuses_exact_official_graph(monkeypatch,workers,missing,extra):
     monkeypatch.setattr(d,"missing_stage_clocks",lambda *args:missing)
     monkeypatch.setattr(d,"signatures",lambda s,f,sched:(f.traffic,sched))
     with patch("bs20_stage_compare.guarded_calls",lambda s,t,r,sch,arm,**kwargs:list(r)):
-        collect_at_validation_end(torch,states,frozen,"fine_order",workers,lambda *_:{},proof)
-        lease.graphs.append(graph)
-        for i,s in enumerate(states):frozen.validate(s,None,i)
+        with collect_at_validation_end(torch,states,frozen,"fine_order",workers,lambda *_:{},proof):
+            lease.retain_graph(graph)
+            for i,s in enumerate(states):frozen.validate(s,None,i)
+    assert not hasattr(lease, "retain_graph")
+    assert "validate" not in vars(frozen)
     assert len(count)==extra and frozen.traffic==list(range(10)) and proof["stage_calls"]==list(range(10))
     assert proof["stage_evidence"]["additional_untimed_submissions"]==extra
     if workers:assert all(s._bs20_index_probe[0]==workers for s in states)
+
+
+def test_capture_hook_restored_on_error_between_arms():
+    class RetainingLease:
+        def __init__(self):
+            self.retained = []
+
+        def retain_graph(self, graph):
+            self.retained.append(graph)
+
+    lease = RetainingLease()
+    frozen = Ledger()
+    states = [NS(lease=lease) for _ in range(10)]
+    graph = object()
+    with pytest.raises(ValueError, match="multiple graphs"):
+        with collect_at_validation_end(None, states, frozen, "row_order", None, None, {}):
+            lease.retain_graph(graph)
+            lease.retain_graph(object())
+    assert lease.retained == [graph]
+    assert "retain_graph" not in vars(lease) and "validate" not in vars(frozen)
+    with pytest.raises(ValueError, match="no captured graph"):
+        with collect_at_validation_end(None, states, frozen, "row_order", None, None, {}):
+            for ordinal, state in enumerate(states):
+                frozen.validate(state, None, ordinal)
+    assert "retain_graph" not in vars(lease) and "validate" not in vars(frozen)
