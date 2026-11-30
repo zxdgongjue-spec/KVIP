@@ -1,6 +1,7 @@
 #include "context.h"
 #include "../op_kernel/pipeline_types.h"
 #include <cstdint>
+#include <cstring>
 
 extern "C" uint32_t aclrtlaunch_v9_b16_score_clip_kernel(uint32_t,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_b16_local_topk_kernel(uint32_t,void*,void*);
@@ -33,14 +34,13 @@ extern "C" uint32_t kvip_nextgen_finalize_and_resolve(
     uint32_t prefetch_limit, uint32_t upstream_validated) {
     if (!bindings || !update || !workspace || !stream || !shape || upstream_validated != 1) return 100000;
     // Local/Global TopK do not yet publish device-side completion status.
-    // Until V4-B2 adds that protocol, require a synchronized host validation.
-    // Deliberately narrow V4-B1 admission; expand only after exact end-to-end
-    // TopK, payload, CQ and ownership checks on the target device.
-    if (shape->batch != 16 || shape->history != 131072 ||
-        shape->resident != 16384 || shape->indexHeads != 32 ||
-        shape->aicCount != 32 || shape->liCores != 32 ||
-        shape->splitQ != 1 || shape->finalWorkers != 4 ||
-        shape->rounds == 0 || shape->serviceLanes == 0 ||
+    // Require externally synchronized and validated upstream results.
+    // C2.1 accepts the NextGen H_cap range; the legacy PrepareShape/LI gate
+    // remains unchanged. The caller must prepare this exact shape through
+    // kvip_nextgen_prepare_shape before launching any staged device work.
+    auto prepared=*shape;
+    if (rotating::PrepareNextgenShape(&prepared) != 0 ||
+        std::memcmp(&prepared,shape,sizeof(prepared)) != 0 ||
         (workers != 1 && workers != 2 && workers != 4) ||
         prefetch_limit != 0 ||
         shape->batch * pipeline_ab::kResolveCores + 4 * workers >
