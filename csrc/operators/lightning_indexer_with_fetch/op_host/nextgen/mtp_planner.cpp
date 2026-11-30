@@ -96,6 +96,12 @@ MFeatures mf(const Plan&p,const Geometry&g,bool clip){
         f.merge_rows+=int(g.v[2*id]!=0)+int(g.v[2*id+1]!=0);
     return f;
 }
+// Cost is the same objective used by select_plan() for final admission.
+// Select the cheapest candidate inside the 105% load envelope; minimizing
+// task count first can select a worse critical-path plan and cause a false
+// fallback to Count (F19: Target=252 costs more than Target=240).
+double cost(const MFeatures&f,const Geometry&g,int label,int mode);
+
 Plan effective(const Geometry&g){
     std::array<int,C> order{};
     for(int i=0;i<C;i++)order[i]=i;
@@ -115,9 +121,17 @@ Plan effective(const Geometry&g){
     }
     if(!n)return base_plan(g.l);
     int sel=-1;
+    std::tuple<double,uint32_t,uint32_t,uint32_t,int> bestKey{};
     for(int i=0;i<n;i++)if(100*fs[i].max_tiles<=105*best){
-        auto key=[&](int j){return std::make_tuple(fs[j].n,fs[j].candidates,fs[j].max_tiles,targets[j]);};
-        if(sel<0||key(i)<key(sel))sel=i;
+        // Keep the existing 105% load-quality envelope, but rank candidates
+        // by the production admission objective rather than task count.
+        // Remaining fields make exact-cost ties deterministic.
+        auto key=std::make_tuple(
+            cost(fs[i],g,Effective,1),
+            fs[i].n,fs[i].candidates,fs[i].max_tiles,targets[i]);
+        if(sel<0||key<bestKey){
+            sel=i;bestKey=key;
+        }
     }
     return plans[sel];
 }

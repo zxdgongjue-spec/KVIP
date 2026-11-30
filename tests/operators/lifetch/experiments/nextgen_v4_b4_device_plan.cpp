@@ -10,6 +10,7 @@
 #include "mtp_planner.h"
 #include "device_plan.h"
 #include <cstring>
+#include <cmath>
 #include "runtime_shape.h"
 
 namespace {
@@ -154,8 +155,21 @@ void run(const char* name,const Lengths& logical,const Queries& qs,bool supporte
     const auto a=clipped_work(out[0],v), b=clipped_work(out[1],v);
     if(std::strncmp(name,"F18_",4)==0 || std::strncmp(name,"F19_",4)==0){
         require(shape_rc==0 && h==131072,"B1-compatible shape geometry");
-        std::printf("B1_H128K_DYNAMIC_PROBE %s label=%u count_max=%u auto_max=%u selected_split=%d\n",
-            name,out[1].label,a.max_tiles,b.max_tiles,int(out[1].merge && b.max_tiles<a.max_tiles));
+        require(out[1].label==7 && out[1].mode==1 && out[1].merge,
+                "B1 dynamic planner selected");
+        require(b.max_tiles<a.max_tiles,"B1 dynamic load reduction");
+        if(std::strncmp(name,"F18_",4)==0){
+            require(b.max_tiles==128,"F18 target-128 regression");
+        }else{
+            require(out[1].features[0]==61 && out[1].features[2]==240 &&
+                    out[1].features[6]==9,"F19 minimum-cost eligible target");
+            require(std::abs(out[1].base-240.55052499140845)<0.002 &&
+                    std::abs(out[1].predicted-211.80880829240084)<0.002,
+                    "F19 planner cost regression");
+        }
+        std::printf("B1_H128K_DYNAMIC_PROBE %s label=%u mode=%u N=%u max_tiles=%u max_trunks=%u count_max=%u auto_max=%u selected_split=1 predicted=%.3f base=%.3f\n",
+            name,out[1].label,out[1].mode,out[1].features[0],out[1].features[2],
+            out[1].features[6],a.max_tiles,b.max_tiles,out[1].predicted,out[1].base);
     }
     std::printf("FIXED_H_CASE_PASS %s H=%u shape_rc=%u count_clipped_max=%u auto_clipped_max=%u count_model=%.3f auto_model=%.3f\n",
         name,h,shape_rc,a.max_tiles,b.max_tiles,out[0].predicted,out[1].predicted);
