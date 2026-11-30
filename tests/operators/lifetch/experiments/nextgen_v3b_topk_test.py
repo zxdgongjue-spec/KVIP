@@ -96,16 +96,13 @@ def row_table(flat,ks):
     assert sorted(ri)==list(range(2*len(flat)))
     return ro,ri
 
-def stage_device_plan(api,torch,dev,stream,label,plan,h,ks,vis,async_chain=False):
-    """Pack the selected MTP plan once, H2D it, and return the device image."""
+def prepare_device_plan(api,torch,dev,label,plan,h,ks,vis):
+    """Pack and validate a pinned host DevicePlan; do not enqueue H2D yet."""
     assert api is not None, "DevicePlan staging requires the unified C2 bridge"
     pack=api.kvip_nextgen_pack_device_plan
     pack.argtypes=[ct.POINTER(U),ct.POINTER(U),ct.c_uint32,ct.c_uint32,
                    ct.c_void_p,ct.c_uint32,ct.POINTER(U)]
     pack.restype=ct.c_int32
-    stage=api.kvip_nextgen_stage_device_plan
-    stage.argtypes=[ct.c_void_p,ct.c_void_p,ct.c_uint32,ct.c_void_p]
-    stage.restype=ct.c_uint32
 
     host=torch.empty((6688,),dtype=torch.uint8,pin_memory=True)
     host.fill_(0)
@@ -149,17 +146,24 @@ def stage_device_plan(api,torch,dev,stream,label,plan,h,ks,vis,async_chain=False
     host_view=host.numpy()
     struct.pack_into("<I",host_view,16,1)
     raw=host_view.tobytes()
-
     device_plan=torch.empty((6688,),dtype=torch.uint8,device=dev)
+    digest=hashlib.sha256(raw).hexdigest()
+    return device_plan,host,raw,digest,pack_once_us
+
+def enqueue_device_plan(api,host,device_plan,stream,label,n,pack_once_us,
+                        raw,digest,async_chain=False):
+    """Enqueue H2D after all other device bindings have been prepared."""
+    stage=api.kvip_nextgen_stage_device_plan
+    stage.argtypes=[ct.c_void_p,ct.c_void_p,ct.c_uint32,ct.c_void_p]
+    stage.restype=ct.c_uint32
     h2d_start=time.perf_counter_ns()
     rc=stage(ct.c_void_p(host.data_ptr()),ct.c_void_p(device_plan.data_ptr()),
              6688,ct.c_void_p(stream.npu_stream))
     assert rc==0,("kvip_nextgen_stage_device_plan",label,rc)
     h2d_elapsed_us=(time.perf_counter_ns()-h2d_start)/1000
-    digest=hashlib.sha256(raw).hexdigest()
     if async_chain:
-        # Do not synchronize here. The caller must enqueue reset + all three
-        # kernels on this same stream, then synchronize once and verify.
+        # No Host synchronize here. The caller queues reset + Score/Local/Global
+        # on this same stream and retains the pinned host image until final sync.
         print("V3B_DEVICE_PLAN_H2D_ENQUEUED",label,json.dumps({
             "tasks":n,"bytes":6688,"pack_once_us":pack_once_us,
             "h2d_submit_us":h2d_elapsed_us,"sha256":digest
@@ -172,7 +176,7 @@ def stage_device_plan(api,torch,dev,stream,label,plan,h,ks,vis,async_chain=False
             "tasks":n,"bytes":6688,"pack_once_us":pack_once_us,
             "h2d_submit_sync_once_us":h2d_elapsed_us,"sha256":digest
         }),flush=True)
-    return device_plan,host,raw,digest,pack_once_us,h2d_elapsed_us
+    return h2d_elapsed_us
 
 def host_oracle():
     # Short, empty, tie, adversarial forbidden suffix, nonaligned boundary.
@@ -314,10 +318,9 @@ def device_run(a,h,ks,aq,vis,plans):
             plan_dev=None;host_plan=None;plan_raw=None;plan_sha256=None;ctrl=None
             plan_pack_once_us=None;plan_h2d_elapsed_us=None
             if a.device_plan:
-                (plan_dev,host_plan,plan_raw,plan_sha256,plan_pack_once_us,
-                 plan_h2d_elapsed_us)=stage_device_plan(
-                    api,torch,dev,stream,label,plan,h,ks,vis,
-                    async_chain=a.async_chain)
+                (plan_dev,host_plan,plan_raw,plan_sha256,
+                 plan_pack_once_us)=prepare_device_plan(
+                    api,torch,dev,label,plan,h,ks,vis)
                 base=plan_dev.data_ptr()
                 offsets_ptr=base+96
                 tasks_ptr=base+256
@@ -370,10 +373,17 @@ def device_run(a,h,ks,aq,vis,plans):
             st=dict(out=out,status=status,ctrl=ctrl,plan_dev=plan_dev,
                     plan_raw=plan_raw,plan_sha256=plan_sha256,
                     plan_pack_once_us=plan_pack_once_us,
-                    plan_h2d_elapsed_us=plan_h2d_elapsed_us,
+                    plan_h2d_elapsed_us=None,
                     cs=cs,ci=ci,final=final,flat=flat,
                     completion=(score_completion,local_completion,global_completion),
                     binds=(binding,lb,gb),keep=keep)
+            # All device tensors and pointer bindings now exist. Enqueue DevicePlan
+            # H2D only after these allocations/copies, then keep the same stream
+            # for reset + Score/Local/Global in async-chain mode.
+            if a.device_plan:
+                st["plan_h2d_elapsed_us"]=enqueue_device_plan(
+                    api,host_plan,plan_dev,stream,label,n,plan_pack_once_us,
+                    plan_raw,plan_sha256,async_chain=a.async_chain)
             states[label]=st
             reset(st)
             print("V3B_SCORE_BEGIN",a.case,label,flush=True)
