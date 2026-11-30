@@ -398,9 +398,10 @@ def device_run(a,h,ks,aq,vis,plans):
                 verify_topk(st,label)
                 copied=plan_dev.cpu().numpy().tobytes()
                 assert copied==plan_raw,(label,"H2D DevicePlan image mismatch after same-stream chain")
+                assert st["plan_h2d_elapsed_us"] is not None
                 print("V3B_DEVICE_PLAN_H2D_PASS",label,json.dumps({
                     "tasks":n,"bytes":6688,"pack_once_us":plan_pack_once_us,
-                    "h2d_submit_us":plan_h2d_elapsed_us,
+                    "h2d_submit_us":st["plan_h2d_elapsed_us"],
                     "verified_after_score_local_global":True,
                     "sha256":plan_sha256
                 }),flush=True)
