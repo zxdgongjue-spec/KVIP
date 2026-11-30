@@ -388,7 +388,7 @@ def device_run(a,h,ks,aq,vis,plans):
             reset(st)
             print("V3B_SCORE_BEGIN",a.case,label,flush=True)
             if a.async_chain:
-                # H2D was enqueued by stage_device_plan() on this same stream.
+                # H2D was enqueued by enqueue_device_plan() on this same stream.
                 # reset(), Score, Local and Global are now queued behind it.
                 # The pinned host_plan remains in st["keep"] until final sync.
                 launch(st,stream,(0,1,2))
