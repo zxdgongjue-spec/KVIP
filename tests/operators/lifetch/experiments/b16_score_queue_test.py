@@ -134,15 +134,21 @@ def run_case(a,name):
         tasks=torch.tensor(flat,dtype=torch.int32,device=device)
         ctrl=torch.tensor([MAGIC,1,h,len(flat),1],dtype=torch.int32,device=device)
         status=torch.zeros((64,16),dtype=torch.int32,device=device)
-        ptrs=[x.data_ptr() for x in inputs]+[out.data_ptr()+GUARD,offs.data_ptr(),tasks.data_ptr(),ctrl.data_ptr(),status.data_ptr()]
+        visible=torch.tensor(np.repeat(np.asarray(ks,dtype=np.int32),Q),dtype=torch.int32,device=device)
+        completion=torch.zeros((64,16),dtype=torch.int32,device=device)
+        ptrs=[x.data_ptr() for x in inputs]+[out.data_ptr()+GUARD,offs.data_ptr(),tasks.data_ptr(),ctrl.data_ptr(),status.data_ptr(),visible.data_ptr(),completion.data_ptr()]
+        assert len(ptrs)==16
         binding=torch.tensor(ptrs,dtype=torch.uint64,device=device)
-        states[label]=dict(out=out,offs=offs,tasks=tasks,ctrl=ctrl,status=status,binding=binding,queues=queues)
+        states[label]=dict(out=out,offs=offs,tasks=tasks,ctrl=ctrl,status=status,
+                           visible=visible,completion=completion,binding=binding,queues=queues)
     def launch(st,s):
         rc=fn(ctypes.c_void_p(st["binding"].data_ptr()),ctypes.c_void_p(s.npu_stream))
         if rc: raise RuntimeError("launch rc="+str(rc))
     def prepare(st):
         st["out"].fill_(0xA5)
         st["status"].zero_()
+        st["completion"].zero_()
+        st["completion"][:,0]=1
     def verify(st,trace):
         raw=st["out"].cpu().numpy()
         assert np.all(raw[:GUARD]==0xA5) and np.all(raw[-GUARD:]==0xA5),"guard overwrite"
@@ -152,6 +158,10 @@ def run_case(a,name):
             pos=np.unravel_index(int(bad[0]),got.shape)
             raise AssertionError(f"Score mismatch count={bad.size} at {pos}: actual={int(got[pos]):#x}, expected={int(expected[pos]):#x}")
         assert bool(torch.all(inputs[8]==-1).item()),"dummy TopK modified"
+        completion=st["completion"].cpu().numpy()
+        assert np.all(completion[:,0]==1) and np.all(completion[:,1]==1),completion[:,:2]
+        assert np.all(completion[:,2]==1) and np.all(completion[:,5]==0),completion[:,2:6]
+        assert np.all(completion[:,6:]==0),"completion reserved fields changed"
         if trace:
             stat=st["status"].cpu().numpy()
             for i,q in enumerate(st["queues"]):
