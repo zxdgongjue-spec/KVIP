@@ -101,7 +101,13 @@ def measure_candidate(ex, torch, states, sequence, config, directory, args, orac
     elif stage_arm and scope == "guarded":
         from bs20_stage_diagnostic import collect_at_validation_end
         diagnostics = collect_at_validation_end(torch, states, frozen, stage_arm, index_workers, read_schedule, proof)
-    cold = control["measured_cold_symbol"]
+    if control is None:
+        if scope != "natural" or flow is None:
+            raise ValueError("An archive-free arm must be natural and use the live flow pair")
+        from bs20_roster import ROLLING_SYMBOL
+        cold = ROLLING_SYMBOL
+    else:
+        cold = control["measured_cold_symbol"]
 
     def profile(*pargs, **kwargs):
         result = profile_fixed_graph_batch(*pargs, **kwargs, batch=20, expected_li23=cold, expected_tail=symbol)
@@ -112,7 +118,7 @@ def measure_candidate(ex, torch, states, sequence, config, directory, args, orac
         measured = ex.measure_replay_batch(torch, states, sequence, config, directory, fused=True, profile=profile, frozen=frozen)
     if measured["correctness"] != "PASS" or measured["failures"] or len(frozen.roster_checks) != 10:
         raise ValueError(f"Candidate measured states failed: {measured['failures']}")
-    if proof["graph_protocol"] != control["graph_protocol"]:
+    if control is not None and proof["graph_protocol"] != control["graph_protocol"]:
         raise ValueError("Archived and candidate graph protocols differ")
 
     if scope == "guarded":
@@ -137,14 +143,17 @@ def measure_candidate(ex, torch, states, sequence, config, directory, args, orac
             scheduling_receipt(state.forward.terminal.row_schedule.cpu().numpy(), traffic["row_query_final"])
             for state, traffic in zip(states, frozen.traffic, strict=True)
         ]
-    old = control["mean_us"]
     proof.update(scope=scope, group=args.group, symbol=symbol, tail_build_fingerprint=fingerprint,
-                 li_build_fingerprint=control["cold_build_fingerprint"], checked_queries=800, checked_rows=200,
-                 private_CQ_checked_queries=800, exact_score_ID_sets=frozen.exact, control_mean_us=old,
-                 control_P50_us=control["p50_us"],
-                 saved_us={k:old[k]-proof["mean_us"][k] for k in ("graph","LI","tail")},
-                 traffic={k:mean(c[k] for c in frozen.traffic) for k in ("prefetch","final")},
-                 archived_traffic={k:mean(c[k] for c in control["traffic"]) for k in ("prefetch","final")})
+                 li_build_fingerprint=states[0].large_window_launch.source_fingerprint, checked_queries=800, checked_rows=200,
+                 private_CQ_checked_queries=800, exact_score_ID_sets=frozen.exact,
+                 traffic={k:mean(c[k] for c in frozen.traffic) for k in ("prefetch","final")})
+    if control is None:
+        proof["natural_work_receipts"] = frozen.roster_checks
+    else:
+        old = control["mean_us"]
+        proof.update(control_mean_us=old, control_P50_us=control["p50_us"],
+                     saved_us={k:old[k]-proof["mean_us"][k] for k in ("graph","LI","tail")},
+                     archived_traffic={k:mean(c[k] for c in control["traffic"]) for k in ("prefetch","final")})
     return measured
 
 
@@ -196,6 +205,8 @@ def describe(result):
         print(f"G{group} {scope} flow_off_minus_on graph/LI/tail_saved_us=" +
               "/".join(f"{result['flow_saved_us'][k]:+.2f}" for k in ("graph", "LI", "tail")) +
               f" same_work_calls={result['flow_same_work_calls']}/10 gate_receipts={counts}")
+        if result.get("control_root") is None and "control_mean_us" not in result:
+            return
     elif result.get("stage_arm"):
         from bs20_stage_compare import describe_stages
         describe_stages(result)

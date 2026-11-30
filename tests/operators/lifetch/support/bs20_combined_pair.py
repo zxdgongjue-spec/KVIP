@@ -66,6 +66,9 @@ def measure(run, ex, torch, states, sequence, config, directory, args, oracle, c
     proof.update(on, combined_pair=True, flow_diagnostics=diagnostics, flow_order=list(arms),
                  flow_same_work_calls=same_work,
                  flow_saved_us={k: off["mean_us"][k] - on["mean_us"][k] for k in keys})
+    if "natural_work_receipts" in off:
+        proof.pop("natural_work_receipts")
+        proof["natural_work_by_arm"] = {label: record["natural_work_receipts"] for label, record in arms.items()}
     for label, record in arms.items():
         proof["flow_" + label] = {k: record[k] for k in ("mean_us", "p50_us", "graph_protocol", "traffic")}
     return results["on"]

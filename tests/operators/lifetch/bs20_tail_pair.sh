@@ -17,7 +17,8 @@ case "${2:-clocks}:$#" in
         ;;
     *) echo "Usage: bash $0 B20|B24 [recovery|stages|fine|index|strict|combined]" >&2; exit 2 ;;
 esac
-unset BS20_TAIL_RECOVERY_SCOPE
+export BS20_TAIL_LIVE=0
+unset BS20_TAIL_RECOVERY_SCOPE BS20_TAIL_PORTABLE_JOURNAL BS20_LIVE_GUARD_SOURCE BS20_LIVE_GUARD
 case ${1:-} in
     B20)
         site=B20; card=7; fixed=VSzDkz; rolling=CBsBCo; natural=Na9NlR
@@ -29,6 +30,13 @@ case ${1:-} in
         ;;
     *) echo "Usage: bash $0 B20|B24" >&2; exit 2 ;;
 esac
+
+if [[ ${BS20_TAIL_TARGET_CARD:-$card} != "$card" ]]; then
+    [[ $site == B20 && $BS20_TAIL_COMBINED == 1 && $BS20_TAIL_TARGET_CARD == 0 ]] || {
+        echo "Unsupported BS20 physical NPU for this site and mode" >&2; exit 2;
+    }
+    card=$BS20_TAIL_TARGET_CARD
+fi
 
 here=$(cd "$(dirname "$0")" && pwd -P)
 controller=$(cd "$here/../../.." && pwd -P)
@@ -61,17 +69,35 @@ check_archive() {
 fixed_root="$area/fixed-q4-four-ranks-one-block.$fixed"
 rolling_root="$area/fixed-q4-four-ranks-one-block.$rolling"
 natural_root="$area/fixed-q4-four-ranks-one-block.$natural"
-for suffix in fixed rolling natural; do
-    case $suffix in
-        fixed) archive=$fixed_root; arm=fixed ;;
-        rolling) archive=$rolling_root; arm=rolling ;;
-        natural) archive=$natural_root; arm=fixed ;;
-    esac
-    check_archive "$archive" "$arm" || {
-        printf 'ARCHIVE_MISSING_OR_MISMATCH site=%s physical_NPU=%s kind=%s path=%s\n' "$site" "$card" "$suffix" "$archive" >&2
-        exit 1
-    }
-done
+if [[ $site == B20 && $card == 0 ]]; then
+    # A prior BS20 comparison links both guarded arms and the journal's natural source.
+    # The selector reads host/card evidence before any timing archive is eligible.
+    reader_py=${PEER_REPLAY_PYTHON:-$area/python-da318bdb/bin/python}
+    roots=$("$reader_py" -B "$here/support/bs20_card_archives.py" "$area" "$card" "$archive_native")
+    if [[ -n $roots ]]; then
+        mapfile -t found <<<"$roots"
+        (( ${#found[@]} == 3 )) || exit 1
+        fixed_root=${found[0]}; rolling_root=${found[1]}; natural_root=${found[2]}
+    else
+        export BS20_TAIL_LIVE=1 BS20_LIVE_GUARD=1
+        export BS20_TAIL_PORTABLE_JOURNAL="$natural_root" BS20_LIVE_GUARD_SOURCE="$natural_root"
+        fixed_root=; rolling_root=; natural_root=
+        echo "LOCAL_PAIR site=$site physical_NPU=$card historical_guarded_pair=unavailable"
+    fi
+fi
+if [[ $BS20_TAIL_LIVE == 0 ]]; then
+    for suffix in fixed rolling natural; do
+        case $suffix in
+            fixed) archive=$fixed_root; arm=fixed ;;
+            rolling) archive=$rolling_root; arm=rolling ;;
+            natural) archive=$natural_root; arm=fixed ;;
+        esac
+        check_archive "$archive" "$arm" || {
+            printf 'ARCHIVE_MISSING_OR_MISMATCH site=%s physical_NPU=%s kind=%s path=%s\n' "$site" "$card" "$suffix" "$archive" >&2
+            exit 1
+        }
+    done
+fi
 
 if [[ -r /usr/local/Ascend/ascend-toolkit/set_env.sh ]]; then
     source /usr/local/Ascend/ascend-toolkit/set_env.sh
@@ -102,6 +128,11 @@ if [[ $BS20_TAIL_RECOVERY == 1 ]]; then
     export BS20_TAIL_EXPERIMENT=$label
     pair_root="$area/bs20-tail-packed-$label-$site-$controller_rev"
     export BS20_TAIL_CONTROLLER_REV="$controller_rev" BS20_TAIL_SITE="$site" PEER_BS20_TAIL_MODE=both
+fi
+if [[ $site == B20 && $card == 0 ]]; then
+    pair_root="$area/bs20-tail-packed-$label-$site-NPU$card-$controller_rev"
+    # If archives arrive later, keep live and archive-backed resumable cells separate.
+    if [[ $BS20_TAIL_LIVE == 1 ]]; then pair_root="$pair_root-live"; fi
 fi
 source "$here/support/bs20_tail_pair_loop.sh"
 if [[ $BS20_TAIL_RECOVERY == 0 && ! -L $pair_root ]] &&

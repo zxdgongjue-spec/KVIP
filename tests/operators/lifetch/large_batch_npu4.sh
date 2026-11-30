@@ -81,12 +81,18 @@ fi
 peer_physical_npu=4
 paired_arm=${BS20_ROSTER_ARM:-}${BS32_STREAM_ARM:-}
 tail_pair=${BS20_TAIL_PAIR_ROOT:-}
+live_pair=${BS20_TAIL_LIVE:-0}
+if [[ $live_pair != 0 ]]; then
+    [[ $live_pair == 1 && -n $tail_pair && ${BS20_TAIL_COMBINED:-} == 1 &&
+       ${BS20_TAIL_SITE:-} == B20 && ${PEER_PHYSICAL_NPU:-} == 0 ]] ||
+        { echo 'The live BS20 combined comparison requires B20 physical NPU0' >&2; exit 2; }
+fi
 if [[ -n $tail_pair ]]; then
     expected_tail_groups='4 7'
     if [[ ${BS20_TAIL_COMBINED:-0} == 1 ]]; then expected_tail_groups='4 7 10 17 2'; fi
     [[ $standalone == 1 && ${batches[*]} == 20 && ${groups[*]} == "$expected_tail_groups" && -z $paired_arm &&
-       -d ${BS20_TAIL_PAIR_FIXED_ROOT:-} && -d ${BS20_TAIL_PAIR_ROLLING_ROOT:-} &&
-       -d ${BS20_TAIL_PAIR_NATURAL_ROOT:-} ]] || { echo 'Invalid BS20 tail-pair configuration' >&2; exit 2; }
+       ( $live_pair == 1 || ( -d ${BS20_TAIL_PAIR_FIXED_ROOT:-} && -d ${BS20_TAIL_PAIR_ROLLING_ROOT:-} &&
+       -d ${BS20_TAIL_PAIR_NATURAL_ROOT:-} ) ) ]] || { echo 'Invalid BS20 tail-pair configuration' >&2; exit 2; }
     paired_arm=bs20-tail-pair
 fi
 score_donor_phase=${BS20_SCORE_DONOR_PHASE:-0}
@@ -256,6 +262,17 @@ if (( packed_candidate )); then
 else
     flock -n 9 || { echo "A large-batch replay is already running on NPU$peer_physical_npu"; exit 1; }
 fi
+if [[ $live_pair == 1 && -f $out/live_identity_ready ]]; then
+    [[ $(<"$out/native.txt") == "$native" && $(<"$out/physical_npu.txt") == "$peer_physical_npu" &&
+       $(<"$out/host.txt") == "$(uname -n)" && $(<"$out/controller.txt") == "$BS20_TAIL_CONTROLLER_REV" &&
+       $(<"$out/kvaf_tree.txt") == "$sdk_tree" && $(<"$out/kvaf.txt") == "$sdk_rev" ]] ||
+        { echo "Live run identity mismatch: $out" >&2; exit 1; }
+    if [[ -s /etc/machine-id && -s $out/machine_id.txt ]]; then
+        cmp -s /etc/machine-id "$out/machine_id.txt"
+    else
+        cmp -s /proc/sys/kernel/random/boot_id "$out/boot_id.txt"
+    fi || { echo "Live run host mismatch: $out" >&2; exit 1; }
+fi
 host_tools="$out/host-tools"
 mkdir -p "$host_tools"
 if [[ -n $paired_arm ]]; then
@@ -286,32 +303,56 @@ else
     peer_prepare_node "$root" "$baseline" "$clean" "$work" "$out"
 fi
 if (( !resuming )); then uname -n > "$out/host.txt"; fi
-if [[ ! -e "$sdk" ]]; then
-    if ! git -C "$clean" cat-file -e "$sdk_rev^{commit}" 2>/dev/null; then
-        git -C "$clean" fetch -q --no-tags https://gitcode.com/CacheOS/KVAF.git refs/heads/main
+sdk_source_tree() (
+    set -e
+    local tree_root=$1 index objects
+    index=$(mktemp -d "$out/sdk-index.XXXXXX")
+    trap 'rm -rf -- "$index"' EXIT
+    objects=$(cd "$tree_root" && cd "$(git rev-parse --git-common-dir)/objects" && pwd -P)
+    mkdir "$index/objects"
+    export GIT_INDEX_FILE="$index/index" GIT_OBJECT_DIRECTORY="$index/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects"
+    git -C "$tree_root" read-tree HEAD &&
+        git -C "$tree_root" add -u &&
+        git -C "$tree_root" add access_operator/algorithms/get/direct/urma_aiv/include/kvaf_batch_get_device.h &&
+        git -C "$tree_root" write-tree
+)
+existing_view=
+if [[ -n $tail_pair && ${BS20_TAIL_SITE:-} == B20 && $peer_physical_npu == 0 ]]; then
+    if [[ $(git -C "$sdk" rev-parse HEAD 2>/dev/null) == "$sdk_rev" ]] &&
+       actual=$(sdk_source_tree "$sdk") && [[ $actual == "$sdk_tree" ]] &&
+       existing_view=$("$PYTHON" -B "$controller_root/tests/operators/lifetch/support/bs20_reuse_sdk.py" \
+           "$sdk" "$out" "${BS20_TAIL_PAIR_NATURAL_ROOT:-${BS20_TAIL_PORTABLE_JOURNAL:-}}"); then
+        echo "REUSING_KVAF SDK=$sdk NPU0_kernel_cache=$existing_view/build-npu/lifetch" >&3
+        sdk=$existing_view
+    else
+        # Compile in a private checkout if the NPU7 SDK is missing or incompatible.
+        existing_view=
+        sdk="$sdk-bs20-$BS20_TAIL_SITE-npu$peer_physical_npu"
+        echo "BUILDING_KVAF SDK=$sdk" >&3
     fi
-    git -C "$clean" worktree add -q --detach "$sdk" "$sdk_rev"
 fi
-"$PYTHON" -B "$root/scripts/build.py" --prepare-only --transport urma --kvaf-root "$sdk"
-index=$(mktemp -d "$out/sdk-index.XXXXXX")
-sdk_git=(env "GIT_INDEX_FILE=$index/index" git -C "$sdk")
-"${sdk_git[@]}" read-tree HEAD
-"${sdk_git[@]}" add -u
-"${sdk_git[@]}" add access_operator/algorithms/get/direct/urma_aiv/include/kvaf_batch_get_device.h
-actual=$("${sdk_git[@]}" write-tree)
-[[ $actual == "$sdk_tree" && $(git -C "$sdk" rev-parse HEAD) == "$sdk_rev" ]] || { echo "Unexpected KVAF source tree $actual"; exit 1; }
-rm -rf -- "$index"
-cache="$clean/build-cpu/CMakeCache.txt"
-headers=$(sed -n 's/^KVAF_URMA_ROOT:[^=]*=//p' "$cache")
-lib=$(sed -n 's/^KVAF_URMA_LIBRARY:[^=]*=//p' "$cache")
-if [[ -f "$headers/include/urma_api.h" ]]; then export KVAF_UMDK_ROOT="$headers"; fi
-if [[ -f "$lib" ]]; then export KVAF_URMA_LIBRARY="$lib"; fi
-export PATH="${PYTHON%/*}:$PATH"
-for target in cpu npu; do
-    options=(--jobs "${KVAF_BUILD_JOBS:-2}")
-    if [[ $target == npu ]]; then options+=(--without-aicpu); fi
-    bash "$sdk/build.sh" "$target" "${options[@]}"
-done
+if [[ -z $existing_view ]]; then
+    if [[ ! -e "$sdk" ]]; then
+        if ! git -C "$clean" cat-file -e "$sdk_rev^{commit}" 2>/dev/null; then
+            git -C "$clean" fetch -q --no-tags https://gitcode.com/CacheOS/KVAF.git refs/heads/main
+        fi
+        git -C "$clean" worktree add -q --detach "$sdk" "$sdk_rev"
+    fi
+    "$PYTHON" -B "$root/scripts/build.py" --prepare-only --transport urma --kvaf-root "$sdk"
+    actual=$(sdk_source_tree "$sdk")
+    [[ $actual == "$sdk_tree" && $(git -C "$sdk" rev-parse HEAD) == "$sdk_rev" ]] || { echo "Unexpected KVAF source tree $actual"; exit 1; }
+    cache="$clean/build-cpu/CMakeCache.txt"
+    headers=$(sed -n 's/^KVAF_URMA_ROOT:[^=]*=//p' "$cache")
+    lib=$(sed -n 's/^KVAF_URMA_LIBRARY:[^=]*=//p' "$cache")
+    if [[ -f "$headers/include/urma_api.h" ]]; then export KVAF_UMDK_ROOT="$headers"; fi
+    if [[ -f "$lib" ]]; then export KVAF_URMA_LIBRARY="$lib"; fi
+    export PATH="${PYTHON%/*}:$PATH"
+    for target in cpu npu; do
+        options=(--jobs "${KVAF_BUILD_JOBS:-2}")
+        if [[ $target == npu ]]; then options+=(--without-aicpu); fi
+        bash "$sdk/build.sh" "$target" "${options[@]}"
+    done
+fi
 flock -u 8
 exec 8>&-
 if (( !standalone )) || [[ $audit_mode == serial ]]; then
@@ -342,7 +383,11 @@ if (( !resuming )); then
     printf '%s\n' "$actual" > "$out/kvaf_tree.txt"
     printf '%s\n' "$sdk_rev" > "$out/kvaf.txt"
 fi
-if [[ -n $tail_pair && ${BS20_TAIL_RECOVERY:-0} == 1 ]]; then
+if [[ $live_pair == 1 ]]; then
+    printf '%s\n' "$BS20_TAIL_CONTROLLER_REV" > "$out/controller.txt"
+    touch "$out/live_identity_ready"
+    echo "CONFIG physical_NPU=$peer_physical_npu BS20 groups=${groups[*]} calls_per_graph=10 protocol=live_same_card archived_controls=0" >&3
+elif [[ -n $tail_pair && ${BS20_TAIL_RECOVERY:-0} == 1 ]]; then
     echo "CONFIG physical_NPU=$peer_physical_npu BS20 groups=${groups[*]} calls_per_graph=10 official_submissions_per_arm=1 warmup_graphs=4 archived_controls=1" >&3
 elif [[ -n $tail_pair ]]; then
     echo "CONFIG physical_NPU=$peer_physical_npu BS20 groups=4,7 timed_calls=0 diagnostic_graphs_per_arm=1 calls_per_graph=10 diagnostic_warmup_graphs=4 baseline_runs=0" >&3
@@ -499,10 +544,16 @@ run_arm() (
     "$PYTHON" -B "$helpers/support/peer_thp.py" --unified-sdk --pid "$server" --log "$dir/cpu.log" --output "$dir/thp.json" --timeout 7200 9>&- &
     monitor=$!
     if [[ -n $tail_pair ]]; then
-        local tool="$controller_root/tests/operators/lifetch/support/bs20_tail_clock_worker.py"
-        (cd "$dir" && timeout --kill-after=30s 7200s "$PYTHON" -B "$tool" "$root" \
-            "$BS20_TAIL_PAIR_ARCHIVE" "$BS20_TAIL_PAIR_NATURAL_ROOT" "$group" "$trace" \
-            "$sdk" "127.0.0.1:$port" "$prepared_bank" "$dir") >"$dir/worker.log" 2>&1 || {
+        local tool
+        local -a pair_args=("$root")
+        if [[ $live_pair == 1 ]]; then
+            tool="$controller_root/tests/operators/lifetch/support/bs20_live_combined.py"
+        else
+            tool="$controller_root/tests/operators/lifetch/support/bs20_tail_clock_worker.py"
+            pair_args+=("$BS20_TAIL_PAIR_ARCHIVE" "$BS20_TAIL_PAIR_NATURAL_ROOT")
+        fi
+        pair_args+=("$group" "$trace" "$sdk" "127.0.0.1:$port" "$prepared_bank" "$dir")
+        (cd "$dir" && timeout --kill-after=30s 7200s "$PYTHON" -B "$tool" "${pair_args[@]}") >"$dir/worker.log" 2>&1 || {
             rc=$?
             echo "DIAGNOSTIC_FAILED G$group arm=$arm rc=$rc log=$dir/worker.log" >&3
             tail -25 "$dir/worker.log"
@@ -579,6 +630,11 @@ run_arm() (
     monitor=
 )
 if [[ -n $tail_pair ]]; then
+    if [[ $live_pair == 1 ]]; then
+        source "$controller_root/tests/operators/lifetch/support/bs20_live_pair_loop.sh"
+        bs20_live_pair_collect
+        exit 0
+    fi
     source "$controller_root/tests/operators/lifetch/support/bs20_tail_pair_loop.sh"
     bs20_tail_pair_collect
     exit 0
