@@ -59,3 +59,52 @@ def test_25gb_projection_changes_only_the_observed_private_get_span():
     assert report.project_final_get(row, clock, False, 200.) is None
     row["prefetch_final_bytes_per_call"][1] = 0
     assert report.project_final_get(row, {}, True, 200.)["graph_us"] == 150.
+
+
+def test_credit_matrix_can_expand_without_changing_persisted_arm_names(tmp_path, monkeypatch):
+    from cq_credit_arms import credit_arms
+    from shutil import copytree
+
+    batch = 32
+    out = fixture(tmp_path, batch)
+    for name in ("PEER_CREDIT_POOLS", "PEER_FINAL_BATCHES", "PEER_CREDIT_ARMS"):
+        monkeypatch.delenv(name, raising=False)
+    spec = credit_arms()
+    assert len(spec) == 12 and spec["one"] == (0, 1) and spec["both16384"] == (16384, 3)
+    for arm, (pool, count) in spec.items():
+        base = out / arm
+        if not base.exists():
+            copytree(out / "w2", base)
+        for block in report.BLOCKS:
+            base_sample = out / f"w2/g7/bs{batch}/block{block}/fused/packed_result.json"
+            data = json.loads(base_sample.read_bytes())
+            data.update(natural_phase_arm=arm, natural_phase_step_ticks=0, measured_scorer="current",
+                        prefetch_pool_tokens=pool, prefetch_row_credit_tokens=pool//batch,
+                        terminal_long_row_batches=count, li_binary_sha256=f"{pool:064x}",
+                        tail_binary_sha256=f"{count:064x}")
+            if pool:
+                data["prefetch_credit_evidence"] = dict(calls=10,pool_tokens=pool,row_limit_tokens=pool//batch,
+                        rows_restricted_by_window=[0]*4, withheld_tokens_at_this_window=[0]*4,
+                        CQ_reads_by_window=[0]*4)
+            write(base/f"g7/bs{batch}/block{block}/fused/packed_result.json", data)
+    monkeypatch.setenv("PEER_CREDIT_ARMS", "both16384")
+    assert list(credit_arms()) == ["off", "both16384"]
+    report.report(out, 7, batch, credit=True)
+    target = out/f"g7-bs{batch}-cq-credit-flow.json"
+    short = json.loads(target.read_bytes())
+    assert short["scorer"] == "current" and set(short["aggregate"]) == {"off", "both16384"}
+    monkeypatch.delenv("PEER_CREDIT_ARMS")
+    report.report(out, 7, batch, credit=True)
+    full = json.loads(target.read_bytes())
+    assert set(full["aggregate"]) == set(spec)
+    for arm in short["aggregate"]:
+        assert full["aggregate"][arm] == short["aggregate"][arm]
+    monkeypatch.setenv("PEER_CREDIT_ARMS", "pre8192")
+    report.report(out, 7, batch, credit=True)
+    assert json.loads(target.read_bytes())["aggregate"] == full["aggregate"]
+    bad = out/f"pre8192/g7/bs{batch}/block1/fused/packed_result.json"
+    data = json.loads(bad.read_bytes())
+    data["natural_phase_step_ticks"] = 1998
+    write(bad, data)
+    with pytest.raises(ValueError):
+        report.report(out, 7, batch, credit=True)

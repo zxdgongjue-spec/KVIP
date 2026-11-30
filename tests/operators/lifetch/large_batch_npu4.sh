@@ -122,7 +122,7 @@ if [[ -n $matrix_archive ]]; then
     packed_blocks=2
     case ${PEER_MATRIX_STUDY:-} in
         window-w2-natural) batches=(32) ;;
-        window-tail-factorial)
+        window-tail-factorial|cq-credit-flow)
             read -r -a groups <<< "${PEER_FLOW_GROUPS:-7 2}"
             read -r -a batches <<< "${PEER_FLOW_BATCHES:-32}"
             for item in "${groups[@]}"; do [[ $item =~ ^(7|2|10|4|17)$ ]] || exit 2; done
@@ -457,7 +457,9 @@ if [[ -n $matrix_archive ]]; then
     printf '%s\n' "$matrix_archive" > "$out/reference.txt"
     printf '%s\n' "$matrix_site" > "$out/site.txt"
     printf '%s\n' "$packed_blocks" > "$out/candidate_blocks.txt"
-    if [[ ${PEER_MATRIX_STUDY:-} == window-tail-factorial ]]; then
+    if [[ ${PEER_MATRIX_STUDY:-} == cq-credit-flow ]]; then
+        echo "CONFIG study=cq-credit-flow site=$matrix_site physical_NPU=$peer_physical_npu groups=${groups[*]} batches=${batches[*]} natural=1 pools=${PEER_CREDIT_POOLS:-8192 12288 16384} final_batches=${PEER_FINAL_BATCHES:-4 3 1} fixed_delay_us=0 blocks=2 calls_per_graph=10 event_only_graphs_per_block=3 serial_runs=0" >&3
+    elif [[ ${PEER_MATRIX_STUDY:-} == window-tail-factorial ]]; then
         echo "CONFIG study=window-tail-factorial site=$matrix_site physical_NPU=$peer_physical_npu groups=${groups[*]} batches=${batches[*]} natural=1 arms=off,w2,three,both blocks=2 calls_per_graph=10 event_only_graphs_per_block=3 serial_runs=0" >&3
     elif [[ ${PEER_MATRIX_STUDY:-} == window-w2-natural ]]; then
         echo "CONFIG study=window-w2-natural site=$matrix_site physical_NPU=$peer_physical_npu groups=${groups[*]} BS=32 natural=1 arms=off,w2 reversed_blocks=2 graph_calls=10 strong_serial_runs=0" >&3
@@ -738,7 +740,7 @@ run_arm() (
 )
 if [[ -n $matrix_archive ]]; then
     source "$controller_root/tests/operators/lifetch/support/large_q4_matrix_loop.sh"
-    if [[ ${PEER_MATRIX_STUDY:-} == tail-pair || ${PEER_MATRIX_STUDY:-} == window-w2-natural || ${PEER_MATRIX_STUDY:-} == window-tail-factorial ]]; then
+    if [[ ${PEER_MATRIX_STUDY:-} == tail-pair || ${PEER_MATRIX_STUDY:-} == window-w2-natural || ${PEER_MATRIX_STUDY:-} == window-tail-factorial || ${PEER_MATRIX_STUDY:-} == cq-credit-flow ]]; then
         source "$workers/large_matrix_tail_pair.sh"
         run_large_matrix_natural_pair
     elif [[ ${PEER_MATRIX_STUDY:-} == staged-clocks || ${PEER_MATRIX_STUDY:-} == first-wave-visibility || ${PEER_MATRIX_STUDY:-} == last-window-pair || ${PEER_MATRIX_STUDY:-} == ready-cq-prefix || ${PEER_MATRIX_STUDY:-} == window-flow || ${PEER_MATRIX_STUDY:-} == window-phase ]]; then

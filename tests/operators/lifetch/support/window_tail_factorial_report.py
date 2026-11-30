@@ -6,6 +6,7 @@ from math import isfinite
 from pathlib import Path
 from statistics import mean, median
 
+from cq_credit_arms import credit_arms
 from large_matrix_tail_report import read_work
 from large_q4_combined_report import checked_block, compatible_source, field, local_control, portable_summary
 from reporting import atomic_json
@@ -15,10 +16,23 @@ from window_w2_natural_report import BLOCKS, REFERENCE_FILE, compare_work
 ARMS = ("off", "w2", "three", "both")
 
 
+def check_credit_images(versions, specification):
+    for axis, key in enumerate(("li_binary_sha256", "tail_binary_sha256")):
+        images = {}
+        for arm, params in specification.items():
+            variant = params[axis]
+            image = versions[arm][key]
+            if images.setdefault(variant, image) != image:
+                raise ValueError(f"Changing the other treatment changed the {key} image")
+        if len(images) != len(set(images.values())):
+            raise ValueError(f"Different treatment values unexpectedly share {key}")
+
+
 def check_images(versions, batch):
     prefetch = [versions[a]["li_binary_sha256"] for a in ARMS]
     tail = [versions[a]["tail_binary_sha256"] for a in ARMS]
-    if (prefetch[0] != prefetch[2] or prefetch[1] != prefetch[3] or (prefetch[0] == prefetch[1]) != (batch == 20)
+    same_prefetch = batch == 20
+    if (prefetch[0] != prefetch[2] or prefetch[1] != prefetch[3] or (prefetch[0] == prefetch[1]) != same_prefetch
             or tail[0] != tail[1] or tail[2] != tail[3] or tail[0] == tail[2]):
         raise ValueError("The measured LI/tail fingerprints disagree with the declared factorial treatments")
 
@@ -44,7 +58,19 @@ def project_final_get(row, diag, comparable_bytes, reference):
     return dict(graph_us=graph, maximum_exposed_saving_us=saving, gain_pct=100 * (1 - graph / reference))
 
 
-def report(out, group, batch):
+def report(out, group, batch, *, credit=False):
+    experiment = "cq-credit-flow" if credit else "flow-factorial"
+    target = out / f"g{group}-bs{batch}-{experiment}.json"
+    spec = credit_arms() if credit else {}
+    if credit and target.exists():
+        # A priority pass may select only two new arms. Rebuild earlier entries
+        # from this checkout's validated raw receipts so the live report grows.
+        previous_arms = json.loads(target.read_bytes())["aggregate"]
+        all_specs = credit_arms(full=True)
+        for arm in previous_arms:
+            spec.setdefault(arm, all_specs[arm])
+    arms = tuple(spec) if credit else ARMS
+    scorer = None
     pub = portable_summary(out, REFERENCE_FILE)[group, batch]
     common = None
     blocks = []
@@ -52,18 +78,19 @@ def report(out, group, batch):
     diagnostics = {}
     for block in BLOCKS:
         observed, versions, work = {}, {}, {}
-        for arm in ARMS:
+        for arm in arms:
             path = out / arm / f"g{group}/bs{batch}/block{block}/fused/packed_result.json"
             times, versions[arm], common = checked_block(out, group, batch, block, common, pub, results_root=out/arm)
             data = json.loads(path.read_bytes())
             if "flow_bandwidth_diagnostic" in data:
-                if block != 1 or arm not in ("off", "both"):
+                if block != 1 or (not credit and arm not in ("off", "both")):
                     raise ValueError(f"Unexpected diagnostic arm at {path}")
                 diagnostics[arm] = data["flow_bandwidth_diagnostic"]
             events = data["unprofiled_graph_us"]
-            enabled = arm in ("w2", "both") and batch != 20
-            if (data["natural_phase_arm"] != arm or (data["natural_phase_step_ticks"] > 0) != enabled
-                    or data["terminal_long_row_batches"] != (3 if arm in ("three", "both") else 4)
+            enabled = not credit and arm in ("w2", "both") and batch != 20
+            expected_batches = spec[arm][1] if credit else (3 if arm in ("three", "both") else 4)
+            if (data["natural_phase_arm"] != arm or (data["natural_phase_step_ticks"] > 0) != enabled or data["natural_phase_step_ticks"] < 0
+                    or data["terminal_long_row_batches"] != expected_batches
                     or len(events) != 3 or any(not isfinite(t) or t <= 0 for t in events)):
                 raise ValueError(f"Missing unprofiled event samples or incorrect W2 treatment at {path}")
             work[arm] = read_work(path)
@@ -80,16 +107,33 @@ def report(out, group, batch):
                                  final_bytes=token_bytes * sum(c["final"] for c in traffic),
                                  final_CQEs=sum(c["final_cqes"] for c in traffic),
                                  event_edges=data["mean_us"]["event_edges"])
-        check_images(versions, batch)
+            if credit:
+                limit = data["prefetch_row_credit_tokens"]
+                pool, batches = spec[arm]
+                granted = bool(pool)
+                if scorer is None:
+                    scorer = data["measured_scorer"]
+                if (scorer not in ("current","next-k") or data["measured_scorer"] != scorer
+                        or data["prefetch_pool_tokens"] != pool or limit != pool // batch
+                        or ("prefetch_credit_evidence" in data) != granted):
+                    raise ValueError(f"Unexpected prefetch admission treatment at {path}")
+                observed[arm].update(prefetch_row_credit_tokens=limit, prefetch_pool_tokens=pool,
+                                     terminal_long_row_batches=batches)
+                if granted:
+                    observed[arm]["prefetch_credit_evidence"] = data["prefetch_credit_evidence"]
+        if credit:
+            check_credit_images(versions, spec)
+        else:
+            check_images(versions, batch)
         if kernels and versions != kernels:
             raise ValueError("Measured binaries changed between blocks")
         kernels = versions
         blocks.append(dict(arms=observed, ordered_work_matches_vs_off={
-            arm: compare_work(work["off"], work[arm]) for arm in ARMS[1:]}))
+            arm: compare_work(work["off"], work[arm]) for arm in arms[1:]}))
 
     tag = f"G{group} BS{batch}"
     results = {}
-    for arm in ARMS:
+    for arm in arms:
         obs = [b["arms"][arm] for b in blocks]
         row = {key: mean(r[key] for r in obs) for key in ("graph", "profiled_graph", "LI", "tail", "event_edges")}
         row["prefetch_GBps"] = rate(sum(r["prefetch_bytes"] for r in obs), 10 * sum(r["LI"] for r in obs))
@@ -103,6 +147,21 @@ def report(out, group, batch):
               + "/".join(f"{row[k]:.2f}" for k in ("profiled_graph","LI","tail","event_edges"))
               + f" prefetch/final_payload_B_per_call={sizes} prefetch/final_stage_GBps={rates} "
               f"private_final_CQEs_per_call={row['final_CQEs_per_call']:.1f}")
+        if credit:
+            pool, batches = spec[arm]
+            row.update(prefetch_pool_tokens=pool, prefetch_row_credit_tokens=pool//batch,
+                       terminal_long_row_batches=batches)
+            if pool:
+                evidence = [b["prefetch_credit_evidence"] for b in obs]
+                for sample in evidence:
+                    if (sample["calls"] != 10 or sample["pool_tokens"] != pool or sample["row_limit_tokens"] != pool//batch):
+                        raise ValueError("Measured admission evidence does not cover this block")
+                limited = [sum(x["rows_restricted_by_window"][i] for x in evidence) for i in range(4)]
+                held = [sum(x["withheld_tokens_at_this_window"][i] for x in evidence)/20 for i in range(4)]
+                peeks = [sum(x["CQ_reads_by_window"][i] for x in evidence)/20 for i in range(4)]
+                print(f"{tag} {arm} no_stagger credit_tokens_per_row={pool//batch} "
+                      f"restricted_row_calls_by_window={limited} withheld_tokens_per_call_by_window={held} "
+                      f"CQ_reads_per_call_by_window={peeks}")
         if arm != "off":
             savings = [b["arms"]["off"]["graph"] - b["arms"][arm]["graph"] for b in blocks]
             matches = {k: sum(b["ordered_work_matches_vs_off"][arm][k] for b in blocks)
@@ -122,6 +181,11 @@ def report(out, group, batch):
                 print(f"{tag} {arm} {key} payload_GBps={display(span['payload_GBps'])} "
                       f"first_Post_to_last_observed_CQ_mean_us={display(span['post_to_cq_mean_us'])} "
                       f"covered_tokens={span['covered_tokens']}/{span['total_tokens']}")
+            if credit:
+                span = diag["final"]
+                print(f"{tag} {arm} separate_clock final_first_Post_to_first_CQ_us="
+                      f"{display(span['first_post_to_first_seen_mean_us'])} "
+                      f"final_first_to_last_CQ_us={display(span['first_seen_to_last_seen_mean_us'])}")
             for key in ("index_span_us","earliest_private_CQ_minus_index_end_us","latest_private_CQ_minus_index_end_us"):
                 values = diag[key]
                 print(f"{tag} {arm} last_team {key}={display(values['mean'])} calls={values['calls']}/10")
@@ -130,7 +194,7 @@ def report(out, group, batch):
     serial = local_control(out, [p.name for p in roots], pub, "serial", common)
     if serial and set(serial["blocks"]) == {1, 2}:
         ref = serial["mean_us"]["graph"]
-        for arm in ARMS:
+        for arm in arms:
             gain = 100 * (1 - results[arm]["profiled_graph"]/ref)
             print(f"{tag} {arm} vs_same_card_archived_serial profile_to_profile_graph_gain_pct={gain:+.2f}")
     else:
@@ -149,9 +213,8 @@ def report(out, group, batch):
         else:
             print(f"{tag} {arm} projected_final_25GBps full_span_saving_exposed "
                   f"graph_us={budget['graph_us']:.2f} vs_{reference_name}_gain_pct={budget['gain_pct']:+.2f}")
-    target = out / f"g{group}-bs{batch}-flow-factorial.json"
     atomic_json(target, dict(site=field(out,"site"), card=int(field(out,"physical_npu")),
-                             group=group, batch=batch, mode="natural", versions=kernels, blocks=blocks,
+                             group=group, batch=batch, mode="natural", study=experiment, scorer=scorer, versions=kernels, blocks=blocks,
                              aggregate=results, clock_diagnostics=diagnostics, same_card_archived_serial=serial))
     print(f"RETURN_FILE={target} bytes={target.stat().st_size}")
 
@@ -161,5 +224,6 @@ if __name__ == "__main__":
     cli.add_argument("out", type=Path)
     cli.add_argument("group", type=int)
     cli.add_argument("batch", type=int)
+    cli.add_argument("--cq-credit", action="store_true")
     args = cli.parse_args()
-    report(args.out.resolve(), args.group, args.batch)
+    report(args.out.resolve(), args.group, args.batch, credit=args.cq_credit)

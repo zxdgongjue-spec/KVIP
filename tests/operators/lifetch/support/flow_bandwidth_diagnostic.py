@@ -11,9 +11,12 @@ def population(transfers, expected_tokens):
         return dict(tokens=expected_tokens, observed_tokens=total, span_us=None)
     if any(not start <= end <= seen for _, start, end, seen in transfers):
         raise ValueError("CQ observation must follow its own Post")
+    first_post = min(x[1] for x in transfers)
+    first_seen = min(x[3] for x in transfers)
     last_seen = max(x[3] for x in transfers)
     return dict(tokens=total, observed_tokens=total,
-                span_us=last_seen-min(x[1] for x in transfers),
+                span_us=last_seen-first_post, first_post_to_first_seen_us=first_seen-first_post,
+                first_seen_to_last_seen_us=last_seen-first_seen,
                 span_from_post_end_us=last_seen-min(x[2] for x in transfers))
 
 
@@ -50,8 +53,16 @@ def bandwidth(calls, key, token_bytes):
     gbps = None
     if tokens and tokens == measured and all(v is not None and v > 0 for v in spans):
         gbps = tokens*token_bytes/(1000*sum(spans))
+    # Average the two pieces over the same calls as the full span; zero-payload calls contribute zero.
+    def mean_interval(name):
+        if gbps is None:
+            return None
+        return sum(row[name] for row in runs if row["tokens"]) / len(calls)
+
     return dict(tokens_per_call=tokens/len(calls), covered_tokens=measured, total_tokens=tokens,
-                post_to_cq_mean_us=sum(spans)/len(calls) if gbps is not None else None, payload_GBps=gbps)
+                post_to_cq_mean_us=mean_interval("span_us"), payload_GBps=gbps,
+                first_post_to_first_seen_mean_us=mean_interval("first_post_to_first_seen_us"),
+                first_seen_to_last_seen_mean_us=mean_interval("first_seen_to_last_seen_us"))
 
 
 def collect(ex, proofs, oracle, torch, states, inputs, timed):

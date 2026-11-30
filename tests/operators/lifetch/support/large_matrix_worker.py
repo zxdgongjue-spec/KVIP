@@ -81,18 +81,42 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
         raise ValueError("Unexpected LI combination or capture shape")
     policy = os.environ.get("PEER_MATRIX_TAIL", "fine_order")
     study = os.environ.get("PEER_MATRIX_STUDY")
-    factorial = study == "window-tail-factorial"
+    credit = study == "cq-credit-flow"
+    factorial = study in ("window-tail-factorial", "cq-credit-flow")
     if factorial or study == "window-w2-natural":
         if policy != "fine_order":
             raise ValueError("Natural W2 comparison requires the ordinary fixed two-row terminal")
         arm = os.environ.get("PEER_MATRIX_PHASE_ARM")
-        if factorial and os.environ.get("KVIP_LARGE_MATRIX_THREE_BATCH") != str(int(arm in ("three", "both"))):
+        if factorial and not credit and os.environ.get("KVIP_LARGE_MATRIX_THREE_BATCH") != str(int(arm in ("three", "both"))):
             raise ValueError("Wrong heavy-row completion policy for the selected arm")
-        if factorial:
+        if credit:
+            from cq_credit_arms import credit_arms
+            spec = credit_arms()
+            cell = Path(directory).parent
+            if (arm not in spec or cell.parents[3].name != arm
+                    or any(getattr(s.large_window_launch, "natural_w2_step_ticks", 0) for s in states)):
+                raise ValueError("CQ flow requires a natural no-delay LI and the declared source arm")
+            pool, final_batches = spec[arm]
+            if os.environ.get("KVIP_LARGE_MATRIX_FINAL_BATCHES") != str(final_batches):
+                raise ValueError("Tail policy not set for this admission arm")
+            proofs.update(natural_phase_arm=arm, natural_phase_step_ticks=0, prefetch_pool_tokens=0,
+                          prefetch_row_credit_tokens=0)
+            if pool:
+                from prefetch_cq_admission import attach_prefetch_credit
+                proofs.update(attach_prefetch_credit(states, pool_tokens=pool))
+                if (proofs["prefetch_pool_tokens"] != pool
+                        or proofs["prefetch_row_credit_tokens"] != pool // batch):
+                    raise ValueError("Prefetch credit could not be bound to the selected LI")
+        elif factorial:
             proofs.update(bind_natural_w2(states, directory, arm, factorial=True))
         else:
             proofs.update(bind_natural_w2(states, directory, arm))
         launch = states[0].large_window_launch
+        if credit:
+            scorer = os.environ.get("PEER_MATRIX_SCORER", "current")
+            if launch.matrix_scorer != scorer or scorer not in ("current", "next-k"):
+                raise ValueError("Measured LI does not match the declared cold scorer")
+            proofs["measured_scorer"] = scorer
     clocks = study in ("staged-clocks", "first-wave-visibility")
     if study == "first-wave-visibility" and batch != 32:
         raise ValueError("First-wave visibility requires BS32")
@@ -159,7 +183,7 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
             raise ValueError("Unexpected staged pair count")
     if any(s["retired_queries"] != batch * 4 for s in schedules):
         raise ValueError("Unexpected two-row route or unfinished private CQ")
-    if study in ("tail-pair", "window-w2-natural", "window-tail-factorial"):
+    if study in ("tail-pair", "window-w2-natural", "window-tail-factorial", "cq-credit-flow"):
         from bs20_roster_replay import committed
         proofs["committed_work"] = [
             committed(state, sequence.inputs, counts, resolve_queries=True)
@@ -173,12 +197,16 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
                   ordered_Index_checked_rows=CALLS*batch, private_CQ_checked_queries=CALLS*batch*4,
                   exact_ID_sets=frozen.exact, traffic=frozen.traffic, schedules=schedules)
     if factorial:
-        batches = 3 if arm in ("three", "both") else 4
+        batches = final_batches if credit else (3 if arm in ("three", "both") else 4)
         if any(s.terminal_long_row_batches != batches for s in states):
             raise ValueError("The active tail kernel did not bind the requested heavy-row batch count")
         proofs["terminal_long_row_batches"] = batches
-        if (os.environ.get("PEER_FLOW_CLOCKS") == "1" and arm in ("off", "both")
-                and proofs["measurement_block"] == 1):
+        if credit and pool:
+            from prefetch_cq_admission import read_prefetch_credit
+            proofs["prefetch_credit_evidence"] = read_prefetch_credit(states, frozen.traffic)
+        needs_clock = (os.environ.get("KVIP_CQ_FLOW_CLOCK") == "1" if credit
+                       else os.environ.get("PEER_FLOW_CLOCKS") == "1" and arm in ("off", "both"))
+        if needs_clock and proofs["measurement_block"] == 1:
             from flow_bandwidth_diagnostic import collect
             from reporting import atomic_json
 
