@@ -309,8 +309,6 @@ def main():
     p.add_argument("--merge",type=Path)
     p.add_argument("--unified-library",type=Path)
     p.add_argument("--cann",type=Path)
-    p.add_argument("--local",type=Path)
-    p.add_argument("--merge",type=Path)
     p.add_argument("--case",choices=CASES)
     p.add_argument("--output",type=Path)
     p.add_argument("--matrix-out",type=Path)
