@@ -19,6 +19,24 @@ uint32_t kvip_nextgen_finalize_and_resolve(void* bindings, void* update,
 uint32_t kvip_prepare_shape(rotating::RuntimeShape* shape);
 // Opt-in NextGen B16/Q4 geometry; legacy kvip_prepare_shape keeps its 210944 cap.
 uint32_t kvip_nextgen_prepare_shape(rotating::RuntimeShape* shape);
+
+// Host planner -> fixed DevicePlan ABI -> caller-owned persistent NPU buffer.
+// output must have at least kvip_nextgen_device_plan_bytes() bytes. The packer
+// writes a host image; stage_device_plan enqueues H2D on the supplied stream.
+// The host image must remain alive and unchanged until that stream consumes it.
+uint32_t kvip_nextgen_device_plan_bytes();
+uint32_t kvip_nextgen_stage_status_bytes();
+int32_t kvip_nextgen_pack_device_plan(const uint32_t* key_lengths,
+    const uint32_t* visible, uint32_t h_cap, uint32_t adaptive,
+    void* output, uint32_t capacity, uint32_t* task_count);
+uint32_t kvip_nextgen_stage_device_plan(const void* host_plan,
+    void* device_plan, void* stream);
+
+// Binding pointer-array lengths for the opt-in Score/Local/Global kernels.
+uint32_t kvip_nextgen_score_binding_count();
+uint32_t kvip_nextgen_local_binding_count();
+uint32_t kvip_nextgen_global_binding_count();
+
 uint32_t v9_init(void* bindings, void* stream,const rotating::RuntimeShape* shape);
 uint32_t v9_li(void* bindings, void* stream,const rotating::RuntimeShape* shape);
 uint32_t v9_li_cores(const rotating::RuntimeShape* shape);
