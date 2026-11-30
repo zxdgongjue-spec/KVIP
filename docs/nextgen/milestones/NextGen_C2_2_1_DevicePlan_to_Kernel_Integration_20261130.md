@@ -693,3 +693,63 @@ Count 首次调用明显偏高，可能包含 Runtime / ACL 首次调用开销�
 Smoke 的最终 `V3B_DEVICE_PLAN_H2D_PASS` JSON 曾将 `h2d_submit_us` 打印为 null。审计发现是日志字段引用了未赋值的局部变量，而实际提交时间已经保存在 `st["plan_h2d_elapsed_us"]`，不影响 H2D 提交、Stream 排序、同步后 DevicePlan 比对或 Kernel 正确性。已在提交 `f174924a5bad56bd2ddcc3ee2254f7a0d0066c88` 修正日志取值并增加非空断言；Smoke 证据仍对应原测试 Commit，后续 V07 起使用修正后的版本。
 
 **阶段判断：C2.2.2 的 Smoke 异步链路通过；进入真正的动态切分异步验证。下一场景 V07（Split4，2×512K + 14×64K）是首个关键验收点。**
+
+
+### 9.15 C2.2.2 V07：Split4 动态切分同流异步通过
+
+证据目录：`/tmp/nextgen-c222-async-v07-npu7-20261130`。
+
+执行环境：Ascend950DT_9582 / CANN 9.2.1 / 物理 NPU 7；实际运行测试 Commit：`85f1b2b52999e1c932ef1cd3f76a6f163428f549`；统一 Bridge：`/tmp/nextgen-v4-c21-unified.lnlIwW/on/libv9_bridge.so`。
+
+最终 Gate 全部通过：
+
+- `C2_2_2_ASYNC_CHAIN_PASS`
+- `C2_2_STATUS_NPU_PASS`
+- `C2_2_2_V07_ASYNC_PASS`
+- Evidence SHA256 与 Input SHA256 全部通过。
+
+#### Count / Adaptive 结果
+
+| 指标 | Count | Adaptive |
+|---|---:|---:|
+| Tasks | 32 | 44 |
+| selected_label | 0 | 2 |
+| selected_mode | 0 | 0 |
+| gate | 0 | 0 |
+| model | 837.6257 | 341.3520 |
+| planner_one_call_us | 67.32 | 189.32 |
+| max_clipped_tiles | 4096 | 1024 |
+| Score P50（μs） | 733.566 | 205.298 |
+| Three-stage P50（μs） | 882.158 | 259.954 |
+
+Adaptive Three-stage 相对 Count 的加速比为 `882.158 / 259.954 = 3.394×`，耗时降低约 `70.53%`；Score P50 加速比为 `3.573×`。这属于当前 V07 输入和设备状态下的观测结果，不应外推为所有变长 Batch 的固定收益。
+
+#### 异步链路验收
+
+Count 与 Adaptive 均输出：
+
+- `same_stream=true`
+- `host_sync_count_between_h2d_and_global=0`
+- `chain_sync_count=1`
+
+Count 为 32 Tasks；Adaptive 为 44 Tasks。两条路径均通过 Score、Eager TopK、Graph Replay、Completion、Guard 和 Exact TopK 顺序检查。最终同步后 DevicePlan 回读校验通过，SHA256 分别为：
+
+- Count：`025bf23fc7a841234d55b34d0f869aed4abcd3d8a41c9a9a792926a3da9c17be`
+- Adaptive：`d3cb3442017f41b3cc02c10ec955958728db39bdef6cd650e4d6353c115af8cb`
+
+因此，C2.2.2 已从 Smoke 的 Count 等价路径推进到真实 Split4 动态切分路径；这是异步链正确性的关键进展。
+
+#### H2D Host submit 计时与证据版本说明
+
+本次 `V3B_DEVICE_PLAN_H2D_ENQUEUED` 的 Host submit wall time：
+
+| 路径 | Pack（μs） | H2D API submit wall time（μs） |
+|---|---:|---:|
+| Count | 31.14 | 1448.19 |
+| Adaptive | 190.47 | 29.42 |
+
+Count 的单次提交时间显著偏高，可能包含 ACL / Runtime 首次调用成本；它不是 DMA 传输耗时，不能作为 H2D 性能结论。Adaptive Pack 时间也明显高于 Count，后续应通过重复配对样本拆分首次调用、Host Pack、API submit 和最终 Stream 完成时间。
+
+**日志版本注意：** 本次 V07 实际运行的 `TEST_COMMIT` 仍为 `85f1b2b52999e1c932ef1cd3f76a6f163428f549`，因此最终 `V3B_DEVICE_PLAN_H2D_PASS` 中的 `h2d_submit_us` 仍显示 null。该问题是 PASS 日志引用了未赋值局部变量，不影响本次实际 H2D、同流排序、最终同步后逐字节回读和 Kernel 正确性；日志取值及非空断言已在后续测试代码提交 `f174924a5bad56bd2ddcc3ee2254f7a0d0066c88` 修复。**本次 V07 证据必须保留原始 TEST_COMMIT，不得改标为修复后的版本。**
+
+**阶段判断：C2.2.2 Smoke 与 V07 Split4 均通过。下一步按顺序验证 V08 Split8、V09 Fill、V10 Split4 + 有效 Query 变化；每个场景仍需 Count 与 Adaptive 两条链均通过，并分别归档原始日志、JSON、输入哈希和 Evidence 哈希。**
