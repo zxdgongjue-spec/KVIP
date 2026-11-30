@@ -44,8 +44,8 @@ extern "C" int32_t kvip_nextgen_pack_device_plan(
 }
 
 extern "C" uint32_t kvip_nextgen_stage_device_plan(
-    const void* host_plan,void* device_plan,void* stream) {
-    if(!host_plan||!device_plan||!stream) return 100000;
+    const void* host_plan,void* device_plan,uint32_t capacity,void* stream) {
+    if(!host_plan||!device_plan||!stream||capacity<sizeof(nextgen::DevicePlan)) return 100000;
     return static_cast<uint32_t>(aclrtMemcpyAsync(
         device_plan,sizeof(nextgen::DevicePlan),host_plan,sizeof(nextgen::DevicePlan),
         ACL_MEMCPY_HOST_TO_DEVICE,reinterpret_cast<aclrtStream>(stream)));
