@@ -72,8 +72,33 @@ def evaluate(cells, scorer, arm, references, same_card):
                 worst_gap_to_20_us=max(max(r["gap_to_20_us"]) for r in rows))
 
 
-def rank_grid(search_root_for_scorer, confirm_roots, historical_path, site, card, batches, output_dir, *, arms=None):
-    """Return the locked search winners eligible for a same-card confirmation."""
+def verify_confirmation(root, search_root, search_cells, references, site, card, bs, candidate):
+    scorer, arm = candidate["scorer"], candidate["arm"]
+    if root == search_root:
+        raise ValueError("Confirmation reused a search run")
+    cells = {g: read_cell(root, site, card, g, bs, scorer) for g in GROUPS}
+    for g, cell in cells.items():
+        report_file = f"g{g}-bs{bs}-cq-credit-flow.json"
+        if (root/report_file).samefile(search_root/report_file):
+            raise ValueError("Confirmation reused a search report")
+        for block in (1, 2):
+            measured = Path(arm)/f"g{g}/bs{bs}/block{block}/fused/packed_result.json"
+            if (root/measured).is_file() and (root/measured).samefile(search_root/measured):
+                raise ValueError("Confirmation reused profiled calls from search")
+        if archived(cell) != references[g] or policy(cell, arm) != policy(search_cells[g], arm):
+            raise ValueError(f"Confirmation changed the measured rule or serial reference at BS{bs}")
+    result = evaluate(cells, scorer, arm, references, True)
+    if max(candidate["worst_gap_to_20_us"], result["worst_gap_to_20_us"]) <= 0:
+        status = "CONFIRMED_20"
+    elif result["worst_gap_to_15_us"] <= 0:
+        status = "CONFIRMED_15"
+    else:
+        status = "CONFIRMATION_BELOW_15"
+    return dict(scorer=scorer, arm=arm, root=str(root), status=status, result=result)
+
+
+def rank_grid(search_root_for_scorer, confirm_roots, historical_path, site, card, batches, output_dir, *, arms=None, retry_failed=False):
+    """Return search winners, or with retry_failed the next untested eligible rule per BS."""
     site = site.upper()
     search = {scorer: Path(root).resolve() for scorer, root in search_root_for_scorer.items()}
     if set(search) != {"current"}:
@@ -109,38 +134,47 @@ def rank_grid(search_root_for_scorer, confirm_roots, historical_path, site, card
         ranked = sorted(candidates, key=lambda x: (-x["min_gain_pct"], -x["mean_gain_pct"], x["scorer"], x["arm"]))
         winner = ranked[0]
         s, a = winner["scorer"], winner["arm"]
-        choice = dict(batch=bs, scorer=s, arm=a, ranking=ranked)
+        choice = dict(batch=bs, scorer=s, arm=a, ranking=ranked, search_winner=dict(scorer=s, arm=a),
+                      confirmed_winner=None, next_confirmation=None, confirmation_attempts=[])
         if not local:
             choice["status"] = "HISTORICAL_SCREEN_ONLY"
         elif winner["worst_gap_to_15_us"] > 0:
             choice["status"] = "BELOW_15"
         else:
-            selected.append((bs, s, a))
-            choice["status"] = "AWAITING_CONFIRMATION"
-            confirm = confirm_roots.get((bs, s), confirm_roots.get(s))
-            if confirm is not None:
+            if not retry_failed:
+                selected.append((bs, s, a))
+            used_roots = set()
+            for candidate in (ranked if retry_failed else ranked[:1]):
+                if candidate["worst_gap_to_15_us"] > 0:
+                    break
+                s, a = candidate["scorer"], candidate["arm"]
+                key = (bs, s, a)
+                confirm = confirm_roots.get(key)
+                if confirm is None and not retry_failed:
+                    confirm = confirm_roots.get((bs, s), confirm_roots.get(s))
+                if confirm is None:
+                    choice["status"] = "AWAITING_CONFIRMATION"
+                    choice["next_confirmation"] = dict(scorer=s, arm=a)
+                    if retry_failed:
+                        selected.append(key)
+                    break
                 root = Path(confirm).resolve()
-                if root in search.values():
-                    raise ValueError("Confirmation reused a search run")
-                cells = {g: read_cell(root, site, card, g, bs, s) for g in GROUPS}
-                for g in GROUPS:
-                    report_file = f"g{g}-bs{bs}-cq-credit-flow.json"
-                    if (root/report_file).samefile(search[s]/report_file):
-                        raise ValueError("Confirmation reused a search report")
-                    for block in (1, 2):
-                        measured = Path(a)/f"g{g}/bs{bs}/block{block}/fused/packed_result.json"
-                        if (root/measured).is_file() and (root/measured).samefile(search[s]/measured):
-                            raise ValueError("Confirmation reused profiled calls from search")
-                if any(archived(v) != references[g] or policy(v, a) != policy(groups_by_scorer[s][g], a)
-                       for g, v in cells.items()):
-                    raise ValueError(f"Confirmation changed the measured rule or serial reference at BS{bs}")
-                confirm_result = evaluate(cells, s, a, references, True)
-                choice["confirmation"] = confirm_result
-                choice["status"] = ("CONFIRMED_20" if max(winner["worst_gap_to_20_us"], confirm_result["worst_gap_to_20_us"]) <= 0
-                                    else "CONFIRMED_15" if confirm_result["worst_gap_to_15_us"] <= 0
-                                    else "CONFIRMATION_BELOW_15")
+                if root in used_roots:
+                    raise ValueError("Two confirmation arms reused one run directory")
+                used_roots.add(root)
+                attempt = verify_confirmation(root, search[s], groups_by_scorer[s], references,
+                                              site, card, bs, candidate)
+                choice["confirmation_attempts"].append(attempt)
+                if attempt["status"] != "CONFIRMATION_BELOW_15":
+                    choice["confirmed_winner"] = dict(scorer=s, arm=a)
+                    choice["confirmation"] = attempt["result"]
+                    choice["status"] = attempt["status"]
+                    break
+                if not retry_failed:
+                    choice["confirmation"] = attempt["result"]
+                choice["status"] = "CONFIRMATIONS_EXHAUSTED" if retry_failed else "CONFIRMATION_BELOW_15"
         results.append(choice)
-        print(f"BS{bs} scorer={s} arm={a} reference={winner['reference']} min_block_gain_pct={winner['min_gain_pct']:+.2f}"
+        print(f"BS{bs} search_first={winner['arm']} confirmed={choice['confirmed_winner']} pending={choice['next_confirmation']} reference={winner['reference']} min_block_gain_pct={winner['min_gain_pct']:+.2f}"
               f" worst_gap_to_15_us={winner['worst_gap_to_15_us']:+.2f} status={choice['status']}")
     target = Path(output_dir)
     atomic_json(target / "credit-grid-rank.json", dict(site=site, card=card, groups=GROUPS, arms=requested, batches=results,
@@ -158,10 +192,14 @@ def write_markdown(path, site, card, results):
         return " / ".join(f"{v:.2f}" for v in values)
     for batch in results:
         lines += [f"## BS{batch['batch']} · {batch['status']}", "",
-                  f"打分实现 `{batch['scorer']}`，流控方案 `{batch['arm']}`。", ""]
-        entries = [("搜索", batch["ranking"][0])]
-        if "confirmation" in batch:
-            entries.append(("独立复验", batch["confirmation"]))
+                  f"打分实现 `{batch['scorer']}`，搜索第一名为 `{batch['arm']}`。", ""]
+        if batch["confirmed_winner"]:
+            lines += [f"独立复验通过的流控方案为 `{batch['confirmed_winner']['arm']}`。", ""]
+        if batch["next_confirmation"]:
+            lines += [f"下一个接受独立复验的流控方案为 `{batch['next_confirmation']['arm']}`。", ""]
+        entries = [("搜索第一名", batch["ranking"][0])]
+        for attempt in batch["confirmation_attempts"]:
+            entries.append((f"独立复验 · {attempt['arm']} · {attempt['status']}", attempt["result"]))
         for label, entry in entries:
             lines += [f"### {label}", "", f"参照 `{entry['reference']}`，最低收益 {entry['min_gain_pct']:+.2f}%。"
                       f"最差一轮距离 15% 和 20% 的差值分别为 {entry['worst_gap_to_15_us']:+.2f} 和 "

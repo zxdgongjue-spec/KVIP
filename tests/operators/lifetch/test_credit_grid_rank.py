@@ -99,3 +99,38 @@ def test_explicit_subset_can_resume_and_ignore_extra_arms(tmp_path):
     assert rank_grid(*args, arms=("off",)) == [(28, "current", "off")]
     with pytest.raises(ValueError, match="Incomplete five-trace"):
         rank_grid(*args, arms=("off", "final"))
+
+
+def test_reversed_confirmation_falls_back_until_one_rule_repeats(tmp_path):
+    search = fixture(tmp_path/"s", {"off": (70,71), "final": (80,80)})
+    failed = fixture(tmp_path/"c1", {"off": (71,88)}, full=False)
+    passed = fixture(tmp_path/"c2", {"final": (80,80)}, full=False)
+    roots = {}
+    def rank():
+        selected = rank_grid({"current": search}, roots, REFERENCE, "b20", 0, (28,),
+                             tmp_path/"out", retry_failed=True, arms=tuple(credit_arms(full=True)))
+        row = json.loads((tmp_path/"out/credit-grid-rank.json").read_text())["batches"][0]
+        return selected, row
+    selected, _ = rank()
+    assert selected == [(28, "current", "off")]
+    roots[28,"current","off"] = failed
+    selected, row = rank()
+    assert selected == [(28,"current","final")]
+    assert row["search_winner"]["arm"]=="off" and row["confirmed_winner"] is None
+    assert row["confirmation_attempts"][0]["status"]=="CONFIRMATION_BELOW_15"
+    roots[28,"current","final"] = passed
+    selected, row = rank()
+    assert not selected and row["status"]=="CONFIRMED_20"
+    assert row["search_winner"]["arm"]=="off" and row["confirmed_winner"]["arm"]=="final"
+    assert [item["arm"] for item in row["confirmation_attempts"]] == ["off","final"]
+    assert row["next_confirmation"] is None
+
+
+def test_failed_confirmation_never_progresses_to_failing_search_rules(tmp_path):
+    search = fixture(tmp_path/"s", {"off": (70,71), "final": (80,86)})
+    failed = fixture(tmp_path/"c1", {"off": (71,88)}, full=False)
+    selected = rank_grid({"current": search}, {(28,"current","off"): failed}, REFERENCE, "b20", 0,
+                         (28,), tmp_path/"out", retry_failed=True)
+    row = json.loads((tmp_path/"out/credit-grid-rank.json").read_text())["batches"][0]
+    assert not selected and row["status"] == "CONFIRMATIONS_EXHAUSTED"
+    assert row["next_confirmation"] is None and row["confirmed_winner"] is None
