@@ -30,7 +30,7 @@ int32_t kvip_nextgen_pack_device_plan(const uint32_t* key_lengths,
     const uint32_t* visible, uint32_t h_cap, uint32_t adaptive,
     void* output, uint32_t capacity, uint32_t* task_count);
 uint32_t kvip_nextgen_stage_device_plan(const void* host_plan,
-    void* device_plan, void* stream);
+    void* device_plan, uint32_t capacity, void* stream);
 
 // Binding pointer-array lengths for the opt-in Score/Local/Global kernels.
 uint32_t kvip_nextgen_score_binding_count();
