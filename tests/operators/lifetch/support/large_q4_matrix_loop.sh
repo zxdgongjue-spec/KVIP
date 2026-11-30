@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Prefer B20's local reference placement. The completed NPU7 tail experiment
+# Prefer B20's local reference placement. The completed same-card tail experiment
 # is also a usable NUMA/UB receipt, even though its donor inputs differ.
 matrix_b20_placement() {
     local group=$1 batch=$2 block=$3 chosen last known
@@ -13,9 +13,13 @@ matrix_b20_placement() {
         printf '%s\n' "$last/thp.json"
         return
     fi
-    known="$area/bs20-tail-packed-combined-B20-db13b33ab494fb57c5f6d63c645b9a6fcb3b0c70"
+    if [[ $peer_physical_npu == 0 ]]; then
+        known="$area/bs20-tail-packed-combined-B20-NPU0-41d8af3ab1137ba0cfec121ea2ce1934f914cacc-live"
+    else
+        known="$area/bs20-tail-packed-combined-B20-db13b33ab494fb57c5f6d63c645b9a6fcb3b0c70"
+    fi
     if [[ -s $known/g$group/natural/rolling/thp.json && -s $known/host.txt && -s $known/physical_npu.txt &&
-          $(<"$known/physical_npu.txt") == 7 ]] && cmp -s "$out/host.txt" "$known/host.txt" &&
+          $(<"$known/physical_npu.txt") == "$peer_physical_npu" ]] && cmp -s "$out/host.txt" "$known/host.txt" &&
        { { [[ -s $out/machine_id.txt && -s $known/machine_id.txt ]] && cmp -s "$out/machine_id.txt" "$known/machine_id.txt"; } ||
          cmp -s "$out/boot_id.txt" "$known/boot_id.txt"; }; then
         printf '%s\n' "$known/g$group/natural/rolling/thp.json"

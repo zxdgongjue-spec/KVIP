@@ -105,7 +105,8 @@ if [[ -n $tail_pair ]]; then
     paired_arm=bs20-tail-pair
 fi
 if [[ -n $matrix_archive ]]; then
-    if [[ ${PEER_PHYSICAL_NPU:-} == 7 && ${ASCEND_RT_VISIBLE_DEVICES:-} == 7 &&
+    if [[ ( ${PEER_PHYSICAL_NPU:-} == 7 || ${PEER_PHYSICAL_NPU:-} == 0 ) &&
+          ${ASCEND_RT_VISIBLE_DEVICES:-} == "$PEER_PHYSICAL_NPU" &&
           $matrix_archive == "$controller_root/tests/operators/lifetch/support/b24_npu3_ten_call_reference.json" &&
           -s $matrix_archive ]]; then
         matrix_site=B20
@@ -113,7 +114,7 @@ if [[ -n $matrix_archive ]]; then
             $matrix_archive == "$(cd "$work/peer-baseline" && pwd -P)/fixed-q4-packed.IWXS7N" ]]; then
         matrix_site=B24
     else
-        echo 'Use large_q4_matrix.sh with the matching B20 NPU7 or B24 NPU3 reference.' >&2
+        echo 'Use large_q4_matrix.sh with the matching B20 NPU0/NPU7 or B24 NPU3 reference.' >&2
         exit 2
     fi
     [[ $root == "$controller_root" && -z $paired_arm && -z $tail_pair && ${BS20_SCORE_DONOR_PHASE:-0} == 0 &&
@@ -347,7 +348,28 @@ sdk_source_tree() (
         git -C "$tree_root" write-tree
 )
 existing_view=
-if [[ -n $tail_pair && ${BS20_TAIL_SITE:-} == B20 && $peer_physical_npu == 0 ]]; then
+if [[ $matrix_site == B20 && $peer_physical_npu == 0 ]]; then
+    # Keep this matrix's build path stable on resume. The view owns its
+    # operator cache while reusing the existing shared KVAF runtime.
+    view="$out/sdk-npu0"
+    private_sdk="$sdk-bs20-B20-npu0"
+    if [[ ! -d $out/matrix-private-sdk && $(git -C "$sdk" rev-parse HEAD 2>/dev/null) == "$sdk_rev" ]] &&
+       actual=$(sdk_source_tree "$sdk") && [[ $actual == "$sdk_tree" ]]; then
+        if [[ ! -d $view ]] &&
+           made=$("$PYTHON" -B "$workers/bs20_reuse_sdk.py" "$sdk" "$out" ""); then
+            mv -- "$made" "$view"
+        fi
+        if [[ -d $view && $(readlink "$view/build-cpu") == "$sdk/build-cpu" ]]; then
+            existing_view=$view
+            sdk=$view
+        fi
+    fi
+    if [[ -z $existing_view ]]; then
+        [[ ! -e $view ]] || { echo "NPU0 matrix SDK differs from the original run: $view" >&3; exit 1; }
+        mkdir -p "$out/matrix-private-sdk"
+        sdk=$private_sdk
+    fi
+elif [[ -n $tail_pair && ${BS20_TAIL_SITE:-} == B20 && $peer_physical_npu == 0 ]]; then
     if [[ $(git -C "$sdk" rev-parse HEAD 2>/dev/null) == "$sdk_rev" ]] &&
        actual=$(sdk_source_tree "$sdk") && [[ $actual == "$sdk_tree" ]] &&
        existing_view=$("$PYTHON" -B "$controller_root/tests/operators/lifetch/support/bs20_reuse_sdk.py" \

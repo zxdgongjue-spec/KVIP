@@ -128,11 +128,11 @@ def print_cell(row):
 def portable_summary(out, archive):
     data = json.loads(archive.read_bytes())
     rows = {(row["group"], row["batch"]): row for row in data["cells"]}
-    if (field(out, "physical_npu") != "7" or data["site"] != "B24" or data["physical_npu"] != 3
+    if (field(out, "physical_npu") not in ("0", "7") or data["site"] != "B24" or data["physical_npu"] != 3
             or data["archive"] != ARCHIVE or data["native"] != REFERENCE or data["blocks"] != 2
             or data["calls_per_graph"] != 10 or data["protocol"] != "ten_independent_calls_one_device_event"
             or len(data["cells"]) != 20 or rows.keys() != {(g, b) for g in GROUPS for b in BATCHES}):
-        raise ValueError(f"Expected the published 20-cell B24 NPU3 comparison and a B20 NPU7 candidate: {archive}")
+        raise ValueError(f"Expected the published 20-cell B24 NPU3 comparison and a B20 NPU0 or NPU7 candidate: {archive}")
     for (g, b), row in rows.items():
         sha = row.get("sequence_sha256")
         if (row["donor_rows"] != donor_rows(b) or not isinstance(sha, str) or len(sha) != 64
@@ -162,13 +162,15 @@ def local_control(out, roots, published, arm, candidate_identity=None):
         if root.parent != out.parent or not compatible_source(out, root):
             continue
         matched = {}
+        expected = candidate_identity
         for n in BLOCKS:
             block = root / f"g{group}/bs{batch}/block{n}"
             try:
                 timing, key = observation(root, block, group, batch, arm)
             except (OSError, ValueError, TypeError, KeyError):
                 continue
-            if input_matches(key, published) and (candidate_identity is None or key == candidate_identity):
+            if input_matches(key, published) and (expected is None or key == expected):
+                expected = key
                 matched[n] = timing
         # Take both blocks from one run. Multiple matching archives have stable
         # newest-first precedence, independent of their measured times.
@@ -201,10 +203,11 @@ def portable_cell(out, roots, published):
     # A single archived block is reported, with its exact coverage, but cannot
     # verify the original two-block target at this physical card.
     serial, fused = same_card["serial"], same_card["fused"]
-    return dict(group=g, batch=b, candidate=current, candidate_blocks=times, candidate_kernels=kernels[0],
+    card = identity[0][0]["physical_npu"]
+    return dict(group=g, batch=b, physical_npu=card, candidate=current, candidate_blocks=times, candidate_kernels=kernels[0],
                 input_verification="sequence_sha256",
                 sequence_sha256=identity[0][0]["sequence_sha256"], historical_B24_NPU3=historical,
-                same_card_B20_NPU7=same_card,
+                **{f"same_card_B20_NPU{card}": same_card},
                 same_card_15pct=(current["graph"] <= 0.85 * serial["mean_us"]["graph"]) if serial and len(serial["blocks"]) == 2 else None,
                 same_card_20pct=(current["graph"] <= 0.80 * serial["mean_us"]["graph"]) if serial and len(serial["blocks"]) == 2 else None,
                 same_card_faster_than_old_fusion=(current["graph"] < fused["mean_us"]["graph"]) if fused and len(fused["blocks"]) == 2 else None)
@@ -214,8 +217,9 @@ def print_portable(row):
     tag = f"G{row['group']} BS{row['batch']}"
     print(f"{tag} CHECK TopK_score/KV/ordered_Index/private_CQ=PASS blocks=2 calls_per_graph=10 "
           f"historical_input_check={row['input_verification']}")
-    print(f"{tag} B20_NPU7_candidate graph/LI/tail_mean_us=" + "/".join(f"{row['candidate'][s]:.2f}" for s in STAGES))
-    for site, arms in (("B24_NPU3_historical", row["historical_B24_NPU3"]), ("B20_NPU7_same_card", row["same_card_B20_NPU7"])):
+    device = f"B20_NPU{row['physical_npu']}"
+    print(f"{tag} {device}_candidate graph/LI/tail_mean_us=" + "/".join(f"{row['candidate'][s]:.2f}" for s in STAGES))
+    for site, arms in (("B24_NPU3_historical", row["historical_B24_NPU3"]), (f"{device}_same_card", row[f"same_card_{device}"])):
         for arm, control in arms.items():
             if control is None:
                 print(f"{tag} vs_{site}_{arm}=UNAVAILABLE")
@@ -228,7 +232,8 @@ def print_portable(row):
 
 def report_portable(args, out, archive):
     rows = portable_summary(out, archive)
-    index = out / "b20_npu7_reference_roots.json"
+    card = int(field(out, "physical_npu"))
+    index = out / f"b20_npu{card}_reference_roots.json"
     if args.mode == "preflight":
         # A single directory-level scan. Each later invocation reads just the
         # indexed canonical same-card archives and their requested cell.
@@ -270,7 +275,7 @@ def report_portable(args, out, archive):
     historical_counts["historical_B24_NPU3_faster_than_old_fusion"] = sum(
         c["candidate"]["graph"] < c["historical_B24_NPU3"]["fused"]["mean_us"]["graph"] for c in cells)
     target = out / "large_q4_combined_summary.json"
-    atomic_json(target, dict(site="B20", physical_npu=7, historical_reference=str(archive), native=field(out,"native"),
+    atomic_json(target, dict(site="B20", physical_npu=card, historical_reference=str(archive), native=field(out,"native"),
                              candidate_blocks=2, calls_per_graph=10, cells=cells, counts=counts, historical_counts=historical_counts))
     print("HISTORICAL_CROSS_CARD " + " ".join(f"{k}={v}/20" for k,v in historical_counts.items()))
     print("MATRIX_COMPLETE cases=20 " + " ".join(f"{k}={v['passed']}/{v['verified']}_verified" for k,v in counts.items()))
@@ -294,7 +299,7 @@ def main():
     if archive.is_file():
         return report_portable(args, out, archive)
     if args.mode == "placement":
-        raise ValueError("The local archive placement lookup is for B20 NPU7")
+        raise ValueError("The local archive placement lookup is for B20 NPU0 or NPU7")
     published = load_summary(out, archive)
     groups, batches = ([args.group], [args.batch]) if hasattr(args, "group") else (GROUPS, BATCHES)
     cells, versions = [], {}

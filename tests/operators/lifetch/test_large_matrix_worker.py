@@ -23,7 +23,7 @@ def test_profile_requires_current_shape_li_and_tail(batch):
         packed_account(fixture(["v9_li_large_hot", MATRIX_SYMBOL, "v9_parallel_terminal_large"]), "scope", 1000, **opts)
 
 
-@pytest.mark.parametrize("card", ["3", "7"])
+@pytest.mark.parametrize("card", ["0", "3", "7"])
 def test_live_worker_fixes_donors_and_graph_protocol(monkeypatch, card):
     from pathlib import Path
 

@@ -17,6 +17,7 @@ case "$mode" in
         exit
         ;;
     b20) card=7 ;;
+    b20-npu0) card=0 ;;
     b24)
         card=3
         archive="$work/peer-baseline/fixed-q4-packed.IWXS7N"
@@ -25,7 +26,7 @@ case "$mode" in
             echo "Missing B24 NPU3 two-block archive: $archive" >&2; exit 1;
         }
         ;;
-    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION [b20|b24|b20-review]" >&2; exit 2 ;;
+    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION [b20|b20-npu0|b24|b20-review]" >&2; exit 2 ;;
 esac
 mkdir -p "$work/fused-scan-sources"
 run="$work/fused-scan-sources/large-q4-matrix-$rev"
@@ -39,7 +40,7 @@ elif [[ ! -e $run ]]; then
 fi
 flock -u 8
 exec 8>&-
-if [[ $mode == b20 ]]; then
+if [[ $mode == b20 || $mode == b20-npu0 ]]; then
     archive="$run/tests/operators/lifetch/support/b24_npu3_ten_call_reference.json"
 fi
 export PEER_G2_WORK="$work" PEER_LOCAL_ONLY=1 PEER_PHYSICAL_NPU="$card" ASCEND_RT_VISIBLE_DEVICES="$card"
