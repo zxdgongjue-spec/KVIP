@@ -189,6 +189,27 @@ BS20／24／28／32 比较串行、原生融合、独立末窗 dense Q2 和 Q4�
 宽批同时报告 Threshold＋Cold＋Service 与独立 W3 的合计时间。
 `--keep-trace` 保留设备 profiler 文件。
 
+### A5 大 batch 跨版本补测
+
+在宿主机使用 `sync_mr46_baseline_host.sh RUNNER_COMMIT [A5_ROOT]`。
+同步脚本从 MR46 ref 拉取完整历史，并在共享 `third_party` 下准备按
+runner 提交命名的检出目录。进入 A5 容器后，从该目录执行以下命令。
+
+```bash
+export KVIP_A5_PHYSICAL_NPU=0
+export KVIP_A5_DEVICE=0
+bash tests/operators/lifetch/run_mr46_baseline_a5.sh --dry-run --batch 20
+bash tests/operators/lifetch/run_mr46_baseline_a5.sh --batch 20
+bash tests/operators/lifetch/run_mr46_baseline_a5.sh
+```
+
+BS20／24／28／32 使用同一合成夹具和正反序两轮。五臂是 MR46 强串行、
+`af52a02b` 原生融合、`be893ded` 原生融合，以及 `be893ded` 的独立
+W3 dense Q2 和 Q4。runner 提交与两个测量源码提交均写入
+`RESULT_ROOT/manifest.json`。提交、构建目录和正确性 oracle 各按版本固定。
+`summary.csv`、`rounds.csv` 和 `deltas.csv` 记录每调用 Graph Event、分阶段
+时长、正反序结果及 Get 计数。
+
 ## 12 号机 Q1/W2 加倍复测
 
 用两个独立的干净检出目录。MR35 W2 实测版本为 `a9f4fe3b`，主仓基线为 `df8ad259`。
