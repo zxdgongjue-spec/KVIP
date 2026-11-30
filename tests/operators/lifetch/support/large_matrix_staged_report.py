@@ -22,7 +22,10 @@ def prior_pair(out):
     site = field(out, "site")
     card = int(field(out, "physical_npu"))
     candidates = completed_archives(out.parent.parent, site, card)
-    eligible = [r for r in candidates if same_card(r, out)]
+    boot, host = field(out, "boot_id"), field(out, "host")
+    eligible = [r for r in candidates if same_card(r, out) or
+                (host and boot and field(r, "host") == host and field(r, "boot_id") == boot)]
+    # completed_archives has already checked site, physical card, and measured revision.
     if not eligible:
         return None
     # Prefer the current boot when archives from several boots share this card.
@@ -119,7 +122,7 @@ def compare_work(data, case):
     return {"available": True, "matches_of_10": comparisons}
 
 
-def write_bundle(out):
+def write_bundle(out, *, destination_dir=None):
     site = field(out, "site")
     card = int(field(out, "physical_npu"))
     prior = prior_pair(out)
@@ -155,9 +158,10 @@ def write_bundle(out):
             print(f"G7 BS{batch} fixed_pair_ordered_GET_matches_by_block "
                   + " ".join(f"block{row['block']}={row['same_ordinal']}/10 rematched={row['rematched']}/10"
                              for row in match["matches_of_10"]))
-    dest = out / f"{site}-NPU{card}-G7-staged-clocks.json.gz"
+    destination_dir = out if destination_dir is None else Path(destination_dir)
+    dest = destination_dir / f"{site}-NPU{card}-G7-staged-clocks.json.gz"
     blob = json.dumps(result, separators=(",", ":"), allow_nan=False).encode()
-    with NamedTemporaryFile(dir=out, delete=False) as tmp:
+    with NamedTemporaryFile(dir=destination_dir, delete=False) as tmp:
         tmp_path = Path(tmp.name)
     try:
         tmp_path.write_bytes(gzip.compress(blob, mtime=0))

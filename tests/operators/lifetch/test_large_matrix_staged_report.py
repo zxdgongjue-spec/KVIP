@@ -45,6 +45,8 @@ def test_archive_and_critical_team(tmp_path, capsys):
     assert set(saved["cases"]) == {"20","24","32"}
     assert saved["archived_tail_pair"] is None
     assert f"RETURN_FILE={packed}" in capsys.readouterr().out
+    report.write_bundle(root, destination_dir=tmp_path)
+    assert (tmp_path / packed.name).read_bytes() == packed.read_bytes()
     values = saved["cases"]["32"]["critical_team"][0]
     assert values["team_rows"] == [2,3] and values["final_tokens"] == 20
     assert values["max_prefetch_drain_us"] == 7 and values["after_last_terminal_CQ_us"] == 7
@@ -108,3 +110,17 @@ run_large_matrix_staged_clocks
 """
     subprocess.run(["bash","-c",shell,"test",str(tmp_path),str(SUPPORT)],check=True)
     assert (tmp_path/"events").read_text().splitlines() == ["20 fused","24 fused","32 fused","summary","summary"]
+
+
+
+def test_completed_pair_from_same_boot_after_container_machine_id_changed(tmp_path, monkeypatch):
+    out, prior = tmp_path/"out", tmp_path/"prior"
+    for root in (out, prior):
+        root.mkdir()
+        for name, value in dict(host="local", boot_id="same-boot", machine_id=root.name,
+                                site="B20", physical_npu="0").items():
+            (root/f"{name}.txt").write_text(value)
+    monkeypatch.setattr(report, "completed_archives", lambda work, site, card: [prior])
+    assert report.prior_pair(out) == prior
+    (prior/"boot_id.txt").write_text("another-boot")
+    assert report.prior_pair(out) is None
