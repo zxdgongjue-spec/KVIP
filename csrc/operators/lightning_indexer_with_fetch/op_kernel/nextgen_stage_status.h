@@ -42,6 +42,7 @@ __aicore__ inline void PublishStageStatus(__gm__ uint32_t* base,
                                           uint32_t tasks,
                                           uint32_t tiles,
                                           uint32_t error) {
+    using namespace AscendC;
     if (!base || lane >= kStageStatusLanes) return;
     auto p = base + lane * kStageStatusWords;
     const uint32_t epoch = p[0];
