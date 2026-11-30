@@ -27,12 +27,16 @@ The normal deployment build can opt in with `python scripts/build.py --transport
 This is a unified compile/link gate, not a serving-path integration or device correctness pass.
 
 - No Python `forward_p2c` is wired yet.
-- C2.1 exports `kvip_nextgen_prepare_shape` only in the opt-in build; it does not allocate or stage the buffers.
-- No production DevicePlan H2D staging or persistent scratch allocation is wired yet.
-- Local/Global TopK do not yet publish device-visible completion status. The B1 finalizer still requires externally synchronized and validated upstream results; do not pass `upstream_validated=1` without performing that validation.
+- C2.1 exports `kvip_nextgen_prepare_shape` only in the opt-in build; it prepares geometry but does not allocate Runtime Context or H-sized scratch.
+- C2.2 adds `kvip_nextgen_pack_device_plan` and `kvip_nextgen_stage_device_plan`: the former runs MTP planning plus checked Pack into a caller-owned host image; the latter enqueues a 6688-byte H2D copy into a caller-owned persistent device image on the supplied stream. The host image must remain alive and immutable until the stream consumes it; page-locked host memory is recommended.
+- C2.2 exposes DevicePlan/status byte sizes and Score/Local/Global binding pointer counts. The caller still constructs and owns the device-resident pointer arrays and all stage buffers.
+- Score, Local TopK and Global TopK now have separate 64-lane completion/error records (4096 Bytes per stage). Host must initialize each lane's expected epoch and clear the publication fields before launch. Device writes code/task/tile/error and publishes the epoch last.
+- The stage binding arrays now append completion pointers: Score=16 entries, Local=9, Global=10. The Python eager/graph test harnesses were updated to validate all three status buffers.
+- Completion status is observable, but no device-side dependency guard is wired yet. For the correctness path, synchronize and inspect each stage status before launching its consumer. The B1 finalizer still requires externally synchronized and validated upstream results; do not pass `upstream_validated=1` without performing that validation.
+- C2.2 does not yet allocate persistent scratch or wire Python `forward_p2c`.
 - C2.1 adds a separate opt-in `kvip_nextgen_prepare_shape` admission for B16/Q4, R=16384 and H_cap up to 512K. The legacy `kvip_prepare_shape` remains capped at 210944; the default LI path is unchanged.
 - The staged Finalizer accepts only a RuntimeShape that exactly matches `PrepareNextgenShape` output. This is a geometry/admission change, not proof that H-sized Mapping, incremental, resolver, or output buffers have been allocated correctly.
 - 512K NPU end-to-end correctness remains unverified.
 - No change is made to the default LI Forward or to the legacy execution path.
 
-Next: C3 will add the Python-owned persistent buffers/binding arrays and a distinct `forward_p2c`; C4 will close device completion/error propagation and run the first full-chain eager correctness gate before graph capture or performance measurement.
+Next: C2.3 will add a checked Workspace/Context size-and-layout contract and persistent scratch ownership. C3 will wire the Python-owned binding arrays and distinct `forward_p2c`; C4 will add device-side dependency guards and run the first full-chain eager correctness gate before graph capture or performance measurement.
