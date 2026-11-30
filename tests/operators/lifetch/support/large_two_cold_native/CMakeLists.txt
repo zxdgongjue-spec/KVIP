@@ -21,6 +21,16 @@ option(KVIP_BS20_READY_CLOCKS "Trace score-ready clocks in the original BS20 con
 option(KVIP_BS20_GUARD_ORDER "Validate natural membership before issuing original ordered GETs" OFF)
 option(KVIP_BS32_STREAM_RANK "Keep each BS32 scorer's sparse cold tiles in its own UB" OFF)
 option(KVIP_BS32_GUARD_ORDER "Run both BS32 kernels against the same checked ordered list" OFF)
+option(KVIP_LARGE_MATRIX_LI "Use the fixed large-batch four-window schedule" OFF)
+if(KVIP_LARGE_MATRIX_LI)
+  if(NOT KVIP_TEST_WINDOW_RANK1 STREQUAL "1568" OR NOT KVIP_TEST_WINDOW_RANK2 STREQUAL "1792"
+     OR KVIP_EXPERIMENT_SPLIT_ROLE OR KVIP_BS20_COLD_ROSTER OR KVIP_BS32_STREAM_RANK
+     OR KVIP_BS20_GUARD_ORDER OR KVIP_BS32_GUARD_ORDER OR KVIP_EXPERIMENT_BS20_ROLL)
+    message(FATAL_ERROR "Fixed matrix LI uses the natural four-rank schedule")
+  endif()
+  ascendc_compile_options(two_cold_kernel PRIVATE -DKVIP_LARGE_MATRIX_LI=1 -DKVIP_EXPERIMENT_BS20_ROLL=1)
+  target_compile_definitions(two_cold_bridge PRIVATE KVIP_LARGE_MATRIX_LI=1)
+endif()
 if(KVIP_BS32_STREAM_RANK)
   if(NOT KVIP_TEST_WINDOW_RANK1 STREQUAL "1568" OR NOT KVIP_TEST_WINDOW_RANK2 STREQUAL "1792"
      OR KVIP_BS20_COLD_ROSTER OR KVIP_BS20_READY_CLOCKS OR KVIP_BS20_GUARD_ORDER OR KVIP_EXPERIMENT_SPLIT_ROLE)

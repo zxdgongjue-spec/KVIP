@@ -24,8 +24,10 @@ def _terminal_finishes(records):
 def _profile_result(events, scope, elapsed_us, *, fused, batch, calls, expected_li23=None, expected_tail=None):
     if calls < 1 or not isfinite(elapsed_us) or elapsed_us <= 0:
         raise ValueError("Expected a positive graph event time and invocation count")
+    # A pinned diagnostic parser may already be bound to its device symbol.
+    tail = {"expected_tail": expected_tail} if expected_tail is not None else {}
     records = fixed_stage_records(events, scope, fused=fused, batch=batch, strict_bounds=True,
-                                  expected_li23=expected_li23, expected_tail=expected_tail)
+                                  expected_li23=expected_li23, **tail)
     finishes = _terminal_finishes(records["tail" if fused else "fetch"])
     if len(finishes) != calls:
         raise ValueError(f"{scope}: expected {calls} terminal launches, found {len(finishes)}")

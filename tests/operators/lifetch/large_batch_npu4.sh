@@ -12,6 +12,7 @@ fixed_archive=
 packed=0
 standalone=0
 packed_archive=
+matrix_archive=
 ctl=
 packed_candidate=0
 large_cold_windows=${PEER_LARGE_COLD_WINDOWS:-2}
@@ -30,10 +31,13 @@ if (( $# )); then
         archive=$(cd "$2" && pwd)
     elif [[ $# == 2 && $1 == --reuse-g10-bs20-serial ]]; then
         reuse_serial=$2
-    elif [[ $1 == --four-ranks-candidate-only && $# == 1 || $1 == --fixed-q4 && $# -le 2 || ( $1 == --fixed-q4-packed || $1 == --packed-aiv ) && $# == 2 ]]; then
+    elif [[ $1 == --combined-matrix && $# == 2 || $1 == --four-ranks-candidate-only && $# == 1 || $1 == --fixed-q4 && $# -le 2 || ( $1 == --fixed-q4-packed || $1 == --packed-aiv ) && $# == 2 ]]; then
         fixed=1
         default_batches="1 2 4 8 16 20 24 28 32"
-        if [[ $1 == --four-ranks-candidate-only ]]; then
+        if [[ $1 == --four-ranks-candidate-only || $1 == --combined-matrix ]]; then
+            if [[ $1 == --combined-matrix ]]; then
+                matrix_archive=$(cd "$2" && pwd -P)
+            fi
             packed=1
             standalone=1
             packed_candidate=1
@@ -94,6 +98,15 @@ if [[ -n $tail_pair ]]; then
        ( $live_pair == 1 || ( -d ${BS20_TAIL_PAIR_FIXED_ROOT:-} && -d ${BS20_TAIL_PAIR_ROLLING_ROOT:-} &&
        -d ${BS20_TAIL_PAIR_NATURAL_ROOT:-} ) ) ]] || { echo 'Invalid BS20 tail-pair configuration' >&2; exit 2; }
     paired_arm=bs20-tail-pair
+fi
+if [[ -n $matrix_archive ]]; then
+    [[ $matrix_archive == "$(cd "$work/peer-baseline" && pwd -P)/fixed-q4-packed.IWXS7N" &&
+       ${PEER_PHYSICAL_NPU:-} == 3 && ${ASCEND_RT_VISIBLE_DEVICES:-} == 3 &&
+       $root == "$controller_root" && -z $paired_arm && -z $tail_pair && ${BS20_SCORE_DONOR_PHASE:-0} == 0 &&
+       ${batches[*]} == "32 28 24 20" && ${groups[*]} == "7 2 10 4 17" ]] ||
+        { echo 'Use large_q4_matrix.sh on B24 NPU3 with the named two-block archive' >&2; exit 2; }
+    paired_arm=large-q4-combined
+    packed_blocks=2
 fi
 score_donor_phase=${BS20_SCORE_DONOR_PHASE:-0}
 case $score_donor_phase in
@@ -186,6 +199,9 @@ if [[ -n $tail_pair ]]; then
        ( $peer_physical_npu == 0 || $peer_physical_npu == 7 ) ]] ||
         { echo 'Use bs20_tail_pair.sh for standalone donor-2 diagnostics' >&2; exit 2; }
     out=$tail_pair
+    mkdir -p "$out"
+elif [[ -n $matrix_archive ]]; then
+    out="$area/large-q4-matrix-B24-NPU3-$native-$(</proc/sys/kernel/random/boot_id)"
     mkdir -p "$out"
 elif [[ -n ${PEER_PACKED_RESUME:-} ]]; then
     (( packed )) || { echo "Resume needs a packed measurement" >&2; exit 2; }
@@ -383,7 +399,13 @@ if (( !resuming )); then
     printf '%s\n' "$actual" > "$out/kvaf_tree.txt"
     printf '%s\n' "$sdk_rev" > "$out/kvaf.txt"
 fi
-if [[ $live_pair == 1 ]]; then
+if [[ -n $matrix_archive ]]; then
+    matrix_tool="$controller_root/tests/operators/lifetch/support/large_q4_combined_report.py"
+    printf '%s\n' "$matrix_archive" > "$out/reference.txt"
+    printf '%s\n' 2 > "$out/candidate_blocks.txt"
+    echo "CONFIG physical_NPU=3 groups=${groups[*]} batches=${batches[*]} candidate_blocks=2 calls_per_graph=10 baseline_runs=0" >&3
+    "$PYTHON" -B "$matrix_tool" preflight "$out" "$matrix_archive" >&3
+elif [[ $live_pair == 1 ]]; then
     printf '%s\n' "$BS20_TAIL_CONTROLLER_REV" > "$out/controller.txt"
     touch "$out/live_identity_ready"
     echo "CONFIG physical_NPU=$peer_physical_npu BS20 groups=${groups[*]} calls_per_graph=10 protocol=live_same_card archived_controls=0" >&3
@@ -446,7 +468,9 @@ elif (( fixed )); then
 fi
 # Use the same registered CPU memory placement for the serial and fused arms.
 placement="auto auto"
-if [[ -n $audit_mode ]]; then
+if [[ -n $matrix_archive ]]; then
+    placement=$("$PYTHON" -B "$workers/large_batch_placement.py" get "$matrix_archive/g7/bs32/block1/fused/thp.json")
+elif [[ -n $audit_mode ]]; then
     placement=$("$PYTHON" -B "$controller_root/tests/operators/lifetch/support/large_batch_placement.py" get "$PEER_AUDIT_REFERENCE/g${groups[0]}/bs${batches[0]}/block1/fused/thp.json")
 elif [[ -n $follow_ref ]]; then
     placement=$("$PYTHON" -B "$workers/large_batch_placement.py" get "$follow_ref/g7/bs32/block1/fused/thp.json")
@@ -512,7 +536,7 @@ run_arm() (
     if [[ -n ${BS32_STREAM_FIXED_ROOT:-} ]]; then
         export BS32_STREAM_GROUP=$group
     fi
-    if [[ -n $tail_pair ]]; then
+    if [[ -n $tail_pair || -n $matrix_archive ]]; then
         hbm_status=$("$PYTHON" -B "$controller_root/tests/operators/lifetch/support/packed_hbm.py" \
             --batch "$batch" --wait "${PEER_PACKED_HBM_WAIT:-0}") ||
             { echo "$hbm_status" >&3; exit 1; }
@@ -522,7 +546,7 @@ run_arm() (
     fi
     dir="$pair/$arm"
     mkdir "$dir"
-    if [[ -n $tail_pair ]]; then printf '%s\n' "$hbm_status" > "$dir/hbm.txt"; fi
+    if [[ -n $tail_pair || -n $matrix_archive ]]; then printf '%s\n' "$hbm_status" > "$dir/hbm.txt"; fi
     port=$("$PYTHON" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
     "${command[@]}" --listen 127.0.0.1 --port "$port" --memory-page-mode thp 9>&- >"$dir/cpu.log" 2>&1 &
     server=$!
@@ -543,6 +567,19 @@ run_arm() (
     grep -Fq "LISTEN address=127.0.0.1 port=$port" "$dir/cpu.log" || { tail -20 "$dir/cpu.log"; exit 1; }
     "$PYTHON" -B "$helpers/support/peer_thp.py" --unified-sdk --pid "$server" --log "$dir/cpu.log" --output "$dir/thp.json" --timeout 7200 9>&- &
     monitor=$!
+    if [[ -n $matrix_archive ]]; then
+        local matrix_worker="$controller_root/tests/operators/lifetch/support/large_matrix_worker.py"
+        (cd "$dir" && timeout --kill-after=30s 7200s "$PYTHON" -B "$matrix_worker" \
+            "$root" "$group" "$batch" "$trace" "$sdk" "127.0.0.1:$port" "$prepared_bank" "$dir") > "$dir/worker.log" 2>&1 || {
+            rc=$?
+            tail -25 "$dir/worker.log" >&3
+            echo "FAILED G$group BS$batch rc=$rc LOG=$dir/worker.log" >&3
+            exit "$rc"
+        }
+        wait "$monitor"
+        monitor=
+        return
+    fi
     if [[ -n $tail_pair ]]; then
         local tool
         local -a pair_args=("$root")
@@ -629,6 +666,11 @@ run_arm() (
     wait "$monitor"
     monitor=
 )
+if [[ -n $matrix_archive ]]; then
+    source "$controller_root/tests/operators/lifetch/support/large_q4_matrix_loop.sh"
+    run_large_q4_matrix
+    exit 0
+fi
 if [[ -n $tail_pair ]]; then
     if [[ $live_pair == 1 ]]; then
         source "$controller_root/tests/operators/lifetch/support/bs20_live_pair_loop.sh"

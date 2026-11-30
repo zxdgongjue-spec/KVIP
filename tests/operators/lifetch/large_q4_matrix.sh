@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+repo=${1:?KVIP repository}
+rev=${2:?controller revision}
+mode=${3:-b24}
+[[ $rev =~ ^[0-9a-f]{40}$ && $# -le 3 ]] || exit 2
+[[ $(git -C "$repo" rev-parse --verify "$rev^{commit}") == "$rev" ]]
+work=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
+case "$mode" in
+    b20-review)
+        # Standard library only. Read both finished sessions on their original host.
+        python=/usr/local/python3.12.13/bin/python3
+        if [[ ! -x $python ]]; then python=python3; fi
+        git -C "$repo" show "${rev}:tests/operators/lifetch/support/bs20_gate_recheck.py" |
+            "$python" -B - "$work"
+        exit
+        ;;
+    b24) ;;
+    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION [b24|b20-review]" >&2; exit 2 ;;
+esac
+archive="$work/peer-baseline/fixed-q4-packed.IWXS7N"
+[[ -s $archive/packed_summary.json && $(<"$archive/physical_npu.txt") == 3 &&
+   $(<"$archive/host.txt") == "$(uname -n)" ]] || {
+    echo "Missing B24 NPU3 two-block archive: $archive" >&2; exit 1;
+}
+mkdir -p "$work/fused-scan-sources"
+run="$work/fused-scan-sources/large-q4-matrix-$rev"
+exec 8>"$run.lock"
+flock 8
+if [[ -e $run ]] && [[ $(git -C "$run" rev-parse HEAD 2>/dev/null) != "$rev" || -n $(git -C "$run" status --porcelain) ]]; then
+    run=$(mktemp -d "$run.XXXXXX")
+    git -C "$repo" worktree add -q --detach "$run" "$rev"
+elif [[ ! -e $run ]]; then
+    git -C "$repo" worktree add -q --detach "$run" "$rev"
+fi
+flock -u 8
+exec 8>&-
+export PEER_G2_WORK="$work" PEER_LOCAL_ONLY=1 PEER_PHYSICAL_NPU=3 ASCEND_RT_VISIBLE_DEVICES=3
+export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+export PEER_REPLAY_PYTHON=${PEER_REPLAY_PYTHON:-$work/peer-baseline/python-da318bdb/bin/python}
+export FIXED_Q4_BATCHES='32 28 24 20' FIXED_Q4_GROUPS='7 2 10 4 17'
+unset PEER_TIMED_SOURCE KVAF_CPU_UB_DEVICE PEER_LARGE_COLD_WINDOWS PEER_FOUR_WINDOW_RANKS PEER_FOUR_WINDOW_CARRY PEER_PACKED_RESUME PEER_BS32_LI
+unset PEER_FOUR_RANK_AUDIT PEER_FOUR_RANK_FOLLOWUP PEER_RANK_DIAG_SOURCE PEER_LOCAL_WINDOW_CLOCKS
+unset BS20_TAIL_PAIR_ROOT BS20_TAIL_LIVE BS20_ROSTER_ARM BS20_SCORE_HELPERS BS20_SCORE_DONOR_PHASE
+unset BS20_ROSTER_FIXED_ROOT BS20_ROSTER_PLACEMENT_ROOT BS32_STREAM_ARM BS32_STREAM_FIXED_ROOT BS32_STREAM_PLACEMENT_ROOT
+exec bash "$run/tests/operators/lifetch/large_batch_npu4.sh" --combined-matrix "$archive"

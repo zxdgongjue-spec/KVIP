@@ -84,11 +84,11 @@ def fixed_stage_records(events, scope, *, fused, batch, strict_bounds=False, exp
         }
     )
     if expected_tail is not None:
-        if not fused or (batch, expected_tail) not in (
+        matrix_tail = batch in (20, 24, 28, 32) and expected_tail == f"v9_parallel_terminal_large_bs{batch}_fine_order"
+        if not fused or (not matrix_tail and (batch, expected_tail) not in (
             (32, "v9_test_two_row_terminal"), (20, "v9_parallel_terminal_large_bs20_overlap"),
             (20, "v9_parallel_terminal_large_bs20_row_order"), (20, "v9_parallel_terminal_large_bs20_stage_order"),
-            (20, "v9_parallel_terminal_large_bs20_fine_order"),
-        ):
+        )):
             raise ValueError(f"Unexpected experimental tail {expected_tail} for BS{batch}")
         names["tail"] = (expected_tail,)
     if expected_li23 is not None:
@@ -758,6 +758,9 @@ def run(args):
     sequence, donors = load(args.trace.resolve(), args.group, args.round, args.batch, args.cohort, args.prepared,
                             donor_phase=donor_phase)
     inputs = sequence.inputs
+    if os.environ.get("KVIP_LARGE_MATRIX_LI") == "1":
+        from large_two_cold import validate_matrix_inputs
+        validate_matrix_inputs(inputs)
     pages = ReplayPagePlan(sequence)
     fingerprint = input_digest(inputs, pages, donors)
     identity = dict(
@@ -863,8 +866,13 @@ def run(args):
     scratch_existed = (args.output / "export_only_prof_dir").exists()
     if args.packed_ten:
         from fixed_q4_packed_worker import measure_packed, save_packed
-        benchmark = partial(measure_packed, ex, proofs, serial, window_density=args.window_density,
-                            carry_credit=args.carry_credit, **roster)
+        if os.environ.get("KVIP_LARGE_MATRIX_LI") == "1":
+            from large_matrix_worker import measure_matrix, measurement_block
+            proofs["measurement_block"] = measurement_block(args.output, args.group, args.batch)
+            benchmark = partial(measure_matrix, ex, proofs, serial, timed=repo)
+        else:
+            benchmark = partial(measure_packed, ex, proofs, serial, window_density=args.window_density,
+                                carry_credit=args.carry_credit, **roster)
     else:
         benchmark = partial(measured_replays, ex, proofs, serial)
     result = ex.run_path(cfg, args.output / "path", sequence, pages, fused=fused, measure=benchmark,

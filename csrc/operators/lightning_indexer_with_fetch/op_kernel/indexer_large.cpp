@@ -258,6 +258,28 @@ __aicore__ inline uint32_t Plan(const Inputs& input, bool helper, RowPlan* plans
         plans[0] = RowCost<Cold>(input, input.core);
         return 1;
     }
+#if KVIP_LARGE_MATRIX_LI
+    // The fixed-shape replay certifies equal cold page counts before capture.
+    // For BS24 and BS28 every helper has exactly three or seven rows. Both
+    // sides derive the original quota from their own row. The general path
+    // reads every row's GM length before detecting that the counts are equal.
+    if constexpr (Cold) {
+        if (input.shape.batch == 24 || input.shape.batch == 28) {
+            const uint32_t count = input.shape.batch / input.helpers;
+            const uint32_t first = helper ? input.core - input.shape.batch : input.core;
+            RowPlan same = RowCost<true>(input, first);
+            same.quota = same.tiles / (count + 1);
+            plans[0] = same;
+            if (helper) {
+                for (uint32_t i = 1; i < count; ++i) {
+                    plans[i] = same;
+                    plans[i].row = first + i * input.helpers;
+                }
+            }
+            return count;
+        }
+    }
+#endif
     uint32_t costs[32], order[32];
     for (uint32_t row = 0; row < input.shape.batch; ++row) {
         auto plan = RowCost<Cold>(input, row);
@@ -373,6 +395,13 @@ __aicore__ inline void PublishProgress(const Inputs& input, uint32_t row, uint32
 }
 
 __aicore__ inline void JoinThreshold(const Inputs& input, uint32_t row) {
+#if KVIP_LARGE_MATRIX_LI
+    // Only the vector stage reads the seed thresholds. Cube can enter cold
+    // score setup early. Fixpipe still waits for both vector lanes' UB credits.
+    if ASCEND_IS_AIC {
+        if (input.shape.batch != 20) return;
+    }
+#endif
     for (uint32_t q = 0; q < 4; ++q) {
         input.Wait(row, q, 1);
     }

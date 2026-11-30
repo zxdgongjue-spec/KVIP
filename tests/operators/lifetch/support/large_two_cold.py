@@ -20,6 +20,22 @@ COLD_SYMBOL = {"two-cold": "v9_li_large_two_cold", "split-role": "v9_li_large_bs
                "shared-final": "v9_li_large_bs32_shared_final", "four-ranks": "v9_li_large_four_ranks"}
 
 
+MATRIX_SYMBOL = "v9_li_large_matrix"
+
+
+def validate_matrix_inputs(inputs):
+    import numpy as np
+    g = inputs.geometry
+    ends = np.asarray(inputs.query_ends)
+    if (g["batch"] not in (20, 24, 28, 32) or ends.shape != (g["batch"], 4)
+            or g["resident"] != 16384 or g["history"] != 131328 or g["token_bytes"] != 656):
+        raise ValueError("Expected 128K fixed-length BS20/24/28/32 Q4 inputs")
+    tiles = (ends.max(axis=1).astype(np.int64) + 127) // 128
+    if (np.any(ends <= 0) or np.any(ends > g["history"]) or not np.all(tiles == tiles[0])
+            or tiles[0] - g["resident"] // 128 < 24):
+        raise ValueError("The matrix scorer requires all rows to have the same number of cold pages")
+
+
 def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", *, trace_sibling=False):
     if policy not in WINDOW_GRANTS:
         raise ValueError(f"Unknown large-batch window policy {policy!r}")
@@ -31,6 +47,11 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
     guarded = bool(os.environ.get("BS20_ROSTER_FIXED_ROOT"))
     stream_arm = os.environ.get("BS32_STREAM_ARM")
     stream_guard = bool(os.environ.get("BS32_STREAM_FIXED_ROOT"))
+    matrix = os.environ.get("KVIP_LARGE_MATRIX_LI") == "1"
+    if matrix:
+        if policy != "four-ranks" or arm or stream_arm or stream_guard or guarded:
+            raise ValueError("Matrix LI requires original four-window owners and natural GETs")
+        digest.update(b":fixed-matrix-score")
     if stream_guard and not stream_arm:
         raise ValueError("A BS32 ordered control requires an explicit fixed or stream arm")
     if stream_arm is not None:
@@ -91,6 +112,8 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
                 if policy == "four-ranks":
                     configure.extend([f"-DKVIP_TEST_WINDOW_RANK1={FOUR_WINDOW_RANKS[1]}",
                                       f"-DKVIP_TEST_WINDOW_RANK2={FOUR_WINDOW_RANKS[2]}"])
+                if matrix:
+                    configure.append("-DKVIP_LARGE_MATRIX_LI=ON")
                 if stream_arm == "stream":
                     configure.append("-DKVIP_BS32_STREAM_RANK=ON")
                 if stream_guard:
@@ -114,6 +137,9 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
               else experimental.kvip_test_two_cold_forward)
     launch.argtypes = [ctypes.c_void_p] * 6
     launch.restype = ctypes.c_uint32
+    launch.matrix_li = matrix
+    if matrix:
+        launch.matrix_library = str(library.resolve())
     launch.trace_only = trace_sibling
     launch.window_policy = policy
     launch.window_limit = max(WINDOW_GRANTS[policy])
@@ -130,6 +156,8 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
 
 
 def attach(state, launch):
+    if getattr(launch, "matrix_li", False):
+        validate_matrix_inputs(state.initial)
     regular = state.rotating.library
     if state.forward.terminal is None:
         raise ValueError("Large-batch window experiment requires the four-Q private terminal path")
