@@ -215,7 +215,41 @@ void run_variable(const char* name,const Lengths& ks,const Queries& qs,
     if(supported)std::printf("VARLEN_CASE_PASS %s H_cap=%u min_K=%u max_K=%u\n",
         name,h,min_k,max_k);
 }
+void verify_shape_admission(){
+    auto make_shape=[](uint32_t history){
+        rotating::RuntimeShape s{};
+        s.batch=16;s.history=history;s.resident=16384;s.indexHeads=32;
+        s.aicCount=32;s.splitQ=1;s.rounds=8;s.tokenBytes=656;
+        return s;
+    };
+    auto legacy=make_shape(524288);
+    require(rotating::PrepareShape(&legacy)==100000,
+            "legacy LI history cap must remain unchanged");
+    auto nextgen=make_shape(524288);
+    require(rotating::PrepareNextgenShape(&nextgen)==0,
+            "NextGen 512K shape admission");
+    require(nextgen.liCores==32&&nextgen.finalWorkers==4&&
+            nextgen.finalCores==64&&nextgen.serviceLanes==8,
+            "NextGen derived shape fields");
+    auto h128=make_shape(131072);
+    require(rotating::PrepareNextgenShape(&h128)==0,
+            "NextGen 128K compatibility");
+    auto too_large=make_shape(524544);
+    require(rotating::PrepareNextgenShape(&too_large)==100000,
+            "NextGen history upper bound");
+    auto wrong_batch=make_shape(524288);wrong_batch.batch=8;
+    require(rotating::PrepareNextgenShape(&wrong_batch)==100000,
+            "NextGen batch admission");
+    auto wrong_resident=make_shape(524288);wrong_resident.resident=32768;
+    require(rotating::PrepareNextgenShape(&wrong_resident)==100000,
+            "NextGen resident admission");
+    auto wrong_workers=make_shape(524288);wrong_workers.finalWorkers=2;
+    require(rotating::PrepareNextgenShape(&wrong_workers)==100000,
+            "NextGen final worker admission");
+    std::puts("C2_1_NEXTGEN_SHAPE_ADMISSION_PASS");
+}
 int main(){
+    verify_shape_admission();
     auto q4=fill(4);
     run("V01_uniform32k",fill(32768),q4,true);
     run("V02_uniform128k",fill(131072),q4,true);
