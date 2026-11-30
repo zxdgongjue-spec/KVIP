@@ -250,15 +250,17 @@ def report_portable(args, out, archive):
     card = int(field(out, "physical_npu"))
     site = result_site(out)
     index = out / f"{site.lower()}_npu{card}_reference_roots.json"
+    if args.mode == "preflight" or (args.mode == "placement" and not index.exists()):
+        # Standalone diagnostics may request placement before a matrix preflight.
+        sources = [d for d in out.parent.iterdir() if d.is_dir() and d != out and compatible_source(out, d)]
+        sources.sort(key=lambda d: (d.stat().st_mtime_ns, d.name), reverse=True)
+        roots = [d.name for d in sources]
+        atomic_json(index, roots)
+    else:
+        roots = json.loads(index.read_bytes())
     if args.mode == "preflight":
-        # A single directory-level scan. Each later invocation reads just the
-        # indexed canonical same-card archives and their requested cell.
-        roots = [d for d in out.parent.iterdir() if d.is_dir() and d != out and compatible_source(out, d)]
-        roots.sort(key=lambda d: (d.stat().st_mtime_ns, d.name), reverse=True)
-        atomic_json(index, [d.name for d in roots])
         print(f"REFERENCE_READY historical=B24_NPU3 cases=20 same_card_reference_roots={len(roots)} baseline_runs=0")
         return
-    roots = json.loads(index.read_bytes())
     if args.mode == "placement":
         published = rows[args.group, args.batch]
         for arm in ("serial", "fused"):
