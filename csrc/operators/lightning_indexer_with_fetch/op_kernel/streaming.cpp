@@ -1047,14 +1047,21 @@ __aicore__ inline void FinalizeStreaming(__gm__ Args* a,uint32_t b){
  // This request's resolver core owns its prefetch CQ; Q workers only wait
  // on this request's flag when a conflicting range exists.
  uint64_t polls=0,drain=0,arrival=0;
+ // Diagnostic: capture the drain contract around CompletePrefetch. Its inner
+ // DrainQueue returns {0,0,0} without touching the CQ when `pending` is zero,
+ // so a zero here next to a live sq/cq gap means "skipped", not "clean".
+ uint64_t pendingBefore=asc_ldcg(&row->pending);
 #if V9_UBMEM
  auto prefetchStatus=UbmemStatusAt(ctx,b);
  kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(prefetchStatus),128);
  if(row->pending || prefetchStatus[2]!=row->requests)row->error|=kUbmemIncomplete;
  arrival=GetSystemCycle();
 #else
- CompletePrefetch(ctx,b,true,profile?&polls:nullptr,profile?&drain:nullptr,profile?&arrival:nullptr);
+ CompletePrefetch(ctx,b,true,&polls,&drain,&arrival);
 #endif
+ ft[24]=pendingBefore;ft[25]=asc_ldcg(&row->pending);ft[26]=asc_ldcg(&row->error);
+ ft[27]=asc_ldcg(&row->requests);ft[28]=polls;
+ kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(ft),32*8);
  if(profile){ft[4]=GetSystemCycle();ft[5]=polls;ft[6]=drain;ft[7]=arrival;}error|=row->error;flags[7].error=error;flags[7].ready=1;
  kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(flags+7),kBatchFlagPayloadBytes);
  uint32_t deferredPrefix=0;
@@ -1158,6 +1165,8 @@ __aicore__ inline void FinalizeStreaming(__gm__ Args* a,uint32_t b){
  kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(info),128);
  kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(row)+960,64);
  if(error || updateError){
+  ft[29]=updateError;ft[30]=uint32_t(error);ft[31]=asc_ldcg(info);
+  kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(ft),32*8);
   Simt::VF_CALL<CompleteEarlyUpdate<256>>(Simt::Dim3{256,1,1},update,b,error);
   SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
  }
