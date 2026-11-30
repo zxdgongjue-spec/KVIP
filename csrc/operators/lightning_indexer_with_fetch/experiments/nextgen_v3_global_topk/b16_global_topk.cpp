@@ -4,6 +4,7 @@
 // Initial admission: Q4/B16, tile-aligned ranges, all rows >= K, <=8 shards,
 // positive sortable scores (zero is minimum padding). No production changes.
 #include "kernel_operator.h"
+#include "nextgen_stage_status.h"
 #if defined(__CCE_AICORE__)
 #include "indexer_types.h"
 #include "topk.h"
@@ -16,8 +17,8 @@ static_assert(sizeof(Task)==16,"task ABI");
 }
 #endif
 // Binding: candidate scores, candidate indices, Tasks, row offsets[65],
-// candidate row IDs[2*N] sorted by S2 begin for each query,
-// control[4]={magic,version,H,N}, lengths[16], final indices[64,K].
+// candidate row IDs[2*N], control[4], lengths[16], final indices[64,K],
+// Visible[64], completion status[64][16].
 extern "C" __global__ __aicore__ void v9_b16_global_topk_kernel(GM_ADDR bindings) {
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
@@ -25,35 +26,64 @@ extern "C" __global__ __aicore__ void v9_b16_global_topk_kernel(GM_ADDR bindings
         using namespace AscendC;
         using namespace b16_merge;
         auto a=reinterpret_cast<__gm__ const uint64_t*>(bindings);
-        for(uint32_t i=0;i<9;++i) if(!a[i]) return;
+        for(uint32_t i=0;i<10;++i) if(!a[i]) return;
         const uint32_t row=GetBlockIdx();
         if(row>=B*Q) return;
+        auto completion=reinterpret_cast<__gm__ uint32_t*>(a[9]);
         auto ctrl=reinterpret_cast<__gm__ const uint32_t*>(a[5]);
         const uint32_t h=ctrl[2],n=ctrl[3];
-        if(ctrl[0]!=MAGIC||ctrl[1]!=2||(h<8192U||h>524288U||h%256U!=0)||n==0||n>256) return;
+        if(ctrl[0]!=MAGIC||ctrl[1]!=2||(h<8192U||h>524288U||h%256U!=0)||n==0||n>256) {
+            nextgen::PublishStageStatus(completion,row,
+                nextgen::kStageErrorBase+10,0,0,10);
+            return;
+        }
         auto tasks=reinterpret_cast<__gm__ const Task*>(a[2]);
         auto offsets=reinterpret_cast<__gm__ const uint32_t*>(a[3]);
         auto ids=reinterpret_cast<__gm__ const uint32_t*>(a[4]);
         auto lengths=reinterpret_cast<__gm__ const uint32_t*>(a[6]);
         const uint32_t first=offsets[row],last=offsets[row+1];
         if(offsets[0]!=0||offsets[B*Q]!=2*n||first>=last||last>2*n||
-           last-first>MAX_SHARDS) return;
+           last-first>MAX_SHARDS) {
+            nextgen::PublishStageStatus(completion,row,
+                nextgen::kStageErrorBase+11,0,0,11);
+            return;
+        }
         const uint32_t b=row/Q,q=row%Q,shards=last-first;
-        if(lengths[b]<K||lengths[b]>h||lengths[b]%TILE) return;
+        if(lengths[b]<K||lengths[b]>h||lengths[b]%TILE) {
+            nextgen::PublishStageStatus(completion,row,
+                nextgen::kStageErrorBase+12,0,0,12);
+            return;
+        }
         auto visible=reinterpret_cast<__gm__ const uint32_t*>(a[8]);
         const uint32_t v=visible[row];
-        if(v>lengths[b]||(v!=0&&v<K)) return;
+        if(v>lengths[b]||(v!=0&&v<K)) {
+            nextgen::PublishStageStatus(completion,row,
+                nextgen::kStageErrorBase+13,0,0,13);
+            return;
+        }
         uint32_t end=0;
         for(uint32_t j=first;j<last;++j) {
             uint32_t id=ids[j];
-            if(id>=2*n) return;
+            if(id>=2*n) {
+                nextgen::PublishStageStatus(completion,row,
+                    nextgen::kStageErrorBase+14,j-first,0,14);
+                return;
+            }
             const uint32_t t=id/2;
             const uint32_t lo=tasks[t].begin,hi=tasks[t].end;
             if(tasks[t].batch!=b||tasks[t].group!=q/2||id%2!=q%2||
-               lo!=end||lo>=hi||hi>lengths[b]/TILE) return;
+               lo!=end||lo>=hi||hi>lengths[b]/TILE) {
+                nextgen::PublishStageStatus(completion,row,
+                    nextgen::kStageErrorBase+15,j-first,0,15);
+                return;
+            }
             end=hi;
         }
-        if(end!=lengths[b]/TILE) return;
+        if(end!=lengths[b]/TILE) {
+            nextgen::PublishStageStatus(completion,row,
+                nextgen::kStageErrorBase+16,shards,0,16);
+            return;
+        }
         GlobalTensor<uint16_t> cs;
         GlobalTensor<uint32_t> ci,out;
         cs.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(a[0]));
@@ -71,6 +101,7 @@ extern "C" __global__ __aicore__ void v9_b16_global_topk_kernel(GM_ADDR bindings
             SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
             pipe.Destroy();
+            nextgen::PublishStageStatus(completion,row,nextgen::kStageEmpty,shards,0,0);
             return;
         }
         if(shards==1) {
@@ -80,6 +111,7 @@ extern "C" __global__ __aicore__ void v9_b16_global_topk_kernel(GM_ADDR bindings
             DataCopy(out,idx,K);
             PipeBarrier<PIPE_ALL>();
             pipe.Destroy();
+            nextgen::PublishStageStatus(completion,row,nextgen::kStageComplete,1,(v+TILE-1)/TILE,0);
             return;
         }
         topk::LITopk<uint16_t> op;
@@ -142,6 +174,8 @@ extern "C" __global__ __aicore__ void v9_b16_global_topk_kernel(GM_ADDR bindings
         SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
         pipe.Destroy();
+        nextgen::PublishStageStatus(completion,row,nextgen::kStageComplete,
+                                   shards,(v+TILE-1)/TILE,0);
     }
 #endif
 }
