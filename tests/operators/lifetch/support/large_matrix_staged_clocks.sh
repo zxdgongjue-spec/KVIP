@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: Apache-2.0
+# One diagnostic graph per batch with the fixed two-row schedule and natural GETs.
+run_large_matrix_staged_clocks() {
+    local group=7 batch trace prepared_bank pair cell receipt placement backup
+    local first="$out/g7/bs20/block1/fused"
+    matrix_prepare_group "$group"
+    for batch in "${batches[@]}"; do
+        pair="$out/g7/bs$batch/block1"
+        cell="$pair/fused"
+        if [[ -f $cell/placement_verified && -s $cell/staged_clocks.json ]]; then
+            echo "REUSED G7 BS$batch staged_clocks" >&3
+            continue
+        fi
+        if [[ $batch != 20 ]]; then
+            receipt="$first/thp.json"
+        elif [[ -d $matrix_archive ]]; then
+            receipt="$matrix_archive/g7/bs20/block1/fused/thp.json"
+        else
+            receipt=$("$PYTHON" -B "$workers/large_matrix_staged_report.py" placement "$out")
+            if [[ -z $receipt ]]; then receipt=$(matrix_local_placement 7 20 1); fi
+        fi
+        if [[ -n $receipt ]]; then
+            placement=$("$PYTHON" -B "$workers/large_batch_placement.py" get "$receipt")
+            read -r planned_node planned_adapter <<<"$placement"
+            set_cpu_placement "$planned_node" "$planned_adapter" archived
+        else
+            planned_node=auto
+            planned_adapter=auto
+            set_cpu_placement auto auto
+        fi
+        mkdir -p "$pair"
+        if [[ -e $cell ]]; then
+            backup=$(mktemp -d "$pair/incomplete.XXXXXX")
+            mv -- "$cell" "$backup/fused"
+        fi
+        echo "CASE_BEGIN G7 BS$batch fixed_two_row inherited_four_windows physical_NPU=$peer_physical_npu" >&3
+        PEER_MATRIX_TAIL=fine_order run_arm "$group" "$batch" "$trace" fused "$pair"
+        [[ -s $cell/staged_clocks.json ]]
+        "$PYTHON" -B "$workers/large_batch_placement.py" get "$cell/thp.json" >/dev/null
+        if [[ -n $receipt ]]; then
+            "$PYTHON" -B "$workers/large_batch_placement.py" compare "$receipt" "$cell/thp.json"
+        fi
+        touch "$cell/placement_verified"
+    done
+    "$PYTHON" -B "$workers/large_matrix_staged_report.py" report "$out" >&3
+}

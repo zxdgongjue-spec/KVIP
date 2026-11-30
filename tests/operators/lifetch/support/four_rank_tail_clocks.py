@@ -179,7 +179,6 @@ def decode(stamps, detail, mhz, window_events=None, final_observations=None):
 
 
 def attach_probe(state, repo, library=None):
-    import torch
     launch = state.large_window_launch
     require(launch.window_policy == "four-ranks" and not launch.trace_only, "Expected original timed LI")
     lib = library
@@ -187,7 +186,13 @@ def attach_probe(state, repo, library=None):
         # Only the primary state built the image. All nine replicas reuse that image and live lease.
         _, normal, sdk_build, soc, _ = state.large_window_build_args
         lib = build_probe(repo, normal, sdk_build, soc)
-    tail = ctypes.cast(lib.kvip_test_terminal_clocks, ctypes.c_void_p)
+    return bind_probe_image(state, lib, "kvip_test_terminal_clocks")
+
+
+def bind_probe_image(state, lib, symbol):
+    import torch
+    launch = state.large_window_launch
+    tail = ctypes.cast(getattr(lib, symbol), ctypes.c_void_p)
     hot = ctypes.cast(state.rotating.library.aclrtlaunch_v9_li_large_hot, ctypes.c_void_p)
     fwd, terminal = state.forward, state.forward.terminal
     words = torch.zeros((3, state.batch, 4, 32), dtype=torch.int64, device=state.device)
@@ -200,9 +205,14 @@ def attach_probe(state, repo, library=None):
     state._terminal_probe = (words, lib, pointer, old_pointer, saved)
     fwd.events_src.fill_(-1)
     fwd.events_dst.fill_(-1)
-    terminal.workspace[32:40].copy_(pointer)
-    fwd.terminal_function = lambda a,b,s,shape: launch(a,b,s,shape,hot,tail)
-    fwd.set_diagnostics(True)
+    try:
+        terminal.workspace[32:40].copy_(pointer)
+        fwd.terminal_function = lambda a,b,s,shape: launch(a,b,s,shape,hot,tail)
+        fwd.set_diagnostics(True)
+    except BaseException:
+        # This state has not been submitted, or added to the graph's cleanup list.
+        restore_probe(state)
+        raise
     return lib
 
 

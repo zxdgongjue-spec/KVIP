@@ -118,12 +118,12 @@ if [[ -n $matrix_archive ]]; then
     [[ $root == "$controller_root" && -z $paired_arm && -z $tail_pair && ${BS20_SCORE_DONOR_PHASE:-0} == 0 &&
        ${batches[*]} == "32 28 24 20" && ${groups[*]} == "7 2 10 4 17" ]] ||
         { echo 'Use the pinned large_q4_matrix.sh combination and original donor rows' >&2; exit 2; }
-    if [[ ${PEER_MATRIX_STUDY:-} == tail-pair ]]; then
-        groups=(7)
-        batches=(20 32)
-    fi
     paired_arm=large-q4-combined
     packed_blocks=2
+    case ${PEER_MATRIX_STUDY:-} in
+        tail-pair) groups=(7); batches=(20 32) ;;
+        staged-clocks) groups=(7); batches=(20 24 32); packed_blocks=1 ;;
+    esac
 fi
 score_donor_phase=${BS20_SCORE_DONOR_PHASE:-0}
 case $score_donor_phase in
@@ -219,7 +219,7 @@ if [[ -n $tail_pair ]]; then
     mkdir -p "$out"
 elif [[ -n $matrix_archive ]]; then
     matrix_prefix=large-q4-matrix
-    if [[ ${PEER_MATRIX_STUDY:-} == tail-pair ]]; then matrix_prefix=large-q4-tail-pair; fi
+    if [[ -n ${PEER_MATRIX_STUDY:-} ]]; then matrix_prefix="large-q4-$PEER_MATRIX_STUDY"; fi
     out="$area/$matrix_prefix-$matrix_site-NPU$peer_physical_npu-$native-$(</proc/sys/kernel/random/boot_id)"
     mkdir -p "$out"
 elif [[ -n ${PEER_PACKED_RESUME:-} ]]; then
@@ -443,9 +443,13 @@ if [[ -n $matrix_archive ]]; then
     matrix_tool="$controller_root/tests/operators/lifetch/support/large_q4_combined_report.py"
     printf '%s\n' "$matrix_archive" > "$out/reference.txt"
     printf '%s\n' "$matrix_site" > "$out/site.txt"
-    printf '%s\n' 2 > "$out/candidate_blocks.txt"
-    echo "CONFIG site=$matrix_site physical_NPU=$peer_physical_npu groups=${groups[*]} batches=${batches[*]} candidate_blocks=2 calls_per_graph=10 baseline_runs=0" >&3
-    "$PYTHON" -B "$matrix_tool" preflight "$out" "$matrix_archive" >&3
+    printf '%s\n' "$packed_blocks" > "$out/candidate_blocks.txt"
+    if [[ ${PEER_MATRIX_STUDY:-} == staged-clocks ]]; then
+        echo "CONFIG site=$matrix_site physical_NPU=$peer_physical_npu G7 BS=20,24,32 independent_states=10 diagnostic_graphs_per_batch=1 baseline_runs=0" >&3
+    else
+        echo "CONFIG site=$matrix_site physical_NPU=$peer_physical_npu groups=${groups[*]} batches=${batches[*]} candidate_blocks=$packed_blocks calls_per_graph=10 baseline_runs=0" >&3
+        "$PYTHON" -B "$matrix_tool" preflight "$out" "$matrix_archive" >&3
+    fi
 elif [[ $live_pair == 1 ]]; then
     printf '%s\n' "$BS20_TAIL_CONTROLLER_REV" > "$out/controller.txt"
     touch "$out/live_identity_ready"
@@ -714,6 +718,9 @@ if [[ -n $matrix_archive ]]; then
     if [[ ${PEER_MATRIX_STUDY:-} == tail-pair ]]; then
         source "$workers/large_matrix_tail_pair.sh"
         run_large_matrix_tail_pair
+    elif [[ ${PEER_MATRIX_STUDY:-} == staged-clocks ]]; then
+        source "$workers/large_matrix_staged_clocks.sh"
+        run_large_matrix_staged_clocks
     else
         run_large_q4_matrix
     fi

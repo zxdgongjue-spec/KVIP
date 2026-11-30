@@ -16,7 +16,7 @@ BATCHES = (20, 24, 28, 32)
 ARMS = {"row_order": 0, "stage_order": 1, "fine_order": 2}
 
 
-def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False):
+def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, clocks=False):
     from kvip.runtime.build import build_failure, kvaf_build_paths
 
     cann, headers = kvaf_build_paths(sdk_build)
@@ -28,6 +28,11 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False):
                                    "retained_top.h", "window_gate.h")]
     sources += [support / "bs20_overlap_native" / n for n in ("near_row.h","ahead.h")]
     sources += [support / "terminal_two_row_native" / n for n in ("resume.h","device.h","binding_guard.h")]
+    if clocks:
+        if arm != "fine_order" or flow or batch not in (20, 24, 32):
+            raise ValueError("Staged clock build expects the natural BS20/24/32 fine-order tail")
+        sources += [owned / "clock_overlay.py", owned / "stage_clock.cmake",
+                    support / "terminal_batch_clock_native" / "device-clock.patch"]
     key = hashlib.sha256()
     for item in (str(normal), str(cann), str(headers), str(soc), arm, str(batch), str(int(flow))):
         key.update(item.encode() + b"\0")
@@ -45,12 +50,16 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False):
             with tempfile.TemporaryDirectory(dir=cache) as tmp, log.open("w") as output:
                 stage = Path(tmp)
                 for source in sources:
-                    shutil.copyfile(source, stage / source.name)
+                    name = "stage_batch_clock.patch" if source.name == "device-clock.patch" else source.name
+                    shutil.copyfile(source, stage / name)
+                if clocks:
+                    with (stage / "CMakeLists.txt").open("a") as cmake:
+                        cmake.write('\ninclude("${CMAKE_CURRENT_SOURCE_DIR}/stage_clock.cmake")\n')
                 for cmd in (
                     ["cmake", "-S", ".", "-B", "build", f"-DOP={op}", f"-DSOC_VERSION={soc}",
                      f"-DASCEND_CANN_PACKAGE_PATH={cann}", f"-DKVAF_INCLUDE={headers}",
                      f"-DKVIP_STAGE_ORDER={ARMS[arm]}", f"-DKVIP_STAGE_BATCH={batch}",
-                     f"-DKVIP_STAGE_FLOW={int(flow)}"],
+                     f"-DKVIP_STAGE_FLOW={int(flow)}", *(["-DKVIP_STAGE_CLOCKS=1"] if clocks else [])],
                     ["cmake", "--build", "build", "--target", "bs20_stages", "--parallel", "2"],
                 ):
                     status = subprocess.run(cmd, cwd=stage, stdout=output, stderr=subprocess.STDOUT)

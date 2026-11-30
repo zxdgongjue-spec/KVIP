@@ -37,6 +37,9 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
             or any(s.batch != batch or s.large_window_launch is not launch for s in states)):
         raise ValueError("Unexpected LI combination or capture shape")
     policy = os.environ.get("PEER_MATRIX_TAIL", "fine_order")
+    clocks = os.environ.get("PEER_MATRIX_STUDY") == "staged-clocks"
+    if clocks and (batch not in (20, 24, 32) or policy != "fine_order"):
+        raise ValueError("Expected BS20/24/32 and the natural fine-order tail in the diagnostic graph")
     if policy == "dynamic":
         from large_matrix_dynamic import bind_dynamic, read_dynamic_schedule
         tail_symbol, tail_key, tail_library = bind_dynamic(states, launch)
@@ -52,6 +55,11 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
     if any(getattr(s, "_bs20_flow", None) is not None or getattr(s, "_bs20_stage_guard", None) is not None
            for s in states):
         raise ValueError("The combined candidate requires natural GETs and an ungated tail")
+    if clocks:
+        from staged_clock_worker import measure
+        proofs.update(li_binary_sha256=sha256(launch.matrix_library),
+                      ordinary_tail_binary_sha256=sha256(tail_library), ordinary_tail_build_fingerprint=tail_key)
+        return measure(ex, proofs, oracle, torch, states, sequence.inputs, timed)
     # FrozenPackedRound validates the TopK score, all selected KV bytes, per-Q
     # transport receipts, slot mappings and private queue isolation for every call.
     frozen = FrozenPackedRound(states, sequence.inputs, oracle, True)
@@ -98,6 +106,8 @@ def run(args):
 
     if args.timed != Path(__file__).resolve().parents[4]:
         raise ValueError("LI, tail and replay controller require one clean, pinned checkout")
+    if os.environ.get("PEER_MATRIX_STUDY") == "staged-clocks" and args.group != 7:
+        raise ValueError("Staged-clock replay requires the G7 input")
     card = os.environ.get("PEER_PHYSICAL_NPU")
     if card not in CARDS or os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != card:
         raise ValueError("Expected a single visible physical NPU matching the selected card 0 through 7")

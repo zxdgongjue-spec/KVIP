@@ -20,13 +20,13 @@ case "$mode" in
     b20) site=B20; card=${4-7} ;;
     b20-npu0) [[ $# == 3 ]] || exit 2; site=B20; card=0 ;;
     b24) site=B24; card=${4-3} ;;
-    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION b20|b24 PHYSICAL_CARD [tail-pair]" >&2; exit 2 ;;
+    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION b20|b24 PHYSICAL_CARD [tail-pair|staged-clocks]" >&2; exit 2 ;;
 esac
 [[ $card =~ ^[0-7]$ ]] || { echo "Select one physical NPU, 0 through 7: $card" >&2; exit 2; }
 unset PEER_MATRIX_TAIL PEER_MATRIX_STUDY
 if (( $# == 5 )); then
-    [[ $5 == tail-pair ]] || { echo "Unknown matrix study: $5" >&2; exit 2; }
-    export PEER_MATRIX_STUDY=tail-pair
+    [[ $5 == tail-pair || $5 == staged-clocks ]] || { echo "Unknown matrix study: $5" >&2; exit 2; }
+    export PEER_MATRIX_STUDY="$5"
 fi
 archive=
 if [[ $site == B24 && $card == 3 ]]; then

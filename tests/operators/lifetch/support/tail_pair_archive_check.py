@@ -141,6 +141,7 @@ def report(root, export=False):
             packed.write_bytes(encoded)
             packed.replace(dest)
         print(f"RETURN_FILE={dest} bytes={dest.stat().st_size}")
+    return evidence
 
 
 def completed_archives(work, site, card):
