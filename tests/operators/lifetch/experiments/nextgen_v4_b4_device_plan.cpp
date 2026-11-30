@@ -109,15 +109,17 @@ void verify_device_plan(const MtpPacked& p,const Lengths& ks,const Visibility& v
     };
     auto bad=p;bad.n=257;reject(bad,h,ks,v,-1);
     bad=p;bad.offsets[32]=0;reject(bad,h,ks,v,-2);
-    bad=p;bad.tasks[0][3]=h/128+1;reject(bad,h,ks,v,-2);
+    bad=p;bad.tasks[0][3]=ks[bad.tasks[0][0]]/128+1;reject(bad,h,ks,v,-2);
     bad=p;bad.row_ids[0]=2*p.n;reject(bad,h,ks,v,-2);
     bad=p;bad.row_ids[0]^=1;reject(bad,h,ks,v,-2);
     bad=p;bad.row_offsets[1]=0;reject(bad,h,ks,v,-2);
     bad=p;bad.visible[0]^=1;reject(bad,h,ks,v,-3);
-    auto bk=ks;bk[0]-=128;reject(p,h,bk,v,-1);
+    auto bk=ks;bk[0]-=1;reject(p,h,bk,v,-1);
+    auto too_long=ks;too_long[0]=h+128;reject(p,h,too_long,v,-1);
+    auto too_visible=v;too_visible[0]=ks[0]+1;reject(p,h,ks,too_visible,-3);
     auto bv=v;bv[0]^=1;reject(p,h,ks,bv,-3);
     reject(p,h+1,ks,v,-1);
-    std::printf("DEVICE_PLAN_PACK_PASS N=%u H=%u bytes=%zu malformed=10\n",p.n,h,sizeof(image));
+    std::printf("DEVICE_PLAN_PACK_PASS N=%u H=%u bytes=%zu malformed=12\n",p.n,h,sizeof(image));
 }
 
 void run(const char* name,const Lengths& logical,const Queries& qs,bool supported,uint32_t forced_h=0){
@@ -175,6 +177,41 @@ void run(const char* name,const Lengths& logical,const Queries& qs,bool supporte
         name,h,shape_rc,a.max_tiles,b.max_tiles,out[0].predicted,out[1].predicted);
 }
 }
+void run_variable(const char* name,const Lengths& ks,const Queries& qs,
+                  bool supported,uint32_t forced_h=0){
+    const auto v=visibility(ks,qs);
+    const uint32_t max_k=*std::max_element(ks.begin(),ks.end());
+    const uint32_t min_k=*std::min_element(ks.begin(),ks.end());
+    const uint32_t h=forced_h?forced_h:((max_k+255U)/256U)*256U;
+    require(h>=max_k&&h%256==0&&h>=8192&&h<=524288,"variable H_cap");
+    uint32_t expected_total=0;
+    for(uint32_t g=0;g<32;++g)
+        expected_total+=(std::max(v[2*g],v[2*g+1])+127U)/128U;
+    MtpPacked out[2]{};
+    for(int m=0;m<2;++m){
+        const int rc=mtp_plan(ks.data(),v.data(),m,&out[m]);
+        require(rc==(supported?0:-1),"variable-K planner return code");
+        if(!supported)continue;
+        const auto& p=out[m];
+        verify_plan(p,ks,v);
+        verify_device_plan(p,ks,v,h);
+        const ActualWork w=clipped_work(p,v);
+        require(w.total_tiles==expected_total,"variable-K effective coverage");
+        if(p.mode==1){
+            require(p.features[2]==w.max_tiles&&
+                    p.features[3]==w.total_tiles&&
+                    p.features[1]==w.active_tasks,
+                    "variable-K clip model work parity");
+        }
+        if(m==0)require(p.n==32&&p.label==0&&p.mode==0,
+                        "variable-K count baseline");
+        std::printf("VARLEN_H_CASE %s mode=%d H_cap=%u min_K=%u max_K=%u N=%u model_max=%u clipped_max=%u active=%u empty_cores=%u\n",
+            name,m,h,min_k,max_k,p.n,p.features[2],w.max_tiles,
+            w.active_tasks,w.empty_cores);
+    }
+    if(supported)std::printf("VARLEN_CASE_PASS %s H_cap=%u min_K=%u max_K=%u\n",
+        name,h,min_k,max_k);
+}
 int main(){
     auto q4=fill(4);
     run("V01_uniform32k",fill(32768),q4,true);
@@ -211,5 +248,19 @@ int main(){
     run("F18_one128k_15short",one128,q4,true,131072);
     auto two128=fill(16384);two128[0]=two128[1]=131072;
     run("F19_two128k_14short_q56",two128,q56,true,131072);
+
+    // C2.1: physical request lengths differ while Score rows share H_cap.
+    auto var4=tiers({512,256,128,64});
+    run_variable("C21_varlen_4tier_q64",var4,q4,true);
+    auto var_hcap=tiers({256,128,64,32});
+    run_variable("C21_varlen_hcap512k_allshort_q64",var_hcap,q4,true,524288);
+    auto var56q3=q56;
+    run_variable("C21_varlen_4tier_q56_q3",var4,var56q3,true);
+    auto var56q2=q2;
+    run_variable("C21_varlen_4tier_q56_q2",var4,var56q2,true);
+    auto var60=q60;
+    run_variable("C21_varlen_4tier_q60",var4,var60,true);
+
     std::puts("B4_DEVICE_PLAN_HOST_CONTRACT_PASS");
+    std::puts("C2_1_VARLEN_DEVICE_PLAN_HOST_CONTRACT_PASS");
 }
