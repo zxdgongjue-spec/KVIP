@@ -22,7 +22,8 @@ def work_digests(journal):
             for name, key in (("windows", "w"), ("tail_by_q", "q"))}
 
 
-def decode_call(stamps, extra, observed, window_events, traffic, schedule, mhz):
+def decode_call(stamps, extra, observed, window_events, traffic, schedule, mhz, *, long_row_batches=4,
+                all_window_posts=False):
     batch = len(stamps)
     teams = [[r] for r in schedule["singles"]] + schedule["pairs"]
     require(len(teams) == 16 and sorted(r for team in teams for r in team) == list(range(batch))
@@ -49,7 +50,7 @@ def decode_call(stamps, extra, observed, window_events, traffic, schedule, mhz):
         queries = []
         for q, own in enumerate(qcounts):
             s, x, seen = stamps[r][q], extra[r][q], observed[r][q]
-            ends = expected_final_prefixes(own, sum(qcounts))
+            ends = expected_final_prefixes(own, sum(qcounts), long_row_batches)
             require(s[0] <= s[1] <= s[2] <= s[3] <= s[14] <= s[15] <= s[4] <= s[10]
                     and s[20] == own and x[0] == len(ends) and x[1:1+len(ends)] == ends,
                     f"R{r} Q{q+1}: incomplete stages or different GET prefix")
@@ -86,6 +87,14 @@ def decode_call(stamps, extra, observed, window_events, traffic, schedule, mhz):
         events = [w[r] for w in window_events]
         known = all(e[2] >> 32 == w and e[3] & 0xffffffff == 1 and e[10] == wcounts[w]
                     for w, e in enumerate(events))
+        if all_window_posts:
+            pf["window_transfers"] = []
+            if known and pending == len(active):
+                for w, tick in zip(active, recv[:pending], strict=True):
+                    event = events[w]
+                    if 0 < event[11] <= event[12] <= tick:
+                        pf["window_transfers"].append(dict(window=w, tokens=wcounts[w],
+                            first_post_us=us(event[11]), last_post_us=us(event[12]), cq_seen_us=us(tick)))
         if known and pending == len(active) and 3 in active:
             pf["last_window_cq_us"] = us(recv[pending-1])
             if 0 < events[3][11] <= events[3][12] <= begin:
@@ -99,7 +108,7 @@ def decode_call(stamps, extra, observed, window_events, traffic, schedule, mhz):
                 last_finishing=dict(row=r, query=q, team=routes[r][0], exit_us=us(latest), ties=ties))
 
 
-def measure(ex, proofs, oracle, torch, states, inputs, timed, *, visibility=False):
+def measure(ex, proofs, oracle, torch, states, inputs, timed, *, visibility=False, all_window_posts=False):
     from types import SimpleNamespace
     from bs20_stage_candidate import build, read_schedule
     from bs20_tail_graph import replay
@@ -112,7 +121,8 @@ def measure(ex, proofs, oracle, torch, states, inputs, timed, *, visibility=Fals
     _, normal, sdk, soc, _ = first.large_window_build_args
     if visibility and first.batch != 32:
         raise ValueError("First-wave visibility is defined for the G7 BS32 staged graph")
-    options = {"clocks": True}
+    long_row_batches = getattr(first, "terminal_long_row_batches", 4)
+    options = {"clocks": True, "three_batches": long_row_batches == 3}
     if visibility:
         options["visibility"] = True
     lib, fingerprint = build(timed, normal, sdk, soc, "fine_order", first.batch, **options)
@@ -123,6 +133,8 @@ def measure(ex, proofs, oracle, torch, states, inputs, timed, *, visibility=Fals
 
     def reset(state):
         frozen.reset(state)
+        if all_window_posts:
+            state.rotating.events.zero_()
         # Restore the trace sentinels before each graph replay so an unwritten
         # journal entry cannot be inherited from a warmup.
         state.forward.events_src.fill_(-1)
@@ -142,7 +154,8 @@ def measure(ex, proofs, oracle, torch, states, inputs, timed, *, visibility=Fals
         require(len(planes) == (4 if visibility else 3), "Unexpected staged clock planes")
         stamps, extra, observed = planes[:3]
         events = state.rotating.events.cpu().numpy().view("<u8").tolist()
-        call = decode_call(stamps, extra, observed, events, traffic, schedule, mhz)
+        call = decode_call(stamps, extra, observed, events, traffic, schedule, mhz,
+                           long_row_batches=long_row_batches, all_window_posts=all_window_posts)
         if visibility:
             from first_wave_visibility_report import add_snapshots
             add_snapshots(call, planes[3], stamps, extra, observed, mhz)
