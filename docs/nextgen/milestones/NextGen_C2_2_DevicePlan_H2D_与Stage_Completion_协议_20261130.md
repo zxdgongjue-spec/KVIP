@@ -4,7 +4,7 @@
 - 仓库：`zxdgongjue-spec/KVIP`
 - 分支：`experiment/nextgen-v4-c2.1-varlen-protocol`
 - C2 基线：`bea4ec98876d564ae26f7f113b89b358a4d61d6f`
-- 本阶段代码 SHA：`8a2b126dd51858dfb169c092e3de8b22c656bfb2`
+- 本阶段代码 SHA：`4116bbbc5776b553441fe277740518a620790b96`
 - 目标 SoC：`Ascend950DT_9582`
 - CANN：9.2.1
 - 状态：代码已提交；CANN 编译和 NPU 测试待执行
@@ -55,12 +55,13 @@ int32_t kvip_nextgen_pack_device_plan(
 uint32_t kvip_nextgen_stage_device_plan(
     const void* host_plan,
     void* device_plan,
+    uint32_t capacity,
     void* stream);
 ```
 
 行为：
 - 只执行一次 `aclrtMemcpyAsync`，方向为 Host → Device。
-- 目标 DevicePlan 缓冲区由调用方分配并持有，必须至少 6688 Bytes。
+- Host 和 Device 两个缓冲区都必须至少为 6688 Bytes；API 通过显式 capacity 参数拒绝过小缓冲区。
 - 不分配内存、不构造 stage binding arrays、不执行 Kernel Launch、不做隐藏同步。
 - Host image 必须保持存活且内容不变，直到对应 stream 消费完该 copy。
 - 推荐使用 page-locked Host memory；测试使用 `torch.empty(6688, dtype=torch.uint8, pin_memory=True)`。
