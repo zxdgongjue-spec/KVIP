@@ -152,6 +152,11 @@ void run(const char* name,const Lengths& logical,const Queries& qs,bool supporte
     }
     if(!supported){std::printf("FIXED_H_REJECT_PASS %s\n",name);return;}
     const auto a=clipped_work(out[0],v), b=clipped_work(out[1],v);
+    if(std::strncmp(name,"F18_",4)==0 || std::strncmp(name,"F19_",4)==0){
+        require(shape_rc==0 && h==131072,"B1-compatible shape geometry");
+        std::printf("B1_H128K_DYNAMIC_PROBE %s label=%u count_max=%u auto_max=%u selected_split=%d\n",
+            name,out[1].label,a.max_tiles,b.max_tiles,int(out[1].merge && b.max_tiles<a.max_tiles));
+    }
     std::printf("FIXED_H_CASE_PASS %s H=%u shape_rc=%u count_clipped_max=%u auto_clipped_max=%u count_model=%.3f auto_model=%.3f\n",
         name,h,shape_rc,a.max_tiles,b.max_tiles,out[0].predicted,out[1].predicted);
 }
@@ -188,5 +193,9 @@ int main(){
     run("F16_causal_non_aligned",nonaligned,q4,true,131072);
     auto short_ends=tiers({8,16,32,64});
     run("F17_physical128k_all_short",short_ends,q56,true,131072);
+    auto one128=fill(8192);one128[0]=131072;
+    run("F18_one128k_15short",one128,q4,true,131072);
+    auto two128=fill(16384);two128[0]=two128[1]=131072;
+    run("F19_two128k_14short_q56",two128,q56,true,131072);
     std::puts("B4_DEVICE_PLAN_HOST_CONTRACT_PASS");
 }

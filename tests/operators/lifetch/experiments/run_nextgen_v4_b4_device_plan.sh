@@ -19,8 +19,8 @@ g++ -std=c++17 -O3 -Wall -Wextra -Werror -ffp-contract=off \
     -I"$SRC/op_host/nextgen" -I"$SRC/include" \
     "$EXP/nextgen_v4_b4_device_plan.cpp" "$PIC" "$OUT/device_plan.o" -o "$OUT/test"
 "$OUT/test" | tee "$OUT/run.log"
-test "$(grep -c '^DEVICE_PLAN_PACK_PASS ' "$OUT/run.log")" = 28
-test "$(grep -c '^FIXED_H_CASE_PASS ' "$OUT/run.log")" = 14
+test "$(grep -c '^DEVICE_PLAN_PACK_PASS ' "$OUT/run.log")" = 32
+test "$(grep -c '^FIXED_H_CASE_PASS ' "$OUT/run.log")" = 16
 test "$(grep -c '^FIXED_H_REJECT_PASS ' "$OUT/run.log")" = 3
 grep -Fxq B4_DEVICE_PLAN_HOST_CONTRACT_PASS "$OUT/run.log"
 sha256sum "$PIC" "$OUT/device_plan.o" "$OUT/test" "$OUT/run.log" > "$OUT/evidence-sha256.txt"
