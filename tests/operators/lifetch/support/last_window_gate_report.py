@@ -85,7 +85,16 @@ def gate_coverage(records, arm):
                 waited_until_W4_visible_by_call=wait_calls, max_polls=max(polls,default=0))
 
 
-def compare_arms(data):
+def check_gate(gate_info):
+    reasons = set()
+    if any(any(arm["other_last_active_window_by_call"]) for arm in gate_info.values()):
+        reasons.add("gate_also_treated_rows_without_W4")
+    if not any(gate_info["off"]["observed_pending_by_call"]) or not any(gate_info["on"]["waited_until_W4_visible_by_call"]):
+        reasons.add("no_observed_W4_wait_on_this_block")
+    return reasons
+
+
+def compare_arms(data, *, coverage=gate_coverage, check_intervention=check_gate):
     blocks = data["gate_blocks"]
     require(isinstance(blocks, list) and len(blocks) == 2, "Expected two reverse-order blocks")
     captured = data["captured_work"]
@@ -127,14 +136,10 @@ def compare_arms(data):
                 reasons.add("changed_GET_Index_queue_or_schedule")
             work_matches[name] = counts
             metrics[name] = measurements(a)
-            gate_info[name] = gate_coverage(a["gate_records"], name)
-            if any(gate_info[name]["other_last_active_window_by_call"]):
-                reasons.add("gate_also_treated_rows_without_W4")
+            gate_info[name] = coverage(a["gate_records"], name)
             if not gate_info[name]["valid"]:
                 reasons.add("gate_protocol_not_verified")
-        # If both arms already find every 4th window complete, the intended collision was never tested.
-        if not any(gate_info["off"]["observed_pending_by_call"]) or not any(gate_info["on"]["waited_until_W4_visible_by_call"]):
-            reasons.add("no_observed_W4_wait_on_this_block")
+        reasons.update(check_intervention(gate_info))
         details.append(dict(order=order, means_us=metrics, captured_same_ordinal=work_matches, gate=gate_info))
     info = dict(status="INCONCLUSIVE", reasons=sorted(reasons), blocks=details, savings_us=None)
     if reasons:
@@ -154,23 +159,22 @@ def compare_arms(data):
     return info
 
 
-def report(out):
+def report_pair(out, *, name, expected_format, control, treatment, compare, print_coverage):
     cell = out / "g7/bs32/block1/fused"
     require((cell/"placement_verified").is_file(), f"Missing measured placement receipt: {cell}")
-    d = json.loads((cell/"last_window_gate.json").read_bytes())
+    d = json.loads((cell/(name+".json")).read_bytes())
     identity=d["identity"]
     site,card=field(out,"site"),int(field(out,"physical_npu"))
-    require(d["format"] == FORMAT and site in ("B20","B24") and 0 <= card <= 7 and
+    require(d["format"] == expected_format and site in ("B20","B24") and 0 <= card <= 7 and
             (identity["group"],identity["batch"],identity["physical_npu"],identity["host"],identity["native"]) ==
             (7,32,card,field(out,"host"),field(out,"native")), "Unexpected gate experiment, capture or card")
-    paired=compare_arms(d)
+    paired=compare(d)
     if d.get("correctness") != "PASS":
         raise ValueError("TopK/KV/Index/transport validation did not pass")
-    result=dict(format="large_q4_last_window_gate_bundle_v1", site=site,physical_npu=card, placement=placement(cell/"thp.json"),
-                control="same_gate_image_single_read_when_pending",
-                treatment="wait_for_last_nonempty_window_CQ_before_starting_tail",
+    result=dict(format="large_q4_"+name+"_bundle_v1", site=site,physical_npu=card, placement=placement(cell/"thp.json"),
+                control=control, treatment=treatment,
                 assessment=paired, experiment=d)
-    target=out.parent.parent/f"{site}-NPU{card}-G7-BS32-last-window-gate.json.gz"
+    target=out.parent.parent/f"{site}-NPU{card}-G7-BS32-{name.replace('_', '-')}.json.gz"
     payload=json.dumps(result, separators=(",",":"),allow_nan=False).encode()
     with NamedTemporaryFile(dir=target.parent,delete=False) as fh:
         tmp=Path(fh.name)
@@ -181,21 +185,32 @@ def report(out):
     finally:
         tmp.unlink(missing_ok=True)
     for n,block in enumerate(paired["blocks"],1):
-        pending = sum(block["gate"]["off"]["observed_pending_by_call"])
-        waited = sum(block["gate"]["on"]["waited_until_W4_visible_by_call"])
-        matches = {name: block["captured_same_ordinal"][name]["all_fields"] for name in ("off","on")}
-        print(f"G7 BS32 block={n} W4_rows_pending_off/waited_on={pending}/{waited} "
-              f"all_work_matches_off/on={matches['off']}/{matches['on']} of 10 each")
+        print_coverage(n, block)
         for arm in block["order"]:
             ts=block["means_us"][arm]
             print(f"G7 BS32 block={n} {arm} graph/LI/gate/tail/post_LI_mean_us="
                   + "/".join(f"{ts[k]:.2f}" for k in STAGES))
-    print(f"G7 BS32 last_window_gate {paired['status']} reasons={','.join(paired['reasons']) or '-'}")
+    print(f"G7 BS32 {name} {paired['status']} reasons={','.join(paired['reasons']) or '-'}")
     if paired["savings_us"] is not None:
         print("G7 BS32 off_minus_on graph/LI/gate/tail/post_LI_mean_us="+
               "/".join(f"{paired['savings_us'][k]:+.2f}" for k in STAGES) +
               f" graph_gain_pct={paired['graph_gain_pct']:+.2f}")
     print(f"RETURN_FILE={target} bytes={target.stat().st_size}")
+
+
+def print_gate_coverage(n, block):
+    pending = sum(block["gate"]["off"]["observed_pending_by_call"])
+    waited = sum(block["gate"]["on"]["waited_until_W4_visible_by_call"])
+    matches = {name: block["captured_same_ordinal"][name]["all_fields"] for name in ("off","on")}
+    print(f"G7 BS32 block={n} W4_rows_pending_off/waited_on={pending}/{waited} "
+          f"all_work_matches_off/on={matches['off']}/{matches['on']} of 10 each")
+
+
+def report(out):
+    return report_pair(out, name="last_window_gate", expected_format=FORMAT,
+                       control="same_gate_image_single_read_when_pending",
+                       treatment="wait_for_last_nonempty_window_CQ_before_starting_tail",
+                       compare=compare_arms, print_coverage=print_gate_coverage)
 
 
 if __name__ == "__main__":

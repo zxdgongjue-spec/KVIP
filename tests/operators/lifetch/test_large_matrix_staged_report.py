@@ -80,7 +80,7 @@ def test_digest_join_compares_complete_calls_and_input():
 
 
 @pytest.mark.parametrize(("study", "batches"), [
-    ("staged-clocks", (20, 24, 32)), ("first-wave-visibility", (32,)), ("last-window-pair", (32,)),
+    ("staged-clocks", (20, 24, 32)), ("first-wave-visibility", (32,)), ("last-window-pair", (32,)), ("ready-cq-prefix", (32,)),
 ])
 def test_device_graph_count_and_no_resubmission_on_resume(tmp_path, study, batches):
     shell = r"""
@@ -99,6 +99,7 @@ dispatch() {
         large_batch_placement.py-get) [[ -s $4 ]]; echo "3 HCA" ;;
         large_batch_placement.py-compare) cmp "$4" "$5" ;;
         large_matrix_staged_report.py-report) echo staged-clocks >>"$out/events" ;;
+        ready_prefix_report.py-"$out") echo ready-cq-prefix >>"$out/events" ;;
         last_window_gate_report.py-"$out") echo last-window-pair >>"$out/events" ;;
         first_wave_visibility_report.py-"$out") echo first-wave-visibility >>"$out/events" ;;
         *) return 99 ;;
@@ -108,7 +109,9 @@ run_arm() {
     [[ $PEER_MATRIX_TAIL == fine_order && $1 == 7 && $3 == G7 && $4 == fused ]]
     mkdir "$5/fused"
     echo "5 HCA" > "$5/fused/thp.json"
-    if [[ $PEER_MATRIX_STUDY == last-window-pair ]]; then
+    if [[ $PEER_MATRIX_STUDY == ready-cq-prefix ]]; then
+        echo ok > "$5/fused/ready_prefix.json"
+    elif [[ $PEER_MATRIX_STUDY == last-window-pair ]]; then
         echo ok > "$5/fused/last_window_gate.json"
     else
         echo ok > "$5/fused/staged_clocks.json"

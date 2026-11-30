@@ -5,7 +5,10 @@ run_large_matrix_staged_clocks() {
     local first_batch=${batches[0]}
     local first="$out/g7/bs$first_batch/block1/fused"
     local receipt_file=staged_clocks.json
-    if [[ ${PEER_MATRIX_STUDY:-} == last-window-pair ]]; then receipt_file=last_window_gate.json; fi
+    case ${PEER_MATRIX_STUDY:-} in
+        last-window-pair) receipt_file=last_window_gate.json ;;
+        ready-cq-prefix) receipt_file=ready_prefix.json ;;
+    esac
     matrix_prepare_group "$group"
     for batch in "${batches[@]}"; do
         pair="$out/g7/bs$batch/block1"
@@ -16,7 +19,7 @@ run_large_matrix_staged_clocks() {
         fi
         if [[ $batch != "$first_batch" ]]; then
             receipt="$first/thp.json"
-        elif [[ ${PEER_MATRIX_STUDY:-} == last-window-pair ]]; then
+        elif [[ ${PEER_MATRIX_STUDY:-} == last-window-pair || ${PEER_MATRIX_STUDY:-} == ready-cq-prefix ]]; then
             receipt=$("$PYTHON" -B "$workers/large_matrix_staged_report.py" placement "$out" --batch "$batch" --prefer-visibility)
             if [[ -z $receipt ]]; then
                 if [[ -d $matrix_archive ]]; then
@@ -54,7 +57,9 @@ run_large_matrix_staged_clocks() {
         fi
         touch "$cell/placement_verified"
     done
-    if [[ ${PEER_MATRIX_STUDY:-} == last-window-pair ]]; then
+    if [[ ${PEER_MATRIX_STUDY:-} == ready-cq-prefix ]]; then
+        "$PYTHON" -B "$workers/ready_prefix_report.py" "$out" >&3
+    elif [[ ${PEER_MATRIX_STUDY:-} == last-window-pair ]]; then
         "$PYTHON" -B "$workers/last_window_gate_report.py" "$out" >&3
     elif [[ ${PEER_MATRIX_STUDY:-} == first-wave-visibility ]]; then
         "$PYTHON" -B "$workers/first_wave_visibility_report.py" "$out" >&3

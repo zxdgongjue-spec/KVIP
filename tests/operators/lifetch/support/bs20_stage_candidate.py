@@ -16,7 +16,7 @@ BATCHES = (20, 24, 28, 32)
 ARMS = {"row_order": 0, "stage_order": 1, "fine_order": 2}
 
 
-def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, clocks=False, visibility=False):
+def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, clocks=False, visibility=False, ready_prefix=False):
     from kvip.runtime.build import build_failure, kvaf_build_paths
 
     cann, headers = kvaf_build_paths(sdk_build)
@@ -28,6 +28,10 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
                                    "retained_top.h", "window_gate.h")]
     sources += [support / "bs20_overlap_native" / n for n in ("near_row.h","ahead.h")]
     sources += [support / "terminal_two_row_native" / n for n in ("resume.h","device.h","binding_guard.h")]
+    if ready_prefix:
+        if batch != 32 or arm != "fine_order" or clocks or visibility or flow:
+            raise ValueError("Prefix retirement requires the fixed BS32 fine-order tail")
+        sources.append(owned / "ready_prefix_tail.py")
     if clocks:
         if arm != "fine_order" or flow or batch not in (20, 24, 32):
             raise ValueError("Staged clock build expects the natural BS20/24/32 fine-order tail")
@@ -56,6 +60,12 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
                 for source in sources:
                     name = "stage_batch_clock.patch" if source.name == "device-clock.patch" else source.name
                     shutil.copyfile(source, stage / name)
+                if ready_prefix:
+                    with (stage / "CMakeLists.txt").open("a") as cmake:
+                        cmake.write('\nexecute_process(COMMAND ${Python3_EXECUTABLE} '
+                                    '"${CMAKE_CURRENT_SOURCE_DIR}/ready_prefix_tail.py" '
+                                    '"${OP}/op_kernel" "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}" '
+                                    'COMMAND_ERROR_IS_FATAL ANY)\n')
                 if clocks:
                     with (stage / "CMakeLists.txt").open("a") as cmake:
                         cmake.write('\ninclude("${CMAKE_CURRENT_SOURCE_DIR}/stage_clock.cmake")\n')
@@ -89,7 +99,7 @@ def expected_table(values, batch=20):
     return table
 
 
-def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=None):
+def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=None, ready_prefix=False):
     batch=states[0].batch if states else 0
     if arm not in ARMS or batch not in BATCHES or any(s.batch!=batch or s.large_window_launch.window_policy!="four-ranks"
                          or s.large_window_launch.trace_only for s in states):
@@ -101,7 +111,10 @@ def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=
     if final_counts is not None and len(final_counts)!=len(states):
         raise ValueError("Missing per-state guarded GET counts")
     _, normal, sdk, soc, _ = states[0].large_window_build_args
-    lib, identity = build(timed_repo,normal,sdk,soc,arm,batch,flow=flow is not None)
+    if ready_prefix and (final_counts is None or index_workers is not None):
+        raise ValueError("The prefix pair needs captured GET counts and the default Index ownership")
+    options = {"ready_prefix": True} if ready_prefix else {}
+    lib, identity = build(timed_repo,normal,sdk,soc,arm,batch,flow=flow is not None,**options)
     tail = ctypes.cast(lib.kvip_bs20_tail,ctypes.c_void_p)
     for idx,state in enumerate(states):
         torch=state.torch
@@ -110,6 +123,13 @@ def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=
         if target.numel()!=16 or int(target[15].item())!=(prior.data_ptr() if prior is not None else 0):
             raise ValueError("Terminal binding reserved[8] is occupied")
         checked_workspace(state.forward,batch=batch,validate_only=True)
+        if ready_prefix:
+            # Binding.reserved[6] is unoccupied on the fixed BS32 paired-tail path.
+            if int(target[13].item()) != 0:
+                raise ValueError("First-private-CQ measurement requires unused binding reserved[6]")
+            tick = torch.zeros((batch,4,16),dtype=torch.int64,device=state.device)
+            state._bs32_first_private_tick = tick
+            target[13] = tick.data_ptr()
         prior_probe = getattr(state, "_bs20_index_probe", None)
         prior_flow = getattr(state, "_bs20_flow", None)
         prior_policy = prior_flow if prior_flow is not None else prior_probe

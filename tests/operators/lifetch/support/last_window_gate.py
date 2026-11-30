@@ -20,6 +20,7 @@ def build(repo, normal, sdk, soc):
     op = Path(repo) / "csrc/operators/lightning_indexer_with_fetch"
     sources = [*sorted(src.iterdir()), op/"include/context.h", op/"include/runtime_shape.h",
                op/"op_kernel/pipeline_types.h", op/"op_kernel/terminal/terminal_runtime_abi.h",
+               op/"op_kernel/staged_fetch_worker.h",
                op.parent/"common/lifetch/sequence_schedule.h",
                *(Path(headers)/name for name in ("batch_get_abi.h","batch_get_schedule.h","kvaf_batch_get_device.h"))]
     key = hashlib.sha256()
@@ -75,7 +76,8 @@ def decode(raw, enabled):
 
 
 class Gate:
-    def __init__(self, lib, control, outputs):
+    def __init__(self, lib, control, outputs, decoder=decode):
+        self.decoder = decoder
         self.library = lib
         self.binary_sha256 = hashlib.sha256(Path(lib._name).read_bytes()).hexdigest()
         self.control = control
@@ -92,10 +94,10 @@ class Gate:
         self.outputs.zero_()
 
     def records(self):
-        return [[decode(row,self.enabled) for row in call] for call in self.outputs.cpu().tolist()]
+        return [[self.decoder(row,self.enabled) for row in call] for call in self.outputs.cpu().tolist()]
 
 
-def attach(states,timed_repo,launch=None):
+def attach(states,timed_repo,launch=None, *, host_symbol="kvip_last_window_forward", receipt_words=16, decoder=decode):
     first=states[0]
     launch=first.large_window_launch if launch is None else launch
     if (first.batch != 32 or launch.window_policy != "four-ranks" or launch.trace_only
@@ -104,12 +106,12 @@ def attach(states,timed_repo,launch=None):
         raise ValueError("Expected BS32 four-window LI and the installed ordinary staged tail")
     _, normal, sdk, soc, _ = first.large_window_build_args
     lib=build(timed_repo,normal,sdk,soc)
-    wrapper=lib.kvip_last_window_forward
+    wrapper=getattr(lib, host_symbol)
     wrapper.restype=ctypes.c_uint32
     wrapper.argtypes=[ctypes.c_void_p]*9
     torch=first.torch
     gate=Gate(lib, torch.zeros(1,dtype=torch.int64,device=first.device),
-              torch.zeros((len(states),first.batch,16),dtype=torch.int64,device=first.device))
+              torch.zeros((len(states),first.batch,receipt_words),dtype=torch.int64,device=first.device), decoder=decoder)
     for i,state in enumerate(states):
         hot=ctypes.cast(state.rotating.library.aclrtlaunch_v9_li_large_hot,ctypes.c_void_p)
         tail=ctypes.cast(state._bs20_stage_libraries[-1].kvip_bs20_tail,ctypes.c_void_p)

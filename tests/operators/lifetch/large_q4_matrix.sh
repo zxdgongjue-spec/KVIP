@@ -20,12 +20,12 @@ case "$mode" in
     b20) site=B20; card=${4-7} ;;
     b20-npu0) [[ $# == 3 ]] || exit 2; site=B20; card=0 ;;
     b24) site=B24; card=${4-3} ;;
-    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION b20|b24 PHYSICAL_CARD [tail-pair|staged-clocks|first-wave-visibility|last-window-pair]" >&2; exit 2 ;;
+    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION b20|b24 PHYSICAL_CARD [tail-pair|staged-clocks|first-wave-visibility|last-window-pair|ready-cq-prefix]" >&2; exit 2 ;;
 esac
 [[ $card =~ ^[0-7]$ ]] || { echo "Select one physical NPU, 0 through 7: $card" >&2; exit 2; }
 unset PEER_MATRIX_TAIL PEER_MATRIX_STUDY
 if (( $# == 5 )); then
-    [[ $5 == tail-pair || $5 == staged-clocks || $5 == first-wave-visibility || $5 == last-window-pair ]] || { echo "Unknown matrix study: $5" >&2; exit 2; }
+    [[ $5 == tail-pair || $5 == staged-clocks || $5 == first-wave-visibility || $5 == last-window-pair || $5 == ready-cq-prefix ]] || { echo "Unknown matrix study: $5" >&2; exit 2; }
     export PEER_MATRIX_STUDY="$5"
 fi
 archive=
@@ -59,6 +59,7 @@ export PEER_REPLAY_PYTHON=${PEER_REPLAY_PYTHON:-$work/peer-baseline/python-da318
 # A repeated invocation can export a verified receipt without acquiring the device again.
 case ${PEER_MATRIX_STUDY:-} in
     first-wave-visibility) receipt_file=staged_clocks.json; reporter=first_wave_visibility_report.py ;;
+    ready-cq-prefix) receipt_file=ready_prefix.json; reporter=ready_prefix_report.py ;;
     last-window-pair) receipt_file=last_window_gate.json; reporter=last_window_gate_report.py ;;
     *) receipt_file= ;;
 esac

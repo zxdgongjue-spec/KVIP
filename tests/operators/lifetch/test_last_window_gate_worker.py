@@ -54,3 +54,23 @@ def test_missing_gate_cannot_be_reported_as_graph_overhead():
     events.pop(next(i for i,e in enumerate(events) if e.get("name") == GATE + "_1"))
     with pytest.raises(ValueError, match="ten single-AIV"):
         paired_profile(events,"scope",1060.,GATE,TAIL)
+
+
+def test_prefix_experiment_measures_first_private_cq_and_last_team():
+    from last_window_gate_worker import first_private_sample
+    times = np.zeros((32, 4, 32), dtype=np.int64)
+    counts = np.zeros((32, 4), dtype=np.int64)
+    first = np.zeros_like(counts)
+    teams = {"pairs": [[i, 31-i] for i in range(16)]}
+    for r, q, p, s, final, end in [(0,0,70,80,90,130),(31,1,100,120,125,126),(1,0,101,110,115,120)]:
+        times[r,q,[4,23,10]] = [p, final, end]
+        counts[r,q], first[r,q] = 51,s
+    out = first_private_sample(times,first,counts,teams,2)
+    assert out["q_count"] == 3
+    assert out["post_to_first_cq_us"] == [5,4.5,10]
+    assert out["last_post_to_first_success_us"] == -10.5
+    assert out["earliest_private_success_from_first_post_us"] == 5
+    assert out["critical_team_last_private_stream_first_wait_us"] == 10
+    first[2,3] = 555
+    with pytest.raises(ValueError,match="empty"):
+        first_private_sample(times, first, counts, teams, 2)

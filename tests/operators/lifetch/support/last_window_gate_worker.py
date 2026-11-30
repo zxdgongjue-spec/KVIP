@@ -54,6 +54,45 @@ def descriptor(state, traffic, journal):
                 schedule=hashlib.sha256(schedule).hexdigest())
 
 
+def first_private_sample(stamps, first_success, counts, schedule, mhz):
+    """Measure software-observed first private CQ after the first Post returns."""
+    counts = np.asarray(counts)
+    first = np.asarray(first_success, dtype=np.int64)
+    if (counts.shape != (32, 4) or first.shape != counts.shape or stamps.shape[:2] != counts.shape
+            or not 0 < mhz < float("inf") or np.any(counts < 0)):
+        raise ValueError("Invalid BS32 private first-CQ diagnostic")
+    mask = counts > 0
+    if not mask.any() or np.any(first[~mask]):
+        raise ValueError("Missing live private streams or a first CQ on an empty stream")
+    posted = np.asarray(stamps[:, :, 4], dtype=np.int64)
+    exits = np.asarray(stamps[:, :, 10], dtype=np.int64)
+    last = np.asarray(stamps[:, :, 23], dtype=np.int64)
+    if (np.any(posted[mask] <= 0) or np.any(first[mask] < posted[mask]) or
+            np.any(last[mask] < first[mask]) or np.any(exits[mask] < last[mask])):
+        raise ValueError("A nonempty private stream lacks ordered Post, first CQ, last CQ or exit")
+    # Select the last-finishing team, then its last private completion.
+    # Keep ambiguous or empty critical streams out of the critical-Q aggregate.
+    teams = schedule["pairs"]
+    if len(teams) != 16 or sorted(r for team in teams for r in team) != list(range(32)):
+        raise ValueError("Incomplete fixed two-row schedule")
+    closing = [team for team in teams if exits[team].max() == exits.max()]
+    critical = None
+    if len(closing) == 1:
+        rows = closing[0]
+        latest = np.where(mask[rows], last[rows], -1)
+        holders = np.argwhere(latest == latest.max())
+        if latest.max() > 0 and len(holders) == 1:
+            i, q = holders[0]
+            r = rows[i]
+            critical = float(first[r, q] - posted[r, q]) / mhz
+    success = first[mask]
+    post = posted[mask]
+    return dict(q_count=int(mask.sum()), post_to_first_cq_us=((success - post) / mhz).tolist(),
+                earliest_private_success_from_first_post_us=float(success.min() - post.min()) / mhz,
+                last_post_to_first_success_us=float(success.min() - post.max()) / mhz,
+                critical_team_last_private_stream_first_wait_us=critical)
+
+
 def capture_original(states, inputs, frozen, stream, quarantine):
     journals, offsets, work = [], [], []
     for n, state in enumerate(states):
@@ -155,10 +194,13 @@ class OfficialGraph:
         self.retired += 1
 
 
-def measure(ex, proofs, oracle, torch, states, sequence, config, directory, *, timed):
+def measure(ex, proofs, oracle, torch, states, sequence, config, directory, *, timed, retire_prefix=False):
     from large_matrix_worker import sha256
     from large_two_cold import build
-    import last_window_gate
+    if retire_prefix:
+        import ready_prefix as gate_driver
+    else:
+        import last_window_gate as gate_driver
     from performance import profile_graph_batch
 
     if (len(states) != 10 or len({id(s) for s in states}) != 10 or config.warmup != 4
@@ -175,10 +217,11 @@ def measure(ex, proofs, oracle, torch, states, sequence, config, directory, *, t
     for state, journal in zip(states, journals, strict=True):
         state.large_window_launch = guarded
         bind_ordered(state, journal)
-    tail_symbol, tail_key = attach(states, timed, "fine_order", final_counts=counts)
+    tail_symbol, tail_key = attach(states, timed, "fine_order", final_counts=counts, ready_prefix=retire_prefix)
+    private_mhz = states[0].forward.calibrate_counter_mhz() if retire_prefix else None
     for state, off in zip(states, offsets, strict=True):
         state._bs20_stage_guard[:, :, 1].copy_(torch.from_numpy(off).to(state.device))
-    gate = last_window_gate.attach(states, timed, guarded)
+    gate = gate_driver.attach(states, timed, guarded)
     binaries = dict(li_binary_sha256=sha256(guarded.matrix_library), tail_binary_sha256=sha256(
                     states[0]._bs20_stage_libraries[-1]._name), gate_binary_sha256=gate.binary_sha256)
     def restore():
@@ -187,6 +230,8 @@ def measure(ex, proofs, oracle, torch, states, sequence, config, directory, *, t
             frozen.reset(state)
             clear_evidence(state)
             state._bs20_stage_guard[:, :, 2:].zero_()
+            if retire_prefix:
+                state._bs32_first_private_tick.zero_()
         stream.synchronize()
 
     def finish():
@@ -229,7 +274,7 @@ def measure(ex, proofs, oracle, torch, states, sequence, config, directory, *, t
                 try:
                     m = profile_graph_batch(torch, measured, calls=10, stream=stream, transport="urma",
                         folder=Path(directory)/f"pair{num}"/label, result_parser=lambda events, scope, elapsed:
-                        paired_profile(events, scope, elapsed, last_window_gate.SYMBOL, tail_symbol))
+                        paired_profile(events, scope, elapsed, gate_driver.SYMBOL, tail_symbol))
                 except BaseException:
                     # Preserve profiler/decoder failures after a completed graph and validated transport.
                     if measured.retired:
@@ -247,6 +292,8 @@ def measure(ex, proofs, oracle, torch, states, sequence, config, directory, *, t
                     raise ValueError("Device read a gate flag different from the requested arm")
                 frozen.traffic.clear()
                 work = []
+                private = []
+                prefetch_receipts = []
                 for n, (state, journal) in enumerate(zip(states, journals, strict=True)):
                     frozen.validate(state, inputs, n)
                     traffic = frozen.traffic[-1]
@@ -264,11 +311,22 @@ def measure(ex, proofs, oracle, torch, states, sequence, config, directory, *, t
                         raise ValueError(f"Block {num} {label} state {n}: changed {changed}; "
                                          f"actual={current[changed[0]]} original={original[n][changed[0]]}")
                     work.append(current)
+                    if retire_prefix:
+                        # The even lease view belongs to the row's prefetch queue.
+                        # Preserve the per-call device status after the ordinary Q2 retirement.
+                        status = state.rotating.prefetch_status.cpu().numpy().view(np.uint64)
+                        prefetch_receipts.append(status[::2, [1, 3, 5, 2, 0]].tolist())
+                        private.append(first_private_sample(state.forward.terminal.times.cpu().numpy(),
+                            state._bs32_first_private_tick[:, :, 0].cpu().numpy(), traffic["row_query_final"],
+                            read_schedule(state, "fine_order"), private_mhz))
                 block[label] = dict(**m["packed"], **binaries, gate_records=observed, work=work,
                                     correctness="PASS", checked_queries=1280, checked_rows=320,
                                     graph_protocol=dict(captured_graphs=1, calls_per_graph=10, independent_states=10,
                                         official_graph_submissions=measured.submitted, device_event_pairs=1,
                                         warmup_graph_submissions=config.warmup, profiled_calls=len(m["packed"]["samples"])))
+                if retire_prefix:
+                    block[label].update(private_first=private, private_clock_mhz=private_mhz,
+                                        prefetch_final_receipts=prefetch_receipts)
             proofs["gate_blocks"].append(block)
         proofs.update(checked_queries=1280, checked_rows=320, li_build_fingerprint=guarded.source_fingerprint,
                       tail_build_fingerprint=tail_key, shared_capture=True, measured_graphs=4, input_journals=10)
