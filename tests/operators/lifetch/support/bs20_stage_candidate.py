@@ -43,8 +43,8 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
         if not clocks:
             raise ValueError("First-wave visibility requires the staged clock ABI")
         sources += [owned / "visibility_overlay.py", owned / "visibility.h"]
-    if final_batches not in (1, 3, 4) or (final_batches != 4 and (arm != "fine_order" or flow or ready_prefix)):
-        raise ValueError("One/three-batch alternatives require the unmodified fine-order schedule")
+    if final_batches not in (1, 2, 3, 4) or (final_batches != 4 and (arm != "fine_order" or flow or ready_prefix)):
+        raise ValueError("Alternative final batch plans require the unmodified fine-order schedule")
     key = hashlib.sha256()
     if final_batches != 4:
         key.update(f"long-row-final-batches={final_batches}\0".encode())
@@ -125,8 +125,8 @@ def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=
     if three_batches not in ("0", "1"):
         raise ValueError("KVIP_LARGE_MATRIX_THREE_BATCH must be 0 or 1")
     batches = os.environ.get("KVIP_LARGE_MATRIX_FINAL_BATCHES", "3" if three_batches == "1" else "4")
-    if batches not in ("1", "3", "4") or (three_batches == "1" and batches != "3"):
-        raise ValueError("Expected a consistent one-, three- or four-batch final GET policy")
+    if batches not in ("1", "2", "3", "4") or (three_batches == "1" and batches != "3"):
+        raise ValueError("Expected a consistent one- to four-batch final GET policy")
     final_batches = int(batches)
     options = {"ready_prefix": True} if ready_prefix else {}
     if final_batches != 4:

@@ -5,7 +5,7 @@ from correctness import FETCH_AB_MAGIC, validate_terminal_receipts
 from kvip.operators.lifetch.terminal_queues import final_queue
 
 
-@pytest.mark.parametrize("long_row_batches", [1, 3, 4])
+@pytest.mark.parametrize("long_row_batches", [1, 2, 3, 4])
 def test_request_and_completion_counts_on_bound_queues(long_row_batches):
     # Row totals straddle the pacing boundary. Small Qs in a long row can
     # have fewer than four batches, and an empty Q has no CQ to consume.

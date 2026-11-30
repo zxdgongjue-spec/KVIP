@@ -70,11 +70,14 @@ def prepare(base, out, batch=20, final_batches=4):
         start = "    constexpr uint32_t kPacingThreshold = 256;"
         stop = "    plan.ends[plan.count++] = own;"
         header = replace(header, start + slice_(header, start, stop), "    TerminalBatches plan{};\n")
-    elif final_batches == 3:
-        header = replace(header, "numerator += 5", "numerator += 8")
-        header = replace(header, "then release the rest in thirds", "then release the rest in two batches")
+    elif final_batches in (2, 3):
+        # Both plans retain the small first Post. Release all that remains
+        # after its own CQ in the two-batch arm, or in two steps for three.
+        step = 16 if final_batches == 2 else 8
+        header = replace(header, "numerator += 5", f"numerator += {step}")
+        header = replace(header, "then release the rest in thirds", "then release the remaining private work")
     elif final_batches != 4:
-        raise ValueError("Expected one, three or four batches for long final GET lists")
+        raise ValueError("Expected one to four batches for long final GET lists")
     (out / "terminal_transport.h").write_text(header)
     retained_vector(base, out)
     row = (base/'row_kernel.h').read_text()

@@ -5,7 +5,7 @@ from four_rank_tail_clocks import expected_final_prefixes
 from staged_clock_worker import decode_call, work_digests
 
 
-def graph_call(batch):
+def graph_call(batch, long_row_batches=4):
     planes = [[[[0]*32 for q in range(4)] for r in range(batch)] for _ in range(3)]
     clock, extra, observed = planes
     windows = [[1, 0, 2, 3] for _ in range(batch)]
@@ -21,7 +21,7 @@ def graph_call(batch):
                        20:finals[r][q], 24:172, 17:182, 10:190+r+q}
             for k, v in entries.items():
                 t[k] = v
-            ends = expected_final_prefixes(finals[r][q], sum(finals[r]))
+            ends = expected_final_prefixes(finals[r][q], sum(finals[r]), long_row_batches)
             x[0] = len(ends)
             x[1:1+len(ends)] = ends
             for k in range(len(ends)):
@@ -37,8 +37,9 @@ def graph_call(batch):
 
 
 @pytest.mark.parametrize("bs", (20, 24, 28, 32))
-def test_staged_clocks_all_batches(bs):
-    result = decode_call(*graph_call(bs))
+@pytest.mark.parametrize("parts", (1, 2, 3, 4))
+def test_staged_clocks_all_batches(bs, parts):
+    result = decode_call(*graph_call(bs, parts), long_row_batches=parts)
     assert result["last_finishing"]["ties"] == [[bs-1, 4]]
     row = result["rows"][0]
     assert row["prefetch"]["last_window_cq_us"] == 77
@@ -47,7 +48,7 @@ def test_staged_clocks_all_batches(bs):
     assert sum(b["tokens"] for b in query["batches"]) == 255
     assert query["batches"][0]["cq_seen_us"] < query["index_us"][1]
     assert row["queries"][2]["batches"] == []
-    assert len(query["batches"]) == 4
+    assert len(query["batches"]) == parts
 
 
 @pytest.mark.parametrize("stats,pending,sampled", [
