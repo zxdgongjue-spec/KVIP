@@ -408,7 +408,7 @@ def device_run(a,h,ks,aq,vis,plans):
                 print("V3B_EAGER_TOPK_PASS",a.case,label,flush=True)
                 print("V3B_ASYNC_CHAIN_PASS",label,json.dumps({
                     "same_stream":True,"host_sync_count_between_h2d_and_global":0,
-                    "final_sync_count":1,"tasks":n
+                    "chain_sync_count":1,"tasks":n
                 }),flush=True)
             else:
                 stream.synchronize()
