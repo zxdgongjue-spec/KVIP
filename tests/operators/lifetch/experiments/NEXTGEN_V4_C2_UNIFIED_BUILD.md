@@ -22,6 +22,17 @@ Required evidence: default-off target absence, opt-in shared-library build, expo
 
 The normal deployment build can opt in with `python scripts/build.py --transport urma --soc Ascend950DT_9582 --enable-nextgen-dynamic`. This only builds the symbols; it does not select a new Python Forward.
 
+After building the unified library, C2.2's NPU staging/status gate is:
+
+```bash
+bash tests/operators/lifetch/experiments/run_nextgen_v4_c2_status_npu.sh \
+  /usr/local/Ascend/cann-9.2.1 \
+  /path/to/libv9_bridge.so \
+  v07 7 /tmp/nextgen-c2-status-v07
+```
+
+Use `smoke` first; use `v07` for H_cap=512K and mixed K_b. The runner executes DevicePlan Pack/H2D, then eager and graph-replay Score/Local/Global correctness and status checks.
+
 ## Explicit non-claims / next gates
 
 This is a unified compile/link gate, not a serving-path integration or device correctness pass.
