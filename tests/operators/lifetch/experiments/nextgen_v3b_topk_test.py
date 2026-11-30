@@ -133,10 +133,18 @@ def device_run(a,h,ks,aq,vis,plans):
             expected[b,2*g:2*g+2,end:]=SENTINEL
     refs=[reference(expected[b,q],0,vis[b][q]) for b in range(B) for q in range(Q)]
     libs=[];fns=[]
-    for path,sym in ((a.library,"v9_b16_score_clip"),(a.local,"v9_b16_local_topk"),(a.merge,"v9_b16_global_topk")):
-        lib=ct.CDLL(str(path.resolve()));fn=getattr(lib,sym)
-        fn.argtypes=[ct.c_void_p,ct.c_void_p];fn.restype=ct.c_uint32
-        libs.append(lib);fns.append(fn)
+    if a.unified_library:
+        lib=ct.CDLL(str(a.unified_library.resolve()))
+        for sym in ("kvip_nextgen_score_queue","kvip_nextgen_local_topk","kvip_nextgen_global_topk"):
+            fn=getattr(lib,sym)
+            fn.argtypes=[ct.c_void_p,ct.c_void_p];fn.restype=ct.c_uint32
+            fns.append(fn)
+        libs.append(lib)
+    else:
+        for path,sym in ((a.library,"v9_b16_score_clip"),(a.local,"v9_b16_local_topk"),(a.merge,"v9_b16_global_topk")):
+            lib=ct.CDLL(str(path.resolve()));fn=getattr(lib,sym)
+            fn.argtypes=[ct.c_void_p,ct.c_void_p];fn.restype=ct.c_uint32
+            libs.append(lib);fns.append(fn)
     graphs={};states={};samples={};order_exact={}
     def launch(st,s,ops):
         for i in ops:
@@ -280,7 +288,9 @@ def device_run(a,h,ks,aq,vis,plans):
         for graph,cap in graphs.values():graph.reset()
     result=dict(status="PASS",case=a.case,physical_npu=physical,history=h,actual_k=ks,actual_q=aq,
                 visibility=vis,scope="Score/Local/Global only; same clipping; Count direct separately; planner/upload/Fetch excluded",
-                library_sha256={k:hashlib.sha256(path.read_bytes()).hexdigest() for k,path in (("score",a.library),("local",a.local),("global",a.merge))},
+                library_sha256=({"unified":hashlib.sha256(a.unified_library.read_bytes()).hexdigest()}
+                    if a.unified_library else
+                    {k:hashlib.sha256(path.read_bytes()).hexdigest() for k,path in (("score",a.library),("local",a.local),("global",a.merge))}),
                 order_exact=order_exact,policies={})
     for label,plan in plans.items():
         result["policies"][label]=dict(**plan,eager_exact_membership=True,graph_exact_replays=3,timing={})
@@ -295,6 +305,9 @@ def main():
     p.add_argument("--mode",choices=("host","device"),required=True)
     p.add_argument("--planner",type=Path,required=True)
     p.add_argument("--library",type=Path)
+    p.add_argument("--local",type=Path)
+    p.add_argument("--merge",type=Path)
+    p.add_argument("--unified-library",type=Path)
     p.add_argument("--cann",type=Path)
     p.add_argument("--local",type=Path)
     p.add_argument("--merge",type=Path)
@@ -307,7 +320,11 @@ def main():
         host_oracle()
         print("V3B_HOST_PLAN_PASS",flush=True)
     else:
-        assert a.cann and all(x and x.is_file() for x in (a.library,a.local,a.merge))
+        assert a.cann
+        if a.unified_library:
+            assert a.unified_library.is_file()
+        else:
+            assert all(x and x.is_file() for x in (a.library,a.local,a.merge))
         if a.matrix_out is None:
             assert a.case and a.output
             device_run(a,*geometry(a.case,a.planner))
