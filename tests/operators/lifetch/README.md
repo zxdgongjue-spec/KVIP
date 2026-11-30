@@ -210,6 +210,27 @@ W3 dense Q2 和 Q4。runner 提交与两个测量源码提交均写入
 `summary.csv`、`rounds.csv` 和 `deltas.csv` 记录每调用 Graph Event、分阶段
 时长、正反序结果及 Get 计数。
 
+同一 checkout 的宽批路由可通过 `--native-only` 快速验收。此模式用
+`af52a02b` 对比当前 checkout 的原生融合。候选进程刻意设
+`KVIP_LIFETCH_WINDOW_Q=1`，设备 profile 必须仍解析出原生三核。
+全局开关和 `window_q=True` 只开启支持的小批末窗路线。宽批的独立
+末窗须显式传 `large_window_queries_per_worker`，包括值为 0 的 AUTO。
+
+```bash
+# 容器内单档，沿用已设置的 KVIP_A5_DEVICE 和 KVIP_A5_PHYSICAL_NPU
+bash tests/operators/lifetch/run_mr46_baseline_a5.sh --native-only --batch 32
+
+# 宿主机调度四档，按空闲物理卡并行
+python3 tests/operators/lifetch/run_mr46_native_parallel_host.py --container kvip-mr32-a5 --dry-run
+python3 tests/operators/lifetch/run_mr46_native_parallel_host.py --container kvip-mr32-a5
+```
+
+每档两臂正反序在同一物理卡，均保留正确性 oracle、Get 回执和分阶段
+计时。可加 `--include-serial` 测强串行基线。多卡复用已准备的输入和
+各版本的构建，同一 BS 留在同卡。可重复传 `--container` 覆盖已运行的
+多个容器，并用 `--placement PHYSICAL:NUMA:UB_DEVICE` 固定已知放置。
+并行时记录每档实际 UB 和 NUMA，用独占复测确认接近验收边界的时延。
+
 ## 12 号机 Q1/W2 加倍复测
 
 用两个独立的干净检出目录。MR35 W2 实测版本为 `a9f4fe3b`，主仓基线为 `df8ad259`。

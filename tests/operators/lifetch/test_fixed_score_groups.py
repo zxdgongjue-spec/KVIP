@@ -241,13 +241,16 @@ def test_window_q_default_and_comparison_overrides(monkeypatch):
         kvip_fixed_q4_window_q2_supported=lambda batch: batch == 16,
         kvip_fixed_q4_window_q2_forward=lambda *args: None,
         kvip_large_window_final_supported=lambda batch: batch > 16,
-        kvip_large_window_final_forward=lambda *args: None,
+        kvip_large_window_final_forward=lambda *args: args[-1],
     )
 
-    def bind(batch, **options):
+    def bind_forward(batch, **options):
         rotating = SimpleNamespace(library=library, runtime_shape=SimpleNamespace(batch=batch, aicCount=32),
                                    shape_pointer=batch, torch=None, prefetch_limit=1024)
-        return forward.LIFetchForward(rotating, None, **options).terminal
+        return forward.LIFetchForward(rotating, None, **options)
+
+    def bind(batch, **options):
+        return bind_forward(batch, **options).terminal
 
     for batch in (1, 2, 4, 8):
         assert bind(batch).small_window_queries_per_worker == 1
@@ -266,8 +269,21 @@ def test_window_q_default_and_comparison_overrides(monkeypatch):
         bind(8, score_reassign=True, window_q=False)
     assert bind(16, window_q=True).small_window_queries_per_worker == 1
     assert bind(16, small_window_queries_per_worker=2).small_window_queries_per_worker == 2
-    assert bind(32, large_window_queries_per_worker=3).large_window_queries_per_worker == 3
+    monkeypatch.setenv("KVIP_LIFETCH_WINDOW_Q", "1")
+    assert bind(4).small_window_queries_per_worker == 1
+    assert bind(16, small_window_queries_per_worker=2).small_window_queries_per_worker == 2
+    for batch in (20, 24, 28, 32):
+        for options in ({}, {"window_q": True}):
+            native = bind_forward(batch, **options)
+            assert native.terminal_function is library.kvip_parallel_tail_forward
+            assert not hasattr(native.terminal, "window_q1_scratch")
+        for mode in range(5):
+            explicit = bind_forward(batch, large_window_queries_per_worker=mode)
+            assert explicit.terminal.large_window_queries_per_worker == mode
+            assert explicit.terminal_function(None, None, None, None) == mode
     monkeypatch.setenv("KVIP_LIFETCH_WINDOW_Q", "0")
     assert not hasattr(bind(4), "window_q1_scratch")
     with pytest.raises(ValueError, match="requires window_q"):
         bind(16, small_window_queries_per_worker=2)
+    with pytest.raises(ValueError, match="requires window_q"):
+        bind(32, large_window_queries_per_worker=0)

@@ -46,6 +46,7 @@ fi
 exec "$py" -B - "$repo" "$@" <<'PY'
 import argparse
 import csv
+import fcntl
 import hashlib
 import json
 import math
@@ -61,6 +62,7 @@ PINS = {
     "af52": "af52a02b97daddadd5d93b9d100f2ff1b03b499d",
     "mr46": "be893ded6f098c3486a1966ed18df085bac4b336",
 }
+HARNESS_REVISION = PINS["mr46"]
 BATCHES = (20, 24, 28, 32)
 ARMS = {
     "serial": ("mr46", "serial", None),
@@ -114,19 +116,19 @@ def replace_once(text, before, after, name):
 
 
 def harness_overrides(repo):
-    execution = git(repo, "show", f"{PINS['mr46']}:{SUPPORT}/execution.py") + "\n"
+    execution = git(repo, "show", f"{HARNESS_REVISION}:{SUPPORT}/execution.py") + "\n"
     execution = replace_once(execution, OLD_FORWARD, COMPAT_FORWARD, "StreamingForward")
     execution = replace_once(execution, OLD_BUILD, ISOLATED_BUILD, "run_path build")
-    archive = git(repo, "show", f"{PINS['mr46']}:{SUPPORT}/fixed_q4_packed_archive.py") + "\n"
+    archive = git(repo, "show", f"{HARNESS_REVISION}:{SUPPORT}/fixed_q4_packed_archive.py") + "\n"
     archive = replace_once(archive, OLD_GUARD, "Q1_BASE = NATIVE", "packed production guard")
     return {"execution.py": execution, "fixed_q4_packed_archive.py": archive}
 
 
-def prepare_revisions(repo, result, overrides):
+def prepare_revisions(repo, result, overrides, revisions):
     src = result / "src"
     src.mkdir()
     trees = {}
-    for label, sha in PINS.items():
+    for label, sha in revisions.items():
         checkout = src / label
         subprocess.run(["git", "clone", "--quiet", "--shared", "--no-checkout", str(repo), str(checkout)], check=True)
         git(checkout, "checkout", "--quiet", "--detach", sha)
@@ -136,6 +138,26 @@ def prepare_revisions(repo, result, overrides):
         shutil.copytree(trees["mr46"] / SUPPORT, support)
         for name, source in overrides.items():
             (support / name).write_text(source)
+    return trees
+
+
+def reuse_native_inputs(repo, workspace, overrides, revisions):
+    workspace.mkdir(parents=True, exist_ok=True)
+    with (workspace / "prepare.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not (workspace / "src").exists():
+            with tempfile.TemporaryDirectory(dir=workspace) as staging:
+                prepare_revisions(repo, Path(staging), overrides, revisions)
+                (Path(staging) / "src").rename(workspace / "src")
+        trees = {label: workspace / "src" / label for label in revisions}
+        for label, checkout in trees.items():
+            if git(checkout, "rev-parse", "HEAD") != revisions[label] or git(
+                checkout, "status", "--porcelain", "--untracked-files=no",
+            ):
+                raise ValueError(f"Unexpected native comparison checkout: {checkout}")
+            for name, source in overrides.items():
+                if (checkout / OVERLAY / name).read_text() != source:
+                    raise ValueError(f"Unexpected native comparison harness: {checkout / OVERLAY / name}")
     return trees
 
 
@@ -171,11 +193,11 @@ def measurements(data, kind):
                 total_get_per_call=early + final)
 
 
-def summarize(batch, blocks, bench):
+def summarize(batch, blocks, bench, arms, revisions):
     summary, rounds = {}, []
-    for arm, (version, kind, mode) in ARMS.items():
+    for arm, (version, kind, mode) in arms.items():
         pair = [block[arm] for block in blocks]
-        meta = dict(batch=batch, arm=arm, revision=PINS[version], route_mode=mode,
+        meta = dict(batch=batch, arm=arm, revision=revisions[version], route_mode=mode,
                     correctness="PASS", input_sha256=pair[0]["identity"]["sequence_sha256"],
                     fused_bridge_sha256=pair[0].get("fused_bridge_sha256", ""))
         metrics = [measurements(record, kind) for record in pair]
@@ -188,7 +210,7 @@ def summarize(batch, blocks, bench):
     for arm, row in summary.items():
         if arm == "serial":
             continue
-        references = ["serial"]
+        references = ["serial"] if "serial" in summary else []
         if arm != "af52_native":
             references.append("af52_native")
         if arm in ("deferred_dense_q2", "deferred_q4"):
@@ -214,11 +236,17 @@ def summarize(batch, blocks, bench):
     return list(summary.values()), rounds, comparisons
 
 
-def run(args, repo, overrides, manifest):
+def run(args, repo, overrides, manifest, arms):
     result = Path(tempfile.mkdtemp(prefix=f"mr46-baseline-card{os.environ['KVIP_A5_PHYSICAL_NPU']}.",
                                    dir=Path(os.environ["KVIP_A5_RESULTS"]).resolve()))
     print(f"RESULT_ROOT={result}", flush=True)
-    trees = prepare_revisions(repo, result, overrides)
+    revisions = manifest["revisions"]
+    workspace = result
+    if args.native_only:
+        workspace = result.parent / f".mr46-native-{revisions['mr46']}"
+        trees = reuse_native_inputs(repo, workspace, overrides, revisions)
+    else:
+        trees = prepare_revisions(repo, result, overrides, revisions)
     sys.path.insert(0, str(trees["mr46"] / OVERLAY))
     import fixed_q4_a5_12 as bench
     from fixed_q4_packed_archive import IDENTITY_KEYS, PACKED, verify_q1_production
@@ -227,7 +255,7 @@ def run(args, repo, overrides, manifest):
     from reporting import atomic_json
 
     for version, checkout in trees.items():
-        verify_q1_production(checkout, PINS[version])
+        verify_q1_production(checkout, revisions[version])
     if (bench.CALLS, bench.WARMUP, bench.SYNTHETIC_FIXTURE) != (10, 4, FIXTURE):
         raise ValueError("Unexpected MR46 packed workload")
     args.device, args.physical_npu = selected_device(int(os.environ["KVIP_A5_DEVICE"]),
@@ -238,22 +266,35 @@ def run(args, repo, overrides, manifest):
     if not args.taskset or not os.access(args.cpu_service, os.X_OK):
         raise ValueError(f"Missing taskset or KVAF CPU service: {args.cpu_service}")
     args.window_q1_pair = args.large_window_q1_pair = args.window_q1_switch = False
-    args.large_window_q_policy = True
-    node, cpus = bench.cpu_affinity(None)
+    args.large_window_q_policy = not args.native_only
+    node, cpus = bench.cpu_affinity(os.environ.get("KVIP_A5_CPU_NUMA") or None)
     adapter = os.environ.get("KVAF_CPU_UB_DEVICE")
     pythonpath = os.environ["PYTHONPATH"]
-    for version, checkout in trees.items():
-        for key, value in (("native", PINS[version]), ("physical_npu", args.physical_npu),
+    identity_roots = {}
+    for version in revisions:
+        identity_root = result / "identity" / version
+        identity_root.mkdir(parents=True)
+        identity_roots[version] = identity_root
+        for key, value in (("native", revisions[version]), ("physical_npu", args.physical_npu),
                            ("host", os.uname().nodename)):
-            (checkout / f"{key}.txt").write_text(f"{value}\n")
+            (identity_root / f"{key}.txt").write_text(f"{value}\n")
     manifest.update(status="RUNNING", device=args.device, physical_npu=args.physical_npu,
                     cpu_numa=node, host=os.uname().nodename, batches_complete=[], oracle_selection_sha256={},
                     kvaf_revision=bench.KVAF_REVISION,
                     lidu_opapi_sha256=digest(Path(os.environ["KVIP_LIDU_OPP"]) / "op_api/lib/libcust_opapi.so"))
     manifest_path = result / "manifest.json"
     atomic_json(manifest_path, manifest)
-    fixture = result / "fixture"
-    bench.prepare_compact_fixture(fixture, **FIXTURE)
+    fixture = workspace / "fixture"
+    if args.native_only:
+        with (workspace / "prepare.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not fixture.exists():
+                with tempfile.TemporaryDirectory(dir=workspace) as staging:
+                    snapshot = Path(staging) / "fixture"
+                    bench.prepare_compact_fixture(snapshot, **FIXTURE)
+                    snapshot.rename(fixture)
+    else:
+        bench.prepare_compact_fixture(fixture, **FIXTURE)
     source_options = ["--synthetic-fixture", str(fixture)]
     group, cohort = bench.SYNTHETIC_GROUP, bench.COHORT
     summary, rounds, deltas = [], [], []
@@ -263,7 +304,10 @@ def run(args, repo, overrides, manifest):
         checkout = trees[version]
         bench.SUPPORT = checkout / OVERLAY
         os.environ["PYTHONPATH"] = str(checkout / "python") + ":" + pythonpath
-        os.environ["KVIP_A5_CROSS_BUILD_CACHE"] = str(result / "build" / version)
+        os.environ["KVIP_A5_CROSS_BUILD_CACHE"] = str(workspace / "build" / version)
+        # Exercise the general opt-in on the guarded candidate. Do not pass
+        # --native-window, which would clear the switch before graph capture.
+        os.environ["KVIP_LIFETCH_WINDOW_Q"] = str(int(args.native_only and version == "mr46"))
         return bench.run_arm(args, directory, batch, kind, source_options, group, node, cpus,
                              oracle=oracle, adapter=adapter, large_window_queries_per_worker=mode)
 
@@ -279,17 +323,17 @@ def run(args, repo, overrides, manifest):
         atomic_json(manifest_path, manifest)
         blocks = []
         context = None
-        for index, order in enumerate((tuple(ARMS), tuple(reversed(ARMS))), 1):
+        for index, order in enumerate((tuple(arms), tuple(reversed(arms))), 1):
             block = cell / f"block{index}"
             records = {}
             for arm in order:
-                version, kind, mode = ARMS[arm]
-                print(f"BS{batch} block={index} arm={arm} commit={PINS[version]}", flush=True)
+                version, kind, mode = arms[arm]
+                print(f"BS{batch} block={index} arm={arm} commit={revisions[version]}", flush=True)
                 run_one(version, block / arm, kind, oracle=oracles[version], mode=mode)
-                checkout = trees[version]
-                data, _, arm_context = packed_arm(block / arm, kind, group, batch, cohort, checkout)
+                identity_root = identity_roots[version]
+                data, _, arm_context = packed_arm(block / arm, kind, group, batch, cohort, identity_root)
                 if kind == "fused":
-                    proof = read_large_q1_block(block, group, batch, cohort, checkout,
+                    proof = read_large_q1_block(block, group, batch, cohort, identity_root,
                                                 modes={arm: mode}, require_widths=True)
                     bridge = proof["fused_bridge_sha256"]
                     if bridges.setdefault(version, bridge) != bridge:
@@ -306,7 +350,7 @@ def run(args, repo, overrides, manifest):
                     raise ValueError(f"Workload, runtime, device or placement changed: {block / arm}")
                 records[arm] = data
             blocks.append(records)
-        rows, per_round, comparisons = summarize(batch, blocks, bench)
+        rows, per_round, comparisons = summarize(batch, blocks, bench, arms, revisions)
         summary.extend(rows)
         rounds.extend(per_round)
         deltas.extend(comparisons)
@@ -326,6 +370,10 @@ def run(args, repo, overrides, manifest):
 def main():
     parser = argparse.ArgumentParser(description="MR46 large-batch Graph comparison with the pinned af52 baseline")
     parser.add_argument("--batch", action="append", type=int, choices=BATCHES)
+    parser.add_argument("--native-only", action="store_true",
+                        help="compare af52 and the checked-out MR46 guard on the two native routes")
+    parser.add_argument("--include-serial", action="store_true",
+                        help="add the strong serial timing arm to the native comparison")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--keep-trace", action="store_true")
     parser.add_argument("--timeout-seconds", type=int, default=7200)
@@ -333,6 +381,8 @@ def main():
     args.batches = list(dict.fromkeys(args.batch or BATCHES))
     if args.timeout_seconds <= 0:
         parser.error("timeout must be positive")
+    if args.include_serial and not args.native_only:
+        parser.error("--include-serial requires --native-only")
     repo = Path(sys.argv[1]).resolve(strict=True)
     runner_revision = git(repo, "rev-parse", "HEAD")
     expected = os.environ.get("KVIP_MR46_EXPECTED_HEAD")
@@ -348,21 +398,32 @@ def main():
     overrides = harness_overrides(repo)
     for name, code in overrides.items():
         compile(code, name, "exec")
-    forward = list(ARMS)
-    manifest = dict(runner_revision=runner_revision, revisions=PINS, batches=args.batches, fixture=FIXTURE,
-                    harness_tree=git(repo, "rev-parse", f"{PINS['mr46']}:{SUPPORT}"),
+    if args.native_only:
+        if git(repo, "status", "--porcelain", "--untracked-files=no"):
+            parser.error("The guarded comparison requires a clean committed checkout")
+        if git(repo, "diff", "--name-only", HARNESS_REVISION, runner_revision, "--", str(SUPPORT)):
+            parser.error("The guarded comparison requires the original MR46 support harness")
+    revisions = dict(PINS, mr46=runner_revision) if args.native_only else PINS
+    arms = ARMS
+    if args.native_only:
+        names = ("serial", "af52_native", "mr46_native") if args.include_serial else ("af52_native", "mr46_native")
+        arms = {name: ARMS[name] for name in names}
+    forward = list(arms)
+    manifest = dict(runner_revision=runner_revision, revisions=revisions, batches=args.batches, fixture=FIXTURE,
+                    harness_tree=git(repo, "rev-parse", f"{HARNESS_REVISION}:{SUPPORT}"),
                     harness_overrides_sha256={name: hashlib.sha256(code.encode()).hexdigest()
                                               for name, code in overrides.items()},
                     queries=4, prefetch_tokens=1024, prefetch_rank_start=1024, requested_windows=4,
                     calls_per_graph=10, warmup_graphs=4, serial_oracles=2 * len(args.batches),
-                    measured_graphs=2 * len(ARMS) * len(args.batches), keep_trace=args.keep_trace,
+                    measured_graphs=2 * len(arms) * len(args.batches), keep_trace=args.keep_trace,
                     order={"forward": forward, "reverse": forward[::-1]},
-                    arms={name: dict(revision=PINS[version], kind=kind, deferred_mode=mode)
-                          for name, (version, kind, mode) in ARMS.items()})
+                    arms={name: dict(revision=revisions[version], kind=kind, deferred_mode=mode,
+                                     window_q_env=int(args.native_only and version == "mr46"))
+                          for name, (version, kind, mode) in arms.items()})
     if args.dry_run:
         print(json.dumps(manifest, indent=2))
         return
-    run(args, repo, overrides, manifest)
+    run(args, repo, overrides, manifest, arms)
 
 
 if __name__ == "__main__":

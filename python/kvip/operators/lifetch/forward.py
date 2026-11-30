@@ -22,8 +22,9 @@ class LIFetchForward(StreamingLIFetchForward):
         """Bind the final-window route before graph capture.
 
         Supported fixed-Q4 batches 1–8 default to Q1. BS16 and larger
-        batches default to their native fused window path. Explicit mode
-        overrides allow same-binary comparisons.
+        batches default to their native fused window path. The general window
+        switch enables the small-batch path. Large-batch comparisons require
+        an explicit large_window_queries_per_worker mode.
         """
         large_mode = large_window_queries_per_worker
         small_mode = small_window_queries_per_worker
@@ -86,13 +87,13 @@ class LIFetchForward(StreamingLIFetchForward):
         # Check the native capability at bind time. Bridges predating the
         # final-window interface and non-matching shapes keep the native route.
         library = rotating.library
-        routes = ((True, "kvip_large_window_final"), (False, "kvip_fixed_q4_window_q1"))
+        routes = ((False, "kvip_fixed_q4_window_q1"),)
         if score_reassign:
             routes = ((False, "kvip_fixed_q4_window_q1_reassign"),)
         elif small_mode is not None:
             routes = ((False, "kvip_fixed_q4_window_q2"),)
         elif large_mode is not None:
-            routes = routes[:1]
+            routes = ((True, "kvip_large_window_final"),)
         for large, prefix in routes:
             supported = getattr(library, f"{prefix}_supported", None)
             launch = getattr(library, f"{prefix}_forward", None)
@@ -106,11 +107,10 @@ class LIFetchForward(StreamingLIFetchForward):
             launch.argtypes = [ctypes.c_void_p] * 4 + ([ctypes.c_uint32] if large else [])
             launch.restype = ctypes.c_uint32
             if large:
-                mode = 0 if large_mode is None else large_mode
-                self.terminal.large_window_queries_per_worker = mode
+                self.terminal.large_window_queries_per_worker = large_mode
 
                 def launch_with_mode(bindings, workspace, stream, shape):
-                    return launch(bindings, workspace, stream, shape, mode)
+                    return launch(bindings, workspace, stream, shape, large_mode)
 
                 self.terminal_function = launch_with_mode
             else:
