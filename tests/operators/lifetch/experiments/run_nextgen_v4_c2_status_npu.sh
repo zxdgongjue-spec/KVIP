@@ -30,6 +30,10 @@ sha256sum "$SCRIPT" "$LIB" \
   "$ROOT/tests/operators/lifetch/experiments/nextgen_v4_c2_staging_test.py" \
   "$ROOT/tests/operators/lifetch/experiments/nextgen_v3b_topk_test.py" \
   > "$OUT/input-sha256.txt"
+export USER="${USER:-$(id -un)}"
+set +u
+source "$CANN/set_env.sh"
+set -Eeuo pipefail
 export ASCEND_RT_VISIBLE_DEVICES="$PHYSICAL" DEVICE_ID=0
 export ASCEND_HOME_PATH="$CANN" ASCEND_CANN_PACKAGE_PATH="$CANN"
 export SOC_VERSION=Ascend950DT_9582
