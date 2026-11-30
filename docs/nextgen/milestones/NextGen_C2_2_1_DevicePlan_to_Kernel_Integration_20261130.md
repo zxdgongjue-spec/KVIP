@@ -168,10 +168,10 @@ Runner 继续记录测试 Commit、物理 NPU、库和脚本 SHA256、JSON 与�
 ```bash
 KVIP=/tmp/KVIP-nextgen-v4-b4-plan-bf8665b3
 BRANCH=experiment/nextgen-v4-c22-deviceplan-kernel-integration
-SHA=3db6546c1e75ad6f22c51bbb946ea5fced50a845
-WT=/tmp/KVIP-nextgen-v4-c221-3db6546c
+WT=/tmp/KVIP-nextgen-v4-c221
 
-git -C "$KVIP" fetch origin "refs/heads/$BRANCH"
+git -C "$KVIP" fetch origin "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+SHA=$(git -C "$KVIP" rev-parse "refs/remotes/origin/$BRANCH")
 git -C "$KVIP" worktree add --detach "$WT" "$SHA"
 test "$(git -C "$WT" rev-parse HEAD)" = "$SHA"
 test -z "$(git -C "$WT" status --porcelain)"
