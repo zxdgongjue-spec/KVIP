@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""V3b: exact Score, task-owned candidates, query-owned global TopK; frozen binaries."""
+"""V3b: exact Score/TopK; supports standalone binaries and the unified C2 bridge."""
 import argparse, ctypes as ct, hashlib, json, os, time
 from pathlib import Path
 import numpy as np
