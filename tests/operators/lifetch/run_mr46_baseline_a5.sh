@@ -48,6 +48,7 @@ import argparse
 import csv
 import fcntl
 import hashlib
+import io
 import json
 import math
 import os
@@ -56,6 +57,7 @@ import shutil
 from statistics import mean
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 PINS = {
@@ -133,11 +135,15 @@ def prepare_revisions(repo, result, overrides, revisions):
         subprocess.run(["git", "clone", "--quiet", "--shared", "--no-checkout", str(repo), str(checkout)], check=True)
         git(checkout, "checkout", "--quiet", "--detach", sha)
         trees[label] = checkout
-    for checkout in trees.values():
-        support = checkout / OVERLAY
-        shutil.copytree(trees["mr46"] / SUPPORT, support)
-        for name, source in overrides.items():
-            (support / name).write_text(source)
+    archive = subprocess.check_output(
+        ["git", "-C", str(repo), "archive", HARNESS_REVISION, str(SUPPORT)])
+    with tempfile.TemporaryDirectory(dir=result) as harness, tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        tar.extractall(harness, filter="data")
+        for checkout in trees.values():
+            support = checkout / OVERLAY
+            shutil.copytree(Path(harness) / SUPPORT, support)
+            for name, source in overrides.items():
+                (support / name).write_text(source)
     return trees
 
 
@@ -401,8 +407,6 @@ def main():
     if args.native_only:
         if git(repo, "status", "--porcelain", "--untracked-files=no"):
             parser.error("The guarded comparison requires a clean committed checkout")
-        if git(repo, "diff", "--name-only", HARNESS_REVISION, runner_revision, "--", str(SUPPORT)):
-            parser.error("The guarded comparison requires the original MR46 support harness")
     revisions = dict(PINS, mr46=runner_revision) if args.native_only else PINS
     arms = ARMS
     if args.native_only:

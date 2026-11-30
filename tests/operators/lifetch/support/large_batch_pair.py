@@ -717,15 +717,14 @@ def selected_device(device, physical_npu):
 def run(args):
     os.environ.pop("KVIP_LARGE_WINDOW_QUERIES_PER_WORKER", None)
     os.environ.pop("KVIP_SMALL_WINDOW_QUERIES_PER_WORKER", None)
-    os.environ.pop("KVIP_SMALL_WINDOW_SCORE_REASSIGN", None)
+    os.environ["KVIP_SMALL_WINDOW_SCORE_REASSIGN"] = "1" if args.window_q1_reassign else "0"
+    os.environ["KVIP_BENCH_EXPLICIT_Q1"] = "1" if args.window_q1 else "0"
     if args.native_window:
         os.environ["KVIP_LIFETCH_WINDOW_Q"] = "0"
     elif args.window_q1 or args.window_q2 or args.window_q1_reassign or args.large_window_queries_per_worker is not None:
         os.environ["KVIP_LIFETCH_WINDOW_Q"] = "1"
         if args.window_q2:
             os.environ["KVIP_SMALL_WINDOW_QUERIES_PER_WORKER"] = "2"
-        if args.window_q1_reassign:
-            os.environ["KVIP_SMALL_WINDOW_SCORE_REASSIGN"] = "1"
         if args.large_window_queries_per_worker is not None:
             os.environ["KVIP_LARGE_WINDOW_QUERIES_PER_WORKER"] = str(args.large_window_queries_per_worker)
     device, physical_npu = selected_device(args.device, args.physical_npu)
@@ -1060,7 +1059,7 @@ def parse_args(argv=None):
     parser.add_argument("--q1-study", action="store_true", help="Use a fresh oracle from the fixed-Q4 Q1 revision")
     candidate = parser.add_mutually_exclusive_group()
     candidate.add_argument("--native-window", action="store_true", help="Disable Q window optimization for the native control")
-    candidate.add_argument("--window-q1", action="store_true", help="Check the default small-batch Q1 route")
+    candidate.add_argument("--window-q1", action="store_true", help="Check the plain small-batch Q1 route")
     candidate.add_argument("--window-q1-reassign", action="store_true", help="Enable the small Cold Score candidate")
     candidate.add_argument("--window-q2", action="store_true", help="Use the two-AIV BS16 last window")
     candidate.add_argument("--large-window-queries-per-worker", type=int, choices=tuple(LARGE_WINDOW_FINAL_KERNELS),

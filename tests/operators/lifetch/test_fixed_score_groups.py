@@ -253,10 +253,16 @@ def test_window_q_default_and_comparison_overrides(monkeypatch):
         return bind_forward(batch, **options).terminal
 
     for batch in (1, 2, 4, 8):
-        assert bind(batch).small_window_queries_per_worker == 1
-        assert not bind(batch).score_reassign
-        candidate = bind(batch, score_reassign=True)
-        assert candidate.score_reassign and candidate.allocated_for_reassign
+        for options in ({}, {"score_reassign": True}):
+            candidate = bind_forward(batch, **options)
+            assert candidate.terminal.allocated_for_reassign
+            assert candidate.terminal.score_reassign
+            assert candidate.terminal.small_window_queries_per_worker == 1
+            assert candidate.terminal_function is library.kvip_fixed_q4_window_q1_reassign_forward
+        plain = bind_forward(batch, score_reassign=False)
+        assert plain.terminal_function is library.kvip_fixed_q4_window_q1_forward
+        assert not plain.terminal.score_reassign
+        assert not plain.terminal.allocated_for_reassign
     for batch in (16, 20, 24, 28, 32):
         assert not hasattr(bind(batch), "window_q1_scratch")
     assert not hasattr(bind(8, window_q=False), "window_q1_scratch")
@@ -270,7 +276,11 @@ def test_window_q_default_and_comparison_overrides(monkeypatch):
     assert bind(16, window_q=True).small_window_queries_per_worker == 1
     assert bind(16, small_window_queries_per_worker=2).small_window_queries_per_worker == 2
     monkeypatch.setenv("KVIP_LIFETCH_WINDOW_Q", "1")
-    assert bind(4).small_window_queries_per_worker == 1
+    assert bind(4).score_reassign
+    native = bind_forward(16)
+    assert native.terminal_function is library.kvip_parallel_tail_forward
+    assert not hasattr(native.terminal, "window_q1_scratch")
+    assert bind(16, window_q=True, score_reassign=False).small_window_queries_per_worker == 1
     assert bind(16, small_window_queries_per_worker=2).small_window_queries_per_worker == 2
     for batch in (20, 24, 28, 32):
         for options in ({}, {"window_q": True}):
@@ -282,8 +292,26 @@ def test_window_q_default_and_comparison_overrides(monkeypatch):
             assert explicit.terminal.large_window_queries_per_worker == mode
             assert explicit.terminal_function(None, None, None, None) == mode
     monkeypatch.setenv("KVIP_LIFETCH_WINDOW_Q", "0")
-    assert not hasattr(bind(4), "window_q1_scratch")
+    for batch in (1, 2, 4, 8):
+        off = bind_forward(batch)
+        assert off.terminal_function is library.kvip_parallel_tail_forward
+        assert not off.terminal.allocated_for_reassign
+        assert not hasattr(off.terminal, "window_q1_scratch")
     with pytest.raises(ValueError, match="requires window_q"):
         bind(16, small_window_queries_per_worker=2)
     with pytest.raises(ValueError, match="requires window_q"):
         bind(32, large_window_queries_per_worker=0)
+
+    monkeypatch.delenv("KVIP_LIFETCH_WINDOW_Q")
+    monkeypatch.setattr(library, "kvip_fixed_q4_window_q1_reassign_supported", lambda batch: 0)
+    assert bind_forward(4).terminal_function is library.kvip_fixed_q4_window_q1_forward
+    monkeypatch.delattr(library, "kvip_fixed_q4_window_q1_reassign_supported")
+    plain = bind_forward(4)
+    assert plain.terminal_function is library.kvip_fixed_q4_window_q1_forward
+    assert not plain.terminal.allocated_for_reassign
+    with pytest.raises(ValueError, match="unavailable"):
+        bind(4, score_reassign=True)
+    monkeypatch.delattr(library, "kvip_fixed_q4_window_q1_supported")
+    native = bind_forward(4)
+    assert native.terminal_function is library.kvip_parallel_tail_forward
+    assert not hasattr(native.terminal, "window_q1_scratch")

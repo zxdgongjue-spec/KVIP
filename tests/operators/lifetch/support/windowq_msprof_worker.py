@@ -70,9 +70,8 @@ def main():
     os.environ["KVIP_LIFETCH_WINDOW_Q"] = "0" if args.route == "native" else "1"
     os.environ.pop("KVIP_LARGE_WINDOW_QUERIES_PER_WORKER", None)
     os.environ.pop("KVIP_SMALL_WINDOW_QUERIES_PER_WORKER", None)
-    os.environ.pop("KVIP_SMALL_WINDOW_SCORE_REASSIGN", None)
-    if reassign:
-        os.environ["KVIP_SMALL_WINDOW_SCORE_REASSIGN"] = "1"
+    os.environ["KVIP_SMALL_WINDOW_SCORE_REASSIGN"] = "1" if reassign else "0"
+    os.environ["KVIP_BENCH_EXPLICIT_Q1"] = "1" if args.route == "q1" else "0"
     if small_q2:
         os.environ["KVIP_SMALL_WINDOW_QUERIES_PER_WORKER"] = "2"
     if mode is not None:

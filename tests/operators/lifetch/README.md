@@ -139,7 +139,14 @@ bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed "$G2_TRACE"
 
 ## 末窗 Q 分工
 
-LIFetch 在图捕获前按 bridge 和 shape 选择路径。32 AIC 下，支持的小 batch 1–8 默认使用末窗 Q1，BS16 及以上默认走原生窗口。在创建绑定前设置 `KVIP_LIFETCH_WINDOW_Q=0` 可选择原生窗口。Python 绑定也支持 `window_q=False`。使用原 MR39 的形状支持检查，包括 131072 物理历史和 16384 resident。旧 bridge、UBmem 和其他形状沿用原路由。
+LIFetch 在图捕获前按 bridge 和 shape 选择路径。32 AIC 下，支持的
+BS1／2／4／8 默认启用末窗 Q1 和 Cold Score 调度。若 bridge 只支持
+普通 Q1，则使用普通 Q1。BS16 及以上使用原生窗口，全局
+`KVIP_LIFETCH_WINDOW_Q=1` 也遵守这一分流。在创建绑定前设置
+`KVIP_LIFETCH_WINDOW_Q=0` 或传 `window_q=False` 可关闭 Q 优化。
+Python 传 `score_reassign=False` 可单独比较普通 Q1。原有形状检查
+仍以 bridge 为准，包括 131072 物理历史、16384 resident 及对应的
+窗口和 Service 几何。
 
 沿用原 A5 launcher 运行对照。`on` 显式开启末窗 Q1，`deferred_auto` 显式选择 AUTO mode 0。`off`／`native` 使用原生窗口。
 
@@ -213,8 +220,9 @@ W3 dense Q2 和 Q4。runner 提交与两个测量源码提交均写入
 同一 checkout 的宽批路由可通过 `--native-only` 快速验收。此模式用
 `af52a02b` 对比当前 checkout 的原生融合。候选进程刻意设
 `KVIP_LIFETCH_WINDOW_Q=1`，设备 profile 必须仍解析出原生三核。
-全局开关和 `window_q=True` 只开启支持的小批末窗路线。宽批的独立
-末窗须显式传 `large_window_queries_per_worker`，包括值为 0 的 AUTO。
+全局开关只影响支持的小批末窗路线。BS16 可通过显式 Python 参数或
+实验 runner 测 Q1／Q2。宽批的独立末窗须显式传
+`large_window_queries_per_worker`，包括值为 0 的 AUTO。
 
 ```bash
 # 容器内单档，沿用已设置的 KVIP_A5_DEVICE 和 KVIP_A5_PHYSICAL_NPU
