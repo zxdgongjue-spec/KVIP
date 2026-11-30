@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Capture G4 and G7 BS20 CQ clocks across ten independent states on the archived physical card.
 set -eo pipefail
-export BS20_TAIL_STAGES=0 BS20_TAIL_FINE=0 BS20_TAIL_INDEX=0 BS20_TAIL_STRICT=0
+export BS20_TAIL_STAGES=0 BS20_TAIL_FINE=0 BS20_TAIL_INDEX=0 BS20_TAIL_STRICT=0 BS20_TAIL_COMBINED=0
+groups=(4 7)
 case "${2:-clocks}:$#" in
     clocks:1) export BS20_TAIL_RECOVERY=0 ;;
     recovery:2) export BS20_TAIL_RECOVERY=1 ;;
@@ -10,7 +11,11 @@ case "${2:-clocks}:$#" in
     index:2) export BS20_TAIL_RECOVERY=1 BS20_TAIL_STAGES=1 BS20_TAIL_FINE=1 BS20_TAIL_INDEX=1 ;;
     fine:2) export BS20_TAIL_RECOVERY=1 BS20_TAIL_STAGES=1 BS20_TAIL_FINE=1 ;;
     strict:2) export BS20_TAIL_RECOVERY=1 BS20_TAIL_STAGES=1 BS20_TAIL_FINE=1 BS20_TAIL_STRICT=1 ;;
-    *) echo "Usage: bash $0 B20|B24 [recovery|stages|fine|index|strict]" >&2; exit 2 ;;
+    combined:2)
+        export BS20_TAIL_RECOVERY=1 BS20_TAIL_STAGES=1 BS20_TAIL_FINE=1 BS20_TAIL_STRICT=1 BS20_TAIL_COMBINED=1
+        groups+=(10 17 2)
+        ;;
+    *) echo "Usage: bash $0 B20|B24 [recovery|stages|fine|index|strict|combined]" >&2; exit 2 ;;
 esac
 unset BS20_TAIL_RECOVERY_SCOPE
 case ${1:-} in
@@ -47,7 +52,7 @@ check_archive() {
     else
         cmp -s /proc/sys/kernel/random/boot_id "$path/boot_id.txt" || return 1
     fi
-    for group in 4 7; do
+    for group in "${groups[@]}"; do
         cell="$path/g$group/bs20/block1/fused"
         [[ -f $cell/placement_verified && -s $cell/packed_result.json && -s $cell/thp.json &&
            -s $cell/bs20-journal.npz ]] || return 1
@@ -93,6 +98,7 @@ if [[ $BS20_TAIL_RECOVERY == 1 ]]; then
     if [[ $BS20_TAIL_FINE == 1 ]]; then label=fine; fi
     if [[ $BS20_TAIL_INDEX == 1 ]]; then label=index; fi
     if [[ $BS20_TAIL_STRICT == 1 ]]; then label=strict; fi
+    if [[ $BS20_TAIL_COMBINED == 1 ]]; then label=combined; fi
     export BS20_TAIL_EXPERIMENT=$label
     pair_root="$area/bs20-tail-packed-$label-$site-$controller_rev"
     export BS20_TAIL_CONTROLLER_REV="$controller_rev" BS20_TAIL_SITE="$site" PEER_BS20_TAIL_MODE=both
@@ -127,7 +133,7 @@ timed="$sources/bs20-tail-native-$archive_native"
     [[ $(git -C "$timed" rev-parse HEAD) == "$archive_native" ]] && git -C "$timed" diff --quiet HEAD --
 ) 8>"$timed.lock" || { echo "Archived source mismatch: $timed" >&2; exit 1; }
 
-export PEER_TIMED_SOURCE="$timed" FIXED_Q4_BATCHES=20 FIXED_Q4_GROUPS='4 7'
+export PEER_TIMED_SOURCE="$timed" FIXED_Q4_BATCHES=20 FIXED_Q4_GROUPS="${groups[*]}"
 export PEER_PACKED_HBM_WAIT=${PEER_PACKED_HBM_WAIT:-0}
 export BS20_TAIL_PAIR_ROOT="$pair_root"
 export BS20_TAIL_PAIR_FIXED_ROOT="$fixed_root" BS20_TAIL_PAIR_ROLLING_ROOT="$rolling_root" BS20_TAIL_PAIR_NATURAL_ROOT="$natural_root"

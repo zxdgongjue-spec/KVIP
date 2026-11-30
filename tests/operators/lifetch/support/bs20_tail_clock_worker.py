@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Capture ten guarded BS20 G4 or G7 calls inside one diagnostic graph."""
+"""Run a same-card ten-state BS20 terminal comparison or collect a diagnostic graph."""
 import argparse
 import hashlib
 import importlib.util
@@ -84,14 +84,15 @@ def run(a):
     card = os.environ["PEER_PHYSICAL_NPU"]
     scope = os.environ.get("BS20_TAIL_RECOVERY_SCOPE")
     frozen_get = scope != "natural"
+    groups = (4, 7, 10, 17, 2) if os.environ.get("BS20_TAIL_COMBINED") == "1" else (4, 7)
     guard_root = os.environ.get("BS20_ROSTER_FIXED_ROOT")
     if (scope not in (None, "guarded", "natural") or (scope and arm != "rolling")
             or (bool(guard_root) != frozen_get) or (guard_root and Path(guard_root).resolve() != a.fixed)
-            or arm not in ("fixed", "rolling") or a.group not in (4, 7) or card != os.environ["ASCEND_RT_VISIBLE_DEVICES"]
+            or arm not in ("fixed", "rolling") or a.group not in groups or card != os.environ["ASCEND_RT_VISIBLE_DEVICES"]
             or os.environ["BS20_SCORE_HELPERS"] != "1" or os.environ["BS20_SCORE_DONOR_PHASE"] != "2"
             or os.environ["BS20_ROSTER_GROUP"] != str(a.group)
             or a.fixed == a.guarded):
-        raise ValueError("Expected G4/G7 BS20 donor phase 2, one guarded arm and its natural fixed root")
+        raise ValueError(f"Expected BS20 groups={groups}, donor phase 2, and matching guarded or natural inputs")
     source = cell_path(a.guarded, a.group)
     guarded = json.loads(source.read_bytes())
     fixed, original = reference(str(a.fixed), a.group)
@@ -228,7 +229,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("timed","guarded","fixed"):
         parser.add_argument(key, type=lambda s: Path(s).resolve())
-    parser.add_argument("group", type=int, choices=(4, 7))
+    parser.add_argument("group", type=int, choices=(2, 4, 7, 10, 17))
     for key in ("trace","kvaf_root"):
         parser.add_argument(key, type=lambda s: Path(s).resolve())
     parser.add_argument("kvaf_server")

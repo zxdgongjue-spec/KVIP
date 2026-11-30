@@ -184,6 +184,9 @@ struct RowState {
  auto args=reinterpret_cast<__gm__ KvafExecuteBatchGetKernelArgs*>(r->queueArgs)+b*4+q;
  auto c=reinterpret_cast<__gm__ rotating::Context*>(reinterpret_cast<__gm__ pipeline_ab::Args*>(r->pipeline)->context);
  auto post=reinterpret_cast<__gm__ rotating::FinalPost*>(c->owners+c->shape.finalPostOffset)+b*4+q;
+#if KVIP_STAGE_FLOW
+ bs20_window_gate::BeforePost(r,c,b,q,saved.safe,saved.batches.count);
+#endif
 #if KVIP_STAGE_ORDER == 2
  if(r->options&1U)ts[15]=GetSystemCycle();
 #endif
@@ -218,6 +221,10 @@ struct RowState {
     (out/'stage_rows.h').write_text(generated)
     # Reuse the fixed-BS20 per-call owner-route guard, with the original rank/order initializer.
     row=replace(row,'#include "terminal_schedule.h"', '#include "near_row.h"\n#include "terminal_schedule.h"')
+    entry = 'template<bool LargeBatch>\n__aicore__ inline void RunTerminalRow('
+    row = replace(row, entry, '#if KVIP_STAGE_FLOW\n#include "window_gate.h"\n#endif\n'+entry)
+    first_post = ' if(profile)ts[15]=GetSystemCycle();'
+    row = replace(row, first_post, '#if KVIP_STAGE_FLOW\n bs20_window_gate::BeforePost(runtime,ctx,b,q,safe,batches.count);\n#endif\n'+first_post)
     if batch != 20:
         # This warp rechecks the live identity routing for every device call.
         near = Path(__file__).with_name('near_row.h')

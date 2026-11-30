@@ -5,6 +5,8 @@ set -euo pipefail
 repo=${1:?KVIP repository}
 controller=${2:?strict-pair controller commit}
 site=${3:?B20 or B24}
+mode=${4:-strict-and-cq}
+case "$mode" in strict-and-cq|combined) ;; *) echo "Expected strict-and-cq or combined" >&2; exit 2 ;; esac
 case "$site" in B20) card=7 ;; B24) card=0 ;; *) echo "Expected B20 or B24" >&2; exit 2 ;; esac
 [[ "$controller" =~ ^[0-9a-f]{40}$ ]]
 work=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
@@ -34,6 +36,12 @@ strict_file="$work/$site-NPU$card-BS20-tail-strict-${controller:0:8}.json"
 probe_file="$work/$site-NPU$card-BS20-window-CQ-${observer:0:8}.json"
 printf 'SITE=%s PHYSICAL_NPU=%s RUN_LOG=%s/run.log\n' "$site" "$card" "$job"
 exec > >(tee -a "$job/run.log") 2>&1
+if [[ $mode == combined ]]; then
+    combined_file="$work/$site-NPU$card-BS20-tail-combined-${controller:0:8}.json"
+    run_check "$controller" combined "$combined_file" refs/heads/test/bs20-two-request-stages-npu
+    echo "COMBINED_COMPLETE site=$site physical_NPU=$card groups=5"
+    exit 0
+fi
 set +e
 run_check "$controller" strict "$strict_file" refs/heads/test/bs20-two-request-stages-npu
 strict_rc=$?

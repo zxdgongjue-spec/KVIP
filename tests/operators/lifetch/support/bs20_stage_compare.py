@@ -217,6 +217,10 @@ def compare_index(four, two):
 
 
 def measure(run, ex, torch, states, sequence, config, directory, args, oracle, control, scope, proof):
+    if os.environ.get("BS20_TAIL_COMBINED") == "1":
+        from bs20_combined_pair import measure as measure_flow_pair
+        return measure_flow_pair(run, ex, torch, states, sequence, config, directory, args, oracle,
+                                 control, scope, proof, os.environ["BS20_TAIL_SITE"])
     fine = os.environ.get("BS20_TAIL_FINE") == "1"
     target = "fine_order" if fine else "stage_order"
     if scope == "natural":

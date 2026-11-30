@@ -16,7 +16,7 @@ BATCHES = (20, 24, 28, 32)
 ARMS = {"row_order": 0, "stage_order": 1, "fine_order": 2}
 
 
-def build(timed_repo, normal, sdk_build, soc, arm, batch=20):
+def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False):
     from kvip.runtime.build import build_failure, kvaf_build_paths
 
     cann, headers = kvaf_build_paths(sdk_build)
@@ -25,11 +25,11 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20):
     owned = support / "bs20_stage_native"
     sources = [owned / n for n in ("kernel.cpp","bridge.cpp","CMakeLists.txt","prepare_stages.py",
                                    "route.h","run_rows.h","fine_index.py","fine_progress.h","pair_index.h","pair_pack.h",
-                                   "retained_top.h")]
+                                   "retained_top.h", "window_gate.h")]
     sources += [support / "bs20_overlap_native" / n for n in ("near_row.h","ahead.h")]
     sources += [support / "terminal_two_row_native" / n for n in ("resume.h","device.h","binding_guard.h")]
     key = hashlib.sha256()
-    for item in (str(normal), str(cann), str(headers), str(soc), arm, str(batch)):
+    for item in (str(normal), str(cann), str(headers), str(soc), arm, str(batch), str(int(flow))):
         key.update(item.encode() + b"\0")
     for source in (*sources, *sorted(p for p in op.rglob("*") if p.is_file())):
         key.update(source.relative_to(op if source.is_relative_to(op) else support).as_posix().encode() + b"\0")
@@ -49,7 +49,8 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20):
                 for cmd in (
                     ["cmake", "-S", ".", "-B", "build", f"-DOP={op}", f"-DSOC_VERSION={soc}",
                      f"-DASCEND_CANN_PACKAGE_PATH={cann}", f"-DKVAF_INCLUDE={headers}",
-                     f"-DKVIP_STAGE_ORDER={ARMS[arm]}", f"-DKVIP_STAGE_BATCH={batch}"],
+                     f"-DKVIP_STAGE_ORDER={ARMS[arm]}", f"-DKVIP_STAGE_BATCH={batch}",
+                     f"-DKVIP_STAGE_FLOW={int(flow)}"],
                     ["cmake", "--build", "build", "--target", "bs20_stages", "--parallel", "2"],
                 ):
                     status = subprocess.run(cmd, cwd=stage, stdout=output, stderr=subprocess.STDOUT)
@@ -70,17 +71,19 @@ def expected_table(values, batch=20):
     return table
 
 
-def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None):
+def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=None):
     batch=states[0].batch if states else 0
     if arm not in ARMS or batch not in BATCHES or any(s.batch!=batch or s.large_window_launch.window_policy!="four-ranks"
                          or s.large_window_launch.trace_only for s in states):
         raise ValueError("Expected fixed large-batch Q4 four-window candidate or matched-pair control")
     if index_workers is not None and (arm != "fine_order" or index_workers not in (2,4)):
         raise ValueError("Paired Index needs two or four workers on the fine-order arm")
+    if flow is not None and (type(flow) is not bool or batch != 20 or arm != "fine_order" or index_workers is not None):
+        raise ValueError("The BS20 first-Post pair requires strict stages and the default Index policy")
     if final_counts is not None and len(final_counts)!=len(states):
         raise ValueError("Missing per-state guarded GET counts")
     _, normal, sdk, soc, _ = states[0].large_window_build_args
-    lib, identity = build(timed_repo,normal,sdk,soc,arm,batch)
+    lib, identity = build(timed_repo,normal,sdk,soc,arm,batch,flow=flow is not None)
     tail = ctypes.cast(lib.kvip_bs20_tail,ctypes.c_void_p)
     for idx,state in enumerate(states):
         torch=state.torch
@@ -90,9 +93,19 @@ def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None):
             raise ValueError("Terminal binding reserved[8] is occupied")
         checked_workspace(state.forward,batch=batch,validate_only=True)
         prior_probe = getattr(state, "_bs20_index_probe", None)
-        if arm == "fine_order" and int(target[14].item()) != (prior_probe.data_ptr() if prior_probe is not None else 0):
+        prior_flow = getattr(state, "_bs20_flow", None)
+        prior_policy = prior_flow if prior_flow is not None else prior_probe
+        if arm == "fine_order" and int(target[14].item()) != (prior_policy.data_ptr() if prior_policy is not None else 0):
             raise ValueError("Terminal binding reserved[7] is occupied")
-        if index_workers is not None or prior_probe is not None:
+        if flow is not None:
+            if prior_flow is None:
+                prior_flow = torch.zeros((1 + batch*4, 16), dtype=torch.int64, device=state.device)
+            prior_flow[0, 0] = int(flow)
+            target[14] = prior_flow.data_ptr()
+            state._bs20_flow = prior_flow
+            state._bs20_index_probe = None
+        elif index_workers is not None or prior_probe is not None or prior_flow is not None:
+            state._bs20_flow = None
             if index_workers is None:
                 target[14] = 0
                 state._bs20_index_probe = None

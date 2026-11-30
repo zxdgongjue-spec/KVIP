@@ -82,7 +82,9 @@ peer_physical_npu=4
 paired_arm=${BS20_ROSTER_ARM:-}${BS32_STREAM_ARM:-}
 tail_pair=${BS20_TAIL_PAIR_ROOT:-}
 if [[ -n $tail_pair ]]; then
-    [[ $standalone == 1 && ${batches[*]} == 20 && ${groups[*]} == '4 7' && -z $paired_arm &&
+    expected_tail_groups='4 7'
+    if [[ ${BS20_TAIL_COMBINED:-0} == 1 ]]; then expected_tail_groups='4 7 10 17 2'; fi
+    [[ $standalone == 1 && ${batches[*]} == 20 && ${groups[*]} == "$expected_tail_groups" && -z $paired_arm &&
        -d ${BS20_TAIL_PAIR_FIXED_ROOT:-} && -d ${BS20_TAIL_PAIR_ROLLING_ROOT:-} &&
        -d ${BS20_TAIL_PAIR_NATURAL_ROOT:-} ]] || { echo 'Invalid BS20 tail-pair configuration' >&2; exit 2; }
     paired_arm=bs20-tail-pair
@@ -341,7 +343,7 @@ if (( !resuming )); then
     printf '%s\n' "$sdk_rev" > "$out/kvaf.txt"
 fi
 if [[ -n $tail_pair && ${BS20_TAIL_RECOVERY:-0} == 1 ]]; then
-    echo "CONFIG physical_NPU=$peer_physical_npu BS20 groups=4,7 calls_per_graph=10 official_submissions=1 warmup_graphs=4 archived_controls=1" >&3
+    echo "CONFIG physical_NPU=$peer_physical_npu BS20 groups=${groups[*]} calls_per_graph=10 official_submissions_per_arm=1 warmup_graphs=4 archived_controls=1" >&3
 elif [[ -n $tail_pair ]]; then
     echo "CONFIG physical_NPU=$peer_physical_npu BS20 groups=4,7 timed_calls=0 diagnostic_graphs_per_arm=1 calls_per_graph=10 diagnostic_warmup_graphs=4 baseline_runs=0" >&3
 elif [[ $local_windows == 1 ]]; then

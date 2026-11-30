@@ -74,7 +74,7 @@ def scheduling_receipt(schedule, final_counts):
     return dict(direct_layout=direct, early_successors=successors, multi_prefix_queries=int(eligible))
 
 
-def measure_candidate(ex, torch, states, sequence, config, directory, args, oracle, control, scope, proof, *, stage_arm=None, index_workers=None):
+def measure_candidate(ex, torch, states, sequence, config, directory, args, oracle, control, scope, proof, *, stage_arm=None, index_workers=None, flow=None):
     from fixed_q4_packed_worker import FrozenPackedRound
 
     if len(states) != 10 or len(sequence.rounds) != 1 or config.warmup != 4 or config.mode != "bench":
@@ -83,12 +83,22 @@ def measure_candidate(ex, torch, states, sequence, config, directory, args, orac
         from bs20_stage_candidate import attach as attach_stage, read_schedule
         final_counts = [t["row_query_final"] for t in control["traffic"]] if scope == "guarded" else None
         options = {"index_workers": index_workers} if index_workers else {}
+        if flow is not None:
+            options["flow"] = flow
         symbol, fingerprint = attach_stage(states, args.timed, stage_arm, final_counts=final_counts, **options)
     else:
         symbol, fingerprint = attach(states, args.timed)
     frozen = FrozenPackedRound(states, sequence.inputs, oracle, True, roster_dir=args.output)
     diagnostics = nullcontext()
-    if stage_arm and scope == "guarded":
+    if flow is not None:
+        restore_state = frozen.reset
+
+        def reset_with_receipt(state):
+            restore_state(state)
+            state._bs20_flow[1:].zero_()
+
+        frozen.reset = reset_with_receipt
+    elif stage_arm and scope == "guarded":
         from bs20_stage_diagnostic import collect_at_validation_end
         diagnostics = collect_at_validation_end(torch, states, frozen, stage_arm, index_workers, read_schedule, proof)
     cold = control["measured_cold_symbol"]
@@ -115,10 +125,13 @@ def measure_candidate(ex, torch, states, sequence, config, directory, args, orac
             check_natural_index(state, sequence.inputs)
     if stage_arm:
         proof.update(stage_arm=stage_arm, index_workers=index_workers)
-        if scope == "natural":
+        if scope == "natural" or flow is not None:
             proof["scheduling"] = [read_schedule(s,stage_arm) for s in states]
         elif len(proof.get("stage_calls",[])) != 10:
             raise ValueError("Missing confirmed guarded stage clocks")
+        if flow is not None:
+            from bs20_combined_pair import arm_receipts
+            proof["gate_receipt"], proof["flow_work"] = arm_receipts(states, frozen, proof["scheduling"], flow, scope)
     else:
         proof["scheduling"] = [
             scheduling_receipt(state.forward.terminal.row_schedule.cpu().numpy(), traffic["row_query_final"])
@@ -137,13 +150,15 @@ def measure_candidate(ex, torch, states, sequence, config, directory, args, orac
 
 def read_result(path):
     rec = json.loads(path.read_bytes())
+    combined = os.environ.get("BS20_TAIL_COMBINED") == "1"
     expected_arm = None
     if os.environ.get("BS20_TAIL_STAGES") == "1":
         expected_arm = "fine_order" if os.environ.get("BS20_TAIL_FINE") == "1" else "stage_order"
     if (rec["correctness"] != "PASS" or rec["controller"] != os.environ["BS20_TAIL_CONTROLLER_REV"]
             or rec.get("stage_arm") != expected_arm
+            or bool(rec.get("combined_pair")) != combined
             or bool(rec.get("index_pair")) != (os.environ.get("BS20_TAIL_INDEX") == "1")
-            or (rec["scope"] == "guarded" and bool(rec.get("strict_pair")) != (os.environ.get("BS20_TAIL_STRICT") == "1"))):
+            or (rec["scope"] == "guarded" and not combined and bool(rec.get("strict_pair")) != (os.environ.get("BS20_TAIL_STRICT") == "1"))):
         raise ValueError(f"Incomplete or stale candidate: {path}")
     return rec
 
@@ -152,7 +167,7 @@ def promotion(result):
     if result.get('index_pair'):
         return None
     control = result["natural_control"]
-    if result.get("strict_pair"):
+    if result.get("strict_pair") or result.get("combined_pair"):
         # The guarded arm freezes destinations and records decisions. Measure the
         # unguarded candidate against its archive even when guarded timing regresses.
         return control["arms"]["rolling"]["archive"] if control else None
@@ -172,7 +187,16 @@ def describe(result):
         checks = result["get_control"]
         print(f"G{group} frozen_window_GETs=10/10 per_Q_ordered_final_sources=10/10 "
               f"exact_final_destinations={checks['exact_final_destination_calls']}/10")
-    if result.get("stage_arm"):
+    if result.get("combined_pair"):
+        for name in ("off", "on"):
+            rec = result["flow_" + name]
+            print(f"G{group} {scope} flow={name} graph/LI/tail_mean_us=" +
+                  "/".join(f"{rec['mean_us'][k]:.2f}" for k in ("graph", "LI", "tail")))
+        counts = result["flow_diagnostics"]["on"]["totals"]
+        print(f"G{group} {scope} flow_off_minus_on graph/LI/tail_saved_us=" +
+              "/".join(f"{result['flow_saved_us'][k]:+.2f}" for k in ("graph", "LI", "tail")) +
+              f" same_work_calls={result['flow_same_work_calls']}/10 gate_receipts={counts}")
+    elif result.get("stage_arm"):
         from bs20_stage_compare import describe_stages
         describe_stages(result)
     else:

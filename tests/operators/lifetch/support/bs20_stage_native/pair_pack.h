@@ -197,10 +197,13 @@ __aicore__ inline void RunFine(GM_ADDR binding,uint32_t first,uint32_t second,ui
     }
     WaitFlag<HardEvent::V_S>(EVENT_ID0);
     // Dedicated test binding. The official ten-call graph leaves detailed clocks disabled.
+#if !KVIP_STAGE_FLOW
     auto indexProbe=reinterpret_cast<__gm__ uint64_t*>(r->reserved[7]);
     const bool timeIndex=indexProbe && (indexProbe[0] & 16U) && (r->options & 1U);
     const uint64_t indexBegin=timeIndex ? GetSystemCycle() : 0;
+#endif
     IndexBoth(binding,first,second,q,states,progress);
+#if !KVIP_STAGE_FLOW
     if(timeIndex){
         const uint64_t indexEnd=GetSystemCycle();
         // One writer per aligned 128-byte line. Make both device clocks visible to the host.
@@ -209,5 +212,6 @@ __aicore__ inline void RunFine(GM_ADDR binding,uint32_t first,uint32_t second,ui
         line[1]=indexEnd;
         kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line),128);
     }
+#endif
     progress.Finish(r,states);
 }

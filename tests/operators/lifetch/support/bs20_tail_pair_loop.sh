@@ -16,7 +16,7 @@ bs20_tail_pair_collect() {
         if [[ ${BS20_TAIL_INDEX:-0} == 1 ]]; then phases=(guarded); fi
         artifact=candidate.json
     fi
-    for group in 4 7; do
+    for group in "${groups[@]}"; do
         trace=
         pair="$out/g$group"
         prepared_bank="$pair/donors"
@@ -29,7 +29,13 @@ bs20_tail_pair_collect() {
                 natural)
                     arm=rolling
                     ref=$("$PYTHON" -B "$recovery_tool" promote "$pair/rolling/candidate.json")
-                    [[ -n $ref ]] || continue
+                    if [[ -z $ref ]]; then
+                        if [[ ${BS20_TAIL_COMBINED:-0} == 1 ]]; then
+                            echo "Missing matched natural performance archive for G$group" >&2
+                            return 1
+                        fi
+                        continue
+                    fi
                     dest="$pair/natural"
                     mkdir -p "$dest"
                     ;;
@@ -91,7 +97,12 @@ bs20_tail_pair_collect() {
         if [[ -d $prepared_bank ]]; then rm -rf -- "$prepared_bank"; fi
     done
     if [[ $artifact == candidate.json ]]; then
-        "$PYTHON" -B "$recovery_tool" publish "$out" "$work/$BS20_TAIL_SITE-NPU$peer_physical_npu-BS20-tail-${BS20_TAIL_EXPERIMENT:-recovery}-${BS20_TAIL_CONTROLLER_REV:0:8}.json" >&3
+        local target="$work/$BS20_TAIL_SITE-NPU$peer_physical_npu-BS20-tail-${BS20_TAIL_EXPERIMENT:-recovery}-${BS20_TAIL_CONTROLLER_REV:0:8}.json"
+        if [[ ${BS20_TAIL_COMBINED:-0} == 1 ]]; then
+            "$PYTHON" -B "$controller_root/tests/operators/lifetch/support/bs20_combined_result.py" "$out" "$target" >&3
+        else
+            "$PYTHON" -B "$recovery_tool" publish "$out" "$target" >&3
+        fi
         echo "RECOVERY_COMPLETE new_cells=$requested reused_cells=$reused RESULT_ROOT=$out" >&3
         return
     fi

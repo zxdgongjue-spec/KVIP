@@ -12,6 +12,10 @@ if(overlay_result)
     message(FATAL_ERROR "Pinned row preparation does not match")
 endif()
 set(KVIP_STAGE_ORDER 0 CACHE STRING "Execute requests by stage order")
+set(KVIP_STAGE_FLOW 0 CACHE STRING "Enable the BS20 first-Post flow comparison")
+if(KVIP_STAGE_FLOW AND (NOT KVIP_STAGE_BATCH EQUAL 20 OR NOT KVIP_STAGE_ORDER EQUAL 2))
+    message(FATAL_ERROR "The window gate requires the BS20 paired-stage image")
+endif()
 set(RUN_MODE npu)
 include(${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake)
 ascendc_library(staged_kernel STATIC kernel.cpp)
@@ -19,7 +23,7 @@ ascendc_include_directories(staged_kernel PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${
   ${OP}/include ${OP}/op_kernel ${OP}/op_kernel/indexer ${KVAF_INCLUDE}
   ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/asc/include)
 ascendc_compile_options(staged_kernel PRIVATE -DKVIP_PARALLEL_TERMINAL=1
-  -DKVIP_STAGE_ORDER=${KVIP_STAGE_ORDER} -DKVIP_STAGE_BATCH=${KVIP_STAGE_BATCH}
+  -DKVIP_STAGE_ORDER=${KVIP_STAGE_ORDER} -DKVIP_STAGE_BATCH=${KVIP_STAGE_BATCH} -DKVIP_STAGE_FLOW=${KVIP_STAGE_FLOW}
   -O2 -g --cce-auto-sync=off -mllvm -user-reserved-ub-size=223232
   -DV9_USER_UB_BYTES=223232 -DV9_BATCH_POST=2 -DSIM_Q=4 -DSIM_CAPTURE_HITS=1
   -DV9_SIMULATION=0 -DKVIP_STREAMING_LI=1 -DKVIP_OUTPUT_WORKER=1 -DROTATION_PUBLISH_TILES=1)
