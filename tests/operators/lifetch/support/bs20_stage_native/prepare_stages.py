@@ -60,15 +60,21 @@ __aicore__ inline void PackBounded(GM_ADDR binding, uint32_t b, uint32_t q, RowS
     return signature + setup + captured + body
 
 
-def prepare(base, out, batch=20, three_batches=False):
+def prepare(base, out, batch=20, final_batches=4):
     if batch not in (20, 24, 28, 32):
         raise ValueError("Unsupported fixed Q4 batch")
     # Only the isolated tail includes this header from the build directory.
-    # Preserve the first 1/16 cut, then use 9/16 and the original final WQE.
+    # Select private prefixes at build time; every variant signals the final WQE.
     header = (base / "terminal_transport.h").read_text()
-    if three_batches:
+    if final_batches == 1:
+        start = "    constexpr uint32_t kPacingThreshold = 256;"
+        stop = "    plan.ends[plan.count++] = own;"
+        header = replace(header, start + slice_(header, start, stop), "    TerminalBatches plan{};\n")
+    elif final_batches == 3:
         header = replace(header, "numerator += 5", "numerator += 8")
         header = replace(header, "then release the rest in thirds", "then release the rest in two batches")
+    elif final_batches != 4:
+        raise ValueError("Expected one, three or four batches for long final GET lists")
     (out / "terminal_transport.h").write_text(header)
     retained_vector(base, out)
     row = (base/'row_kernel.h').read_text()
@@ -254,4 +260,4 @@ struct RowState {
 
 if __name__=='__main__':
     prepare(Path(sys.argv[1]),Path(sys.argv[2]),int(sys.argv[3]) if len(sys.argv)>3 else 20,
-            len(sys.argv)>4 and sys.argv[4]=="1")
+            int(sys.argv[4]) if len(sys.argv)>4 else 4)

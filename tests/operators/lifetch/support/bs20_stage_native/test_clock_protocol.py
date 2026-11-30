@@ -55,7 +55,7 @@ def test_private_and_prefetch_receipts():
 
 
 
-def test_long_row_three_batches_and_original_device_plans(tmp_path):
+def test_long_row_device_plans(tmp_path):
     source = Path(__file__).resolve().parent
     support = source.parent
     base = support.parents[3] / "csrc/operators/lightning_indexer_with_fetch/op_kernel/terminal"
@@ -63,11 +63,11 @@ def test_long_row_three_batches_and_original_device_plans(tmp_path):
                        ("fine_progress.h", source / "fine_progress.h"),
                        ("device.h", support / "terminal_two_row_native/device.h")):
         shutil.copyfile(path, tmp_path / name)
-    # Reconfigure the same target in both directions; the control must not retain the candidate plan.
+    # Reconfigure the same target: the control must not retain a candidate plan.
     build = tmp_path / "build"
     build.mkdir()
-    for batches in (3, 4):
-        prepare(base, build, 32, three_batches=(batches == 3))
+    for batches in (1, 3, 4):
+        prepare(base, build, 32, final_batches=batches)
         native = (build / "terminal_transport.h").read_text()
         plan = function(native, "__aicore__ inline TerminalBatches PlanTerminalBatches")
         install(base, tmp_path, build)
@@ -97,7 +97,7 @@ int main() {
         for own in range(2049):
             short, long = [list(map(int, s.split())) for s in lines[2*own:2*own+2]]
             assert short == [own]
-            cuts = (1, 9) if batches == 3 else (1, 6, 11)
+            cuts = {1: (), 3: (1, 9), 4: (1, 6, 11)}[batches]
             assert long == sorted({(own*c + 15) // 16 for c in cuts} | {own})
 
 

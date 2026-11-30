@@ -25,8 +25,8 @@ def validate_terminal_receipts(counts, statuses, queue_views, *, long_row_batche
     """Check each Q's own KVAF acknowledgments after the graph has finished."""
     queues = statuses[np.asarray(queue_views)].reshape(*counts.shape, -1)
     long_rows = counts.sum(axis=1, keepdims=True) >= 256
-    if long_row_batches not in (3, 4):
-        raise ValueError("Expected a three- or four-batch terminal schedule")
+    if long_row_batches not in (1, 3, 4):
+        raise ValueError("Expected a one-, three- or four-batch terminal schedule")
     expected = np.where(long_rows, np.minimum(counts, long_row_batches), counts != 0)
     valid = (
         (queues[:, :, 0] == FETCH_AB_MAGIC)

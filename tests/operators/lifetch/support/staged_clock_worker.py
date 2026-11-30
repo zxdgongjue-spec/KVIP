@@ -122,7 +122,7 @@ def measure(ex, proofs, oracle, torch, states, inputs, timed, *, visibility=Fals
     if visibility and first.batch != 32:
         raise ValueError("First-wave visibility is defined for the G7 BS32 staged graph")
     long_row_batches = getattr(first, "terminal_long_row_batches", 4)
-    options = {"clocks": True, "three_batches": long_row_batches == 3}
+    options = {"clocks": True, "final_batches": long_row_batches}
     if visibility:
         options["visibility"] = True
     lib, fingerprint = build(timed, normal, sdk, soc, "fine_order", first.batch, **options)

@@ -36,7 +36,7 @@ def graph_call(batch):
     return (*planes, events, dict(row_window_prefetch=windows, row_query_final=finals), schedule, 1.0)
 
 
-@pytest.mark.parametrize("bs", (20, 24, 32))
+@pytest.mark.parametrize("bs", (20, 24, 28, 32))
 def test_staged_clocks_all_batches(bs):
     result = decode_call(*graph_call(bs))
     assert result["last_finishing"]["ties"] == [[bs-1, 4]]

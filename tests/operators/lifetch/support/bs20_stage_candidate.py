@@ -18,7 +18,7 @@ ARMS = {"row_order": 0, "stage_order": 1, "fine_order": 2}
 
 
 def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, clocks=False,
-          visibility=False, ready_prefix=False, three_batches=False):
+          visibility=False, ready_prefix=False, final_batches=4):
     from kvip.runtime.build import build_failure, kvaf_build_paths
 
     cann, headers = kvaf_build_paths(sdk_build)
@@ -35,19 +35,19 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
             raise ValueError("Prefix retirement requires the fixed BS32 fine-order tail")
         sources.append(owned / "ready_prefix_tail.py")
     if clocks:
-        if arm != "fine_order" or flow or batch not in (20, 24, 32):
-            raise ValueError("Staged clock build expects the natural BS20/24/32 fine-order tail")
+        if arm != "fine_order" or flow or batch not in BATCHES:
+            raise ValueError("Staged clocks require a supported fixed-Q4 fine-order tail")
         sources += [owned / "clock_overlay.py", owned / "stage_clock.cmake",
                     support / "terminal_batch_clock_native" / "device-clock.patch"]
     if visibility:
         if not clocks:
             raise ValueError("First-wave visibility requires the staged clock ABI")
         sources += [owned / "visibility_overlay.py", owned / "visibility.h"]
-    if three_batches and (arm != "fine_order" or flow or ready_prefix):
-        raise ValueError("Three batches require the ordinary or fixed-list fine-order tail")
+    if final_batches not in (1, 3, 4) or (final_batches != 4 and (arm != "fine_order" or flow or ready_prefix)):
+        raise ValueError("One/three-batch alternatives require the unmodified fine-order schedule")
     key = hashlib.sha256()
-    if three_batches:
-        key.update(b"three-batch-long-rows\0")
+    if final_batches != 4:
+        key.update(f"long-row-final-batches={final_batches}\0".encode())
     for item in (str(normal), str(cann), str(headers), str(soc), arm, str(batch), str(int(flow))):
         key.update(item.encode() + b"\0")
     for source in (*sources, *sorted(p for p in op.rglob("*") if p.is_file())):
@@ -84,7 +84,7 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
                     ["cmake", "-S", ".", "-B", "build", f"-DOP={op}", f"-DSOC_VERSION={soc}",
                      f"-DASCEND_CANN_PACKAGE_PATH={cann}", f"-DKVAF_INCLUDE={headers}",
                      f"-DKVIP_STAGE_ORDER={ARMS[arm]}", f"-DKVIP_STAGE_BATCH={batch}",
-                     f"-DKVIP_STAGE_FLOW={int(flow)}", f"-DKVIP_STAGE_THREE_BATCH={int(three_batches)}",
+                     f"-DKVIP_STAGE_FLOW={int(flow)}", f"-DKVIP_STAGE_FINAL_BATCHES={final_batches}",
                      *(["-DKVIP_STAGE_CLOCKS=1"] if clocks else [])],
                     ["cmake", "--build", "build", "--target", "bs20_stages", "--parallel", "2"],
                 ):
@@ -124,13 +124,17 @@ def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=
     three_batches = os.environ.get("KVIP_LARGE_MATRIX_THREE_BATCH", "0")
     if three_batches not in ("0", "1"):
         raise ValueError("KVIP_LARGE_MATRIX_THREE_BATCH must be 0 or 1")
+    batches = os.environ.get("KVIP_LARGE_MATRIX_FINAL_BATCHES", "3" if three_batches == "1" else "4")
+    if batches not in ("1", "3", "4") or (three_batches == "1" and batches != "3"):
+        raise ValueError("Expected a consistent one-, three- or four-batch final GET policy")
+    final_batches = int(batches)
     options = {"ready_prefix": True} if ready_prefix else {}
-    if three_batches == "1":
-        options["three_batches"] = True
+    if final_batches != 4:
+        options["final_batches"] = final_batches
     lib, identity = build(timed_repo,normal,sdk,soc,arm,batch,flow=flow is not None,**options)
     tail = ctypes.cast(lib.kvip_bs20_tail,ctypes.c_void_p)
     for idx,state in enumerate(states):
-        state.terminal_long_row_batches = 3 if three_batches == "1" else 4
+        state.terminal_long_row_batches = final_batches
         torch=state.torch
         target=state.forward.terminal.workspace.view(torch.int64)
         prior=getattr(state,"_bs20_stage_guard",None)
