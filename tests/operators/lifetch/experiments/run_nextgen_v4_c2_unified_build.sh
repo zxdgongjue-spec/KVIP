@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# V4-C2 unified opt-in build. Compile only; no NPU context or kernel launch.
+# V4-C2.1 unified opt-in build. Compile/link only; no NPU context or kernel launch.
 set -Eeuo pipefail
 umask 077
 [[ $# == 3 ]] || {
@@ -17,7 +17,7 @@ test -f "$CANN/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake"
 test -f "$KVAF_INCLUDE/kvaf_batch_get_device.h"
 test -z "$(git -C "$ROOT" status --porcelain)"
 
-OUT=$(mktemp -d /tmp/nextgen-v4-c2-unified.XXXXXX)
+OUT=$(mktemp -d /tmp/nextgen-v4-c21-unified.XXXXXX)
 echo "OUTPUT_DIR=$OUT"
 git -C "$ROOT" rev-parse HEAD | tee "$OUT/test_commit.txt"
 export USER="${USER:-$(id -un)}"
@@ -38,8 +38,12 @@ sha256sum "$SRC/CMakeLists.txt" "$SRC/op_host/launch.cpp" \
   "$SRC/experiments/nextgen_v3_local_topk/CMakeLists.txt" \
   "$SRC/experiments/nextgen_v3_global_topk/b16_global_topk.cpp" \
   "$SRC/experiments/nextgen_v3_global_topk/CMakeLists.txt" \
+  "$SRC/op_host/nextgen/mtp_planner.h" \
   "$SRC/op_host/nextgen/mtp_planner.cpp" \
-  "$SRC/op_host/nextgen/device_plan.cpp" > "$OUT/source-sha256.txt"
+  "$SRC/op_host/nextgen/planner_core.hpp" \
+  "$SRC/op_host/nextgen/device_plan.h" \
+  "$SRC/op_host/nextgen/device_plan.cpp" \
+  "$SRC/op_kernel/nextgen_finalize.cpp" > "$OUT/source-sha256.txt"
 
 echo "===== 1. DEFAULT-OFF CONFIGURE / TARGET GATE ====="
 cmake -S "$SRC" -B "$OUT/off" "${args[@]}" -DKVIP_ENABLE_NEXTGEN_DYNAMIC=OFF
@@ -81,5 +85,5 @@ sha256sum "$LIB" "$OUT/exported-symbols.txt" "$OUT/ldd.txt" \
   "$OUT/on/compile_commands.json" "$OUT/off-targets.txt" \
   "$OUT/on/nextgen_score_include/indexer_vector.h" > "$OUT/evidence-sha256.txt"
 test -z "$(git -C "$ROOT" status --porcelain)"
-echo "B4C2_UNIFIED_BUILD_PASS"
+echo "C2_1_UNIFIED_BUILD_PASS"
 echo "OUTPUT_DIR=$OUT"
