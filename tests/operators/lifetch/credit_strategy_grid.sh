@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
-repo=${1:?repository} rev=${2:?revision} site=${3:?b16/b20/b24} card=${4:?physical card}
+repo=${1:?repository} rev=${2:?revision} site=${3:?b12/b16/b20/b24} card=${4:?physical card}
 mode=${5:-run}
 [[ $rev =~ ^[0-9a-f]{40}$ && $(git -C "$repo" rev-parse --verify "$rev^{commit}") == "$rev" ]]
-[[ $site =~ ^b(16|20|24)$ && $card =~ ^[0-7]$ && $mode =~ ^(run|priority)$ ]]
+[[ $site =~ ^b(12|16|20|24)$ && $card =~ ^[0-7]$ && $mode =~ ^(run|priority)$ ]]
 export PEER_G2_WORK=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 mkdir -p "$PEER_G2_WORK"

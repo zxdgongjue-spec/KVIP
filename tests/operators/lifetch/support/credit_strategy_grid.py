@@ -127,7 +127,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", type=Path)
     parser.add_argument("rev")
-    parser.add_argument("site", type=str.upper, choices=("B16", "B20", "B24"))
+    parser.add_argument("site", type=str.upper, choices=("B12", "B16", "B20", "B24"))
     parser.add_argument("card", type=int, choices=range(8))
     parser.add_argument("mode", choices=("run", "priority"))
     args = parser.parse_args()

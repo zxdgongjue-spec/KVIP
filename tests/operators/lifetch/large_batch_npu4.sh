@@ -229,9 +229,13 @@ elif [[ -n $matrix_archive ]]; then
     matrix_prefix=large-q4-matrix
     if [[ -n ${PEER_MATRIX_STUDY:-} ]]; then matrix_prefix="large-q4-$PEER_MATRIX_STUDY"; fi
     if [[ ${PEER_MATRIX_STUDY:-} == cq-credit-flow ]]; then
+        if [[ -n ${PEER_CREDIT_SHARD:-} ]]; then
+            [[ ${PEER_EXPANDED_GRID:-0} == 1 && $PEER_CREDIT_SHARD =~ ^(small3|small2|quarter3|single)$ ]] || exit 2
+            matrix_prefix="$matrix_prefix-$PEER_CREDIT_SHARD"
+        fi
         case ${PEER_CREDIT_PASS:-search} in
             search) matrix_prefix="$matrix_prefix-search" ;;
-            confirm-*) [[ ${PEER_CREDIT_PASS#confirm-} =~ ^(off|final|two|one|(pre|both|two|one)(8192|12288|16384))$ ]] || exit 2
+            confirm-*) [[ ${PEER_CREDIT_PASS#confirm-} =~ ^(off|final|two|one|quarter|(pre|both|two|one|quarter)(8192|10240|12288|14336|16384))$ ]] || exit 2
                        matrix_prefix="$matrix_prefix-$PEER_CREDIT_PASS" ;;
             *) echo 'Invalid credit grid pass' >&2; exit 2 ;;
         esac
