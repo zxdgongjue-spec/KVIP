@@ -20,7 +20,7 @@ def install_transport(base, source, build):
         subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i",
                         str(source / "stage_batch_clock.patch")], cwd=temp, check=True)
         shutil.copyfile(temp / "staged_fetch_worker.h", build / "staged_fetch_worker.h")
-        transport = (base / "terminal_transport.h").read_text()
+        transport = (build / "terminal_transport.h").read_text()
         old = "__aicore__ inline uint64_t CompleteTerminalPost("
         observed = (temp / "terminal_transport.h").read_text()
         start = observed.index(old)

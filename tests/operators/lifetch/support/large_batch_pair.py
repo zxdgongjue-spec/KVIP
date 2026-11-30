@@ -343,7 +343,8 @@ def read_selected(state, inputs, fused, *, carry_credit=False):
         from correctness import validate_terminal_receipts
 
         status = terminal.owner.core_status.cpu().numpy().view(np.uint64)
-        validate_terminal_receipts(counts, status, terminal.queue_views)
+        validate_terminal_receipts(counts, status, terminal.queue_views,
+                                   long_row_batches=getattr(state, "terminal_long_row_batches", 4))
         # Row.requests and Row.epochCount[0] are maintained even without profiling.
         # Read both after the measured graph, independently of diagnostic timestamps.
         launch = getattr(state, "large_window_launch", None)
@@ -357,8 +358,9 @@ def read_selected(state, inputs, fused, *, carry_credit=False):
             grants = (256,) * 4
         counters = state.rotating.rows[:, 9:16 + max(1, len(grants))].cpu().numpy()
         traffic = window_traffic(counters, counts, grants, carry_credit=carry_credit)
-        if carry_credit:
+        if carry_credit or hasattr(state, "terminal_long_row_batches"):
             private_status = status[np.asarray(terminal.queue_views)].reshape(batch, 4, -1)
+            traffic["row_query_final_cqes"] = private_status[:, :, 3].tolist()
             traffic["final_cqes"] = int(private_status[:, :, 3].sum())
             traffic["multiphase_rows"] = int(np.any(private_status[:, :, 3] > 1, axis=1).sum())
             traffic["max_final_per_q"] = int(counts.max())

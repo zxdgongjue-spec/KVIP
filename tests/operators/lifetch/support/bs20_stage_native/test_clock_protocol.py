@@ -54,6 +54,53 @@ def test_private_and_prefetch_receipts():
         subprocess.run([str(out / "check")], check=True)
 
 
+
+def test_long_row_three_batches_and_original_device_plans(tmp_path):
+    source = Path(__file__).resolve().parent
+    support = source.parent
+    base = support.parents[3] / "csrc/operators/lightning_indexer_with_fetch/op_kernel/terminal"
+    for name, path in (("stage_batch_clock.patch", support / "terminal_batch_clock_native/device-clock.patch"),
+                       ("fine_progress.h", source / "fine_progress.h"),
+                       ("device.h", support / "terminal_two_row_native/device.h")):
+        shutil.copyfile(path, tmp_path / name)
+    # Reconfigure the same target in both directions; the control must not retain the candidate plan.
+    build = tmp_path / "build"
+    build.mkdir()
+    for batches in (3, 4):
+        prepare(base, build, 32, three_batches=(batches == 3))
+        native = (build / "terminal_transport.h").read_text()
+        plan = function(native, "__aicore__ inline TerminalBatches PlanTerminalBatches")
+        install(base, tmp_path, build)
+        clocked = (build / "terminal_transport.h").read_text()
+        assert function(clocked, "__aicore__ inline TerminalBatches PlanTerminalBatches") == plan
+        program = """
+#include <cstdint>
+#include <iostream>
+#define __aicore__
+""" + function(native, "struct TerminalBatches") + ";\n" + plan + """
+int main() {
+    for(unsigned own=0;own<=2048;own++){
+        for(unsigned delta : {255U, 256U}) {
+            const auto p = PlanTerminalBatches(own, 37+delta, 37);
+            for(unsigned k=0;k<p.count;k++) std::cout << p.ends[k] << ' ';
+            std::cout << std::endl;
+        }
+    }
+}
+"""
+        unit = tmp_path / "plan.cpp"
+        executable = tmp_path / "plan"
+        unit.write_text(program)
+        subprocess.run(["c++", "-std=c++17", str(unit), "-o", str(executable)], check=True)
+        lines = subprocess.check_output([str(executable)], text=True).splitlines()
+        assert len(lines) == 2049 * 2
+        for own in range(2049):
+            short, long = [list(map(int, s.split())) for s in lines[2*own:2*own+2]]
+            assert short == [own]
+            cuts = (1, 9) if batches == 3 else (1, 6, 11)
+            assert long == sorted({(own*c + 15) // 16 for c in cuts} | {own})
+
+
 CPP = r"""
 #include <cassert>
 #include <cstdint>

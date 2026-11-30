@@ -3,6 +3,7 @@
 import ctypes
 import fcntl
 import hashlib
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,7 +17,8 @@ BATCHES = (20, 24, 28, 32)
 ARMS = {"row_order": 0, "stage_order": 1, "fine_order": 2}
 
 
-def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, clocks=False, visibility=False, ready_prefix=False):
+def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, clocks=False,
+          visibility=False, ready_prefix=False, three_batches=False):
     from kvip.runtime.build import build_failure, kvaf_build_paths
 
     cann, headers = kvaf_build_paths(sdk_build)
@@ -41,7 +43,11 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
         if not clocks:
             raise ValueError("First-wave visibility requires the staged clock ABI")
         sources += [owned / "visibility_overlay.py", owned / "visibility.h"]
+    if three_batches and (arm != "fine_order" or flow or ready_prefix):
+        raise ValueError("Three batches require the ordinary or fixed-list fine-order tail")
     key = hashlib.sha256()
+    if three_batches:
+        key.update(b"three-batch-long-rows\0")
     for item in (str(normal), str(cann), str(headers), str(soc), arm, str(batch), str(int(flow))):
         key.update(item.encode() + b"\0")
     for source in (*sources, *sorted(p for p in op.rglob("*") if p.is_file())):
@@ -78,7 +84,8 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
                     ["cmake", "-S", ".", "-B", "build", f"-DOP={op}", f"-DSOC_VERSION={soc}",
                      f"-DASCEND_CANN_PACKAGE_PATH={cann}", f"-DKVAF_INCLUDE={headers}",
                      f"-DKVIP_STAGE_ORDER={ARMS[arm]}", f"-DKVIP_STAGE_BATCH={batch}",
-                     f"-DKVIP_STAGE_FLOW={int(flow)}", *(["-DKVIP_STAGE_CLOCKS=1"] if clocks else [])],
+                     f"-DKVIP_STAGE_FLOW={int(flow)}", f"-DKVIP_STAGE_THREE_BATCH={int(three_batches)}",
+                     *(["-DKVIP_STAGE_CLOCKS=1"] if clocks else [])],
                     ["cmake", "--build", "build", "--target", "bs20_stages", "--parallel", "2"],
                 ):
                     status = subprocess.run(cmd, cwd=stage, stdout=output, stderr=subprocess.STDOUT)
@@ -114,10 +121,16 @@ def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=
     if ready_prefix and ((final_counts is None and not getattr(states[0].large_window_launch, "window_flow", False))
                          or index_workers is not None):
         raise ValueError("The prefix pair needs captured GET counts and the default Index ownership")
+    three_batches = os.environ.get("KVIP_LARGE_MATRIX_THREE_BATCH", "0")
+    if three_batches not in ("0", "1"):
+        raise ValueError("KVIP_LARGE_MATRIX_THREE_BATCH must be 0 or 1")
     options = {"ready_prefix": True} if ready_prefix else {}
+    if three_batches == "1":
+        options["three_batches"] = True
     lib, identity = build(timed_repo,normal,sdk,soc,arm,batch,flow=flow is not None,**options)
     tail = ctypes.cast(lib.kvip_bs20_tail,ctypes.c_void_p)
     for idx,state in enumerate(states):
+        state.terminal_long_row_batches = 3 if three_batches == "1" else 4
         torch=state.torch
         target=state.forward.terminal.workspace.view(torch.int64)
         prior=getattr(state,"_bs20_stage_guard",None)

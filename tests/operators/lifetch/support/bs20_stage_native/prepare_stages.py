@@ -60,9 +60,16 @@ __aicore__ inline void PackBounded(GM_ADDR binding, uint32_t b, uint32_t q, RowS
     return signature + setup + captured + body
 
 
-def prepare(base, out, batch=20):
+def prepare(base, out, batch=20, three_batches=False):
     if batch not in (20, 24, 28, 32):
         raise ValueError("Unsupported fixed Q4 batch")
+    # Only the isolated tail includes this header from the build directory.
+    # Preserve the first 1/16 cut, then use 9/16 and the original final WQE.
+    header = (base / "terminal_transport.h").read_text()
+    if three_batches:
+        header = replace(header, "numerator += 5", "numerator += 8")
+        header = replace(header, "then release the rest in thirds", "then release the rest in two batches")
+    (out / "terminal_transport.h").write_text(header)
     retained_vector(base, out)
     row = (base/'row_kernel.h').read_text()
     pack = (base/'parallel_post.h').read_text()
@@ -246,4 +253,5 @@ struct RowState {
 
 
 if __name__=='__main__':
-    prepare(Path(sys.argv[1]),Path(sys.argv[2]),int(sys.argv[3]) if len(sys.argv)>3 else 20)
+    prepare(Path(sys.argv[1]),Path(sys.argv[2]),int(sys.argv[3]) if len(sys.argv)>3 else 20,
+            len(sys.argv)>4 and sys.argv[4]=="1")

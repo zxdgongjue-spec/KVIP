@@ -50,10 +50,13 @@ def build_probe(repo, normal_library, sdk_build, soc):
     return ctypes.CDLL(str(library))
 
 
-def expected_final_prefixes(own, total):
+def expected_final_prefixes(own, total, long_row_batches=4):
+    if long_row_batches not in (3, 4):
+        raise ValueError("Expected three or four batches for long final GET lists")
     if not own:
         return []
-    ends = [(own * n + 15) // 16 for n in (1, 6, 11)] if total >= 256 and own > 1 else []
+    cuts = (1, 6, 11) if long_row_batches == 4 else (1, 9)
+    ends = [(own * n + 15) // 16 for n in cuts] if total >= 256 and own > 1 else []
     return list(dict.fromkeys([*ends, own]))
 
 
