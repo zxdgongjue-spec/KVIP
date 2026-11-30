@@ -155,7 +155,11 @@ def stage_device_plan(api,torch,dev,stream,label,plan,h,ks,vis):
     stream.synchronize()
     copied=device_plan.cpu().numpy().tobytes()
     assert copied==raw,(label,"H2D DevicePlan image mismatch")
-    return device_plan,host,hashlib.sha256(raw).hexdigest()
+    digest=hashlib.sha256(raw).hexdigest()
+    print("V3B_DEVICE_PLAN_H2D_PASS",label,json.dumps({
+        "tasks":n,"bytes":6688,"sha256":digest
+    }),flush=True)
+    return device_plan,host,digest
 
 def host_oracle():
     # Short, empty, tie, adversarial forbidden suffix, nonaligned boundary.
@@ -328,6 +332,14 @@ def device_run(a,h,ks,aq,vis,plans):
                 out.data_ptr()+GUARD,offsets_ptr,tasks_ptr,score_ctrl_ptr,
                 status.data_ptr(),visible.data_ptr(),score_completion.data_ptr()]
             assert len(ptrs)==16
+            if a.device_plan:
+                assert offsets_ptr==base+96 and tasks_ptr==base+256
+                assert score_ctrl_ptr==base and local_ctrl_ptr==base+32
+                assert global_ctrl_ptr==base+64
+                assert row_offsets_ptr==base+4352 and row_ids_ptr==base+4640
+                print("V3B_DEVICE_PLAN_BINDING_PASS",label,
+                      "score=0,local=32,global=64,offsets=96,tasks=256,row_offsets=4352,row_ids=4640",
+                      flush=True)
             binding=torch.tensor(ptrs,dtype=torch.uint64,device=dev)
             lb=torch.tensor([
                 out.data_ptr()+GUARD,offsets_ptr,tasks_ptr,local_ctrl_ptr,
