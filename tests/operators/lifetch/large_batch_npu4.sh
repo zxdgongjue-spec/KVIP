@@ -106,9 +106,9 @@ if [[ -n $tail_pair ]]; then
 fi
 if [[ -n $matrix_archive ]]; then
     matrix_site=${PEER_MATRIX_SITE:?launch with large_q4_matrix.sh}
-    [[ ( $matrix_site == B20 || $matrix_site == B24 ) && ${PEER_PHYSICAL_NPU:-} =~ ^[0-7]$ &&
+    [[ ( $matrix_site == B16 || $matrix_site == B20 || $matrix_site == B24 ) && ${PEER_PHYSICAL_NPU:-} =~ ^[0-7]$ &&
        ${ASCEND_RT_VISIBLE_DEVICES:-} == "$PEER_PHYSICAL_NPU" ]] ||
-        { echo "Select a B20/B24 site and one physical card from 0 through 7" >&2; exit 2; }
+        { echo "Select a B16/B20/B24 site and one physical card from 0 through 7" >&2; exit 2; }
     if [[ -f $matrix_archive ]]; then
         [[ $matrix_archive == "$controller_root/tests/operators/lifetch/support/b24_npu3_ten_call_reference.json" ]] || exit 2
     else
@@ -309,6 +309,11 @@ if [[ $live_pair == 1 && -f $out/live_identity_ready ]]; then
     else
         cmp -s /proc/sys/kernel/random/boot_id "$out/boot_id.txt"
     fi || { echo "Live run host mismatch: $out" >&2; exit 1; }
+fi
+if [[ $matrix_site == B16 ]]; then
+    source "$controller_root/tests/operators/lifetch/support/replay_python.sh"
+    PEER_REPLAY_PYTHON=$(select_replay_python "$work")
+    export PEER_REPLAY_PYTHON
 fi
 host_tools="$out/host-tools"
 mkdir -p "$host_tools"

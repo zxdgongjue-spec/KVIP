@@ -17,10 +17,11 @@ case "$mode" in
             "$python" -B - "$work"
         exit
         ;;
+    b16) site=B16; card=${4-0} ;;
     b20) site=B20; card=${4-7} ;;
     b20-npu0) [[ $# == 3 ]] || exit 2; site=B20; card=0 ;;
     b24) site=B24; card=${4-3} ;;
-    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION b20|b24 PHYSICAL_CARD [tail-pair|staged-clocks|first-wave-visibility|last-window-pair|ready-cq-prefix|window-flow|window-phase|window-w2-natural]" >&2; exit 2 ;;
+    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION b16|b20|b24 PHYSICAL_CARD [tail-pair|staged-clocks|first-wave-visibility|last-window-pair|ready-cq-prefix|window-flow|window-phase|window-w2-natural]" >&2; exit 2 ;;
 esac
 [[ $card =~ ^[0-7]$ ]] || { echo "Select one physical NPU, 0 through 7: $card" >&2; exit 2; }
 unset PEER_MATRIX_TAIL PEER_MATRIX_STUDY PEER_MATRIX_PHASE_ARM
@@ -55,7 +56,9 @@ if [[ -z $archive ]]; then
 fi
 export PEER_MATRIX_SITE="$site" PEER_G2_WORK="$work" PEER_LOCAL_ONLY=1 PEER_PHYSICAL_NPU="$card" ASCEND_RT_VISIBLE_DEVICES="$card"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-export PEER_REPLAY_PYTHON=${PEER_REPLAY_PYTHON:-$work/peer-baseline/python-da318bdb/bin/python}
+if [[ $site != B16 ]]; then
+    export PEER_REPLAY_PYTHON=${PEER_REPLAY_PYTHON:-$work/peer-baseline/python-da318bdb/bin/python}
+fi
 # A repeated invocation can export a verified receipt without acquiring the device again.
 case ${PEER_MATRIX_STUDY:-} in
     first-wave-visibility) receipt_file=staged_clocks.json; reporter=first_wave_visibility_report.py ;;
@@ -68,7 +71,7 @@ esac
 if [[ -n $receipt_file ]]; then
     previous="$work/peer-baseline/large-q4-$PEER_MATRIX_STUDY-$site-NPU$card-$rev-$(</proc/sys/kernel/random/boot_id)"
     if [[ -f $previous/g7/bs32/block1/fused/placement_verified && -s $previous/g7/bs32/block1/fused/$receipt_file ]]; then
-        report_python=$PEER_REPLAY_PYTHON
+        report_python=${PEER_REPLAY_PYTHON:-$work/peer-baseline/python-da318bdb/bin/python}
         [[ -x $report_python ]] || report_python=/usr/local/python3.12.13/bin/python3
         exec "$report_python" -B "$run/tests/operators/lifetch/support/$reporter" "$previous"
     fi

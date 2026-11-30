@@ -186,6 +186,7 @@ def test_b20_matrix_only_uses_same_card_receipts_and_published_reference(tmp_pat
 
 
 @pytest.mark.parametrize(("mode", "card", "explicit"), [
+    ("b16", 0, False), *(("b16", card, "window-w2-natural") for card in range(8)),
     ("b20-npu0", 0, False), ("b20", 7, False), ("b20", 6, "tail-pair"), ("b24", 1, "tail-pair"),
     *((site, card, True) for site in ("b20", "b24") for card in range(8)),
 ])
@@ -216,7 +217,7 @@ echo "$PEER_MATRIX_SITE-NPU$PEER_PHYSICAL_NPU-ready"
            "PEER_PHYSICAL_NPU": "3", "ASCEND_RT_VISIBLE_DEVICES": "3", "BS20_SCORE_DONOR_PHASE": "2", "EXPECTED_CARD": str(card)}
     args = [mode, str(card)] if explicit else [mode]
     env.update(PEER_MATRIX_TAIL="dynamic", PEER_MATRIX_STUDY="inherited", EXPECTED_STUDY="")
-    if explicit == "tail-pair":
+    if isinstance(explicit, str):
         args.append(explicit)
         env["EXPECTED_STUDY"] = explicit
     result = subprocess.run(["bash", str(ENTRY / "large_q4_matrix.sh"), str(repo), rev, *args],

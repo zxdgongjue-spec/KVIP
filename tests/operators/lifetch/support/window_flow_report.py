@@ -152,7 +152,7 @@ def report(out):
     data = json.loads((cell / "window_flow.json").read_bytes())
     origin = data["identity"]
     site, card = field(out,"site"), int(field(out,"physical_npu"))
-    require(site in ("B20","B24") and 0 <= card <= 7 and (origin["group"], origin["batch"], origin["physical_npu"],
+    require(site in ("B16","B20","B24") and 0 <= card <= 7 and (origin["group"], origin["batch"], origin["physical_npu"],
             origin["host"],origin["native"]) == (7,32,card,field(out,"host"),field(out,"native")), "Foreign run")
     result = compare(data)
     for label, blocks in (("natural",result["natural_blocks"]),("controlled",result["controlled_blocks"])):

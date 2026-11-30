@@ -131,7 +131,7 @@ def print_cell(row):
 
 def result_site(out):
     site = field(out, "site")
-    if site in ("B20", "B24"):
+    if site in ("B16", "B20", "B24"):
         return site
     # The first two B20 controllers recorded their site in the result directory.
     if not site and out.name.startswith(f"large-q4-matrix-B20-NPU{field(out, 'physical_npu')}-"):
@@ -146,7 +146,7 @@ def portable_summary(out, archive):
             or data["archive"] != ARCHIVE or data["native"] != REFERENCE or data["blocks"] != 2
             or data["calls_per_graph"] != 10 or data["protocol"] != "ten_independent_calls_one_device_event"
             or len(data["cells"]) != 20 or rows.keys() != {(g, b) for g in GROUPS for b in BATCHES}):
-        raise ValueError(f"Expected the published 20-cell B24 NPU3 comparison and a B20/B24 candidate with a recorded physical card: {archive}")
+        raise ValueError(f"Expected the published 20-cell B24 NPU3 comparison and a candidate with a recorded physical card: {archive}")
     for (g, b), row in rows.items():
         sha = row.get("sequence_sha256")
         if (row["donor_rows"] != donor_rows(b) or not isinstance(sha, str) or len(sha) != 64

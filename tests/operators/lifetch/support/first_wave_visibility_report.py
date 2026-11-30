@@ -178,7 +178,7 @@ def report(out):
     d = json.loads((cell/"staged_clocks.json").read_bytes())
     site, card = field(out,"site"), int(field(out,"physical_npu"))
     identity = d["identity"]
-    require(site in ("B20","B24") and 0 <= card < 8 and d.get("format")==FORMAT and d.get("correctness")=="PASS"
+    require(site in ("B16","B20","B24") and 0 <= card < 8 and d.get("format")==FORMAT and d.get("correctness")=="PASS"
             and d.get("first_wave_visibility_schema")==SCHEMA
             and d.get("tail_profile")=="fine_order_with_first_wave_visibility"
             and d.get("diagnostic_protocol")=="one_diagnostic_graph_ten_independent_states"

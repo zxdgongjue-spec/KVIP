@@ -60,11 +60,13 @@ def test_rejects_wrong_phase_and_binaries(tmp_path, arm, key, value):
         report.report(out, 7)
 
 
-def test_all_requires_uniform_w2_and_exports_with_original_card(tmp_path):
+@pytest.mark.parametrize("site", ("B16", "B20"))
+def test_all_requires_uniform_w2_and_exports_with_original_card(tmp_path, site):
     out = make_pair(tmp_path, report.GROUPS)
+    (out / "site.txt").write_text(site)
     report.report(out)
-    data = json.loads((tmp_path / "B20-NPU0-BS32-W2-natural.json").read_bytes())
-    assert data["physical_npu"] == 0 and len(data["cells"]) == 5
+    data = json.loads((tmp_path / f"{site}-NPU0-BS32-W2-natural.json").read_bytes())
+    assert data["site"] == site and data["physical_npu"] == 0 and len(data["cells"]) == 5
     for n in report.BLOCKS:
         path = out / f"w2/g10/bs32/block{n}/fused/packed_result.json"
         data = json.loads(path.read_bytes())

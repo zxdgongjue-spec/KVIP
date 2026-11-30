@@ -131,7 +131,7 @@ def report(root):
     data = json.loads((cell/"window_phase.json").read_bytes())
     site, card = field(root, "site"), int(field(root, "physical_npu"))
     ident = data["identity"]
-    require(site in ("B20","B24") and 0 <= card <= 7 and
+    require(site in ("B16","B20","B24") and 0 <= card <= 7 and
             (ident["group"], ident["batch"], ident["physical_npu"], ident["host"], ident["native"]) ==
             (7, 32, card, field(root, "host"), field(root, "native")), "Foreign study, host, card or revision")
     assessment = compare(data)

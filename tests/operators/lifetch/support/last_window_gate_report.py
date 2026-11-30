@@ -165,7 +165,7 @@ def report_pair(out, *, name, expected_format, control, treatment, compare, prin
     d = json.loads((cell/(name+".json")).read_bytes())
     identity=d["identity"]
     site,card=field(out,"site"),int(field(out,"physical_npu"))
-    require(d["format"] == expected_format and site in ("B20","B24") and 0 <= card <= 7 and
+    require(d["format"] == expected_format and site in ("B16","B20","B24") and 0 <= card <= 7 and
             (identity["group"],identity["batch"],identity["physical_npu"],identity["host"],identity["native"]) ==
             (7,32,card,field(out,"host"),field(out,"native")), "Unexpected gate experiment, capture or card")
     paired=compare(d)
