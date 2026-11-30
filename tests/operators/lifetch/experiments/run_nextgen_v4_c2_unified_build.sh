@@ -38,6 +38,7 @@ sha256sum "$SRC/CMakeLists.txt" "$SRC/op_host/launch.cpp" \
   "$SRC/experiments/nextgen_v3_local_topk/CMakeLists.txt" \
   "$SRC/experiments/nextgen_v3_global_topk/b16_global_topk.cpp" \
   "$SRC/experiments/nextgen_v3_global_topk/CMakeLists.txt" \
+  "$SRC/op_kernel/nextgen_stage_status.h" \
   "$SRC/op_host/nextgen/mtp_planner.h" \
   "$SRC/op_host/nextgen/mtp_planner.cpp" \
   "$SRC/op_host/nextgen/planner_core.hpp" \
