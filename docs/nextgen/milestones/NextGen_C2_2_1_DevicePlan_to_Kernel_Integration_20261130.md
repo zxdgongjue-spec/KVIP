@@ -4,7 +4,7 @@
 - 仓库：`zxdgongjue-spec/KVIP`
 - 开发分支：`experiment/nextgen-v4-c22-deviceplan-kernel-integration`
 - 基线：`09e77c21540d505c61694b0d8cd9c657081ccb09`
-- 实现提交（报告创建前）：`3db6546c1e75ad6f22c51bbb946ea5fced50a845`
+- 实现提交链（报告创建前）：`5a3019a909582d56aa2ff1c8a55d250f1e9f85c7` → `3bfb0f2e13bb5ed545a708397aa5b6ff7e9f4320` → `3db6546c1e75ad6f22c51bbb946ea5fced50a845` → `37fd2b4f1f60f03e7fe5e82f4cd13f563cdfec24` → `cfba81e6723e114fd9f1c291a333fd39d4be57ca`
 - 目标 SoC：`Ascend950DT_9582`
 - CANN：9.2.1
 - 状态：**代码已提交；C2.2.1 NPU 端到端 staging + Kernel 验证待执行**
@@ -82,7 +82,7 @@ Klen、Visible、Score、候选 Score/Index、Final Index、Diagnostic Status �
 
 启用后：
 
-1. 调用统一 Bridge 的 `kvip_nextgen_pack_device_plan`，分别生成 Count 和 Adaptive Host Plan。
+1. 调用统一 Bridge 的 `kvip_nextgen_pack_device_plan`，分别生成 Count 和 Adaptive Host Plan。该接口内部执行一次 `mtp_plan` 再执行 `PackDevicePlan`。
 2. 校验 Score/Local/Global Control、QueueOffsets、Tasks、RowOffsets、RowIds 与现有 MTP geometry oracle 完全一致。
 3. 将 Score Control 的 trace 位设置为 1，以保留原有 Eager Diagnostic Status 检查。
 4. 调用 `kvip_nextgen_stage_device_plan`，把 6688 Bytes Plan H2D 到设备端。
@@ -96,7 +96,9 @@ Klen、Visible、Score、候选 Score/Index、Final Index、Diagnostic Status �
 - `V3B_DEVICE_PLAN_H2D_PASS count|adaptive`
 - `V3B_DEVICE_PLAN_BINDING_PASS count|adaptive`
 
-JSON 结果记录 `device_plan_staged` 和每种策略的 DevicePlan SHA256。
+JSON 结果记录 `device_plan_staged`、每种策略的 DevicePlan SHA256，以及 `device_plan_pack_once_us` 和 `device_plan_h2d_submit_sync_once_us`。
+
+测试中的 `geometry()` 仍会先调用一次 `mtp_plan` 生成独立 Host Oracle；随后 Pack API 再调用一次 Planner，逐字段比对两份结果。这是测试校验成本，不是目标生产调用链。生产 Host 路径应只调用一次 Planner，并将同一份 `MtpPacked` 结果直接交给 `PackDevicePlan`，避免重复规划。
 
 不带 `--device-plan` 时，保留原独立 Tensor 测试路径，便于回归对照。
 
@@ -183,6 +185,7 @@ LIB=/path/to/verified/c2-unified/libv9_bridge.so
 PYTHON=/usr/local/python3.12.13/bin/python3
 OUT=/tmp/nextgen-c221-smoke-npu7-20261130
 
+mkdir -p "$OUT"
 PYTHON="$PYTHON" bash "$WT/tests/operators/lifetch/experiments/run_nextgen_v4_c2_status_npu.sh" \
   "$CANN" "$LIB" smoke 7 "$OUT" 2>&1 | tee "$OUT/runner.stdout.log"
 
@@ -201,7 +204,7 @@ smoke 通过后，对 `v07`、`v08`、`v09`、`v10` 分别使用独立 OUTPUT_DI
 - C2.2.1 Count / Adaptive DevicePlan Pack + H2D + Kernel Binding：**代码已提交，尚未在目标机执行**。
 - C2.2.1 NPU smoke：待执行。
 - C2.2.1 V07～V10：待执行。
-- Planner 开销与 H2D 开销的端到端净收益：仍需单独测量；当前 Graph P50 不包含 Planner 和 H2D。
+- Planner 开销与 H2D 开销的端到端净收益：仍需单独测量；当前 Graph P50 不包含 Planner 和 H2D。新增的 `pack_once_us` 是一次 `mtp_plan + PackDevicePlan` Host 调用时间；`h2d_submit_sync_once_us` 是一次 H2D 提交并等待 Stream 完成的时间，不含随后用于证据校验的 D2H 回读。每种策略目前只采一个样本，只能用于成本初判，不能视为稳定 P50/P95。
 - Device-side Completion Dependency Guard：尚未实现；当前阶段间仍采用 Host 同步和检查。
 - Full Finalize / Resolve / Fetch Forward：尚未接入。
 
