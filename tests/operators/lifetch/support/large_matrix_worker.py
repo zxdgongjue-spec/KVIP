@@ -12,6 +12,18 @@ from fixed_q4_packed_worker import FrozenPackedRound
 from large_batch_pair import CALLS, WARMUP
 
 
+class MatrixTopKPairRound(FrozenPackedRound):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.work = []
+
+    def validate(self, state, inputs, index):
+        from bs20_roster_replay import committed
+
+        super().validate(state, inputs, index)
+        self.work.append(committed(state, inputs, self.traffic[-1]))
+
+
 def sha256(path):
     with Path(path).open("rb") as src:
         return hashlib.file_digest(src, "sha256").hexdigest()
@@ -43,7 +55,9 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
         raise ValueError("The combined candidate requires natural GETs and an ungated tail")
     # FrozenPackedRound validates the TopK score, all selected KV bytes, per-Q
     # transport receipts, slot mappings and private queue isolation for every call.
-    frozen = FrozenPackedRound(states, sequence.inputs, oracle, True)
+    paired_topk = os.environ.get("PEER_LI_TOPK_PAIR") == "1"
+    round_class = MatrixTopKPairRound if paired_topk else FrozenPackedRound
+    frozen = round_class(states, sequence.inputs, oracle, True)
 
     def profile(*args, **kwargs):
         measurement = profile_fixed_graph_batch(*args, batch=batch, expected_li23=MATRIX_SYMBOL,
@@ -67,6 +81,8 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
                   window_ranks=list(FOUR_WINDOW_RANKS), tail_policy="fine_order", flow_gate=False,
                   ordered_Index_checked_rows=CALLS*batch, private_CQ_checked_queries=CALLS*batch*4,
                   exact_ID_sets=frozen.exact, traffic=frozen.traffic, schedules=schedules)
+    if paired_topk:
+        proofs.update(li_skip_unchanged_topk=launch.skip_unchanged_topk, ordered_row_work=frozen.work)
     return result
 
 

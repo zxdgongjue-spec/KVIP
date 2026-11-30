@@ -48,6 +48,11 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
     stream_arm = os.environ.get("BS32_STREAM_ARM")
     stream_guard = bool(os.environ.get("BS32_STREAM_FIXED_ROOT"))
     matrix = os.environ.get("KVIP_LARGE_MATRIX_LI") == "1"
+    skip_unchanged = os.environ.get("KVIP_MATRIX_SKIP_UNCHANGED_TOPK") == "1"
+    if skip_unchanged:
+        if not matrix:
+            raise ValueError("Skipping unchanged TopK writes requires the matrix LI")
+        digest.update(b":skip-unchanged-topk")
     if matrix:
         if policy != "four-ranks" or arm or stream_arm or stream_guard or guarded:
             raise ValueError("Matrix LI requires original four-window owners and natural GETs")
@@ -114,6 +119,8 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
                                       f"-DKVIP_TEST_WINDOW_RANK2={FOUR_WINDOW_RANKS[2]}"])
                 if matrix:
                     configure.append("-DKVIP_LARGE_MATRIX_LI=ON")
+                if skip_unchanged:
+                    configure.append("-DKVIP_MATRIX_SKIP_UNCHANGED_TOPK=ON")
                 if stream_arm == "stream":
                     configure.append("-DKVIP_BS32_STREAM_RANK=ON")
                 if stream_guard:
@@ -138,6 +145,7 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
     launch.argtypes = [ctypes.c_void_p] * 6
     launch.restype = ctypes.c_uint32
     launch.matrix_li = matrix
+    launch.skip_unchanged_topk = skip_unchanged
     if matrix:
         launch.matrix_library = str(library.resolve())
     launch.trace_only = trace_sibling

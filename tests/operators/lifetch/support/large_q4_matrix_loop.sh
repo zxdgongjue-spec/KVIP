@@ -27,24 +27,29 @@ matrix_b20_placement() {
     return 0
 }
 
+matrix_prepare_bank() {
+    local group=$1 trace=$2 stage backup
+    mkdir -p "$out/g$group"
+    prepared_bank="$out/g$group/donors"
+    if [[ $matrix_site == B24 && -s $matrix_archive/g$group/donors/source.json ]]; then
+        prepared_bank="$matrix_archive/g$group/donors"
+    elif [[ ! -s $prepared_bank/source.json ]]; then
+        stage=$(mktemp -d "$out/g$group/prepare.XXXXXX")
+        "$PYTHON" -B "$workers/large_batch_input.py" "$trace" "$group" "$stage/bank"
+        if [[ -e $prepared_bank ]]; then
+            backup=$(mktemp -d "$out/g$group/incomplete-bank.XXXXXX")
+            mv -- "$prepared_bank" "$backup/donors"
+        fi
+        mv -- "$stage/bank" "$prepared_bank"
+        rmdir "$stage"
+    fi
+}
+
 run_large_q4_matrix() {
-    local group batch block trace stage pair cell receipt dir placement prepared_bank backup
+    local group batch block trace pair cell receipt placement prepared_bank backup
     for group in "${groups[@]}"; do
         trace=$(bash "$helpers/peer_g2_input.sh" "$work" "$group")
-        mkdir -p "$out/g$group"
-        prepared_bank="$out/g$group/donors"
-        if [[ $matrix_site == B24 && -s $matrix_archive/g$group/donors/source.json ]]; then
-            prepared_bank="$matrix_archive/g$group/donors"
-        elif [[ ! -s $prepared_bank/source.json ]]; then
-            stage=$(mktemp -d "$out/g$group/prepare.XXXXXX")
-            "$PYTHON" -B "$workers/large_batch_input.py" "$trace" "$group" "$stage/bank"
-            if [[ -e $prepared_bank ]]; then
-                backup=$(mktemp -d "$out/g$group/incomplete-bank.XXXXXX")
-                mv -- "$prepared_bank" "$backup/donors"
-            fi
-            mv -- "$stage/bank" "$prepared_bank"
-            rmdir "$stage"
-        fi
+        matrix_prepare_bank "$group" "$trace"
         for batch in "${batches[@]}"; do
             for block in 1 2; do
                 pair="$out/g$group/bs$batch/block$block"

@@ -675,7 +675,14 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
     }
     rankEnd0_=prior[0];rankEnd1_=prior[1];
     if(exportWindowCold_)ExportWindowCold<LargeFinal>(query,threshold);
-#if KVIP_BS32_STREAM_RANK
+#if KVIP_MATRIX_SKIP_UNCHANGED_TOPK
+    // The window still exports candidates and advances its cursors. If no
+    // merge ran, the already published TopK prefix is still the current prefix.
+    const bool unchangedColdTopK = exportWindowCold_ && !LargeFinal &&
+        rankedEpoch_ > 0 && runtimeShape_.batch >= 24 && cutoff &&
+        incrementalCalls_ == callsBefore;
+    if (!unchangedColdTopK) {
+#elif KVIP_BS32_STREAM_RANK
     // No new winner input: still nominate from the old list at the NEW rank,
     // but that same dense TopK is already present in its published GM prefix.
     if (!streamUse_ || packed) {
@@ -696,7 +703,7 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
         DataCopy(stateScores,scoreOutLocal_,2048);DataCopy(stateIds,indicesOutLocal_,2048);
         SetFlag<HardEvent::MTE3_S>(EVENT_ID5);WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
     }
-#if KVIP_BS32_STREAM_RANK
+#if KVIP_MATRIX_SKIP_UNCHANGED_TOPK || KVIP_BS32_STREAM_RANK
     }
 #endif
     if(incrementalMetadataActive_) {

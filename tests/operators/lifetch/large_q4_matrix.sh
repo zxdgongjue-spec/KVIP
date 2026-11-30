@@ -7,6 +7,7 @@ mode=${3:-b24}
 [[ $rev =~ ^[0-9a-f]{40}$ && $# -le 3 ]] || exit 2
 [[ $(git -C "$repo" rev-parse --verify "$rev^{commit}") == "$rev" ]]
 work=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
+unset PEER_LI_TOPK_PAIR KVIP_MATRIX_SKIP_UNCHANGED_TOPK
 case "$mode" in
     b20-review)
         # Standard library only. Read both finished sessions on their original host.
@@ -18,6 +19,10 @@ case "$mode" in
         ;;
     b20) card=7 ;;
     b20-npu0) card=0 ;;
+    b20-li-topk)
+        card=0
+        export PEER_LI_TOPK_PAIR=1
+        ;;
     b24)
         card=3
         archive="$work/peer-baseline/fixed-q4-packed.IWXS7N"
@@ -26,7 +31,7 @@ case "$mode" in
             echo "Missing B24 NPU3 two-block archive: $archive" >&2; exit 1;
         }
         ;;
-    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION [b20|b20-npu0|b24|b20-review]" >&2; exit 2 ;;
+    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION [b20|b20-npu0|b20-li-topk|b24|b20-review]" >&2; exit 2 ;;
 esac
 mkdir -p "$work/fused-scan-sources"
 run="$work/fused-scan-sources/large-q4-matrix-$rev"
@@ -40,13 +45,16 @@ elif [[ ! -e $run ]]; then
 fi
 flock -u 8
 exec 8>&-
-if [[ $mode == b20 || $mode == b20-npu0 ]]; then
+if [[ $mode == b20 || $mode == b20-npu0 || $mode == b20-li-topk ]]; then
     archive="$run/tests/operators/lifetch/support/b24_npu3_ten_call_reference.json"
 fi
 export PEER_G2_WORK="$work" PEER_LOCAL_ONLY=1 PEER_PHYSICAL_NPU="$card" ASCEND_RT_VISIBLE_DEVICES="$card"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 export PEER_REPLAY_PYTHON=${PEER_REPLAY_PYTHON:-$work/peer-baseline/python-da318bdb/bin/python}
 export FIXED_Q4_BATCHES='32 28 24 20' FIXED_Q4_GROUPS='7 2 10 4 17'
+if [[ $mode == b20-li-topk ]]; then
+    export FIXED_Q4_BATCHES='32 28 24'
+fi
 unset PEER_TIMED_SOURCE KVAF_CPU_UB_DEVICE PEER_LARGE_COLD_WINDOWS PEER_FOUR_WINDOW_RANKS PEER_FOUR_WINDOW_CARRY PEER_PACKED_RESUME PEER_BS32_LI
 unset PEER_FOUR_RANK_AUDIT PEER_FOUR_RANK_FOLLOWUP PEER_RANK_DIAG_SOURCE PEER_LOCAL_WINDOW_CLOCKS
 unset BS20_TAIL_PAIR_ROOT BS20_TAIL_LIVE BS20_ROSTER_ARM BS20_SCORE_HELPERS BS20_SCORE_DONOR_PHASE

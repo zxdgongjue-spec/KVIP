@@ -14,6 +14,7 @@ standalone=0
 packed_archive=
 matrix_archive=
 matrix_site=
+li_topk_pair=${PEER_LI_TOPK_PAIR:-0}
 ctl=
 packed_candidate=0
 large_cold_windows=${PEER_LARGE_COLD_WINDOWS:-2}
@@ -117,8 +118,13 @@ if [[ -n $matrix_archive ]]; then
         echo 'Use large_q4_matrix.sh with the matching B20 NPU0/NPU7 or B24 NPU3 reference.' >&2
         exit 2
     fi
+    expected_batches='32 28 24 20'
+    if [[ $li_topk_pair == 1 ]]; then
+        [[ $matrix_site == B20 && $PEER_PHYSICAL_NPU == 0 ]] || exit 2
+        expected_batches='32 28 24'
+    fi
     [[ $root == "$controller_root" && -z $paired_arm && -z $tail_pair && ${BS20_SCORE_DONOR_PHASE:-0} == 0 &&
-       ${batches[*]} == "32 28 24 20" && ${groups[*]} == "7 2 10 4 17" ]] ||
+       ${batches[*]} == "$expected_batches" && ${groups[*]} == "7 2 10 4 17" ]] ||
         { echo 'Use the pinned large_q4_matrix.sh combination and original donor rows' >&2; exit 2; }
     paired_arm=large-q4-combined
     packed_blocks=2
@@ -216,7 +222,9 @@ if [[ -n $tail_pair ]]; then
     out=$tail_pair
     mkdir -p "$out"
 elif [[ -n $matrix_archive ]]; then
-    out="$area/large-q4-matrix-$matrix_site-NPU$peer_physical_npu-$native-$(</proc/sys/kernel/random/boot_id)"
+    matrix_prefix=large-q4-matrix
+    if [[ $li_topk_pair == 1 ]]; then matrix_prefix=large-q4-li-topk; fi
+    out="$area/$matrix_prefix-$matrix_site-NPU$peer_physical_npu-$native-$(</proc/sys/kernel/random/boot_id)"
     mkdir -p "$out"
 elif [[ -n ${PEER_PACKED_RESUME:-} ]]; then
     (( packed )) || { echo "Resume needs a packed measurement" >&2; exit 2; }
@@ -706,7 +714,12 @@ run_arm() (
 )
 if [[ -n $matrix_archive ]]; then
     source "$controller_root/tests/operators/lifetch/support/large_q4_matrix_loop.sh"
-    run_large_q4_matrix
+    if [[ $li_topk_pair == 1 ]]; then
+        source "$workers/large_li_topk_pair_loop.sh"
+        run_large_li_topk_pair
+    else
+        run_large_q4_matrix
+    fi
     exit 0
 fi
 if [[ -n $tail_pair ]]; then
