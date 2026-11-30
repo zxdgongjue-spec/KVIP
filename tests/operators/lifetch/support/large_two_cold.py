@@ -183,6 +183,7 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
     launch.restype = ctypes.c_uint32
     launch.matrix_li = matrix
     if matrix:
+        launch.matrix_scorer = "current"
         launch.matrix_library = str(library.resolve())
     launch.trace_only = trace_sibling
     launch.window_policy = policy
