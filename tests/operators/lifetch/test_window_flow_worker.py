@@ -58,6 +58,8 @@ def test_reverse_order_same_graph_and_replay_protocol(monkeypatch, tmp_path):
     assert [r["order"] for r in controlled] == [["cap", "cap_cq"], ["cap_cq", "cap"]]
     assert remembered == ["full", "cap"] and len(submissions) == 12
     assert not run.blocks([], True)
+    run.run_orders([["full"]], False, reference_arms={"full"}, warmup=0, reference_only=True)
+    assert remembered == ["full", "cap", "full"] and len(submissions) == 12
 
 
 def test_drift_or_absent_intervention():

@@ -12,8 +12,10 @@ GUARD = Path(__file__).with_name("four_rank_guarded_jobs.inc")
 SENTINEL = -1
 
 
-def controlled_build(build, *, window_flow=False, ordered=True):
-    if not ordered and not window_flow:
+def controlled_build(build, *, window_flow=False, window_phase=False, ordered=True):
+    if window_flow and window_phase:
+        raise ValueError("Select one window instrumentation ABI")
+    if not ordered and not (window_flow or window_phase):
         raise ValueError("Natural compilation is only used by the window flow experiment")
     def isolated(source, normal_library, sdk, soc, policy, *, trace_sibling=False):
         if policy != "four-ranks" or trace_sibling:
@@ -47,10 +49,14 @@ def controlled_build(build, *, window_flow=False, ordered=True):
                 if ordered:
                     install_budget_guard(tree, copied)
                 install(tree, copied)
+            if window_phase:
+                from window_post_phase import install
+                install(tree, copied)
             launch = build(copied, normal_library, sdk, soc, policy)
             if ordered:
                 launch.frozen_guard_sha256 = hashlib.sha256(guard).hexdigest()
-            launch.window_flow = window_flow
+            launch.window_flow = window_flow or window_phase
+            launch.window_phase = window_phase
             return launch
     return isolated
 

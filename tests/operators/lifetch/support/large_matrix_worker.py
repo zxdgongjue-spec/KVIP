@@ -58,8 +58,11 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
     if any(getattr(s, "_bs20_flow", None) is not None or getattr(s, "_bs20_stage_guard", None) is not None
            for s in states):
         raise ValueError("The combined candidate requires natural GETs and an ungated tail")
-    if study == "window-flow":
-        from window_flow_worker import measure
+    if study in ("window-flow", "window-phase"):
+        if study == "window-phase":
+            from window_phase_worker import measure
+        else:
+            from window_flow_worker import measure
         if batch != 32 or policy != "fine_order":
             raise ValueError("Four-window flow comparison requires G7 BS32 and the fixed tail")
         return measure(ex, proofs, oracle, torch, states, sequence, config, directory, timed=timed)
@@ -120,7 +123,7 @@ def run(args):
 
     if args.timed != Path(__file__).resolve().parents[4]:
         raise ValueError("LI, tail and replay controller require one clean, pinned checkout")
-    if os.environ.get("PEER_MATRIX_STUDY") in ("staged-clocks", "first-wave-visibility", "last-window-pair", "ready-cq-prefix", "window-flow") and args.group != 7:
+    if os.environ.get("PEER_MATRIX_STUDY") in ("staged-clocks", "first-wave-visibility", "last-window-pair", "ready-cq-prefix", "window-flow", "window-phase") and args.group != 7:
         raise ValueError("Staged-clock replay requires the G7 input")
     card = os.environ.get("PEER_PHYSICAL_NPU")
     if card not in CARDS or os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != card:

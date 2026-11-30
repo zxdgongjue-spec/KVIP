@@ -38,6 +38,10 @@ def activate_reference(state, ref):
 
 
 class FlowReplay:
+    build_options = {"window_flow": True}
+    budget_by_arm = CAP
+    records_key = "cq"
+
     def __init__(self, ex, torch, states, sequence, config, directory, oracle, timed):
         from large_two_cold import MATRIX_SYMBOL, build
 
@@ -56,7 +60,7 @@ class FlowReplay:
         from large_matrix_worker import sha256
 
         args = self.states[0].large_window_build_args
-        launch = controlled_build(self.build, window_flow=True, ordered=guarded)(*args)
+        launch = controlled_build(self.build, ordered=guarded, **self.build_options)(*args)
         if not launch.matrix_li or not launch.window_flow:
             raise ValueError("Missing actual four-window LI")
         for state in self.states:
@@ -72,11 +76,20 @@ class FlowReplay:
         self.images["guarded" if guarded else "natural"] = dict(li=sha256(launch.matrix_library), tail=tail)
 
     def configure(self, label, guarded):
-        budget = CAP[label]
+        budget = self.budget_by_arm[label]
         set_row_budget(self.states, budget)
         if guarded:
             for state, ref in zip(self.states, self.tables[budget], strict=True):
                 activate_reference(state, ref)
+
+    def set_control(self, state, label):
+        set_mode(state, label in CQ_ARM)
+
+    def window_record(self, state, windows, label, per_q, stamps, first):
+        record = receipts(state, windows)
+        if record["enabled"] != (label in CQ_ARM):
+            raise ValueError("Device window retirement mode mismatch")
+        return record
 
     def restore(self, label, guarded):
         for state in self.states:
@@ -86,7 +99,7 @@ class FlowReplay:
                 state._bs20_stage_guard[:, :, 2:].zero_()
             state._bs32_first_private_tick.zero_()
             # clear_evidence also zeroed the device control word.
-            set_mode(state, label in CQ_ARM)
+            self.set_control(state, label)
         self.stream.synchronize()
         # Journal positions refer to the input layout. Index update swaps their
         # addresses during the graph. Check the bound table on its next normal
@@ -109,9 +122,9 @@ class FlowReplay:
         self.pending = False
 
     def read_arm(self, label, guarded, remember):
-        budget = CAP[label]
+        budget = self.budget_by_arm[label]
         self.frozen.traffic.clear()
-        cq, traffic, work, private = [], [], [], []
+        records, traffic, work, private = [], [], [], []
         clipped = changed = 0
         if remember:
             self.tables[budget], self.journals[budget] = [], []
@@ -123,10 +136,6 @@ class FlowReplay:
             rows = windows.sum(axis=1)
             if windows.shape != (32,4) or per_q.shape != (32,4) or (rows > budget).any():
                 raise ValueError(f"Invalid windows/queue counts or budget in {label} call {n}")
-            record = receipts(state, windows)
-            if record["enabled"] != (label in CQ_ARM):
-                raise ValueError("Device window retirement mode mismatch")
-            cq.append(record)
             journal = device_journal(state, self.inputs, state.pages, t)
             stamps = state.forward.terminal.times.cpu().numpy()
             current = descriptor(state, t, journal)
@@ -145,19 +154,26 @@ class FlowReplay:
             work.append(current)
             traffic.append(dict(windows=windows.sum(axis=0).tolist(), final=int(per_q.sum()),
                                 peak_row=int(rows.max()), saturated_rows=int((rows == budget).sum())))
-            private.append(first_private_sample(stamps, state._bs32_first_private_tick[:, :, 0].cpu().numpy(),
-                per_q, read_schedule(state, "fine_order"), self.mhz))
+            first = state._bs32_first_private_tick[:, :, 0].cpu().numpy()
+            private.append(first_private_sample(stamps, first, per_q, read_schedule(state, "fine_order"), self.mhz))
+            records.append(self.window_record(state, windows, label, per_q, stamps, first))
         if remember:
             self.captured[str(budget)] = work
-        return dict(work=work, traffic=traffic, cq=cq, private_first=private, queries=1280, rows=320,
-                    correctness="PASS", clipped_windows=clipped, clipped_natural_subset_changes=changed)
+        return {self.records_key: records, "work": work, "traffic": traffic, "private_first": private,
+                "queries": 1280, "rows": 320, "correctness": "PASS", "clipped_windows": clipped,
+                "clipped_natural_subset_changes": changed}
 
     def blocks(self, budgets, guarded):
         if not budgets:
             return []
+        order = [label for label in ORDER if CAP[label] in budgets]
+        return self.run_orders([order, order[::-1]], guarded, reference_arms=set(order) - CQ_ARM,
+                               warmup=self.config.warmup)
+
+    def run_orders(self, orders, guarded, *, reference_arms, warmup, reference_only=False):
         image = "controlled" if guarded else "natural"
         self.setup(guarded)
-        order = [label for label in ORDER if CAP[label] in budgets]
+        order = orders[0]
         self.configure(order[0], guarded)
         self.restore(order[0], guarded)
         graph = self.torch.npu.NPUGraph()
@@ -175,16 +191,23 @@ class FlowReplay:
             self.pending = False
             if hasattr(self.states[0].lease, "retain_graph"):
                 self.states[0].lease.retain_graph(graph)
-            for idx, labels in enumerate((order, order[::-1]), 1):
+            for idx, labels in enumerate(orders, 1):
                 block = dict(order=labels, arms={})
                 for label in labels:
                     self.configure(label, guarded)
-                    for _ in range(self.config.warmup):
+                    for _ in range(warmup):
                         self.restore(label, guarded)
                         self.pending = True
                         graph.replay()
                         self.finish()
                     self.restore(label, guarded)
+                    if reference_only:
+                        self.pending = True
+                        graph.replay()
+                        self.finish()
+                        self.read_arm(label, guarded, remember=True)
+                        print(f"G7 BS32 original {label} registered ten-call work lists", flush=True)
+                        continue
                     official = OfficialGraph(graph)
                     self.pending = True
                     try:
@@ -201,7 +224,7 @@ class FlowReplay:
                     self.finish()
                     if (official.submitted, official.retired) != (1, 1):
                         raise ValueError("Expected one retired graph with ten invocations")
-                    values = self.read_arm(label, guarded, not guarded and idx == 1 and label not in CQ_ARM)
+                    values = self.read_arm(label, guarded, not guarded and idx == 1 and label in reference_arms)
                     metrics = dict(**m["packed"], **values, protocol=dict(submissions=1, calls=10))
                     block["arms"][label] = metrics
                     print(f"G7 BS32 {image} block={idx} {label} complete graph_mean_us={metrics['graph_mean_us']:.2f}", flush=True)

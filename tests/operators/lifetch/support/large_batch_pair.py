@@ -888,11 +888,11 @@ def run(args):
     if result["correctness"] != "PASS" or result["failures"] or result["runtime_workers"] != workers:
         raise ValueError(f"{args.arm}: production replay failed or used incorrect worker count")
     study = os.environ.get("PEER_MATRIX_STUDY")
-    if os.environ.get("KVIP_LARGE_MATRIX_LI") == "1" and study in ("last-window-pair", "ready-cq-prefix", "window-flow"):
+    if os.environ.get("KVIP_LARGE_MATRIX_LI") == "1" and study in ("last-window-pair", "ready-cq-prefix", "window-flow", "window-phase"):
         if not fused or (args.group, args.batch) != (7, 32):
             raise ValueError("Unexpected terminal overlap experiment")
         evidence_name = {"ready-cq-prefix": "ready_prefix", "last-window-pair": "last_window_gate",
-                         "window-flow": "window_flow"}[study]
+                         "window-flow": "window_flow", "window-phase": "window_phase"}[study]
         atomic_json(args.output / f"{evidence_name}.json", dict(format=f"large_q4_{evidence_name}_v1",
                     correctness="PASS", identity=identity, **proofs))
         return
