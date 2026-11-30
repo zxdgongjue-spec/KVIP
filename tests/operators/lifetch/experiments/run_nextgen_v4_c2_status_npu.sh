@@ -49,10 +49,16 @@ echo "===== 2. SCORE / LOCAL / GLOBAL EAGER + GRAPH STATUS ====="
 "$PYTHON" -u "$ROOT/tests/operators/lifetch/experiments/nextgen_v3b_topk_test.py" \
   --mode device --planner "$LIB" --unified-library "$LIB" \
   --cann "$CANN" --case "$CASE" --output "$OUT/topk-$CASE.json" \
+  --device-plan \
   2>&1 | tee "$OUT/topk-$CASE.log"
+grep -Fq "V3B_DEVICE_PLAN_H2D_PASS count" "$OUT/topk-$CASE.log"
+grep -Fq "V3B_DEVICE_PLAN_H2D_PASS adaptive" "$OUT/topk-$CASE.log"
+grep -Fq "V3B_DEVICE_PLAN_BINDING_PASS count" "$OUT/topk-$CASE.log"
+grep -Fq "V3B_DEVICE_PLAN_BINDING_PASS adaptive" "$OUT/topk-$CASE.log"
 sha256sum "$OUT/device-plan-h2d.json" "$OUT/topk-$CASE.json" \
   "$OUT/device-plan-h2d.log" "$OUT/topk-$CASE.log" > "$OUT/evidence-sha256.txt"
 grep -Eq "^C2_2_DEVICE_PLAN_H2D_PASS([[:space:]]|$)" "$OUT/device-plan-h2d.log"
 grep -Fq "V3B_CASE_PASS $CASE" "$OUT/topk-$CASE.log"
+echo "C2_2_1_DEVICEPLAN_KERNEL_PASS"
 echo "C2_2_STATUS_NPU_PASS"
 echo "OUTPUT_DIR=$OUT"
