@@ -27,9 +27,12 @@ The normal deployment build can opt in with `python scripts/build.py --transport
 This is a unified compile/link gate, not a serving-path integration or device correctness pass.
 
 - No Python `forward_p2c` is wired yet.
+- C2.1 exports `kvip_nextgen_prepare_shape` only in the opt-in build; it does not allocate or stage the buffers.
 - No production DevicePlan H2D staging or persistent scratch allocation is wired yet.
 - Local/Global TopK do not yet publish device-visible completion status. The B1 finalizer still requires externally synchronized and validated upstream results; do not pass `upstream_validated=1` without performing that validation.
-- Runtime admission remains the B1 narrow shape (BS16, Q4, H=131072, R=16384). The 512K planner results are not a 512K production admission.
+- C2.1 adds a separate opt-in `kvip_nextgen_prepare_shape` admission for B16/Q4, R=16384 and H_cap up to 512K. The legacy `kvip_prepare_shape` remains capped at 210944; the default LI path is unchanged.
+- The staged Finalizer accepts only a RuntimeShape that exactly matches `PrepareNextgenShape` output. This is a geometry/admission change, not proof that H-sized Mapping, incremental, resolver, or output buffers have been allocated correctly.
+- 512K NPU end-to-end correctness remains unverified.
 - No change is made to the default LI Forward or to the legacy execution path.
 
 Next: C3 will add the Python-owned persistent buffers/binding arrays and a distinct `forward_p2c`; C4 will close device completion/error propagation and run the first full-chain eager correctness gate before graph capture or performance measurement.
