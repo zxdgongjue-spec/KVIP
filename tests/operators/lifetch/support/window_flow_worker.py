@@ -48,6 +48,7 @@ class FlowReplay:
         self.frozen = FrozenPackedRound(states, self.inputs, oracle, True)
         self.mhz = states[0].forward.calibrate_counter_mhz()
         self.tables, self.journals, self.captured = {}, {}, {}
+        self.reference_address_checks = {}
         self.images = {}
         self.pending = False
 
@@ -87,6 +88,19 @@ class FlowReplay:
             # clear_evidence also zeroed the device control word.
             set_mode(state, label in CQ_ARM)
         self.stream.synchronize()
+        # Journal positions refer to the input layout. Index update swaps their
+        # addresses during the graph. Check the bound table on its next normal
+        # restore, after collecting all post-call evidence and before replay.
+        for budget, journals in self.journals.items():
+            if budget in self.reference_address_checks:
+                continue
+            for ordinal, (state, journal) in enumerate(zip(self.states, journals, strict=True)):
+                try:
+                    validate_bound_addresses(state, journal)
+                except ValueError as error:
+                    raise ValueError(f"Restored source check failed for budget {budget}, "
+                                     f"call {ordinal + 1}: {error}") from error
+            self.reference_address_checks[budget] = len(journals)
 
     def finish(self):
         self.stream.synchronize()
@@ -117,7 +131,6 @@ class FlowReplay:
             stamps = state.forward.terminal.times.cpu().numpy()
             current = descriptor(state, t, journal)
             if remember:
-                validate_bound_addresses(state, journal)
                 ids, counts = window_inputs(journal, state.batch, state.history)
                 self.tables[budget].append((ids, counts, per_q, relative_offsets(t, stamps[:, :, 22])))
                 self.journals[budget].append(journal)
@@ -193,6 +206,8 @@ class FlowReplay:
                     block["arms"][label] = metrics
                     print(f"G7 BS32 {image} block={idx} {label} complete graph_mean_us={metrics['graph_mean_us']:.2f}", flush=True)
                 results.append(block)
+            if not guarded and self.journals.keys() != self.reference_address_checks.keys():
+                self.restore(order[0], guarded)
             return results
         except BaseException as error:
             if self.pending:
@@ -210,7 +225,10 @@ def measure(ex, proofs, oracle, torch, states, sequence, config, directory, *, t
     replay = FlowReplay(ex, torch, states, sequence, config, directory, oracle, timed)
     natural = replay.blocks(ROW_BUDGETS, False)
     budgets = required_controls(natural)
+    if replay.reference_address_checks != {budget: len(states) for budget in ROW_BUDGETS}:
+        raise ValueError("Missing restored input-address checks for a four-window budget")
     guarded = replay.blocks(budgets, True)
     proofs.update(natural_blocks=natural, flow_blocks=guarded, guard_budgets=budgets,
-                  captured_work=replay.captured, images=replay.images)
+                  captured_work=replay.captured, images=replay.images,
+                  restored_address_checks=replay.reference_address_checks)
     return dict(correctness="PASS", failures=[])

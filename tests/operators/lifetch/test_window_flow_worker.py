@@ -31,6 +31,7 @@ def test_reverse_order_same_graph_and_replay_protocol(monkeypatch, tmp_path):
     run.states = [SimpleNamespace(lease=SimpleNamespace(capture_scope=nullcontext), forward=lambda: None)] * 10
     run.stream, run.li_symbol, run.tail_symbol = stream, "LI", "tail"
     run.directory, run.config, run.pending = tmp_path, SimpleNamespace(warmup=4), False
+    run.journals, run.reference_address_checks = {}, {}
     run.setup = run.configure = run.restore = lambda *args: None
     run.finish = lambda: setattr(run, "pending", False)
     remembered, submissions = [], []
