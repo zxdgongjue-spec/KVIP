@@ -1,4 +1,4 @@
-// B4-A: actual PIC planner; uniform physical H, variable visible ends.
+// C2.1: actual PIC planner; variable request K_b under shared H_cap.
 // CPU-only, not a runtime/device certification or a model retune.
 #include <algorithm>
 #include <array>
@@ -116,10 +116,13 @@ void verify_device_plan(const MtpPacked& p,const Lengths& ks,const Visibility& v
     bad=p;bad.visible[0]^=1;reject(bad,h,ks,v,-3);
     auto bk=ks;bk[0]-=1;reject(p,h,bk,v,-1);
     auto too_long=ks;too_long[0]=h+128;reject(p,h,too_long,v,-1);
-    auto too_visible=v;too_visible[0]=ks[0]+1;reject(p,h,ks,too_visible,-3);
+    auto too_visible=v;too_visible[0]=ks[0]+1;
+    auto bad_visible=p;bad_visible.visible[0]=too_visible[0];
+    reject(bad_visible,h,ks,too_visible,-3);
     auto bv=v;bv[0]^=1;reject(p,h,ks,bv,-3);
     reject(p,h+1,ks,v,-1);
-    std::printf("DEVICE_PLAN_PACK_PASS N=%u H=%u bytes=%zu malformed=12\n",p.n,h,sizeof(image));
+    if(h>=8192)reject(p,h-256,ks,v,-1);
+    std::printf("DEVICE_PLAN_PACK_PASS N=%u H=%u bytes=%zu malformed=13\n",p.n,h,sizeof(image));
 }
 
 void run(const char* name,const Lengths& logical,const Queries& qs,bool supported,uint32_t forced_h=0){
