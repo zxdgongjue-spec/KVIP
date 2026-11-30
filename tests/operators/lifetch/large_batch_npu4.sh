@@ -123,7 +123,7 @@ if [[ -n $matrix_archive ]]; then
     case ${PEER_MATRIX_STUDY:-} in
         tail-pair) groups=(7); batches=(20 32) ;;
         staged-clocks) groups=(7); batches=(20 24 32); packed_blocks=1 ;;
-        first-wave-visibility) groups=(7); batches=(32); packed_blocks=1 ;;
+        first-wave-visibility|last-window-pair) groups=(7); batches=(32); packed_blocks=1 ;;
     esac
 fi
 score_donor_phase=${BS20_SCORE_DONOR_PHASE:-0}
@@ -445,7 +445,9 @@ if [[ -n $matrix_archive ]]; then
     printf '%s\n' "$matrix_archive" > "$out/reference.txt"
     printf '%s\n' "$matrix_site" > "$out/site.txt"
     printf '%s\n' "$packed_blocks" > "$out/candidate_blocks.txt"
-    if [[ ${PEER_MATRIX_STUDY:-} == staged-clocks || ${PEER_MATRIX_STUDY:-} == first-wave-visibility ]]; then
+    if [[ ${PEER_MATRIX_STUDY:-} == last-window-pair ]]; then
+        echo "CONFIG site=$matrix_site physical_NPU=$peer_physical_npu G7 BS32 A/B then B/A graph_calls=10 baseline_runs=0" >&3
+    elif [[ ${PEER_MATRIX_STUDY:-} == staged-clocks || ${PEER_MATRIX_STUDY:-} == first-wave-visibility ]]; then
         echo "CONFIG site=$matrix_site physical_NPU=$peer_physical_npu G7 BS=${batches[*]} independent_states=10 diagnostic_graphs_per_batch=1 baseline_runs=0" >&3
     else
         echo "CONFIG site=$matrix_site physical_NPU=$peer_physical_npu groups=${groups[*]} batches=${batches[*]} candidate_blocks=$packed_blocks calls_per_graph=10 baseline_runs=0" >&3
@@ -719,7 +721,7 @@ if [[ -n $matrix_archive ]]; then
     if [[ ${PEER_MATRIX_STUDY:-} == tail-pair ]]; then
         source "$workers/large_matrix_tail_pair.sh"
         run_large_matrix_tail_pair
-    elif [[ ${PEER_MATRIX_STUDY:-} == staged-clocks || ${PEER_MATRIX_STUDY:-} == first-wave-visibility ]]; then
+    elif [[ ${PEER_MATRIX_STUDY:-} == staged-clocks || ${PEER_MATRIX_STUDY:-} == first-wave-visibility || ${PEER_MATRIX_STUDY:-} == last-window-pair ]]; then
         source "$workers/large_matrix_staged_clocks.sh"
         run_large_matrix_staged_clocks
     else

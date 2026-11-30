@@ -32,9 +32,9 @@ def prior_pair(out):
     return max(eligible, key=lambda r: (field(r, "boot_id") == field(out, "boot_id"), r.stat().st_mtime_ns))
 
 
-def staged_reference(out, batch):
+def staged_reference(out, batch, study="staged-clocks"):
     site, card = field(out, "site"), field(out, "physical_npu")
-    candidates = sorted(out.parent.glob(f"large-q4-staged-clocks-{site}-NPU{card}-*"),
+    candidates = sorted(out.parent.glob(f"large-q4-{study}-{site}-NPU{card}-*"),
                         key=lambda path: path.stat().st_mtime_ns, reverse=True)
     for root in candidates:
         cell = root / f"g7/bs{batch}/block1/fused"
@@ -230,6 +230,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("command", choices=("placement", "report"))
     p.add_argument("root", type=Path)
+    p.add_argument("--prefer-visibility", action="store_true")
     p.add_argument("--batch", type=int, choices=BATCHES, default=20)
     args = p.parse_args()
     root = args.root.resolve()
@@ -237,7 +238,8 @@ if __name__ == "__main__":
         write_bundle(root)
     else:
         # A finished staged run on the selected card is the closest placement reference.
-        archived = staged_reference(root, args.batch)
+        archived = staged_reference(root, args.batch, "first-wave-visibility") if args.prefer_visibility else None
+        archived = archived or staged_reference(root, args.batch)
         if archived:
             receipt = archived / f"g7/bs{args.batch}/block1/fused/thp.json"
             placement(receipt)

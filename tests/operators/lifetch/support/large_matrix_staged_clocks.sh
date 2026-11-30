@@ -4,16 +4,27 @@ run_large_matrix_staged_clocks() {
     local group=7 batch trace prepared_bank pair cell receipt placement backup
     local first_batch=${batches[0]}
     local first="$out/g7/bs$first_batch/block1/fused"
+    local receipt_file=staged_clocks.json
+    if [[ ${PEER_MATRIX_STUDY:-} == last-window-pair ]]; then receipt_file=last_window_gate.json; fi
     matrix_prepare_group "$group"
     for batch in "${batches[@]}"; do
         pair="$out/g7/bs$batch/block1"
         cell="$pair/fused"
-        if [[ -f $cell/placement_verified && -s $cell/staged_clocks.json ]]; then
-            echo "REUSED G7 BS$batch staged_clocks" >&3
+        if [[ -f $cell/placement_verified && -s $cell/$receipt_file ]]; then
+            echo "REUSED G7 BS$batch ${PEER_MATRIX_STUDY:-staged-clocks}" >&3
             continue
         fi
         if [[ $batch != "$first_batch" ]]; then
             receipt="$first/thp.json"
+        elif [[ ${PEER_MATRIX_STUDY:-} == last-window-pair ]]; then
+            receipt=$("$PYTHON" -B "$workers/large_matrix_staged_report.py" placement "$out" --batch "$batch" --prefer-visibility)
+            if [[ -z $receipt ]]; then
+                if [[ -d $matrix_archive ]]; then
+                    receipt="$matrix_archive/g7/bs$batch/block1/fused/thp.json"
+                else
+                    receipt=$(matrix_local_placement 7 "$batch" 1)
+                fi
+            fi
         elif [[ -d $matrix_archive ]]; then
             receipt="$matrix_archive/g7/bs$batch/block1/fused/thp.json"
         else
@@ -36,14 +47,16 @@ run_large_matrix_staged_clocks() {
         fi
         echo "CASE_BEGIN G7 BS$batch fixed_two_row inherited_four_windows physical_NPU=$peer_physical_npu" >&3
         PEER_MATRIX_TAIL=fine_order run_arm "$group" "$batch" "$trace" fused "$pair"
-        [[ -s $cell/staged_clocks.json ]]
+        [[ -s $cell/$receipt_file ]]
         "$PYTHON" -B "$workers/large_batch_placement.py" get "$cell/thp.json" >/dev/null
         if [[ -n $receipt ]]; then
             "$PYTHON" -B "$workers/large_batch_placement.py" compare "$receipt" "$cell/thp.json"
         fi
         touch "$cell/placement_verified"
     done
-    if [[ ${PEER_MATRIX_STUDY:-} == first-wave-visibility ]]; then
+    if [[ ${PEER_MATRIX_STUDY:-} == last-window-pair ]]; then
+        "$PYTHON" -B "$workers/last_window_gate_report.py" "$out" >&3
+    elif [[ ${PEER_MATRIX_STUDY:-} == first-wave-visibility ]]; then
         "$PYTHON" -B "$workers/first_wave_visibility_report.py" "$out" >&3
     else
         "$PYTHON" -B "$workers/large_matrix_staged_report.py" report "$out" >&3

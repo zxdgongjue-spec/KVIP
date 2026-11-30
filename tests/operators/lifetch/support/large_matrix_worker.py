@@ -58,6 +58,11 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
     if any(getattr(s, "_bs20_flow", None) is not None or getattr(s, "_bs20_stage_guard", None) is not None
            for s in states):
         raise ValueError("The combined candidate requires natural GETs and an ungated tail")
+    if study == "last-window-pair":
+        from last_window_gate_worker import measure
+        if batch != 32 or policy != "fine_order":
+            raise ValueError("The W4 overlap experiment requires BS32 and fixed two-row teams")
+        return measure(ex, proofs, oracle, torch, states, sequence, config, directory, timed=timed)
     if clocks:
         from staged_clock_worker import measure
         proofs.update(li_binary_sha256=sha256(launch.matrix_library),
@@ -109,7 +114,7 @@ def run(args):
 
     if args.timed != Path(__file__).resolve().parents[4]:
         raise ValueError("LI, tail and replay controller require one clean, pinned checkout")
-    if os.environ.get("PEER_MATRIX_STUDY") in ("staged-clocks", "first-wave-visibility") and args.group != 7:
+    if os.environ.get("PEER_MATRIX_STUDY") in ("staged-clocks", "first-wave-visibility", "last-window-pair") and args.group != 7:
         raise ValueError("Staged-clock replay requires the G7 input")
     card = os.environ.get("PEER_PHYSICAL_NPU")
     if card not in CARDS or os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != card:

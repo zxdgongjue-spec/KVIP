@@ -888,6 +888,12 @@ def run(args):
     if result["correctness"] != "PASS" or result["failures"] or result["runtime_workers"] != workers:
         raise ValueError(f"{args.arm}: production replay failed or used incorrect worker count")
     study = os.environ.get("PEER_MATRIX_STUDY")
+    if os.environ.get("KVIP_LARGE_MATRIX_LI") == "1" and study == "last-window-pair":
+        if not fused or (args.group, args.batch) != (7, 32):
+            raise ValueError("Unexpected terminal overlap experiment")
+        atomic_json(args.output / "last_window_gate.json", dict(format="large_q4_last_window_gate_v1",
+                    correctness="PASS", identity=identity, **proofs))
+        return
     if os.environ.get("KVIP_LARGE_MATRIX_LI") == "1" and study in ("staged-clocks", "first-wave-visibility"):
         if not fused or len(proofs["calls"]) != CALLS or proofs["checked_queries"] != CALLS*args.batch*4:
             raise ValueError("Incomplete independent staged-clock graph")

@@ -16,9 +16,10 @@ def address_digest(state, counts, stamps):
     owners = np.asarray(state.workspace.inputs.row_owners.cpu().tolist()).reshape(-1)
     src = state.forward.events_src.cpu().numpy()
     dst = state.forward.events_dst.cpu().numpy()
-    if (counts.shape != (20, 4) or np.any(counts < 0) or src.shape != dst.shape
-            or src.ndim != 2 or src.shape[0] != 20 or len(term.bindings) != 80
-            or len(term.queue_views) != 80 or len(set(term.queue_views)) != 80):
+    batch = len(owners)
+    if (batch not in (20, 32) or counts.shape != (batch, 4) or np.any(counts < 0) or src.shape != dst.shape
+            or src.ndim != 2 or src.shape[0] != batch or len(term.bindings) != 4 * batch
+            or len(term.queue_views) != 4 * batch or len(set(term.queue_views)) != 4 * batch):
         raise ValueError("Incomplete private queue bindings or final GET intervals")
     digest = hashlib.sha256()
     for i, binding in enumerate(term.bindings):
