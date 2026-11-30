@@ -228,6 +228,14 @@ if [[ -n $tail_pair ]]; then
 elif [[ -n $matrix_archive ]]; then
     matrix_prefix=large-q4-matrix
     if [[ -n ${PEER_MATRIX_STUDY:-} ]]; then matrix_prefix="large-q4-$PEER_MATRIX_STUDY"; fi
+    if [[ ${PEER_MATRIX_STUDY:-} == cq-credit-flow ]]; then
+        case ${PEER_CREDIT_PASS:-search} in
+            search) matrix_prefix="$matrix_prefix-search" ;;
+            confirm-*) [[ ${PEER_CREDIT_PASS#confirm-} =~ ^(off|final|two|one|(pre|both|two|one)(8192|12288|16384))$ ]] || exit 2
+                       matrix_prefix="$matrix_prefix-$PEER_CREDIT_PASS" ;;
+            *) echo 'Invalid credit grid pass' >&2; exit 2 ;;
+        esac
+    fi
     out="$area/$matrix_prefix-$matrix_site-NPU$peer_physical_npu-$native-$(</proc/sys/kernel/random/boot_id)"
     mkdir -p "$out"
 elif [[ -n ${PEER_PACKED_RESUME:-} ]]; then

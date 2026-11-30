@@ -190,13 +190,18 @@ def write_markdown(path, site, card, results):
              "同卡归档缺失时，历史筛选仅以 B24 NPU3 的两轮总均值作参照。各时长单位为 µs。", ""]
     def pair(values):
         return " / ".join(f"{v:.2f}" for v in values)
+    def describe(arm):
+        pool, count = credit_arms(full=True)[arm]
+        admission = f"全批预取额度 {pool:,} 个 token，按行均分" if pool else "保留原预取额度"
+        return f"{admission}，长行补取最多 {count} 批（`{arm}`）"
+
     for batch in results:
         lines += [f"## BS{batch['batch']} · {batch['status']}", "",
-                  f"打分实现 `{batch['scorer']}`，搜索第一名为 `{batch['arm']}`。", ""]
+                  f"沿用当前 LI 打分。搜索第一名采用{describe(batch['arm'])}。", ""]
         if batch["confirmed_winner"]:
-            lines += [f"独立复验通过的流控方案为 `{batch['confirmed_winner']['arm']}`。", ""]
+            lines += [f"独立复验通过的方案采用{describe(batch['confirmed_winner']['arm'])}。", ""]
         if batch["next_confirmation"]:
-            lines += [f"下一个接受独立复验的流控方案为 `{batch['next_confirmation']['arm']}`。", ""]
+            lines += [f"下一项独立复验采用{describe(batch['next_confirmation']['arm'])}。", ""]
         entries = [("搜索第一名", batch["ranking"][0])]
         for attempt in batch["confirmation_attempts"]:
             entries.append((f"独立复验 · {attempt['arm']} · {attempt['status']}", attempt["result"]))
