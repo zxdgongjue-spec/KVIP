@@ -97,10 +97,11 @@ def main():
 
     device_plan = torch.empty((DEVICE_PLAN_BYTES,), dtype=torch.uint8, device=device)
     stage = lib.kvip_nextgen_stage_device_plan
-    stage.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_void_p]
+    stage.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_uint32, ct.c_void_p]
     stage.restype = ct.c_uint32
     stage_rc = stage(ct.c_void_p(host.data_ptr()),
                      ct.c_void_p(device_plan.data_ptr()),
+                     DEVICE_PLAN_BYTES,
                      ct.c_void_p(stream.npu_stream))
     assert stage_rc == 0, ("kvip_nextgen_stage_device_plan", stage_rc)
     stream.synchronize()
