@@ -162,6 +162,13 @@ def input_digest(inputs, pages, donors):
     return digest.hexdigest()
 
 
+def verify_portable_input(cell, group, batch, donors, digest):
+    if (cell["group"], cell["batch"], cell["donor_rows"]) != (group, batch, donors):
+        raise ValueError(f"G{group} BS{batch}: request order differs from the published input")
+    if cell["sequence_sha256"] != digest:
+        raise ValueError(f"G{group} BS{batch}: input SHA256 {digest} differs from {cell['sequence_sha256']}")
+
+
 if __name__ == "__main__":
     import argparse
 

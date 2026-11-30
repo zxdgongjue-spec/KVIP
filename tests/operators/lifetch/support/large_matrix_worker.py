@@ -75,8 +75,9 @@ def run(args):
 
     if args.timed != Path(__file__).resolve().parents[4]:
         raise ValueError("LI, tail and replay controller require one clean, pinned checkout")
-    if os.environ.get("PEER_PHYSICAL_NPU") != "3" or os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != "3":
-        raise ValueError("This matrix uses the original B24 physical NPU3")
+    card = os.environ.get("PEER_PHYSICAL_NPU")
+    if card not in ("3", "7") or os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != card:
+        raise ValueError("Expected one matching physical card, B20 NPU7 or B24 NPU3")
     if any(os.environ.get(key) for key in ("BS20_ROSTER_ARM", "BS20_ROSTER_FIXED_ROOT", "BS32_STREAM_ARM",
                                            "BS32_STREAM_FIXED_ROOT", "PEER_BS32_LI")):
         raise ValueError("A conflicting LI kernel or ordered GET replay override is set")

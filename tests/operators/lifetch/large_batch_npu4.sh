@@ -13,6 +13,7 @@ packed=0
 standalone=0
 packed_archive=
 matrix_archive=
+matrix_site=
 ctl=
 packed_candidate=0
 large_cold_windows=${PEER_LARGE_COLD_WINDOWS:-2}
@@ -36,7 +37,11 @@ if (( $# )); then
         default_batches="1 2 4 8 16 20 24 28 32"
         if [[ $1 == --four-ranks-candidate-only || $1 == --combined-matrix ]]; then
             if [[ $1 == --combined-matrix ]]; then
-                matrix_archive=$(cd "$2" && pwd -P)
+                if [[ -f $2 ]]; then
+                    matrix_archive="$(cd "$(dirname "$2")" && pwd -P)/${2##*/}"
+                else
+                    matrix_archive=$(cd "$2" && pwd -P)
+                fi
             fi
             packed=1
             standalone=1
@@ -100,11 +105,20 @@ if [[ -n $tail_pair ]]; then
     paired_arm=bs20-tail-pair
 fi
 if [[ -n $matrix_archive ]]; then
-    [[ $matrix_archive == "$(cd "$work/peer-baseline" && pwd -P)/fixed-q4-packed.IWXS7N" &&
-       ${PEER_PHYSICAL_NPU:-} == 3 && ${ASCEND_RT_VISIBLE_DEVICES:-} == 3 &&
-       $root == "$controller_root" && -z $paired_arm && -z $tail_pair && ${BS20_SCORE_DONOR_PHASE:-0} == 0 &&
+    if [[ ${PEER_PHYSICAL_NPU:-} == 7 && ${ASCEND_RT_VISIBLE_DEVICES:-} == 7 &&
+          $matrix_archive == "$controller_root/tests/operators/lifetch/support/b24_npu3_ten_call_reference.json" &&
+          -s $matrix_archive ]]; then
+        matrix_site=B20
+    elif [[ ${PEER_PHYSICAL_NPU:-} == 3 && ${ASCEND_RT_VISIBLE_DEVICES:-} == 3 &&
+            $matrix_archive == "$(cd "$work/peer-baseline" && pwd -P)/fixed-q4-packed.IWXS7N" ]]; then
+        matrix_site=B24
+    else
+        echo 'Use large_q4_matrix.sh with the matching B20 NPU7 or B24 NPU3 reference.' >&2
+        exit 2
+    fi
+    [[ $root == "$controller_root" && -z $paired_arm && -z $tail_pair && ${BS20_SCORE_DONOR_PHASE:-0} == 0 &&
        ${batches[*]} == "32 28 24 20" && ${groups[*]} == "7 2 10 4 17" ]] ||
-        { echo 'Use large_q4_matrix.sh on B24 NPU3 with the named two-block archive' >&2; exit 2; }
+        { echo 'Use the pinned large_q4_matrix.sh combination and original donor rows' >&2; exit 2; }
     paired_arm=large-q4-combined
     packed_blocks=2
 fi
@@ -201,7 +215,7 @@ if [[ -n $tail_pair ]]; then
     out=$tail_pair
     mkdir -p "$out"
 elif [[ -n $matrix_archive ]]; then
-    out="$area/large-q4-matrix-B24-NPU3-$native-$(</proc/sys/kernel/random/boot_id)"
+    out="$area/large-q4-matrix-$matrix_site-NPU$peer_physical_npu-$native-$(</proc/sys/kernel/random/boot_id)"
     mkdir -p "$out"
 elif [[ -n ${PEER_PACKED_RESUME:-} ]]; then
     (( packed )) || { echo "Resume needs a packed measurement" >&2; exit 2; }
@@ -403,7 +417,7 @@ if [[ -n $matrix_archive ]]; then
     matrix_tool="$controller_root/tests/operators/lifetch/support/large_q4_combined_report.py"
     printf '%s\n' "$matrix_archive" > "$out/reference.txt"
     printf '%s\n' 2 > "$out/candidate_blocks.txt"
-    echo "CONFIG physical_NPU=3 groups=${groups[*]} batches=${batches[*]} candidate_blocks=2 calls_per_graph=10 baseline_runs=0" >&3
+    echo "CONFIG site=$matrix_site physical_NPU=$peer_physical_npu groups=${groups[*]} batches=${batches[*]} candidate_blocks=2 calls_per_graph=10 baseline_runs=0" >&3
     "$PYTHON" -B "$matrix_tool" preflight "$out" "$matrix_archive" >&3
 elif [[ $live_pair == 1 ]]; then
     printf '%s\n' "$BS20_TAIL_CONTROLLER_REV" > "$out/controller.txt"
@@ -469,7 +483,9 @@ fi
 # Use the same registered CPU memory placement for the serial and fused arms.
 placement="auto auto"
 if [[ -n $matrix_archive ]]; then
-    placement=$("$PYTHON" -B "$workers/large_batch_placement.py" get "$matrix_archive/g7/bs32/block1/fused/thp.json")
+    if [[ $matrix_site == B24 ]]; then
+        placement=$("$PYTHON" -B "$workers/large_batch_placement.py" get "$matrix_archive/g7/bs32/block1/fused/thp.json")
+    fi
 elif [[ -n $audit_mode ]]; then
     placement=$("$PYTHON" -B "$controller_root/tests/operators/lifetch/support/large_batch_placement.py" get "$PEER_AUDIT_REFERENCE/g${groups[0]}/bs${batches[0]}/block1/fused/thp.json")
 elif [[ -n $follow_ref ]]; then

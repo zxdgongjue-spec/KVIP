@@ -15,6 +15,8 @@ BLOCKS = [(g, b, k) for g in GROUPS for b in BATCHES for k in (1, 2)]
 LOOP = r"""
 set -euo pipefail
 work=$1 out="$1/out" matrix_archive="$1/archive" helpers="$1/helpers" workers="$1/support"
+matrix_site=${MATRIX_SITE:-B24} peer_physical_npu=3 area="$1"
+if [[ $matrix_site == B20 ]]; then matrix_archive="$1/reference.json"; peer_physical_npu=7; fi
 matrix_tool="$workers/large_q4_combined_report.py" PYTHON=dispatch
 groups=(7 2 10 4 17)
 batches=(32 28 24 20)
@@ -31,6 +33,14 @@ dispatch() {
             ;;
         large_batch_placement.py:compare)
             cmp "$2" "$3"
+            ;;
+        large_q4_combined_report.py:placement)
+            [[ $2 == "$out" && $3 == "$matrix_archive" ]]
+            if [[ $4 == 2 ]]; then printf '%s\n' "$work/g2-local-thp.json"; fi
+            ;;
+        large_batch_input.py:trace-*)
+            mkdir "$3"
+            echo '{}' >"$3/source.json"
             ;;
         large_q4_combined_report.py:check-block)
             [[ $2 == "$out" && $3 == "$matrix_archive" ]]
@@ -50,17 +60,26 @@ dispatch() {
     esac
 }
 set_cpu_placement() {
-    [[ "$*" == "3 udmac0d1e2 archived" ]]
+    [[ "$*" == "3 udmac0d1e2 archived" || "$matrix_site $*" == "B20 auto auto" ]]
+    echo "$*" >>"$work/placement_log"
 }
 run_arm() {
     local group=$1 batch=$2 trace=$3 arm=$4 pair=$5 block=${5##*block}
     [[ $arm == fused && $trace == "trace-$group" && $pair == "$out/g$group/bs$batch/block$block" ]]
-    [[ $prepared_bank == "$matrix_archive/g$group/donors" ]]
+    if [[ $matrix_site == B24 ]]; then
+        [[ $prepared_bank == "$matrix_archive/g$group/donors" ]]
+    else
+        [[ $prepared_bank == "$out/g$group/donors" && -s $prepared_bank/source.json ]]
+    fi
     mkdir "$pair/fused"
     echo "$group $batch $block" >>"$work/starts"
     printf '%s\n' "$group $batch $block" >"$pair/fused/packed_result.json"
     if [[ "$group-$batch-$block" == "${FAIL_AT:-}" ]]; then return 17; fi
-    printf '%s\n' "$group $batch $block NPU3" >"$pair/fused/thp.json"
+    if [[ $matrix_site == B24 ]]; then
+        printf '%s\n' "$group $batch $block NPU3" >"$pair/fused/thp.json"
+    else
+        printf '%s\n' "NPU7" >"$pair/fused/thp.json"
+    fi
 }
 source "$2"
 run_large_q4_matrix
@@ -81,10 +100,10 @@ def prepare(root):
         (src / "thp.json").write_text(f"{group} {batch} {block} NPU3\n")
 
 
-def run_loop(root, fail_at=""):
+def run_loop(root, fail_at="", site="B24"):
     return subprocess.run(
         ["bash", "-c", LOOP, "matrix-test", str(root), str(ENTRY / "support/large_q4_matrix_loop.sh")],
-        env={**os.environ, "FAIL_AT": fail_at}, text=True, capture_output=True,
+        env={**os.environ, "FAIL_AT": fail_at, "MATRIX_SITE": site}, text=True, capture_output=True,
     )
 
 
@@ -135,3 +154,60 @@ def test_launcher_rejects_foreign_archive_before_creating_worktree(tmp_path, hos
     assert result.returncode == 1
     assert "Missing B24 NPU3 two-block archive" in result.stderr
     assert not (tmp_path / "fused-scan-sources").exists()
+
+
+def test_b20_matrix_only_uses_npu7_receipts_and_published_reference(tmp_path):
+    (tmp_path / "helpers").mkdir()
+    (tmp_path / "helpers/peer_g2_input.sh").write_text("printf 'trace-%s\\n' \"$2\"\n")
+    (tmp_path / "reference.json").write_text("{}")
+    (tmp_path / "g2-local-thp.json").write_text("NPU7\n")
+    prior = tmp_path / "bs20-tail-packed-combined-B20-db13b33ab494fb57c5f6d63c645b9a6fcb3b0c70"
+    cell = prior / "g7/natural/rolling"
+    cell.mkdir(parents=True)
+    (cell / "thp.json").write_text("NPU7\n")
+    out = tmp_path / "out"
+    out.mkdir()
+    for root in (out, prior):
+        (root / "host.txt").write_text("B20")
+        (root / "machine_id.txt").write_text("B20-machine")
+        (root / "physical_npu.txt").write_text("7")
+    result = run_loop(tmp_path, site="B20")
+    assert result.returncode == 0, result.stderr
+    assert records(tmp_path, "starts") == BLOCKS
+    # G7 uses the old NPU7 capture; G2 uses the portable reporter's local match;
+    # the other three use auto for block 1 and that measured placement for block 2.
+    placement = (tmp_path / "placement_log").read_text().splitlines()
+    assert placement == ["3 udmac0d1e2 archived"] * 16 + ["auto auto", "3 udmac0d1e2 archived"] * 12
+    assert not (tmp_path / "archive").exists()
+    assert run_loop(tmp_path, site="B20").returncode == 0
+    assert records(tmp_path, "starts") == BLOCKS
+
+
+def test_b20_entry_pins_physical_seven_without_a_b24_archive(tmp_path):
+    repo = tmp_path / "repo"
+    base = repo / "tests/operators/lifetch"
+    (base / "support").mkdir(parents=True)
+    (base / "support/b24_npu3_ten_call_reference.json").write_text("{}")
+    (base / "large_batch_npu4.sh").write_text("""set -euo pipefail
+[[ $1 == --combined-matrix && -s $2 && ${2##*/} == b24_npu3_ten_call_reference.json ]]
+[[ $PEER_PHYSICAL_NPU == 7 && $ASCEND_RT_VISIBLE_DEVICES == 7 && $PEER_LOCAL_ONLY == 1 ]]
+[[ -z ${BS20_SCORE_DONOR_PHASE:-} && $FIXED_Q4_GROUPS == '7 2 10 4 17' && $FIXED_Q4_BATCHES == '32 28 24 20' ]]
+echo B20-NPU7-ready
+""")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "tests"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=matrix", "-c", "user.email=matrix@example.invalid",
+                    "commit", "-qm", "matrix fixture"], check=True)
+    rev = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    # macOS has no flock. This test owns an isolated checkout and runs serially.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    flock = bin_dir / "flock"
+    flock.write_text("#!/bin/sh\nexit 0\n")
+    flock.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PEER_G2_WORK": str(tmp_path),
+           "PEER_PHYSICAL_NPU": "3", "ASCEND_RT_VISIBLE_DEVICES": "3", "BS20_SCORE_DONOR_PHASE": "2"}
+    result = subprocess.run(["bash", str(ENTRY / "large_q4_matrix.sh"), str(repo), rev, "b20"],
+                            env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "B20-NPU7-ready"

@@ -23,13 +23,14 @@ def test_profile_requires_current_shape_li_and_tail(batch):
         packed_account(fixture(["v9_li_large_hot", MATRIX_SYMBOL, "v9_parallel_terminal_large"]), "scope", 1000, **opts)
 
 
-def test_live_worker_fixes_donors_and_graph_protocol(monkeypatch):
+@pytest.mark.parametrize("card", ["3", "7"])
+def test_live_worker_fixes_donors_and_graph_protocol(monkeypatch, card):
     from pathlib import Path
 
     checkout = Path(worker.__file__).resolve().parents[4]
     args = NS(timed=checkout, group=2, batch=28)
-    monkeypatch.setenv("PEER_PHYSICAL_NPU", "3")
-    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "3")
+    monkeypatch.setenv("PEER_PHYSICAL_NPU", card)
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", card)
     monkeypatch.setenv("BS20_SCORE_DONOR_PHASE", "2")
     with pytest.raises(ValueError, match="original donor rows"):
         worker.run(args)

@@ -2,7 +2,7 @@
 """Compare the unified fixed-Q4 candidate to both arms of the published B24/NPU3 ten-call run."""
 import argparse
 import json
-from math import isclose
+from math import isclose, isfinite
 from pathlib import Path
 from statistics import mean
 
@@ -60,11 +60,13 @@ def archived_blocks(archive, group, batch, published):
     return arms, expected
 
 
-def checked_block(out, group, batch, number, reference_identity):
+def checked_block(out, group, batch, number, reference_identity=None, published=None):
     folder = out / f"g{group}/bs{batch}/block{number}"
     timing, identity = observation(out, folder, group, batch, "fused")
-    if identity != reference_identity:
+    if reference_identity is not None and identity != reference_identity:
         raise ValueError(f"Mismatched candidate input, runtime or NUMA/UB placement: {folder}")
+    if published is not None and not input_matches(identity, published):
+        raise ValueError(f"Different donor rows or input hash from the B24 report: {folder}")
     cell = folder / "fused"
     result = json.loads((cell / "packed_result.json").read_bytes())
     receipt = result["graph_protocol"]
@@ -74,9 +76,9 @@ def checked_block(out, group, batch, number, reference_identity):
             or result["flow_gate"] is not False or result["tail_policy"] != "fine_order"
             or result["window_ranks"] != [1024, 1568, 1792, 2048]):
         raise ValueError(f"Incomplete combined candidate, graph or correctness receipts: {cell}")
-    if not any(line.startswith("HBM_CHECK physical_NPU=3 ") and line.endswith(f" batch={batch}")
+    if not any(line.startswith(f"HBM_CHECK physical_NPU={identity[0]['physical_npu']} ") and line.endswith(f" batch={batch}")
                for line in (cell / "hbm.txt").read_text().splitlines()):
-        raise ValueError(f"Missing current physical NPU3 admission receipt: {cell}")
+        raise ValueError(f"Missing HBM admission for the measured physical NPU at {cell}")
     version = {name: result[name] for name in ("li_build_fingerprint", "tail_build_fingerprint",
                                                 "li_binary_sha256", "tail_binary_sha256",
                                                 "measured_cold_symbol", "measured_tail_symbol")}
@@ -86,7 +88,7 @@ def checked_block(out, group, batch, number, reference_identity):
             or version["measured_cold_symbol"] != "v9_li_large_matrix"
             or version["measured_tail_symbol"] != f"v9_parallel_terminal_large_bs{batch}_fine_order"):
         raise ValueError(f"Unexpected measured kernels or missing fingerprints: {cell}")
-    return timing, version
+    return timing, version, identity
 
 
 def compare(out, group, batch, arms, identity):
@@ -123,20 +125,176 @@ def print_cell(row):
           f" candidate_graph_blocks_us=" + "/".join(f"{r['graph']:.2f}" for r in row["blocks"]["candidate"]))
 
 
+def portable_summary(out, archive):
+    data = json.loads(archive.read_bytes())
+    rows = {(row["group"], row["batch"]): row for row in data["cells"]}
+    if (field(out, "physical_npu") != "7" or data["site"] != "B24" or data["physical_npu"] != 3
+            or data["archive"] != ARCHIVE or data["native"] != REFERENCE or data["blocks"] != 2
+            or data["calls_per_graph"] != 10 or data["protocol"] != "ten_independent_calls_one_device_event"
+            or len(data["cells"]) != 20 or rows.keys() != {(g, b) for g in GROUPS for b in BATCHES}):
+        raise ValueError(f"Expected the published 20-cell B24 NPU3 comparison and a B20 NPU7 candidate: {archive}")
+    for (g, b), row in rows.items():
+        sha = row.get("sequence_sha256")
+        if (row["donor_rows"] != donor_rows(b) or not isinstance(sha, str) or len(sha) != 64
+                or any(c not in "0123456789abcdef" for c in sha)
+                or not all(isfinite(row["mean_us"][arm][k]) and row["mean_us"][arm][k] > 0
+                           for arm in ("serial", "fused") for k in STAGES)):
+            raise ValueError(f"Invalid B24 NPU3 reference for G{g} BS{b}")
+    return rows
+
+
+def input_matches(identity, published):
+    key = identity[0]
+    return (key["donor_rows"] == published["donor_rows"]
+            and key["sequence_sha256"] == published["sequence_sha256"])
+
+
+def compatible_source(out, source):
+    return (field(source, "native") == REFERENCE and same_card(out, source)
+            and all(field(out, k) and field(source, k) == field(out, k) for k in ("kvaf", "kvaf_tree")))
+
+
+def local_control(out, roots, published, arm, candidate_identity=None):
+    group, batch = published["group"], published["batch"]
+    best = None
+    for name in roots:
+        root = out.parent / name
+        if root.parent != out.parent or not compatible_source(out, root):
+            continue
+        matched = {}
+        for n in BLOCKS:
+            block = root / f"g{group}/bs{batch}/block{n}"
+            try:
+                timing, key = observation(root, block, group, batch, arm)
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+            if input_matches(key, published) and (candidate_identity is None or key == candidate_identity):
+                matched[n] = timing
+        # Take both blocks from one run. Multiple matching archives have stable
+        # newest-first precedence, independent of their measured times.
+        if matched and (best is None or len(matched) > len(best["blocks"])):
+            best = dict(root=str(root), blocks=matched, mean_us=averages(matched.values()))
+            if len(matched) == 2:
+                break
+    return best
+
+
+def savings(reference, candidate):
+    return dict(graph_gain_pct=100 * (1 - candidate["graph"] / reference["graph"]),
+                saved_us={s: reference[s] - candidate[s] for s in STAGES})
+
+
+def portable_cell(out, roots, published):
+    g, b = published["group"], published["batch"]
+    blocks = [checked_block(out, g, b, n, published=published) for n in BLOCKS]
+    if blocks[0][1:] != blocks[1][1:]:
+        raise ValueError(f"G{g} BS{b}: candidate input, runtime, placement or binary changed across blocks")
+    times, kernels, identity = zip(*blocks)
+    current = averages(times)
+    historical = {arm: dict(mean_us=values, **savings(values, current)) for arm, values in published["mean_us"].items()}
+    same_card = {}
+    for arm in ("serial", "fused"):
+        ref = local_control(out, roots, published, arm, identity[0])
+        if ref is not None:
+            ref.update(savings(ref["mean_us"], current))
+        same_card[arm] = ref
+    # A single archived block is reported, with its exact coverage, but cannot
+    # verify the original two-block target at this physical card.
+    serial, fused = same_card["serial"], same_card["fused"]
+    return dict(group=g, batch=b, candidate=current, candidate_blocks=times, candidate_kernels=kernels[0],
+                input_verification="sequence_sha256",
+                sequence_sha256=identity[0][0]["sequence_sha256"], historical_B24_NPU3=historical,
+                same_card_B20_NPU7=same_card,
+                same_card_15pct=(current["graph"] <= 0.85 * serial["mean_us"]["graph"]) if serial and len(serial["blocks"]) == 2 else None,
+                same_card_20pct=(current["graph"] <= 0.80 * serial["mean_us"]["graph"]) if serial and len(serial["blocks"]) == 2 else None,
+                same_card_faster_than_old_fusion=(current["graph"] < fused["mean_us"]["graph"]) if fused and len(fused["blocks"]) == 2 else None)
+
+
+def print_portable(row):
+    tag = f"G{row['group']} BS{row['batch']}"
+    print(f"{tag} CHECK TopK_score/KV/ordered_Index/private_CQ=PASS blocks=2 calls_per_graph=10 "
+          f"historical_input_check={row['input_verification']}")
+    print(f"{tag} B20_NPU7_candidate graph/LI/tail_mean_us=" + "/".join(f"{row['candidate'][s]:.2f}" for s in STAGES))
+    for site, arms in (("B24_NPU3_historical", row["historical_B24_NPU3"]), ("B20_NPU7_same_card", row["same_card_B20_NPU7"])):
+        for arm, control in arms.items():
+            if control is None:
+                print(f"{tag} vs_{site}_{arm}=UNAVAILABLE")
+                continue
+            coverage = f" blocks={len(control['blocks'])}/2 source={control['root']}" if "blocks" in control else ""
+            print(f"{tag} vs_{site}_{arm} graph/LI/tail_saved_us=" +
+                  "/".join(f"{control['saved_us'][s]:+.2f}" for s in STAGES) +
+                  f" graph_gain_pct={control['graph_gain_pct']:+.2f}{coverage}")
+
+
+def report_portable(args, out, archive):
+    rows = portable_summary(out, archive)
+    index = out / "b20_npu7_reference_roots.json"
+    if args.mode == "preflight":
+        # A single directory-level scan. Each later invocation reads just the
+        # indexed canonical same-card archives and their requested cell.
+        roots = [d for d in out.parent.iterdir() if d.is_dir() and d != out and compatible_source(out, d)]
+        roots.sort(key=lambda d: (d.stat().st_mtime_ns, d.name), reverse=True)
+        atomic_json(index, [d.name for d in roots])
+        print(f"REFERENCE_READY historical=B24_NPU3 cases=20 same_card_reference_roots={len(roots)} baseline_runs=0")
+        return
+    roots = json.loads(index.read_bytes())
+    if args.mode == "placement":
+        published = rows[args.group, args.batch]
+        for arm in ("serial", "fused"):
+            local = local_control(out, roots, published, arm)
+            if local:
+                n = args.block if args.block in local["blocks"] else next(iter(local["blocks"]))
+                print(Path(local["root"]) / f"g{args.group}/bs{args.batch}/block{n}/{arm}/thp.json")
+                break
+        return
+    if args.mode == "check-block":
+        checked_block(out, args.group, args.batch, args.block, published=rows[args.group,args.batch])
+        return
+    if args.mode == "cell":
+        print_portable(portable_cell(out, roots, rows[args.group, args.batch]))
+        return
+    cells, versions = [], {}
+    for (g, b), record in rows.items():
+        cell = portable_cell(out, roots, record)
+        if versions.setdefault(b, cell["candidate_kernels"]) != cell["candidate_kernels"]:
+            raise ValueError(f"BS{b}: different candidate kernels across traces")
+        cells.append(cell)
+    counts = {}
+    for metric in ("same_card_15pct", "same_card_20pct", "same_card_faster_than_old_fusion"):
+        counts[metric] = dict(passed=sum(c[metric] is True for c in cells), verified=sum(c[metric] is not None for c in cells))
+    historical_counts = {
+        f"historical_B24_NPU3_{percent}pct": sum(
+            c["candidate"]["graph"] <= factor * c["historical_B24_NPU3"]["serial"]["mean_us"]["graph"] for c in cells)
+        for percent, factor in ((15, .85), (20, .80))
+    }
+    historical_counts["historical_B24_NPU3_faster_than_old_fusion"] = sum(
+        c["candidate"]["graph"] < c["historical_B24_NPU3"]["fused"]["mean_us"]["graph"] for c in cells)
+    target = out / "large_q4_combined_summary.json"
+    atomic_json(target, dict(site="B20", physical_npu=7, historical_reference=str(archive), native=field(out,"native"),
+                             candidate_blocks=2, calls_per_graph=10, cells=cells, counts=counts, historical_counts=historical_counts))
+    print("HISTORICAL_CROSS_CARD " + " ".join(f"{k}={v}/20" for k,v in historical_counts.items()))
+    print("MATRIX_COMPLETE cases=20 " + " ".join(f"{k}={v['passed']}/{v['verified']}_verified" for k,v in counts.items()))
+    print(f"RETURN_FILE={target}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
-    for name in ("preflight", "check-block", "cell", "summary"):
+    for name in ("preflight", "placement", "check-block", "cell", "summary"):
         p = modes.add_parser(name)
         p.add_argument("out", type=Path)
         p.add_argument("archive", type=Path)
-        if name in ("check-block", "cell"):
+        if name in ("placement", "check-block", "cell"):
             p.add_argument("group", type=int, choices=GROUPS)
             p.add_argument("batch", type=int, choices=BATCHES)
-        if name == "check-block":
+        if name in ("placement", "check-block"):
             p.add_argument("block", type=int, choices=BLOCKS)
     args = parser.parse_args()
     out, archive = args.out.resolve(), args.archive.resolve()
+    if archive.is_file():
+        return report_portable(args, out, archive)
+    if args.mode == "placement":
+        raise ValueError("The local archive placement lookup is for B20 NPU7")
     published = load_summary(out, archive)
     groups, batches = ([args.group], [args.batch]) if hasattr(args, "group") else (GROUPS, BATCHES)
     cells, versions = [], {}

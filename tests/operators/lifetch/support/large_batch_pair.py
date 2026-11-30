@@ -16,7 +16,7 @@ import subprocess
 
 import numpy as np
 
-from large_batch_input import FIXED_BATCHES, GROUPS, input_digest, load, parse_bs20_donor_phase
+from large_batch_input import FIXED_BATCHES, GROUPS, input_digest, load, parse_bs20_donor_phase, verify_portable_input
 from large_batch_reference import compute_reference, reference_identity, stage_serial
 from reporting import atomic_json
 from workloads import ReplayPagePlan, configuration
@@ -763,6 +763,13 @@ def run(args):
         validate_matrix_inputs(inputs)
     pages = ReplayPagePlan(sequence)
     fingerprint = input_digest(inputs, pages, donors)
+    if npu == "7" and os.environ.get("KVIP_LARGE_MATRIX_LI") == "1":
+        history = Path(__file__).with_name("b24_npu3_ten_call_reference.json")
+        matches = [r for r in json.loads(history.read_bytes())["cells"]
+                   if (r["group"], r["batch"]) == (args.group, args.batch)]
+        if len(matches) != 1:
+            raise ValueError(f"G{args.group} BS{args.batch}: expected one archived input in {history}")
+        verify_portable_input(matches[0], args.group, args.batch, donors, fingerprint)
     identity = dict(
         group=args.group,
         batch=args.batch,
