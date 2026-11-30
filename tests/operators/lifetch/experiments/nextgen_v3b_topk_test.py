@@ -145,6 +145,18 @@ def device_run(a,h,ks,aq,vis,plans):
     def reset(st):
         for key in ("out","cs","ci","final"):st[key].fill_(0xa5)
         st["status"].zero_()
+        for completion in st["completion"]:
+            completion.zero_()
+            completion[:,0]=1
+    def verify_completion(st,index):
+        raw=st["completion"][index].cpu().numpy()
+        assert np.all(raw[:,0]==1),("expected epoch",index,raw[:,0])
+        assert np.all(raw[:,1]==1),("completion epoch",index,raw[:,1])
+        assert np.all(np.isin(raw[:,2],[1,2])),("completion code",index,raw[:,2])
+        assert np.all(raw[:,5]==0),("completion error",index,raw[:,5])
+        assert np.all(raw[:,6:]==0),("completion reserved",index)
+    def verify_completions(st,ops):
+        for index in ops: verify_completion(st,index)
     def guarded(st,key,dtype,shape):
         raw=st[key].cpu().numpy()
         assert np.all(raw[:GUARD]==0xa5) and np.all(raw[-GUARD:]==0xa5),f"{key} guard overwrite"
@@ -205,10 +217,13 @@ def device_run(a,h,ks,aq,vis,plans):
             tasks=torch.tensor(flat,dtype=torch.int32,device=dev)
             ctrl=torch.tensor([MAGIC,2,h,len(flat),1],dtype=torch.int32,device=dev)
             status=torch.zeros((64,16),dtype=torch.int32,device=dev)
+            score_completion=torch.zeros((64,16),dtype=torch.int32,device=dev)
+            local_completion=torch.zeros((64,16),dtype=torch.int32,device=dev)
+            global_completion=torch.zeros((64,16),dtype=torch.int32,device=dev)
             visible=torch.tensor(vis,dtype=torch.int32,device=dev)
             out=torch.empty(B*Q*h*2+2*GUARD,dtype=torch.uint8,device=dev)
-            ptrs=[x.data_ptr() for x in inputs]+[out.data_ptr()+GUARD,offs.data_ptr(),tasks.data_ptr(),ctrl.data_ptr(),status.data_ptr(),visible.data_ptr()]
-            assert len(ptrs)==15
+            ptrs=[x.data_ptr() for x in inputs]+[out.data_ptr()+GUARD,offs.data_ptr(),tasks.data_ptr(),ctrl.data_ptr(),status.data_ptr(),visible.data_ptr(),score_completion.data_ptr()]
+            assert len(ptrs)==16
             binding=torch.tensor(ptrs,dtype=torch.uint64,device=dev)
             n=len(flat)
             def buffer(size):return torch.empty(size+2*GUARD,dtype=torch.uint8,device=dev)
@@ -218,18 +233,19 @@ def device_run(a,h,ks,aq,vis,plans):
             ro,ri=row_table(flat,ks)
             row_off=torch.tensor(ro,dtype=torch.int32,device=dev)
             row_ids=torch.tensor(ri,dtype=torch.int32,device=dev)
-            lb=torch.tensor([out.data_ptr()+GUARD,offs.data_ptr(),tasks.data_ptr(),lc.data_ptr(),cs.data_ptr()+GUARD,ci.data_ptr()+GUARD,inputs[6].data_ptr(),visible.data_ptr()],dtype=torch.uint64,device=dev)
-            gb=torch.tensor([cs.data_ptr()+GUARD,ci.data_ptr()+GUARD,tasks.data_ptr(),row_off.data_ptr(),row_ids.data_ptr(),gc.data_ptr(),inputs[6].data_ptr(),final.data_ptr()+GUARD,visible.data_ptr()],dtype=torch.uint64,device=dev)
+            lb=torch.tensor([out.data_ptr()+GUARD,offs.data_ptr(),tasks.data_ptr(),lc.data_ptr(),cs.data_ptr()+GUARD,ci.data_ptr()+GUARD,inputs[6].data_ptr(),visible.data_ptr(),local_completion.data_ptr()],dtype=torch.uint64,device=dev)
+            gb=torch.tensor([cs.data_ptr()+GUARD,ci.data_ptr()+GUARD,tasks.data_ptr(),row_off.data_ptr(),row_ids.data_ptr(),gc.data_ptr(),inputs[6].data_ptr(),final.data_ptr()+GUARD,visible.data_ptr(),global_completion.data_ptr()],dtype=torch.uint64,device=dev)
             st=dict(out=out,status=status,ctrl=ctrl,cs=cs,ci=ci,final=final,flat=flat,
+                    completion=(score_completion,local_completion,global_completion),
                     binds=(binding,lb,gb),keep=(offs,tasks,visible,lc,gc,row_off,row_ids))
             states[label]=st
             reset(st);stream.synchronize()
             print("V3B_SCORE_BEGIN",a.case,label,flush=True)
-            launch(st,stream,(0,));stream.synchronize();verify(st,True,label)
+            launch(st,stream,(0,));stream.synchronize();verify(st,True,label);verify_completion(st,0)
             print("V3B_SCORE_PASS",a.case,label,flush=True)
-            launch(st,stream,(1,));stream.synchronize()
+            launch(st,stream,(1,));stream.synchronize();verify_completion(st,1)
             if label=="count":verify_topk(st,label,False)
-            launch(st,stream,(2,));stream.synchronize();verify_topk(st,label)
+            launch(st,stream,(2,));stream.synchronize();verify_completion(st,2);verify_topk(st,label)
             print("V3B_EAGER_TOPK_PASS",a.case,label,flush=True)
             ctrl[4]=0;stream.synchronize()
             scopes={"score":(0,),"three_stage":(0,1,2)}
@@ -241,6 +257,7 @@ def device_run(a,h,ks,aq,vis,plans):
                 cap.synchronize();graphs[(label,scope)]=(graph,cap)
                 for _ in range(3):
                     reset(st);stream.synchronize();graph.replay();stream.synchronize();verify(st,False,label)
+                    verify_completions(st,ops)
                     if scope!="score":verify_topk(st,label,scope=="three_stage")
                 samples[(label,scope)]=[]
                 print("V3B_GRAPH_PASS",a.case,label,scope,flush=True)
@@ -257,6 +274,7 @@ def device_run(a,h,ks,aq,vis,plans):
         for (label,scope),(graph,cap) in graphs.items():
             st=states[label];reset(st);stream.synchronize();graph.replay();stream.synchronize()
             verify(st,False,label)
+            verify_completions(st,{"score":(0,),"direct":(0,1),"three_stage":(0,1,2)}[scope])
             if scope!="score":verify_topk(st,label,scope=="three_stage")
     finally:
         for graph,cap in graphs.values():graph.reset()
