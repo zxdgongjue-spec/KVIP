@@ -33,6 +33,12 @@ matrix_local_placement() {
 # The caller owns trace and prepared_bank, which run_arm also consumes.
 matrix_prepare_group() {
     local group=$1 stage backup
+    if [[ $matrix_site == B12 ]]; then
+        { IFS= read -r trace && IFS= read -r prepared_bank; } < "${PEER_B12_INPUTS:?}/g$group.paths" || return 1
+        [[ -s $prepared_bank/source.json ]] || return 1
+        mkdir -p "$out/g$group"
+        return
+    fi
     trace=$(bash "$helpers/peer_g2_input.sh" "$work" "$group")
     mkdir -p "$out/g$group"
     prepared_bank="$out/g$group/donors"

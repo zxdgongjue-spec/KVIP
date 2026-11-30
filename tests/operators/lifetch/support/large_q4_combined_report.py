@@ -131,7 +131,7 @@ def print_cell(row):
 
 def result_site(out):
     site = field(out, "site")
-    if site in ("B16", "B20", "B24"):
+    if site in ("B12", "B16", "B20", "B24"):
         return site
     # The first two B20 controllers recorded their site in the result directory.
     if not site and out.name.startswith(f"large-q4-matrix-B20-NPU{field(out, 'physical_npu')}-"):

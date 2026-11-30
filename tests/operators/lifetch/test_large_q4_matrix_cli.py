@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 
 import pytest
 
@@ -186,6 +187,7 @@ def test_b20_matrix_only_uses_same_card_receipts_and_published_reference(tmp_pat
 
 
 @pytest.mark.parametrize(("mode", "card", "explicit"), [
+    ("b12", 4, False), *(("b12", card, "cq-credit-flow") for card in (0, 7)),
     ("b16", 0, False), *(("b16", card, "window-w2-natural") for card in range(8)),
     ("b20-npu0", 0, False), ("b20", 7, False), ("b20", 6, "tail-pair"), ("b24", 1, "tail-pair"),
     *((site, card, True) for site in ("b20", "b24") for card in range(8)),
@@ -195,8 +197,16 @@ def test_entry_pins_the_requested_card_without_a_b24_archive(tmp_path, mode, car
     base = repo / "tests/operators/lifetch"
     (base / "support").mkdir(parents=True)
     (base / "support/b24_npu3_ten_call_reference.json").write_text("{}")
+    (base / "support/b12_matrix_inputs.py").write_text("""import sys
+from pathlib import Path
+cache = Path(sys.argv[3])
+assert cache == Path(sys.argv[2]) / 'b12-matrix-inputs'
+cache.mkdir()
+(cache/'checked').touch()
+""")
     (base / "large_batch_npu4.sh").write_text("""set -euo pipefail
 [[ $1 == --combined-matrix && -s $2 && ${2##*/} == b24_npu3_ten_call_reference.json ]]
+if [[ $PEER_MATRIX_SITE == B12 ]]; then test -f "$PEER_B12_INPUTS/checked"; fi
 [[ $PEER_PHYSICAL_NPU == "$EXPECTED_CARD" && $ASCEND_RT_VISIBLE_DEVICES == "$EXPECTED_CARD" && $PEER_LOCAL_ONLY == 1 ]]
 [[ -z ${BS20_SCORE_DONOR_PHASE:-} && $FIXED_Q4_GROUPS == '7 2 10 4 17' && $FIXED_Q4_BATCHES == '32 28 24 20' ]]
 [[ -z ${PEER_MATRIX_TAIL:-} && ${PEER_MATRIX_STUDY:-} == "$EXPECTED_STUDY" ]]
@@ -216,7 +226,7 @@ echo "$PEER_MATRIX_SITE-NPU$PEER_PHYSICAL_NPU-ready"
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PEER_G2_WORK": str(tmp_path),
            "PEER_PHYSICAL_NPU": "3", "ASCEND_RT_VISIBLE_DEVICES": "3", "BS20_SCORE_DONOR_PHASE": "2", "EXPECTED_CARD": str(card)}
     args = [mode, str(card)] if explicit else [mode]
-    env.update(PEER_MATRIX_TAIL="dynamic", PEER_MATRIX_STUDY="inherited", EXPECTED_STUDY="")
+    env.update(PEER_REPLAY_PYTHON=sys.executable, PEER_MATRIX_TAIL="dynamic", PEER_MATRIX_STUDY="inherited", EXPECTED_STUDY="")
     if isinstance(explicit, str):
         args.append(explicit)
         env["EXPECTED_STUDY"] = explicit

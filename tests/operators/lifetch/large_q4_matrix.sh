@@ -17,11 +17,12 @@ case "$mode" in
             "$python" -B - "$work"
         exit
         ;;
+    b12) site=B12; card=${4-4} ;;
     b16) site=B16; card=${4-0} ;;
     b20) site=B20; card=${4-7} ;;
     b20-npu0) [[ $# == 3 ]] || exit 2; site=B20; card=0 ;;
     b24) site=B24; card=${4-3} ;;
-    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION b16|b20|b24 PHYSICAL_CARD [tail-pair|staged-clocks|first-wave-visibility|last-window-pair|ready-cq-prefix|window-flow|window-phase|window-w2-natural|window-tail-factorial|cq-credit-flow]" >&2; exit 2 ;;
+    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION b12|b16|b20|b24 PHYSICAL_CARD [tail-pair|staged-clocks|first-wave-visibility|last-window-pair|ready-cq-prefix|window-flow|window-phase|window-w2-natural|window-tail-factorial|cq-credit-flow]" >&2; exit 2 ;;
 esac
 [[ $card =~ ^[0-7]$ ]] || { echo "Select one physical NPU, 0 through 7: $card" >&2; exit 2; }
 unset PEER_MATRIX_TAIL PEER_MATRIX_STUDY PEER_MATRIX_PHASE_ARM KVIP_LARGE_MATRIX_THREE_BATCH KVIP_LARGE_MATRIX_FINAL_BATCHES
@@ -56,7 +57,7 @@ if [[ -z $archive ]]; then
 fi
 export PEER_MATRIX_SITE="$site" PEER_G2_WORK="$work" PEER_LOCAL_ONLY=1 PEER_PHYSICAL_NPU="$card" ASCEND_RT_VISIBLE_DEVICES="$card"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-if [[ $site != B16 ]]; then
+if [[ $site != B16 && $site != B12 ]]; then
     export PEER_REPLAY_PYTHON=${PEER_REPLAY_PYTHON:-$work/peer-baseline/python-da318bdb/bin/python}
 fi
 # A repeated invocation can export a verified receipt without acquiring the device again.
@@ -75,6 +76,18 @@ if [[ -n $receipt_file ]]; then
         [[ -x $report_python ]] || report_python=/usr/local/python3.12.13/bin/python3
         exec "$report_python" -B "$run/tests/operators/lifetch/support/$reporter" "$previous"
     fi
+fi
+if [[ $site == B12 ]]; then
+    export PEER_B12_INPUTS="$work/b12-matrix-inputs"
+    input_python=
+    for py in "${PEER_REPLAY_PYTHON:-}" "$work/peer-baseline/python-da318bdb/bin/python" /usr/local/python3.12.13/bin/python3 python3; do
+        if [[ -n $py ]] && "$py" -B -c 'import sys,numpy; assert sys.version_info >= (3,11)' 2>/dev/null; then
+            input_python=$py
+            break
+        fi
+    done
+    [[ -n $input_python ]] || { echo 'B12 input checks require Python >=3.11 with NumPy.' >&2; exit 1; }
+    "$input_python" -B "$run/tests/operators/lifetch/support/b12_matrix_inputs.py" "$repo" "$work" "$PEER_B12_INPUTS"
 fi
 export FIXED_Q4_BATCHES='32 28 24 20' FIXED_Q4_GROUPS='7 2 10 4 17'
 unset PEER_TIMED_SOURCE KVAF_CPU_UB_DEVICE PEER_LARGE_COLD_WINDOWS PEER_FOUR_WINDOW_RANKS PEER_FOUR_WINDOW_CARRY PEER_PACKED_RESUME PEER_BS32_LI
