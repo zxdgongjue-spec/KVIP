@@ -341,16 +341,118 @@ DevicePlan / H2D 证据：
 
 ### 9.8 阶段状态更新
 
-截至本次 V08 结果：
+截至本次 V09 结果：
 
 | 验证项 | 状态 |
 |---|---|
 | C2.2.1 Smoke | PASS |
 | C2.2.1 V07 | PASS |
 | C2.2.1 V08 | PASS |
-| C2.2.1 V09 | 待执行 |
+| C2.2.1 V09 | PASS |
 | C2.2.1 V10 | 待执行 |
 | H2D 不立即 Host synchronize 的同流异步链 | 待验证 |
 | Planner + Pack + H2D + Kernel 完整端到端成本 | 待测量 |
 
-V08 是第二个通过 DevicePlan 直连 Kernel 的变长场景，并证明 Planner 在该输入下能够从 Count 切换到 Split8，产生 46 Tasks，且三阶段 Exact TopK 检查通过。它仍不构成完整生产 Forward 或端到端收益验收。
+V08 是第二个通过 DevicePlan 直连 Kernel 的变长场景，并证明 Planner 在该输入下能够从 Count 切换到 Split8，产生 46 Tasks，且三阶段 Exact TopK 检查通过。V09 又验证了 8 长 + 8 短序列结构下的 Fill 配对填充候选，产生 48 Tasks 并通过三阶段 Exact TopK。两者仍不构成完整生产 Forward 或端到端收益验收。
+
+
+### 9.9 V09
+
+证据目录：`/tmp/nextgen-c221-v09-npu7-20261130`。
+
+目标环境：Ascend950DT_9582 / CANN 9.2.1 / 物理 NPU 7。Runner Commit：`c5b6cd1a8df57db63c29ce6f6838a29f24243d66`。
+
+V09 测试形状来自 `nextgen_v3b_topk_test.py`：
+
+- B=16，H=512K。
+- 前 8 个请求的 key length 为 512K，后 8 个请求为 128K。
+- `actual_q` 为 `[3,4]` 交替重复 8 次。
+- 可见长度 gap 模式为 `[0,128,129,255]` 重复 4 次。
+- 这是明确的 8 长 + 8 短请求混合形态，不是均匀长序列负载。
+
+验收标记：
+
+- 独立 staging：61 Tasks / 6688 Bytes，H2D staging gate 通过。
+- Count 与 Adaptive 均通过 DevicePlan H2D 和固定偏移 Binding。
+- 两种策略均通过 Score、Eager TopK、Graph Replay。
+- `V3B_CASE_PASS v09`：Count Direct、Count Merge、Adaptive Merge 的 Local Order / Final Order 全部精确。
+- `C2_2_1_DEVICEPLAN_KERNEL_PASS`、`C2_2_STATUS_NPU_PASS` 和 Evidence SHA256 全部通过。
+
+#### Planner 选择：Fill 配对填充，而不是 Split16 或 General
+
+`planner_core.hpp` 的枚举为：
+
+`Count=0, Split2=1, Split4=2, Split8=3, Fill=4, Equal=5, General=6`。
+
+因此 V09 的 `selected_label=4` 明确表示 **Fill**。不能把它解释为 Split16，也不能解释为 General/Effective。
+
+Fill 候选的准入条件是：输入中恰好有 8 个最短序列和 8 个最长序列，且两者长度不同。V09 正好满足该条件。其配对构造如下：
+
+- 长序列：512K = 4096 个 128-Token Tile。
+- 短序列：128K = 1024 个 Tile。
+- 目标单队列负载：`(4096 + 1024 + 1) / 2 = 2560` 个 Tile。
+- 每个长序列的每个 Query Group 切成两段：前段 2560 Tiles，尾段 1536 Tiles。
+- 与其配对的短序列保留为 1024 Tiles 的完整任务。
+- 第一组 16 个队列各接收一个长序列前段：2560 Tiles。
+- 另一组 16 个队列各接收一个短序列完整任务和一个长序列尾段：1024 + 1536 = 2560 Tiles。
+
+因此 32 个物理队列均被填充，按 Planner 的 Tile-load 计量，每个队列目标负载均为 2560 Tiles；每个 Query Group 形成 3 个 Task，总计 16 × 3 = 48 Tasks。这是 Fill 候选的核心：**把长序列拆出的尾段与短序列配对填入同一队列，减少长短任务造成的队列负载不均。**
+
+该解释对应当前 Planner 的 `eight_eight()`、`paired()` 实现及 V09 的实际输入。它描述的是 Planner 的 Tile 工作量模型，不应等同于对所有运行时访存、有效 Query 或 AIV 执行时间的严格等量保证。
+
+#### Planner 与 DevicePlan 数据
+
+| 指标 | Count | Adaptive |
+|---|---:|---:|
+| Tasks | 32 | 48 |
+| selected_label | 0（Count） | 4（Fill） |
+| selected_mode | 0 | 0 |
+| gate | 0 | 0 |
+| Planner model | 862.4762 | 667.9489 |
+| Planner oracle 单次调用（μs） | 67.17 | 213.52 |
+| Max clipped tiles | 4096 | 2560 |
+| DevicePlan Pack（μs） | 30.16 | 186.75 |
+| H2D submit + stream synchronize（μs） | 144.32 | 49.39 |
+
+Adaptive 的 Planner model 比 Count 低约 22.55%。这里的 `planner_one_call_us` 是测试 Oracle 单独调用计时；`pack_once_us` 已包含一次 Planner + Pack，不得将两者相加。
+
+DevicePlan SHA256：
+
+| 策略 | Tasks | DevicePlan SHA256 |
+|---|---:|---|
+| Count | 32 | `af6e7a92a0c89ee7069d49f8283e0a18e29b86a4e855e3cc4596a7bce9d70e85` |
+| Adaptive | 48 | `46a3b6643b0f3a07e7f75be7d36830fa014d4bd5f2b702ad7ad519faf970175c` |
+
+#### Kernel Graph Replay P50
+
+| 指标 | Count | Adaptive | 降幅 |
+|---|---:|---:|---:|
+| Score | 741.502 | 480.519 | 35.20% |
+| Three-stage | 892.881 | 587.096 | 34.25% |
+| Direct | 880.541 | — | — |
+
+Three-stage 加速比约 **1.52x**，绝对节省约 305.785 μs。V09 的收益低于 V07/V08，但仍有明确正收益；这使 V09 成为检验动态分核收益边界的重要样本。
+
+#### Host 成本初步观察
+
+按当前单次计时直接相加，Count 的 Pack + H2D submit/sync 为 174.48 μs，Adaptive 为 236.14 μs，Adaptive 的观测增量为 61.66 μs；而 Three-stage Graph Replay P50 节省 305.785 μs。
+
+这只能作为成本初判，**不能据此宣称端到端净收益为 244.12 μs**：Pack/H2D 各只有单次测量，H2D 计时包含显式 Stream Synchronize；Graph Replay 的重复执行与生产中每个新 Batch 重新规划/搬运的生命周期尚未对齐。完整端到端结论必须由同一批输入、配对采样、明确每批 Plan 更新频率的完整链路测量得出。
+
+#### 与 C2.2 旧 Binding 路径对照
+
+此前 C2.2 V09 旧路径 Three-stage P50：Count 895.64 μs、Adaptive 590.13 μs。C2.2.1 DevicePlan 直连路径分别为 892.881 μs、587.096 μs，当前单次结果分别低约 0.31%、0.51%。这没有显示可辨识的 Kernel 计算回归，但仍需多轮配对采样确认。
+
+### 9.10 C2.2.1 阶段状态（V09 更新）
+
+| 验证项 | 状态 |
+|---|---|
+| C2.2.1 Smoke | PASS |
+| C2.2.1 V07 | PASS |
+| C2.2.1 V08 | PASS |
+| C2.2.1 V09 | PASS |
+| C2.2.1 V10 | 待执行 |
+| H2D 不立即 Host synchronize 的同流异步链 | 待验证 |
+| Planner + Pack + H2D + Kernel 完整端到端成本 | 待测量 |
+
+下一步完成 V10，再统一审视 V07～V10 的 Planner 选择、任务数、最大 Tile 负载、Kernel 收益和 Host 成本。随后实现独立的同流异步链验证，不能把当前“Async API + 立即 Synchronize”的测试误认为已经验证了异步流水。
