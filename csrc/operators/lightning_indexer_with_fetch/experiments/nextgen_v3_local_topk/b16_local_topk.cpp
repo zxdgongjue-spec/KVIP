@@ -2,6 +2,7 @@
 // LB-P2a: independent AIV local TopK over validated logical Score.
 // LB-P4b1: native per-query exclusive visibility. Positive sortable scores only.
 #include "kernel_operator.h"
+#include "nextgen_stage_status.h"
 #if defined(__CCE_AICORE__)
 #include "indexer_types.h"
 #include "topk.h"
