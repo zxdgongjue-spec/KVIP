@@ -3,7 +3,7 @@
 run_large_matrix_natural_pair() {
     local group trace prepared_bank batch block receipt basis placement arm pair cell backup
     local w2_study=0 first_arm=fine_order second_arm=dynamic
-    local factorial=0 credit=0 credit_spec pool final_batches entry i
+    local factorial=0 credit=0 credit_spec pool final_batches shape entry i
     local -a order report_args=() forward_order=()
     local scope=${PEER_CREDIT_CLOCK_SCOPE:-focus}
     if [[ ${PEER_MATRIX_STUDY:-} == window-w2-natural ]]; then
@@ -18,8 +18,8 @@ run_large_matrix_natural_pair() {
             [[ $scope == focus || $scope == all ]] || { echo "PEER_CREDIT_CLOCK_SCOPE must be focus or all" >&2; return 2; }
             report_args=(--cq-credit)
             credit_spec=$("$PYTHON" -B "$workers/cq_credit_arms.py")
-            while read -r arm pool final_batches; do
-                forward_order+=("$arm:$final_batches")
+            while read -r arm pool final_batches shape; do
+                forward_order+=("$arm:$final_batches:$shape")
             done <<< "$credit_spec"
         else
             forward_order=(off w2 three both)
@@ -46,8 +46,7 @@ run_large_matrix_natural_pair() {
                 for entry in "${order[@]}"; do
                     arm=$entry
                     if (( credit )); then
-                        arm=${entry%:*}
-                        final_batches=${entry##*:}
+                        IFS=: read -r arm final_batches shape <<< "$entry"
                     fi
                     pair="$out/$arm/g$group/bs$batch/block$block"
                     cell="$pair/fused"
@@ -83,7 +82,7 @@ run_large_matrix_natural_pair() {
                     fi
                     echo "CASE_BEGIN G$group BS$batch block=$block arm=$arm physical_NPU=$peer_physical_npu" >&3
                     if (( credit )); then
-                        KVIP_CQ_FLOW_CLOCK=$needs_clock KVIP_LARGE_MATRIX_FINAL_BATCHES=$final_batches PEER_MATRIX_TAIL=fine_order PEER_MATRIX_PHASE_ARM="$arm" run_arm "$group" "$batch" "$trace" fused "$pair"
+                        KVIP_CQ_FLOW_CLOCK=$needs_clock KVIP_LARGE_MATRIX_FINAL_BATCHES=$final_batches KVIP_LARGE_MATRIX_FINAL_SHAPE=$shape PEER_MATRIX_TAIL=fine_order PEER_MATRIX_PHASE_ARM="$arm" run_arm "$group" "$batch" "$trace" fused "$pair"
                     elif (( factorial )); then
                         local three=0
                         if [[ $arm == three || $arm == both ]]; then three=1; fi

@@ -69,7 +69,7 @@ int main(){
 
 def test_credit_hook_precedes_union_mapping_and_unchanged_doorbell(tmp_path):
     fingerprints = []
-    for pool in (8192,12288,16384):
+    for pool in (8192, 10240, 12288, 14336, 16384):
         tree=tmp_path/str(pool)
         copied=stage_prefetch_credit(NATIVE,tree,pool)
         text=(tree/"csrc/operators/lightning_indexer_with_fetch/op_kernel/prefetch.h").read_text()
@@ -78,7 +78,7 @@ def test_credit_hook_precedes_union_mapping_and_unchanged_doorbell(tmp_path):
         assert "natural_w2" not in text and "W2_STEP_TICKS" not in text
         assert "CQ" not in text[hook:text.index("cfg.SetValue(40,0)",hook)]
         fingerprints.append((copied/"prefetch_credit.sha256").read_bytes())
-    assert len(set(fingerprints))==3
+    assert len(set(fingerprints)) == 5
 
 
 def test_accounting_rejects_unconfirmed_over_admission():

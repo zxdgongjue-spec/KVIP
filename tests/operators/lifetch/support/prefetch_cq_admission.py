@@ -4,7 +4,7 @@ import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-POOLS = (8192, 12288, 16384)
+POOLS = (8192, 10240, 12288, 14336, 16384)
 BATCHES = (20, 24, 28, 32)
 
 

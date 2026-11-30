@@ -6,7 +6,7 @@ from math import isfinite
 from pathlib import Path
 from statistics import mean, median
 
-from cq_credit_arms import credit_arms
+from cq_credit_arms import credit_arms, final_shape
 from large_matrix_tail_report import read_work
 from large_q4_combined_report import (
     archived_blocks, averages, checked_block, compatible_source, field, load_summary, local_control, portable_summary,
@@ -22,7 +22,7 @@ def check_credit_images(versions, specification):
     for axis, key in enumerate(("li_binary_sha256", "tail_binary_sha256")):
         images = {}
         for arm, params in specification.items():
-            variant = params[axis]
+            variant = params[0] if axis == 0 else (params[1], final_shape(arm))
             image = versions[arm][key]
             if images.setdefault(variant, image) != image:
                 raise ValueError(f"Changing the other treatment changed the {key} image")
@@ -131,11 +131,12 @@ def report(out, group, batch, *, credit=False):
                 if scorer is None:
                     scorer = data["measured_scorer"]
                 if (scorer != "current" or data["measured_scorer"] != scorer
+                        or data.get("terminal_final_shape", "original") != final_shape(arm)
                         or data["prefetch_pool_tokens"] != pool or limit != pool // batch
                         or ("prefetch_credit_evidence" in data) != granted):
                     raise ValueError(f"Unexpected prefetch admission treatment at {path}")
                 observed[arm].update(prefetch_row_credit_tokens=limit, prefetch_pool_tokens=pool,
-                                     terminal_long_row_batches=batches)
+                                     terminal_long_row_batches=batches, terminal_final_shape=final_shape(arm))
                 if granted:
                     observed[arm]["prefetch_credit_evidence"] = data["prefetch_credit_evidence"]
         if credit:
@@ -167,7 +168,7 @@ def report(out, group, batch, *, credit=False):
         if credit:
             pool, batches = spec[arm]
             row.update(prefetch_pool_tokens=pool, prefetch_row_credit_tokens=pool//batch,
-                       terminal_long_row_batches=batches)
+                       terminal_long_row_batches=batches, terminal_final_shape=final_shape(arm))
             if pool:
                 evidence = [b["prefetch_credit_evidence"] for b in obs]
                 for sample in evidence:
@@ -176,7 +177,7 @@ def report(out, group, batch, *, credit=False):
                 limited = [sum(x["rows_restricted_by_window"][i] for x in evidence) for i in range(4)]
                 held = [sum(x["withheld_tokens_at_this_window"][i] for x in evidence)/20 for i in range(4)]
                 peeks = [sum(x["CQ_reads_by_window"][i] for x in evidence)/20 for i in range(4)]
-                print(f"{tag} {arm} no_stagger credit_tokens_per_row={pool//batch} "
+                print(f"{tag} {arm} no_stagger tail_shape={final_shape(arm)} credit_tokens_per_row={pool//batch} "
                       f"restricted_row_calls_by_window={limited} withheld_tokens_per_call_by_window={held} "
                       f"CQ_reads_per_call_by_window={peeks}")
         if arm != "off":

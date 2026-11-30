@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from cq_credit_arms import credit_arms
+from cq_credit_arms import credit_arms, final_shape
 from credit_grid_rank import GROUPS, rank_grid
 
 REFERENCE = Path(__file__).with_name('support') / 'b24_npu3_ten_call_reference.json'
@@ -23,9 +23,10 @@ def fixture(root, values, scorer="current", missing=None, card=0, image="a", ful
         for arm, counts in values.items():
             v = counts[g] if isinstance(counts, dict) else counts
             for i in range(2):
-                blocks[i]["arms"][arm] = dict(profiled_graph=v[i], LI=40., tail=35., graph=9999)
+                blocks[i]["arms"][arm] = dict(profiled_graph=v[i], LI=40., tail=35., graph=9999,
+                                               terminal_final_shape=final_shape(arm))
             aggregate[arm] = dict(profiled_graph=sum(v)/2, prefetch_pool_tokens=rules[arm][0],
-                                  terminal_long_row_batches=rules[arm][1])
+                                  terminal_long_row_batches=rules[arm][1], terminal_final_shape=final_shape(arm))
             versions[arm] = dict(li_binary_sha256=image*64, tail_binary_sha256=arm.ljust(64, 'b'))
         row = dict(site="B20",card=card,group=g,batch=28,scorer=scorer,study="cq-credit-flow",mode="natural",
                    versions=versions, blocks=blocks,aggregate=aggregate,
@@ -134,3 +135,20 @@ def test_failed_confirmation_never_progresses_to_failing_search_rules(tmp_path):
     row = json.loads((tmp_path/"out/credit-grid-rank.json").read_text())["batches"][0]
     assert not selected and row["status"] == "CONFIRMATIONS_EXHAUSTED"
     assert row["next_confirmation"] is None and row["confirmed_winner"] is None
+
+
+def test_quarter_schedule_uses_own_receipt_and_is_distinguished_in_report(tmp_path, monkeypatch):
+    monkeypatch.setenv("PEER_EXPANDED_GRID", "1")
+    source = fixture(tmp_path/"source", {"quarter14336": (76, 78), "both14336": (85, 86)})
+    selected, best = run(tmp_path, {"current": source})
+    assert selected == [(28, "current", "quarter14336")]
+    winner = best["ranking"][0]
+    assert (winner["prefetch_pool_tokens"], winner["terminal_long_row_batches"],
+            winner["terminal_final_shape"]) == (14336, 3, "quarter")
+    assert "首批下发约四分之一" in (tmp_path/"output/credit-grid-rank.md").read_text()
+    path = source/"g7-bs28-cq-credit-flow.json"
+    data = json.loads(path.read_bytes())
+    data["blocks"][1]["arms"]["quarter14336"]["terminal_final_shape"] = "original"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="Incorrect final GET shape"):
+        run(tmp_path, {"current": source})

@@ -90,14 +90,16 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
         if factorial and not credit and os.environ.get("KVIP_LARGE_MATRIX_THREE_BATCH") != str(int(arm in ("three", "both"))):
             raise ValueError("Wrong heavy-row completion policy for the selected arm")
         if credit:
-            from cq_credit_arms import credit_arms
+            from cq_credit_arms import credit_arms, final_shape
             spec = credit_arms()
             cell = Path(directory).parent
             if (arm not in spec or cell.parents[3].name != arm
                     or any(getattr(s.large_window_launch, "natural_w2_step_ticks", 0) for s in states)):
                 raise ValueError("CQ flow requires a natural no-delay LI and the declared source arm")
             pool, final_batches = spec[arm]
-            if os.environ.get("KVIP_LARGE_MATRIX_FINAL_BATCHES") != str(final_batches):
+            shape = final_shape(arm)
+            if (os.environ.get("KVIP_LARGE_MATRIX_FINAL_BATCHES") != str(final_batches)
+                    or os.environ.get("KVIP_LARGE_MATRIX_FINAL_SHAPE", "original") != shape):
                 raise ValueError("Tail policy not set for this admission arm")
             proofs.update(natural_phase_arm=arm, natural_phase_step_ticks=0, prefetch_pool_tokens=0,
                           prefetch_row_credit_tokens=0)
@@ -201,6 +203,10 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
         if any(s.terminal_long_row_batches != batches for s in states):
             raise ValueError("The active tail kernel did not bind the requested heavy-row batch count")
         proofs["terminal_long_row_batches"] = batches
+        if credit:
+            if any(s.terminal_final_shape != shape for s in states):
+                raise ValueError("The active tail kernel did not bind the requested first-batch fraction")
+            proofs["terminal_final_shape"] = shape
         if credit and pool:
             from prefetch_cq_admission import read_prefetch_credit
             proofs["prefetch_credit_evidence"] = read_prefetch_credit(states, frozen.traffic)

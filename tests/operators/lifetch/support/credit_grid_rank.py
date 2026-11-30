@@ -5,7 +5,7 @@ from math import isclose, isfinite
 from pathlib import Path
 from statistics import mean
 
-from cq_credit_arms import credit_arms
+from cq_credit_arms import credit_arms, final_shape
 from large_q4_combined_report import GROUPS, portable_summary
 from reporting import atomic_json
 
@@ -20,6 +20,10 @@ def read_cell(root, site, card, group, batch, scorer):
     if not arms or len(data["blocks"]) != 2 or any(set(b["arms"]) != arms for b in data["blocks"]):
         raise ValueError(f"Incomplete reversed blocks at {path}")
     for arm in arms:
+        shape = final_shape(arm)
+        entries = [data["aggregate"][arm], *(b["arms"][arm] for b in data["blocks"])]
+        if any(row.get("terminal_final_shape", "original") != shape for row in entries):
+            raise ValueError(f"Incorrect final GET shape for {arm} at {path}")
         times = [b["arms"][arm]["profiled_graph"] for b in data["blocks"]]
         if (not all(isfinite(t) and t > 0 for t in times)
                 or not isclose(mean(times), data["aggregate"][arm]["profiled_graph"], rel_tol=1e-10)):
@@ -30,7 +34,7 @@ def read_cell(root, site, card, group, batch, scorer):
 def policy(data, arm):
     row = data["aggregate"][arm]
     image = data["versions"][arm]
-    return (row["prefetch_pool_tokens"], row["terminal_long_row_batches"],
+    return (row["prefetch_pool_tokens"], row["terminal_long_row_batches"], row.get("terminal_final_shape", "original"),
             image["li_binary_sha256"], image["tail_binary_sha256"])
 
 
@@ -65,7 +69,7 @@ def evaluate(cells, scorer, arm, references, same_card):
                          gap_to_15_us=[t-.85*r for t, r in zip(graph, ref)],
                          gap_to_20_us=[t-.80*r for t, r in zip(graph, ref)]))
     return dict(scorer=scorer, arm=arm, reference="same_card" if same_card else "historical_mean_only",
-                prefetch_pool_tokens=rule[0], terminal_long_row_batches=rule[1], kernel_sha256=rule[2:],
+                prefetch_pool_tokens=rule[0], terminal_long_row_batches=rule[1], terminal_final_shape=rule[2], kernel_sha256=rule[3:],
                 cells=rows, min_gain_pct=min(min(r["gain_pct"]) for r in rows),
                 mean_gain_pct=mean(r["mean_gain_pct"] for r in rows),
                 worst_gap_to_15_us=max(max(r["gap_to_15_us"]) for r in rows),
@@ -128,7 +132,8 @@ def rank_grid(search_root_for_scorer, confirm_roots, historical_path, site, card
                 raise ValueError(f"Incomplete five-trace arm matrix for {s} at BS{bs}")
             for arm in requested:
                 candidate = evaluate(groups, s, arm, references, local)
-                if (candidate["prefetch_pool_tokens"], candidate["terminal_long_row_batches"]) != all_rules[arm]:
+                if ((candidate["prefetch_pool_tokens"], candidate["terminal_long_row_batches"]) != all_rules[arm]
+                        or candidate["terminal_final_shape"] != final_shape(arm)):
                     raise ValueError(f"Wrong flow parameters for {arm} at BS{bs}")
                 candidates.append(candidate)
         ranked = sorted(candidates, key=lambda x: (-x["min_gain_pct"], -x["mean_gain_pct"], x["scorer"], x["arm"]))
@@ -193,7 +198,8 @@ def write_markdown(path, site, card, results):
     def describe(arm):
         pool, count = credit_arms(full=True)[arm]
         admission = f"全批预取额度 {pool:,} 个 token，按行均分" if pool else "保留原预取额度"
-        return f"{admission}，长行补取最多 {count} 批（`{arm}`）"
+        first = "，首批下发约四分之一的补取清单" if final_shape(arm) == "quarter" else ""
+        return f"{admission}，长行补取最多 {count} 批{first}（`{arm}`）"
 
     for batch in results:
         lines += [f"## BS{batch['batch']} · {batch['status']}", "",
