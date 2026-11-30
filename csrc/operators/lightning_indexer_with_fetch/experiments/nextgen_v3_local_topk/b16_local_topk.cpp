@@ -103,9 +103,8 @@ private:
 }
 #endif
 // a[0]=logical Score[B,Q,H], a[1]=QueueOffsets[33], a[2]=Task[N],
-// a[3]=control[4] (magic,version,H,N), a[4]=candidate scores[N,2,K],
-// a[5]=candidate original indices[N,2,K], a[6]=key lengths[B].
-// Candidate slots are logical task IDs, not physical core IDs.
+// a[3]=control[4], a[4]=candidate scores[N,2,K], a[5]=candidate indices[N,2,K],
+// a[6]=key lengths[B], a[7]=Visible[B,Q], a[8]=completion status[64][16].
 extern "C" __global__ __aicore__ void v9_b16_local_topk_kernel(GM_ADDR bindings) {
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
@@ -113,23 +112,49 @@ extern "C" __global__ __aicore__ void v9_b16_local_topk_kernel(GM_ADDR bindings)
         using namespace b16_local;
         using namespace AscendC;
         auto a=reinterpret_cast<__gm__ const uint64_t*>(bindings);
-        for(uint32_t i=0;i<8;++i) if(!a[i]) return;
+        for(uint32_t i=0;i<9;++i) if(!a[i]) return;
         const uint32_t lane=GetBlockIdx(),core=lane/2U,sub=lane%2U;
         if(core>=C) return;
+        auto completion=reinterpret_cast<__gm__ uint32_t*>(a[8]);
         auto ctrl=reinterpret_cast<__gm__ const uint32_t*>(a[3]);
         const uint32_t h=ctrl[2],count=ctrl[3];
-        if(ctrl[0]!=MAGIC||ctrl[1]!=2|| (h<8192U||h>524288U||h%256U!=0)||count==0||count>256) return;
+        if(ctrl[0]!=MAGIC||ctrl[1]!=2||(h<8192U||h>524288U||h%256U!=0)||
+           count==0||count>256) {
+            nextgen::PublishStageStatus(completion,lane,
+                nextgen::kStageErrorBase+10,0,0,10);
+            return;
+        }
         auto off=reinterpret_cast<__gm__ const uint32_t*>(a[1]);
         auto tasks=reinterpret_cast<__gm__ const Task*>(a[2]);
         auto klen=reinterpret_cast<__gm__ const uint32_t*>(a[6]);
         auto visible=reinterpret_cast<__gm__ const uint32_t*>(a[7]);
         const uint32_t first=off[core],last=off[core+1];
-        if(off[0]!=0||off[C]!=count||first>last||last>count||first==last) return;
+        if(off[0]!=0||off[C]!=count||first>last||last>count) {
+            nextgen::PublishStageStatus(completion,lane,
+                nextgen::kStageErrorBase+11,0,0,11);
+            return;
+        }
+        if(first==last) {
+            nextgen::PublishStageStatus(completion,lane,nextgen::kStageEmpty,0,0,0);
+            return;
+        }
+        uint32_t tiles=0;
         for(uint32_t i=first;i<last;++i) {
             uint32_t b=tasks[i].batch,g=tasks[i].group,lo=tasks[i].begin,hi=tasks[i].end;
-            if(b>=B||g>=2||lo>=hi||hi>h/TILE||hi*TILE>klen[b]) return;
+            if(b>=B||g>=2||lo>=hi||hi>h/TILE||
+               klen[b]<K||klen[b]>h||klen[b]%TILE||hi*TILE>klen[b]) {
+                nextgen::PublishStageStatus(completion,lane,
+                    nextgen::kStageErrorBase+12,i-first,tiles,12);
+                return;
+            }
             uint32_t v=visible[b*Q+2*g+sub];
-            if(v>klen[b]||(v!=0&&v<K)) return;
+            if(v>klen[b]||(v!=0&&v<K)) {
+                nextgen::PublishStageStatus(completion,lane,
+                    nextgen::kStageErrorBase+13,i-first,tiles,13);
+                return;
+            }
+            const uint32_t end=hi*TILE<v?hi*TILE:v;
+            if(end>lo*TILE) tiles+=(end+TILE-1)/TILE-lo;
         }
         TPipe pipe;
         Local op;
@@ -148,6 +173,8 @@ extern "C" __global__ __aicore__ void v9_b16_local_topk_kernel(GM_ADDR bindings)
             op.Run(score,outScore,outIdx,lo*TILE,end);
         }
         pipe.Destroy();
+        nextgen::PublishStageStatus(completion,lane,
+            tiles?nextgen::kStageComplete:nextgen::kStageEmpty,last-first,tiles,0);
     }
 #endif
 }
