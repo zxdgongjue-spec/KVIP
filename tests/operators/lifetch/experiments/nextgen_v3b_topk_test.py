@@ -96,7 +96,7 @@ def row_table(flat,ks):
     assert sorted(ri)==list(range(2*len(flat)))
     return ro,ri
 
-def stage_device_plan(api,torch,dev,stream,label,plan,h,ks,vis):
+def stage_device_plan(api,torch,dev,stream,label,plan,h,ks,vis,async_chain=False):
     """Pack the selected MTP plan once, H2D it, and return the device image."""
     assert api is not None, "DevicePlan staging requires the unified C2 bridge"
     pack=api.kvip_nextgen_pack_device_plan
@@ -155,16 +155,24 @@ def stage_device_plan(api,torch,dev,stream,label,plan,h,ks,vis):
     rc=stage(ct.c_void_p(host.data_ptr()),ct.c_void_p(device_plan.data_ptr()),
              6688,ct.c_void_p(stream.npu_stream))
     assert rc==0,("kvip_nextgen_stage_device_plan",label,rc)
-    stream.synchronize()
-    h2d_submit_sync_once_us=(time.perf_counter_ns()-h2d_start)/1000
-    copied=device_plan.cpu().numpy().tobytes()
-    assert copied==raw,(label,"H2D DevicePlan image mismatch")
+    h2d_elapsed_us=(time.perf_counter_ns()-h2d_start)/1000
     digest=hashlib.sha256(raw).hexdigest()
-    print("V3B_DEVICE_PLAN_H2D_PASS",label,json.dumps({
-        "tasks":n,"bytes":6688,"pack_once_us":pack_once_us,
-        "h2d_submit_sync_once_us":h2d_submit_sync_once_us,"sha256":digest
-    }),flush=True)
-    return device_plan,host,digest,pack_once_us,h2d_submit_sync_once_us
+    if async_chain:
+        # Do not synchronize here. The caller must enqueue reset + all three
+        # kernels on this same stream, then synchronize once and verify.
+        print("V3B_DEVICE_PLAN_H2D_ENQUEUED",label,json.dumps({
+            "tasks":n,"bytes":6688,"pack_once_us":pack_once_us,
+            "h2d_submit_us":h2d_elapsed_us,"sha256":digest
+        }),flush=True)
+    else:
+        stream.synchronize()
+        copied=device_plan.cpu().numpy().tobytes()
+        assert copied==raw,(label,"H2D DevicePlan image mismatch")
+        print("V3B_DEVICE_PLAN_H2D_PASS",label,json.dumps({
+            "tasks":n,"bytes":6688,"pack_once_us":pack_once_us,
+            "h2d_submit_sync_once_us":h2d_elapsed_us,"sha256":digest
+        }),flush=True)
+    return device_plan,host,raw,digest,pack_once_us,h2d_elapsed_us
 
 def host_oracle():
     # Short, empty, tie, adversarial forbidden suffix, nonaligned boundary.
@@ -303,12 +311,13 @@ def device_run(a,h,ks,aq,vis,plans):
             cs,ci,final=buffer(n*2*K*2),buffer(n*2*K*4),buffer(B*Q*K*4)
             ro,ri=row_table(flat,ks)
 
-            plan_dev=None;host_plan=None;plan_sha256=None;ctrl=None
-            plan_pack_once_us=None;plan_h2d_submit_sync_once_us=None
+            plan_dev=None;host_plan=None;plan_raw=None;plan_sha256=None;ctrl=None
+            plan_pack_once_us=None;plan_h2d_elapsed_us=None
             if a.device_plan:
-                (plan_dev,host_plan,plan_sha256,plan_pack_once_us,
-                 plan_h2d_submit_sync_once_us)=stage_device_plan(
-                    api,torch,dev,stream,label,plan,h,ks,vis)
+                (plan_dev,host_plan,plan_raw,plan_sha256,plan_pack_once_us,
+                 plan_h2d_elapsed_us)=stage_device_plan(
+                    api,torch,dev,stream,label,plan,h,ks,vis,
+                    async_chain=a.async_chain)
                 base=plan_dev.data_ptr()
                 offsets_ptr=base+96
                 tasks_ptr=base+256
@@ -359,20 +368,46 @@ def device_run(a,h,ks,aq,vis,plans):
                 final.data_ptr()+GUARD,visible.data_ptr(),global_completion.data_ptr()
             ],dtype=torch.uint64,device=dev)
             st=dict(out=out,status=status,ctrl=ctrl,plan_dev=plan_dev,
-                    plan_sha256=plan_sha256,plan_pack_once_us=plan_pack_once_us,
-                    plan_h2d_submit_sync_once_us=plan_h2d_submit_sync_once_us,
+                    plan_raw=plan_raw,plan_sha256=plan_sha256,
+                    plan_pack_once_us=plan_pack_once_us,
+                    plan_h2d_elapsed_us=plan_h2d_elapsed_us,
                     cs=cs,ci=ci,final=final,flat=flat,
                     completion=(score_completion,local_completion,global_completion),
                     binds=(binding,lb,gb),keep=keep)
             states[label]=st
-            reset(st);stream.synchronize()
+            reset(st)
             print("V3B_SCORE_BEGIN",a.case,label,flush=True)
-            launch(st,stream,(0,));stream.synchronize();verify(st,True,label);verify_completion(st,0)
-            print("V3B_SCORE_PASS",a.case,label,flush=True)
-            launch(st,stream,(1,));stream.synchronize();verify_completion(st,1)
-            if label=="count":verify_topk(st,label,False)
-            launch(st,stream,(2,));stream.synchronize();verify_completion(st,2);verify_topk(st,label)
-            print("V3B_EAGER_TOPK_PASS",a.case,label,flush=True)
+            if a.async_chain:
+                # H2D was enqueued by stage_device_plan() on this same stream.
+                # reset(), Score, Local and Global are now queued behind it.
+                # The pinned host_plan remains in st["keep"] until final sync.
+                launch(st,stream,(0,1,2))
+                stream.synchronize()
+                verify(st,True,label)
+                verify_completions(st,(0,1,2))
+                verify_topk(st,label)
+                copied=plan_dev.cpu().numpy().tobytes()
+                assert copied==plan_raw,(label,"H2D DevicePlan image mismatch after same-stream chain")
+                print("V3B_DEVICE_PLAN_H2D_PASS",label,json.dumps({
+                    "tasks":n,"bytes":6688,"pack_once_us":plan_pack_once_us,
+                    "h2d_submit_us":plan_h2d_elapsed_us,
+                    "verified_after_score_local_global":True,
+                    "sha256":plan_sha256
+                }),flush=True)
+                print("V3B_SCORE_PASS",a.case,label,flush=True)
+                print("V3B_EAGER_TOPK_PASS",a.case,label,flush=True)
+                print("V3B_ASYNC_CHAIN_PASS",label,json.dumps({
+                    "same_stream":True,"host_sync_count_between_h2d_and_global":0,
+                    "final_sync_count":1,"tasks":n
+                }),flush=True)
+            else:
+                stream.synchronize()
+                launch(st,stream,(0,));stream.synchronize();verify(st,True,label);verify_completion(st,0)
+                print("V3B_SCORE_PASS",a.case,label,flush=True)
+                launch(st,stream,(1,));stream.synchronize();verify_completion(st,1)
+                if label=="count":verify_topk(st,label,False)
+                launch(st,stream,(2,));stream.synchronize();verify_completion(st,2);verify_topk(st,label)
+                print("V3B_EAGER_TOPK_PASS",a.case,label,flush=True)
             if a.device_plan:
                 plan_dev[16:20].zero_()
             else:
@@ -423,7 +458,11 @@ def device_run(a,h,ks,aq,vis,plans):
         if a.device_plan:
             result["policies"][label]["device_plan_sha256"]=states[label]["plan_sha256"]
             result["policies"][label]["device_plan_pack_once_us"]=states[label]["plan_pack_once_us"]
-            result["policies"][label]["device_plan_h2d_submit_sync_once_us"]=states[label]["plan_h2d_submit_sync_once_us"]
+            if a.async_chain:
+                result["policies"][label]["device_plan_h2d_submit_us"]=states[label]["plan_h2d_elapsed_us"]
+                result["policies"][label]["same_stream_async_chain_pass"]=True
+            else:
+                result["policies"][label]["device_plan_h2d_submit_sync_once_us"]=states[label]["plan_h2d_elapsed_us"]
     for (label,scope),v in samples.items():
         assert len(v)==50 and np.isfinite(v).all() and min(v)>0
         result["policies"][label]["timing"][scope]=dict(raw_us=v,p50_us=float(np.median(v)),p95_us=float(np.percentile(v,95)),p99_us=float(np.percentile(v,99)))
@@ -444,7 +483,10 @@ def main():
     p.add_argument("--matrix-out",type=Path)
     p.add_argument("--device-plan",action="store_true",
                    help="Pack and H2D DevicePlan, then bind Score/Local/Global directly to it")
+    p.add_argument("--async-chain",action="store_true",
+                   help="Enqueue H2D and Score/Local/Global on one stream; synchronize once after Global")
     a=p.parse_args();assert __debug__
+    assert not a.async_chain or a.device_plan,"--async-chain requires --device-plan"
     if a.mode=="host":
         for name in CASES:geometry(name,a.planner)
         host_oracle()
