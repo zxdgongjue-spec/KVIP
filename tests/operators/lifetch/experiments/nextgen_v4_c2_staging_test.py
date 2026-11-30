@@ -45,7 +45,7 @@ def main():
     key_lengths = [tiers[b % len(tiers)] for b in range(B)]
     visible = []
     for k in key_lengths:
-        visible.extend((k - 384, k - 256, k - 128, k))
+        visible.extend((k - 3, k - 2, k - 1, k))
     assert len(visible) == B * Q
 
     U32P = ct.POINTER(ct.c_uint32)
