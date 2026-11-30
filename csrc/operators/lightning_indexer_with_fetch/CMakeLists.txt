@@ -137,6 +137,8 @@ if(KVIP_ENABLE_NEXTGEN_DYNAMIC)
   target_compile_options(nextgen_host_planner PRIVATE
     -O3 -ffp-contract=off -Wall -Wextra -Werror)
 
+  target_include_directories(v9_bridge PRIVATE
+    ${ASCEND_CANN_PACKAGE_PATH}/include)
   target_sources(v9_bridge PRIVATE
     $<TARGET_OBJECTS:nextgen_host_planner>
     op_host/nextgen_launch.cpp)
