@@ -41,7 +41,14 @@ def stage_natural_w2(source, tree, step_ticks, *, selective=False):
         if wait.count(before) != 1:
             raise ValueError("Missing original W2 guard")
         wait = wait.replace(before, "rt_batch >= 24 && epoch == 1 && input.GetValue(64) >= 128")
-    text = text.replace(doorbell, wait.replace("W2_STEP_TICKS", str(step_ticks)) + doorbell)
+        # Keep the diagnostic Post timestamp next to the real doorbell, after the intentional delay.
+        anchor = "            if(captureIo && !firstDoorbell)firstDoorbell=GetSystemCycle();\n#if V9_SIMULATION"
+        if text.count(anchor) != 1:
+            raise ValueError("Expected one prefetch doorbell timing point")
+        wait = "#if !V9_SIMULATION\n" + wait + "#endif\n"
+    else:
+        anchor = doorbell
+    text = text.replace(anchor, wait.replace("W2_STEP_TICKS", str(step_ticks)) + anchor)
     header.write_text(text)
     # build() keys private headers through a file in the compiled source directory.
     (copied / "natural_w2_post.sha256").write_bytes(hashlib.sha256(text.encode()).digest())

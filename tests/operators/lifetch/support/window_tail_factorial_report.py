@@ -32,12 +32,17 @@ def report(out, group, batch):
     common = None
     blocks = []
     kernels = {}
+    diagnostics = {}
     for block in BLOCKS:
         observed, versions, work = {}, {}, {}
         for arm in ARMS:
             path = out / arm / f"g{group}/bs{batch}/block{block}/fused/packed_result.json"
             times, versions[arm], common = checked_block(out, group, batch, block, common, pub, results_root=out/arm)
             data = json.loads(path.read_bytes())
+            if "flow_bandwidth_diagnostic" in data:
+                if block != 1 or arm not in ("off", "both"):
+                    raise ValueError(f"Unexpected diagnostic arm at {path}")
+                diagnostics[arm] = data["flow_bandwidth_diagnostic"]
             events = data["unprofiled_graph_us"]
             enabled = arm in ("w2", "both") and batch != 20
             if (data["natural_phase_arm"] != arm or (data["natural_phase_step_ticks"] > 0) != enabled
@@ -90,6 +95,19 @@ def report(out, group, batch):
                   + f" LI_saved_us={results['off']['LI']-row['LI']:+.2f} tail_saved_us={results['off']['tail']-row['tail']:+.2f} "
                   + "equal_natural_calls_W/tail/Q/counts_of_20=" + "/".join(str(v) for v in matches.values()))
         results[arm] = row
+        if arm in diagnostics:
+            diag = diagnostics[arm]
+            def display(value):
+                return "N/A" if value is None else f"{value:.2f}"
+            print(f"{tag} {arm} separate_clock same_timed_row_counts={diag['same_timed_row_counts_of_10']}/10")
+            for key in ("prefetch", "final"):
+                span = diag[key]
+                print(f"{tag} {arm} {key} payload_GBps={display(span['payload_GBps'])} "
+                      f"first_Post_to_last_observed_CQ_mean_us={display(span['post_to_cq_mean_us'])} "
+                      f"covered_tokens={span['covered_tokens']}/{span['total_tokens']}")
+            for key in ("index_span_us","earliest_private_CQ_minus_index_end_us","latest_private_CQ_minus_index_end_us"):
+                values = diag[key]
+                print(f"{tag} {arm} last_team {key}={display(values['mean'])} calls={values['calls']}/10")
     roots = sorted((p for p in out.parent.iterdir() if p.is_dir() and compatible_source(out, p)),
                    key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
     serial = local_control(out, [p.name for p in roots], pub, "serial", common)
@@ -104,7 +122,7 @@ def report(out, group, batch):
     target = out / f"g{group}-bs{batch}-flow-factorial.json"
     atomic_json(target, dict(site=field(out,"site"), card=int(field(out,"physical_npu")),
                              group=group, batch=batch, mode="natural", versions=kernels, blocks=blocks,
-                             aggregate=results, same_card_archived_serial=serial))
+                             aggregate=results, clock_diagnostics=diagnostics, same_card_archived_serial=serial))
     print(f"RETURN_FILE={target} bytes={target.stat().st_size}")
 
 

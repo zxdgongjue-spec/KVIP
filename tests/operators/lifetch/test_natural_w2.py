@@ -22,7 +22,11 @@ def test_only_selected_doorbells_wait(tmp_path, selective):
     copied = stage_natural_w2(NATIVE, tmp_path, 1998, selective=selective)
     after = (tmp_path / HEADER).read_text()
     begin = after.index("            // The caller has already skipped empty rows")
-    end = after.index(BELL, begin)
+    if selective:
+        begin -= len("#if !V9_SIMULATION\n")
+        end = after.index("            if(captureIo && !firstDoorbell)", begin)
+    else:
+        end = after.index(BELL, begin)
     assert after[:begin] + after[end:] == before
     assert "if(!input.GetValue(64))continue;" in before[before.rindex("for(uint32_t b=", 0, begin):begin]
     assert (copied / "natural_w2_post.sha256").read_bytes() == hashlib.sha256(after.encode()).digest()
@@ -32,7 +36,7 @@ def test_only_selected_doorbells_wait(tmp_path, selective):
     if not cxx:
         pytest.skip("C++ compiler required for the device fragment")
     fragment = tmp_path / "actual.inc"
-    fragment.write_text(after[begin:end + len(BELL)])
+    fragment.write_text(after[begin:end] + BELL)
     source = tmp_path / "test.cpp"
     source.write_text("""
 #include <cstdint>
