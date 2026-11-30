@@ -184,3 +184,13 @@ GitHub Compare：
 6. 最后才连接 Score → Local → Global → Finalize → Resolve 的完整 eager 路径。
 
 在上述验证通过前，不允许将 512K 标注为生产可用。
+
+
+## 9. 后续测试审查修正（追加记录）
+
+- 最新代码 Commit：`a4ec5f94fbb46b451c981d0e073abd4151833cc6`
+- 修正文件：`tests/operators/lifetch/experiments/nextgen_v4_b4_device_plan.cpp`
+- 修正原因：当 H_cap 大于所有请求 K_b 时，`H_cap - 256` 仍可能大于最大 K_b，是合法容量，不能无条件把它当作非法 H_cap。
+- 当前测试仅在 `max(K_b) > H_cap - 256` 时执行“缩小 H_cap 后应拒绝”的负向用例；其他 H_cap > max(K_b) 场景保留为合法测试。
+- 该修正只改变测试判定，不改变 DevicePlan、RuntimeShape 或设备端 ABI。
+- 此修正尚未在目标机执行；CPU 回归仍为待验证状态。
