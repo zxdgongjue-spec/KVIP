@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# C2.2 NPU gate: DevicePlan H2D plus Score/Local/Global status publication.
-# Requires a freshly built opt-in C2.2 libv9_bridge.so.
+# C2.2.1 NPU gate: staged DevicePlan directly drives Score/Local/Global.
+# Reuses a verified C2.2 opt-in libv9_bridge.so; this branch changes tests only.
 set -Eeuo pipefail
 umask 077
 [[ $# == 5 ]] || {
