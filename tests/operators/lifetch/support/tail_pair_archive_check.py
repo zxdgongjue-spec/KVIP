@@ -110,8 +110,12 @@ def report(root, export=False):
     print(f"ARCHIVE={root} site={site} physical_NPU={card} unit=us")
     for bs in (20, 32):
         paired = json.loads((root / f"g7-bs{bs}-tail-pair.json").read_bytes())
-        require(len(paired["blocks"]) == 2 and (paired["site"], paired["physical_npu"]) == (site, card),
-                f"Incomplete or foreign tail-pair summary for BS{bs}")
+        require(isinstance(paired.get("blocks"), list) and len(paired["blocks"]) == 2,
+                f"Expected two completed blocks in {root}/g7-bs{bs}-tail-pair.json")
+        # The summary writer copies physical_npu.txt as text. Per-arm identities store an integer.
+        stored_card, stored_site = paired.get("physical_npu"), paired.get("site")
+        require(stored_site == site and str(stored_card) == str(card),
+                f"G7 BS{bs} summary identifies {stored_site!r} NPU {stored_card!r}, expected {site} NPU {card}")
         data = {arm: [] for arm in ARMS}
         details = []
         expected = None
