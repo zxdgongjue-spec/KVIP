@@ -121,8 +121,12 @@ void verify_device_plan(const MtpPacked& p,const Lengths& ks,const Visibility& v
     reject(bad_visible,h,ks,too_visible,-3);
     auto bv=v;bv[0]^=1;reject(p,h,ks,bv,-3);
     reject(p,h+1,ks,v,-1);
-    if(h>=8192)reject(p,h-256,ks,v,-1);
-    std::printf("DEVICE_PLAN_PACK_PASS N=%u H=%u bytes=%zu malformed=13\n",p.n,h,sizeof(image));
+    uint32_t malformed=12;
+    if(h>=8192 && *std::max_element(ks.begin(),ks.end())>h-256){
+        reject(p,h-256,ks,v,-1);
+        ++malformed;
+    }
+    std::printf("DEVICE_PLAN_PACK_PASS N=%u H=%u bytes=%zu malformed=%u\n",p.n,h,sizeof(image),malformed);
 }
 
 void run(const char* name,const Lengths& logical,const Queries& qs,bool supported,uint32_t forced_h=0){
