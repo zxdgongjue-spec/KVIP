@@ -277,9 +277,9 @@ Planner 标签来自 `planner_core.hpp`：`Count=0`、`Split2=1`、`Split4=2`、
 
 - Smoke：PASS。
 - V07：PASS；44-Task Adaptive Plan 已实际驱动三阶段 Kernel，Exact Local/Final Order 通过。
-- C2.2.1 仍未全部完成：V09、V10 待执行。
-- 下一步按顺序完成 V09、V10，保持每个场景独立输出目录、NPU 资源门控、Commit/Library/Input SHA256 和 Evidence SHA256。
-- 四场景完成后，增加专门的异步链路测试：Host pinned buffer 生命周期、H2D 后不立即 Host synchronize、同一 Stream 上依序 launch Score/Local/Global、最终一次同步并检查 Completion/Guard/Exact TopK。
+- C2.2.1 Smoke、V07～V10 五组 NPU 验证均已 PASS；剩余工作是异步 H2D 同流链路与完整端到端成本验证。
+- V09、V10 已完成，所有场景均保留独立输出目录、NPU 资源门控、Commit/Library/Input SHA256 和 Evidence SHA256。
+- 下一阶段增加专门的异步链路测试：Host pinned buffer 生命周期、H2D 后不立即 Host synchronize、同一 Stream 上依序 launch Score/Local/Global、最终一次同步并检查 Completion/Guard/Exact TopK。
 - 随后再测 Planner+Pack+H2D+三阶段 Kernel 的端到端成本；当前 Graph Replay P50 不含 Host 侧成本。
 - C2.3 Persistent Workspace / Context allocation 仍应等待上述验证完成，不提前接入生产 Forward。
 
@@ -341,7 +341,7 @@ DevicePlan / H2D 证据：
 
 ### 9.8 阶段状态更新
 
-截至本次 V09 结果：
+截至本次 V10 结果：
 
 | 验证项 | 状态 |
 |---|---|
@@ -349,11 +349,11 @@ DevicePlan / H2D 证据：
 | C2.2.1 V07 | PASS |
 | C2.2.1 V08 | PASS |
 | C2.2.1 V09 | PASS |
-| C2.2.1 V10 | 待执行 |
+| C2.2.1 V10 | PASS |
 | H2D 不立即 Host synchronize 的同流异步链 | 待验证 |
 | Planner + Pack + H2D + Kernel 完整端到端成本 | 待测量 |
 
-V08 是第二个通过 DevicePlan 直连 Kernel 的变长场景，并证明 Planner 在该输入下能够从 Count 切换到 Split8，产生 46 Tasks，且三阶段 Exact TopK 检查通过。V09 又验证了 8 长 + 8 短序列结构下的 Fill 配对填充候选，产生 48 Tasks 并通过三阶段 Exact TopK。两者仍不构成完整生产 Forward 或端到端收益验收。
+V08 证明 Planner 在该输入下从 Count 切换到 Split8，产生 46 Tasks；V09 验证 8 长 + 8 短序列下的 Fill 配对填充，产生 48 Tasks；V10 验证长短序列与有效 Query/可见长度差异并存时，Planner 选择 Split4，产生 44 Tasks。三者均通过三阶段 Exact TopK。以上仍不构成完整生产 Forward 或端到端收益验收。
 
 
 ### 9.9 V09
@@ -455,4 +455,142 @@ Three-stage 加速比约 **1.52x**，绝对节省约 305.785 μs。V09 的收益
 | H2D 不立即 Host synchronize 的同流异步链 | 待验证 |
 | Planner + Pack + H2D + Kernel 完整端到端成本 | 待测量 |
 
-下一步完成 V10，再统一审视 V07～V10 的 Planner 选择、任务数、最大 Tile 负载、Kernel 收益和 Host 成本。随后实现独立的同流异步链验证，不能把当前“Async API + 立即 Synchronize”的测试误认为已经验证了异步流水。
+V10 已通过。下一步统一审视 V07～V10 的 Planner 选择、任务数、最大 Tile 负载、Kernel 收益和 Host 成本；随后实现独立的同流异步链验证。当前测试虽然调用 Async H2D API，但立即执行 Stream Synchronize，因此不能认定已经验证了异步流水。
+
+
+### 9.11 V10
+
+证据目录：`/tmp/nextgen-c221-v10-npu7-20261130`。
+
+目标环境：Ascend950DT_9582 / CANN 9.2.1 / 物理 NPU 7。Runner Commit：`c5b6cd1a8df57db63c29ce6f6838a29f24243d66`。
+
+V10 测试形状来自 `nextgen_v3b_topk_test.py`：
+
+- B=16，H=512K。
+- Key Length：前 2 个请求 512K，后 14 个请求 64K。
+- `actual_q=[3,4,4,4]	imes4)，总计 60 个有效 Query。
+- 可见长度 gap：`[0,128,129,255]	imes4`；每个请求的有效 Query 使用连续 causal visible ends，剩余 Query lane 为 padding。
+- 与 V07 的 Key Length 分布相同，但 V10 额外引入有效 Query 数量变化和非零 visible gap。
+
+验收标记：
+
+- 独立 DevicePlan staging：61 Tasks / 6688 Bytes，`C2_2_DEVICE_PLAN_H2D_PASS`。
+- Count 与 Adaptive 均通过 DevicePlan H2D 和固定偏移 Binding。
+- Count / Adaptive 均通过 Score、Eager TopK、Graph Replay。
+- `V3B_CASE_PASS v10`：Count Direct、Count Merge、Adaptive Merge 的 Local Order / Final Order 全部精确。
+- `C2_2_1_DEVICEPLAN_KERNEL_PASS`、`C2_2_STATUS_NPU_PASS` 和 Evidence SHA256 全部通过。
+
+#### Planner 选择与任务构成
+
+Planner 枚举：`Count=0, Split2=1, Split4=2, Split8=3, Fill=4, Equal=5, General=6`。V10 的 `selected_label=2`，因此实际选择 **Split4**，不是 General/Effective。
+
+Key Length 转换为 128-Token Tile：
+
+- 长请求：512K / 128 = 4096 Tiles，共 2 个请求。
+- 短请求：64K / 128 = 512 Tiles，共 14 个请求。
+- 原始计划为每个请求两个 Query Group，共 32 个任务。
+- Split4 将 2 个长请求的 4 个 Query Group 各切为 4 片：16 个长任务。
+- 14 个短请求仍各保留两个 Query Group：28 个短任务。
+- 总计 16 + 28 = 44 Tasks；每个长任务为 1024 Tiles，Planner 报告 Max clipped tiles=1024。
+
+这里需要区分两个输入作用：切片的基础边界由 Key Length 决定；Planner 的 Geometry / Feature / Cost 还会读取 64 个 visible ends，识别有效 Query 数量、可见长度和裁剪后的工作量。因此 V10 验证了该 Split4 计划在 60 个有效 Query 与非零 visible gap 下仍正确执行，但不能据此声称 Split4 的分片拓扑是由 `actual_q` 单独驱动的。
+
+#### Planner 与 DevicePlan 数据
+
+| 指标 | Count | Adaptive |
+|---|---:|---:|
+| Tasks | 32 | 44 |
+| selected_label | 0（Count） | 2（Split4） |
+| selected_mode | 0 | 0 |
+| gate | 0 | 0 |
+| Planner model | 837.6257 | 341.1582 |
+| Planner oracle 单次调用（μs） | 69.43 | 193.53 |
+| Max clipped tiles | 4096 | 1024 |
+| DevicePlan Pack（μs） | 32.41 | 179.57 |
+| H2D submit + stream synchronize（μs） | 141.87 | 44.19 |
+
+Adaptive Planner model 比 Count 低约 59.27%。`planner_one_call_us` 是独立 Oracle 调用时间；`pack_once_us` 已包含一次 `mtp_plan` + Pack，不能将两者相加。
+
+DevicePlan SHA256：
+
+| 策略 | Tasks | SHA256 |
+|---|---:|---|
+| Count | 32 | `025bf23fc7a841234d55b34d0f869aed4abcd3d8a41c9a9a792926a3da9c17be` |
+| Adaptive | 44 | `d3cb3442017f41b3cc02c10ec955958728db39bdef6cd650e4d6353c115af8cb` |
+
+这两个 SHA256 与 V07 相同，说明在当前输入下，虽然有效 Query 和 visible gap 改变，最终 DevicePlan 的任务/队列描述仍与 V07 一致；这不是错误，因为 visible ends 不直接存放在 DevicePlan 中，而是通过独立 Kernel Binding 提供。
+
+#### Kernel Graph Replay P50
+
+| 指标 | Count | Adaptive | 降幅 |
+|---|---:|---:|---:|
+| Score | 738.062 | 208.755 | 71.72% |
+| Three-stage | 886.459 | 263.665 | 70.26% |
+| Direct | 874.801 | — | — |
+
+Three-stage 加速比约 **3.36x**，绝对节省约 622.793 μs。该结果是 Graph Replay Kernel P50，不包含 Host Planner、Pack、H2D 和同步成本。
+
+#### Host 成本初步观察
+
+Pack + H2D submit/synchronize 的单次观测值：
+
+- Count：32.41 + 141.87 = 174.28 μs。
+- Adaptive：179.57 + 44.19 = 223.76 μs。
+- Adaptive 观测增量：49.48 μs。
+
+这些是单次 Host 测量，不是稳定分位数；H2D 计时包含立即 Stream Synchronize。不能把它们与 Graph Replay P50 直接拼接成生产端到端净收益。
+
+#### V07 与 V10 的对照意义
+
+V07 与 V10 的 Key Length 完全相同，均为 2×512K + 14×64K；二者均选择 Split4、44 Tasks，且 DevicePlan SHA256 相同。V07 为 64 个有效 Query、无 gap；V10 为 60 个有效 Query，并引入可见长度 gap。
+
+| 指标 | V07 | V10 |
+|---|---:|---:|
+| Count Three-stage P50（μs） | 882.639 | 886.459 |
+| Adaptive Three-stage P50（μs） | 260.438 | 263.665 |
+| Adaptive 降幅 | 70.49% | 70.26% |
+| Adaptive Tasks | 44 | 44 |
+| Adaptive 策略 | Split4 | Split4 |
+
+两组结果的 Adaptive P50 相差约 1.24%，Count P50 相差约 0.43%。当前单次场景数据表明，在该 Key Length 形状下，减少有效 Query 并引入 visible gap 没有改变 Planner 选择或造成明显 Kernel 性能变化；要判断其统计显著性仍需重复配对采样。
+
+### 9.12 C2.2.1 阶段总验收与边界
+
+#### 五组验证矩阵
+
+| 场景 | Adaptive 策略 | Tasks | Count P50（μs） | Adaptive P50（μs） | 降幅 |
+|---|---|---:|---:|---:|---:|
+| Smoke | Count / Gate | 32 | 55.703 | 55.644 | 0.11% |
+| V07 | Split4 | 44 | 882.639 | 260.438 | 70.49% |
+| V08 | Split8 | 46 | 880.539 | 156.259 | 82.25% |
+| V09 | Fill | 48 | 892.881 | 587.096 | 34.25% |
+| V10 | Split4 | 44 | 886.459 | 263.665 | 70.26% |
+
+说明：Smoke 的 Adaptive 因收益 Gate 选择 Count 等价计划，不能把它解读为动态切分收益场景。表内均为 Graph Replay Three-stage P50；不含 Host 侧成本。
+
+#### 已经证明的内容
+
+1. DevicePlan 固定 ABI（6688 Bytes）及其字段偏移已经通过 Host Pack、H2D 字节比对和 Kernel Binding 验证。
+2. Count 与 Adaptive DevicePlan 均能驱动真实 Score / Local TopK / Global TopK Kernel。
+3. Smoke、V07、V08、V09、V10 的 Eager 与 Graph Replay 正确性检查通过；Exact Local/Final TopK、Completion 和 Guard 检查通过。
+4. Planner 在不同输入下实际选择 Count/Gate、Split4、Split8、Fill 等不同候选；V07～V10 均获得正向 Kernel Graph Replay 收益。
+
+#### 尚未证明、不得提前宣称的内容
+
+1. **同流异步流水尚未验收。** 当前 `aclrtMemcpyAsync` 后立即 `stream.synchronize()`，然后才启动 Score/Local/Global。它证明了异步 API 的 H2D 数据正确性，不证明 H2D → Score → Local → Global 无中间 Host 同步的连续执行。
+2. **端到端净收益尚未验收。** 当前 Graph Replay P50 排除了 Planner/Pack/H2D/同步；Host 侧数据是单次样本。
+3. **生产 Forward 尚未接入。** 当前是隔离的 C2 DevicePlan/Kernel 验证路径，不等于已完成生产 LI Forward、Fetch、Finalize/Resolve 的完整替换。
+4. **生产级稳定性尚未验收。** 仍需多轮配对采样、重复执行、并发/资源压力及异常路径测试。
+
+#### 下一阶段：C2.2.2 Same-Stream Async Chain
+
+建议先保持 Kernel、DevicePlan ABI 和生产 Forward 不变，增加独立测试路径，按以下顺序验证：
+
+1. 在启动任何异步拷贝前，完成输出/Completion Buffer 初始化；生成并校验 pinned Host DevicePlan。
+2. 在同一个 NPU Stream 上调用 `kvip_nextgen_stage_device_plan`，不立即调用 Host Synchronize。
+3. 紧接着在同一个 Stream 上依次调用 Score、Local TopK、Global TopK；三个 Host Wrapper 均不得隐式同步。
+4. 从 H2D 提交到最后一个 Kernel 完成前，持续持有 pinned Host DevicePlan 引用且禁止修改；DevicePlan 的 Device Buffer、Binding 和所有 Kernel 输入也保持存活。
+5. 仅在 Global TopK 入队后执行一次 Stream Synchronize；随后回读 DevicePlan、Completion、Guard 和 TopK 结果，逐字节/逐元素校验。
+6. Count 与 Adaptive 均执行；至少重复多轮，检查 H2D/Kernel 顺序、Host Buffer 生命周期、Completion epoch、Exact TopK 和错误返回。
+
+该测试通过后，再做 Planner + Pack + H2D + Score + Local + Global 的端到端配对计时，分别报告 Host 规划、Pack、H2D 提交、等待/同步、Kernel 和总延迟。之后再决定是否进入 C2.3 Persistent Workspace / Context allocation；在此之前不接入生产 Forward。
