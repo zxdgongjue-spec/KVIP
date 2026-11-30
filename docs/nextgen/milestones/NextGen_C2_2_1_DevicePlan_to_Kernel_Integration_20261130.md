@@ -753,3 +753,62 @@ Count 的单次提交时间显著偏高，可能包含 ACL / Runtime 首次调�
 **日志版本注意：** 本次 V07 实际运行的 `TEST_COMMIT` 仍为 `85f1b2b52999e1c932ef1cd3f76a6f163428f549`，因此最终 `V3B_DEVICE_PLAN_H2D_PASS` 中的 `h2d_submit_us` 仍显示 null。该问题是 PASS 日志引用了未赋值局部变量，不影响本次实际 H2D、同流排序、最终同步后逐字节回读和 Kernel 正确性；日志取值及非空断言已在后续测试代码提交 `f174924a5bad56bd2ddcc3ee2254f7a0d0066c88` 修复。**本次 V07 证据必须保留原始 TEST_COMMIT，不得改标为修复后的版本。**
 
 **阶段判断：C2.2.2 Smoke 与 V07 Split4 均通过。下一步按顺序验证 V08 Split8、V09 Fill、V10 Split4 + 有效 Query 变化；每个场景仍需 Count 与 Adaptive 两条链均通过，并分别归档原始日志、JSON、输入哈希和 Evidence 哈希。**
+
+
+### 9.16 C2.2.2 V08：Split8 动态切分同流异步通过
+
+证据目录：`/tmp/nextgen-c222-async-v08-npu7-20261130`。
+
+执行环境：Ascend950DT_9582 / CANN 9.2.1 / 物理 NPU 7；测试 Commit：`fb0137ed6a2cb16cc4f7de257d7bf06bb0cfd008`；统一 Bridge：`/tmp/nextgen-v4-c21-unified.lnlIwW/on/libv9_bridge.so`。
+
+最终 Gate 全部通过：
+
+- `C2_2_2_ASYNC_CHAIN_PASS`
+- `C2_2_STATUS_NPU_PASS`
+- `C2_2_2_V08_ASYNC_PASS`
+- Evidence SHA256 与 Input SHA256 全部通过。
+
+#### Count / Adaptive 结果
+
+| 指标 | Count | Adaptive |
+|---|---:|---:|
+| Tasks | 32 | 46 |
+| selected_label | 0 | 3 |
+| selected_mode | 0 | 0 |
+| gate | 0 | 0 |
+| model | 830.4190 | 239.0185 |
+| planner_one_call_us | 81.65 | 158.61 |
+| max_clipped_tiles | 4096 | 512 |
+| Score P50（μs） | 728.831 | 113.256 |
+| Three-stage P50（μs） | 875.608 | 151.646 |
+| Direct P50（μs，仅 Count） | 864.152 | — |
+
+Adaptive Three-stage 相对 Count 的加速比为 `875.608 / 151.646 = 5.773×`，Kernel P50 耗时降低约 `82.68%`；Score P50 加速比约 `6.434×`，耗时降低约 `84.46%`。Planner Model 预测值下降约 `71.22%`，但 Planner 实际调用时间从 `81.65 μs` 增至 `158.61 μs`。预测成本与实际 Host 规划耗时必须分开评价。
+
+这些是 V08 输入和当前设备状态下的配对 Kernel Graph Replay 观测，不代表端到端 Forward 加速比，也不能直接与不同输入形态的 V07 横向比较。
+
+#### 异步链路验收
+
+Count 与 Adaptive 均输出：
+
+- `same_stream=true`
+- `host_sync_count_between_h2d_and_global=0`
+- `chain_sync_count=1`
+
+Count 为 32 Tasks；Adaptive 为 46 Tasks。两条路径均通过 Score、Eager TopK、Graph Replay、Completion、Guard 和 Exact TopK 顺序检查。最终同步后 DevicePlan 回读校验通过，SHA256 分别为：
+
+- Count：`00e6bbfa30eec568ae504a990c40a00425daf9ed866ba8309c1726c43717a38e`
+- Adaptive：`117fb0b12e1093c38ab37bc4b5f174fd5adc2f71a5523c8c06f7f26804180856`
+
+两种策略的 DevicePlan 均为 6688 Bytes，绑定布局保持一致。
+
+#### Host Pack / H2D 提交观测
+
+| Host 阶段 | Count | Adaptive |
+|---|---:|---:|
+| DevicePlan Pack（μs） | 30.26 | 145.74 |
+| H2D API submit wall time（μs） | 1576.24 | 42.97 |
+
+Count 的单次提交 wall time 明显偏高，不能解释为 DMA 传输耗时；它可能包含 Runtime / ACL 首次调用成本。Adaptive Pack 为 145.74 μs，也应纳入完整链路成本评估。后续需要通过重复配对测量，分别统计首次调用和稳态 Host Pack、API submit、Stream 完成时间。
+
+**阶段判断：C2.2.2 的 Smoke、V07 Split4、V08 Split8 均已通过同流异步验证。V08 证明 46 Tasks 的动态计划能够进入完整 Score → Local → Global 执行链。下一步继续 V09 Fill、V10 有效 Query 变化；随后单独验收 Host Planner + Pack + H2D + Kernel 的完整链路成本。**
