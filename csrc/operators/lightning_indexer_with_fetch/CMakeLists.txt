@@ -58,6 +58,14 @@ if(KVIP_ENABLE_NEXTGEN_DYNAMIC)
     -DV9_PARTIAL_SCAN_SIMD=1 -DV9_PROBE_EPOCH=0 -DV9_INTERMEDIATE_PROFILING=0
     -DV9_BATCH_POST=2 -DSIM_Q=4 -DSIM_CAPTURE_HITS=1 -DV9_SIMULATION=0
     -DROTATION_PUBLISH_TILES=1)
+  # Host-only planner: keep C++ options and PIC separate from device kernels
+  # and the existing Host launch sources.
+  add_library(nextgen_host_planner OBJECT op_host/nextgen/mtp_planner.cpp)
+  set_target_properties(nextgen_host_planner PROPERTIES
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS OFF)
+  target_compile_options(nextgen_host_planner PRIVATE
+    -O3 -ffp-contract=off -Wall -Wextra -Werror)
+  target_sources(v9_bridge PRIVATE $<TARGET_OBJECTS:nextgen_host_planner>)
   target_sources(v9_bridge PRIVATE op_host/nextgen_launch.cpp)
   target_compile_definitions(v9_bridge PRIVATE KVIP_ENABLE_NEXTGEN_DYNAMIC=1)
   target_link_libraries(v9_bridge PRIVATE nextgen_finalize_kernel)
