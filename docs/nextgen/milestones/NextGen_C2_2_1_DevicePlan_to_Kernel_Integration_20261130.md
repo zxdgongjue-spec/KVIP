@@ -610,7 +610,7 @@ V07 与 V10 的 Key Length 完全相同，均为 2×512K + 14×64K；二者均�
   - 最终检查 Score、Completion、Guard、Local TopK、Global TopK Exact Order。
 - `tests/operators/lifetch/experiments/run_nextgen_v4_c2_status_npu.sh`
   - 新增环境开关 `NEXTGEN_C2_ASYNC_CHAIN=1`。
-  - 默认 `0` 时保持 C2.2.1 原路径；设为 `1` 时传递 `--async-chain`，并要求 Count 与 Adaptive 均出现 `V3B_ASYNC_CHAIN_PASS)。
+  - 默认 `0` 时保持 C2.2.1 原路径；设为 `1` 时传递 `--async-chain`，并要求 Count 与 Adaptive 均出现 `V3B_ASYNC_CHAIN_PASS`。
   - 两种模式继续使用相同的输入哈希、Library 哈希和 Evidence SHA256 归档。
 
 实现后的预期 Stream 顺序：
@@ -644,4 +644,4 @@ Host: verify DevicePlan bytes + Completion + Guard + Exact TopK
 - Helper 注释修正：`b2c7bfd9393c55968a8bdad63e2ba2b1669f7da4`。
 - 输出 Buffer 初始化提前到 H2D 之前：`471e730fd23786e9697d32a8b564eb8e9408cf1f`。
 
-**状态：测试实现已提交；尚未在 Ascend NPU 上执行。** 不能把代码审计通过等同于异步链路运行通过。首轮先跑 Smoke，再跑 V07～V10，Count / Adaptive 两种计划均必须输出 `V3B_ASYNC_CHAIN_PASS)，Runner 最终输出 `C2_2_2_ASYNC_CHAIN_PASS`，并通过 Evidence SHA256 校验。
+**状态：测试实现已提交；尚未在 Ascend NPU 上执行。** 不能把代码审计通过等同于异步链路运行通过。首轮先跑 Smoke，再跑 V07～V10，Count / Adaptive 两种计划均必须输出 `V3B_ASYNC_CHAIN_PASS`，Runner 最终输出 `C2_2_2_ASYNC_CHAIN_PASS`，并通过 Evidence SHA256 校验。
