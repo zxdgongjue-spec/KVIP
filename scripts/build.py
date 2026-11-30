@@ -92,16 +92,21 @@ def main():
     parser.add_argument("--soc", default="Ascend950PR_9599", help="compile target architecture")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--transport", choices=("urma", "ubmem"), default="urma")
+    parser.add_argument("--enable-nextgen-dynamic", action="store_true",
+                        help="build opt-in NextGen Score/TopK/Finalizer kernels; does not change the default Forward")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
+    if args.enable_nextgen_dynamic and args.transport != "urma":
+        parser.error("--enable-nextgen-dynamic currently requires --transport urma")
     if not args.prepare_only:
         runtime_preflight()
     dependency = (args.kvaf_root or ROOT / "third_party/KVAF").resolve()
     prepare_dependency(dependency, args.transport)
     (ROOT / "build").mkdir(exist_ok=True)
     build_dir = dependency / "build-npu"
-    state = dict(kvaf=str(dependency), revision=REVISION, transport=args.transport, kvaf_build_dir=str(build_dir))
+    state = dict(kvaf=str(dependency), revision=REVISION, transport=args.transport,
+                 kvaf_build_dir=str(build_dir), nextgen_dynamic=args.enable_nextgen_dynamic)
     if args.prepare_only:
         # Preparing source must not switch a working Python environment to an
         # unbuilt dependency. Select it only after the build succeeds.
@@ -185,7 +190,8 @@ exec bash "$@"
 
     cann, headers = kvaf_build_paths(dependency / "build-npu")
     print(f"BUILD universal LIFetch; logs under {ROOT / 'build/lifetch'}", flush=True)
-    paths = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, headers=headers, soc=args.soc)
+    paths = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, headers=headers,
+                            soc=args.soc, nextgen_dynamic=args.enable_nextgen_dynamic)
     (ROOT / "build/dependencies.json").write_text(json.dumps(state, indent=2))
     print(f"READY: {paths}", flush=True)
     print("PASS: KVAF + LIDU + LIFetch/Index update built. Source scripts/env.sh before serving.", flush=True)

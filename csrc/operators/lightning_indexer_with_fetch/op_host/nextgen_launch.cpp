@@ -2,8 +2,27 @@
 #include "../op_kernel/pipeline_types.h"
 #include <cstdint>
 
+extern "C" uint32_t aclrtlaunch_v9_b16_score_clip_kernel(uint32_t,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_b16_local_topk_kernel(uint32_t,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_b16_global_topk_kernel(uint32_t,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_nextgen_finalize_kernel(uint32_t,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_streaming_resolve_update(uint32_t,void*,void*);
+
+// V4-C2 exposes the three validated stages from the same opt-in shared
+// library. The caller owns stage bindings, device buffers, and same-stream
+// ordering; these wrappers perform exactly one stage launch and no hidden sync.
+extern "C" uint32_t kvip_nextgen_score_queue(void* stage_bindings,void* stream) {
+    if (!stage_bindings || !stream) return 100000;
+    return aclrtlaunch_v9_b16_score_clip_kernel(32,stream,stage_bindings);
+}
+extern "C" uint32_t kvip_nextgen_local_topk(void* stage_bindings,void* stream) {
+    if (!stage_bindings || !stream) return 100000;
+    return aclrtlaunch_v9_b16_local_topk_kernel(32,stream,stage_bindings);
+}
+extern "C" uint32_t kvip_nextgen_global_topk(void* stage_bindings,void* stream) {
+    if (!stage_bindings || !stream) return 100000;
+    return aclrtlaunch_v9_b16_global_topk_kernel(32,stream,stage_bindings);
+}
 
 // V4-B1 consumes Global TopK already written to bindings[9]. Score/Local/Global
 // are launched by the staged caller before this function on the same stream.

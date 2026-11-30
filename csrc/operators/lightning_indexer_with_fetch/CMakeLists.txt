@@ -39,17 +39,87 @@ ascendc_compile_options(parallel_terminal_kernel PRIVATE -DKVIP_PARALLEL_TERMINA
   -DV9_USER_UB_BYTES=223232 -DV9_BATCH_POST=2 -DSIM_Q=4 -DSIM_CAPTURE_HITS=1
   -DV9_SIMULATION=0 -DKVIP_STREAMING_LI=1 -DKVIP_OUTPUT_WORKER=1 -DROTATION_PUBLISH_TILES=1)
 target_link_libraries(v9_bridge PRIVATE parallel_terminal_kernel)
-# NextGen V4-B1 is an opt-in final-publication bridge. The default production
-# build and both existing LI execution paths remain unchanged.
-option(KVIP_ENABLE_NEXTGEN_DYNAMIC "Build the NextGen external-TopK finalizer bridge" OFF)
+# NextGen V4-C2 unified, opt-in build. Generic LI and SequenceSplit remain
+# the default path; no NextGen source is compiled unless explicitly enabled.
+option(KVIP_ENABLE_NEXTGEN_DYNAMIC "Build the unified NextGen Score/TopK/Finalizer path" OFF)
 if(KVIP_ENABLE_NEXTGEN_DYNAMIC)
+  # V2 Score requires a scoreOnly-specific QScale release lifetime. Generate
+  # a private include overlay; never patch the production indexer_vector.h.
+  set(_nextgen_score_fix_dir "${CMAKE_CURRENT_BINARY_DIR}/nextgen_score_include")
+  file(MAKE_DIRECTORY "${_nextgen_score_fix_dir}")
+  file(READ "${_base}/op_kernel/indexer/indexer_vector.h" _nextgen_vec_orig)
+  set(_nextgen_old_release [=[
+#if !V9_UBMEM
+    if (info.LoadQuery()) {
+#else
+    if (info.isFirstS2InnerLoop) {
+#endif
+        SetFlag<HardEvent::V_MTE2>(VEC1_V_MTE2_EVENT_QSCALE + qScalepingpong);
+    }]=])
+  set(_nextgen_new_release [=[
+#if !V9_UBMEM
+    if (scoreOnly ? info.ReleaseQuery() : info.LoadQuery()) {
+#else
+    if (info.isFirstS2InnerLoop) {
+#endif
+        SetFlag<HardEvent::V_MTE2>(VEC1_V_MTE2_EVENT_QSCALE + qScalepingpong);
+    }]=])
+  string(FIND "${_nextgen_vec_orig}" "${_nextgen_old_release}" _nextgen_anchor)
+  if(_nextgen_anchor EQUAL -1)
+    message(FATAL_ERROR "NextGen Score QScale release anchor missing; refusing an unreviewed source overlay")
+  endif()
+  string(REPLACE "${_nextgen_old_release}" "${_nextgen_new_release}"
+    _nextgen_vec_fixed "${_nextgen_vec_orig}")
+  if(_nextgen_vec_fixed STREQUAL _nextgen_vec_orig)
+    message(FATAL_ERROR "NextGen Score QScale source overlay was not applied")
+  endif()
+  file(WRITE "${_nextgen_score_fix_dir}/indexer_vector.h" "${_nextgen_vec_fixed}")
+
+  ascendc_library(nextgen_score_kernel STATIC
+    experiments/nextgen_v2_score_queue/b16_score_queue.cpp)
+  ascendc_include_directories(nextgen_score_kernel PRIVATE
+    ${_nextgen_score_fix_dir}
+    ${_base}/include ${_base}/op_kernel ${_base}/op_kernel/indexer
+    ${KVAF_INCLUDE} ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/asc/include)
+  ascendc_compile_options(nextgen_score_kernel PRIVATE
+    -DKVIP_STREAMING_LI=1 -DKVIP_OUTPUT_WORKER=1 -DKVIP_FUSE_QUERY_WORK=1
+    -DKVIP_URMA_WINDOW_LI=1 -DV9_UBMEM=0
+    -O2 -g --cce-auto-sync=off
+    -mllvm -user-reserved-ub-size=223232 -DV9_USER_UB_BYTES=223232
+    -DV9_PARTIAL_SCAN_SIMD=1 -DV9_PROBE_EPOCH=0 -DV9_INTERMEDIATE_PROFILING=0
+    -DV9_BATCH_POST=2 -DSIM_Q=4 -DSIM_CAPTURE_HITS=1 -DV9_SIMULATION=0
+    -DROTATION_PUBLISH_TILES=1)
+
+  ascendc_library(nextgen_local_topk_kernel STATIC
+    experiments/nextgen_v3_local_topk/b16_local_topk.cpp)
+  ascendc_include_directories(nextgen_local_topk_kernel PRIVATE
+    ${_base}/include ${_base}/op_kernel ${_base}/op_kernel/indexer
+    ${KVAF_INCLUDE} ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/asc/include)
+  ascendc_compile_options(nextgen_local_topk_kernel PRIVATE
+    -O2 -g --cce-auto-sync=off
+    -mllvm -user-reserved-ub-size=223232 -DV9_USER_UB_BYTES=223232
+    -DV9_RESOLVER_COMPARE=0 -DV9_PARTIAL_SCAN_SIMD=1 -DV9_PROBE_EPOCH=0
+    -DV9_INTERMEDIATE_PROFILING=0 -DV9_BATCH_POST=2 -DSIM_Q=4
+    -DSIM_CAPTURE_HITS=1 -DV9_SIMULATION=0 -DROTATION_PUBLISH_TILES=1
+    -DV9_S2_SCORE_PROBE=0 -DV9_S2_SCORE_CORES=1)
+
+  ascendc_library(nextgen_global_topk_kernel STATIC
+    experiments/nextgen_v3_global_topk/b16_global_topk.cpp)
+  ascendc_include_directories(nextgen_global_topk_kernel PRIVATE
+    ${_base}/include ${_base}/op_kernel ${_base}/op_kernel/indexer
+    ${KVAF_INCLUDE} ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/asc/include)
+  ascendc_compile_options(nextgen_global_topk_kernel PRIVATE
+    -O2 -g --cce-auto-sync=off
+    -mllvm -user-reserved-ub-size=223232 -DV9_USER_UB_BYTES=223232
+    -DV9_RESOLVER_COMPARE=0 -DV9_PARTIAL_SCAN_SIMD=1 -DV9_PROBE_EPOCH=0
+    -DV9_INTERMEDIATE_PROFILING=0 -DV9_BATCH_POST=2 -DSIM_Q=4
+    -DSIM_CAPTURE_HITS=1 -DV9_SIMULATION=0 -DROTATION_PUBLISH_TILES=1
+    -DV9_S2_SCORE_PROBE=0 -DV9_S2_SCORE_CORES=1)
+
   ascendc_library(nextgen_finalize_kernel STATIC op_kernel/nextgen_finalize.cpp)
   ascendc_include_directories(nextgen_finalize_kernel PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/op_kernel
-    ${CMAKE_CURRENT_SOURCE_DIR}/op_kernel/indexer
-    ${KVAF_INCLUDE}
-    ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/asc/include)
+    ${_base}/include ${_base}/op_kernel ${_base}/op_kernel/indexer
+    ${KVAF_INCLUDE} ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/asc/include)
   ascendc_compile_options(nextgen_finalize_kernel PRIVATE
     -DKVIP_STREAMING_LI=1 -DKVIP_OUTPUT_WORKER=1 -DKVIP_FUSE_QUERY_WORK=1
     -DKVIP_URMA_WINDOW_LI=1 -DV9_UBMEM=0 -DKVIP_ENABLE_NEXTGEN_DYNAMIC=1
@@ -58,16 +128,22 @@ if(KVIP_ENABLE_NEXTGEN_DYNAMIC)
     -DV9_PARTIAL_SCAN_SIMD=1 -DV9_PROBE_EPOCH=0 -DV9_INTERMEDIATE_PROFILING=0
     -DV9_BATCH_POST=2 -DSIM_Q=4 -DSIM_CAPTURE_HITS=1 -DV9_SIMULATION=0
     -DROTATION_PUBLISH_TILES=1)
-  # Host-only planner: keep C++ options and PIC separate from device kernels
-  # and the existing Host launch sources.
+
+  # Host-only planner and checked DevicePlan packer use normal C++ compilation.
   add_library(nextgen_host_planner OBJECT
     op_host/nextgen/mtp_planner.cpp op_host/nextgen/device_plan.cpp)
   set_target_properties(nextgen_host_planner PROPERTIES
     CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS OFF)
   target_compile_options(nextgen_host_planner PRIVATE
     -O3 -ffp-contract=off -Wall -Wextra -Werror)
-  target_sources(v9_bridge PRIVATE $<TARGET_OBJECTS:nextgen_host_planner>)
-  target_sources(v9_bridge PRIVATE op_host/nextgen_launch.cpp)
+
+  target_sources(v9_bridge PRIVATE
+    $<TARGET_OBJECTS:nextgen_host_planner>
+    op_host/nextgen_launch.cpp)
   target_compile_definitions(v9_bridge PRIVATE KVIP_ENABLE_NEXTGEN_DYNAMIC=1)
-  target_link_libraries(v9_bridge PRIVATE nextgen_finalize_kernel)
+  target_link_libraries(v9_bridge PRIVATE
+    nextgen_score_kernel
+    nextgen_local_topk_kernel
+    nextgen_global_topk_kernel
+    nextgen_finalize_kernel)
 endif()

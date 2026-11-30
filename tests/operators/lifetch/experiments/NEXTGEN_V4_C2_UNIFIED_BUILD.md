@@ -1,0 +1,35 @@
+# NextGen V4-C2: unified opt-in build
+
+## Scope
+
+C2 integrates the already validated V2 Score Queue, V3 Local TopK, V3 Global TopK, B1 Finalizer, and B4 Host Planner/DevicePlan packer into one `libv9_bridge.so`.
+
+- The build remains opt-in through `KVIP_ENABLE_NEXTGEN_DYNAMIC=ON`.
+- The default build remains Generic LI / existing SequenceSplit.
+- The Score-only QScale lifetime adjustment is generated in a private build include directory. The production `indexer_vector.h` is not modified.
+- The three stage launch functions are exported from the same shared library and enqueue exactly one stage on the caller-supplied stream.
+
+## Build gate
+
+```bash
+bash tests/operators/lifetch/experiments/run_nextgen_v4_c2_unified_build.sh \
+  /usr/local/Ascend/cann-9.2.1 \
+  /path/to/KVAF/access_operator/algorithms/get/direct/urma_aiv/include \
+  Ascend950DT_9582
+```
+
+Required evidence: default-off target absence, opt-in shared-library build, exported `mtp_plan` and stage/finalizer symbols, private Score header overlay, dependency closure, and SHA-256 manifest.
+
+The normal deployment build can opt in with `python scripts/build.py --transport urma --soc Ascend950DT_9582 --enable-nextgen-dynamic`. This only builds the symbols; it does not select a new Python Forward.
+
+## Explicit non-claims / next gates
+
+This is a unified compile/link gate, not a serving-path integration or device correctness pass.
+
+- No Python `forward_p2c` is wired yet.
+- No production DevicePlan H2D staging or persistent scratch allocation is wired yet.
+- Local/Global TopK do not yet publish device-visible completion status. The B1 finalizer still requires externally synchronized and validated upstream results; do not pass `upstream_validated=1` without performing that validation.
+- Runtime admission remains the B1 narrow shape (BS16, Q4, H=131072, R=16384). The 512K planner results are not a 512K production admission.
+- No change is made to the default LI Forward or to the legacy execution path.
+
+Next: C3 will add the Python-owned persistent buffers/binding arrays and a distinct `forward_p2c`; C4 will close device completion/error propagation and run the first full-chain eager correctness gate before graph capture or performance measurement.
