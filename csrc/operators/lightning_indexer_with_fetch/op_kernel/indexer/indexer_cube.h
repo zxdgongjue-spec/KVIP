@@ -39,6 +39,10 @@ public:
     __aicore__ inline void AllocEventID();
     __aicore__ inline void FreeEventID();
     __aicore__ inline void ComputeMm1(const QLICommon::RunInfo &runInfo);
+#if KVIP_MATRIX_COLD_PAGE_PIPE
+    __aicore__ inline void ReadColdPage(const QLICommon::RunInfo &info, uint32_t tile, uint32_t bank);
+    __aicore__ inline void ComputeColdPage(const QLICommon::RunInfo &info, uint32_t end);
+#endif
 
     static constexpr uint64_t KEY_BUF_NUM = 3;
     static constexpr uint64_t QUERY_BUF_NUM = 2;
@@ -175,6 +179,16 @@ QLIMatmul<QLIT>::InitMm1GlobalTensor(const GlobalTensor<int32_t> &blkTableGm, co
 template <typename QLIT>
 __aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &runInfo)
 {
+#if KVIP_MATRIX_COLD_PAGE_PIPE
+    // Make the same decision for the whole span, including its final page.
+    if (readAheadEnd_ && readAheadEnd_ <= runInfo.actS2Size && PAGE_ATTENTION &&
+        constInfo_.s2BaseSize == 128 && constInfo_.kCacheBlockSize == 128 &&
+        constInfo_.headDim == 128 && constInfo_.gSize == 32 && constInfo_.mBaseSize == 128 &&
+        runInfo.actMBaseSize == 128) {
+        ComputeColdPage(runInfo, readAheadEnd_ / 128);
+        return;
+    }
+#endif
     CrossCoreWaitFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_FIX>(QLICommon::ConstInfo::CROSS_VC_EVENT + runInfo.loop % 2);
 #if !KVIP_BS32_SCORE_WINDOW_ROLES
     CrossCoreWaitFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_FIX>(QLICommon::ConstInfo::CROSS_VC_EVENT + runInfo.loop % 2 + QLICommon::ConstInfo::AIV0_AIV1_OFFSET);
@@ -557,6 +571,69 @@ __aicore__ inline void QLIMatmul<QLIT>::Fixp(uint64_t s1gGmOffset, uint64_t s2Gm
     Fixpipe<QK_T, QK_T, QLI_CFG_ROW_MAJOR_UB>(mm1ResUB_[(runInfo.loop % 2) * constInfo_.s2BaseSize / 2],
                                                 cL0_[(l0BufIdx_ % L0_BUF_NUM) * L0C_BUFFER_OFFSET], fixpipeParams);
 }
+
+#if KVIP_MATRIX_COLD_PAGE_PIPE
+template <typename QLIT>
+__aicore__ inline void QLIMatmul<QLIT>::ReadColdPage(const QLICommon::RunInfo &info, uint32_t tile, uint32_t bank)
+{
+    const uint64_t physical = static_cast<uint32_t>(blkTableGm_.GetValue(
+        uint64_t(info.bIdx) * constInfo_.maxBlockNumPerBatch + tile));
+    Nd2NzParams params{};
+    params.ndNum = 1;
+    params.nValue = 128;
+    params.dValue = 128;
+    params.srcDValue = 128;
+    params.dstNzC0Stride = 128;
+    params.dstNzNStride = 1;
+    DataCopy(keyL1_[bank * keyBufferOffset_], keyGm_[physical * constInfo_.keyStride0], params);
+}
+
+template <typename QLIT>
+__aicore__ inline void QLIMatmul<QLIT>::ComputeColdPage(const QLICommon::RunInfo &info, uint32_t end)
+{
+    constexpr uint32_t page = 128;
+    using F = QLICommon::ConstInfo;
+    const uint32_t tile = info.s2Idx, bank = keyL1BufIdx_ % KEY_BUF_NUM;
+    const uint32_t l0 = l0BufIdx_ % L0_BUF_NUM, parity = info.loop % 2;
+    if (info.loop == 0) {
+        queryL1Mte1BufIdx_ = ++queryL1Mte2BufIdx_;
+        WaitFlag<HardEvent::MTE1_MTE2>(QUERY_MTE1_MTE2_EVENT + queryL1Mte1BufIdx_ % QUERY_BUF_NUM);
+        QueryNd2Nz(page, 0, info);
+        WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + bank);
+        ReadColdPage(info, tile, bank);
+        SetFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT + bank);
+    }
+    WaitFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT + bank);
+    if (tile + 1 < end) {
+        const uint32_t next = (keyL1BufIdx_ + 1) % KEY_BUF_NUM;
+        WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + next);
+        ReadColdPage(info, tile + 1, next);
+        SetFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT + next);
+    }
+    WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + l0);
+    // Both L0A banks keep this row's Q until the end of the contiguous span.
+    if (info.loop < L0_BUF_NUM) LoadQueryToL0a(0, 0, page, page, info);
+    LoadKeyToL0b(0, page, page, info);
+    SetFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + bank);
+    SetFlag<HardEvent::MTE1_M>(MTE1_M_EVENT);
+    WaitFlag<HardEvent::MTE1_M>(MTE1_M_EVENT);
+    WaitFlag<HardEvent::FIX_M>(FIX_M_EVENT + l0);
+    ComputeL0c(page, page, info);
+    SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + l0);
+
+    ++keyL1BufIdx_;
+    if (tile + 1 == end) {
+        SetFlag<HardEvent::MTE1_MTE2>(QUERY_MTE1_MTE2_EVENT + queryL1Mte1BufIdx_ % QUERY_BUF_NUM);
+    }
+    CrossCoreWaitFlag<F::QLI_SYNC_MODE4, PIPE_FIX>(F::CROSS_VC_EVENT + parity);
+    CrossCoreWaitFlag<F::QLI_SYNC_MODE4, PIPE_FIX>(F::CROSS_VC_EVENT + parity + F::AIV0_AIV1_OFFSET);
+    Fixp(0, 0, page, page, info);
+    SetFlag<HardEvent::FIX_M>(FIX_M_EVENT + l0);
+    ++l0BufIdx_;
+    CrossCoreSetFlag<F::QLI_SYNC_MODE4, PIPE_FIX>(F::CROSS_CV_EVENT + parity);
+    CrossCoreSetFlag<F::QLI_SYNC_MODE4, PIPE_FIX>(F::CROSS_CV_EVENT + parity + F::AIV0_AIV1_OFFSET);
+}
+#endif
 
 template <typename QLIT>
 __aicore__ inline void QLIMatmul<QLIT>::AllocEventID()

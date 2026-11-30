@@ -7,7 +7,7 @@ mode=${3:-b24}
 [[ $rev =~ ^[0-9a-f]{40}$ && $# -le 3 ]] || exit 2
 [[ $(git -C "$repo" rev-parse --verify "$rev^{commit}") == "$rev" ]]
 work=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
-unset PEER_LI_TOPK_PAIR PEER_LI_COLD_READ_PAIR KVIP_MATRIX_COLD_KEY_AHEAD KVIP_MATRIX_SKIP_UNCHANGED_TOPK
+unset PEER_LI_TOPK_PAIR PEER_LI_COLD_READ_PAIR KVIP_MATRIX_COLD_PAGE_PIPE KVIP_MATRIX_COLD_KEY_AHEAD KVIP_MATRIX_SKIP_UNCHANGED_TOPK
 case "$mode" in
     b20-review)
         # Standard library only. Read both finished sessions on their original host.
@@ -19,6 +19,10 @@ case "$mode" in
         ;;
     b20) card=7 ;;
     b20-npu0) card=0 ;;
+    b20-li-page-pipe)
+        card=0
+        export PEER_LI_TOPK_PAIR=1 PEER_LI_COLD_READ_PAIR=page
+        ;;
     b20-li-cold-read)
         card=0
         export PEER_LI_TOPK_PAIR=1 PEER_LI_COLD_READ_PAIR=1
@@ -35,7 +39,7 @@ case "$mode" in
             echo "Missing B24 NPU3 two-block archive: $archive" >&2; exit 1;
         }
         ;;
-    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION [b20|b20-npu0|b20-li-topk|b20-li-cold-read|b24|b20-review]" >&2; exit 2 ;;
+    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION [b20|b20-npu0|b20-li-topk|b20-li-cold-read|b20-li-page-pipe|b24|b20-review]" >&2; exit 2 ;;
 esac
 mkdir -p "$work/fused-scan-sources"
 run="$work/fused-scan-sources/large-q4-matrix-$rev"

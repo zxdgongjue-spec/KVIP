@@ -160,7 +160,7 @@ __simd_callee__ inline void ReduceSumFinalize(AscendC::MicroAPI::RegTensor<float
     AscendC::MicroAPI::StoreAlign<uint32_t, AscendC::MicroAPI::StoreDist::DIST_NORM>(out_ + 64, regOut[1], maskAllB32);
 }
 
-template <typename QK_T>
+template <typename QK_T, bool cachedPairWeights = false>
 __simd_callee__ inline void ReduceSum2LoopBody(AscendC::MicroAPI::RegTensor<float> (&regQK0)[2],
                                                AscendC::MicroAPI::RegTensor<float> (&regQK1)[2],
                                                AscendC::MicroAPI::RegTensor<half> (&regQK0Half)[2],
@@ -197,7 +197,11 @@ __simd_callee__ inline void ReduceSum2LoopBody(AscendC::MicroAPI::RegTensor<floa
             MicroAPI::LoadAlign<float>(regQK1[0], qk1_ + 128 * i);
             MicroAPI::LoadAlign<float>(regQK1[1], qk1_ + 128 * i + qkVLStride);
         }
-        BroadcastLane(regwBrc[0], regW[0], i);
+        if constexpr (cachedPairWeights) {
+            BroadcastLane(regwBrc[0], brcWeight_ + 64, i);
+        } else {
+            BroadcastLane(regwBrc[0], regW[0], i);
+        }
         BroadcastLane(regwBrc[1], brcWeight_, i);
         AscendC::MicroAPI::Relu(regQK0[0], regQK0[0], maskAllB32);
         AscendC::MicroAPI::Relu(regQK0[1], regQK0[1], maskAllB32);
@@ -926,7 +930,8 @@ __simd_vf__ inline void ClassifyMulWeightAndReduceSum2(__ubuf__ uint16_t* out0_,
                                                __ubuf__ float* qScale0_,
                                                __ubuf__ float* qScale1_,
                                                uint32_t qScaleStride,
-                                               const int gSize, __ubuf__ uint16_t* threshold, __ubuf__ uint16_t* hits)
+                                               const int gSize, __ubuf__ uint16_t* threshold, __ubuf__ uint16_t* hits,
+                                               bool prepareWeights)
 {
     AscendC::MicroAPI::RegTensor<float> regW[2];
     AscendC::MicroAPI::RegTensor<float> regwBrc[2];
@@ -949,25 +954,36 @@ __simd_vf__ inline void ClassifyMulWeightAndReduceSum2(__ubuf__ uint16_t* out0_,
         MicroAPI::MaskMergeMode::ZEROING,
         RoundMode::UNKNOWN
     };
-    AscendC::MicroAPI::LoadAlign<bfloat16_t, AscendC::MicroAPI::LoadDist::DIST_UNPACK_B16>(regWBF16[0], weight0_);
-    AscendC::MicroAPI::LoadAlign<bfloat16_t, AscendC::MicroAPI::LoadDist::DIST_UNPACK_B16>(regWBF16[1], weight1_);
-    AscendC::MicroAPI::Cast<float, bfloat16_t, castTraitBF16ToFP32>(regW[0], regWBF16[0], maskAllB16);
-    AscendC::MicroAPI::Cast<float, bfloat16_t, castTraitBF16ToFP32>(regW[1], regWBF16[1], maskAllB16);
+    // Each Q has one scaled weight per head for this entire cold span.
+    // The two 64-float vectors occupy separate lines of the existing scratch.
+    if (prepareWeights) {
+        AscendC::MicroAPI::LoadAlign<bfloat16_t, AscendC::MicroAPI::LoadDist::DIST_UNPACK_B16>(regWBF16[0], weight0_);
+        AscendC::MicroAPI::LoadAlign<bfloat16_t, AscendC::MicroAPI::LoadDist::DIST_UNPACK_B16>(regWBF16[1], weight1_);
+        AscendC::MicroAPI::Cast<float, bfloat16_t, castTraitBF16ToFP32>(regW[0], regWBF16[0], maskAllB16);
+        AscendC::MicroAPI::Cast<float, bfloat16_t, castTraitBF16ToFP32>(regW[1], regWBF16[1], maskAllB16);
 
-    AscendC::MicroAPI::LoadAlign<float>(regQScale[0], qScale0_);
-    AscendC::MicroAPI::LoadAlign<float>(regQScale[1], qScale1_);
-    AscendC::MicroAPI::Mul(regW[0], regW[0], regQScale[0], maskAllB32);
-    AscendC::MicroAPI::Mul(regW[1], regW[1], regQScale[1], maskAllB32);
-    // regW[0]与weight1混合使用
-    AscendC::MicroAPI::StoreAlign<float, AscendC::MicroAPI::StoreDist::DIST_NORM>(weightFloat_, regW[1], maskAllB32);
-    AscendC::MicroAPI::LocalMemBar<AscendC::MicroAPI::MemType::VEC_STORE, AscendC::MicroAPI::MemType::VEC_LOAD>();
+        AscendC::MicroAPI::LoadAlign<float>(regQScale[0], qScale0_);
+        AscendC::MicroAPI::LoadAlign<float>(regQScale[1], qScale1_);
+        AscendC::MicroAPI::Mul(regW[0], regW[0], regQScale[0], maskAllB32);
+        AscendC::MicroAPI::Mul(regW[1], regW[1], regQScale[1], maskAllB32);
+#if KVIP_MATRIX_COLD_PAGE_PIPE
+        AscendC::MicroAPI::StoreAlign<float, AscendC::MicroAPI::StoreDist::DIST_NORM>(weightFloat_ + 64, regW[0], maskAllB32);
+#endif
+        AscendC::MicroAPI::StoreAlign<float, AscendC::MicroAPI::StoreDist::DIST_NORM>(weightFloat_, regW[1], maskAllB32);
+        AscendC::MicroAPI::LocalMemBar<AscendC::MicroAPI::MemType::VEC_STORE, AscendC::MicroAPI::MemType::VEC_LOAD>();
+    }
     DuplicateZero(regSum0, maskAllB32);
     DuplicateZero(regSum1, maskAllB32);
 
     MicroAPI::LoadAlign<float>(regKScale[0], kScale_);
     MicroAPI::LoadAlign<float>(regKScale[1], kScale_ + 64);
 
-    ReduceSum2LoopBody<QK_T>(regQK0, regQK1, regQK0Half, regQK1Half, regQK0Int32, regQK1Int32, regwBrc, regW,
+#if KVIP_MATRIX_COLD_PAGE_PIPE
+    constexpr bool cachedPairWeights = true;
+#else
+    constexpr bool cachedPairWeights = false;
+#endif
+    ReduceSum2LoopBody<QK_T, cachedPairWeights>(regQK0, regQK1, regQK0Half, regQK1Half, regQK0Int32, regQK1Int32, regwBrc, regW,
         regSum0, regSum1, maskAllB32, qk0_, qk1_, qkVLStride, weightFloat_, gSize);
 
     ReduceSum2FinalizeClassify(regSum0, regSum1, regKScale, maskAllB32, bf16Ctx, maskAllB16, out0_, out1_, threshold, hits);
@@ -986,7 +1002,8 @@ __aicore__ inline void BatchClassifyScore(const LocalTensor<SCORE_T> &out_,   //
                                                   const LocalTensor<SCALE_T> &qScale_,   // qScale [G]          [64    ]
                                                   uint32_t qScaleStride,
                                                   const int gSize,                     // G 64
-                                                  const int batch, __ubuf__ uint16_t* threshold, __ubuf__ uint16_t* hits)
+                                                  const int batch, __ubuf__ uint16_t* threshold, __ubuf__ uint16_t* hits,
+                                                  bool prepareWeights = true)
 {
     // 暂只支持这两种情况, 后续改成循环
     if (batch != 2 && batch != 1) {
@@ -1010,7 +1027,7 @@ __aicore__ inline void BatchClassifyScore(const LocalTensor<SCORE_T> &out_,   //
                             weight, weight1, weightStride, weightFloat,
                             kScale, kScaleStride,
                             qScale, qScale1, qScaleStride,
-                            gSize, threshold, hits);
+                            gSize, threshold, hits, prepareWeights);
     } else {
         ClassifyMulWeightAndReduceSum(out, qk, qkVLStride, weight, kScale, qScale, gSize, threshold, hits);
     }

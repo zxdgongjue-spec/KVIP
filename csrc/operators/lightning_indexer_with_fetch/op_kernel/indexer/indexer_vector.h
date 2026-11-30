@@ -901,7 +901,11 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
                                         qScaleBase, UB_BANK_DEPTH_STRIDE / sizeof(SCALE_T),
                                         gSize_, curAivS1ProcNum,
         (__ubuf__ uint16_t *)prefixThreshold_.GetPhyAddr() + (curAivS1Idx % 2) * 128,
-        (__ubuf__ uint16_t *)classifyUB_.GetPhyAddr() + pingpong * 256);
+        (__ubuf__ uint16_t *)classifyUB_.GetPhyAddr() + pingpong * 256
+#if KVIP_MATRIX_COLD_PAGE_PIPE
+        , info.isFirstS2InnerLoop
+#endif
+        );
 #if KVIP_BS32_STREAM_RANK
     if (streamCapture_) {
         PipeBarrier<PIPE_V>();

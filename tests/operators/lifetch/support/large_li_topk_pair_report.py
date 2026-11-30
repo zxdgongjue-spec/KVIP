@@ -24,8 +24,10 @@ def read_block(root, group, batch, block, arm):
     path = arm_root / f"g{group}/bs{batch}/block{block}/fused/packed_result.json"
     result = json.loads(path.read_bytes())
     cold_read = root.name.startswith("large-q4-li-cold-read-")
-    if (result["li_skip_unchanged_topk"] is not (arm == "candidate" and not cold_read)
-            or result.get("li_cold_key_ahead", False) is not (arm == "candidate" and cold_read)):
+    page_pipe = root.name.startswith("large-q4-li-page-pipe-")
+    if (result["li_skip_unchanged_topk"] is not (arm == "candidate" and not (cold_read or page_pipe))
+            or result.get("li_cold_key_ahead", False) is not (page_pipe or (arm == "candidate" and cold_read))
+            or result.get("li_cold_page_pipe", False) is not (page_pipe and arm == "candidate")):
         raise ValueError(f"Wrong LI option in {path}")
     times.update({stage: mean(s[stage] for s in result["samples"]) for stage in ("LI1", "LI23")})
     if any(not isfinite(times[stage]) or times[stage] <= 0 for stage in METRICS):
@@ -80,28 +82,30 @@ def compare(root, group, batch):
                 ordered_row_work=paired, blocks=blocks, kernels=kernels)
 
 
-def consistently_faster(cell):
+def consistently_faster(cell, metrics=("LI23", "graph")):
     return all(block["same_counts"] == 10
-               and block["saved_us"]["LI23"] > 0
-               and block["saved_us"]["graph"] > 0 for block in cell["blocks"])
+               and all(block["saved_us"][key] > 0 for key in metrics) for block in cell["blocks"])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--cell", type=int, nargs=2, metavar=("GROUP", "BS"))
-    parser.add_argument("--screen", action="store_true", help="Check the first three BS32 pairs before expanding")
+    parser.add_argument("--screen", action="store_true", help="Check the three pilot cells before expanding")
     args = parser.parse_args()
     root = args.root.resolve(strict=True)
     if field(root, "physical_npu") != "0":
         raise ValueError(f"Expected physical NPU0 at {root}")
+    page_pipe = root.name.startswith("large-q4-li-page-pipe-")
     if args.screen:
-        if args.cell or not root.name.startswith("large-q4-li-cold-read-"):
+        if args.cell or not (page_pipe or root.name.startswith("large-q4-li-cold-read-")):
             parser.error("the pilot is specific to the B20 cold Index K read pair")
-        cells = [compare(root, group, 32) for group in (7, 2, 10)]
-        expand = all(consistently_faster(cell) for cell in cells)
-        target = root / "li_cold_read_pilot.json"
-        atomic_json(target, dict(expand=expand, cells=cells))
+        pairs = ((7, 32), (2, 28), (10, 24)) if page_pipe else ((7, 32), (2, 32), (10, 32))
+        cells = [compare(root, group, batch) for group, batch in pairs]
+        metrics = ("LI", "LI23") if page_pipe else ("LI23", "graph")
+        expand = all(consistently_faster(cell, metrics) for cell in cells)
+        target = root / ("li_page_pipe_pilot.json" if page_pipe else "li_cold_read_pilot.json")
+        atomic_json(target, dict(expand=expand, screen_metrics=metrics, cells=cells))
         print(f"PILOT={'EXPAND' if expand else 'STOP'} LI_PAIR_REPORT={target}")
         if not expand:
             raise SystemExit(3)
@@ -114,8 +118,14 @@ def main():
         return
     cells = [compare(root, group, batch) for batch in BATCHES for group in GROUPS]
     cold_read = root.name.startswith("large-q4-li-cold-read-")
-    target = root / ("li_cold_read_pair.json" if cold_read else "li_topk_pair.json")
+    target = root / ("li_page_pipe_pair.json" if page_pipe else
+                     "li_cold_read_pair.json" if cold_read else "li_topk_pair.json")
     atomic_json(target, dict(site="B20", physical_npu=0, revision=field(root, "native"), cells=cells))
+    if page_pipe:
+        li_pass = all(consistently_faster(cell, ("LI23", "LI")) for cell in cells)
+        print(f"ALL_15_PAIRED_LI={'PASS' if li_pass else 'MIXED'}")
+        combined = all(consistently_faster(cell, ("LI23", "LI", "graph")) for cell in cells)
+        print(f"ALL_15_PAIRED_LI_AND_GRAPH={'PASS' if combined else 'MIXED'}")
     if cold_read:
         uniform = all(consistently_faster(cell) for cell in cells)
         print(f"ALL_15_PAIRED_LI23_AND_GRAPH={'PASS' if uniform else 'MIXED'}")

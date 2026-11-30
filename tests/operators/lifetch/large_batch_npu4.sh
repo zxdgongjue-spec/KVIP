@@ -225,6 +225,7 @@ elif [[ -n $matrix_archive ]]; then
     matrix_prefix=large-q4-matrix
     if [[ $li_topk_pair == 1 ]]; then matrix_prefix=large-q4-li-topk; fi
     if [[ ${PEER_LI_COLD_READ_PAIR:-0} == 1 ]]; then matrix_prefix=large-q4-li-cold-read; fi
+    if [[ ${PEER_LI_COLD_READ_PAIR:-0} == page ]]; then matrix_prefix=large-q4-li-page-pipe; fi
     out="$area/$matrix_prefix-$matrix_site-NPU$peer_physical_npu-$native-$(</proc/sys/kernel/random/boot_id)"
     mkdir -p "$out"
 elif [[ -n ${PEER_PACKED_RESUME:-} ]]; then
