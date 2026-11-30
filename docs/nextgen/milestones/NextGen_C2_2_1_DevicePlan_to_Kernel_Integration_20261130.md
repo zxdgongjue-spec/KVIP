@@ -201,10 +201,11 @@ smoke 通过后，对 `v07`、`v08`、`v09`、`v10` 分别使用独立 OUTPUT_DI
 截至本报告：
 
 - C2.2 旧路径 V07～V10：**已通过**。
-- C2.2.1 Count / Adaptive DevicePlan Pack + H2D + Kernel Binding：**Smoke、V07 已在 NPU 7 通过**。
+- C2.2.1 Count / Adaptive DevicePlan Pack + H2D + Kernel Binding：**Smoke、V07、V08 已在 NPU 7 通过**。
 - C2.2.1 NPU smoke：**PASS**，输出目录 `/tmp/nextgen-c221-smoke-npu7-20261130`。
 - C2.2.1 V07：**PASS**，输出目录 `/tmp/nextgen-c221-v07-npu7-20261130`。
-- C2.2.1 V08～V10：待执行。
+- C2.2.1 V08：**PASS**，输出目录 `/tmp/nextgen-c221-v08-npu7-20261130`。
+- C2.2.1 V09～V10：待执行。
 - Planner 开销与 H2D 开销的端到端净收益：仍需单独测量；当前 Graph P50 不包含 Planner 和 H2D。新增的 `pack_once_us` 是一次 `mtp_plan + PackDevicePlan` Host 调用时间；`h2d_submit_sync_once_us` 是一次 H2D 提交并等待 Stream 完成的时间，不含随后用于证据校验的 D2H 回读。每种策略目前只采一个样本，只能用于成本初判，不能视为稳定 P50/P95。
 - Device-side Completion Dependency Guard：尚未实现；当前阶段间仍采用 Host 同步和检查。
 - Full Finalize / Resolve / Fetch Forward：尚未接入。
@@ -256,7 +257,7 @@ V07 输入：B=16，H=512K，2 个长请求 + 14 个短请求；实际有效 Que
 
 Adaptive 相对 Count 的 Score P50 降低约 71.95%，Three-stage P50 降低约 70.49%，Three-stage 加速比约 3.39x。
 
-Planner 标签来自 `planner_core.hpp`：`Count=0`、`Split2=1`、`Split4=2`、`Split8=3`。因此 V07 Adaptive 实际选择的是 **Split4 候选**，不是 General/Effective 候选。`selected_mode=0` 是 Planner 内部的 cost/clip mode，不表示退回 Count；Adaptive 外层仍以 `mtp_plan(..., mode=1)` 进入候选选择，且最终 `selected_label=2`、`gate=0)、Tasks=44。
+Planner 标签来自 `planner_core.hpp`：`Count=0`、`Split2=1`、`Split4=2`、`Split8=3`。因此 V07 Adaptive 实际选择的是 **Split4 候选**，不是 General/Effective 候选。`selected_mode=0` 是 Planner 内部的 cost/clip mode，不表示退回 Count；Adaptive 外层仍以 `mtp_plan(..., mode=1)` 进入候选选择，且最终 `selected_label=2`、`gate=0`、Tasks=44。
 
 ### 9.3 与 C2.2 旧 Binding 路径对照
 
@@ -276,8 +277,80 @@ Planner 标签来自 `planner_core.hpp`：`Count=0`、`Split2=1`、`Split4=2`、
 
 - Smoke：PASS。
 - V07：PASS；44-Task Adaptive Plan 已实际驱动三阶段 Kernel，Exact Local/Final Order 通过。
-- C2.2.1 仍未全部完成：V08、V09、V10 待执行。
-- 下一步按顺序完成 V08～V10，保持每个场景独立输出目录、NPU 资源门控、Commit/Library/Input SHA256 和 Evidence SHA256。
+- C2.2.1 仍未全部完成：V09、V10 待执行。
+- 下一步按顺序完成 V09、V10，保持每个场景独立输出目录、NPU 资源门控、Commit/Library/Input SHA256 和 Evidence SHA256。
 - 四场景完成后，增加专门的异步链路测试：Host pinned buffer 生命周期、H2D 后不立即 Host synchronize、同一 Stream 上依序 launch Score/Local/Global、最终一次同步并检查 Completion/Guard/Exact TopK。
 - 随后再测 Planner+Pack+H2D+三阶段 Kernel 的端到端成本；当前 Graph Replay P50 不含 Host 侧成本。
 - C2.3 Persistent Workspace / Context allocation 仍应等待上述验证完成，不提前接入生产 Forward。
+
+
+### 9.6 V08
+
+证据目录：`/tmp/nextgen-c221-v08-npu7-20261130`。
+
+目标环境与 Smoke/V07 一致：Ascend950DT_9582 / CANN 9.2.1 / 物理 NPU 7。Runner Commit：`c5b6cd1a8df57db63c29ce6f6838a29f24243d66`。
+
+验收标记：
+
+- `C2_2_DEVICE_PLAN_H2D_PASS`：独立 staging 测试通过，61 Tasks / 6688 Bytes。
+- Count 与 Adaptive 均输出 `V3B_DEVICE_PLAN_H2D_PASS` 和 `V3B_DEVICE_PLAN_BINDING_PASS`。
+- Count / Adaptive 均通过 Score、Eager TopK、Graph Replay。
+- `V3B_CASE_PASS v08`：Local Order、Final Order 全部精确。
+- `C2_2_1_DEVICEPLAN_KERNEL_PASS`、`C2_2_STATUS_NPU_PASS` 及 Evidence SHA256 校验全部通过。
+
+Planner 选择结果：
+
+| 指标 | Count | Adaptive |
+|---|---:|---:|
+| Tasks | 32 | 46 |
+| selected_label | 0（Count） | 3（Split8） |
+| selected_mode | 0 | 0 |
+| gate | 0 | 0 |
+| Planner model | 830.4190 | 239.0185 |
+| Planner oracle 单次调用（μs） | 68.88 | 162.13 |
+| Max clipped tiles | 4096 | 512 |
+| DevicePlan Pack（μs） | 28.35 | 142.82 |
+| H2D submit + stream synchronize（μs） | 127.26 | 42.57 |
+
+Planner 标签来自 `planner_core.hpp`：`Count=0`、`Split2=1`、`Split4=2`、`Split8=3`。因此 V08 Adaptive 明确选择 **Split8**，并产生 46 Tasks；不是 General/Effective 候选。该策略的 `gate=0`，表示没有触发 Planner 的收益门控回退。
+
+Graph Replay P50（μs）：
+
+| 指标 | Count | Adaptive | 降幅 |
+|---|---:|---:|---:|
+| Score | 733.229 | 118.182 | 83.88% |
+| Three-stage | 880.539 | 156.259 | 82.25% |
+| Direct | 868.192 | — | — |
+
+Three-stage 加速比约 **5.64x**。该结果仅代表 Graph Replay 的 Kernel 执行时间，不包含 Host Planner、Pack、H2D 和同步成本。
+
+DevicePlan / H2D 证据：
+
+| 策略 | DevicePlan Tasks | Pack SHA256 | H2D submit + sync（μs） |
+|---|---:|---|---:|
+| Count | 32 | `00e6bbfa30eec568ae504a990c40a00425daf9ed866ba8309c1726c43717a38e` | 127.26 |
+| Adaptive | 46 | `117fb0b12e1093c38ab37bc4b5f174fd5adc2f71a5523c8c06f7f26804180856` | 42.57 |
+
+字段 Binding 均指向同一份 6688 Bytes DevicePlan 的固定偏移：Score Control=0、Local Control=32、Global Control=64、QueueOffsets=96、Tasks=256、RowOffsets=4352、RowIds=4640。
+
+### 9.7 C2.2 旧路径对照与解释
+
+此前 C2.2 V08 旧 Binding 路径 Three-stage P50：Count 875.36 μs、Adaptive 153.34 μs。C2.2.1 DevicePlan 直连路径分别为 880.539 μs、156.259 μs，当前单次结果分别高约 0.59%、1.90%。
+
+这组差异不足以单独判断为确定性回归或噪声：当前数据没有提供多轮分布、置信区间或配对采样。现阶段可得出的结论是，DevicePlan 直连后 V08 的 Kernel 仍保持相近量级的 Graph Replay 性能，同时完成了真实 DevicePlan Binding 验证；是否存在小幅计算开销，需在统一条件下做重复配对测量。
+
+### 9.8 阶段状态更新
+
+截至本次 V08 结果：
+
+| 验证项 | 状态 |
+|---|---|
+| C2.2.1 Smoke | PASS |
+| C2.2.1 V07 | PASS |
+| C2.2.1 V08 | PASS |
+| C2.2.1 V09 | 待执行 |
+| C2.2.1 V10 | 待执行 |
+| H2D 不立即 Host synchronize 的同流异步链 | 待验证 |
+| Planner + Pack + H2D + Kernel 完整端到端成本 | 待测量 |
+
+V08 是第二个通过 DevicePlan 直连 Kernel 的变长场景，并证明 Planner 在该输入下能够从 Count 切换到 Split8，产生 46 Tasks，且三阶段 Exact TopK 检查通过。它仍不构成完整生产 Forward 或端到端收益验收。
