@@ -2,6 +2,11 @@
 #include "api.h"
 #include "context.h"
 extern "C" uint32_t kvip_prepare_shape(rotating::RuntimeShape* shape) { return rotating::PrepareShape(shape); }
+#if defined(KVIP_ENABLE_NEXTGEN_DYNAMIC) && KVIP_ENABLE_NEXTGEN_DYNAMIC
+extern "C" uint32_t kvip_nextgen_prepare_shape(rotating::RuntimeShape* shape) {
+    return rotating::PrepareNextgenShape(shape);
+}
+#endif
 extern "C" uint32_t aclrtlaunch_v9_init_kernel(uint32_t,void*,void*,uint32_t,void*,
     uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
 static uint32_t LaunchInit(void* bindings,void* stream,const rotating::RuntimeShape* shape,void* workspace,uint32_t fullReset) {
