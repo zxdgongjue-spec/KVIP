@@ -82,7 +82,8 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
                   ordered_Index_checked_rows=CALLS*batch, private_CQ_checked_queries=CALLS*batch*4,
                   exact_ID_sets=frozen.exact, traffic=frozen.traffic, schedules=schedules)
     if paired_topk:
-        proofs.update(li_skip_unchanged_topk=launch.skip_unchanged_topk, ordered_row_work=frozen.work)
+        proofs.update(li_skip_unchanged_topk=launch.skip_unchanged_topk, li_cold_key_ahead=launch.cold_key_ahead,
+                      ordered_row_work=frozen.work)
     return result
 
 

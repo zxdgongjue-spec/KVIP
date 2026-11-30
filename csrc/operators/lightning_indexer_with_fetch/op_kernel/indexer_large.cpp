@@ -47,6 +47,9 @@ __aicore__ inline void QuantLightningIndexerKernel<T>::ProcessLargeScore(uint32_
         }
         if (!banksPrimed) PrimeLargeBanks();
     } else {
+#if KVIP_MATRIX_COLD_KEY_AHEAD
+        matmulService.SetColdReadEnd(cold ? end : 0);
+#endif
         matmulService.AllocEventID();
     }
     uint32_t loop = 0, scaleLoop = 0;

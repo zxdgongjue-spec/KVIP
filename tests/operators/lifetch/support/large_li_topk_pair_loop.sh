@@ -2,6 +2,7 @@
 
 run_large_li_topk_pair() {
     local arm flag group batch block trace pair cell backup receipt placement prepared_bank marker
+    local read_flag skip_flag
     local -a order
     for arm in control candidate; do
         mkdir -p "$out/$arm"
@@ -43,7 +44,13 @@ run_large_li_topk_pair() {
                         flag=0
                         if [[ $arm == candidate ]]; then flag=1; fi
                         echo "CASE_BEGIN G$group BS$batch $arm block=$block physical_NPU=$peer_physical_npu" >&3
-                        KVIP_MATRIX_SKIP_UNCHANGED_TOPK="$flag" run_arm "$group" "$batch" "$trace" fused "$pair"
+                        read_flag=0
+                        skip_flag="$flag"
+                        if [[ ${PEER_LI_COLD_READ_PAIR:-0} == 1 ]]; then
+                            read_flag="$flag"
+                            skip_flag=0
+                        fi
+                        KVIP_MATRIX_COLD_KEY_AHEAD="$read_flag" KVIP_MATRIX_SKIP_UNCHANGED_TOPK="$skip_flag" run_arm "$group" "$batch" "$trace" fused "$pair"
                         "$PYTHON" -B "$workers/large_batch_placement.py" get "$cell/thp.json" >/dev/null
                         if [[ -n $receipt ]]; then
                             "$PYTHON" -B "$workers/large_batch_placement.py" compare "$receipt" "$cell/thp.json"
@@ -54,6 +61,13 @@ run_large_li_topk_pair() {
                 done
             done
             "$PYTHON" -B "$workers/large_li_topk_pair_report.py" "$out" --cell "$group" "$batch" >&3
+            if [[ ${PEER_LI_COLD_READ_PAIR:-0} == 1 && $batch == 32 && $group == 10 ]]; then
+                "$PYTHON" -B "$workers/large_li_topk_pair_report.py" "$out" --screen >&3 || {
+                    local status=$?
+                    if [[ $status == 3 ]]; then return 0; fi
+                    return "$status"
+                }
+            fi
         done
     done
     "$PYTHON" -B "$workers/large_li_topk_pair_report.py" "$out" >&3

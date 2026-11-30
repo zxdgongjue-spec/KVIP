@@ -23,7 +23,9 @@ def read_block(root, group, batch, block, arm):
     times, version, identity = checked_block(arm_root, group, batch, block)
     path = arm_root / f"g{group}/bs{batch}/block{block}/fused/packed_result.json"
     result = json.loads(path.read_bytes())
-    if result["li_skip_unchanged_topk"] is not (arm == "candidate"):
+    cold_read = root.name.startswith("large-q4-li-cold-read-")
+    if (result["li_skip_unchanged_topk"] is not (arm == "candidate" and not cold_read)
+            or result.get("li_cold_key_ahead", False) is not (arm == "candidate" and cold_read)):
         raise ValueError(f"Wrong LI option in {path}")
     times.update({stage: mean(s[stage] for s in result["samples"]) for stage in ("LI1", "LI23")})
     if any(not isfinite(times[stage]) or times[stage] <= 0 for stage in METRICS):
@@ -71,19 +73,39 @@ def compare(root, group, batch):
     for arm in ARMS:
         print(f"G{group} BS{batch} {arm} " + " ".join(f"{s}_mean_us={means[arm][s]:.2f}" for s in METRICS))
     print(f"G{group} BS{batch} saved_us " + " ".join(f"{s}={saved[s]:+.2f}" for s in METRICS)
+          + " LI23_saved_by_block_us=" + "/".join(f"{b['saved_us']['LI23']:+.2f}" for b in blocks)
+          + " graph_saved_by_block_us=" + "/".join(f"{b['saved_us']['graph']:+.2f}" for b in blocks)
           + " LI_saved_by_block_us=" + "/".join(f"{b['saved_us']['LI']:+.2f}" for b in blocks))
     return dict(group=group, batch=batch, mean_us=means, saved_us=saved,
                 ordered_row_work=paired, blocks=blocks, kernels=kernels)
+
+
+def consistently_faster(cell):
+    return all(block["same_counts"] == 10
+               and block["saved_us"]["LI23"] > 0
+               and block["saved_us"]["graph"] > 0 for block in cell["blocks"])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--cell", type=int, nargs=2, metavar=("GROUP", "BS"))
+    parser.add_argument("--screen", action="store_true", help="Check the first three BS32 pairs before expanding")
     args = parser.parse_args()
     root = args.root.resolve(strict=True)
     if field(root, "physical_npu") != "0":
         raise ValueError(f"Expected physical NPU0 at {root}")
+    if args.screen:
+        if args.cell or not root.name.startswith("large-q4-li-cold-read-"):
+            parser.error("the pilot is specific to the B20 cold Index K read pair")
+        cells = [compare(root, group, 32) for group in (7, 2, 10)]
+        expand = all(consistently_faster(cell) for cell in cells)
+        target = root / "li_cold_read_pilot.json"
+        atomic_json(target, dict(expand=expand, cells=cells))
+        print(f"PILOT={'EXPAND' if expand else 'STOP'} LI_PAIR_REPORT={target}")
+        if not expand:
+            raise SystemExit(3)
+        return
     if args.cell:
         group, batch = args.cell
         if group not in GROUPS or batch not in BATCHES:
@@ -91,8 +113,12 @@ def main():
         compare(root, group, batch)
         return
     cells = [compare(root, group, batch) for batch in BATCHES for group in GROUPS]
-    target = root / "li_topk_pair.json"
+    cold_read = root.name.startswith("large-q4-li-cold-read-")
+    target = root / ("li_cold_read_pair.json" if cold_read else "li_topk_pair.json")
     atomic_json(target, dict(site="B20", physical_npu=0, revision=field(root, "native"), cells=cells))
+    if cold_read:
+        uniform = all(consistently_faster(cell) for cell in cells)
+        print(f"ALL_15_PAIRED_LI23_AND_GRAPH={'PASS' if uniform else 'MIXED'}")
     print(f"LI_PAIR_REPORT={target}")
 
 

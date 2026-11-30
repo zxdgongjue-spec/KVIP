@@ -49,6 +49,11 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
     stream_guard = bool(os.environ.get("BS32_STREAM_FIXED_ROOT"))
     matrix = os.environ.get("KVIP_LARGE_MATRIX_LI") == "1"
     skip_unchanged = os.environ.get("KVIP_MATRIX_SKIP_UNCHANGED_TOPK") == "1"
+    cold_key_ahead = os.environ.get("KVIP_MATRIX_COLD_KEY_AHEAD") == "1"
+    if cold_key_ahead:
+        if not matrix or skip_unchanged:
+            raise ValueError("Cold Index K read-ahead require the unmodified matrix TopK path")
+        digest.update(b":cold-key-ahead")
     if skip_unchanged:
         if not matrix:
             raise ValueError("Skipping unchanged TopK writes requires the matrix LI")
@@ -121,6 +126,8 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
                     configure.append("-DKVIP_LARGE_MATRIX_LI=ON")
                 if skip_unchanged:
                     configure.append("-DKVIP_MATRIX_SKIP_UNCHANGED_TOPK=ON")
+                if cold_key_ahead:
+                    configure.append("-DKVIP_MATRIX_COLD_KEY_AHEAD=ON")
                 if stream_arm == "stream":
                     configure.append("-DKVIP_BS32_STREAM_RANK=ON")
                 if stream_guard:
@@ -146,6 +153,7 @@ def build(experiment_source, normal_library, sdk_build, soc, policy="two-cold", 
     launch.restype = ctypes.c_uint32
     launch.matrix_li = matrix
     launch.skip_unchanged_topk = skip_unchanged
+    launch.cold_key_ahead = cold_key_ahead
     if matrix:
         launch.matrix_library = str(library.resolve())
     launch.trace_only = trace_sibling
