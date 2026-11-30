@@ -812,3 +812,65 @@ Count 为 32 Tasks；Adaptive 为 46 Tasks。两条路径均通过 Score、Eager
 Count 的单次提交 wall time 明显偏高，不能解释为 DMA 传输耗时；它可能包含 Runtime / ACL 首次调用成本。Adaptive Pack 为 145.74 μs，也应纳入完整链路成本评估。后续需要通过重复配对测量，分别统计首次调用和稳态 Host Pack、API submit、Stream 完成时间。
 
 **阶段判断：C2.2.2 的 Smoke、V07 Split4、V08 Split8 均已通过同流异步验证。V08 证明 46 Tasks 的动态计划能够进入完整 Score → Local → Global 执行链。下一步继续 V09 Fill、V10 有效 Query 变化；随后单独验收 Host Planner + Pack + H2D + Kernel 的完整链路成本。**
+
+
+### 9.17 C2.2.2 V09：Fill 动态切分同流异步通过
+
+证据目录：`/tmp/nextgen-c222-async-v09-npu7-20261130`。
+
+执行环境：Ascend950DT_9582 / CANN 9.2.1 / 物理 NPU 7；测试 Commit：`49e35584bf53dcc7ce8b7ee93c93feba595b3f6a`；统一 Bridge：`/tmp/nextgen-v4-c21-unified.lnlIwW/on/libv9_bridge.so`。
+
+最终 Gate 全部通过：
+
+- `C2_2_2_ASYNC_CHAIN_PASS`
+- `C2_2_STATUS_NPU_PASS`
+- `C2_2_2_V09_ASYNC_PASS`
+- Evidence SHA256 与 Input SHA256 全部通过。
+
+#### Count / Adaptive 结果
+
+| 指标 | Count | Adaptive |
+|---|---:|---:|
+| Tasks | 32 | 48 |
+| selected_label | 0 | 4 |
+| selected_mode | 0 | 0 |
+| gate | 0 | 0 |
+| model | 862.4762 | 667.9489 |
+| planner_one_call_us | 79.89 | 203.61 |
+| max_clipped_tiles | 4096 | 2560 |
+| Score P50（μs） | 746.269 | 485.032 |
+| Three-stage P50（μs） | 897.953 | 592.309 |
+| Direct P50（μs，仅 Count） | 885.975 | — |
+
+Adaptive Three-stage 相对 Count 的加速比为 `897.953 / 592.309 = 1.516×`，Kernel P50 耗时降低约 `34.04%`；Score P50 加速比约 `1.539×`，耗时降低约 `35.01%`。Planner Model 预测值下降约 `22.55%`，但 Planner 实际调用时间从 `79.89 μs` 增至 `203.61 μs`，约为 Count 的 `2.55×`。预测成本与实际 Host 规划耗时必须分开评价。
+
+V09 的 Fill 计划为 48 Tasks、max clipped tiles 2560。该结果是 V09 输入和当前设备状态下的配对 Kernel Graph Replay 观测，不代表端到端 Forward 加速比，也不能直接与不同输入形态的 V07/V08 横向比较。
+
+#### 异步链路验收
+
+Count 与 Adaptive 均输出：
+
+- `same_stream=true`
+- `host_sync_count_between_h2d_and_global=0`
+- `chain_sync_count=1`
+
+Count 为 32 Tasks；Adaptive 为 48 Tasks。两条路径均通过 Score、Eager TopK、Graph Replay、Completion、Guard 和 Exact TopK 顺序检查。最终同步后 DevicePlan 回读校验通过，SHA256 分别为：
+
+- Count：`af6e7a92a0c89ee7069d49f8283e0a18e29b86a4e855e3cc4596a7bce9d70e85`
+- Adaptive：`46a3b6643b0f3a07e7f75be7d36830fa014d4bd5f2b702ad7ad519faf970175c`
+
+两种策略的 DevicePlan 均为 6688 Bytes，绑定布局保持一致。
+
+#### Host Planner / Pack / H2D 提交观测
+
+| Host 阶段 | Count | Adaptive |
+|---|---:|---:|
+| Planner one call（μs） | 79.89 | 203.61 |
+| DevicePlan Pack（μs） | 81.90 | 310.64 |
+| H2D API submit wall time（μs） | 3003.59 | 38.39 |
+
+Planner + Pack 的观测值分别为 `161.79 μs` 和 `514.25 μs`。Adaptive 比 Count 多出 `352.46 μs`，而本轮 Three-stage Kernel P50 节省 `305.64 μs`。这构成一个明确的 Host 开销风险信号：如果这些阶段在真实 Forward 中按当前测量口径串行发生，Host 新增成本可能抵消甚至超过 Kernel 节省。但目前 Planner/Pack 单次 Host 计时与 Graph Replay P50 并非同一端到端测量，不能直接据此判定净收益为负；必须通过统一的端到端时间线和重复配对样本验证。
+
+Count 的 H2D API submit wall time 为 `3003.59 μs`，Adaptive 为 `38.39 μs`，两者相差悬殊。这是 Host API 提交区间的单次墙钟时间，不是 DMA 传输耗时；很可能混入 Runtime / ACL 首次调用、初始化或系统调度因素。不得将其解释为 Count 的真实 H2D 慢 78 倍，也不得作为传输带宽结论。下一轮需要明确 warm-up、重复次数、配对顺序，并同时记录 API submit 与最终 Stream 完成时间。
+
+**阶段判断：C2.2.2 的 Smoke、V07 Split4、V08 Split8、V09 Fill 均已通过同流异步验证。V09 证明 48 Tasks 的 Fill 计划能够进入完整 Score → Local → Global 执行链。当前最大的待解决问题已经不只是异步正确性，而是 Planner + Pack 的 Host 成本是否会吞噬 Kernel 收益。下一步完成 V10 有效 Query 变化，再进行统一口径的端到端 Host/Device 时间线分析；在这之前不应宣称生产 Forward 已获得净加速。**
