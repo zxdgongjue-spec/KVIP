@@ -34,6 +34,7 @@ grep -Fq 'B1_H128K_DYNAMIC_PROBE F18_one128k_15short label=7 mode=1 N=46 max_til
 grep -Fq 'B1_H128K_DYNAMIC_PROBE F19_two128k_14short_q56 label=7 mode=1 N=61 max_tiles=240 max_trunks=9 count_max=1024 auto_max=240 selected_split=1' "$OUT/run.log"
 grep -Fxq B4_DEVICE_PLAN_HOST_CONTRACT_PASS "$OUT/run.log"
 grep -Fxq C2_1_VARLEN_DEVICE_PLAN_HOST_CONTRACT_PASS "$OUT/run.log"
+grep -Fxq C2_1_NEXTGEN_SHAPE_ADMISSION_PASS "$OUT/run.log"
 sha256sum "$OUT/test" "$OUT/run.log" "$OUT/source-sha256.txt" > "$OUT/evidence-sha256.txt"
 echo C2_1_VARLEN_DEVICE_PLAN_CPU_REGRESSION_PASS
 echo "OUTPUT_DIR=$OUT"
