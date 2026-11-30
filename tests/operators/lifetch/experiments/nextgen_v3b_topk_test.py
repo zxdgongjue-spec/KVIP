@@ -377,15 +377,15 @@ def device_run(a,h,ks,aq,vis,plans):
                     cs=cs,ci=ci,final=final,flat=flat,
                     completion=(score_completion,local_completion,global_completion),
                     binds=(binding,lb,gb),keep=keep)
-            # All device tensors and pointer bindings now exist. Enqueue DevicePlan
-            # H2D only after these allocations/copies, then keep the same stream
-            # for reset + Score/Local/Global in async-chain mode.
+            # Finish all allocations, bindings and output initialization before
+            # H2D. In async-chain mode the stream order is then exactly:
+            # DevicePlan H2D -> Score -> Local -> Global.
+            reset(st)
             if a.device_plan:
                 st["plan_h2d_elapsed_us"]=enqueue_device_plan(
                     api,host_plan,plan_dev,stream,label,n,plan_pack_once_us,
                     plan_raw,plan_sha256,async_chain=a.async_chain)
             states[label]=st
-            reset(st)
             print("V3B_SCORE_BEGIN",a.case,label,flush=True)
             if a.async_chain:
                 # H2D was enqueued by enqueue_device_plan() on this same stream.
