@@ -127,15 +127,21 @@ extern "C" __global__ __aicore__ void v9_b16_score_clip_kernel(GM_ADDR bindings)
     if(core>=kAics) return;
     auto ctrl=reinterpret_cast<__gm__ const uint32_t*>(a[12]);
     auto status=reinterpret_cast<__gm__ uint32_t*>(a[13]);
+    auto completion=reinterpret_cast<__gm__ uint32_t*>(a[15]);
     uint32_t h=ctrl[2], count=ctrl[3], trace=ctrl[4];
     if(ctrl[0]!=kMagic || ctrl[1]!=2 || (h<8192U || h>524288U || h%256U!=0) ||
-       count==0 || count>kMaxTasks || trace>1) return;
+       count==0 || count>kMaxTasks || trace>1) {
+        if ASCEND_IS_AIV {
+            nextgen::PublishStageStatus(completion,lane,
+                nextgen::kStageErrorBase+9,0,0,9);
+        }
+        return;
+    }
     auto offsets=reinterpret_cast<__gm__ const uint32_t*>(a[10]);
     auto tasks=reinterpret_cast<__gm__ const Task*>(a[11]);
     auto qlen=reinterpret_cast<__gm__ const uint32_t*>(a[5]);
     auto klen=reinterpret_cast<__gm__ const uint32_t*>(a[6]);
     auto visible=reinterpret_cast<__gm__ const uint32_t*>(a[14]);
-    auto completion=reinterpret_cast<__gm__ uint32_t*>(a[15]);
     uint32_t first=offsets[core], last=offsets[core+1], tiles=0,active=0;
     bool valid=offsets[0]==0 && offsets[kAics]==count && first<=last && last<=count;
     for(uint32_t i=first;valid && i<last;++i) {
