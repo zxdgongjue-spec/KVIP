@@ -645,3 +645,51 @@ Host: verify DevicePlan bytes + Completion + Guard + Exact TopK
 - 输出 Buffer 初始化提前到 H2D 之前：`471e730fd23786e9697d32a8b564eb8e9408cf1f`。
 
 **状态：测试实现已提交；尚未在 Ascend NPU 上执行。** 不能把代码审计通过等同于异步链路运行通过。首轮先跑 Smoke，再跑 V07～V10，Count / Adaptive 两种计划均必须输出 `V3B_ASYNC_CHAIN_PASS`，Runner 最终输出 `C2_2_2_ASYNC_CHAIN_PASS`，并通过 Evidence SHA256 校验。
+
+
+### 9.14 C2.2.2 Smoke：NPU 7 同流异步链首次通过
+
+证据目录：`/tmp/nextgen-c222-async-smoke-npu7-20261130`。
+
+执行环境：Ascend950DT_9582 / CANN 9.2.1 / 物理 NPU 7；测试 Commit：`85f1b2b52999e1c932ef1cd3f76a6f163428f549`；统一 Bridge：`/tmp/nextgen-v4-c21-unified.lnlIwW/on/libv9_bridge.so`。
+
+最终 Gate：
+
+- `C2_2_2_ASYNC_CHAIN_PASS`
+- `C2_2_STATUS_NPU_PASS`
+- `C2_2_2_ASYNC_SMOKE_PASS`
+- Evidence SHA256 与 Input SHA256 全部通过。
+
+Count 与 Adaptive 两种 Host 策略都通过同流链：
+
+`DevicePlan H2D → Score → Local TopK → Global TopK → one explicit stream synchronize`。
+
+两种策略均报告 `same_stream=true`、`host_sync_count_between_h2d_and_global=0`、`chain_sync_count=1`、`tasks=32`。同步后 DevicePlan 6688 Bytes 逐字节回读一致，Score、Completion、Guard、Local/Global Exact TopK 和 Graph Replay 检查通过。
+
+Smoke 的 Planner 数据：
+
+| 指标 | Count | Adaptive |
+|---|---:|---:|
+| Tasks | 32 | 32 |
+| selected_label | 0 | 0 |
+| gate | 0 | 1 |
+| model | 38.4951 | 38.4951 |
+| planner_one_call_us | 70.94 | 24.30 |
+| max_clipped_tiles | 64 | 64 |
+| Score P50（μs） | 34.119 | 34.114 |
+| Three-stage P50（μs） | 56.016 | 56.021 |
+
+Adaptive 被 Gate 拒绝切分，故该 Smoke 只验证异步执行链和 Count 等价计划；它不验证 Split4 / Split8 / Fill 的异步执行。
+
+#### H2D Host submit 计时观察与测试日志修正
+
+`V3B_DEVICE_PLAN_H2D_ENQUEUED` 记录的 Host submit wall time：
+
+- Count：1331.53 μs。
+- Adaptive：24.48 μs。
+
+Count 首次调用明显偏高，可能包含 Runtime / ACL 首次调用开销；这只是 Host API 提交区间的单次墙钟时间，不是 H2D DMA 传输耗时，也不能据此推断链路性能。后续场景应使用配对重复样本，区分首次调用与稳态提交成本。
+
+Smoke 的最终 `V3B_DEVICE_PLAN_H2D_PASS` JSON 曾将 `h2d_submit_us` 打印为 null。审计发现是日志字段引用了未赋值的局部变量，而实际提交时间已经保存在 `st["plan_h2d_elapsed_us"]`，不影响 H2D 提交、Stream 排序、同步后 DevicePlan 比对或 Kernel 正确性。已在提交 `f174924a5bad56bd2ddcc3ee2254f7a0d0066c88` 修正日志取值并增加非空断言；Smoke 证据仍对应原测试 Commit，后续 V07 起使用修正后的版本。
+
+**阶段判断：C2.2.2 的 Smoke 异步链路通过；进入真正的动态切分异步验证。下一场景 V07（Split4，2×512K + 14×64K）是首个关键验收点。**
