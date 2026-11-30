@@ -594,3 +594,53 @@ V07 与 V10 的 Key Length 完全相同，均为 2×512K + 14×64K；二者均�
 6. Count 与 Adaptive 均执行；至少重复多轮，检查 H2D/Kernel 顺序、Host Buffer 生命周期、Completion epoch、Exact TopK 和错误返回。
 
 该测试通过后，再做 Planner + Pack + H2D + Score + Local + Global 的端到端配对计时，分别报告 Host 规划、Pack、H2D 提交、等待/同步、Kernel 和总延迟。之后再决定是否进入 C2.3 Persistent Workspace / Context allocation；在此之前不接入生产 Forward。
+
+
+### 9.13 C2.2.2 Same-Stream Async Chain：测试实现已提交，等待 NPU 验证
+
+在 C2.2.1 五组场景完成后，新增了 opt-in 的同流异步验证路径。该改动仅修改实验测试代码和 Runner，不修改 Kernel、DevicePlan ABI、C++ Host Wrapper 或生产 Forward；默认关闭时，原 C2.2.1 测试行为保持不变。
+
+实现文件：
+
+- `tests/operators/lifetch/experiments/nextgen_v3b_topk_test.py`
+  - 新增 `prepare_device_plan()`：完成 pinned Host DevicePlan Pack、ABI 字段检查和 Device Buffer 分配，不提交 H2D。
+  - 新增 `enqueue_device_plan()`：在调用者指定的 Stream 上提交 `kvip_nextgen_stage_device_plan`；异步模式不立即 Host Synchronize。
+  - 新增 `--async-chain`：先完成所有 NPU Tensor / Binding 创建及输出 Buffer 初始化，再提交 H2D；随后在同一 Stream 上依次提交 Score、Local TopK、Global TopK，只在 Global 入队后显式同步一次。
+  - pinned Host DevicePlan 由状态对象的 `keep` 持有，直到最终 Stream Synchronize；同步后再回读 DevicePlan 并与 Host 原始 6688 Bytes 逐字节比对。
+  - 最终检查 Score、Completion、Guard、Local TopK、Global TopK Exact Order。
+- `tests/operators/lifetch/experiments/run_nextgen_v4_c2_status_npu.sh`
+  - 新增环境开关 `NEXTGEN_C2_ASYNC_CHAIN=1`。
+  - 默认 `0` 时保持 C2.2.1 原路径；设为 `1` 时传递 `--async-chain`，并要求 Count 与 Adaptive 均出现 `V3B_ASYNC_CHAIN_PASS)。
+  - 两种模式继续使用相同的输入哈希、Library 哈希和 Evidence SHA256 归档。
+
+实现后的预期 Stream 顺序：
+
+```text
+Host: Pack + validate pinned DevicePlan
+Host: allocate DevicePlan + all other device buffers / bindings
+Stream: reset output / completion buffers
+Stream: aclrtMemcpyAsync(DevicePlan H2D)
+Stream: Score
+Stream: Local TopK
+Stream: Global TopK
+Host: one explicit stream synchronize
+Host: verify DevicePlan bytes + Completion + Guard + Exact TopK
+```
+
+关键审计点：
+
+1. H2D 被推迟到所有其他 NPU Tensor 和 Binding 创建完成之后，避免在 H2D 与 Global Kernel 之间再创建可能触发 Host→Device 数据搬运的 Binding Tensor。
+2. 输出和 Completion Buffer 初始化在 H2D 之前完成；H2D 后不再插入 reset 操作。
+3. H2D 与三个 Kernel 使用同一个 `stream.npu_stream`；三个 C++ Kernel Wrapper 仅调用对应 `aclrtlaunch_*`，不执行隐藏 Stream Synchronize。
+4. pinned Host Buffer 保持引用且不被修改，直到最终同步完成。
+5. DevicePlan D2H 回读与逐字节校验发生在最终同步之后，不参与 H2D→Global 的异步执行链。
+
+代码提交记录：
+
+- Same-stream test path：`5264302d3eb3781121d2d204847808776f11c497`。
+- Runner opt-in：`71279adebd1cded218f6cf458a574a0829abbb14`。
+- Binding/Buffer 初始化顺序修正：`471e730fd23786e9697d32a8b564eb8e9408cf1f`。
+- Async chain marker 语义修正：`954dec2b4df882604e2ab6e71ca97dc121b1b817`。
+- 最新注释修正：`b2c7bfd9393c55968a8bdad63e2ba2b1669f7da4`。
+
+**状态：测试实现已提交；尚未在 Ascend NPU 上执行。** 不能把代码审计通过等同于异步链路运行通过。首轮先跑 Smoke，再跑 V07～V10，Count / Adaptive 两种计划均必须输出 `V3B_ASYNC_CHAIN_PASS)，Runner 最终输出 `C2_2_2_ASYNC_CHAIN_PASS`，并通过 Evidence SHA256 校验。
