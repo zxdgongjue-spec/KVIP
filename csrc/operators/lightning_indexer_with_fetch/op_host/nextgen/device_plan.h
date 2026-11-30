@@ -34,9 +34,11 @@ static_assert(offsetof(DevicePlan,row_offsets)==4352);
 static_assert(offsetof(DevicePlan,row_ids)==4640);
 static_assert(sizeof(DevicePlan)==6688);
 
-// CPU-only checked pack. All 16 physical key lengths must equal H.
-// key_lengths[16] and visible[64] are the same host values used for planning;
-// device consumers reuse their existing device buffers. Output must be
+// CPU-only checked pack. H is the common physical Score row stride/capacity;
+// key_lengths[b] is request b's actual physical K_b and may be shorter than H.
+// Require 2K <= K_b <= H <= 512K, K_b aligned to 128 and H aligned to 256.
+// visible[64] contains per-query exclusive visible ends; zero denotes padding.
+// Device consumers reuse their existing device buffers. Output must be
 // disjoint from inputs. On rejection output is unchanged.
 // This is stage geometry only, not admission to production Finalizer/RuntimeShape.
 // Returns 0, -1 (geometry/metadata), -2 (descriptor), -3 (visibility).
