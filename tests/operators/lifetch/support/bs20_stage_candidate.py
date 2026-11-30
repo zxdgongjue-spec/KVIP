@@ -111,7 +111,8 @@ def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=
     if final_counts is not None and len(final_counts)!=len(states):
         raise ValueError("Missing per-state guarded GET counts")
     _, normal, sdk, soc, _ = states[0].large_window_build_args
-    if ready_prefix and (final_counts is None or index_workers is not None):
+    if ready_prefix and ((final_counts is None and not getattr(states[0].large_window_launch, "window_flow", False))
+                         or index_workers is not None):
         raise ValueError("The prefix pair needs captured GET counts and the default Index ownership")
     options = {"ready_prefix": True} if ready_prefix else {}
     lib, identity = build(timed_repo,normal,sdk,soc,arm,batch,flow=flow is not None,**options)
@@ -125,9 +126,11 @@ def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=
         checked_workspace(state.forward,batch=batch,validate_only=True)
         if ready_prefix:
             # Binding.reserved[6] is unoccupied on the fixed BS32 paired-tail path.
-            if int(target[13].item()) != 0:
+            tick = getattr(state, "_bs32_first_private_tick", None)
+            if int(target[13].item()) != (tick.data_ptr() if tick is not None else 0):
                 raise ValueError("First-private-CQ measurement requires unused binding reserved[6]")
-            tick = torch.zeros((batch,4,16),dtype=torch.int64,device=state.device)
+            if tick is None:
+                tick = torch.zeros((batch,4,16),dtype=torch.int64,device=state.device)
             state._bs32_first_private_tick = tick
             target[13] = tick.data_ptr()
         prior_probe = getattr(state, "_bs20_index_probe", None)

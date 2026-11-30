@@ -27,6 +27,7 @@ def install(op_kernel, source, build):
     (build / "staged_fetch_worker.h").write_text(worker)
 
     progress = (source / "fine_progress.h").read_text()
+    progress = replace(progress, "if (r->reserved[8]) {", "if (r->reserved[6]) {")
     progress = replace(progress, "    uint32_t refillMask{};", """
     uint64_t firstSeen[2]{};
     uint32_t refillMask{};""")

@@ -12,7 +12,9 @@ GUARD = Path(__file__).with_name("four_rank_guarded_jobs.inc")
 SENTINEL = -1
 
 
-def controlled_build(build):
+def controlled_build(build, *, window_flow=False, ordered=True):
+    if not ordered and not window_flow:
+        raise ValueError("Natural compilation is only used by the window flow experiment")
     def isolated(source, normal_library, sdk, soc, policy, *, trace_sibling=False):
         if policy != "four-ranks" or trace_sibling:
             raise ValueError("The guarded context is only valid for the fixed four-window timing kernel")
@@ -36,11 +38,19 @@ def controlled_build(build):
             if text.count(anchor) != 1:
                 raise ValueError("Unexpected native four-window queue construction")
             guard = GUARD.read_bytes()
-            h.write_text(text.replace(anchor, guard.decode().rstrip()))
-            # The isolated compiler cache hashes every file in this directory.
-            (copied / "ordered_guard.inc").write_bytes(guard)
+            if ordered:
+                h.write_text(text.replace(anchor, guard.decode().rstrip()))
+                (copied / "ordered_guard.inc").write_bytes(guard)
+            if window_flow:
+                from window_flow_budget import install_budget_guard
+                from window_flow_cq import install
+                if ordered:
+                    install_budget_guard(tree, copied)
+                install(tree, copied)
             launch = build(copied, normal_library, sdk, soc, policy)
-            launch.frozen_guard_sha256 = hashlib.sha256(guard).hexdigest()
+            if ordered:
+                launch.frozen_guard_sha256 = hashlib.sha256(guard).hexdigest()
+            launch.window_flow = window_flow
             return launch
     return isolated
 
@@ -68,7 +78,8 @@ def extend_state(state, frozen, counts):
     torch, f = state.torch, state.forward
     if (state.history != 131328 or state.batch not in (20, 24, 28, 32)
             or state.rotating.runtime_shape.rounds != 4 or f.terminal is None
-            or not getattr(state.large_window_launch, "frozen_guard_sha256", None)
+            or not (getattr(state.large_window_launch, "frozen_guard_sha256", None)
+                    or getattr(state.large_window_launch, "window_flow", False))
             or f._context.numel() * f._context.element_size() != 352):
         raise ValueError("Unexpected URMA ABI or cold image for ordered prefetch control")
     fixed = torch.from_numpy(frozen).to(state.device)
