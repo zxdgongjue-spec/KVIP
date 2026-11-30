@@ -4,11 +4,12 @@ set -euo pipefail
 repo=${1:?KVIP repository}
 rev=${2:?controller revision}
 mode=${3:-b24}
-[[ $rev =~ ^[0-9a-f]{40}$ && $# -le 3 ]] || exit 2
+[[ $rev =~ ^[0-9a-f]{40}$ && $# -le 5 ]] || exit 2
 [[ $(git -C "$repo" rev-parse --verify "$rev^{commit}") == "$rev" ]]
 work=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
 case "$mode" in
     b20-review)
+        [[ $# == 3 ]] || exit 2
         # Standard library only. Read both finished sessions on their original host.
         python=/usr/local/python3.12.13/bin/python3
         if [[ ! -x $python ]]; then python=python3; fi
@@ -16,18 +17,27 @@ case "$mode" in
             "$python" -B - "$work"
         exit
         ;;
-    b20) card=7 ;;
-    b20-npu0) card=0 ;;
-    b24)
-        card=3
-        archive="$work/peer-baseline/fixed-q4-packed.IWXS7N"
-        [[ -s $archive/packed_summary.json && $(<"$archive/physical_npu.txt") == 3 &&
-           $(<"$archive/host.txt") == "$(uname -n)" ]] || {
-            echo "Missing B24 NPU3 two-block archive: $archive" >&2; exit 1;
-        }
-        ;;
-    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION [b20|b20-npu0|b24|b20-review]" >&2; exit 2 ;;
+    b20) site=B20; card=${4-7} ;;
+    b20-npu0) [[ $# == 3 ]] || exit 2; site=B20; card=0 ;;
+    b24) site=B24; card=${4-3} ;;
+    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION b20|b24 PHYSICAL_CARD [tail-pair]" >&2; exit 2 ;;
 esac
+[[ $card =~ ^[0-7]$ ]] || { echo "Select one physical NPU, 0 through 7: $card" >&2; exit 2; }
+unset PEER_MATRIX_TAIL PEER_MATRIX_STUDY
+if (( $# == 5 )); then
+    [[ $5 == tail-pair ]] || { echo "Unknown matrix study: $5" >&2; exit 2; }
+    export PEER_MATRIX_STUDY=tail-pair
+fi
+archive=
+if [[ $site == B24 && $card == 3 ]]; then
+    source_archive="$work/peer-baseline/fixed-q4-packed.IWXS7N"
+    if [[ -s $source_archive/packed_summary.json && $(<"$source_archive/physical_npu.txt") == 3 &&
+          $(<"$source_archive/host.txt") == "$(uname -n)" ]]; then
+        archive=$source_archive
+    elif (( $# < 4 )); then
+        echo "Missing B24 NPU3 two-block archive: $source_archive" >&2; exit 1
+    fi
+fi
 mkdir -p "$work/fused-scan-sources"
 run="$work/fused-scan-sources/large-q4-matrix-$rev"
 exec 8>"$run.lock"
@@ -40,10 +50,10 @@ elif [[ ! -e $run ]]; then
 fi
 flock -u 8
 exec 8>&-
-if [[ $mode == b20 || $mode == b20-npu0 ]]; then
+if [[ -z $archive ]]; then
     archive="$run/tests/operators/lifetch/support/b24_npu3_ten_call_reference.json"
 fi
-export PEER_G2_WORK="$work" PEER_LOCAL_ONLY=1 PEER_PHYSICAL_NPU="$card" ASCEND_RT_VISIBLE_DEVICES="$card"
+export PEER_MATRIX_SITE="$site" PEER_G2_WORK="$work" PEER_LOCAL_ONLY=1 PEER_PHYSICAL_NPU="$card" ASCEND_RT_VISIBLE_DEVICES="$card"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 export PEER_REPLAY_PYTHON=${PEER_REPLAY_PYTHON:-$work/peer-baseline/python-da318bdb/bin/python}
 export FIXED_Q4_BATCHES='32 28 24 20' FIXED_Q4_GROUPS='7 2 10 4 17'

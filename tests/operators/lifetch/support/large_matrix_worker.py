@@ -36,10 +36,21 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
     if (not getattr(launch, "matrix_li", False) or launch.trace_only or launch.window_policy != "four-ranks"
             or any(s.batch != batch or s.large_window_launch is not launch for s in states)):
         raise ValueError("Unexpected LI combination or capture shape")
-    tail_symbol, tail_key = attach(states, timed, "fine_order")
-    if tail_symbol != f"v9_parallel_terminal_large_bs{batch}_fine_order":
-        raise ValueError(f"Unexpected measured tail: {tail_symbol}")
-    if any(getattr(s, "_bs20_flow", None) is not None or s._bs20_stage_guard is not None for s in states):
+    policy = os.environ.get("PEER_MATRIX_TAIL", "fine_order")
+    if policy == "dynamic":
+        from large_matrix_dynamic import bind_dynamic, read_dynamic_schedule
+        tail_symbol, tail_key, tail_library = bind_dynamic(states, launch)
+        expected_tail = None  # Profiler default checks the exact production large-tail symbol.
+    elif policy == "fine_order":
+        tail_symbol, tail_key = attach(states, timed, "fine_order")
+        if tail_symbol != f"v9_parallel_terminal_large_bs{batch}_fine_order":
+            raise ValueError(f"Unexpected measured tail: {tail_symbol}")
+        expected_tail = tail_symbol
+        tail_library = states[0]._bs20_stage_libraries[-1]._name
+    else:
+        raise ValueError(f"Unknown large-matrix tail policy {policy!r}")
+    if any(getattr(s, "_bs20_flow", None) is not None or getattr(s, "_bs20_stage_guard", None) is not None
+           for s in states):
         raise ValueError("The combined candidate requires natural GETs and an ungated tail")
     # FrozenPackedRound validates the TopK score, all selected KV bytes, per-Q
     # transport receipts, slot mappings and private queue isolation for every call.
@@ -47,7 +58,7 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
 
     def profile(*args, **kwargs):
         measurement = profile_fixed_graph_batch(*args, batch=batch, expected_li23=MATRIX_SYMBOL,
-                                                 expected_tail=tail_symbol, **kwargs)
+                                                 expected_tail=expected_tail, **kwargs)
         proofs.update(measurement["packed"])
         return measurement
 
@@ -57,14 +68,25 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
         raise ValueError("The ten-call combined candidate did not pass its measured checks")
     for state in states:
         check_natural_index(state, sequence.inputs)
-    schedules = [read_schedule(s, "fine_order") for s in states]
-    if any(s["retired_queries"] != batch * 4 or s["staged_pairs"] != batch - 16 for s in schedules):
+    if policy == "dynamic":
+        schedules = [read_dynamic_schedule(s) for s in states]
+    else:
+        schedules = [read_schedule(s, "fine_order") for s in states]
+        if any(s["staged_pairs"] != batch - 16 for s in schedules):
+            raise ValueError("Unexpected staged pair count")
+    if any(s["retired_queries"] != batch * 4 for s in schedules):
         raise ValueError("Unexpected two-row route or unfinished private CQ")
+    if os.environ.get("PEER_MATRIX_STUDY") == "tail-pair":
+        from bs20_roster_replay import committed
+        proofs["committed_work"] = [
+            committed(state, sequence.inputs, counts, resolve_queries=True)
+            for state, counts in zip(states, frozen.traffic, strict=True)
+        ]
     proofs.update(measured_cold_symbol=MATRIX_SYMBOL, measured_tail_symbol=tail_symbol, donor_phase=0,
                   li_build_fingerprint=launch.source_fingerprint, tail_build_fingerprint=tail_key,
                   li_binary_sha256=sha256(launch.matrix_library),
-                  tail_binary_sha256=sha256(states[0]._bs20_stage_libraries[-1]._name),
-                  window_ranks=list(FOUR_WINDOW_RANKS), tail_policy="fine_order", flow_gate=False,
+                  tail_binary_sha256=sha256(tail_library),
+                  window_ranks=list(FOUR_WINDOW_RANKS), tail_policy=policy, flow_gate=False,
                   ordered_Index_checked_rows=CALLS*batch, private_CQ_checked_queries=CALLS*batch*4,
                   exact_ID_sets=frozen.exact, traffic=frozen.traffic, schedules=schedules)
     return result
@@ -72,12 +94,13 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
 
 def run(args):
     from large_batch_pair import run as replay
+    from packed_hbm import CARDS
 
     if args.timed != Path(__file__).resolve().parents[4]:
         raise ValueError("LI, tail and replay controller require one clean, pinned checkout")
     card = os.environ.get("PEER_PHYSICAL_NPU")
-    if card not in ("0", "3", "7") or os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != card:
-        raise ValueError("Expected one matching physical card, B20 NPU0/NPU7 or B24 NPU3")
+    if card not in CARDS or os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != card:
+        raise ValueError("Expected a single visible physical NPU matching the selected card 0 through 7")
     if any(os.environ.get(key) for key in ("BS20_ROSTER_ARM", "BS20_ROSTER_FIXED_ROOT", "BS32_STREAM_ARM",
                                            "BS32_STREAM_FIXED_ROOT", "PEER_BS32_LI")):
         raise ValueError("A conflicting LI kernel or ordered GET replay override is set")

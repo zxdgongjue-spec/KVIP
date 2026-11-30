@@ -763,7 +763,7 @@ def run(args):
         validate_matrix_inputs(inputs)
     pages = ReplayPagePlan(sequence)
     fingerprint = input_digest(inputs, pages, donors)
-    if npu in ("0", "7") and os.environ.get("KVIP_LARGE_MATRIX_LI") == "1":
+    if os.environ.get("KVIP_LARGE_MATRIX_LI") == "1":
         history = Path(__file__).with_name("b24_npu3_ten_call_reference.json")
         matches = [r for r in json.loads(history.read_bytes())["cells"]
                    if (r["group"], r["batch"]) == (args.group, args.batch)]

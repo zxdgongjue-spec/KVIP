@@ -105,21 +105,23 @@ if [[ -n $tail_pair ]]; then
     paired_arm=bs20-tail-pair
 fi
 if [[ -n $matrix_archive ]]; then
-    if [[ ( ${PEER_PHYSICAL_NPU:-} == 7 || ${PEER_PHYSICAL_NPU:-} == 0 ) &&
-          ${ASCEND_RT_VISIBLE_DEVICES:-} == "$PEER_PHYSICAL_NPU" &&
-          $matrix_archive == "$controller_root/tests/operators/lifetch/support/b24_npu3_ten_call_reference.json" &&
-          -s $matrix_archive ]]; then
-        matrix_site=B20
-    elif [[ ${PEER_PHYSICAL_NPU:-} == 3 && ${ASCEND_RT_VISIBLE_DEVICES:-} == 3 &&
-            $matrix_archive == "$(cd "$work/peer-baseline" && pwd -P)/fixed-q4-packed.IWXS7N" ]]; then
-        matrix_site=B24
+    matrix_site=${PEER_MATRIX_SITE:?launch with large_q4_matrix.sh}
+    [[ ( $matrix_site == B20 || $matrix_site == B24 ) && ${PEER_PHYSICAL_NPU:-} =~ ^[0-7]$ &&
+       ${ASCEND_RT_VISIBLE_DEVICES:-} == "$PEER_PHYSICAL_NPU" ]] ||
+        { echo "Select a B20/B24 site and one physical card from 0 through 7" >&2; exit 2; }
+    if [[ -f $matrix_archive ]]; then
+        [[ $matrix_archive == "$controller_root/tests/operators/lifetch/support/b24_npu3_ten_call_reference.json" ]] || exit 2
     else
-        echo 'Use large_q4_matrix.sh with the matching B20 NPU0/NPU7 or B24 NPU3 reference.' >&2
-        exit 2
+        [[ $matrix_site == B24 && $PEER_PHYSICAL_NPU == 3 &&
+           $matrix_archive == "$(cd "$work/peer-baseline" && pwd -P)/fixed-q4-packed.IWXS7N" ]] || exit 2
     fi
     [[ $root == "$controller_root" && -z $paired_arm && -z $tail_pair && ${BS20_SCORE_DONOR_PHASE:-0} == 0 &&
        ${batches[*]} == "32 28 24 20" && ${groups[*]} == "7 2 10 4 17" ]] ||
         { echo 'Use the pinned large_q4_matrix.sh combination and original donor rows' >&2; exit 2; }
+    if [[ ${PEER_MATRIX_STUDY:-} == tail-pair ]]; then
+        groups=(7)
+        batches=(20 32)
+    fi
     paired_arm=large-q4-combined
     packed_blocks=2
 fi
@@ -136,7 +138,7 @@ if [[ $score_donor_phase != 0 || ${BS20_SCORE_HELPERS:-0} == 1 ]]; then
 fi
 if (( fixed )); then
     peer_physical_npu=${PEER_PHYSICAL_NPU:-${ASCEND_RT_VISIBLE_DEVICES:-4}}
-    if [[ $peer_physical_npu != 3 && $peer_physical_npu != 4 &&
+    if [[ -z $matrix_archive && $peer_physical_npu != 3 && $peer_physical_npu != 4 &&
           ! ( ( $peer_physical_npu == 0 || $peer_physical_npu == 7 ) && $standalone == 1 && -n $paired_arm ) ]] ||
         [[ -n ${ASCEND_RT_VISIBLE_DEVICES:-} && $ASCEND_RT_VISIBLE_DEVICES != "$peer_physical_npu" ]]; then
         echo "Select one matching physical card: 3 or 4, or 0 or 7 for the standalone BS20/BS32 paired experiments" >&2
@@ -216,7 +218,9 @@ if [[ -n $tail_pair ]]; then
     out=$tail_pair
     mkdir -p "$out"
 elif [[ -n $matrix_archive ]]; then
-    out="$area/large-q4-matrix-$matrix_site-NPU$peer_physical_npu-$native-$(</proc/sys/kernel/random/boot_id)"
+    matrix_prefix=large-q4-matrix
+    if [[ ${PEER_MATRIX_STUDY:-} == tail-pair ]]; then matrix_prefix=large-q4-tail-pair; fi
+    out="$area/$matrix_prefix-$matrix_site-NPU$peer_physical_npu-$native-$(</proc/sys/kernel/random/boot_id)"
     mkdir -p "$out"
 elif [[ -n ${PEER_PACKED_RESUME:-} ]]; then
     (( packed )) || { echo "Resume needs a packed measurement" >&2; exit 2; }
@@ -348,11 +352,11 @@ sdk_source_tree() (
         git -C "$tree_root" write-tree
 )
 existing_view=
-if [[ $matrix_site == B20 && $peer_physical_npu == 0 ]]; then
+if [[ -n $matrix_site ]]; then
     # Keep this matrix's build path stable on resume. The view owns its
     # operator cache while reusing the existing shared KVAF runtime.
-    view="$out/sdk-npu0"
-    private_sdk="$sdk-bs20-B20-npu0"
+    view="$out/sdk-npu$peer_physical_npu"
+    private_sdk="$sdk-matrix-$matrix_site-npu$peer_physical_npu"
     if [[ ! -d $out/matrix-private-sdk && $(git -C "$sdk" rev-parse HEAD 2>/dev/null) == "$sdk_rev" ]] &&
        actual=$(sdk_source_tree "$sdk") && [[ $actual == "$sdk_tree" ]]; then
         if [[ ! -d $view ]] &&
@@ -365,7 +369,7 @@ if [[ $matrix_site == B20 && $peer_physical_npu == 0 ]]; then
         fi
     fi
     if [[ -z $existing_view ]]; then
-        [[ ! -e $view ]] || { echo "NPU0 matrix SDK differs from the original run: $view" >&3; exit 1; }
+        [[ ! -e $view ]] || { echo "NPU$peer_physical_npu matrix SDK differs from the original run: $view" >&3; exit 1; }
         mkdir -p "$out/matrix-private-sdk"
         sdk=$private_sdk
     fi
@@ -438,6 +442,7 @@ fi
 if [[ -n $matrix_archive ]]; then
     matrix_tool="$controller_root/tests/operators/lifetch/support/large_q4_combined_report.py"
     printf '%s\n' "$matrix_archive" > "$out/reference.txt"
+    printf '%s\n' "$matrix_site" > "$out/site.txt"
     printf '%s\n' 2 > "$out/candidate_blocks.txt"
     echo "CONFIG site=$matrix_site physical_NPU=$peer_physical_npu groups=${groups[*]} batches=${batches[*]} candidate_blocks=2 calls_per_graph=10 baseline_runs=0" >&3
     "$PYTHON" -B "$matrix_tool" preflight "$out" "$matrix_archive" >&3
@@ -505,7 +510,7 @@ fi
 # Use the same registered CPU memory placement for the serial and fused arms.
 placement="auto auto"
 if [[ -n $matrix_archive ]]; then
-    if [[ $matrix_site == B24 ]]; then
+    if [[ -d $matrix_archive ]]; then
         placement=$("$PYTHON" -B "$workers/large_batch_placement.py" get "$matrix_archive/g7/bs32/block1/fused/thp.json")
     fi
 elif [[ -n $audit_mode ]]; then
@@ -706,7 +711,12 @@ run_arm() (
 )
 if [[ -n $matrix_archive ]]; then
     source "$controller_root/tests/operators/lifetch/support/large_q4_matrix_loop.sh"
-    run_large_q4_matrix
+    if [[ ${PEER_MATRIX_STUDY:-} == tail-pair ]]; then
+        source "$workers/large_matrix_tail_pair.sh"
+        run_large_matrix_tail_pair
+    else
+        run_large_q4_matrix
+    fi
     exit 0
 fi
 if [[ -n $tail_pair ]]; then

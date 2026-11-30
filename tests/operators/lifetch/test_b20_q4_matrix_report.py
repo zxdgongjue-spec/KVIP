@@ -35,10 +35,12 @@ def packed(root, g, b, n, arm, cost, *, candidate=False, node="2", sha="a" * 64)
     return file
 
 
-@pytest.fixture(params=[0, 7])
+@pytest.fixture(params=[("B20", 0), ("B20", 7), ("B24", 2)])
 def matrix(tmp_path, request):
-    out = meta(tmp_path / "candidate", "new", card=request.param)
-    old = meta(tmp_path / "fixed-q4-packed.same", report.REFERENCE, card=request.param)
+    site, card = request.param
+    out = meta(tmp_path / "candidate", "new", card=card)
+    (out / "site.txt").write_text(site)
+    old = meta(tmp_path / "fixed-q4-packed.same", report.REFERENCE, card=card)
     portable = tmp_path / "b24_npu3_ten_call_reference.json"
     rows = []
     for g in report.GROUPS:
@@ -59,6 +61,7 @@ def command(monkeypatch, *args):
 def test_portable_matrix_keeps_same_card_targets_independent(matrix, monkeypatch, capsys):
     out, old, portable = matrix
     card = int((out / "physical_npu.txt").read_text())
+    site = (out / "site.txt").read_text()
     other = meta(out.parent / "fixed-q4-packed.other-machine", report.REFERENCE, card=card, machine="elsewhere")
     other_card = meta(out.parent / "fixed-q4-packed.other-card", report.REFERENCE, card=7 - card)
     for n in report.BLOCKS:
@@ -77,10 +80,10 @@ def test_portable_matrix_keeps_same_card_targets_independent(matrix, monkeypatch
     assert str(old / "g2/bs28/block2/serial/thp.json") in capsys.readouterr().out
     command(monkeypatch, "check-block", out, portable, 7, 32, 2)
     command(monkeypatch, "cell", out, portable, 7, 32)
-    assert f"vs_B20_NPU{card}_same_card_serial=UNAVAILABLE" in capsys.readouterr().out
+    assert f"vs_{site}_NPU{card}_same_card_serial=UNAVAILABLE" in capsys.readouterr().out
     command(monkeypatch, "summary", out, portable)
     summary = json.loads((out / "large_q4_combined_summary.json").read_bytes())
-    assert summary["physical_npu"] == card
+    assert summary["physical_npu"] == card and summary["site"] == site
     assert summary["historical_counts"] == dict(historical_B24_NPU3_15pct=20, historical_B24_NPU3_20pct=20,
                                                historical_B24_NPU3_faster_than_old_fusion=20)
     counts = summary["counts"]
@@ -89,10 +92,10 @@ def test_portable_matrix_keeps_same_card_targets_independent(matrix, monkeypatch
     assert counts["same_card_faster_than_old_fusion"] == dict(passed=0, verified=0)
     rows = {(r["group"], r["batch"]): r for r in summary["cells"]}
     row = rows[2, 28]
-    assert row[f"same_card_B20_NPU{card}"]["serial"]["root"] == str(old)
-    assert row[f"same_card_B20_NPU{card}"]["fused"]["blocks"].keys() == {"1"}
+    assert row[f"same_card_{site}_NPU{card}"]["serial"]["root"] == str(old)
+    assert row[f"same_card_{site}_NPU{card}"]["fused"]["blocks"].keys() == {"1"}
     assert rows[7, 32]["historical_B24_NPU3"]["serial"]["graph_gain_pct"] == pytest.approx(100*(1-84/110))
-    assert rows[7, 32][f"same_card_B20_NPU{card}"] == {"serial": None, "fused": None}
+    assert rows[7, 32][f"same_card_{site}_NPU{card}"] == {"serial": None, "fused": None}
 
 
 @pytest.mark.parametrize("change", ["donor", "sha", "hbm", "revision"])

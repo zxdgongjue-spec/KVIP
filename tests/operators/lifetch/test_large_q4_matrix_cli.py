@@ -185,8 +185,11 @@ def test_b20_matrix_only_uses_same_card_receipts_and_published_reference(tmp_pat
     assert records(tmp_path, "starts") == BLOCKS
 
 
-@pytest.mark.parametrize(("mode", "card"), [("b20-npu0", 0), ("b20", 7)])
-def test_b20_entry_pins_the_requested_card_without_a_b24_archive(tmp_path, mode, card):
+@pytest.mark.parametrize(("mode", "card", "explicit"), [
+    ("b20-npu0", 0, False), ("b20", 7, False), ("b20", 6, "tail-pair"), ("b24", 1, "tail-pair"),
+    *((site, card, True) for site in ("b20", "b24") for card in range(8)),
+])
+def test_entry_pins_the_requested_card_without_a_b24_archive(tmp_path, mode, card, explicit):
     repo = tmp_path / "repo"
     base = repo / "tests/operators/lifetch"
     (base / "support").mkdir(parents=True)
@@ -195,7 +198,8 @@ def test_b20_entry_pins_the_requested_card_without_a_b24_archive(tmp_path, mode,
 [[ $1 == --combined-matrix && -s $2 && ${2##*/} == b24_npu3_ten_call_reference.json ]]
 [[ $PEER_PHYSICAL_NPU == "$EXPECTED_CARD" && $ASCEND_RT_VISIBLE_DEVICES == "$EXPECTED_CARD" && $PEER_LOCAL_ONLY == 1 ]]
 [[ -z ${BS20_SCORE_DONOR_PHASE:-} && $FIXED_Q4_GROUPS == '7 2 10 4 17' && $FIXED_Q4_BATCHES == '32 28 24 20' ]]
-echo "B20-NPU$PEER_PHYSICAL_NPU-ready"
+[[ -z ${PEER_MATRIX_TAIL:-} && ${PEER_MATRIX_STUDY:-} == "$EXPECTED_STUDY" ]]
+echo "$PEER_MATRIX_SITE-NPU$PEER_PHYSICAL_NPU-ready"
 """)
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     subprocess.run(["git", "-C", str(repo), "add", "tests"], check=True)
@@ -210,7 +214,12 @@ echo "B20-NPU$PEER_PHYSICAL_NPU-ready"
     flock.chmod(0o755)
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PEER_G2_WORK": str(tmp_path),
            "PEER_PHYSICAL_NPU": "3", "ASCEND_RT_VISIBLE_DEVICES": "3", "BS20_SCORE_DONOR_PHASE": "2", "EXPECTED_CARD": str(card)}
-    result = subprocess.run(["bash", str(ENTRY / "large_q4_matrix.sh"), str(repo), rev, mode],
+    args = [mode, str(card)] if explicit else [mode]
+    env.update(PEER_MATRIX_TAIL="dynamic", PEER_MATRIX_STUDY="inherited", EXPECTED_STUDY="")
+    if explicit == "tail-pair":
+        args.append(explicit)
+        env["EXPECTED_STUDY"] = explicit
+    result = subprocess.run(["bash", str(ENTRY / "large_q4_matrix.sh"), str(repo), rev, *args],
                             env=env, text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == f"B20-NPU{card}-ready"
+    assert result.stdout.strip() == f"{mode[:3].upper()}-NPU{card}-ready"
