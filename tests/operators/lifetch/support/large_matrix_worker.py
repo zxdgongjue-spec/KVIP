@@ -114,7 +114,7 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
         launch = states[0].large_window_launch
         if credit:
             scorer = os.environ.get("PEER_MATRIX_SCORER", "current")
-            if launch.matrix_scorer != scorer or scorer not in ("current", "next-k"):
+            if launch.matrix_scorer != scorer or scorer != "current":
                 raise ValueError("Measured LI does not match the declared cold scorer")
             proofs["measured_scorer"] = scorer
     clocks = study in ("staged-clocks", "first-wave-visibility")

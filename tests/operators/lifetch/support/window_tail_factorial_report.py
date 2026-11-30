@@ -8,7 +8,9 @@ from statistics import mean, median
 
 from cq_credit_arms import credit_arms
 from large_matrix_tail_report import read_work
-from large_q4_combined_report import checked_block, compatible_source, field, local_control, portable_summary
+from large_q4_combined_report import (
+    archived_blocks, averages, checked_block, compatible_source, field, load_summary, local_control, portable_summary,
+)
 from reporting import atomic_json
 from window_w2_natural_report import BLOCKS, REFERENCE_FILE, compare_work
 
@@ -56,6 +58,21 @@ def project_final_get(row, diag, comparable_bytes, reference):
         saving = max(0., span - payload / 25000.)
     graph = row["profiled_graph"] - saving
     return dict(graph_us=graph, maximum_exposed_saving_us=saving, gain_pct=100 * (1 - graph / reference))
+
+
+def matching_serial(out, group, batch, published, identity):
+    source = field(out, "reference")
+    if source and Path(source).is_dir():
+        pinned = Path(source)
+        original = load_summary(out, pinned)[group, batch]
+        values, expected = archived_blocks(pinned, group, batch, original)
+        if expected != identity:
+            raise ValueError("Candidate and pinned B24 NPU3 baseline have different input, runtime or placement")
+        blocks = dict(zip(BLOCKS, values["serial"], strict=True))
+        return dict(root=str(pinned), blocks=blocks, mean_us=averages(blocks.values()))
+    roots = sorted((p for p in out.parent.iterdir() if p.is_dir() and compatible_source(out, p)),
+                   key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    return local_control(out, [p.name for p in roots], published, "serial", identity)
 
 
 def report(out, group, batch, *, credit=False):
@@ -113,7 +130,7 @@ def report(out, group, batch, *, credit=False):
                 granted = bool(pool)
                 if scorer is None:
                     scorer = data["measured_scorer"]
-                if (scorer not in ("current","next-k") or data["measured_scorer"] != scorer
+                if (scorer != "current" or data["measured_scorer"] != scorer
                         or data["prefetch_pool_tokens"] != pool or limit != pool // batch
                         or ("prefetch_credit_evidence" in data) != granted):
                     raise ValueError(f"Unexpected prefetch admission treatment at {path}")
@@ -189,9 +206,7 @@ def report(out, group, batch, *, credit=False):
             for key in ("index_span_us","earliest_private_CQ_minus_index_end_us","latest_private_CQ_minus_index_end_us"):
                 values = diag[key]
                 print(f"{tag} {arm} last_team {key}={display(values['mean'])} calls={values['calls']}/10")
-    roots = sorted((p for p in out.parent.iterdir() if p.is_dir() and compatible_source(out, p)),
-                   key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
-    serial = local_control(out, [p.name for p in roots], pub, "serial", common)
+    serial = matching_serial(out, group, batch, pub, common)
     if serial and set(serial["blocks"]) == {1, 2}:
         ref = serial["mean_us"]["graph"]
         for arm in arms:

@@ -3,6 +3,7 @@ import json
 import pytest
 
 from test_b20_q4_matrix_report import meta, packed, write
+from test_large_q4_combined_report import pair
 import window_tail_factorial_report as report
 
 
@@ -70,7 +71,7 @@ def test_credit_matrix_can_expand_without_changing_persisted_arm_names(tmp_path,
     for name in ("PEER_CREDIT_POOLS", "PEER_FINAL_BATCHES", "PEER_CREDIT_ARMS"):
         monkeypatch.delenv(name, raising=False)
     spec = credit_arms()
-    assert len(spec) == 12 and spec["one"] == (0, 1) and spec["both16384"] == (16384, 3)
+    assert len(spec) == 16 and spec["two8192"] == (8192, 2) and spec["one"] == (0, 1) and spec["both16384"] == (16384, 3)
     for arm, (pool, count) in spec.items():
         base = out / arm
         if not base.exists():
@@ -108,3 +109,17 @@ def test_credit_matrix_can_expand_without_changing_persisted_arm_names(tmp_path,
     write(bad, data)
     with pytest.raises(ValueError):
         report.report(out, 7, batch, credit=True)
+
+
+def test_b24_npu3_uses_pinned_bs28_same_card_raw_blocks(pair):
+    out, reference = pair
+    (out / "reference.txt").write_text(str(reference))
+    group, batch = 2, 28
+    summary = report.load_summary(out, reference)[group, batch]
+    _, identity = report.archived_blocks(reference, group, batch, summary)
+    row = report.matching_serial(out, group, batch, summary, identity)
+    assert row["root"] == str(reference) and set(row["blocks"]) == {1, 2}
+    assert row["mean_us"] == summary["mean_us"]["serial"]
+    wrong = dict(identity[0], sequence_sha256="0"*64)
+    with pytest.raises(ValueError, match="different input"):
+        report.matching_serial(out, group, batch, summary, (wrong, identity[1]))

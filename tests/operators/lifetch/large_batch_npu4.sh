@@ -458,7 +458,7 @@ if [[ -n $matrix_archive ]]; then
     printf '%s\n' "$matrix_site" > "$out/site.txt"
     printf '%s\n' "$packed_blocks" > "$out/candidate_blocks.txt"
     if [[ ${PEER_MATRIX_STUDY:-} == cq-credit-flow ]]; then
-        echo "CONFIG study=cq-credit-flow site=$matrix_site physical_NPU=$peer_physical_npu groups=${groups[*]} batches=${batches[*]} natural=1 pools=${PEER_CREDIT_POOLS:-8192 12288 16384} final_batches=${PEER_FINAL_BATCHES:-4 3 1} fixed_delay_us=0 blocks=2 calls_per_graph=10 event_only_graphs_per_block=3 serial_runs=0" >&3
+        echo "CONFIG study=cq-credit-flow site=$matrix_site physical_NPU=$peer_physical_npu groups=${groups[*]} batches=${batches[*]} natural=1 pools=${PEER_CREDIT_POOLS:-8192 12288 16384} final_batches=${PEER_FINAL_BATCHES:-4 3 2 1} fixed_delay_us=0 blocks=2 calls_per_graph=10 event_only_graphs_per_block=3 serial_runs=0" >&3
     elif [[ ${PEER_MATRIX_STUDY:-} == window-tail-factorial ]]; then
         echo "CONFIG study=window-tail-factorial site=$matrix_site physical_NPU=$peer_physical_npu groups=${groups[*]} batches=${batches[*]} natural=1 arms=off,w2,three,both blocks=2 calls_per_graph=10 event_only_graphs_per_block=3 serial_runs=0" >&3
     elif [[ ${PEER_MATRIX_STUDY:-} == window-w2-natural ]]; then

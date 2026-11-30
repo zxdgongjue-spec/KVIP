@@ -14,14 +14,14 @@ def selections(name, choices):
 
 
 def credit_arms(*, full=False):
-    pools, policies = (8192, 12288, 16384), (4, 3, 1)
+    pools, policies = (8192, 12288, 16384), (4, 3, 2, 1)
     if not full:
         pools = selections("PEER_CREDIT_POOLS", pools)
         policies = selections("PEER_FINAL_BATCHES", policies)
     if 4 not in policies:
         raise ValueError("PEER_FINAL_BATCHES must include the original four-batch control")
-    controls = {4: "off", 3: "final", 1: "one"}
-    limited = {4: "pre", 3: "both", 1: "one"}
+    controls = {4: "off", 3: "final", 2: "two", 1: "one"}
+    limited = {4: "pre", 3: "both", 2: "two", 1: "one"}
     arms = {controls[count]: (0, count) for count in policies}
     for pool in pools:
         for count in policies:
