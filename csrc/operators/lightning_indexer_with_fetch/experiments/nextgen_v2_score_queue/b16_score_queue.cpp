@@ -4,6 +4,7 @@
 #include "kernel_operator.h"
 #if defined(__CCE_AICORE__)
 #include "context.h"
+#include "nextgen_stage_status.h"
 struct QLITilingData {
     uint32_t bSize,tSize,gSize,s1Size,s2Size,sparseCount,usedCoreNum,blockSize,maxBlockNumPerBatch,sparseMode;
     uint32_t keyStride0=16384,keyDequantScaleStride0=128;
@@ -109,7 +110,9 @@ __aicore__ inline void Status(__gm__ uint32_t* status,uint32_t lane,
 #endif
 
 // Binding order: Q,K,W,Qscale,Kscale,Qlen,Klen,PA table,dummy index,
-// logical Score, queue offsets[33], Task[N], control[5], AIV status[64][16], visible[64].
+// logical Score, queue offsets[33], Task[N], control[5], diagnostic status[64][16],
+// visible[64], completion status[64][16]. Completion records are always published;
+// the diagnostic status remains conditional on control.trace.
 extern "C" __global__ __aicore__ void v9_b16_score_clip_kernel(GM_ADDR bindings)
 {
 #if defined(__CCE_AICORE__)
@@ -117,7 +120,7 @@ extern "C" __global__ __aicore__ void v9_b16_score_clip_kernel(GM_ADDR bindings)
     using namespace AscendC;
     using namespace b16_score;
     auto a=reinterpret_cast<__gm__ const uint64_t*>(bindings);
-    for(uint32_t i=0;i<15;++i) if(!a[i]) return;
+    for(uint32_t i=0;i<16;++i) if(!a[i]) return;
     uint32_t lane=0, core=0;
     if ASCEND_IS_AIV { lane=GetBlockIdx(); core=lane/2U; }
     else { core=GetBlockIdx(); }
@@ -132,6 +135,7 @@ extern "C" __global__ __aicore__ void v9_b16_score_clip_kernel(GM_ADDR bindings)
     auto qlen=reinterpret_cast<__gm__ const uint32_t*>(a[5]);
     auto klen=reinterpret_cast<__gm__ const uint32_t*>(a[6]);
     auto visible=reinterpret_cast<__gm__ const uint32_t*>(a[14]);
+    auto completion=reinterpret_cast<__gm__ uint32_t*>(a[15]);
     uint32_t first=offsets[core], last=offsets[core+1], tiles=0,active=0;
     bool valid=offsets[0]==0 && offsets[kAics]==count && first<=last && last<=count;
     for(uint32_t i=first;valid && i<last;++i) {
@@ -150,12 +154,19 @@ extern "C" __global__ __aicore__ void v9_b16_score_clip_kernel(GM_ADDR bindings)
         }
     }
     if(!valid) {
-        if ASCEND_IS_AIV { if(trace) Status(status,lane,10,0,0); }
+        if ASCEND_IS_AIV {
+            nextgen::PublishStageStatus(completion,lane,
+                nextgen::kStageErrorBase+10,0,0,10);
+            if(trace) Status(status,lane,10,0,0);
+        }
         return;
     }
     // Both AIC and its AIV lanes decide before allocating pipeline events.
     if(active==0) {
-        if ASCEND_IS_AIV { if(trace) Status(status,lane,2,0,0); }
+        if ASCEND_IS_AIV {
+            nextgen::PublishStageStatus(completion,lane,nextgen::kStageEmpty,0,0,0);
+            if(trace) Status(status,lane,2,0,0);
+        }
         return;
     }
     TPipe pipe;
@@ -170,7 +181,11 @@ extern "C" __global__ __aicore__ void v9_b16_score_clip_kernel(GM_ADDR bindings)
     op.Init(P(0),P(1),P(2),P(3),P(4),P(5),P(6),P(7),P(8),P(9),&tiling,&pipe);
     op.RunQueue(tasks,first,last,P(9),h,visible);
     pipe.Destroy();
-    if ASCEND_IS_AIV { if(trace) Status(status,lane,1,active,tiles); }
+    if ASCEND_IS_AIV {
+        nextgen::PublishStageStatus(completion,lane,nextgen::kStageComplete,
+                                   active,tiles,0);
+        if(trace) Status(status,lane,1,active,tiles);
+    }
 #undef P
 #endif
 }
