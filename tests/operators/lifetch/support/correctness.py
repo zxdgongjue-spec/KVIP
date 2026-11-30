@@ -21,12 +21,15 @@ TOPK, BLOCK_TOKENS, TOKEN_BYTES = 2048, 128, 656
 FETCH_AB_MAGIC = 0x4B5641464247444F
 
 
-def validate_terminal_receipts(counts, statuses, queue_views, *, long_row_batches=4):
+def validate_terminal_receipts(counts, statuses, queue_views, *, long_row_batches=4, final_shape="original"):
     """Check each Q's own KVAF acknowledgments after the graph has finished."""
     queues = statuses[np.asarray(queue_views)].reshape(*counts.shape, -1)
     long_rows = counts.sum(axis=1, keepdims=True) >= 256
     if long_row_batches not in (1, 2, 3, 4):
         raise ValueError("Expected a one- to four-batch terminal schedule")
+    if final_shape not in ("original", "quarter") or (final_shape == "quarter" and long_row_batches != 3):
+        raise ValueError("The quarter first Post requires the three-batch final GET plan")
+    # Both three-batch curves yield min(own, 3) distinct nonempty prefixes.
     expected = np.where(long_rows, np.minimum(counts, long_row_batches), counts != 0)
     valid = (
         (queues[:, :, 0] == FETCH_AB_MAGIC)

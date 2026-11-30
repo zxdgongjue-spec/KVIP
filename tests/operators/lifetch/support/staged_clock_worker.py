@@ -22,7 +22,7 @@ def work_digests(journal):
             for name, key in (("windows", "w"), ("tail_by_q", "q"))}
 
 
-def decode_call(stamps, extra, observed, window_events, traffic, schedule, mhz, *, long_row_batches=4,
+def decode_call(stamps, extra, observed, window_events, traffic, schedule, mhz, *, long_row_batches=4, final_shape="original",
                 all_window_posts=False):
     batch = len(stamps)
     teams = [[r] for r in schedule["singles"]] + schedule["pairs"]
@@ -50,7 +50,7 @@ def decode_call(stamps, extra, observed, window_events, traffic, schedule, mhz, 
         queries = []
         for q, own in enumerate(qcounts):
             s, x, seen = stamps[r][q], extra[r][q], observed[r][q]
-            ends = expected_final_prefixes(own, sum(qcounts), long_row_batches)
+            ends = expected_final_prefixes(own, sum(qcounts), long_row_batches, final_shape)
             require(s[0] <= s[1] <= s[2] <= s[3] <= s[14] <= s[15] <= s[4] <= s[10]
                     and s[20] == own and x[0] == len(ends) and x[1:1+len(ends)] == ends,
                     f"R{r} Q{q+1}: incomplete stages or different GET prefix")
@@ -122,7 +122,11 @@ def measure(ex, proofs, oracle, torch, states, inputs, timed, *, visibility=Fals
     if visibility and first.batch != 32:
         raise ValueError("First-wave visibility is defined for the G7 BS32 staged graph")
     long_row_batches = getattr(first, "terminal_long_row_batches", 4)
-    options = {"clocks": True, "final_batches": long_row_batches}
+    final_shape = getattr(first, "terminal_final_shape", "original")
+    if any(getattr(s, "terminal_long_row_batches", 4) != long_row_batches or
+           getattr(s, "terminal_final_shape", "original") != final_shape for s in states):
+        raise ValueError("Clocked calls disagree on the timed final GET schedule")
+    options = {"clocks": True, "final_batches": long_row_batches, "final_shape": final_shape}
     if visibility:
         options["visibility"] = True
     lib, fingerprint = build(timed, normal, sdk, soc, "fine_order", first.batch, **options)
@@ -155,7 +159,7 @@ def measure(ex, proofs, oracle, torch, states, inputs, timed, *, visibility=Fals
         stamps, extra, observed = planes[:3]
         events = state.rotating.events.cpu().numpy().view("<u8").tolist()
         call = decode_call(stamps, extra, observed, events, traffic, schedule, mhz,
-                           long_row_batches=long_row_batches, all_window_posts=all_window_posts)
+                           long_row_batches=long_row_batches, final_shape=final_shape, all_window_posts=all_window_posts)
         if visibility:
             from first_wave_visibility_report import add_snapshots
             add_snapshots(call, planes[3], stamps, extra, observed, mhz)

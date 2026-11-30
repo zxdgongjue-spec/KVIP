@@ -6,9 +6,11 @@ if(NOT KVIP_STAGE_BATCH MATCHES "^(20|24|28|32)$")
     message(FATAL_ERROR "Expected BS20, BS24, BS28 or BS32")
 endif()
 set(KVIP_STAGE_FINAL_BATCHES 4 CACHE STRING "Maximum private GET batches per Q in a long row")
+set(KVIP_STAGE_FINAL_SHAPE original CACHE STRING "Prefix curve for long private final GET lists")
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/prepare_stages.py
-    ${OP}/op_kernel/terminal ${CMAKE_CURRENT_BINARY_DIR} ${KVIP_STAGE_BATCH} ${KVIP_STAGE_FINAL_BATCHES} RESULT_VARIABLE overlay_result)
+    ${OP}/op_kernel/terminal ${CMAKE_CURRENT_BINARY_DIR} ${KVIP_STAGE_BATCH} ${KVIP_STAGE_FINAL_BATCHES}
+    ${KVIP_STAGE_FINAL_SHAPE} RESULT_VARIABLE overlay_result)
 if(overlay_result)
     message(FATAL_ERROR "Pinned row preparation does not match")
 endif()

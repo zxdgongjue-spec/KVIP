@@ -50,12 +50,14 @@ def build_probe(repo, normal_library, sdk_build, soc):
     return ctypes.CDLL(str(library))
 
 
-def expected_final_prefixes(own, total, long_row_batches=4):
+def expected_final_prefixes(own, total, long_row_batches=4, final_shape="original"):
     if long_row_batches not in (1, 2, 3, 4):
         raise ValueError("Expected one to four batches for long final GET lists")
+    if final_shape not in ("original", "quarter") or (final_shape == "quarter" and long_row_batches != 3):
+        raise ValueError("The quarter first Post requires the three-batch final GET plan")
     if not own:
         return []
-    cuts = {1: (), 2: (1,), 3: (1, 9), 4: (1, 6, 11)}[long_row_batches]
+    cuts = (4, 10) if final_shape == "quarter" else {1: (), 2: (1,), 3: (1, 9), 4: (1, 6, 11)}[long_row_batches]
     ends = [(own * n + 15) // 16 for n in cuts] if total >= 256 and own > 1 else []
     return list(dict.fromkeys([*ends, own]))
 

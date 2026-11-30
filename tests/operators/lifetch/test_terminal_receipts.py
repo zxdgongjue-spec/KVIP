@@ -5,8 +5,9 @@ from correctness import FETCH_AB_MAGIC, validate_terminal_receipts
 from kvip.operators.lifetch.terminal_queues import final_queue
 
 
-@pytest.mark.parametrize("long_row_batches", [1, 2, 3, 4])
-def test_request_and_completion_counts_on_bound_queues(long_row_batches):
+@pytest.mark.parametrize("long_row_batches, shape", [(1, "original"), (2, "original"), (3, "original"),
+                                                    (3, "quarter"), (4, "original")])
+def test_request_and_completion_counts_on_bound_queues(long_row_batches, shape):
     # Row totals straddle the pacing boundary. Small Qs in a long row can
     # have fewer than four batches, and an empty Q has no CQ to consume.
     counts = np.array([[252, 1, 2, 0], [250, 1, 2, 3]])
@@ -15,13 +16,13 @@ def test_request_and_completion_counts_on_bound_queues(long_row_batches):
     statuses[views, 0] = FETCH_AB_MAGIC
     statuses[views, 1] = counts.ravel()
     statuses[views, 3] = [1, 1, 1, 0, long_row_batches, 1, min(long_row_batches, 2), min(long_row_batches, 3)]
-    validate_terminal_receipts(counts, statuses, views, long_row_batches=long_row_batches)
+    validate_terminal_receipts(counts, statuses, views, long_row_batches=long_row_batches, final_shape=shape)
 
     for field in range(4):
         faulty = statuses.copy()
         faulty[views[-1], field] ^= np.uint64(1)
         with pytest.raises(RuntimeError, match="row=1 Q=4"):
-            validate_terminal_receipts(counts, faulty, views, long_row_batches=long_row_batches)
+            validate_terminal_receipts(counts, faulty, views, long_row_batches=long_row_batches, final_shape=shape)
 
     with pytest.raises(RuntimeError, match="row=1 Q=1"):
         validate_terminal_receipts(counts, statuses, views, long_row_batches=4 if long_row_batches != 4 else 3)

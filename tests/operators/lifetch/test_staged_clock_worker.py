@@ -5,7 +5,7 @@ from four_rank_tail_clocks import expected_final_prefixes
 from staged_clock_worker import decode_call, work_digests
 
 
-def graph_call(batch, long_row_batches=4):
+def graph_call(batch, long_row_batches=4, final_shape="original"):
     planes = [[[[0]*32 for q in range(4)] for r in range(batch)] for _ in range(3)]
     clock, extra, observed = planes
     windows = [[1, 0, 2, 3] for _ in range(batch)]
@@ -21,7 +21,7 @@ def graph_call(batch, long_row_batches=4):
                        20:finals[r][q], 24:172, 17:182, 10:190+r+q}
             for k, v in entries.items():
                 t[k] = v
-            ends = expected_final_prefixes(finals[r][q], sum(finals[r]), long_row_batches)
+            ends = expected_final_prefixes(finals[r][q], sum(finals[r]), long_row_batches, final_shape)
             x[0] = len(ends)
             x[1:1+len(ends)] = ends
             for k in range(len(ends)):
@@ -49,6 +49,15 @@ def test_staged_clocks_all_batches(bs, parts):
     assert query["batches"][0]["cq_seen_us"] < query["index_us"][1]
     assert row["queries"][2]["batches"] == []
     assert len(query["batches"]) == parts
+
+
+def test_quarter_curve_measured_prefixes_must_match_timing_kernel():
+    args = graph_call(32, 3, "quarter")
+    result = decode_call(*args, long_row_batches=3, final_shape="quarter")
+    issued = result["rows"][0]["queries"][0]["batches"]
+    assert [b["tokens"] for b in issued] == [64, 96, 95]  # 255 GETs
+    with pytest.raises(ValueError):
+        decode_call(*args, long_row_batches=3)
 
 
 @pytest.mark.parametrize("stats,pending,sampled", [

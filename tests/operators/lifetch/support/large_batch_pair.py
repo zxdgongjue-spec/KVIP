@@ -344,7 +344,8 @@ def read_selected(state, inputs, fused, *, carry_credit=False):
 
         status = terminal.owner.core_status.cpu().numpy().view(np.uint64)
         validate_terminal_receipts(counts, status, terminal.queue_views,
-                                   long_row_batches=getattr(state, "terminal_long_row_batches", 4))
+                                   long_row_batches=getattr(state, "terminal_long_row_batches", 4),
+                                   final_shape=getattr(state, "terminal_final_shape", "original"))
         # Row.requests and Row.epochCount[0] are maintained even without profiling.
         # Read both after the measured graph, independently of diagnostic timestamps.
         launch = getattr(state, "large_window_launch", None)

@@ -66,8 +66,8 @@ def test_long_row_device_plans(tmp_path):
     # Reconfigure the same target: the control must not retain a candidate plan.
     build = tmp_path / "build"
     build.mkdir()
-    for batches in (1, 2, 3, 4):
-        prepare(base, build, 32, final_batches=batches)
+    for batches, shape in [(1, "original"), (2, "original"), (3, "quarter"), (3, "original"), (4, "original")]:
+        prepare(base, build, 32, final_batches=batches, final_shape=shape)
         native = (build / "terminal_transport.h").read_text()
         plan = function(native, "__aicore__ inline TerminalBatches PlanTerminalBatches")
         install(base, tmp_path, build)
@@ -97,7 +97,7 @@ int main() {
         for own in range(2049):
             short, long = [list(map(int, s.split())) for s in lines[2*own:2*own+2]]
             assert short == [own]
-            cuts = {1: (), 2: (1,), 3: (1, 9), 4: (1, 6, 11)}[batches]
+            cuts = (4, 10) if shape == "quarter" else {1: (), 2: (1,), 3: (1, 9), 4: (1, 6, 11)}[batches]
             assert long == sorted({(own*c + 15) // 16 for c in cuts} | {own})
 
 

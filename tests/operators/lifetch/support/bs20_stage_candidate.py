@@ -18,7 +18,7 @@ ARMS = {"row_order": 0, "stage_order": 1, "fine_order": 2}
 
 
 def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, clocks=False,
-          visibility=False, ready_prefix=False, final_batches=4):
+          visibility=False, ready_prefix=False, final_batches=4, final_shape="original"):
     from kvip.runtime.build import build_failure, kvaf_build_paths
 
     cann, headers = kvaf_build_paths(sdk_build)
@@ -45,9 +45,13 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
         sources += [owned / "visibility_overlay.py", owned / "visibility.h"]
     if final_batches not in (1, 2, 3, 4) or (final_batches != 4 and (arm != "fine_order" or flow or ready_prefix)):
         raise ValueError("Alternative final batch plans require the unmodified fine-order schedule")
+    if final_shape not in ("original", "quarter") or (final_shape == "quarter" and final_batches != 3):
+        raise ValueError("The quarter first Post requires the three-batch final GET plan")
     key = hashlib.sha256()
     if final_batches != 4:
         key.update(f"long-row-final-batches={final_batches}\0".encode())
+    if final_shape != "original":
+        key.update(f"long-row-final-shape={final_shape}\0".encode())
     for item in (str(normal), str(cann), str(headers), str(soc), arm, str(batch), str(int(flow))):
         key.update(item.encode() + b"\0")
     for source in (*sources, *sorted(p for p in op.rglob("*") if p.is_file())):
@@ -85,6 +89,7 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
                      f"-DASCEND_CANN_PACKAGE_PATH={cann}", f"-DKVAF_INCLUDE={headers}",
                      f"-DKVIP_STAGE_ORDER={ARMS[arm]}", f"-DKVIP_STAGE_BATCH={batch}",
                      f"-DKVIP_STAGE_FLOW={int(flow)}", f"-DKVIP_STAGE_FINAL_BATCHES={final_batches}",
+                     f"-DKVIP_STAGE_FINAL_SHAPE={final_shape}",
                      *(["-DKVIP_STAGE_CLOCKS=1"] if clocks else [])],
                     ["cmake", "--build", "build", "--target", "bs20_stages", "--parallel", "2"],
                 ):
@@ -128,13 +133,17 @@ def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=
     if batches not in ("1", "2", "3", "4") or (three_batches == "1" and batches != "3"):
         raise ValueError("Expected a consistent one- to four-batch final GET policy")
     final_batches = int(batches)
+    final_shape = os.environ.get("KVIP_LARGE_MATRIX_FINAL_SHAPE", "original")
     options = {"ready_prefix": True} if ready_prefix else {}
+    if final_shape != "original":
+        options["final_shape"] = final_shape
     if final_batches != 4:
         options["final_batches"] = final_batches
     lib, identity = build(timed_repo,normal,sdk,soc,arm,batch,flow=flow is not None,**options)
     tail = ctypes.cast(lib.kvip_bs20_tail,ctypes.c_void_p)
     for idx,state in enumerate(states):
         state.terminal_long_row_batches = final_batches
+        state.terminal_final_shape = final_shape
         torch=state.torch
         target=state.forward.terminal.workspace.view(torch.int64)
         prior=getattr(state,"_bs20_stage_guard",None)
