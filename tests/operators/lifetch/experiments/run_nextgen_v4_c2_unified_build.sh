@@ -29,8 +29,9 @@ args=(-DRUN_MODE=npu "-DSOC_VERSION=$SOC" "-DASCEND_CANN_PACKAGE_PATH=$CANN"
       "-DKVAF_INCLUDE=$KVAF_INCLUDE" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
       "-DPython3_EXECUTABLE=${PYTHON:-$(command -v python3)}")
 
-sha256sum "$SRC/CMakeLists.txt" "$SRC/op_host/nextgen_launch.cpp" \
-  "$SRC/include/api.h" \
+sha256sum "$SRC/CMakeLists.txt" "$SRC/op_host/launch.cpp" \
+  "$SRC/op_host/nextgen_launch.cpp" "$SRC/include/api.h" \
+  "$SRC/include/runtime_shape.h" \
   "$SRC/experiments/nextgen_v2_score_queue/b16_score_queue.cpp" \
   "$SRC/experiments/nextgen_v2_score_queue/CMakeLists.txt" \
   "$SRC/experiments/nextgen_v3_local_topk/b16_local_topk.cpp" \
@@ -55,8 +56,9 @@ cmake --build "$OUT/on" --target v9_bridge --parallel 2
 LIB="$OUT/on/libv9_bridge.so"
 test -s "$LIB"
 nm -D --defined-only "$LIB" > "$OUT/exported-symbols.txt"
-for symbol in mtp_plan kvip_nextgen_score_queue kvip_nextgen_local_topk \
-              kvip_nextgen_global_topk kvip_nextgen_finalize_and_resolve; do
+for symbol in mtp_plan kvip_nextgen_prepare_shape kvip_nextgen_score_queue \
+              kvip_nextgen_local_topk kvip_nextgen_global_topk \
+              kvip_nextgen_finalize_and_resolve; do
   grep -Eq "[[:space:]]${symbol}$" "$OUT/exported-symbols.txt" || {
     echo "MISSING_UNIFIED_SYMBOL $symbol" >&2
     exit 4
