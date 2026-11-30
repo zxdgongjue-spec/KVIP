@@ -89,3 +89,48 @@ def test_measurement_block_is_cell_specific(tmp_path):
     assert worker.measurement_block(cell, 10, 24) == 2
     with pytest.raises(ValueError, match="directory layout"):
         worker.measurement_block(cell, 10, 28)
+
+
+def test_natural_w2_uses_once_calibrated_native_image_for_all_five_groups(tmp_path, monkeypatch):
+    import large_two_cold as cold
+
+    calibrated = []
+    def calibrate(mhz):
+        calibrated.append(mhz)
+        return mhz
+    built = []
+    def build(args, ticks):
+        built.append((args, ticks))
+        return NS(natural_w2_step_ticks=ticks)
+    monkeypatch.setattr(cold, "build_natural_w2", build, raising=False)
+    monkeypatch.setattr(cold, "attach", lambda state, launch: setattr(state, "large_window_launch", launch))
+    for group in (7, 2, 10, 4, 17):
+        for block, order in enumerate((("off", "w2"), ("w2", "off")), 1):
+            for arm in order:
+                measured_mhz = 999 + 0.03 * group + (block - 1) * 0.61
+                states = [
+                    NS(batch=32, large_window_launch=NS(), large_window_build_args="production",
+                       forward=NS(calibrate_counter_mhz=lambda: calibrate(measured_mhz))) for _ in range(10)
+                ]
+                directory = tmp_path / arm / f"g{group}/bs32/block{block}/fused/path"
+                evidence = worker.bind_natural_w2(states, directory, arm)
+                assert evidence == dict(natural_phase_counter_mhz=999.21, natural_phase_arm=arm,
+                                        natural_phase_step_ticks=1998 if arm == "w2" else 0)
+                if arm == "w2":
+                    assert all(s.large_window_launch is states[0].large_window_launch for s in states)
+    assert calibrated == [999.21]
+    assert built == [("production", 1998)] * 10
+    assert (tmp_path / "w2_step_ticks.json").is_file()
+
+
+def test_natural_w2_rejects_wrong_cell_and_unapplied_treatment(tmp_path, monkeypatch):
+    import large_two_cold as cold
+
+    states = [NS(batch=32, large_window_launch=NS(), large_window_build_args="production",
+                 forward=NS(calibrate_counter_mhz=lambda: 1000.0))]
+    cell = tmp_path / "w2/g7/bs32/block1/fused/path"
+    with pytest.raises(ValueError, match="performance cell"):
+        worker.bind_natural_w2(states, cell, "off")
+    monkeypatch.setattr(cold, "build_natural_w2", lambda *_: NS(natural_w2_step_ticks=0), raising=False)
+    with pytest.raises(ValueError, match="Cold image"):
+        worker.bind_natural_w2(states, cell, "w2")

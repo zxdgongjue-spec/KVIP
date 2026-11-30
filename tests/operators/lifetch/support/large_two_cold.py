@@ -23,6 +23,36 @@ COLD_SYMBOL = {"two-cold": "v9_li_large_two_cold", "split-role": "v9_li_large_bs
 MATRIX_SYMBOL = "v9_li_large_matrix"
 
 
+def stage_natural_w2(source, tree, step_ticks):
+    """Change only the second window's nonempty BS32 doorbells in this private build."""
+    from four_rank_controlled import stage_li_source
+
+    if type(step_ticks) is not int or not 1 <= step_ticks <= 10000:
+        raise ValueError("Expected a calibrated two-microsecond interval in device ticks")
+    copied, header = stage_li_source(source, tree)
+    text = header.read_text()
+    doorbell = "            st_dev(uint32_t(head),reinterpret_cast<__gm__ uint32_t*>(db),0);"
+    if text.count(doorbell) != 1:
+        raise ValueError("Expected exactly one hardware doorbell for batched prefetch")
+    wait = Path(__file__).with_name("natural_w2_delay.inc").read_text()
+    text = text.replace(doorbell, wait.replace("W2_STEP_TICKS", str(step_ticks)) + doorbell)
+    header.write_text(text)
+    # build() keys private headers through a file in the compiled source directory.
+    (copied / "natural_w2_post.sha256").write_bytes(hashlib.sha256(text.encode()).digest())
+    return copied
+
+
+def build_natural_w2(build_args, step_ticks):
+    source, normal_library, sdk_build, soc, policy = build_args
+    if policy != "four-ranks" or os.environ.get("KVIP_LARGE_MATRIX_LI") != "1":
+        raise ValueError("BS32 W2 timing requires the natural four-rank matrix LI")
+    with tempfile.TemporaryDirectory(prefix="kvip-natural-w2-") as tmp:
+        copied = stage_natural_w2(source, Path(tmp), step_ticks)
+        launch = build(copied, normal_library, sdk_build, soc, policy)
+    launch.natural_w2_step_ticks = step_ticks
+    return launch
+
+
 def validate_matrix_inputs(inputs):
     import numpy as np
     g = inputs.geometry

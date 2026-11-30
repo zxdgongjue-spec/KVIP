@@ -2,6 +2,7 @@
 """Measure the combined fixed-Q4 candidate on the original large-batch captures."""
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 
@@ -25,6 +26,39 @@ def measurement_block(directory, group, batch):
     return int(folder.parent.name[-1])
 
 
+def bind_natural_w2(states, directory, arm):
+    """Apply one calibrated BS32 policy before capturing the ordinary ten-call graph."""
+    import large_two_cold as cold
+    from reporting import atomic_json
+    from window_post_phase import step_ticks
+
+    cell = Path(directory).parent
+    if (arm not in ("off", "w2") or cell.name != "fused" or cell.parents[3].name != arm
+            or cell.parents[1].name != "bs32" or any(s.batch != 32 for s in states)):
+        raise ValueError("Expected a BS32 natural off/w2 performance cell")
+    # The outer runner holds the physical-card lock. Pin the original calibration
+    # for the entire multi-trace job, including retries and reverse-order blocks.
+    phase_file = cell.parents[4] / "w2_step_ticks.json"
+    if not phase_file.exists():
+        mhz = float(states[0].forward.calibrate_counter_mhz())
+        atomic_json(phase_file, dict(counter_mhz=mhz, step_ticks=step_ticks(mhz)))
+    calibration = json.loads(phase_file.read_bytes())
+    mhz, ticks = calibration["counter_mhz"], calibration["step_ticks"]
+    if type(ticks) is not int or ticks <= 0 or ticks != step_ticks(mhz):
+        raise ValueError("Invalid saved W2 counter calibration")
+    if arm == "w2":
+        launch = cold.build_natural_w2(states[0].large_window_build_args, ticks)
+        if getattr(launch, "natural_w2_step_ticks", None) != ticks:
+            raise ValueError("Cold image did not bind the selected W2 delay")
+        for state in states:
+            cold.attach(state, launch)
+    else:
+        if any(getattr(s.large_window_launch, "natural_w2_step_ticks", 0) != 0 for s in states):
+            raise ValueError("Control arm already carries a W2 delay")
+    return dict(natural_phase_arm=arm, natural_phase_step_ticks=ticks if arm == "w2" else 0,
+                natural_phase_counter_mhz=mhz)
+
+
 def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, directory, *, fused, timed):
     from large_two_cold import FOUR_WINDOW_RANKS, MATRIX_SYMBOL
 
@@ -38,6 +72,11 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
         raise ValueError("Unexpected LI combination or capture shape")
     policy = os.environ.get("PEER_MATRIX_TAIL", "fine_order")
     study = os.environ.get("PEER_MATRIX_STUDY")
+    if study == "window-w2-natural":
+        if policy != "fine_order":
+            raise ValueError("Natural W2 comparison requires the ordinary fixed two-row terminal")
+        proofs.update(bind_natural_w2(states, directory, os.environ.get("PEER_MATRIX_PHASE_ARM")))
+        launch = states[0].large_window_launch
     clocks = study in ("staged-clocks", "first-wave-visibility")
     if study == "first-wave-visibility" and batch != 32:
         raise ValueError("First-wave visibility requires BS32")
@@ -101,7 +140,7 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
             raise ValueError("Unexpected staged pair count")
     if any(s["retired_queries"] != batch * 4 for s in schedules):
         raise ValueError("Unexpected two-row route or unfinished private CQ")
-    if os.environ.get("PEER_MATRIX_STUDY") == "tail-pair":
+    if study in ("tail-pair", "window-w2-natural"):
         from bs20_roster_replay import committed
         proofs["committed_work"] = [
             committed(state, sequence.inputs, counts, resolve_queries=True)

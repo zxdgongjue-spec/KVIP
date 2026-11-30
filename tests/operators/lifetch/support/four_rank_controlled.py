@@ -12,6 +12,21 @@ GUARD = Path(__file__).with_name("four_rank_guarded_jobs.inc")
 SENTINEL = -1
 
 
+def stage_li_source(source, tree):
+    """Copy the cold kernel and its private headers without touching the native checkout."""
+    source = source.resolve()
+    active = source.parents[4]
+    rel = Path("csrc/operators/lightning_indexer_with_fetch")
+    for name in ("include", "op_kernel"):
+        shutil.copytree(active / rel / name, tree / rel / name)
+    for sibling in (active / rel.parent).iterdir():
+        if sibling.name != rel.name:
+            (tree / rel.parent / sibling.name).symlink_to(sibling, target_is_directory=sibling.is_dir())
+    copied = tree / source.relative_to(active)
+    shutil.copytree(source, copied)
+    return copied, tree / rel / "op_kernel/prefetch.h"
+
+
 def controlled_build(build, *, window_flow=False, window_phase=False, ordered=True):
     if window_flow and window_phase:
         raise ValueError("Select one window instrumentation ABI")
@@ -20,21 +35,9 @@ def controlled_build(build, *, window_flow=False, window_phase=False, ordered=Tr
     def isolated(source, normal_library, sdk, soc, policy, *, trace_sibling=False):
         if policy != "four-ranks" or trace_sibling:
             raise ValueError("The guarded context is only valid for the fixed four-window timing kernel")
-        source = source.resolve()
-        active = source.parents[4]
-        rel = Path("csrc/operators/lightning_indexer_with_fetch")
         with TemporaryDirectory(prefix="kvip-guarded-li-") as tmp:
             tree = Path(tmp)
-            copied = tree / source.relative_to(active)
-            for name in ("include", "op_kernel"):
-                shutil.copytree(active / rel / name, tree / rel / name)
-            # Preserve relative includes into common/, lidu/, and the UBMem implementation.
-            # Siblings are read-only compiler inputs from the selected native checkout.
-            for sibling in (active / rel.parent).iterdir():
-                if sibling.name != rel.name:
-                    (tree / rel.parent / sibling.name).symlink_to(sibling, target_is_directory=sibling.is_dir())
-            shutil.copytree(source, copied)
-            h = tree / rel / "op_kernel/prefetch.h"
+            copied, h = stage_li_source(source, tree)
             text = h.read_text()
             anchor = "                DataCopy(jobs,ids,((count+7)/8)*8);"
             if text.count(anchor) != 1:

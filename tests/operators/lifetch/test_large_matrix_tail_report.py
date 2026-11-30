@@ -55,7 +55,8 @@ def test_natural_pair_checks_work_and_both_blocks(tmp_path):
         study.report(out, 20, 2)
 
 
-def test_tail_pair_shell_runs_reverse_order_and_resumes(tmp_path):
+@pytest.mark.parametrize("natural_windows", [False, True])
+def test_natural_pair_shell_runs_reverse_order_and_resumes(tmp_path, natural_windows):
     import subprocess
     support = Path(study.__file__).parent
     command = r'''
@@ -69,6 +70,11 @@ peer_physical_npu=5
 PYTHON=mocked
 groups=(7)
 batches=(20 32)
+if [[ $3 == w2 ]]; then
+    PEER_MATRIX_STUDY=window-w2-natural
+    groups=(7 2 10 4 17)
+    batches=(32)
+fi
 exec 3>&1
 source "$workers/large_matrix_tail_pair.sh"
 matrix_prepare_group() { trace=trace; prepared_bank=bank; }
@@ -76,7 +82,7 @@ matrix_local_placement() { :; }
 set_cpu_placement() { :; }
 mocked() {
     case "${2##*/}" in
-        large_matrix_tail_report.py) [[ $3 == "$out" ]];;
+        large_matrix_tail_report.py|window_w2_natural_report.py) [[ $3 == "$out" ]];;
         large_batch_placement.py)
             case "$3" in
                 get) [[ -s $4 ]]; echo '3 adapter';;
@@ -88,17 +94,28 @@ mocked() {
 }
 run_arm() {
     local group=$1 batch=$2 dir="$5/fused"
-    [[ $group == 7 && $3 == trace && $4 == fused && $prepared_bank == bank ]]
+    [[ $3 == trace && $4 == fused && $prepared_bank == bank ]]
     env | grep -qx "PEER_MATRIX_TAIL=$PEER_MATRIX_TAIL"
     mkdir "$dir"
     echo info >"$dir/thp.json"
     echo '{}' >"$dir/packed_result.json"
-    echo "$batch $PEER_MATRIX_TAIL" >>"$out/executed"
+    if [[ ${PEER_MATRIX_STUDY:-} == window-w2-natural ]]; then
+        [[ $PEER_MATRIX_TAIL == fine_order && $5 == "$out/$PEER_MATRIX_PHASE_ARM/g$group/bs32/"* ]]
+        env | grep -qx "PEER_MATRIX_PHASE_ARM=$PEER_MATRIX_PHASE_ARM"
+        echo "$group $batch $PEER_MATRIX_PHASE_ARM" >>"$out/executed"
+    else
+        echo "$group $batch $PEER_MATRIX_TAIL" >>"$out/executed"
+    fi
 }
-run_large_matrix_tail_pair
-run_large_matrix_tail_pair
+run_large_matrix_natural_pair
+run_large_matrix_natural_pair
 '''
-    subprocess.run(["bash", "-c", command, "test-tail-pair", str(tmp_path), str(support)], check=True)
-    assert (tmp_path / "executed").read_text().splitlines() == [
-        f"{batch} {policy}" for batch in (20, 32) for policy in
-        ("fine_order", "dynamic", "dynamic", "fine_order")]
+    subprocess.run(["bash", "-c", command, "test-tail-pair", str(tmp_path), str(support),
+                    "w2" if natural_windows else "tail"], check=True)
+    if natural_windows:
+        expected = [f"{group} 32 {arm}" for group in (7, 2, 10, 4, 17)
+                    for arm in ("off", "w2", "w2", "off")]
+    else:
+        expected = [f"7 {batch} {arm}" for batch in (20, 32)
+                    for arm in ("fine_order", "dynamic", "dynamic", "fine_order")]
+    assert (tmp_path / "executed").read_text().splitlines() == expected

@@ -121,6 +121,7 @@ if [[ -n $matrix_archive ]]; then
     paired_arm=large-q4-combined
     packed_blocks=2
     case ${PEER_MATRIX_STUDY:-} in
+        window-w2-natural) batches=(32) ;;
         tail-pair) groups=(7); batches=(20 32) ;;
         staged-clocks) groups=(7); batches=(20 24 32); packed_blocks=1 ;;
         first-wave-visibility|last-window-pair|ready-cq-prefix|window-flow|window-phase) groups=(7); batches=(32); packed_blocks=1 ;;
@@ -445,7 +446,9 @@ if [[ -n $matrix_archive ]]; then
     printf '%s\n' "$matrix_archive" > "$out/reference.txt"
     printf '%s\n' "$matrix_site" > "$out/site.txt"
     printf '%s\n' "$packed_blocks" > "$out/candidate_blocks.txt"
-    if [[ ${PEER_MATRIX_STUDY:-} == window-phase ]]; then
+    if [[ ${PEER_MATRIX_STUDY:-} == window-w2-natural ]]; then
+        echo "CONFIG study=window-w2-natural site=$matrix_site physical_NPU=$peer_physical_npu groups=${groups[*]} BS=32 natural=1 arms=off,w2 reversed_blocks=2 graph_calls=10 strong_serial_runs=0" >&3
+    elif [[ ${PEER_MATRIX_STUDY:-} == window-phase ]]; then
         echo "CONFIG study=window-phase site=$matrix_site physical_NPU=$peer_physical_npu G7 BS32 arms=off,w3,w2 reversed_blocks=2 graph_calls=10 row_budget=1024 strong_serial_runs=0" >&3
     elif [[ ${PEER_MATRIX_STUDY:-} == window-flow ]]; then
         echo "CONFIG site=$matrix_site physical_NPU=$peer_physical_npu G7 BS32 row_budget=1024,384 interwindow_retirement=off,on graph_calls=10 reversed_blocks=2 baseline_runs=0" >&3
@@ -722,9 +725,9 @@ run_arm() (
 )
 if [[ -n $matrix_archive ]]; then
     source "$controller_root/tests/operators/lifetch/support/large_q4_matrix_loop.sh"
-    if [[ ${PEER_MATRIX_STUDY:-} == tail-pair ]]; then
+    if [[ ${PEER_MATRIX_STUDY:-} == tail-pair || ${PEER_MATRIX_STUDY:-} == window-w2-natural ]]; then
         source "$workers/large_matrix_tail_pair.sh"
-        run_large_matrix_tail_pair
+        run_large_matrix_natural_pair
     elif [[ ${PEER_MATRIX_STUDY:-} == staged-clocks || ${PEER_MATRIX_STUDY:-} == first-wave-visibility || ${PEER_MATRIX_STUDY:-} == last-window-pair || ${PEER_MATRIX_STUDY:-} == ready-cq-prefix || ${PEER_MATRIX_STUDY:-} == window-flow || ${PEER_MATRIX_STUDY:-} == window-phase ]]; then
         source "$workers/large_matrix_staged_clocks.sh"
         run_large_matrix_staged_clocks
