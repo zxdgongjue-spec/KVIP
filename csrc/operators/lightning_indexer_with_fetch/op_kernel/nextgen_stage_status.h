@@ -46,6 +46,10 @@ __aicore__ inline void PublishStageStatus(__gm__ uint32_t* base,
     if (!base || lane >= kStageStatusLanes) return;
     auto p = base + lane * kStageStatusWords;
     const uint32_t epoch = p[0];
+    if (epoch == 0) {
+        code = kStageErrorBase + 1;
+        error = 1;
+    }
     WriteGmByPassDCache<uint32_t>(p + 2, code);
     WriteGmByPassDCache<uint32_t>(p + 3, tasks);
     WriteGmByPassDCache<uint32_t>(p + 4, tiles);
