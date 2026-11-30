@@ -13,16 +13,26 @@ import shutil
 from pathlib import Path
 from statistics import mean, median
 import subprocess
+import sys
 
 import numpy as np
 
-from large_batch_input import FIXED_BATCHES, GROUPS, input_digest, load
+from large_batch_input import BATCHES, FIXED_BATCHES, GROUPS, SYNTHETIC_GROUP, input_digest, load, load_synthetic
 from large_batch_reference import compute_reference, reference_identity, stage_serial
 from reporting import atomic_json
 from workloads import ReplayPagePlan, configuration
 
 CALLS = 10
 WARMUP = 4
+LARGE_WINDOW_AIVS = 64
+LARGE_WINDOW_FINAL_KERNELS = {
+    0: "v9_li_large_final_auto",
+    1: "v9_li_large_final_q1",
+    2: "v9_li_large_final_pair",
+    3: "v9_li_large_final_pair_dense",
+    4: "v9_li_large_final_q4",
+}
+LARGE_WINDOW_FIXED_WIDTHS = {1: 1, 2: 2, 3: 2, 4: 4}
 
 
 def check_scores(inputs, selected, serial):
@@ -43,8 +53,11 @@ def check_scores(inputs, selected, serial):
     return exact
 
 
-def large_account(events, scope, elapsed, *, fused=True, batch=32):
-    """Recognize CANN device names and task types in one restored graph."""
+KERNEL_SUFFIX = r"(?:(?:_[0-9]+)|(?:_mix_ai[cv])|(?:_ai[cv]))*"
+
+
+def fixed_stage_records(events, scope, *, fused, batch, strict_bounds=False, large_window_queries_per_worker=None):
+    """Read raw, scope-relative CANN records, including both sides of MIX tasks."""
     from decimal import Decimal
 
     spans = [e for e in events if e.get("ph") == "X" and e.get("name") == scope]
@@ -61,13 +74,19 @@ def large_account(events, scope, elapsed, *, fused=True, batch=32):
             "fetch": ("kvafexecutebatchgetaivkernelv2", "kvafexecutebatchgetaivkernelv3"),
         }
     )
+    if large_window_queries_per_worker is not None:
+        mode = large_window_queries_per_worker
+        if not fused or batch not in BATCHES or mode not in LARGE_WINDOW_FINAL_KERNELS:
+            raise ValueError("Deferred last-window profiler requires a native large fused arm")
+        names["LI23"] = ("v9_li_large_deferred_cold_auto" if mode == 0 else "v9_li_large_deferred_cold",)
+        names["last_window"] = (LARGE_WINDOW_FINAL_KERNELS[mode],)
     if batch == 16 and fused:
-        names = {"pr30_li": ("v9_li_kernel",), "tail": ("v9_parallel_terminal",)}
+        names = {"pr30_li": ("v9_li_kernel", "v9_li_window_q1_threshold", "v9_li_window_q1_cold"),
+                 "tail": ("v9_parallel_terminal",)}
     elif fused and batch < 16:
         names = {"LI1": ("v9_li_fixed_hot",), "LI2": ("v9_li_kernel_1",),
                  "LI3": ("v9_li_fixed_cold",), "tail": ("v9_parallel_terminal",)}
-    suffix = r"(?:(?:_[0-9]+)|(?:_mix_ai[cv])|(?:_ai[cv]))*"
-    names_re = {key: re.compile("(?:" + "|".join(aliases) + ")" + suffix, re.I) for key, aliases in names.items()}
+    names_re = {key: re.compile("(?:" + "|".join(aliases) + ")" + KERNEL_SUFFIX, re.I) for key, aliases in names.items()}
     stages = {key: [] for key in names}
     hardware_pids = {
         e.get("pid")
@@ -99,7 +118,11 @@ def large_account(events, scope, elapsed, *, fused=True, batch=32):
                 continue
         start = float(Decimal(str(e["ts"])) - base)
         stop = start + float(e.get("dur", 0))
+        if stop <= 0 or start >= duration:
+            continue
         if not 0 <= start < stop <= duration:
+            if strict_bounds:
+                raise ValueError(f"Invalid device interval in {scope}: {symbol!r} [{start}, {stop}]")
             continue
         if key is None:
             raise ValueError(f"Unattributed device task {symbol!r} ({task_type or cat}) in {scope}")
@@ -112,7 +135,13 @@ def large_account(events, scope, elapsed, *, fused=True, batch=32):
             else {"MIX_AIC": "aic", "MIX_AIV": "aiv", "KERNEL_MIX_AIC": "aic", "KERNEL_MIX_AIV": "aiv"}.get(task_type)
         )
         stages[key].append((start, stop, role, (e.get("pid"), stream, task), symbol))
+    return stages
+
+
+def fixed_invocation_intervals(stages, scope):
+    """Validate the launches of exactly one invocation; merge paired AIC/AIV records."""
     if "pr30_li" in stages:
+        stages = stages.copy()
         # With a profiler-supplied "_1" suffix the hot kernel name can equal
         # the threshold kernel's raw name. Recover the original three launches
         # in stream order, then verify each symbol and any mixed-task pair.
@@ -123,9 +152,13 @@ def large_account(events, scope, elapsed, *, fused=True, batch=32):
             launches[-1].append(record)
         if len(launches) != 3:
             raise ValueError(f"{scope}: expected three separate PR30 LI launches, got {len(launches)}")
-        for i, (name, launch) in enumerate(zip(("v9_li_kernel", "v9_li_kernel_1", "v9_li_kernel_2"), launches), 1):
-            if any(not re.fullmatch(name + suffix, r[4], re.I) for r in launch):
-                raise ValueError(f"{scope}: wrong PR30 LI{i} kernel, expected {name}, got {launch}")
+        li_symbols = (
+            ("v9_li_kernel",), ("v9_li_kernel_1", "v9_li_window_q1_threshold"),
+            ("v9_li_kernel_2", "v9_li_window_q1_cold"),
+        )
+        for i, (names, launch) in enumerate(zip(li_symbols, launches, strict=True), 1):
+            if not any(all(re.fullmatch(name + KERNEL_SUFFIX, r[4], re.I) for r in launch) for name in names):
+                raise ValueError(f"{scope}: wrong PR30 LI{i} kernel, expected {names}, got {launch}")
             stages[f"LI{i}"] = launch
     intervals = {}
     for key, records in stages.items():
@@ -138,17 +171,23 @@ def large_account(events, scope, elapsed, *, fused=True, batch=32):
             intervals[key] = [(min(a[0], b[0]), max(a[1], b[1]))]
         else:
             raise ValueError(f"{scope}: expected one attributable {key} launch, got {records}")
-    return dict(intervals_us=intervals, event_us=elapsed)
+    return intervals
 
 
-def stage_sample(accounting, fused):
-    """Separate active kernels, inter-kernel gaps, and graph event overhead."""
-    if "error" in accounting:
-        raise ValueError(f"Device attribution failed: {accounting}")
-    stages = accounting["intervals_us"]
+def large_account(events, scope, elapsed, *, fused=True, batch=32, large_window_queries_per_worker=None):
+    """Recognize CANN device names and task types in one restored graph."""
+    stages = fixed_stage_records(events, scope, fused=fused, batch=batch,
+                                 large_window_queries_per_worker=large_window_queries_per_worker)
+    return dict(intervals_us=fixed_invocation_intervals(stages, scope), event_us=elapsed)
+
+
+def fixed_kernel_stages(stages, fused):
+    """Compute durations on the device clock, without assigning a graph event."""
     expected = ("LI1", "LI23", "tail") if fused else ("li", "lidu_prepare", "fetch")
     if fused and "LI2" in stages:
         expected = ("LI1", "LI2", "LI3", "tail")
+    elif fused and "last_window" in stages:
+        expected = ("LI1", "LI23", "last_window", "tail")
     if set(stages) != set(expected) or any(len(stages[k]) != 1 for k in expected):
         raise ValueError(f"Unexpected production kernel sequence: {stages}")
     intervals = [stages[k][0] for k in expected]
@@ -158,19 +197,25 @@ def stage_sample(accounting, fused):
         raise ValueError(f"Unordered production kernel boundaries: {intervals}")
     active = {k: b - a for k, (a, b) in zip(expected, intervals)}
     span = intervals[-1][1] - intervals[0][0]
-    event = float(accounting["event_us"])
-    if not math.isfinite(event) or event <= 0 or event < span - 2:
-        raise ValueError(f"Inconsistent graph event {event} and kernel span {span}")
     sample = dict(
-        graph=event,
         LI=sum(active[k] for k in expected[:-1]) if fused else active["li"],
         tail=active["tail"] if fused else active["lidu_prepare"] + active["fetch"],
         span=span,
         inter_kernel_gap=span - sum(active.values()),
-        event_minus_span=event - span,
     )
     sample.update({k: active[k] for k in (expected[:-1] if fused else ("lidu_prepare", "fetch"))})
     return sample
+
+
+def stage_sample(accounting, fused):
+    """Separate active kernels, inter-kernel gaps, and graph event overhead."""
+    if "error" in accounting:
+        raise ValueError(f"Device attribution failed: {accounting}")
+    sample = fixed_kernel_stages(accounting["intervals_us"], fused)
+    event = float(accounting["event_us"])
+    if not math.isfinite(event) or event <= 0 or event < sample["span"] - 2:
+        raise ValueError(f"Inconsistent graph event {event} and kernel span {sample['span']}")
+    return dict(sample, graph=event, event_minus_span=event - sample["span"])
 
 
 def verify_abc(slots, ids, bounds, resident, stride):
@@ -232,7 +277,7 @@ def check_ordered_index(state, start, before_valid):
     return state.batch
 
 
-def mutable_snapshots(state, fused):
+def mutable_buffers(state, fused):
     """Save the mutable tensors restored by reset() after preparing one frozen round.
 
     Queue state and transport leases are live throughout. The query, key lengths,
@@ -247,7 +292,11 @@ def mutable_snapshots(state, fused):
         targets = [
             getattr(state.native, name) for name in ("forward", "reverse", "cursors", "output", "preferred", "bitmap")
         ]
-    return [(target, target.clone()) for target in targets]
+    return targets
+
+
+def mutable_snapshots(state, fused):
+    return [(target, target.clone()) for target in mutable_buffers(state, fused)]
 
 
 def read_selected(state, inputs, fused):
@@ -265,7 +314,8 @@ def read_selected(state, inputs, fused):
         prefetch = state.rotating.rows[:, 9].cpu().numpy()
         if np.any(prefetch < 0) or np.any(prefetch > 2048):
             raise ValueError("Prefetch exceeded the per-request reservation")
-        traffic = dict(prefetch=int(prefetch.sum()), final=int(counts.sum()))
+        traffic = dict(prefetch=int(prefetch.sum()), final=int(counts.sum()),
+                       prefetch_by_request=prefetch.tolist(), final_by_request=counts.sum(axis=1).tolist())
         raw = state.workspace.topk.cpu().numpy().reshape(shape)
         unpack = state.workspace.inputs.unpack_indices.cpu().numpy().reshape(-1)
         if np.any(raw < 0) or np.any(raw >= state.history) or not np.array_equal(np.sort(unpack), np.arange(batch * 4)):
@@ -520,8 +570,10 @@ def measured_replays(ex, proofs, serial, torch, states, sequence, config, direct
         profiler.export_chrome_trace(str(trace.resolve()))
         data = json.loads(trace.read_text())
         events = data["traceEvents"] if isinstance(data, dict) else data
+        mode = getattr(state.forward.terminal, "large_window_queries_per_worker", None) if fused else None
         for scope, event_us in zip(scopes, elapsed):
-            account = large_account(events, scope, event_us, fused=fused, batch=state.batch)
+            account = large_account(events, scope, event_us, fused=fused, batch=state.batch,
+                                    large_window_queries_per_worker=mode)
             measurements.append(stage_sample(account, fused))
         if fused:
             mhz = state.forward.calibrate_counter_mhz()
@@ -579,7 +631,67 @@ def measured_replays(ex, proofs, serial, torch, states, sequence, config, direct
     return dict(correctness="PASS", failures=[], rounds={inputs.source_round: timing}, all_rounds=timing)
 
 
+def verify_physical_device(device, expected):
+    """Ask ACL to resolve the process-visible ordinal without opening the device."""
+    import ctypes as c
+
+    acl = c.CDLL("libascendcl.so")
+    acl.aclGetRecentErrMsg.restype = c.c_char_p
+
+    def check(name, status):
+        if status != 0:
+            message = (acl.aclGetRecentErrMsg() or b"").decode(errors="replace")
+            raise RuntimeError(f"{name}: rc={status} {message}")
+
+    check("aclInit", acl.aclInit(None))
+    logical, physical = c.c_int32(), c.c_int32()
+    check(
+        "aclrtGetLogicDevIdByUserDevId",
+        acl.aclrtGetLogicDevIdByUserDevId(device, c.byref(logical)),
+    )
+    check(
+        "aclrtGetPhyDevIdByLogicDevId",
+        acl.aclrtGetPhyDevIdByLogicDevId(logical.value, c.byref(physical)),
+    )
+    if physical.value != expected:
+        raise ValueError(
+            f"CANN device {device} (logical {logical.value}) maps to physical NPU {physical.value}, "
+            f"expected {expected}"
+        )
+    print(f"DEVICE user={device} logical={logical.value} physical={physical.value}", flush=True)
+
+
+def selected_device(device, physical_npu):
+    if device is None and physical_npu is None:
+        npu = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+        if npu not in ("0", "3", "4") or os.environ.get("PEER_PHYSICAL_NPU", npu) != npu:
+            raise ValueError("Set PEER_PHYSICAL_NPU and ASCEND_RT_VISIBLE_DEVICES to the selected physical NPU")
+        return 0, int(npu)
+    if device is None or physical_npu is None or device < 0 or physical_npu < 0:
+        raise ValueError("Pass both --device and --physical-npu with nonnegative IDs")
+    # Keep the probe's ACL initialization lifetime separate from torch_npu's.
+    subprocess.run(
+        [
+            sys.executable, "-B", "-c",
+            "from large_batch_pair import verify_physical_device; "
+            "import sys; verify_physical_device(int(sys.argv[1]), int(sys.argv[2]))",
+            str(device), str(physical_npu),
+        ],
+        cwd=Path(__file__).resolve().parent,
+        check=True,
+    )
+    return device, physical_npu
+
+
 def run(args):
+    os.environ.pop("KVIP_LARGE_WINDOW_QUERIES_PER_WORKER", None)
+    if args.native_window:
+        os.environ["KVIP_LIFETCH_WINDOW_Q"] = "0"
+    elif args.window_q1 or args.large_window_queries_per_worker is not None:
+        os.environ["KVIP_LIFETCH_WINDOW_Q"] = "1"
+        if args.large_window_queries_per_worker is not None:
+            os.environ["KVIP_LARGE_WINDOW_QUERIES_PER_WORKER"] = str(args.large_window_queries_per_worker)
+    device, physical_npu = selected_device(args.device, args.physical_npu)
     import execution as ex
     from functools import partial
     import kvaf
@@ -587,13 +699,13 @@ def run(args):
     import torch
     import torch_npu
 
-    npu = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
-    if npu not in ("0", "3", "4") or os.environ.get("PEER_PHYSICAL_NPU", npu) != npu:
-        raise ValueError("Set PEER_PHYSICAL_NPU and ASCEND_RT_VISIBLE_DEVICES to the selected physical NPU")
     repo = Path(__file__).resolve().parents[4]
     revision = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
     if subprocess.check_output(["git", "-C", repo, "status", "--porcelain", "-uno"], text=True).strip():
         raise ValueError("The checked-out measurement revision has tracked modifications")
+    if args.q1_study:
+        from fixed_q4_packed_archive import verify_q1_production
+        verify_q1_production(repo, revision)
     sdk_python = args.kvaf_root.resolve() / "build-npu/python"
     if not Path(kvaf.__file__).resolve().is_relative_to(sdk_python) or not Path(kvip.__file__).resolve().is_relative_to(
         repo / "python"
@@ -604,20 +716,27 @@ def run(args):
         sdk_kernel_sha = hashlib.file_digest(stream, "sha256").hexdigest()
     if args.arm == "fused" and args.serial_result is None:
         raise ValueError("The fused arm requires the matching strong serial result")
-    sequence, donors = load(args.trace.resolve(), args.group, args.round, args.batch, args.cohort, args.prepared)
+    synthetic = args.synthetic_fixture is not None
+    if synthetic:
+        sequence, donors = load_synthetic(args.synthetic_fixture.resolve(), args.batch)
+    else:
+        sequence, donors = load(args.trace.resolve(), args.group, args.round, args.batch, args.cohort, args.prepared)
     inputs = sequence.inputs
     pages = ReplayPagePlan(sequence)
     fingerprint = input_digest(inputs, pages, donors)
+    if args.device is not None:
+        # Establish the checked device before get_device_name can lazily initialize Torch NPU.
+        torch.npu.set_device(device)
     identity = dict(
         group=args.group,
         batch=args.batch,
         native=revision,
         sequence_sha256=fingerprint,
-        physical_npu=int(npu),
+        physical_npu=physical_npu,
         host=os.uname().nodename,
         calls=CALLS,
         warmup=WARMUP,
-        hardware=torch.npu.get_device_name(torch.device("npu:0")),
+        hardware=torch.npu.get_device_name(torch.device(f"npu:{device}")),
         torch=str(torch.__version__),
         torch_npu=str(torch_npu.__version__),
         cann=str(getattr(torch.version, "cann", "")),
@@ -629,11 +748,18 @@ def run(args):
         donor_rows=donors,
         protocol="one_restored_graph_per_device_event_with_profiler",
     )
+    if synthetic:
+        identity["input_kind"] = "synthetic"
+    label = "synthetic" if synthetic else f"G{args.group}"
     print(
-        f"INPUT G{args.group} BS{args.batch} sha256={fingerprint} donor_rows={donors} pages={pages.page_count} "
+        f"INPUT {label} BS{args.batch} sha256={fingerprint} donor_rows={donors} pages={pages.page_count} "
         f"Q_ends_min/max={inputs.query_ends.min()}/{inputs.query_ends.max()}",
         flush=True,
     )
+    if args.packed_ten:
+        if args.serial_result is None or args.reuse_serial_archive or args.compare_archived_pair:
+            raise ValueError("Packed measurements require the matching single-call serial oracle")
+        identity["protocol"] = "ten_independent_states_one_graph_one_event_v1"
     if args.reuse_serial_archive:
         if args.arm != "serial":
             raise ValueError("Only the completed serial arm can be reused")
@@ -644,7 +770,10 @@ def run(args):
     fused = args.arm == "fused"
     serial = None
     previous = None
-    if fused:
+    if args.packed_ten:
+        from fixed_q4_packed_archive import load_archived_oracle
+        serial = load_archived_oracle(args.serial_result, identity, repo, q1_study=args.q1_study)
+    elif fused:
         base = identity
         if args.compare_archived_pair:
             base, previous = compute_reference(args.serial_result.parent, identity, args.output)
@@ -666,19 +795,15 @@ def run(args):
             raise ValueError("Strong serial output shape mismatch")
     cfg = configuration(
         [
-            "diagnose",
+            "bench" if args.packed_ten else "diagnose",
             "--transport",
             "urma",
-            "--input",
-            "real",
-            "--trace-root",
-            str(args.trace),
-            "--group",
-            str(args.group),
-            "--round-range",
-            "1:1",
+            *(["--input", "synthetic"] if synthetic else [
+                "--input", "real", "--trace-root", str(args.trace),
+                "--group", str(args.group), "--round-range", "1:1",
+            ]),
             "--device",
-            "0",
+            str(device),
             "--kvaf-root",
             str(args.kvaf_root),
             "--kvaf-server",
@@ -692,20 +817,54 @@ def run(args):
             "--warmup",
             str(WARMUP),
             "--iterations",
-            "1",
-            "--level",
-            "1",
+            str(CALLS) if args.packed_ten else "1",
+            *([] if args.packed_ten else ["--level", "1"]),
             "--output",
             str(args.output),
         ]
     )
     proofs = {}
     scratch_existed = (args.output / "export_only_prof_dir").exists()
-    ex.measure_replay_batch = partial(measured_replays, ex, proofs, serial)
-    result = ex.run_path(cfg, args.output / "path", sequence, pages, fused=fused)
+    if args.packed_ten:
+        from fixed_q4_packed_worker import measure_packed, save_packed
+        def benchmark(torch, states, sequence, config, directory, *, fused):
+            mode = None
+            if fused:
+                terminals = [state.forward.terminal for state in states]
+                active = [getattr(terminal, "window_q1_scratch", None) is not None for terminal in terminals]
+                modes = [getattr(terminal, "large_window_queries_per_worker", None) for terminal in terminals]
+                if any((on, width) != (active[0], modes[0]) for on, width in zip(active, modes, strict=True)):
+                    raise ValueError("Packed invocations use inconsistent Q window routes")
+                mode = modes[0]
+                if ((args.native_window and active[0])
+                        or (args.window_q1 and (not active[0] or mode is not None))
+                        or (args.large_window_queries_per_worker is not None
+                            and (not active[0] or mode != args.large_window_queries_per_worker))):
+                    raise ValueError("The packed fused graph did not bind the requested Q window route")
+                if args.q1_study:
+                    with Path(states[0].rotating.library._name).open("rb") as stream:
+                        proofs["fused_bridge_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+                proofs["window_q1_enabled"] = active[0] and mode is None
+                if args.batch in BATCHES:
+                    proofs["large_window_queries_per_worker"] = mode
+                route = "native"
+                if active[0]:
+                    route = "small-q1" if mode is None else f"large-policy-{mode}"
+                print(f"WINDOW_Q route={route}", flush=True)
+            return measure_packed(ex, proofs, serial, torch, states, sequence, config, directory,
+                                  fused=fused, large_window_queries_per_worker=mode)
+    else:
+        benchmark = partial(measured_replays, ex, proofs, serial)
+    result = ex.run_path(
+        cfg, args.output / "path", sequence, pages, fused=fused, measure=benchmark,
+        preserve_initial_lru=synthetic,
+    )
     workers = (32 if args.batch > 16 else 40) if fused else 2
     if result["correctness"] != "PASS" or result["failures"] or result["runtime_workers"] != workers:
         raise ValueError(f"{args.arm}: production replay failed or used incorrect worker count")
+    if args.packed_ten:
+        save_packed(args, identity, inputs, proofs, workers, scratch_existed)
+        return
     values = proofs["samples"]
     if len(values) != CALLS:
         raise ValueError("Incomplete timed replay")
@@ -768,7 +927,7 @@ def run(args):
             and not scratch_existed
         ):
             shutil.rmtree(scratch)
-    tag = f"G{args.group} BS{args.batch} {args.arm}"
+    tag = f"{label} BS{args.batch} {args.arm}"
     print(
         f"CHECK {tag} TopK_score=PASS queries={checked}/{checked} Index_slots=PASS "
         f"rows={CALLS * args.batch}/{CALLS * args.batch} full_KV_Index=PASS full_KV_rows={args.batch}/{args.batch}"
@@ -846,15 +1005,26 @@ def run(args):
             )
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arm", choices=("serial", "fused"), required=True)
-    parser.add_argument("--trace", type=Path, required=True)
-    parser.add_argument("--group", type=int, choices=GROUPS, required=True)
+    parser.add_argument("--packed-ten", action="store_true", help="Capture and time ten independent states in one graph")
+    parser.add_argument("--q1-study", action="store_true", help="Use a fresh oracle from the fixed-Q4 Q1 revision")
+    candidate = parser.add_mutually_exclusive_group()
+    candidate.add_argument("--native-window", action="store_true", help="Disable Q window optimization for the native control")
+    candidate.add_argument("--window-q1", action="store_true", help="Check the default small-batch Q1 route")
+    candidate.add_argument("--large-window-queries-per-worker", type=int, choices=tuple(LARGE_WINDOW_FINAL_KERNELS),
+                           help="Defer the last window of a native large fused arm")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--trace", type=Path)
+    source.add_argument("--synthetic-fixture", type=Path, help="Prepared compact synthetic Q4 fixture directory")
+    parser.add_argument("--group", type=int, choices=(*GROUPS, SYNTHETIC_GROUP), required=True)
     parser.add_argument("--round", type=int, default=1)
     parser.add_argument("--batch", type=int, choices=FIXED_BATCHES, required=True)
     parser.add_argument("--cohort", type=int, default=0)
     parser.add_argument("--prepared", type=Path)
+    parser.add_argument("--device", type=int, help="CANN user-visible device ordinal for this worker")
+    parser.add_argument("--physical-npu", type=int, help="Required physical NPU for the selected ordinal")
     parser.add_argument("--kvaf-root", type=Path, required=True)
     parser.add_argument("--kvaf-server")
     parser.add_argument("--reuse-serial-archive", type=Path)
@@ -864,4 +1034,26 @@ if __name__ == "__main__":
     parser.add_argument(
         "--keep-trace", action="store_true", help="Keep the raw profiler timeline after successful attribution"
     )
-    run(parser.parse_args())
+    args = parser.parse_args(argv)
+    if args.native_window or args.window_q1 or args.large_window_queries_per_worker is not None:
+        if args.synthetic_fixture is None or not args.q1_study or not args.packed_ten or args.arm != "fused":
+            parser.error("Q window controls require a synthetic fused packed arm in the Q1 study")
+    if args.window_q1:
+        from fixed_q4_packed_archive import Q1_BATCHES
+        if args.batch not in Q1_BATCHES:
+            parser.error("Window Q1 requires a supported fused packed arm in the Q1 study")
+    if args.large_window_queries_per_worker is not None:
+        if args.batch not in BATCHES:
+            parser.error("Deferred last window requires a native large fused packed arm in the Q1 study")
+    if args.synthetic_fixture is not None:
+        if args.group != SYNTHETIC_GROUP or args.round != 1 or args.cohort != 0:
+            parser.error("Synthetic input requires group 0, round 1 and cohort 0")
+        if args.prepared is not None or args.reuse_serial_archive or args.compare_archived_pair:
+            parser.error("Synthetic input requires its own fixture and live serial oracle")
+    elif args.group == SYNTHETIC_GROUP:
+        parser.error("Group 0 is reserved for synthetic input")
+    return args
+
+
+if __name__ == "__main__":
+    run(parse_args())

@@ -23,7 +23,7 @@ from fixed_q4_combo_a5 import (
     write_reports,
 )
 
-MR41 = '42d950af89f83eb5bdf7da73afa3938c881682d6'
+MR41 = 'ce3968d4bfbb867861c0425d56f7cefb338b19e5'
 METRICS = ('kv_ready_us', 'hot_us', 'threshold_us', 'cold_service_us', 'terminal_us',
            'prefetch_per_call', 'final_get_per_call', 'total_get_per_call')
 
@@ -38,9 +38,9 @@ def plan(args):
                       service_lanes=max(2, batch), score_groups=hot, q_policy='last',
                       q_workers=4, prefetch_tokens=1024, prefetch_window_limit=256,
                       hot_kernel='v9_li_kernel' if batch == 16 else 'v9_li_fixed_hot')
-        base = dict(common, arm='mr41_q1', cold_score_groups=hot,
-                    threshold_kernel='v9_li_window_q1_threshold' if batch == 16 else 'v9_li_kernel_1',
-                    cold_kernel='v9_li_window_q1_cold' if batch == 16 else 'v9_li_fixed_cold',
+        base = dict(common, arm='mr41_default', cold_score_groups=2 * hot if batch == 1 else hot,
+                    q_policy='none' if batch == 16 else 'last', q_workers=1 if batch == 16 else 4,
+                    cold_kernel='v9_li_kernel_2' if batch == 16 else 'v9_li_fixed_cold',
                     source_commit=MR41)
         active = [cold] * (windows - 1) if batch <= 2 else [cold, cold - batch // 2, cold - batch // 2]
         candidate = dict(common, arm='mr44_score', binding_arm='p2_q1' if batch == 16 else 'fixed_q1',
@@ -174,11 +174,11 @@ def main(argv=None):
     from workloads import configuration
 
     def launch_case(case, worker, *, env=None, iterations=1):
-        is_mr41 = case['arm'] == 'mr41_q1'
+        is_mr41 = case['arm'] == 'mr41_default'
         config = configuration(native_arguments(args, case, iterations=iterations))
         options = dict(KVIP_FIXED_Q4_MR41_ROOT=str(baseline) if is_mr41 else None,
                        KVIP_FIXED_Q4_COMBO_ARM=None if is_mr41 else case['binding_arm'],
-                       KVIP_LIFETCH_WINDOW_Q='1')
+                       KVIP_LIFETCH_WINDOW_Q=None, KVIP_LARGE_WINDOW_QUERIES_PER_WORKER=None)
         options.update(env or {})
         with case_environment(case, options):
             if launch(config, worker):

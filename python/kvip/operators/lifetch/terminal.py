@@ -80,7 +80,7 @@ class TerminalLeaseBinding:
         self.entity_base = entity_base
         self.queue_views = tuple(binding.view for binding in self.bindings)
 
-    def attach_workspace(self, forward):
+    def attach_workspace(self, forward, *, fixed_score_groups=None):
         """Allocate private request-local publication state before capture.
 
         This method does not replace forward.function or change LI bindings.
@@ -108,14 +108,16 @@ class TerminalLeaseBinding:
         self.large_staged_misses = (
             torch.empty((shape.batch, 4, 2048), dtype=torch.int32, device=device) if shape.batch > 16 else None
         )
-        groups_fn = getattr(self.rotating.library, "kvip_fixed_q4_score_groups", None)
-        self.fixed_score_ready = None
-        if groups_fn is not None:
-            groups_fn.argtypes = [ctypes.POINTER(type(shape))]
-            groups_fn.restype = ctypes.c_uint32
-            groups = groups_fn(ctypes.byref(shape))
-            if groups:
-                self.fixed_score_ready = torch.empty((2 * groups, 32), dtype=torch.int32, device=device)
+        if fixed_score_groups is None:
+            groups_fn = getattr(self.rotating.library, "kvip_fixed_q4_score_groups", None)
+            if groups_fn is not None:
+                groups_fn.argtypes = [ctypes.POINTER(type(shape))]
+                groups_fn.restype = ctypes.c_uint32
+                fixed_score_groups = groups_fn(ctypes.byref(shape))
+        self.fixed_score_ready = (
+            torch.empty((2 * fixed_score_groups, 32), dtype=torch.int32, device=device)
+            if fixed_score_groups else None
+        )
         blob = struct.pack(
             "<6Q2I9Q",
             forward.workspace.data_ptr(),
@@ -158,3 +160,18 @@ class TerminalLeaseBinding:
         mode = struct.pack("<Q", 1)
         self.workspace[offset:offset + 8].copy_(torch.tensor(list(mode), dtype=torch.uint8, device=device))
         return groups
+
+    def attach_window_q(self, *, large):
+        """Bind graph-lived per-query receipts and the optional large AUTO plan."""
+        if hasattr(self, "window_q1_scratch"):
+            raise ValueError("Terminal final-window workspace is already attached")
+        torch, device = self.rotating.torch, self.rotating.device
+        rows = self.rotating.runtime_shape.batch + int(large)
+        scratch = torch.empty((rows, 5, 32), dtype=torch.int32, device=device)
+        address = scratch.data_ptr()
+        if not address or address % 128 or self.workspace.numel() != 128:
+            raise ValueError("Unexpected final-window terminal binding layout")
+        offset = struct.calcsize("<6Q2I5Q")  # terminal_runtime::Binding::reserved[5]
+        encoded = torch.tensor(list(struct.pack("<Q", address)), dtype=torch.uint8, device=device)
+        self.workspace[offset : offset + encoded.numel()].copy_(encoded)
+        self.window_q1_scratch = scratch

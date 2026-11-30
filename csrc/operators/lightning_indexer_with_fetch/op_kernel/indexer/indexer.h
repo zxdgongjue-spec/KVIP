@@ -1093,6 +1093,11 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
             // publication, and after any Service already owned by this lane.
             if ASCEND_IS_AIV { vectorService.HelpFixedWindowQ(); }
 #endif
+#if KVIP_WINDOW_Q1
+            if ASCEND_IS_AIV {
+                vectorService.HelpLastWindowQ1(halfTokens);
+            }
+#endif
         }
 
         KVIP_TRACE_RECORD(drain, stageTrace_, traceKernel_, kvip_trace::LiEventsDrain, 0, batch);

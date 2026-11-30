@@ -33,6 +33,9 @@ __aicore__ inline void RunLi(GM_ADDR bindings
 #if KVIP_FIXED_SCORE_SHARDS
                              , GM_ADDR ready, bool scoreMatrix = false
 #endif
+#if KVIP_WINDOW_Q1
+                             , GM_ADDR windowQ1 = nullptr
+#endif
 ) {
     using namespace AscendC; using namespace QLICommon;
     auto a=reinterpret_cast<__gm__ uint64_t*>(bindings);
@@ -102,6 +105,9 @@ __aicore__ inline void RunLi(GM_ADDR bindings
         KVIP_TRACE_RECORD(bindScope, trace, traceKernel, kvip_trace::LiWorkspaceBind, 0, GetBlockIdx());
         op.vectorService.SetPrefixStorage(P(13));
         op.vectorService.SetRotationContext(P(14));
+#if KVIP_WINDOW_Q1
+        op.vectorService.windowQ1_ = splitSequence ? windowQ1 : nullptr;
+#endif
     }
     KVIP_TRACE_END(setupScope);
     if constexpr (Phase == SequenceLiPhase::Hot) {

@@ -125,13 +125,37 @@ extern "C" uint32_t kvip_streaming_resolver_cores(){return pipeline_ab::kResolve
 extern "C" uint32_t kvip_streaming_flag_count(){return pipeline_ab::kFlagCount;}
 
 extern "C" uint32_t aclrtlaunch_v9_parallel_terminal(uint32_t,void*,void*);
-extern "C" uint32_t aclrtlaunch_v9_li_fixed_hot(uint32_t,void*,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_li_fixed_hot(uint32_t,void*,void*,void*,uint32_t);
 extern "C" uint32_t aclrtlaunch_v9_li_fixed_cold(uint32_t,void*,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_li_window_q1_threshold(uint32_t,void*,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_li_window_q1_cold(uint32_t,void*,void*,void*);
 extern "C" uint32_t kvip_fixed_q4_score_groups(const rotating::RuntimeShape* shape) {
     return shape ? fixed_score::LaunchGroups(*shape) : 0;
 }
+extern "C" uint32_t kvip_fixed_q4_window_q1_supported(const rotating::RuntimeShape* shape) {
+    if (!shape) return 0;
+    const auto& s = *shape;
+    if (s.history != 131072 || s.resident != 16384 || s.aicCount != 32 ||
+        s.indexHeads != 32 || !s.splitQ || s.liCores != 2 * s.batch ||
+        s.finalWorkers != 4 || s.tokenBytes != 656 || !s.serviceAics ||
+        s.serviceAics * s.rounds != s.liCores || s.serviceLanes != 2 * s.serviceAics) {
+        return 0;
+    }
+    return fixed_score::LaunchGroups(s) || (s.batch == 16 && s.rounds == 4);
+}
+extern "C" uint32_t kvip_fixed_q4_reassign_cold_groups(const rotating::RuntimeShape* shape) {
+    if (!shape || shape->batch != 1 || !kvip_fixed_q4_window_q1_supported(shape)) return 0;
+    return 2 * fixed_score::LaunchGroups(*shape);
+}
 extern "C" uint32_t aclrtlaunch_v9_li_large_hot(uint32_t,void*,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_li_large_threshold_cold(uint32_t,void*,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_li_large_deferred_cold(uint32_t,void*,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_li_large_deferred_cold_auto(uint32_t,void*,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_li_large_final_pair(uint32_t,void*,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_li_large_final_q1(uint32_t,void*,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_li_large_final_pair_dense(uint32_t,void*,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_li_large_final_q4(uint32_t,void*,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_li_large_final_auto(uint32_t,void*,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_parallel_terminal_large(uint32_t,void*,void*);
 extern "C" uint32_t kvip_parallel_tail_supported(const rotating::RuntimeShape* shape) {
     if (shape && rotating::NativeLargeBatch(shape->batch, shape->aicCount))
@@ -155,7 +179,7 @@ static uint32_t LaunchSmallPhases(void* bindings, void* terminal, void* stream,
     bool fixedHot, bool fixedCold, bool profile) {
     uint32_t result = FixedStage(stream, "KVIP_LIFETCH_HOT_BEGIN", "KVIP_LIFETCH_HOT_END", profile, [&] {
         if (!fixedHot) return aclrtlaunch_v9_li_kernel(hotGroups, stream, bindings);
-        return aclrtlaunch_v9_li_fixed_hot(hotGroups, stream, bindings, terminal);
+        return aclrtlaunch_v9_li_fixed_hot(hotGroups, stream, bindings, terminal, coldGroups);
     });
     if (!result) result = FixedStage(stream, "KVIP_LIFETCH_THRESHOLD_BEGIN", "KVIP_LIFETCH_THRESHOLD_END", profile, [&] {
         return aclrtlaunch_v9_li_kernel_1(shape->liCores, stream, bindings);
@@ -209,6 +233,48 @@ extern "C" uint32_t kvip_lifetch_score_matrix_forward(void* bindings, void* term
         coldGroups, hotGroups != 0, true, profile != 0);
 }
 
+extern "C" uint32_t kvip_fixed_q4_window_q1_forward(void* bindings, void* terminal,
+    void* stream, const rotating::RuntimeShape* shape) {
+    if (!bindings || !terminal || !stream || !kvip_fixed_q4_window_q1_supported(shape)) return 100000;
+    if (shape->batch < 16) return kvip_fixed_q4_small_forward(bindings, terminal, stream, shape);
+    uint32_t result = aclrtlaunch_v9_li_kernel(shape->liCores, stream, bindings);
+    if (!result) result = aclrtlaunch_v9_li_window_q1_threshold(shape->liCores, stream, bindings, terminal);
+    if (!result) result = aclrtlaunch_v9_li_window_q1_cold(shape->liCores, stream, bindings, terminal);
+    if (!result) result = aclrtlaunch_v9_parallel_terminal(shape->batch * 4, stream, terminal);
+    return result;
+}
+extern "C" uint32_t kvip_fixed_q4_window_q1_reassign_forward(void* bindings, void* terminal,
+    void* stream, const rotating::RuntimeShape* shape) {
+    const uint32_t coldGroups = kvip_fixed_q4_reassign_cold_groups(shape);
+    if (!bindings || !terminal || !stream || !coldGroups) return 100000;
+    return LaunchSmallPhases(bindings, terminal, stream, shape, coldGroups / 2, coldGroups,
+        true, true, false);
+}
+extern "C" uint32_t kvip_large_window_final_supported(const rotating::RuntimeShape* shape) {
+    return shape && rotating::NativeLargeBatch(shape->batch, shape->aicCount) &&
+        kvip_parallel_tail_supported(shape) && shape->rounds == 4 && !shape->splitQ &&
+        shape->history == 131072 && shape->resident == 16384 && shape->tokenBytes == 656;
+}
+extern "C" uint32_t kvip_large_window_final_forward(void* bindings, void* terminal,
+    void* stream, const rotating::RuntimeShape* shape, uint32_t mode) {
+    if (!bindings || !terminal || !stream || !kvip_large_window_final_supported(shape)) return 100000;
+    using Launch = uint32_t (*)(uint32_t, void*, void*, void*);
+    Launch lastWindow;
+    switch (mode) {
+        case 0: lastWindow = aclrtlaunch_v9_li_large_final_auto; break;
+        case 1: lastWindow = aclrtlaunch_v9_li_large_final_q1; break;
+        case 2: lastWindow = aclrtlaunch_v9_li_large_final_pair; break;
+        case 3: lastWindow = aclrtlaunch_v9_li_large_final_pair_dense; break;
+        case 4: lastWindow = aclrtlaunch_v9_li_large_final_q4; break;
+        default: return 100000;
+    }
+    const auto cold = mode == 0 ? aclrtlaunch_v9_li_large_deferred_cold_auto : aclrtlaunch_v9_li_large_deferred_cold;
+    uint32_t result = aclrtlaunch_v9_li_large_hot(shape->liCores, stream, bindings, terminal);
+    if (!result) result = cold(shape->liCores, stream, bindings, terminal);
+    if (!result) result = lastWindow(64, stream, bindings, terminal);
+    if (!result) result = aclrtlaunch_v9_parallel_terminal_large(64, stream, terminal);
+    return result;
+}
 extern "C" uint32_t kvip_parallel_tail_forward(void* bindings,void* terminal,
     void* stream,const rotating::RuntimeShape* shape) {
     if(!bindings || !terminal || !stream || !kvip_parallel_tail_supported(shape))return 100000;

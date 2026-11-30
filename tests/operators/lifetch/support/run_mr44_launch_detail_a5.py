@@ -234,6 +234,76 @@ def case_plan(args):
     return dict(matrix, case=case)
 
 
+TERMINAL_PHASES = {
+    1: "body", 160: "topk", 161: "resolve", 162: "capacity", 163: "output", 164: "wqe",
+    165: "first_doorbell", 166: "index", 167: "final_cq", 168: "prefetch_cq",
+    169: "join", 213: "resolve_vf", 233: "resolve_prepare",
+}
+
+
+def terminal_breakdown(trace, batch):
+    queries = {}
+    for event in trace["traceEvents"]:
+        detail = event.get("args", {})
+        phase = detail.get("phase_id")
+        if detail.get("kernel_entry") != "v9_parallel_terminal" or phase not in TERMINAL_PHASES:
+            continue
+        query = detail["detail"]
+        start, duration = event["ts"], event["dur"]
+        sample = dict(start_us=start, end_us=start + duration, duration_us=duration,
+                      logical_aiv=event["tid"])
+        queries.setdefault(query, {}).setdefault(TERMINAL_PHASES[phase], []).append(sample)
+    if set(queries) != set(range(batch * 4)):
+        raise ValueError("Terminal trace does not cover every B/Q")
+    rows = []
+    for b in range(batch):
+        lane_rows = [dict(query=q, phases=queries[b * 4 + q]) for q in range(4)]
+        for row in lane_rows:
+            phases = row["phases"]
+            if any(len(phases.get(scope, [])) != 1 for scope in ("body", "join")):
+                raise ValueError(f"Missing or duplicate Terminal scopes for B{b}/Q{row['query']}")
+        arrival = max(lane_rows, key=lambda row: row["phases"]["join"][0]["start_us"])
+        finish = max(lane_rows, key=lambda row: row["phases"]["body"][0]["end_us"])
+        rows.append(dict(request=b, queries=lane_rows, last_join=arrival["query"], tail=finish["query"],
+                         end_us=finish["phases"]["body"][0]["end_us"]))
+    return dict(clock="marked source trace, microseconds", requests=rows,
+                last_request=max(rows, key=lambda row: row["end_us"])["request"])
+
+
+def terminal_lines(path, batch, get_counts):
+    business = path / "eager_marked/lifetch_business_trace.json"
+    report = terminal_breakdown(json.loads(business.read_text()), batch)
+    call, = get_counts
+    for request, counts in zip(report["requests"], call, strict=True):
+        for query, posted in zip(request["queries"], counts["final_per_q"], strict=True):
+            query["final_get_posted"] = posted
+            phases = query["phases"]
+            if posted and "first_doorbell" in phases and "final_cq" in phases:
+                query["first_doorbell_to_final_cq_end_us"] = (
+                    phases["final_cq"][-1]["end_us"] - phases["first_doorbell"][0]["end_us"]
+                )
+    output = path / "terminal_critical_path.json"
+    write_json(output, report)
+    lines = ["\nTerminal per-request tail (marked source trace)",
+             f"  Last Terminal request: B{report['last_request']}",
+             "  Resolve VF and capacity are nested inside Resolve."]
+    for request in report["requests"]:
+        queries = dict.fromkeys((request["last_join"], request["tail"]))
+        lines.append(f"  B{request['request']} last join Q{request['last_join']}, last finish Q{request['tail']}")
+        for query in queries:
+            row = request["queries"][query]
+            phases = row["phases"]
+            times = ", ".join(
+                f"{name}=" + "+".join(f"{scope['duration_us']:.3f}" for scope in phases[name])
+                for name in ("topk", "resolve", "resolve_vf", "capacity", "output", "wqe",
+                             "first_doorbell", "index", "final_cq", "prefetch_cq", "join") if name in phases
+            )
+            interval = row.get("first_doorbell_to_final_cq_end_us")
+            span = f" | first doorbell end → final CQ end {interval:.3f} µs" if interval is not None else ""
+            lines.append(f"    Q{query} | Final Get {row['final_get_posted']} | {times} µs{span}")
+    return [*lines, f"Terminal per-Q scopes: {output}"]
+
+
 def run_case(args, root):
     from execution import launch
     from fixed_q4_combo_a5 import (case_environment, kvaf_service, match_counts, native_arguments,
@@ -342,6 +412,7 @@ def run_case(args, root):
     for index in range(2, 11, 3):
         gap = host[index + 1]["start_us"] - host[index]["end_us"]
         text.append(f"  Host API gap {host[index]['stage']} → {host[index+1]['stage']}: {gap:.3f} µs")
+    text.extend(terminal_lines(root, case["batch"], result["eager_marked"]["counts"]))
     marked_raw = root / "eager_marked"
     text.append(f"\nHost trace: {marked_raw / 'lifetch_host_submit_trace.json'}")
     text.append(f"Business trace: {marked_raw / 'lifetch_business_trace.json'}")

@@ -898,14 +898,23 @@ def account(events, name, elapsed, *, full=False, fused_final=False):
     parallel_terminal = full and any(
         e.get("name", "").lower().startswith("v9_parallel_terminal") for e in events
     )
+    groups_by_name = {stage: (symbol,) for stage, symbol in kernels.items()}
     if parallel_terminal:
-        kernels = dict(li="v9_li_kernel", topk_resolve_update="v9_parallel_terminal")
+        groups_by_name = {
+            "li": (
+                "v9_li_kernel", "v9_li_fixed_hot", "v9_li_fixed_cold",
+                "v9_li_window_q1_threshold", "v9_li_window_q1_cold", "v9_li_large_hot",
+                "v9_li_large_threshold_cold", "v9_li_large_deferred_cold", "v9_li_large_deferred_cold_auto",
+                "v9_li_large_final_auto", "v9_li_large_final_q1", "v9_li_large_final_pair",
+                "v9_li_large_final_pair_dense", "v9_li_large_final_q4",
+            ),
+            "topk_resolve_update": ("v9_parallel_terminal", "v9_parallel_terminal_large"),
+        }
     if any(e.get("name", "").lower().startswith("v9_early_fetch_kernel") for e in events):
-        kernels["early_fetch"] = "v9_early_fetch_kernel"
+        groups_by_name["early_fetch"] = ("v9_early_fetch_kernel",)
     suffix = r"(?:(?:_\d+)|(?:_mix_ai[cv])|(?:_ai[cv]))*" if parallel_terminal else r"(?:_\d+)*"
-    names = {stage: re.compile(re.escape(prefix) + suffix) for stage, prefix in kernels.items()}
-    if parallel_terminal:
-        names["li"] = re.compile(r"(?:v9_li_kernel|v9_li_fixed_hot|v9_li_fixed_cold|v9_li_window_q1_threshold|v9_li_window_q1_cold)" + suffix)
+    names = {stage: re.compile("(?:" + "|".join(symbols) + ")" + suffix)
+             for stage, symbols in groups_by_name.items()}
     groups = {stage: [] for stage in names}
     for event in events:
         n = event.get("name", "").lower()

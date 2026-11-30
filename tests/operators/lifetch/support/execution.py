@@ -3731,10 +3731,18 @@ class NativeReplayState:
         pass  # No lease: caller owns the ordinary KVAF Runtime and table.
 
 
-def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
+def measure_replay_batch(torch, states, sequence, config, directory, *, fused, profile=None, frozen=None):
     """One graph contains iterations independent cache states, reused per round."""
     from diagnostics import algorithm_before, algorithm_after
     from performance import profile_graph_batch
+    profile = profile or profile_graph_batch
+    reset = (lambda state: state.reset()) if frozen is None else frozen.reset
+    def prepare(state, inputs):
+        if frozen is None:
+            state.prepare(inputs)
+        elif inputs is not frozen.inputs:
+            raise ValueError('Frozen batch received a different replay round')
+        # The frozen reset has already restored every mutable input to this round.
     directory = Path(directory)
     stream = torch.npu.current_stream(states[0].device)
     graph = torch.npu.NPUGraph()
@@ -3758,7 +3766,10 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
         nonlocal pending
         pending = True
         for i, state in enumerate(states):
-            if not compact or (label == 'measured' and i in (0, len(states) - 1)):
+            if frozen is not None and label == 'measured':
+                checks.check(f'measured/input{i}/round{inputs.source_round}',
+                             lambda: frozen.validate(state, inputs, i))
+            elif not compact or (label == 'measured' and i in (0, len(states) - 1)):
                 check = f'{label}/input{i}/round{inputs.source_round}'
                 try:
                     checks.check(check, lambda state=state: state.validate(inputs))
@@ -3770,7 +3781,7 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
     resources = None
     try:
         for state in states:
-            state.reset()
+            reset(state)
             if fused:
                 state.forward.set_diagnostics(False)
         # KVAF registers each distinct caller output lazily on its first Get.
@@ -3787,7 +3798,7 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
             elif fused:
                 state.check_completion()
             pending = False
-            state.reset()
+            reset(state)
         stream.synchronize()
         def forward_batch():
             for state in states:
@@ -3803,7 +3814,7 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                 resources = scopes.enter_context(capture_native_get(states[0].native.owner.session.runtime,
                                                                     capture, forward_batch))
                 for state in states:
-                    state.reset()
+                    reset(state)
             with torch.npu.graph(graph, stream=capture):
                 forward_batch()
             capture.synchronize()
@@ -3814,28 +3825,28 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                     lease.retain_graph(graph)
         for warmup in range(config.warmup):
             for state in states:
-                state.reset()
+                reset(state)
             for inputs in sequence:
                 for state in states:
-                    state.prepare(inputs)
+                    prepare(state, inputs)
                 stream.synchronize()
                 replay()
                 stream.synchronize()
                 validate_all(inputs, f'warmup{warmup}')
         for state in states:
-            state.reset()
+            reset(state)
         rounds = {}
         for inputs in sequence:
             before = []
             for state in states:
-                state.prepare(inputs)
+                prepare(state, inputs)
                 if fused and config.mode == 'diagnose':
                     initial = algorithm_before(state.rotating)
                     initial['logical_ids'] = state.input_layout.copy()
                     before.append(initial)
             stream.synchronize()
             folder = directory / 'diagnose' / f'round-{inputs.source_round}'
-            measured = profile_graph_batch(torch, TrackedGraph(), calls=len(states), folder=folder,
+            measured = profile(torch, TrackedGraph(), calls=len(states), folder=folder,
                                            serial=not fused, transport=config.transport, stream=stream)
             validate_all(inputs, 'measured')
             rounds[inputs.source_round] = measured['timing']
@@ -3912,13 +3923,13 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
         if fused and config.mode == 'diagnose' and config.level >= 2:
             clock_mhz = states[0].forward.calibrate_counter_mhz()
             for state in states:
-                state.reset()
+                reset(state)
                 state.forward.counter_clock_mhz = clock_mhz
                 state.forward.set_diagnostics(True)
             for inputs in sequence:
                 detail_before = []
                 for state in states:
-                    state.prepare(inputs)
+                    prepare(state, inputs)
                     initial = None
                     if getattr(state.forward, 'terminal', None) is not None:
                         initial = algorithm_before(state.rotating)
@@ -4008,7 +4019,8 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                 resources.close()
 
 
-def run_path(config, directory, sequence, pages, *, fused, round_check=None, shared_pool=None):
+def run_path(config, directory, sequence, pages, *, fused, round_check=None, shared_pool=None, measure=None,
+             preserve_initial_lru=False):
     from fixed_q4_combo import ARMS, bind as bind_combo, supports_pressure_arm
 
     combo_arm = os.environ.get('KVIP_FIXED_Q4_COMBO_ARM')
@@ -4118,16 +4130,28 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
             elif mr41:
                 shape = state.rotating.runtime_shape
                 terminal = state.forward.terminal
-                if terminal is None or not hasattr(terminal, 'window_q1_scratch'):
-                    raise RuntimeError('Pinned MR41 did not bind its original last-window Q1 route')
-                if state.forward.terminal_function.__name__ != 'kvip_fixed_q4_window_q1_forward':
-                    raise RuntimeError('Pinned MR41 selected an unexpected final-window entry')
-                groups = terminal.fixed_score_ready.shape[0] // 2 if terminal.fixed_score_ready is not None else shape.liCores
-                combo = dict(arm='mr41_q1', score_groups=groups, cold_score_groups=groups, windows=shape.rounds,
-                             service_lanes=shape.serviceLanes, q_workers=4, q_policy='last', library=str(library))
+                if terminal is None:
+                    raise RuntimeError('Pinned MR41 did not bind the parallel Terminal')
+                entry = state.forward.terminal_function.__name__
+                q1_entries = ('kvip_fixed_q4_window_q1_forward',
+                              'kvip_fixed_q4_window_q1_reassign_forward')
+                q1 = entry in q1_entries
+                if (entry not in (*q1_entries, 'kvip_parallel_tail_forward')
+                        or q1 != hasattr(terminal, 'window_q1_scratch')):
+                    raise RuntimeError(f'Pinned MR41 selected unexpected window entry {entry}')
+                cold = (terminal.fixed_score_ready.shape[0] // 2
+                        if terminal.fixed_score_ready is not None else shape.liCores)
+                hot = cold // 2 if entry == q1_entries[1] else cold
+                combo = dict(arm='mr41_default', score_groups=hot, cold_score_groups=cold,
+                             windows=shape.rounds, service_lanes=shape.serviceLanes,
+                             q_workers=4 if q1 else 1, q_policy='last' if q1 else 'none', library=str(library))
         else:
             state = NativeReplayState(torch, torch_npu, runtime, expanded, initial, pages, device=device)
-        if config.mode in ('bench', 'diagnose') and g.get('sparse_mode') == 0 and not fused:
+        # A packed comparison fingerprints its initial cache state and shares
+        # it across both arms. The generic synthetic benchmark still seeds the
+        # serial LRU from the native TopK it actually observes.
+        if (config.mode in ('bench', 'diagnose') and g.get('sparse_mode') == 0
+                and not fused and not preserve_initial_lru):
             from kvip.cache.lru import SlotLRU
             selected = state.native_li(torch_npu, state.fixture).cpu().numpy().reshape(g['batch'], -1)
             chains = []
@@ -4178,7 +4202,8 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                     replica = NativeReplayState(torch, torch_npu, runtime, expanded, initial, pages, device=device)
                 batch_states.append(replica)
             replay_stage(f'one graph with {len(batch_states)} independent inputs; event + profiler')
-            result = measure_replay_batch(torch, batch_states, sequence, config, directory, fused=fused)
+            benchmark = measure or measure_replay_batch
+            result = benchmark(torch, batch_states, sequence, config, directory, fused=fused)
             if checks.failures:
                 result['correctness'] = 'FAIL'
                 result['failures'] = checks.failures + result['failures']
@@ -4431,7 +4456,11 @@ class StreamingForward(LIFetchForward):
     def __init__(self, rotating, update, torch, prefetch_limit, *, fused_final=True, q_workers=2):
         if torch is not rotating.torch or prefetch_limit != rotating.prefetch_limit or not fused_final:
             raise ValueError("Diagnostics must use the exact public LIFetch binding and budget")
-        super().__init__(rotating, update, q_workers=q_workers)
+        combo = bool(os.environ.get("KVIP_FIXED_Q4_COMBO_ARM"))
+        width = None if combo else os.environ.get("KVIP_LARGE_WINDOW_QUERIES_PER_WORKER")
+        super().__init__(rotating, update, q_workers=q_workers,
+                         window_q=False if combo else None,
+                         large_window_queries_per_worker=int(width) if width is not None else None)
 
     def calibrate_counter_mhz(self):
         """Approximate cycle frequency against a long independent graph event."""

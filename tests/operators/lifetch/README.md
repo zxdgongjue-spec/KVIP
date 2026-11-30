@@ -389,7 +389,7 @@ must be available. Use the environment from the built KVAF checkout.
 ```bash
 base=/home/w00568585/vLLM-DSA
 repo="$base/third_party/KVIP-mr44"
-export KVIP_MR41_ROOT="$base/third_party/KVIP-mr41-42d950af"
+export KVIP_MR41_ROOT="$base/third_party/KVIP-mr41-ce3968d4"
 export KVIP_KVAF_ROOT="$base/third_party/KVAF-unified-813f1750"
 export KVIP_A5_DEVICE=0
 export KVIP_AB_OUTPUT="$base/results/lifetch-mr44-score-matrix"
@@ -403,10 +403,13 @@ bash "$runner" --trace-only
 Repeat `--batch` for a subset. The full experiment uses five BS cells
 (1, 2, 4, 8, 16), two arms per cell and one synthetic fixture per cell.
 Both arms use Q4, H131072, resident 16384, miss 10%, seed 43, the MR41
-prefetch geometry (1024 budget, 256 per window, rank 1024), and last-Cold-window
-Q1. Four windows are requested in both arms and BS1 follows the existing W2
-clamp. The runner loads the pinned clean MR41 operator Python and builds its
-device C++ from that same checkout. Both arms use the same benchmark harness.
+prefetch geometry (1024 budget, 256 per window, rank 1024). Four windows
+are requested in both arms and BS1 follows the existing W2 clamp. The MR41
+baseline uses the production defaults in `ce3968d4`: final-window Q1 for
+BS1/2/4/8, expanded Cold width for BS1, and native windows for BS16. The
+candidate uses last-window Q1 for each tested batch. The runner loads
+the pinned clean MR41 operator Python and builds its device C++ from that
+same checkout. Both arms use the same benchmark harness.
 The manifest, input hashes, and library hashes identify the actual sources.
 
 The candidate preserves Hot width and uses Cold P16 on BS1/2. BS4/8/16 use
@@ -456,3 +459,55 @@ kernel launch and END marker API calls are in
 `lifetch_host_submit_trace.json` on their own monotonic time axis. The
 marked eager comparison includes both the device markers and the
 in-kernel trace instrumentation.
+
+`terminal_critical_path.json` lists each B/Q's Terminal scopes. The text
+summary identifies the last arrival at the per-request join and the last
+AIV to finish. Resolve VF and capacity scopes are nested inside Resolve.
+Use the unmarked Graph results to compare the full Terminal duration.
+
+## 12 号机 Fixed Q4 九档配对
+
+在现有 A5 容器中复用 CANN、KVAF `813f1750` 和 LIDU。在宿主机用 `npu-smi info` 确认可用的物理卡，容器内设置 `KVIP_A5_PHYSICAL_NPU`。启动脚本使用 ACL 映射进程设备号，串行 oracle 和融合均用当前提交、同一卡。
+
+```bash
+# 在容器内生成合成输入，直接跑九档。
+bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-synthetic
+
+# G2_TRACE 是容器内已准备好的真实 G2 回放目录，如 case00002-r2-g2。
+bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed "$G2_TRACE"
+```
+
+覆盖 BS1、2、4、8、16、20、24、28、32，每档 cohort 0。先在同卡为九档生成新的双 GET worker 串行 TopK oracle，再逐档按串行→融合、融合→串行测量。每个计时图包含十次独立状态，整图预热四次。保留 packed 预取预算 1024、W4、rank 1024。每个调用完整校验 TopK、KV 和 Index。CPU service 使用 THP，记录实际 NUMA、UB adapter，并核对 oracle 和两臂的放置。从 `RESULT_ROOT` 下的 `packed_summary.json`、`summary.csv` 读取九档结果。需要保留原始 trace 时追加 `--keep-trace`。若容器已固定 NUMA 或 UB adapter，可传 `--cpu-numa N` 和 `--cpu-ub-device NAME`。
+
+合成入口固定 Q4、history 131072、resident 16384、32 index heads、目标 miss 10% 和 seed 43。合成请求复用同一组算分输入，每个请求保留独立的 KV 页身份。结果标记为 `synthetic`，用于评估分核趋势。真实 G2 性能仍以回放入口的测量为准。
+
+`packed-synthetic --dry-run` 和 `--dry-run` 分别枚举合成及 G2 的九个 oracle 和 36 个计时图。
+
+## 末窗 Q 分工
+
+LIFetch 在图捕获前按 bridge 和 shape 选择路径。支持的小 batch 默认使用末窗四路 Q1，支持的原生大 batch 默认使用 AUTO（mode 0）。在创建绑定前设置 `KVIP_LIFETCH_WINDOW_Q=0` 可恢复原窗口路径。Python 绑定也支持 `window_q=False`。使用原 MR39 的形状支持检查，包括 131072 物理历史和 16384 resident。旧 bridge、UBmem 和其他形状沿用原路由。
+
+沿用原 A5 launcher 运行对照。小 batch 的 `on` 与原生大 batch 的 `deferred_auto` 走上述默认路由。脚本显式关闭 `off`／`native`，固定 Q1、Q2、Q4 保留独立的大 batch 路线。
+
+```bash
+bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-q1-pair
+bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-large-q1-pair
+bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-large-q-policy
+# 只对照原生、一波 Q2 和默认 AUTO
+bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-large-q-policy --q-policy q2 auto
+# 只跑原五档，保留串行 oracle 和末窗 Q1 开关对照
+bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-q1-pair \
+  --batch 1 --batch 2 --batch 4 --batch 8 --batch 16
+```
+
+在模式名后加 `--dry-run` 查看计划。大 batch 对照固定 BS20/24/28/32、Q4、W4、目标 miss 10% 和正常预取。固定宽度 Q1/Q2/Q4 表示每 AIV 分别处理 1/2/4 个 Q。AUTO 估计各 Q 的新增待扫 tile 数，在 64 AIV 内选择单波分工。每请求由一个 owner 汇合、去重并提交 WQE。正式脚本记录实际 kernel、检查逐 Q 完成回执和分工，把整图、阶段和 Get 对账写入 `RESULT_ROOT/summary.csv` 与 `packed_summary.json`。可选 `--keep-trace` 保留原始 profiler 文件。
+
+## 12 号机 Q1/W2 加倍复测
+
+用两个独立的干净检出目录。MR35 W2 实测版本为 `a9f4fe3b`，主仓基线为 `df8ad259`。
+
+```bash
+bash tests/operators/lifetch/run_fixed_q4_a5_12.sh q1-w2 "$Q1_CHECKOUT" "$MAIN_CHECKOUT"
+```
+
+保留 24 号机的合成输入、原生 P2 与 W2 Q4/Q2/Q1 四臂、512/128 预取预算、rank 1024、预热两次与五次计时。两轮共 64 臂，保持原矩阵的分组规则。BS20 为 5×BS4，BS24 为 3×BS8，BS32 为 2×BS16。结果放在 `results/q1-w2-card2` 下各次打印的 `Run output`。Fixed Q4 九档使用原生大 batch，按各自的计时口径解读两套结果。
