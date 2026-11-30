@@ -424,3 +424,35 @@ binary in a single scoped ACL msprof forward and has the native task trace
 without MR44 source markers. Each checked trace records the prefetch
 admission token identities by request and window separately from Get
 counters.
+
+### MR44 BS4 kernel handoff diagnosis
+
+On the A5 host, use `run_mr44_launch_detail_a5_host.sh <full-commit>` to
+sync a published MR44 commit into the shared KVIP checkout. Inside the
+existing A5 container, run the following against the same checkout.
+
+```bash
+base=/home/w00568585/vLLM-DSA
+export KVIP_A5_DEVICE=0
+export KVIP_KVAF_SERVER=127.0.0.1:28987
+runner="$base/third_party/KVIP-mr44/tests/operators/lifetch/run_mr44_launch_detail_a5.sh"
+bash "$runner" --dry-run
+bash "$runner"
+```
+
+The default case uses `score_reassign_q1` at BS4, Q4, H131072, resident
+16384, W4 and miss 10%. To match the earlier MR42 fixture, it uses the
+512 per-request prefetch budget, 128 per-window cap and rank start 1024.
+`--arm fixed_q1` selects the in-tree control with the same fixture.
+The capture uses the existing built KVAF. It builds the diagnostic bridge
+once in a dedicated output worktree.
+
+Read `handoff_summary.txt` for the marked eager, unmarked eager and
+unmarked Graph device intervals, the separate Graph Event timings and
+the early/final Get counts. In `eager_marked/`, open
+`lifetch_msprof_trace.json` for device intervals and
+`lifetch_business_trace.json` for in-kernel phases. Host BEGIN marker,
+kernel launch and END marker API calls are in
+`lifetch_host_submit_trace.json` on their own monotonic time axis. The
+marked eager comparison includes both the device markers and the
+in-kernel trace instrumentation.
