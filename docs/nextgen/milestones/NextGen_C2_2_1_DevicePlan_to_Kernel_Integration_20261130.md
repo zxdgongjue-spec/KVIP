@@ -7,7 +7,7 @@
 - 实现提交链（报告创建前）：`5a3019a909582d56aa2ff1c8a55d250f1e9f85c7` → `3bfb0f2e13bb5ed545a708397aa5b6ff7e9f4320` → `3db6546c1e75ad6f22c51bbb946ea5fced50a845` → `37fd2b4f1f60f03e7fe5e82f4cd13f563cdfec24` → `cfba81e6723e114fd9f1c291a333fd39d4be57ca`
 - 目标 SoC：`Ascend950DT_9582`
 - CANN：9.2.1
-- 状态：**代码已提交；C2.2.1 NPU 端到端 staging + Kernel 验证待执行**
+- 状态：**C2.2.1 Smoke 与 V07 的 DevicePlan Pack/H2D/Kernel 验证已通过；V08～V10 待执行**
 - 生产接入：未启用；Generic LI 默认路径不变
 
 ## 1. 本阶段目的
@@ -201,11 +201,83 @@ smoke 通过后，对 `v07`、`v08`、`v09`、`v10` 分别使用独立 OUTPUT_DI
 截至本报告：
 
 - C2.2 旧路径 V07～V10：**已通过**。
-- C2.2.1 Count / Adaptive DevicePlan Pack + H2D + Kernel Binding：**代码已提交，尚未在目标机执行**。
-- C2.2.1 NPU smoke：待执行。
-- C2.2.1 V07～V10：待执行。
+- C2.2.1 Count / Adaptive DevicePlan Pack + H2D + Kernel Binding：**Smoke、V07 已在 NPU 7 通过**。
+- C2.2.1 NPU smoke：**PASS**，输出目录 `/tmp/nextgen-c221-smoke-npu7-20261130`。
+- C2.2.1 V07：**PASS**，输出目录 `/tmp/nextgen-c221-v07-npu7-20261130`。
+- C2.2.1 V08～V10：待执行。
 - Planner 开销与 H2D 开销的端到端净收益：仍需单独测量；当前 Graph P50 不包含 Planner 和 H2D。新增的 `pack_once_us` 是一次 `mtp_plan + PackDevicePlan` Host 调用时间；`h2d_submit_sync_once_us` 是一次 H2D 提交并等待 Stream 完成的时间，不含随后用于证据校验的 D2H 回读。每种策略目前只采一个样本，只能用于成本初判，不能视为稳定 P50/P95。
 - Device-side Completion Dependency Guard：尚未实现；当前阶段间仍采用 Host 同步和检查。
 - Full Finalize / Resolve / Fetch Forward：尚未接入。
 
 C2.2.1 全部验收通过后，才进入 C2.3：persistent Workspace / Context allocation 与 staged execution 生命周期整合。此时仍不默认启用生产 Forward。
+
+
+## 9. C2.2.1 NPU 实测增补（2026-11-30）
+
+### 9.1 Smoke
+
+目标环境：Ascend950DT_9582 / CANN 9.2.1 / 物理 NPU 7；统一库复用 C2.2 已验证的 `libv9_bridge.so`。
+
+证据目录：`/tmp/nextgen-c221-smoke-npu7-20261130`。
+
+- Runner Commit：`c5b6cd1a8df57db63c29ce6f6838a29f24243d66`
+- 独立 staging 测试：61 Tasks / 6688 Bytes，Host 与 Device image SHA256 一致。
+- Kernel Smoke：Count 32 Tasks；Adaptive 32 Tasks。
+- 两种策略均通过 DevicePlan H2D、Binding、Score、Eager TopK、Graph Replay、Exact Order。
+- Count / Adaptive DevicePlan SHA256 相同：`e8362e6c3d4d93c3aaf8a7faa763f43d683bbce5287978621951eb0e7493bf4e`。该输入下两种策略生成相同任务描述，不代表 Adaptive 功能未生效。
+
+Smoke Graph Replay P50（μs）：
+
+| 策略 | Score | Three-stage | Direct |
+|---|---:|---:|---:|
+| Count | 33.063 | 55.703 | 44.790 |
+| Adaptive | 33.238 | 55.644 | 不适用 |
+
+### 9.2 V07
+
+证据目录：`/tmp/nextgen-c221-v07-npu7-20261130`。
+
+V07 输入：B=16，H=512K，2 个长请求 + 14 个短请求；实际有效 Query=64。
+
+| 指标 | Count | Adaptive |
+|---|---:|---:|
+| Tasks | 32 | 44 |
+| selected_label | 0（Count） | 2（Split4） |
+| selected_mode | 0 | 0 |
+| gate | 0 | 0 |
+| Planner model | 837.6257 | 341.3520 |
+| Planner oracle 单次调用（μs） | 68.13 | 187.79 |
+| Max clipped tiles | 4096 | 1024 |
+| DevicePlan Pack（μs） | 27.74 | 170.76 |
+| H2D submit + stream synchronize（μs） | 126.61 | 46.98 |
+| Score P50（μs） | 734.404 | 206.032 |
+| Three-stage P50（μs） | 882.639 | 260.438 |
+| Direct P50（μs） | 870.780 | 不适用 |
+
+Adaptive 相对 Count 的 Score P50 降低约 71.95%，Three-stage P50 降低约 70.49%，Three-stage 加速比约 3.39x。
+
+Planner 标签来自 `planner_core.hpp`：`Count=0`、`Split2=1`、`Split4=2`、`Split8=3`。因此 V07 Adaptive 实际选择的是 **Split4 候选**，不是 General/Effective 候选。`selected_mode=0` 是 Planner 内部的 cost/clip mode，不表示退回 Count；Adaptive 外层仍以 `mtp_plan(..., mode=1)` 进入候选选择，且最终 `selected_label=2`、`gate=0)、Tasks=44。
+
+### 9.3 与 C2.2 旧 Binding 路径对照
+
+用户此前提供的 C2.2 V07 旧路径 Three-stage P50 为 Count 882.428 μs、Adaptive 260.404 μs。C2.2.1 DevicePlan 直连路径分别为 882.639 μs、260.438 μs，差异约 +0.024% / +0.013%。
+
+在当前样本与测量方法下，**DevicePlan 直连没有显示可辨识的 Kernel 计算回归**。该对照只说明 Kernel Graph Replay 的计算时间基本保持；不代表 Host Pack/H2D 成本已被抵消。
+
+### 9.4 计时口径与重要限制
+
+1. `planner_one_call_us` 来自 `geometry()` 中独立调用 `mtp_plan` 生成测试 Oracle 的计时。
+2. `device_plan_pack_once_us` 来自 `kvip_nextgen_pack_device_plan`；该 API 内部本身执行一次 `mtp_plan`，再执行 `PackDevicePlan`。因此 Pack 计时已经包含 Planner + Pack，**不得将 `planner_one_call_us` 与 `pack_once_us` 相加作为生产路径成本**。测试额外调用 Planner 是为了与独立 Oracle 逐字段比对；生产路径应只规划一次。
+3. `h2d_submit_sync_once_us` 包含 H2D 提交和 `stream.synchronize()`，不含随后用于证据校验的 D2H 回读。Planner/Pack/H2D 目前各策略只有单样本，不能视为稳定 P50/P95。
+4. 当前测试在 H2D 后立即同步、D2H 回读并逐字节比对，再启动 Kernel。因此它验证了 DevicePlan 内容与 Kernel Binding 的正确性，但**尚未验证不做 Host 同步时 H2D 与后续 Kernel 在同一 Stream 上的异步排队、重叠和 Host Buffer 生命周期**。
+5. 61 Tasks 是独立 staging 测试输入；V07 Kernel 执行实际是 Count 32 Tasks、Adaptive 44 Tasks。44 Tasks 已实际走过 Score / Local / Global；61 Tasks 尚未走完整 Kernel 链。
+
+### 9.5 当前验收结论与后续
+
+- Smoke：PASS。
+- V07：PASS；44-Task Adaptive Plan 已实际驱动三阶段 Kernel，Exact Local/Final Order 通过。
+- C2.2.1 仍未全部完成：V08、V09、V10 待执行。
+- 下一步按顺序完成 V08～V10，保持每个场景独立输出目录、NPU 资源门控、Commit/Library/Input SHA256 和 Evidence SHA256。
+- 四场景完成后，增加专门的异步链路测试：Host pinned buffer 生命周期、H2D 后不立即 Host synchronize、同一 Stream 上依序 launch Score/Local/Global、最终一次同步并检查 Completion/Guard/Exact TopK。
+- 随后再测 Planner+Pack+H2D+三阶段 Kernel 的端到端成本；当前 Graph Replay P50 不含 Host 侧成本。
+- C2.3 Persistent Workspace / Context allocation 仍应等待上述验证完成，不提前接入生产 Forward。
