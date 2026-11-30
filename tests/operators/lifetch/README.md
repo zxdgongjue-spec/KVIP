@@ -139,15 +139,15 @@ bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed "$G2_TRACE"
 
 ## 末窗 Q 分工
 
-LIFetch 在图捕获前按 bridge 和 shape 选择路径。支持的小 batch 默认使用末窗四路 Q1，支持的原生大 batch 默认使用 AUTO（mode 0）。在创建绑定前设置 `KVIP_LIFETCH_WINDOW_Q=0` 可恢复原窗口路径。Python 绑定也支持 `window_q=False`。使用原 MR39 的形状支持检查，包括 131072 物理历史和 16384 resident。旧 bridge、UBmem 和其他形状沿用原路由。
+LIFetch 在图捕获前按 bridge 和 shape 选择路径。32 AIC 下，支持的小 batch 1–8 默认使用末窗 Q1，BS16 及以上默认走原生窗口。在创建绑定前设置 `KVIP_LIFETCH_WINDOW_Q=0` 可选择原生窗口。Python 绑定也支持 `window_q=False`。使用原 MR39 的形状支持检查，包括 131072 物理历史和 16384 resident。旧 bridge、UBmem 和其他形状沿用原路由。
 
-沿用原 A5 launcher 运行对照。小 batch 的 `on` 与原生大 batch 的 `deferred_auto` 走上述默认路由。脚本显式关闭 `off`／`native`，固定 Q1、Q2、Q4 保留独立的大 batch 路线。
+沿用原 A5 launcher 运行对照。`on` 显式开启末窗 Q1，`deferred_auto` 显式选择 AUTO mode 0。`off`／`native` 使用原生窗口。
 
 ```bash
 bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-q1-pair
 bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-large-q1-pair
 bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-large-q-policy
-# 只对照原生、一波 Q2 和默认 AUTO
+# 只对照原生、一波 Q2 和 AUTO
 bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-large-q-policy --q-policy q2 auto
 # 只跑原五档，保留串行 oracle 和末窗 Q1 开关对照
 bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-q1-pair \
@@ -166,6 +166,28 @@ bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-q1-switch
 只跑原生 BS1、2、4、8、16、32。每档先在同一张卡生成串行 Top2048 oracle，再用同一融合二进制正反序计量 Q1 开关，合计六个 oracle 和 24 个计时图。十调用、四次预热，使用同一套 Q4、H131072/R16384、目标 miss 10%、seed 43 和原预取预算。BS1 的有效窗数为 2，其余为 4。
 
 BS32 关闭时走原生窗口，开启时强制 MR41 固定四路 Q1，含独立末窗和两波调度的端到端影响。两条路线按实际回执校验。每完成一档即保存统计。`RESULT_ROOT/summary.csv` 和 `packed_summary.json` 报告阶段、延迟及逐请求 Get 计数。
+
+### A5 串行、原生融合和分核优化配对
+
+容器复用共享目录的 MR46、KVAF `813f1750` 和已构建的 LIDU。设置
+`KVIP_A5_PHYSICAL_NPU` 和 `KVIP_A5_DEVICE` 指向同一块实验卡。
+
+```bash
+bash tests/operators/lifetch/run_mr46_paired_a5.sh --dry-run
+bash tests/operators/lifetch/run_mr46_paired_a5.sh --batch 4 --batch 28
+bash tests/operators/lifetch/run_mr46_paired_a5.sh
+```
+
+每档共用一个强串行校验 oracle，并按正序和反序计时四条路线。
+BS1／2／4／8 比较串行、原生融合、末窗 Q1 和 Q1＋Cold 扩组或换组。
+BS16 比较串行、原生融合、末窗 Q1 和 Q2。
+BS20／24／28／32 比较串行、原生融合、独立末窗 dense Q2 和 Q4。
+使用 Q4、128K history、16K resident、miss 10%、seed 43 和预取预算 1024。
+
+`RESULT_ROOT/summary.csv` 记录计时、各阶段和 Get。
+`deltas.csv` 记录候选相对串行、原生融合及适用的末窗 Q1 对照。
+宽批同时报告 Threshold＋Cold＋Service 与独立 W3 的合计时间。
+`--keep-trace` 保留设备 profiler 文件。
 
 ## 12 号机 Q1/W2 加倍复测
 
