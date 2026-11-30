@@ -48,3 +48,14 @@ def test_fingerprint_rejects_noop_treatment(tmp_path):
     d=json.loads(p.read_bytes()); d["tail_binary_sha256"]="b"*64; write(p,d)
     with pytest.raises(ValueError,match="fingerprints"):
         report.report(out,7,32)
+
+
+def test_25gb_projection_changes_only_the_observed_private_get_span():
+    row = dict(prefetch_final_bytes_per_call=[8000, 250000], tail=90., profiled_graph=150.)
+    clock = dict(same_timed_row_counts_of_10=10,
+                 final=dict(post_to_cq_mean_us=40., covered_tokens=100, total_tokens=100))
+    budget = report.project_final_get(row, clock, True, 200.)
+    assert budget["graph_us"] == 120. and budget["gain_pct"] == pytest.approx(40.)
+    assert report.project_final_get(row, clock, False, 200.) is None
+    row["prefetch_final_bytes_per_call"][1] = 0
+    assert report.project_final_get(row, {}, True, 200.)["graph_us"] == 150.

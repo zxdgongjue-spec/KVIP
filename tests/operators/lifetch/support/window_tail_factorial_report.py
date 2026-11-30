@@ -27,6 +27,23 @@ def rate(payload, duration):
     return payload / (1000 * duration) if payload else None
 
 
+def project_final_get(row, diag, comparable_bytes, reference):
+    """Optimistic graph budget if every saved microsecond on private GET reaches graph exit."""
+    payload = row["prefetch_final_bytes_per_call"][1]
+    if not payload:
+        saving = 0.
+    else:
+        final = diag["final"]
+        span = final["post_to_cq_mean_us"]
+        if (not comparable_bytes or diag["same_timed_row_counts_of_10"] != 10
+                or final["covered_tokens"] != final["total_tokens"] or span is None
+                or not 0 < span <= row["tail"]):
+            return None
+        saving = max(0., span - payload / 25000.)
+    graph = row["profiled_graph"] - saving
+    return dict(graph_us=graph, maximum_exposed_saving_us=saving, gain_pct=100 * (1 - graph / reference))
+
+
 def report(out, group, batch):
     pub = portable_summary(out, REFERENCE_FILE)[group, batch]
     common = None
@@ -119,6 +136,19 @@ def report(out, group, batch):
     else:
         serial = None
         print(f"{tag} vs_same_card_serial=UNAVAILABLE no_new_baseline_runs")
+    reference_name = "same_card_serial" if serial else "historical_B24_NPU3_serial"
+    reference = serial["mean_us"]["graph"] if serial else pub["mean_us"]["serial"]["graph"]
+    for arm, diag in diagnostics.items():
+        sample = diag["final"]
+        comparable_bytes = all(b["arms"][arm]["final_bytes"] == sample["total_tokens"] * diag["token_bytes"]
+                               for b in blocks)
+        budget = project_final_get(results[arm], diag, comparable_bytes, reference)
+        results[arm]["projected_final_25GBps"] = dict(reference=reference_name, budget=budget)
+        if budget is None:
+            print(f"{tag} {arm} projected_final_25GBps=UNAVAILABLE unmatched_or_uncovered_clock")
+        else:
+            print(f"{tag} {arm} projected_final_25GBps full_span_saving_exposed "
+                  f"graph_us={budget['graph_us']:.2f} vs_{reference_name}_gain_pct={budget['gain_pct']:+.2f}")
     target = out / f"g{group}-bs{batch}-flow-factorial.json"
     atomic_json(target, dict(site=field(out,"site"), card=int(field(out,"physical_npu")),
                              group=group, batch=batch, mode="natural", versions=kernels, blocks=blocks,
