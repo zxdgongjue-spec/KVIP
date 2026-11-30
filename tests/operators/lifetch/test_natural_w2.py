@@ -16,9 +16,10 @@ HEADER = Path("csrc/operators/lightning_indexer_with_fetch/op_kernel/prefetch.h"
 BELL = "            st_dev(uint32_t(head),reinterpret_cast<__gm__ uint32_t*>(db),0);"
 
 
-def test_only_selected_doorbells_wait(tmp_path):
+@pytest.mark.parametrize("selective", [False, True])
+def test_only_selected_doorbells_wait(tmp_path, selective):
     before = (SUPPORT.parents[3] / HEADER).read_text()
-    copied = stage_natural_w2(NATIVE, tmp_path, 1998)
+    copied = stage_natural_w2(NATIVE, tmp_path, 1998, selective=selective)
     after = (tmp_path / HEADER).read_text()
     begin = after.index("            // The caller has already skipped empty rows")
     end = after.index(BELL, begin)
@@ -35,24 +36,28 @@ def test_only_selected_doorbells_wait(tmp_path):
     source = tmp_path / "test.cpp"
     source.write_text("""
 #include <cstdint>
+#include <initializer_list>
 #define __gm__
 uint64_t ticks, head, db;
 unsigned bells;
+struct RowCount { unsigned n; unsigned GetValue(unsigned index) { return index == 64 ? n : 0; } } input;
 uint64_t GetSystemCycle() { return ++ticks; }
 void st_dev(uint32_t h, uint32_t* p, uint32_t) { *p = h; ++bells; }
 int main() {
+  for (unsigned size : {1U, 127U, 128U, 129U, 256U})
   for (unsigned rt_batch = 20; rt_batch <= 32; rt_batch += 4)
     for (unsigned epoch = 0; epoch < 4; ++epoch)
       for (unsigned b = 0; b < rt_batch; ++b) {
-        uint32_t out = 0;
+        input.n=size; uint32_t out = 0;
         db = reinterpret_cast<uintptr_t>(&out);
         head = 17 + b; bells = 0; ticks = 0;
 #include "actual.inc"
-        const auto delay = rt_batch == 32 && epoch == 1 ? (b % 4) * 1998U : 0U;
+        const bool enabled = SELECTIVE ? (rt_batch >= 24 && size >= 128) : (rt_batch == 32);
+        const auto delay = enabled && epoch == 1 ? (b % 4) * 1998U : 0U;
         if (bells != 1 || out != head || ticks != (delay ? delay + 1 : 0)) return 1;
       }
 }
-""")
+""".replace("SELECTIVE", str(int(selective))))
     binary = tmp_path / "check"
     subprocess.run([cxx, "-std=c++11", str(source), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

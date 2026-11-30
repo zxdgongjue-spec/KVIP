@@ -3736,7 +3736,8 @@ class NativeReplayState:
         pass  # No lease: caller owns the ordinary KVAF Runtime and table.
 
 
-def measure_replay_batch(torch, states, sequence, config, directory, *, fused, profile=None, frozen=None):
+def measure_replay_batch(torch, states, sequence, config, directory, *, fused, profile=None, frozen=None,
+                         unprofiled_graph_us=None):
     """One graph contains iterations independent cache states, reused per round."""
     from diagnostics import algorithm_before, algorithm_after
     from performance import profile_graph_batch
@@ -3870,6 +3871,22 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused, p
                 stream.synchronize()
                 warmup_submissions += 1
                 validate_all(inputs, f'warmup{warmup}')
+        if unprofiled_graph_us is not None:
+            if not fused or frozen is None or len(captured_states) != 10 or not compact:
+                raise ValueError("Unprofiled repeats require ten frozen independent fused states")
+            begin, end = (torch.npu.Event(enable_timing=True) for _ in range(2))
+            for _ in range(3):
+                for state in states:
+                    reset(state)
+                stream.synchronize()
+                begin.record(stream)
+                replay()
+                end.record(stream)
+                end.synchronize()
+                unprofiled_graph_us.append(begin.elapsed_time(end) * 1000)
+                for state in states:
+                    state.check_completion()
+                pending = False
         for state in states:
             reset(state)
         rounds = {}

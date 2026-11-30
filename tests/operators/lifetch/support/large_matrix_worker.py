@@ -26,16 +26,19 @@ def measurement_block(directory, group, batch):
     return int(folder.parent.name[-1])
 
 
-def bind_natural_w2(states, directory, arm):
+def bind_natural_w2(states, directory, arm, *, factorial=False):
     """Apply one calibrated BS32 policy before capturing the ordinary ten-call graph."""
     import large_two_cold as cold
     from reporting import atomic_json
     from window_post_phase import step_ticks
 
     cell = Path(directory).parent
-    if (arm not in ("off", "w2") or cell.name != "fused" or cell.parents[3].name != arm
-            or cell.parents[1].name != "bs32" or any(s.batch != 32 for s in states)):
-        raise ValueError("Expected a BS32 natural off/w2 performance cell")
+    batch = states[0].batch
+    arms = ("off", "w2", "three", "both") if factorial else ("off", "w2")
+    if (arm not in arms or cell.name != "fused" or cell.parents[3].name != arm
+            or cell.parents[1].name != f"bs{batch}" or any(s.batch != batch for s in states)
+            or batch not in (BATCHES if factorial else (32,))):
+        raise ValueError("Unexpected natural W2 performance cell")
     # The outer runner holds the physical-card lock. Pin the original calibration
     # for the entire multi-trace job, including retries and reverse-order blocks.
     phase_file = cell.parents[4] / "w2_step_ticks.json"
@@ -46,8 +49,14 @@ def bind_natural_w2(states, directory, arm):
     mhz, ticks = calibration["counter_mhz"], calibration["step_ticks"]
     if type(ticks) is not int or ticks <= 0 or ticks != step_ticks(mhz):
         raise ValueError("Invalid saved W2 counter calibration")
-    if arm == "w2":
-        launch = cold.build_natural_w2(states[0].large_window_build_args, ticks)
+    enabled = arm in ("w2", "both") and batch != 20
+    if enabled:
+        if factorial:
+            launch = cold.build_natural_w2(states[0].large_window_build_args, ticks, selective=True)
+            if launch.natural_w2_min_tokens != 128:
+                raise ValueError("Selective W2 did not bind the minimum row size")
+        else:
+            launch = cold.build_natural_w2(states[0].large_window_build_args, ticks)
         if getattr(launch, "natural_w2_step_ticks", None) != ticks:
             raise ValueError("Cold image did not bind the selected W2 delay")
         for state in states:
@@ -55,7 +64,7 @@ def bind_natural_w2(states, directory, arm):
     else:
         if any(getattr(s.large_window_launch, "natural_w2_step_ticks", 0) != 0 for s in states):
             raise ValueError("Control arm already carries a W2 delay")
-    return dict(natural_phase_arm=arm, natural_phase_step_ticks=ticks if arm == "w2" else 0,
+    return dict(natural_phase_arm=arm, natural_phase_step_ticks=ticks if enabled else 0,
                 natural_phase_counter_mhz=mhz)
 
 
@@ -72,10 +81,17 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
         raise ValueError("Unexpected LI combination or capture shape")
     policy = os.environ.get("PEER_MATRIX_TAIL", "fine_order")
     study = os.environ.get("PEER_MATRIX_STUDY")
-    if study == "window-w2-natural":
+    factorial = study == "window-tail-factorial"
+    if factorial or study == "window-w2-natural":
         if policy != "fine_order":
             raise ValueError("Natural W2 comparison requires the ordinary fixed two-row terminal")
-        proofs.update(bind_natural_w2(states, directory, os.environ.get("PEER_MATRIX_PHASE_ARM")))
+        arm = os.environ.get("PEER_MATRIX_PHASE_ARM")
+        if factorial and os.environ.get("KVIP_LARGE_MATRIX_THREE_BATCH") != str(int(arm in ("three", "both"))):
+            raise ValueError("Wrong heavy-row completion policy for the selected arm")
+        if factorial:
+            proofs.update(bind_natural_w2(states, directory, arm, factorial=True))
+        else:
+            proofs.update(bind_natural_w2(states, directory, arm))
         launch = states[0].large_window_launch
     clocks = study in ("staged-clocks", "first-wave-visibility")
     if study == "first-wave-visibility" and batch != 32:
@@ -126,8 +142,11 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
         proofs.update(measurement["packed"])
         return measurement
 
+    if factorial:
+        proofs["unprofiled_graph_us"] = []
+    extra = {"unprofiled_graph_us": proofs["unprofiled_graph_us"]} if factorial else {}
     result = ex.measure_replay_batch(torch, states, sequence, config, directory,
-                                     fused=True, profile=profile, frozen=frozen)
+                                     fused=True, profile=profile, frozen=frozen, **extra)
     if result["correctness"] != "PASS" or result["failures"] or len(frozen.traffic) != CALLS:
         raise ValueError("The ten-call combined candidate did not pass its measured checks")
     for state in states:
@@ -140,7 +159,7 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
             raise ValueError("Unexpected staged pair count")
     if any(s["retired_queries"] != batch * 4 for s in schedules):
         raise ValueError("Unexpected two-row route or unfinished private CQ")
-    if study in ("tail-pair", "window-w2-natural"):
+    if study in ("tail-pair", "window-w2-natural", "window-tail-factorial"):
         from bs20_roster_replay import committed
         proofs["committed_work"] = [
             committed(state, sequence.inputs, counts, resolve_queries=True)
@@ -153,6 +172,19 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
                   window_ranks=list(FOUR_WINDOW_RANKS), tail_policy=policy, flow_gate=False,
                   ordered_Index_checked_rows=CALLS*batch, private_CQ_checked_queries=CALLS*batch*4,
                   exact_ID_sets=frozen.exact, traffic=frozen.traffic, schedules=schedules)
+    if factorial:
+        batches = 3 if arm in ("three", "both") else 4
+        if any(s.terminal_long_row_batches != batches for s in states):
+            raise ValueError("The active tail kernel did not bind the requested heavy-row batch count")
+        proofs["terminal_long_row_batches"] = batches
+        if (os.environ.get("PEER_FLOW_CLOCKS") == "1" and arm in ("off", "both")
+                and proofs["measurement_block"] == 1):
+            from flow_bandwidth_diagnostic import collect
+            from reporting import atomic_json
+
+            collect(ex, proofs, oracle, torch, states, sequence.inputs, timed)
+            atomic_json(Path(directory).parent / "flow_bandwidth_diagnostic.json",
+                        proofs["flow_bandwidth_diagnostic"])
     return result
 
 

@@ -3,11 +3,15 @@
 run_large_matrix_natural_pair() {
     local group trace prepared_bank batch block receipt basis placement arm pair cell backup
     local w2_study=0 first_arm=fine_order second_arm=dynamic
+    local factorial=0
     local -a order
     if [[ ${PEER_MATRIX_STUDY:-} == window-w2-natural ]]; then
         w2_study=1
         first_arm=off
         second_arm=w2
+    elif [[ ${PEER_MATRIX_STUDY:-} == window-tail-factorial ]]; then
+        factorial=1
+        first_arm=off
     fi
     for group in "${groups[@]}"; do
         matrix_prepare_group "$group"
@@ -20,10 +24,19 @@ run_large_matrix_natural_pair() {
             for block in 1 2; do
                 order=("$first_arm" "$second_arm")
                 if [[ $block == 2 ]]; then order=("$second_arm" "$first_arm"); fi
+                if (( factorial )); then
+                    order=(off w2 three both)
+                    if [[ $block == 2 ]]; then order=(both three w2 off); fi
+                fi
                 for arm in "${order[@]}"; do
                     pair="$out/$arm/g$group/bs$batch/block$block"
                     cell="$pair/fused"
-                    if [[ -f $cell/placement_verified && -s $cell/packed_result.json ]]; then
+                    local clock_file="$cell/flow_bandwidth_diagnostic.json"
+                    local needs_clock=0
+                    if (( factorial && block == 1 )) && [[ ${PEER_FLOW_CLOCKS:-0} == 1 && ( $arm == off || $arm == both ) ]]; then
+                        needs_clock=1
+                    fi
+                    if [[ -f $cell/placement_verified && -s $cell/packed_result.json ]] && { (( ! needs_clock )) || [[ -s $clock_file ]]; }; then
                         echo "REUSED G$group BS$batch block=$block arm=$arm" >&3
                         continue
                     fi
@@ -46,7 +59,11 @@ run_large_matrix_natural_pair() {
                         mv -- "$cell" "$backup/fused"
                     fi
                     echo "CASE_BEGIN G$group BS$batch block=$block arm=$arm physical_NPU=$peer_physical_npu" >&3
-                    if (( w2_study )); then
+                    if (( factorial )); then
+                        local three=0
+                        if [[ $arm == three || $arm == both ]]; then three=1; fi
+                        KVIP_LARGE_MATRIX_THREE_BATCH=$three PEER_MATRIX_TAIL=fine_order PEER_MATRIX_PHASE_ARM="$arm" run_arm "$group" "$batch" "$trace" fused "$pair"
+                    elif (( w2_study )); then
                         PEER_MATRIX_TAIL=fine_order PEER_MATRIX_PHASE_ARM="$arm" run_arm "$group" "$batch" "$trace" fused "$pair"
                     else
                         PEER_MATRIX_TAIL="$arm" run_arm "$group" "$batch" "$trace" fused "$pair"
@@ -59,16 +76,20 @@ run_large_matrix_natural_pair() {
                     fi
                     touch "$cell/placement_verified"
                 done
-                if (( ! w2_study )); then
+                if (( ! w2_study && ! factorial )); then
                     "$PYTHON" -B "$workers/large_matrix_tail_report.py" "$out" "$batch" "$block" >&3
                 fi
             done
-            if (( w2_study )); then
+            if (( factorial )); then
+                "$PYTHON" -B "$workers/window_tail_factorial_report.py" "$out" "$group" "$batch" >&3
+            elif (( w2_study )); then
                 "$PYTHON" -B "$workers/window_w2_natural_report.py" "$out" "$group" >&3
             fi
         done
     done
-    if (( w2_study )); then
+    if (( factorial )); then
+        echo "FACTORIAL_COMPLETE RESULT_ROOT=$out" >&3
+    elif (( w2_study )); then
         "$PYTHON" -B "$workers/window_w2_natural_report.py" "$out" >&3
     else
         echo "TAIL_PAIR_COMPLETE RESULT_ROOT=$out" >&3

@@ -23,7 +23,7 @@ COLD_SYMBOL = {"two-cold": "v9_li_large_two_cold", "split-role": "v9_li_large_bs
 MATRIX_SYMBOL = "v9_li_large_matrix"
 
 
-def stage_natural_w2(source, tree, step_ticks):
+def stage_natural_w2(source, tree, step_ticks, *, selective=False):
     """Change only the second window's nonempty BS32 doorbells in this private build."""
     from four_rank_controlled import stage_li_source
 
@@ -35,6 +35,12 @@ def stage_natural_w2(source, tree, step_ticks):
     if text.count(doorbell) != 1:
         raise ValueError("Expected exactly one hardware doorbell for batched prefetch")
     wait = Path(__file__).with_name("natural_w2_delay.inc").read_text()
+    if selective:
+        # input[64] is the row's final WQE count, after all four Qs deduplicate.
+        before = "rt_batch == 32 && epoch == 1"
+        if wait.count(before) != 1:
+            raise ValueError("Missing original W2 guard")
+        wait = wait.replace(before, "rt_batch >= 24 && epoch == 1 && input.GetValue(64) >= 128")
     text = text.replace(doorbell, wait.replace("W2_STEP_TICKS", str(step_ticks)) + doorbell)
     header.write_text(text)
     # build() keys private headers through a file in the compiled source directory.
@@ -42,14 +48,15 @@ def stage_natural_w2(source, tree, step_ticks):
     return copied
 
 
-def build_natural_w2(build_args, step_ticks):
+def build_natural_w2(build_args, step_ticks, *, selective=False):
     source, normal_library, sdk_build, soc, policy = build_args
     if policy != "four-ranks" or os.environ.get("KVIP_LARGE_MATRIX_LI") != "1":
         raise ValueError("BS32 W2 timing requires the natural four-rank matrix LI")
     with tempfile.TemporaryDirectory(prefix="kvip-natural-w2-") as tmp:
-        copied = stage_natural_w2(source, Path(tmp), step_ticks)
+        copied = stage_natural_w2(source, Path(tmp), step_ticks, selective=selective)
         launch = build(copied, normal_library, sdk_build, soc, policy)
     launch.natural_w2_step_ticks = step_ticks
+    launch.natural_w2_min_tokens = 128 if selective else 1
     return launch
 
 

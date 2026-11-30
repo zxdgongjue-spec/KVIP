@@ -55,8 +55,8 @@ def test_natural_pair_checks_work_and_both_blocks(tmp_path):
         study.report(out, 20, 2)
 
 
-@pytest.mark.parametrize("natural_windows", [False, True])
-def test_natural_pair_shell_runs_reverse_order_and_resumes(tmp_path, natural_windows):
+@pytest.mark.parametrize("study_name", ["tail", "w2", "factorial"])
+def test_natural_pair_shell_runs_reverse_order_and_resumes(tmp_path, study_name):
     import subprocess
     support = Path(study.__file__).parent
     command = r'''
@@ -74,6 +74,10 @@ if [[ $3 == w2 ]]; then
     PEER_MATRIX_STUDY=window-w2-natural
     groups=(7 2 10 4 17)
     batches=(32)
+elif [[ $3 == factorial ]]; then
+    PEER_MATRIX_STUDY=window-tail-factorial
+    PEER_FLOW_CLOCKS=1
+    groups=(7 2)
 fi
 exec 3>&1
 source "$workers/large_matrix_tail_pair.sh"
@@ -82,7 +86,7 @@ matrix_local_placement() { :; }
 set_cpu_placement() { :; }
 mocked() {
     case "${2##*/}" in
-        large_matrix_tail_report.py|window_w2_natural_report.py) [[ $3 == "$out" ]];;
+        large_matrix_tail_report.py|window_w2_natural_report.py|window_tail_factorial_report.py) [[ $3 == "$out" ]];;
         large_batch_placement.py)
             case "$3" in
                 get) [[ -s $4 ]]; echo '3 adapter';;
@@ -99,7 +103,13 @@ run_arm() {
     mkdir "$dir"
     echo info >"$dir/thp.json"
     echo '{}' >"$dir/packed_result.json"
-    if [[ ${PEER_MATRIX_STUDY:-} == window-w2-natural ]]; then
+    if [[ ${PEER_MATRIX_STUDY:-} == window-tail-factorial ]]; then
+        case $PEER_MATRIX_PHASE_ARM in off|w2) expected=0;; three|both) expected=1;; esac
+        env | grep -qx "KVIP_LARGE_MATRIX_THREE_BATCH=$expected"
+        [[ $PEER_MATRIX_TAIL == fine_order && $5 == "$out/$PEER_MATRIX_PHASE_ARM/g$group/bs$batch/"* ]]
+        echo '{}' >"$dir/flow_bandwidth_diagnostic.json"
+        echo "$group $batch $PEER_MATRIX_PHASE_ARM" >>"$out/executed"
+    elif [[ ${PEER_MATRIX_STUDY:-} == window-w2-natural ]]; then
         [[ $PEER_MATRIX_TAIL == fine_order && $5 == "$out/$PEER_MATRIX_PHASE_ARM/g$group/bs32/"* ]]
         env | grep -qx "PEER_MATRIX_PHASE_ARM=$PEER_MATRIX_PHASE_ARM"
         echo "$group $batch $PEER_MATRIX_PHASE_ARM" >>"$out/executed"
@@ -111,8 +121,11 @@ run_large_matrix_natural_pair
 run_large_matrix_natural_pair
 '''
     subprocess.run(["bash", "-c", command, "test-tail-pair", str(tmp_path), str(support),
-                    "w2" if natural_windows else "tail"], check=True)
-    if natural_windows:
+                    study_name], check=True)
+    if study_name == "factorial":
+        expected = [f"{group} {batch} {arm}" for group in (7,2) for batch in (20,32)
+                    for arm in ("off","w2","three","both","both","three","w2","off")]
+    elif study_name == "w2":
         expected = [f"{group} 32 {arm}" for group in (7, 2, 10, 4, 17)
                     for arm in ("off", "w2", "w2", "off")]
     else:
