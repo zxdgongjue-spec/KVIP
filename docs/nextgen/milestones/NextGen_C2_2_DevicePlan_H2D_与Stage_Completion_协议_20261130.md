@@ -4,7 +4,7 @@
 - 仓库：`zxdgongjue-spec/KVIP`
 - 分支：`experiment/nextgen-v4-c2.1-varlen-protocol`
 - C2 基线：`bea4ec98876d564ae26f7f113b89b358a4d61d6f`
-- 本阶段代码 SHA：`4116bbbc5776b553441fe277740518a620790b96`
+- 本阶段代码 SHA：`d6c8cefbd0e3c4e068eedaf4c3dd08ec9037ff06`
 - 目标 SoC：`Ascend950DT_9582`
 - CANN：9.2.1
 - 状态：代码已提交；CANN 编译和 NPU 测试待执行
