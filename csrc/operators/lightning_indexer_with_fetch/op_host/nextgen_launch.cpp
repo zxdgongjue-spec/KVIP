@@ -75,8 +75,10 @@ extern "C" uint32_t kvip_nextgen_finalize_and_resolve(
     const rotating::RuntimeShape* shape, uint32_t workers,
     uint32_t prefetch_limit, uint32_t upstream_validated) {
     if (!bindings || !update || !workspace || !stream || !shape || upstream_validated != 1) return 100000;
-    // Local/Global TopK do not yet publish device-side completion status.
-    // Require externally synchronized and validated upstream results.
+    // Score/Local/Global publish per-lane completion records, but this host
+    // wrapper does not read them back or guard downstream device execution.
+    // The caller must synchronize, inspect all 64 records, then assert
+    // upstream_validated=1 only after every stage has completed without error.
     // C2.1 accepts the NextGen H_cap range; the legacy PrepareShape/LI gate
     // remains unchanged. The caller must prepare this exact shape through
     // kvip_nextgen_prepare_shape before launching any staged device work.
