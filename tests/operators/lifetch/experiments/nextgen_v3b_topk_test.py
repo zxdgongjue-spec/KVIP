@@ -114,8 +114,10 @@ def stage_device_plan(api,torch,dev,stream,label,plan,h,ks,vis):
     vis_c=(U*(B*Q))(*flat_visible)
     task_count=U(0)
     adaptive=0 if label=="count" else 1
+    pack_start=time.perf_counter_ns()
     rc=pack(ks_c,vis_c,h,adaptive,ct.c_void_p(host.data_ptr()),
             6688,ct.byref(task_count))
+    pack_once_us=(time.perf_counter_ns()-pack_start)/1000
     assert rc==0,("kvip_nextgen_pack_device_plan",label,rc)
     n=int(task_count.value)
     flat=[t for q in plan["queues"] for t in q]
@@ -149,17 +151,20 @@ def stage_device_plan(api,torch,dev,stream,label,plan,h,ks,vis):
     raw=host_view.tobytes()
 
     device_plan=torch.empty((6688,),dtype=torch.uint8,device=dev)
+    h2d_start=time.perf_counter_ns()
     rc=stage(ct.c_void_p(host.data_ptr()),ct.c_void_p(device_plan.data_ptr()),
              6688,ct.c_void_p(stream.npu_stream))
     assert rc==0,("kvip_nextgen_stage_device_plan",label,rc)
     stream.synchronize()
+    h2d_submit_sync_once_us=(time.perf_counter_ns()-h2d_start)/1000
     copied=device_plan.cpu().numpy().tobytes()
     assert copied==raw,(label,"H2D DevicePlan image mismatch")
     digest=hashlib.sha256(raw).hexdigest()
     print("V3B_DEVICE_PLAN_H2D_PASS",label,json.dumps({
-        "tasks":n,"bytes":6688,"sha256":digest
+        "tasks":n,"bytes":6688,"pack_once_us":pack_once_us,
+        "h2d_submit_sync_once_us":h2d_submit_sync_once_us,"sha256":digest
     }),flush=True)
-    return device_plan,host,digest
+    return device_plan,host,digest,pack_once_us,h2d_submit_sync_once_us
 
 def host_oracle():
     # Short, empty, tie, adversarial forbidden suffix, nonaligned boundary.
@@ -299,8 +304,10 @@ def device_run(a,h,ks,aq,vis,plans):
             ro,ri=row_table(flat,ks)
 
             plan_dev=None;host_plan=None;plan_sha256=None;ctrl=None
+            plan_pack_once_us=None;plan_h2d_submit_sync_once_us=None
             if a.device_plan:
-                plan_dev,host_plan,plan_sha256=stage_device_plan(
+                (plan_dev,host_plan,plan_sha256,plan_pack_once_us,
+                 plan_h2d_submit_sync_once_us)=stage_device_plan(
                     api,torch,dev,stream,label,plan,h,ks,vis)
                 base=plan_dev.data_ptr()
                 offsets_ptr=base+96
@@ -352,7 +359,9 @@ def device_run(a,h,ks,aq,vis,plans):
                 final.data_ptr()+GUARD,visible.data_ptr(),global_completion.data_ptr()
             ],dtype=torch.uint64,device=dev)
             st=dict(out=out,status=status,ctrl=ctrl,plan_dev=plan_dev,
-                    plan_sha256=plan_sha256,cs=cs,ci=ci,final=final,flat=flat,
+                    plan_sha256=plan_sha256,plan_pack_once_us=plan_pack_once_us,
+                    plan_h2d_submit_sync_once_us=plan_h2d_submit_sync_once_us,
+                    cs=cs,ci=ci,final=final,flat=flat,
                     completion=(score_completion,local_completion,global_completion),
                     binds=(binding,lb,gb),keep=keep)
             states[label]=st
@@ -413,6 +422,8 @@ def device_run(a,h,ks,aq,vis,plans):
         result["policies"][label]=dict(**plan,eager_exact_membership=True,graph_exact_replays=3,timing={})
         if a.device_plan:
             result["policies"][label]["device_plan_sha256"]=states[label]["plan_sha256"]
+            result["policies"][label]["device_plan_pack_once_us"]=states[label]["plan_pack_once_us"]
+            result["policies"][label]["device_plan_h2d_submit_sync_once_us"]=states[label]["plan_h2d_submit_sync_once_us"]
     for (label,scope),v in samples.items():
         assert len(v)==50 and np.isfinite(v).all() and min(v)>0
         result["policies"][label]["timing"][scope]=dict(raw_us=v,p50_us=float(np.median(v)),p95_us=float(np.percentile(v,95)),p99_us=float(np.percentile(v,99)))
