@@ -637,10 +637,11 @@ Host: verify DevicePlan bytes + Completion + Guard + Exact TopK
 
 代码提交记录：
 
-- Same-stream test path：`5264302d3eb3781121d2d204847808776f11c497`。
+- Same-stream test path 初始实现：`239a79d7f5c162dffa49b636297d464183041200`。
 - Runner opt-in：`71279adebd1cded218f6cf458a574a0829abbb14`。
-- Binding/Buffer 初始化顺序修正：`471e730fd23786e9697d32a8b564eb8e9408cf1f`。
+- H2D 推迟到 Binding 创建之后：`5264302d3eb3781121d2d204847808776f11c497`。
 - Async chain marker 语义修正：`954dec2b4df882604e2ab6e71ca97dc121b1b817`。
-- 最新注释修正：`b2c7bfd9393c55968a8bdad63e2ba2b1669f7da4`。
+- Helper 注释修正：`b2c7bfd9393c55968a8bdad63e2ba2b1669f7da4`。
+- 输出 Buffer 初始化提前到 H2D 之前：`471e730fd23786e9697d32a8b564eb8e9408cf1f`。
 
 **状态：测试实现已提交；尚未在 Ascend NPU 上执行。** 不能把代码审计通过等同于异步链路运行通过。首轮先跑 Smoke，再跑 V07～V10，Count / Adaptive 两种计划均必须输出 `V3B_ASYNC_CHAIN_PASS)，Runner 最终输出 `C2_2_2_ASYNC_CHAIN_PASS`，并通过 Evidence SHA256 校验。
