@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """V3b: exact Score/TopK; supports standalone binaries and the unified C2 bridge."""
-import argparse, ctypes as ct, hashlib, json, os, time
+import argparse, ctypes as ct, hashlib, json, os, struct, time
 from pathlib import Path
 import numpy as np
 from b16_score_queue_test import B,Q,C,G,D,TILE,MAGIC,GUARD,SENTINEL,fixture
@@ -96,6 +96,67 @@ def row_table(flat,ks):
     assert sorted(ri)==list(range(2*len(flat)))
     return ro,ri
 
+def stage_device_plan(api,torch,dev,stream,label,plan,h,ks,vis):
+    """Pack the selected MTP plan once, H2D it, and return the device image."""
+    assert api is not None, "DevicePlan staging requires the unified C2 bridge"
+    pack=api.kvip_nextgen_pack_device_plan
+    pack.argtypes=[ct.POINTER(U),ct.POINTER(U),ct.c_uint32,ct.c_uint32,
+                   ct.c_void_p,ct.c_uint32,ct.POINTER(U)]
+    pack.restype=ct.c_int32
+    stage=api.kvip_nextgen_stage_device_plan
+    stage.argtypes=[ct.c_void_p,ct.c_void_p,ct.c_uint32,ct.c_void_p]
+    stage.restype=ct.c_uint32
+
+    host=torch.empty((6688,),dtype=torch.uint8,pin_memory=True)
+    host.fill_(0)
+    ks_c=(U*B)(*ks)
+    flat_visible=[x for row in vis for x in row]
+    vis_c=(U*(B*Q))(*flat_visible)
+    task_count=U(0)
+    adaptive=0 if label=="count" else 1
+    rc=pack(ks_c,vis_c,h,adaptive,ct.c_void_p(host.data_ptr()),
+            6688,ct.byref(task_count))
+    assert rc==0,("kvip_nextgen_pack_device_plan",label,rc)
+    n=int(task_count.value)
+    flat=[t for q in plan["queues"] for t in q]
+    assert n==plan["tasks"]==len(flat)
+
+    raw=host.numpy().tobytes()
+    score=struct.unpack_from("<5I",raw,0)
+    local=struct.unpack_from("<4I",raw,32)
+    global_=struct.unpack_from("<4I",raw,64)
+    assert score==(MAGIC,2,h,n,0),(label,"score_control",score)
+    assert local==(LOCAL_MAGIC,2,h,n),(label,"local_control",local)
+    assert global_==(GLOBAL_MAGIC,2,h,n),(label,"global_control",global_)
+
+    offsets=list(struct.unpack_from("<33I",raw,96))
+    expected_offsets=np.cumsum([0]+[len(q) for q in plan["queues"]],
+                               dtype=np.uint32).tolist()
+    assert offsets==expected_offsets,(label,"queue_offsets",offsets,expected_offsets)
+    tasks=list(struct.unpack_from("<%dI"%(4*n),raw,256))
+    expected_tasks=[x for task in flat for x in task]
+    assert tasks==expected_tasks,(label,"tasks differ from MTP geometry")
+    row_offsets=list(struct.unpack_from("<65I",raw,4352))
+    row_ids=list(struct.unpack_from("<%dI"%(2*n),raw,4640))
+    expected_row_offsets,expected_row_ids=row_table(flat,ks)
+    assert row_offsets==expected_row_offsets,(label,"row_offsets")
+    assert row_ids==expected_row_ids,(label,"row_ids")
+
+    # Enable the existing Score diagnostic trace for the eager correctness pass.
+    # Graph replay disables it later; completion records remain enabled.
+    host_view=host.numpy()
+    struct.pack_into("<I",host_view,16,1)
+    raw=host_view.tobytes()
+
+    device_plan=torch.empty((6688,),dtype=torch.uint8,device=dev)
+    rc=stage(ct.c_void_p(host.data_ptr()),ct.c_void_p(device_plan.data_ptr()),
+             6688,ct.c_void_p(stream.npu_stream))
+    assert rc==0,("kvip_nextgen_stage_device_plan",label,rc)
+    stream.synchronize()
+    copied=device_plan.cpu().numpy().tobytes()
+    assert copied==raw,(label,"H2D DevicePlan image mismatch")
+    return device_plan,host,hashlib.sha256(raw).hexdigest()
+
 def host_oracle():
     # Short, empty, tie, adversarial forbidden suffix, nonaligned boundary.
     row=np.full(8192,0x8100,dtype=np.uint16)
@@ -132,9 +193,10 @@ def device_run(a,h,ks,aq,vis,plans):
             end=(max(vis[b][2*g:2*g+2])+TILE-1)//TILE*TILE
             expected[b,2*g:2*g+2,end:]=SENTINEL
     refs=[reference(expected[b,q],0,vis[b][q]) for b in range(B) for q in range(Q)]
-    libs=[];fns=[]
+    libs=[];fns=[];api=None
     if a.unified_library:
         lib=ct.CDLL(str(a.unified_library.resolve()))
+        api=lib
         for sym in ("kvip_nextgen_score_queue","kvip_nextgen_local_topk","kvip_nextgen_global_topk"):
             fn=getattr(lib,sym)
             fn.argtypes=[ct.c_void_p,ct.c_void_p];fn.restype=ct.c_uint32
@@ -221,31 +283,66 @@ def device_run(a,h,ks,aq,vis,plans):
     try:
         for label,plan in plans.items():
             queues=plan["queues"];flat=[t for q in queues for t in q]
-            offs=torch.tensor(np.cumsum([0]+[len(q) for q in queues],dtype=np.int32),device=dev)
-            tasks=torch.tensor(flat,dtype=torch.int32,device=dev)
-            ctrl=torch.tensor([MAGIC,2,h,len(flat),1],dtype=torch.int32,device=dev)
+            n=len(flat)
             status=torch.zeros((64,16),dtype=torch.int32,device=dev)
             score_completion=torch.zeros((64,16),dtype=torch.int32,device=dev)
             local_completion=torch.zeros((64,16),dtype=torch.int32,device=dev)
             global_completion=torch.zeros((64,16),dtype=torch.int32,device=dev)
             visible=torch.tensor(vis,dtype=torch.int32,device=dev)
             out=torch.empty(B*Q*h*2+2*GUARD,dtype=torch.uint8,device=dev)
-            ptrs=[x.data_ptr() for x in inputs]+[out.data_ptr()+GUARD,offs.data_ptr(),tasks.data_ptr(),ctrl.data_ptr(),status.data_ptr(),visible.data_ptr(),score_completion.data_ptr()]
-            assert len(ptrs)==16
-            binding=torch.tensor(ptrs,dtype=torch.uint64,device=dev)
-            n=len(flat)
             def buffer(size):return torch.empty(size+2*GUARD,dtype=torch.uint8,device=dev)
             cs,ci,final=buffer(n*2*K*2),buffer(n*2*K*4),buffer(B*Q*K*4)
-            lc=torch.tensor([LOCAL_MAGIC,2,h,n],dtype=torch.int32,device=dev)
-            gc=torch.tensor([GLOBAL_MAGIC,2,h,n],dtype=torch.int32,device=dev)
             ro,ri=row_table(flat,ks)
-            row_off=torch.tensor(ro,dtype=torch.int32,device=dev)
-            row_ids=torch.tensor(ri,dtype=torch.int32,device=dev)
-            lb=torch.tensor([out.data_ptr()+GUARD,offs.data_ptr(),tasks.data_ptr(),lc.data_ptr(),cs.data_ptr()+GUARD,ci.data_ptr()+GUARD,inputs[6].data_ptr(),visible.data_ptr(),local_completion.data_ptr()],dtype=torch.uint64,device=dev)
-            gb=torch.tensor([cs.data_ptr()+GUARD,ci.data_ptr()+GUARD,tasks.data_ptr(),row_off.data_ptr(),row_ids.data_ptr(),gc.data_ptr(),inputs[6].data_ptr(),final.data_ptr()+GUARD,visible.data_ptr(),global_completion.data_ptr()],dtype=torch.uint64,device=dev)
-            st=dict(out=out,status=status,ctrl=ctrl,cs=cs,ci=ci,final=final,flat=flat,
+
+            plan_dev=None;host_plan=None;plan_sha256=None;ctrl=None
+            if a.device_plan:
+                plan_dev,host_plan,plan_sha256=stage_device_plan(
+                    api,torch,dev,stream,label,plan,h,ks,vis)
+                base=plan_dev.data_ptr()
+                offsets_ptr=base+96
+                tasks_ptr=base+256
+                score_ctrl_ptr=base
+                local_ctrl_ptr=base+32
+                global_ctrl_ptr=base+64
+                row_offsets_ptr=base+4352
+                row_ids_ptr=base+4640
+                keep=(plan_dev,host_plan,visible)
+            else:
+                offs=torch.tensor(np.cumsum([0]+[len(q) for q in queues],dtype=np.int32),device=dev)
+                tasks=torch.tensor(flat,dtype=torch.int32,device=dev)
+                ctrl=torch.tensor([MAGIC,2,h,n,1],dtype=torch.int32,device=dev)
+                lc=torch.tensor([LOCAL_MAGIC,2,h,n],dtype=torch.int32,device=dev)
+                gc=torch.tensor([GLOBAL_MAGIC,2,h,n],dtype=torch.int32,device=dev)
+                row_off=torch.tensor(ro,dtype=torch.int32,device=dev)
+                row_ids=torch.tensor(ri,dtype=torch.int32,device=dev)
+                offsets_ptr=offs.data_ptr()
+                tasks_ptr=tasks.data_ptr()
+                score_ctrl_ptr=ctrl.data_ptr()
+                local_ctrl_ptr=lc.data_ptr()
+                global_ctrl_ptr=gc.data_ptr()
+                row_offsets_ptr=row_off.data_ptr()
+                row_ids_ptr=row_ids.data_ptr()
+                keep=(offs,tasks,visible,lc,gc,row_off,row_ids)
+
+            ptrs=[x.data_ptr() for x in inputs]+[
+                out.data_ptr()+GUARD,offsets_ptr,tasks_ptr,score_ctrl_ptr,
+                status.data_ptr(),visible.data_ptr(),score_completion.data_ptr()]
+            assert len(ptrs)==16
+            binding=torch.tensor(ptrs,dtype=torch.uint64,device=dev)
+            lb=torch.tensor([
+                out.data_ptr()+GUARD,offsets_ptr,tasks_ptr,local_ctrl_ptr,
+                cs.data_ptr()+GUARD,ci.data_ptr()+GUARD,inputs[6].data_ptr(),
+                visible.data_ptr(),local_completion.data_ptr()
+            ],dtype=torch.uint64,device=dev)
+            gb=torch.tensor([
+                cs.data_ptr()+GUARD,ci.data_ptr()+GUARD,tasks_ptr,
+                row_offsets_ptr,row_ids_ptr,global_ctrl_ptr,inputs[6].data_ptr(),
+                final.data_ptr()+GUARD,visible.data_ptr(),global_completion.data_ptr()
+            ],dtype=torch.uint64,device=dev)
+            st=dict(out=out,status=status,ctrl=ctrl,plan_dev=plan_dev,
+                    plan_sha256=plan_sha256,cs=cs,ci=ci,final=final,flat=flat,
                     completion=(score_completion,local_completion,global_completion),
-                    binds=(binding,lb,gb),keep=(offs,tasks,visible,lc,gc,row_off,row_ids))
+                    binds=(binding,lb,gb),keep=keep)
             states[label]=st
             reset(st);stream.synchronize()
             print("V3B_SCORE_BEGIN",a.case,label,flush=True)
@@ -255,7 +352,11 @@ def device_run(a,h,ks,aq,vis,plans):
             if label=="count":verify_topk(st,label,False)
             launch(st,stream,(2,));stream.synchronize();verify_completion(st,2);verify_topk(st,label)
             print("V3B_EAGER_TOPK_PASS",a.case,label,flush=True)
-            ctrl[4]=0;stream.synchronize()
+            if a.device_plan:
+                plan_dev[16:20].zero_()
+            else:
+                ctrl[4]=0
+            stream.synchronize()
             scopes={"score":(0,),"three_stage":(0,1,2)}
             if label=="count":scopes["direct"]=(0,1)
             for scope,ops in scopes.items():
@@ -287,13 +388,19 @@ def device_run(a,h,ks,aq,vis,plans):
     finally:
         for graph,cap in graphs.values():graph.reset()
     result=dict(status="PASS",case=a.case,physical_npu=physical,history=h,actual_k=ks,actual_q=aq,
-                visibility=vis,scope="Score/Local/Global only; same clipping; Count direct separately; planner/upload/Fetch excluded",
+                visibility=vis,
+                scope=("DevicePlan Pack + H2D + Score/Local/Global; planner/upload excluded from Kernel P50; Fetch excluded"
+                       if a.device_plan else
+                       "Score/Local/Global only; same clipping; Count direct separately; planner/upload/Fetch excluded"),
+                device_plan_staged=bool(a.device_plan),
                 library_sha256=({"unified":hashlib.sha256(a.unified_library.read_bytes()).hexdigest()}
                     if a.unified_library else
                     {k:hashlib.sha256(path.read_bytes()).hexdigest() for k,path in (("score",a.library),("local",a.local),("global",a.merge))}),
                 order_exact=order_exact,policies={})
     for label,plan in plans.items():
         result["policies"][label]=dict(**plan,eager_exact_membership=True,graph_exact_replays=3,timing={})
+        if a.device_plan:
+            result["policies"][label]["device_plan_sha256"]=states[label]["plan_sha256"]
     for (label,scope),v in samples.items():
         assert len(v)==50 and np.isfinite(v).all() and min(v)>0
         result["policies"][label]["timing"][scope]=dict(raw_us=v,p50_us=float(np.median(v)),p95_us=float(np.percentile(v,95)),p99_us=float(np.percentile(v,99)))
@@ -312,6 +419,8 @@ def main():
     p.add_argument("--case",choices=CASES)
     p.add_argument("--output",type=Path)
     p.add_argument("--matrix-out",type=Path)
+    p.add_argument("--device-plan",action="store_true",
+                   help="Pack and H2D DevicePlan, then bind Score/Local/Global directly to it")
     a=p.parse_args();assert __debug__
     if a.mode=="host":
         for name in CASES:geometry(name,a.planner)
@@ -322,6 +431,7 @@ def main():
         if a.unified_library:
             assert a.unified_library.is_file()
         else:
+            assert not a.device_plan, "--device-plan requires --unified-library"
             assert all(x and x.is_file() for x in (a.library,a.local,a.merge))
         if a.matrix_out is None:
             assert a.case and a.output
