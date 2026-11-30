@@ -60,7 +60,8 @@ if(KVIP_ENABLE_NEXTGEN_DYNAMIC)
     -DROTATION_PUBLISH_TILES=1)
   # Host-only planner: keep C++ options and PIC separate from device kernels
   # and the existing Host launch sources.
-  add_library(nextgen_host_planner OBJECT op_host/nextgen/mtp_planner.cpp)
+  add_library(nextgen_host_planner OBJECT
+    op_host/nextgen/mtp_planner.cpp op_host/nextgen/device_plan.cpp)
   set_target_properties(nextgen_host_planner PROPERTIES
     CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS OFF)
   target_compile_options(nextgen_host_planner PRIVATE

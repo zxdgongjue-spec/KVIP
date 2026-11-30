@@ -1,0 +1,5 @@
+# B4-B device staging ABI (host only)
+B4-A evidence: /tmp/nextgen-b4-fixed-h.E9jyVd, 14 accepted / 3 rejected.
+Clipped max improves in V05-V10; F15/F17 are model-only gains with identical actual clipped Count and Adaptive task loads. Do not use the frozen Cost delta as measured gain; Count+clip is not a distinct device route. No model change in this patch.
+
+One fixed 6688-byte aligned staging image, contains three legacy stage controls and shared queue/tasks/gather tables. Reuse existing device key lengths and query_ends; no Visible duplication. Score trace=0; no completion claim. Stage-only H admission is independent of RuntimeShape and B1 Finalizer. The image is not yet uploaded or bound. Allocate once per graph/workspace, use stable addresses and one ordered H2D per changed plan; ensure pinned source lifetime and stream/capture contract before enabling. No host sync or reset launch is implemented here. The CMake target stays opt-in. No device kernel change. Tests reuse actual B3 PIC object; full new bridge build is still pending.
