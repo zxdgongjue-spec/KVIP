@@ -17,6 +17,8 @@ uint32_t kvip_nextgen_finalize_and_resolve(void* bindings, void* update,
     uint32_t workers, uint32_t prefetch_limit, uint32_t upstream_validated);
 
 uint32_t kvip_prepare_shape(rotating::RuntimeShape* shape);
+// Opt-in NextGen B16/Q4 geometry; legacy kvip_prepare_shape keeps its 210944 cap.
+uint32_t kvip_nextgen_prepare_shape(rotating::RuntimeShape* shape);
 uint32_t v9_init(void* bindings, void* stream,const rotating::RuntimeShape* shape);
 uint32_t v9_li(void* bindings, void* stream,const rotating::RuntimeShape* shape);
 uint32_t v9_li_cores(const rotating::RuntimeShape* shape);
