@@ -33,9 +33,11 @@ def index_update_arguments(policy, workspace, storage, rotating, group):
 
 def bind_group_selector(torch, policy, workspace, setup, group, storage, rotating, update, *, ubmem=False):
     """Bind the shared selector to one group's persistent storage."""
-    if not hasattr(workspace, "streaming_scratch"):
-        workspace.streaming_scratch = {}
-    rotating.streaming_scratch = workspace.streaming_scratch
+    # Each group keeps its own temporary flags/status/times buffers. Sharing one
+    # pool across groups makes every group's workspace point at the same memory,
+    # so a later launch overwrites the status an earlier group is judged by.
+    pools = workspace.__dict__.setdefault("streaming_scratch", {})
+    rotating.streaming_scratch = pools.setdefault(group, {})
     selector = VllmIndexSelector(
         torch, inputs=workspace.inputs, rotating=rotating, update=update,
         logical_ids=storage.logical_ids, row_owners=workspace.inputs.row_owners,

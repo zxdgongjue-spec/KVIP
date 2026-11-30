@@ -55,6 +55,14 @@ def _bind_selectors(torch, policy, config, setup, workspace):
     libraries = {}
     selectors = {}
     for group, layer in enumerate(writer.groups):
+        if (
+            getattr(config, "li_owner_fetch", False)
+            and getattr(policy, "plan_owners", None) is not None
+            and policy.plan_owners[group] != group
+        ):
+            # AICPU follower group: it consumes the owner's plan through AICPU Get
+            # and has no fused selector; its Get graph is not captured yet.
+            continue
         storage = policy.fused_index_storage[group]
         token_bytes = layer.geometry[0]
         if token_bytes not in libraries:
