@@ -1,5 +1,8 @@
 #pragma once
 #include <stdint.h>
+#if defined(__CCE_AICORE__)
+#include "kernel_operator.h"
+#endif
 
 namespace nextgen {
 
@@ -30,8 +33,6 @@ static_assert(sizeof(StageLaneStatus) == 64, "NextGen stage status lane ABI");
 static_assert(alignof(StageLaneStatus) == 64, "NextGen stage status alignment");
 
 #if defined(__CCE_AICORE__)
-#include "kernel_operator.h"
-
 // Publish payload first, then the epoch as the commit record. A host or
 // downstream stage must accept a record only when published_epoch matches
 // the host-prepared expected_epoch.
