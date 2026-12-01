@@ -159,6 +159,7 @@ static_assert(alignof(NextgenPrefetchArgs) == 64);
 约束：
 
 - \`global_topk_ids\` 是有符号 int32 输入，必须正确识别 \`-1\` 哨兵；不得把 \`-1\` 转成大于 History 的有效 Token。
+- P0 固定 `batch=16`、`resident=16384`、`history=32768..524288` 且按 256 Token 对齐、`candidate_capacity=2048`；`prefetch_limit` 为每 Request 的 0..2048 个候选预算。Host Layout、Host Launch 和 Device Kernel 使用相同边界。
 - \`context\` 指向既有 Context；新 Kernel 只读取必要字段，并只更新明确约定的 Row / Mapping / Journal 字段。
 - \`workspace\` 是独立 GM 分配；不复用 \`bindings[15]\` 的 Resolver Workspace。\`workspace_bytes\` 必须填写真实分配字节数，Device 校验 \`header.total_bytes <= workspace_bytes\` 后才允许访问可变偏移。
 - \`streaming_workspace\` 必须指向与 Finalize \`P(15)\` 相同的 \`pipeline_ab::Args\`，且 \`queryErrors\` 非空；Candidate Kernel 检查四个 Query 的分类错误，任何一行失败则该 Request 不输出候选。
