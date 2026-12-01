@@ -78,6 +78,12 @@ bool CheckReject(uint32_t batch, uint32_t history, uint32_t capacity,
 }  // namespace
 
 int main() {
+    if (nextgen::ComputePrefetchWorkspaceLayout(
+            16, 32768, nextgen::kPrefetchMaxCandidates, nullptr) !=
+        nextgen::kPrefetchLayoutBadOutput) {
+        return 3;
+    }
+
     static_assert(sizeof(nextgen::NextgenPrefetchArgs) == 128);
     static_assert(offsetof(nextgen::NextgenPrefetchArgs, workspace_bytes) == 104);
     static_assert(offsetof(nextgen::NextgenPrefetchArgs, global_stage_status) == 112);
