@@ -168,6 +168,13 @@ def make_fixture(np, history, request_base=0):
     locations = np.full_like(topk, -1)
 
     def put(b, q, rank, token, location=-1):
+        # A non-padding cold miss must be outside the resident window.
+        # token == history is deliberately retained for the invalid-token case.
+        if location == -1 and token != -1 and token < history:
+            assert token >= RESIDENT, (
+                "fixture marks a resident token as a cold miss",
+                token, history, RESIDENT
+            )
         topk[b, q, rank] = token
         locations[b, q, rank] = location
 
