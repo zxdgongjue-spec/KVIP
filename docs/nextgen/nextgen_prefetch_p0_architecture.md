@@ -34,6 +34,7 @@
 - 随后调用 \`QLIVector::FinalizeExternalTopK(query)\`。
 - \`nextgen_launch.cpp\` 的现有 \`kvip_nextgen_finalize_and_resolve()\` 先 launch \`v9_nextgen_finalize_kernel\`，再 launch \`v9_streaming_resolve_update\`，两者使用同一 stream。
 - 当前 Host wrapper 明确要求 \`prefetch_limit == 0\`。P0 不应悄悄改变现有符号的语义，应新增 opt-in Host 入口。
+- P0-B 使用独立 Host 入口 \`kvip_nextgen_finalize_and_build_prefetch_candidates()\` 和独立 Kernel 入口 \`v9_nextgen_finalize_prefetch_kernel(bindings, prefetch_args)\` 写入每个 Query 的 Finalize epoch；原有 \`v9_nextgen_finalize_kernel(bindings)\` 单参数 ABI 与旧 Host 路径保持不变。
 - Global TopK 结果在组合调用方中绑定到 Finalize ABI 的 \`bindings[9]\`。Prefetch 读取同一份只读 TopK，不另造一份 TopK。
 
 建议的 P0 顺序：
@@ -43,13 +44,15 @@ DevicePlan H2D
     |
 Score -> Local TopK -> Global TopK
     |
-NextGen Prefetch Kernel（新增，提交传输，不等待 CQ）
+NextGen FinalizeExternalTopK（生成权威 locations 分类）
     |
-NextGen FinalizeExternalTopK
+NextGen Prefetch Candidate Kernel（新增；P0-B 只生成候选，不提交 WQE）
+    |
+P0-C Prefetch WQE Producer（预留 Slot、发布 provisional Mapping / Journal / locations）
     |
 Streaming Resolve / Index Update / FinalizeStreaming
-    |
-CompletePrefetch：唯一 CQ Consumer，检查完成并发布有效状态
+    |   CompletePrefetch：唯一 CQ Consumer，检查 CQE 并发布 flags[7]
+    |   FetchQueryGroup phase=1 等待 flags[7] 后才执行最终 Fetch
 ~~~
 
 所有设备阶段仍在同一 stream 上排队。P0 的性能目标不是跨 Score 的重叠，而是验证 Global TopK 之后的传输链路与完成协议。
@@ -89,7 +92,7 @@ CompletePrefetch：唯一 CQ Consumer，检查完成并发布有效状态
 - 成功时清零 \`Row.pending\`；失败时保留错误状态；
 - 更新 KVAF Core Status。
 
-基线 \`streaming.cpp\` 的 \`FinalizeStreaming()\` 调用 \`CompletePrefetch()\`，并在无错误时才进入 Prefetch Residency 发布路径。P0 应复用这一 CQ 完成入口，不再增加第二个 CQ Consumer。
+基线 `streaming.cpp` 的 `FinalizeStreaming()` 在开始阶段调用 `CompletePrefetch()`，随后发布 `flags[7]`。`FetchQueryGroup()` 的 phase=1 在最终 Fetch 前等待 `flags[7]`，因此现有代码已经提供一条 CQ 完成门控：CQ 完成 / 错误状态先发布，最终 Fetch 再消费对应描述符。P0 必须复用这条门控，不增加第二个 CQ Consumer，并逐项确认没有其他路径在 `flags[7]` 前读取 Prefetch 目标 KV。
 
 现有 Queue 约定还明确区分 Prefetch Queue 与 Final Queue：\`ctx->args + b*2\` 是 Prefetch 侧使用的视图，奇数视图由 Final 路径使用。新实现不得让两个 Producer 同时拥有同一 SQ。
 
@@ -107,23 +110,23 @@ CompletePrefetch：唯一 CQ Consumer，检查完成并发布有效状态
 
 ### 3.1 新增独立 Prefetch Args
 
-建议新增独立头文件：
+新增共享 ABI 头文件：
 
 ~~~text
-csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_abi.h
-csrc/operators/lightning_indexer_with_fetch/op_host/nextgen/nextgen_prefetch_abi.h
+csrc/operators/lightning_indexer_with_fetch/include/nextgen_prefetch_abi.h
 ~~~
 
-若 Host / Device 可共用同一份纯 C++ ABI 头文件，则优先共用，避免双份结构定义漂移。
+该文件只保留 Host / Device 共用的 POD 结构与布局常量；Host-only Workspace 计算器和 type-traits 检查在 `!__CCE_AICORE__` 下编译，避免把 `std::numeric_limits` 等 Host 标准库实现带入 CCE Device 编译。
 
 建议结构（字段顺序是设计提案，落代码前需用 static_assert 固化）：
 
 ~~~cpp
 struct alignas(64) NextgenPrefetchArgs {
-    uint64_t context;             // rotating::Context*
-    uint64_t global_topk_ids;     // int32[B][4][2048]，只读
-    uint64_t workspace;           // NextgenPrefetchWorkspace*
-    uint64_t global_stage_status; // Optional StageLaneStatus[64]
+    uint64_t context;              // rotating::Context*
+    uint64_t global_topk_ids;      // int32[B][4][2048]，只读
+    uint64_t workspace;            // PrefetchWorkspaceHeader + payload
+    uint64_t streaming_workspace;  // pipeline_ab::Args; queryErrors must be valid
+    uint64_t finalize_bindings;    // 与 Finalize 相同的 device pointer array
 
     uint32_t magic;
     uint32_t abi_version;
@@ -145,7 +148,9 @@ struct alignas(64) NextgenPrefetchArgs {
     uint32_t flags;               // 仅定义 Prefetch 自己的 flag
     uint32_t reserved0;
 
-    uint64_t reserved[4];
+    uint64_t workspace_bytes;       // caller-provided allocation size
+    uint64_t global_stage_status;   // StageLaneStatus[64], same expected epoch
+    uint64_t global_stage_status_bytes; // exactly 4096 B
 };
 static_assert(sizeof(NextgenPrefetchArgs) == 128);
 static_assert(alignof(NextgenPrefetchArgs) == 64);
@@ -155,9 +160,11 @@ static_assert(alignof(NextgenPrefetchArgs) == 64);
 
 - \`global_topk_ids\` 是有符号 int32 输入，必须正确识别 \`-1\` 哨兵；不得把 \`-1\` 转成大于 History 的有效 Token。
 - \`context\` 指向既有 Context；新 Kernel 只读取必要字段，并只更新明确约定的 Row / Mapping / Journal 字段。
-- \`workspace\` 是独立 GM 分配；不复用 \`bindings[15]\` 的 Resolver Workspace。
-- \`reserved_status\` 在 P0 不使用，后续若要增加 Device-side stage gate，必须升级 ABI version。
-- \`expected_global_epoch\` 用于验证输入 TopK 对应的 Global 阶段版本；若 P0 首轮仍采用 Host 已验证的入口，该字段可以暂不启用，但 ABI 位置保留。
+- \`workspace\` 是独立 GM 分配；不复用 \`bindings[15]\` 的 Resolver Workspace。\`workspace_bytes\` 必须填写真实分配字节数，Device 校验 \`header.total_bytes <= workspace_bytes\` 后才允许访问可变偏移。
+- \`streaming_workspace\` 必须指向与 Finalize \`P(15)\` 相同的 \`pipeline_ab::Args\`，且 \`queryErrors\` 非空；Candidate Kernel 检查四个 Query 的分类错误，任何一行失败则该 Request 不输出候选。
+- \`finalize_bindings\` 必须与调用 Finalize 的设备指针数组相同；Host 将实际 \`bindings\` 指针作为 Candidate Kernel 第二个参数传入，Device 先校验指针完全相同，再校验 \`[0..7]\`、\`[9]\`、\`[12]\` 非空，以及 \`[9] == global_topk_ids\`、\`[14] == context\`、\`[15] == streaming_workspace\`。
+- \`global_stage_status_bytes\` 必须等于 \`kStageStatusBytes = 4096\`；\`expected_global_epoch\` 必须非零，并与本次 Global TopK 的 64 个 \`StageLaneStatus.expected_epoch\` 相同；Host 每次 invocation 必须使用新 epoch。每个 Request 的 Candidate Block 校验自己对应的 4 个 lane 的 \`published_epoch/code/error\`（16 个 Request 合计覆盖 64 lanes）。Finalize 在每个 Query 成功完成后把该 epoch 写入 \`queryErrors[query*32+2]\`，Candidate 再校验本 Request 四个 Query 的 Finalize epoch，拒绝上轮残留的 TopK / locations。该 epoch 同时写入 RequestState.generation。
+- Workspace Header 的固定 \`validation_status\` 仅由 AIV block 0 写入，表示 ABI / 布局校验状态；每个 Request 的最终候选状态以其 \`PrefetchRequestState.phase/error/candidate_count\` 为准。Global StageStatus 和 Finalize epoch 检查共同避免复用上轮的 TopK / locations。
 - Args 和 Workspace 在 Graph Capture 前分配；Forward 热路径不得临时 malloc、重新 pack 或做隐式 Host 同步。
 
 ### 3.2 新增 Host 入口，不破坏旧入口
@@ -186,9 +193,12 @@ uint32_t kvip_nextgen_prefetch_finalize_and_resolve(
 
 该入口只负责按固定顺序 enqueue：
 
-1. NextGen Prefetch Kernel；
-2. NextGen Finalize Kernel；
-3. Streaming Resolve / Update。
+1. NextGen Finalize Kernel，先生成每个 Query 的权威 `ctx->locations` 分类；
+2. NextGen Prefetch Candidate Kernel，读取 Global TopK 与分类结果，生成候选列表；
+3. P0-C Prefetch WQE Producer，预留目标 Slot 并提交 WQE；
+4. Streaming Resolve / Update，复用现有 `CompletePrefetch()` 完成 CQ Drain。
+
+P0-B 只实现第 2 步，不提交 WQE；P0-C 必须在候选正确性通过后接入传输。
 
 不在 Host wrapper 内做隐藏的 stream synchronize。
 
@@ -228,7 +238,9 @@ struct alignas(128) PrefetchWorkspaceHeader {
     uint32_t bitmap_offset, bitmap_stride_bytes;
     uint32_t candidate_ids_offset, candidate_ids_stride_bytes;
     uint32_t total_bytes, reserved0;
-    uint64_t reserved[8];
+    uint32_t validation_status; // only AIV block 0 writes this fixed field
+    uint32_t reserved1;
+    uint64_t reserved[7];
 };
 static_assert(sizeof(PrefetchWorkspaceHeader) == 128);
 
@@ -241,88 +253,56 @@ struct alignas(128) PrefetchRequestState {
     uint32_t submitted_wqes;
     uint32_t submitted_batches;
     uint32_t completed_batches;
-    uint64_t sq_head_begin;
-    uint64_t sq_head_end;
-    uint64_t cq_consumer_begin;
-    uint64_t cq_consumer_end;
-    uint32_t flags, owner, service_block, reserved0;
-    uint32_t reserved[12];
+    union {
+        uint32_t prefix_scratch[16]; // P0-B stable prefix scan, 64 B
+        struct {                     // P0-C transport state, same 64 B
+            uint64_t sq_head_begin, sq_head_end;
+            uint64_t cq_consumer_begin, cq_consumer_end;
+            uint32_t flags, owner, service_block, reserved0;
+        } transport;
+    };
+    uint32_t reserved[8];
 };
-static_assert(sizeof(PrefetchRequestState) == 128);
-~~~
-
-P0 不把 CQ 完成状态伪造为 Prefetch Kernel 已经完成的状态。CQ 完成仍由既有 \`CompletePrefetch()\` 产生；若需要在 Workspace 中记录 CQ 结果，应由唯一 CQ Consumer 在完成后写入。
-
-### 4.3 Workspace 大小
-
-对 H=512K：
-
-- 每 Request Bitmap：\((512K / 32) × 4 = 64KiB\)；
-- 16 Requests Bitmap：1MiB；
-- Candidate IDs：\(16 × 2048 × 4 = 128KiB\)；
-- RequestState：\(16 × 128 = 2KiB\)；
-- Header：128B。
-
-总计（所有分区已按 128B 对齐）：
-
-\[
-1,048,576 + 131,072 + 2,048 + 128
-= 1,181,824\ \text{bytes}
-\approx 1.127\ \text{MiB}
-\]
-
-该容量属于 GM Workspace，不计入 UB。实际 Host Allocator 仍须对照 H、B、stride 计算，并将每个 offset / size / alignment 写入 Header；设备端对所有范围进行二次校验。
-
-### 4.4 UB 固定分 Bank
-
-P0 采用固定 bank_size=256。每个 WQE 是 16 个 uint32，即 64 B。
-
-每个 Service Owner 的临时 UB 区域至少分为：
-
-| UB 区域 | 容量 | 说明 |
-|---|---:|---|
-| WQE Words | 256 × 16 × 4 = 16 KiB | WQE 输出 |
-| Candidate IDs | 256 × 4 = 1 KiB | 当前 bank 的 Token |
-| Remote Low | 256 × 4 = 1 KiB | 远端地址低 32 位 |
-| Remote High | 256 × 4 = 1 KiB | 远端地址高 32 位 |
-| Physical Slots | 256 × 4 = 1 KiB | 目标物理 Slot |
-| Config / Metadata | 独立分配 | Entity / Queue / 控制参数 |
-
-这些区域必须使用独立 TBuf 或经过静态计算、静态断言的互不重叠布局。禁止把 WQE 输出区与 Bitmap / Remote Address / Slot 临时区复用为同一地址。
-
-History=512K 时，UB 使用量不得随 History 增长。最终 UB 数值以 CANN 9.2.1 编译报告和实际 Kernel 资源报告为准，不能仅凭 Host sizeof 推断。
-
-## 5. Candidate 语义与排序
-
-### 5.1 输入布局
-
-P0 输入为：
-
-~~~text
+static_assert(sizeof(PrefetchRequestState) == 128);text
 global_topk_ids[B][4][2048] : int32
 ~~~
 
 - 每 Request 读取四个 Query 行；
 - \`-1\` 为无效哨兵；
-- Token 必须小于该 Request 的有效 History / Query 可见范围；
-- Query padding 行不得产生候选。
+- Token 必须小于该 Request 的 History；Query 可见范围由上游 Score / Global TopK 负责，P0-B 不重复推导；
+- `-1` padding 行不得产生候选。
 
-### 5.2 过滤规则
+### 5.2 权威 Cold 判定：复用 FinalizeExternalTopK 的分类结果
 
-Global TopK 不是 Cold Candidate。每个 Token 必须经过以下判断：
+源码审计发现，NextGen 的 `FinalizeExternalTopK(query)` 已经调用 `EmitFinalClassification(query)`。后者使用 `ClassifyTopkHalf()`，并综合：
 
-1. 哨兵和 History / Query 可见范围检查；
-2. Owner / Row 所有权检查；
-3. Resident / Hot 命中检查；
-4. Reserved Hot 检查；
-5. Direct Tail 检查；
-6. 已有 Mapping / 已接纳映射检查；
-7. 当前四个 Query 之间的精确去重；
-8. Prefetch Budget 检查。
+- `hotValid` / Owner；
+- `reservedHot`；
+- Direct Tail / `tailBounds`；
+- `mapping` / LRU 物理槽解析；
+- Token 哨兵与 History 边界。
 
-必须复用或抽取现有 \`TagResidentHalf\`、\`DirectTailSlot\`、Owner、Reserved、Tail 的语义。不得只用 \`mapping[token] == UINT32_MAX\` 代表 Cold。
+最终把每个 TopK 位置对应的解析槽位写入 `ctx->locations[query][rank]`。
 
-### 5.3 P0 稳定排序规则
+因此 P0-B 不应再复制一套 Hot / Reserved / Tail / Mapping 判定逻辑。否则两套分类器一旦在 Owner、LRU 或 Tail 边界上发生偏差，就可能把已有命中错误地当成冷候选，或者漏掉真正需要 Prefetch 的 Token。
+
+P0-B 的权威候选条件为：
+
+~~~cpp
+token = global_topk_ids[query][rank];
+slot  = ctx->locations[query][rank];
+
+candidate = (token != UINT32_MAX) &&
+            (token < history) &&
+            (slot == UINT32_MAX);
+~~~
+
+这里 `slot == UINT32_MAX` 表示该有效 TopK Token 在 Finalize 分类阶段没有解析到已有可用槽位；它是 Prefetch miss 候选，而不是单凭 `mapping[token] == UINT32_MAX` 得出的结论。Candidate Kernel 还会检查 `pipeline_ab::Args::queryErrors[query*32]`；如果 Finalize 因输入、事件或分类错误提前退出，则整个 Request 的候选计数置零，避免读取未写出的 `ctx->locations`。
+
+Prefetch Candidate Kernel 必须在 Finalize Kernel 之后、Resolver / Update 之前运行，并且只读 `ctx->locations`。P0-B 不修改 `locations`、Mapping、Journal、Row、hotValid 或 reservedHot。
+
+这使 P0-B 与生产 Finalize 的分类语义保持单一事实来源。
+### 5.3 P0 稳定排序与去重规则
 
 为了使结果可复现，P0 暂定稳定扫描顺序：
 
@@ -330,9 +310,11 @@ Global TopK 不是 Cold Candidate。每个 Token 必须经过以下判断：
 q = 0 -> 3
   rank = 0 -> 2047
     filter
-    deduplicate (first occurrence wins)
-    append until per-request budget is reached
+    deduplicate against the request Bitmap (first Query occurrence wins)
+    append in rank order until per-request budget is reached
 ~~~
+
+注意：该策略是确定性的 Query 优先级，不是公平分配。若 Q0 单独产生的唯一 Cold Miss 已达到 `prefetch_limit`，Q1–Q3 将不再扫描，预算可能被 Q0 独占。P0-B 先固定这一语义以验证正确性；P0-C 前必须用 Q0 饱和、四 Query 均匀 Miss、长短 Query 混合三类数据评估。如果 Q0 优先导致明显的 Prefetch 覆盖率损失，再单独设计 rank-interleaved / fair-share 策略，不在当前正确性阶段隐式改变顺序。
 
 每 Request 最多输出 2048 个 Candidate；实际数量为：
 
@@ -341,7 +323,7 @@ N_{\text{candidate}}
 \leq \min(\text{prefetch\_limit}, 2048)
 \]
 
-如果后续证明旧服务有必须保留的跨 Query 优先级，则通过单独的语义对照测试调整，不允许由并行 atomic_add 的执行先后偶然决定最终顺序。
+四个 Query 按序处理；每个 Query 内 TopK 位置由稳定前缀压缩输出。NextGen Global TopK 对每个 Query 合并互不重叠的连续 Task 分片，每个分片 TopK 位置唯一，因此单行 TopK ID 唯一；跨 Query 重复由 GM Bitmap 精确去重。P0-B 必须加入重复 ID 的跨 Query 测试；如果上游 TopK 不能保证单行唯一，则先补充稳定的单行去重算法，不得依赖 atomic_add 的执行先后决定保留哪一个 rank。
 
 ## 6. Service Owner 与 SQ / CQ 所有权
 
@@ -501,11 +483,13 @@ OFF 不应清除上一轮已经成功、仍然有效的缓存映射；但必须�
 
 ### P0-B：独立 Kernel 与候选正确性
 
-- 新增 AIV-only Prefetch Kernel；
-- 实现唯一 Block Owner；
-- 实现 Global TopK 哨兵、可见范围、Hot/Cold、Reserved、Tail、Mapping、Dedup 过滤；
-- 输出 Candidate IDs 和每 Request 计数；
-- 不提交 WQE。
+- 新增 AIV-only Prefetch Candidate Kernel，排在 FinalizeExternalTopK 之后、Resolver 之前；先校验本 Request 对应的 4 个 Global StageStatus lane，再校验本 Request 四个 Query 的 Finalize epoch；
+- 每个 Request 一个唯一 Block Owner；
+- 读取原始 Global TopK IDs 与 Finalize 已写出的 `ctx->locations`；
+- 使用 `token != UINT32_MAX && token < history && location == UINT32_MAX` 判定候选；
+- 四个 Query 按序去重，稳定压缩输出 Candidate IDs 和每 Request 计数；
+- 不重算 Hot / Reserved / Tail / Mapping 分类，不修改 Context；
+- 不提交 WQE；P0-B 只验证 Candidate 结果，不宣称传输已完成。
 
 ### P0-C：WQE / SQ 提交
 
@@ -513,13 +497,15 @@ OFF 不应清除上一轮已经成功、仍然有效的缓存映射；但必须�
 - 分离 WQE / Remote Low / Remote High / Slot UB 区域；
 - 先证明 SQ Credit；
 - 写 SQ 后统一提交 Doorbell；
-- 成功后才发布 provisional Mapping / Journal / Row.pending。
+- 成功后才发布 provisional Mapping / Journal / Row.pending，并把 `ctx->locations` 对应 miss 位置更新为物理目标 Slot；
+- Resolver Producer 因 `locations` 已有目标 Slot 而不重复分配 / Fetch；最终 Fetch 必须继续等待 `flags[7]`。
 
 ### P0-D：CQ / Mapping 回滚 / 跨轮
 
-- 复用既有 CompletePrefetch CQ Consumer；
+- 复用既有 CompletePrefetch CQ Consumer 和 `flags[7]` 最终 Fetch 门控；
 - CQ success 才发布 hotValid；
-- CQ error 触发 Mapping / Journal rollback；
+- CQ error 阻止 phase=1 最终 Fetch，并触发 Mapping / Journal / locations 回滚或退休；
+- 逐项确认 Producer / Consumer 的提前工作只准备 Index / 描述符，不提前读取未完成 KV；
 - 完成 ON/OFF/ON、Graph Replay、失败后下一轮恢复测试。
 
 ### P0-E：完整 Forward 验收
@@ -610,13 +596,16 @@ OFF 不应清除上一轮已经成功、仍然有效的缓存映射；但必须�
 | 项目 | 状态 |
 |---|---|
 | 基线调用链与 ABI 核对 | 已完成源码核对 |
-| 独立 Prefetch Args 设计 | 已提出，待代码 static_assert |
-| GM Workspace 分区与容量 | 已提出，待 Host 单测 |
+| 独立 Prefetch Args ABI | 已实现；128 B / 64 B 对齐，包含 workspace / Global StageStatus 分配大小 |
+| GM Workspace 分区与容量 | Host 计算器和布局测试已实现；旧 ABI 版本布局测试曾通过，当前 ABI 变更后需重跑 |
+| Candidate 过滤语义 | 已实现 Candidate Kernel 与 Host Oracle；尚未完成 CCE 编译和设备逐项对照 |
+| Finalize 绑定身份 | Prefetch 专用 Finalize 入口校验真实 bindings 指针；旧单参数 Finalize 入口保留 |
+| Invocation epoch 门控 | 已实现每 Request 4 个 Global StageStatus lane + 4 个 Finalize epoch 检查；Host Oracle 已覆盖，设备验证待做 |
+| Workspace 越界 / 输出可见性 | 已加入真实分配大小检查、Header 校验状态、Candidate IDs / RequestState CleanCacheLines；待设备验证 |
 | 固定 UB bank 设计 | 已提出，待 CANN 编译报告 |
-| Candidate 过滤语义 | 已定义规则，待逐项实现与对照 |
 | SQ Credit | **阻塞，需 KVAF ABI 证据** |
 | Mapping / CQ Error Rollback | **阻塞，需 Resolver 与失败路径验证** |
-| 设备实现 | 未开始 |
+| P0-B 设备实现 | Kernel 源码与独立 Host launch 入口已提交；未编译、未运行 |
 | A5 设备验证 | 未开始 |
 
 本文件是 P0 的设计约束，不代表设备代码已实现或已通过验证。后续每完成一个 P0 子阶段，必须在同一分支提交代码、脚本、日志索引和更新后的阶段报告。

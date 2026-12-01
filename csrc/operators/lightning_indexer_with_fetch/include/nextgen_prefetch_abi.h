@@ -2,8 +2,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#if !defined(__CCE_AICORE__)
 #include <limits>
 #include <type_traits>
+#endif
 
 namespace nextgen {
 
@@ -14,6 +16,8 @@ constexpr uint32_t kPrefetchQueries = 4;
 constexpr uint32_t kPrefetchTopK = 2048;
 constexpr uint32_t kPrefetchMaxCandidates = 2048;
 constexpr uint32_t kPrefetchWqeBankSize = 256;
+constexpr uint32_t kPrefetchQueryErrorStrideWords = 32;
+constexpr uint32_t kPrefetchQueryFinalizeEpochWord = 2;
 
 constexpr uint32_t kPrefetchFlagValidateGlobalStatus = 1U << 0;
 constexpr uint32_t kPrefetchFlagCollectDiagnostics = 1U << 1;
@@ -23,6 +27,14 @@ enum PrefetchPhase : uint32_t {
     kPrefetchPhaseFiltered = 1,
     kPrefetchPhaseSubmitted = 2,
     kPrefetchPhaseFailed = 3,
+};
+
+enum PrefetchDeviceStatus : uint32_t {
+    kPrefetchDeviceStatusUninitialized = 0,
+    kPrefetchDeviceStatusRunning = 1,
+    kPrefetchDeviceStatusSuccess = 2,
+    kPrefetchDeviceStatusFailed = 3,
+    kPrefetchDeviceStatusBadArgs = 4,
 };
 
 enum PrefetchLayoutStatus : int32_t {
@@ -36,10 +48,11 @@ enum PrefetchLayoutStatus : int32_t {
 // Device-visible launch descriptor. All pointers are 64-bit addresses in the
 // device address space. The descriptor is immutable while its stream consumes it.
 struct alignas(64) NextgenPrefetchArgs {
-    uint64_t context;             // rotating::Context*
-    uint64_t global_topk_ids;     // int32[B][4][2048], read-only
-    uint64_t workspace;           // PrefetchWorkspaceHeader + payload
-    uint64_t global_stage_status; // Optional StageLaneStatus[64]
+    uint64_t context;              // rotating::Context*
+    uint64_t global_topk_ids;      // int32[B][4][2048], read-only
+    uint64_t workspace;            // PrefetchWorkspaceHeader + payload
+    uint64_t streaming_workspace;  // pipeline_ab::Args; queryErrors must be valid
+    uint64_t finalize_bindings;    // same device pointer array passed to Finalize
 
     uint32_t magic;
     uint32_t abi_version;
@@ -61,18 +74,24 @@ struct alignas(64) NextgenPrefetchArgs {
     uint32_t flags;               // kPrefetchFlag*
     uint32_t reserved0;
 
-    uint64_t reserved[4];
+    uint64_t workspace_bytes;       // caller-provided allocation size in bytes
+    uint64_t global_stage_status;   // StageLaneStatus[64], same expected epoch
+    uint64_t global_stage_status_bytes; // exactly kStageStatusBytes
 };
+#if !defined(__CCE_AICORE__)
 static_assert(std::is_standard_layout_v<NextgenPrefetchArgs>);
 static_assert(std::is_trivially_copyable_v<NextgenPrefetchArgs>);
+#endif
 static_assert(alignof(NextgenPrefetchArgs) == 64);
 static_assert(sizeof(NextgenPrefetchArgs) == 128);
 static_assert(offsetof(NextgenPrefetchArgs, context) == 0);
-static_assert(offsetof(NextgenPrefetchArgs, magic) == 32);
-static_assert(offsetof(NextgenPrefetchArgs, batch) == 48);
-static_assert(offsetof(NextgenPrefetchArgs, topk_row_stride) == 64);
-static_assert(offsetof(NextgenPrefetchArgs, service_blocks) == 80);
-static_assert(offsetof(NextgenPrefetchArgs, reserved) == 96);
+static_assert(offsetof(NextgenPrefetchArgs, magic) == 40);
+static_assert(offsetof(NextgenPrefetchArgs, batch) == 56);
+static_assert(offsetof(NextgenPrefetchArgs, topk_row_stride) == 72);
+static_assert(offsetof(NextgenPrefetchArgs, service_blocks) == 88);
+static_assert(offsetof(NextgenPrefetchArgs, workspace_bytes) == 104);
+static_assert(offsetof(NextgenPrefetchArgs, global_stage_status) == 112);
+static_assert(offsetof(NextgenPrefetchArgs, global_stage_status_bytes) == 120);
 
 // The header and all payload sections are independently 128-byte aligned.
 // Offsets are relative to the beginning of the Workspace allocation.
@@ -97,10 +116,16 @@ struct alignas(128) PrefetchWorkspaceHeader {
     uint32_t total_bytes;
     uint32_t reserved0;
 
-    uint64_t reserved[8];
+    // Written only by AIV block 0. This fixed header field remains addressable
+    // even when the variable payload layout is invalid.
+    uint32_t validation_status;
+    uint32_t reserved1;
+    uint64_t reserved[7];
 };
+#if !defined(__CCE_AICORE__)
 static_assert(std::is_standard_layout_v<PrefetchWorkspaceHeader>);
 static_assert(std::is_trivially_copyable_v<PrefetchWorkspaceHeader>);
+#endif
 static_assert(alignof(PrefetchWorkspaceHeader) == 128);
 static_assert(sizeof(PrefetchWorkspaceHeader) == 128);
 
@@ -117,22 +142,31 @@ struct alignas(128) PrefetchRequestState {
     uint32_t submitted_batches;
     uint32_t completed_batches;
 
-    uint64_t sq_head_begin;
-    uint64_t sq_head_end;
-    uint64_t cq_consumer_begin;
-    uint64_t cq_consumer_end;
-
-    uint32_t flags;
-    uint32_t owner;
-    uint32_t service_block;
-    uint32_t reserved0;
-    uint32_t reserved[12];
+    // Candidate prefix scan reuses this 64-byte region during P0-B.
+    // P0-C initializes the transport view after candidate generation.
+    union {
+        uint32_t prefix_scratch[16];
+        struct {
+            uint64_t sq_head_begin;
+            uint64_t sq_head_end;
+            uint64_t cq_consumer_begin;
+            uint64_t cq_consumer_end;
+            uint32_t flags;
+            uint32_t owner;
+            uint32_t service_block;
+            uint32_t reserved0;
+        } transport;
+    };
+    uint32_t reserved[8];
 };
+#if !defined(__CCE_AICORE__)
 static_assert(std::is_standard_layout_v<PrefetchRequestState>);
 static_assert(std::is_trivially_copyable_v<PrefetchRequestState>);
+#endif
 static_assert(alignof(PrefetchRequestState) == 128);
 static_assert(sizeof(PrefetchRequestState) == 128);
 
+#if !defined(__CCE_AICORE__)
 // Checked host-side layout calculation. It performs no allocation and does not
 // mutate output on failure. The returned offsets describe:
 //   Header[1], RequestState[B], Bitmap[B][ceil(H/32)], CandidateIds[B][capacity].
@@ -144,7 +178,7 @@ inline int32_t ComputePrefetchWorkspaceLayout(
     if (!output || batch == 0 || batch > 16) {
         return kPrefetchLayoutBadBatch;
     }
-    if (history < 256 || history > 524288 || (history % 256) != 0) {
+    if (history < 32768 || history > 524288 || (history % 256) != 0) {
         return kPrefetchLayoutBadHistory;
     }
     if (candidate_capacity != kPrefetchMaxCandidates) {
@@ -198,5 +232,6 @@ inline int32_t ComputePrefetchWorkspaceLayout(
     *output = layout;
     return kPrefetchLayoutOk;
 }
+#endif  // !defined(__CCE_AICORE__)
 
 }  // namespace nextgen

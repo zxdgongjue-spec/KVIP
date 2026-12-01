@@ -32,6 +32,7 @@ bool CheckLayout(uint32_t batch, uint32_t history, uint32_t expectedBytes) {
         layout.batch != batch || layout.history != history ||
         layout.bitmap_words_per_request != (history + 31U) / 32U ||
         layout.candidate_capacity != nextgen::kPrefetchMaxCandidates ||
+        layout.validation_status != nextgen::kPrefetchDeviceStatusUninitialized ||
         layout.request_state_offset != sizeof(layout) ||
         layout.request_state_stride_bytes != sizeof(nextgen::PrefetchRequestState) ||
         layout.candidate_ids_stride_bytes !=
@@ -78,7 +79,11 @@ bool CheckReject(uint32_t batch, uint32_t history, uint32_t capacity,
 
 int main() {
     static_assert(sizeof(nextgen::NextgenPrefetchArgs) == 128);
+    static_assert(offsetof(nextgen::NextgenPrefetchArgs, workspace_bytes) == 104);
+    static_assert(offsetof(nextgen::NextgenPrefetchArgs, global_stage_status) == 112);
+    static_assert(offsetof(nextgen::NextgenPrefetchArgs, global_stage_status_bytes) == 120);
     static_assert(sizeof(nextgen::PrefetchWorkspaceHeader) == 128);
+    static_assert(offsetof(nextgen::PrefetchWorkspaceHeader, validation_status) == 64);
     static_assert(sizeof(nextgen::PrefetchRequestState) == 128);
 
     if (!CheckLayout(16, 32768, 198784) ||
@@ -91,6 +96,7 @@ int main() {
     if (!CheckReject(0, 32768, 2048, nextgen::kPrefetchLayoutBadBatch) ||
         !CheckReject(17, 32768, 2048, nextgen::kPrefetchLayoutBadBatch) ||
         !CheckReject(16, 0, 2048, nextgen::kPrefetchLayoutBadHistory) ||
+        !CheckReject(16, 16384, 2048, nextgen::kPrefetchLayoutBadHistory) ||
         !CheckReject(16, 33000, 2048, nextgen::kPrefetchLayoutBadHistory) ||
         !CheckReject(16, 524544, 2048, nextgen::kPrefetchLayoutBadHistory) ||
         !CheckReject(16, 32768, 1024, nextgen::kPrefetchLayoutBadCapacity)) {

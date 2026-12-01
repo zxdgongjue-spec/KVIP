@@ -12,6 +12,11 @@ uint32_t kvip_lifetch_streaming_forward(void* bindings, void* update, void* work
 uint32_t kvip_nextgen_score_queue(void* stage_bindings, void* stream);
 uint32_t kvip_nextgen_local_topk(void* stage_bindings, void* stream);
 uint32_t kvip_nextgen_global_topk(void* stage_bindings, void* stream);
+// P0-B validation path: FinalizeExternalTopK -> Candidate Kernel only.
+// It does not submit WQEs or launch the streaming Resolver.
+uint32_t kvip_nextgen_finalize_and_build_prefetch_candidates(
+    void* bindings, void* device_prefetch_args, void* stream,
+    const rotating::RuntimeShape* shape, uint32_t upstream_validated);
 uint32_t kvip_nextgen_finalize_and_resolve(void* bindings, void* update,
     void* workspace, void* stream, const rotating::RuntimeShape* shape,
     uint32_t workers, uint32_t prefetch_limit, uint32_t upstream_validated);

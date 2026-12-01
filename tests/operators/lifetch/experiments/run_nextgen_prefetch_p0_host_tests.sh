@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
+CXX="${CXX:-g++}"
+OUT="${1:-/tmp/nextgen-prefetch-p0-host-tests}"
+
+INCLUDE="$ROOT/csrc/operators/lightning_indexer_with_fetch/include"
+LAYOUT_SOURCE="$ROOT/tests/operators/lifetch/experiments/nextgen_prefetch_workspace_layout_test.cpp"
+CANDIDATE_SOURCE="$ROOT/tests/operators/lifetch/experiments/nextgen_prefetch_candidate_oracle_test.cpp"
+
+LAYOUT_BIN="$OUT/nextgen_prefetch_workspace_layout_test"
+CANDIDATE_BIN="$OUT/nextgen_prefetch_candidate_oracle_test"
+
+test ! -e "$OUT"
+mkdir -p "$OUT"
+
+"$CXX" -std=c++17 -O2 -Wall -Wextra -Werror \
+    -I"$INCLUDE" "$LAYOUT_SOURCE" -o "$LAYOUT_BIN"
+
+"$CXX" -std=c++17 -O2 -Wall -Wextra -Werror \
+    -I"$INCLUDE" "$CANDIDATE_SOURCE" -o "$CANDIDATE_BIN"
+
+"$LAYOUT_BIN" | tee "$OUT/layout.stdout.log"
+"$CANDIDATE_BIN" | tee "$OUT/candidate.stdout.log"
+
+grep -Fx "NEXTGEN_PREFETCH_WORKSPACE_LAYOUT_PASS" "$OUT/layout.stdout.log"
+grep -Fx "NEXTGEN_PREFETCH_CANDIDATE_ORACLE_PASS" "$OUT/candidate.stdout.log"
+grep -Fx "EPOCH_GATE_ORACLE_PASS" "$OUT/candidate.stdout.log"
+
+sha256sum \
+    "$INCLUDE/nextgen_prefetch_abi.h" \
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h" \
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_finalize.cpp" \
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp" \
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp" \
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/CMakeLists.txt" \
+    "$LAYOUT_SOURCE" \
+    "$CANDIDATE_SOURCE" \
+    "$SCRIPT_DIR/run_nextgen_prefetch_p0_host_tests.sh" \
+    "$LAYOUT_BIN" \
+    "$CANDIDATE_BIN" \
+    "$OUT/layout.stdout.log" \
+    "$OUT/candidate.stdout.log" \
+    > "$OUT/evidence-sha256.txt"
+
+sha256sum -c "$OUT/evidence-sha256.txt"
+echo "NEXTGEN_PREFETCH_P0_HOST_TESTS_PASS"

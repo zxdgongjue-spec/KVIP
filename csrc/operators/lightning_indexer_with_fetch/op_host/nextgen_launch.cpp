@@ -10,7 +10,12 @@
 extern "C" uint32_t aclrtlaunch_v9_b16_score_clip_kernel(uint32_t,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_b16_local_topk_kernel(uint32_t,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_b16_global_topk_kernel(uint32_t,void*,void*);
-extern "C" uint32_t aclrtlaunch_v9_nextgen_finalize_kernel(uint32_t,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_nextgen_finalize_kernel(
+    uint32_t, void*, void*);
+extern "C" uint32_t aclrtlaunch_v9_nextgen_finalize_prefetch_kernel(
+    uint32_t, void*, void*, void*);
+extern "C" uint32_t aclrtlaunch_v9_nextgen_prefetch_candidate_kernel(
+    uint32_t, void*, void*, void*);
 extern "C" uint32_t aclrtlaunch_v9_streaming_resolve_update(uint32_t,void*,void*);
 
 // V4-C2.2 Host/DevicePlan bridge. The output host image may be ordinary or
@@ -70,6 +75,30 @@ extern "C" uint32_t kvip_nextgen_global_topk(void* stage_bindings,void* stream) 
 // V4-B1 consumes Global TopK already written to bindings[9]. Score/Local/Global
 // are launched by the staged caller before this function on the same stream.
 // This entry never launches legacy LI or waits on native Rotation event 8.
+// P0-B validation entry: run the existing Finalize classifier, then build
+// stable Cold Candidate IDs. It deliberately does not launch WQE submission,
+// Resolver, or CQ work; callers can copy back the Workspace for oracle checks.
+extern "C" uint32_t kvip_nextgen_finalize_and_build_prefetch_candidates(
+    void* bindings, void* device_prefetch_args, void* stream,
+    const rotating::RuntimeShape* shape, uint32_t upstream_validated) {
+    if (!bindings || !device_prefetch_args || !stream || !shape ||
+        upstream_validated != 1) return 100000;
+
+    auto prepared = *shape;
+    if (rotating::PrepareNextgenShape(&prepared) != 0 ||
+        std::memcmp(&prepared, shape, sizeof(prepared)) != 0) {
+        return 100000;
+    }
+
+    uint32_t result = aclrtlaunch_v9_nextgen_finalize_prefetch_kernel(
+        shape->liCores, stream, bindings, device_prefetch_args);
+    if (!result) {
+        result = aclrtlaunch_v9_nextgen_prefetch_candidate_kernel(
+            shape->batch, stream, device_prefetch_args, bindings);
+    }
+    return result;
+}
+
 extern "C" uint32_t kvip_nextgen_finalize_and_resolve(
     void* bindings, void* update, void* workspace, void* stream,
     const rotating::RuntimeShape* shape, uint32_t workers,

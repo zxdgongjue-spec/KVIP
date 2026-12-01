@@ -129,6 +129,23 @@ if(KVIP_ENABLE_NEXTGEN_DYNAMIC)
     -DV9_BATCH_POST=2 -DSIM_Q=4 -DSIM_CAPTURE_HITS=1 -DV9_SIMULATION=0
     -DROTATION_PUBLISH_TILES=1)
 
+  # P0-B: independent candidate collection after FinalizeExternalTopK.
+  # This kernel only reads the raw Global TopK and finalized ctx->locations;
+  # it does not submit WQEs or modify the production mapping.
+  ascendc_library(nextgen_prefetch_candidate_kernel STATIC
+    op_kernel/nextgen_prefetch_candidate.cpp)
+  ascendc_include_directories(nextgen_prefetch_candidate_kernel PRIVATE
+    ${_base}/include ${_base}/op_kernel ${_base}/op_kernel/indexer
+    ${KVAF_INCLUDE} ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/asc/include)
+  ascendc_compile_options(nextgen_prefetch_candidate_kernel PRIVATE
+    -DKVIP_STREAMING_LI=1 -DKVIP_OUTPUT_WORKER=1 -DKVIP_FUSE_QUERY_WORK=1
+    -DKVIP_URMA_WINDOW_LI=1 -DV9_UBMEM=0 -DKVIP_ENABLE_NEXTGEN_DYNAMIC=1
+    -O2 -g --cce-auto-sync=off
+    -mllvm -user-reserved-ub-size=223232 -DV9_USER_UB_BYTES=223232
+    -DV9_PARTIAL_SCAN_SIMD=1 -DV9_PROBE_EPOCH=0 -DV9_INTERMEDIATE_PROFILING=0
+    -DV9_BATCH_POST=2 -DSIM_Q=4 -DSIM_CAPTURE_HITS=1 -DV9_SIMULATION=0
+    -DROTATION_PUBLISH_TILES=1)
+
   # Host-only planner and checked DevicePlan packer use normal C++ compilation.
   add_library(nextgen_host_planner OBJECT
     op_host/nextgen/mtp_planner.cpp op_host/nextgen/device_plan.cpp)
@@ -147,5 +164,6 @@ if(KVIP_ENABLE_NEXTGEN_DYNAMIC)
     nextgen_score_kernel
     nextgen_local_topk_kernel
     nextgen_global_topk_kernel
-    nextgen_finalize_kernel)
+    nextgen_finalize_kernel
+    nextgen_prefetch_candidate_kernel)
 endif()
