@@ -161,7 +161,7 @@ EVIDENCE_FILES=(
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h"
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/streaming.cpp"
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp"
-    "$ROOT/csrc/operators/lightning_indexer_with_fetch/python/kvip/operators/lifetch/workspace.py"
+    "$ROOT/python/kvip/operators/lifetch/workspace.py"
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp"
     "$LIB"
     "$OUT/build.runner.log"
