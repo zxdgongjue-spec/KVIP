@@ -150,6 +150,7 @@ extern "C" uint32_t kvip_nextgen_stage_global_stage_status(
 extern "C" uint32_t kvip_nextgen_score_binding_count() { return 16; }
 extern "C" uint32_t kvip_nextgen_local_binding_count() { return 9; }
 extern "C" uint32_t kvip_nextgen_global_binding_count() { return 10; }
+extern "C" uint32_t kvip_nextgen_finalize_binding_count() { return 16; }
 
 extern "C" int32_t kvip_nextgen_pack_device_plan(
     const uint32_t* key_lengths,const uint32_t* visible,uint32_t h_cap,
