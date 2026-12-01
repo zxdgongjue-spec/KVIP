@@ -68,6 +68,8 @@ echo "===== 2. PYTHON SYNTAX CHECK ====="
 PYTHONPYCACHEPREFIX="$OUT/pycache" "$PYTHON" -m py_compile \
     "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py"
 
+: > "$OUT/npu-smi.before.txt"
+: > "$OUT/npu-smi.after.txt"
 if command -v npu-smi >/dev/null 2>&1; then
     npu-smi info > "$OUT/npu-smi.before.txt" 2>&1 || true
 fi
