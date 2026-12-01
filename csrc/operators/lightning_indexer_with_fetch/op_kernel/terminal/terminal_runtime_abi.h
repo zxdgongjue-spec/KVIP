@@ -26,17 +26,15 @@ static_assert(sizeof(TerminalRowSchedule)==4*128, "terminal schedule binding");
 
 // Keep the production Args and Context ABIs intact. This allocation belongs to
 // a single forward binding, survives graph replay and is never host-refreshed
-// inside the measured call. The experiment setting is immutable across replays.
+// inside the measured call. Only pointers/immutable version live here.
 struct alignas(128) Binding {
     uint64_t pipeline, queueArgs, templates, flags, times, logical;
     uint32_t version, options;
-    uint64_t reserved[8];
-    uint64_t experimentalFinalReadsPerAiv;
+    uint64_t reserved[9];
 };
 static_assert(sizeof(Binding)==128,"terminal runtime ABI size");
 static_assert(offsetof(Binding,version)==48,"terminal runtime version offset");
 static_assert(offsetof(Binding,reserved)==56,"terminal runtime reserved offset");
-static_assert(offsetof(Binding,experimentalFinalReadsPerAiv)==120,"terminal experiment offset");
 
 #if defined(__CCE_AICORE__)
 #define TERMINAL_OFFSET_DEVICE __aicore__

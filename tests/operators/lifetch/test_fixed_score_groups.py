@@ -20,11 +20,11 @@ def test_fixed_score_geometry_and_binding(tmp_path):
     source = tmp_path / "policy.cpp"
     source.write_text(
         """
-#include "score_reassign.h"
+#include "fixed_score_groups.h"
 #include <cassert>
 #include <initializer_list>
-extern "C" uint32_t kvip_fixed_q4_reassign_cold_groups(const rotating::RuntimeShape* s) {
-    return fixed_score_reassign::ColdGroups(*s);
+extern "C" uint32_t kvip_fixed_q4_score_groups(const rotating::RuntimeShape* s) {
+    return fixed_score::LaunchGroups(*s);
 }
 extern "C" void prove_tiles() {
     for (uint32_t batch : {1u, 2u, 4u, 8u}) {
@@ -46,7 +46,7 @@ extern "C" void prove_tiles() {
     )
     lib = tmp_path / "policy.so"
     subprocess.run([compiler, "-std=c++17", "-shared", "-fPIC", "-I", str(operator / "include"),
-                    "-I", str(operator / "op_kernel/indexer"), str(source), "-o", str(lib)], check=True)
+                    str(source), "-o", str(lib)], check=True)
     library = ctypes.CDLL(str(lib))
     library.prove_tiles()
 
@@ -64,7 +64,7 @@ extern "C" void prove_tiles() {
         int32=None, int64=None, uint8=None,
     )
     shapes = [
-        (1, 131072, 16), (2, 131072, 32), (4, 131072, 32), (8, 131072, 32),
+        (1, 131328, 8), (2, 131072, 16), (4, 131328, 32), (8, 131328, 32),
         (16, 131328, 0), (20, 131328, 0), (24, 131328, 0), (28, 131328, 0),
         (32, 131328, 0), (4, 524544, 0),
     ]
@@ -72,8 +72,7 @@ extern "C" void prove_tiles() {
         shape = RuntimeShape()
         for key, value in dict(batch=batch, history=history, resident=16384, aicCount=32,
                                indexHeads=32, splitQ=1, rounds=min(4, batch*2),
-                               liCores=batch*2, finalWorkers=4, tokenBytes=656,
-                               serviceAics=(batch+1)//2, serviceLanes=2*((batch+1)//2)).items():
+                               liCores=batch*2, finalWorkers=4, tokenBytes=656).items():
             setattr(shape, key, value)
         lease = object.__new__(TerminalLeaseBinding)
         lease.rotating = SimpleNamespace(runtime_shape=shape, torch=torch, device=None, library=library)
@@ -83,10 +82,37 @@ extern "C" void prove_tiles() {
         if expected:
             assert lease.fixed_score_ready.dims == (2 * expected, 32)
             assert fields[11] == lease.fixed_score_ready.data_ptr()
-            assert fields[13] == lease.window_q1_scratch.data_ptr()
         else:
             assert lease.fixed_score_ready is None
-            assert fields[11] == fields[13] == 0
+            assert fields[11] == 0
+
+
+def test_public_forward_uses_extended_entry_only_with_ready_state(monkeypatch):
+    from kvip.operators.lifetch import forward
+
+    class Lease:
+        def __init__(self, rotating):
+            self.fixed_score_ready = rotating.ready
+
+        def attach_workspace(self, owner):
+            pass
+
+    def legacy(*args):
+        pass
+
+    def sharded(*args):
+        pass
+
+    monkeypatch.setattr(forward, "TerminalLeaseBinding", Lease)
+    monkeypatch.setattr(forward.StreamingLIFetchForward, "__init__", lambda *args, **kwargs: None)
+    monkeypatch.setattr(forward.LIFetchForward, "set_options", lambda self: None)
+    for ready in (None, object()):
+        library = SimpleNamespace(kvip_parallel_tail_supported=lambda shape: 1, kvip_parallel_tail_forward=legacy)
+        if ready is not None:
+            library.kvip_fixed_q4_small_forward = sharded
+        rotating = SimpleNamespace(library=library, shape_pointer=None, torch=None, prefetch_limit=256, ready=ready)
+        op = forward.LIFetchForward(rotating, None)
+        assert op.terminal_function is (sharded if ready is not None else legacy)
 
 
 def test_disjoint_windows_return_key_bank_and_keep_query(tmp_path):

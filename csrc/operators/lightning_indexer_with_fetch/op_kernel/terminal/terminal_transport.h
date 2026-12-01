@@ -9,13 +9,35 @@ __aicore__ inline void CompleteTerminalPrefetch(__gm__ Context* ctx,uint32_t row
     CompletePrefetch(ctx,row,false);
 }
 
+struct TerminalBatches {
+    uint32_t ends[4];  // Exclusive positions in this Q's prepared SQ descriptors.
+    uint32_t count;
+};
+
+__aicore__ inline TerminalBatches PlanTerminalBatches(uint32_t own, uint32_t slots, uint32_t priorSlots) {
+    constexpr uint32_t kPacingThreshold = 256;
+    TerminalBatches plan{};
+    if (own > 1 && slots >= priorSlots && slots - priorSlots >= kPacingThreshold) {
+        // Start a long row with 1/16 of each Q's work, then release the rest in thirds.
+        for (uint32_t numerator = 1; numerator < 16; numerator += 5) {
+            const uint32_t end = (own * numerator + 15) / 16;
+            if (end < own && (plan.count == 0 || end > plan.ends[plan.count - 1])) {
+                plan.ends[plan.count++] = end;
+            }
+        }
+    }
+    plan.ends[plan.count++] = own;
+    return plan;
+}
+
 // WriteReservedWqes already requested completion on the final descriptor. Mark
 // the other batch boundaries after its SQ writes and before the first doorbell.
 __simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void MarkTerminalPrefixes(
     __gm__ uint32_t* sq, uint32_t depth, uint64_t head, uint32_t first, uint32_t second,
-    uint32_t third, uint32_t cuts, uint32_t stride) {
-    for (uint32_t cut = threadIdx.x; cut < cuts; cut += 32) {
-        const uint32_t end = stride ? (cut + 1) * stride : (cut == 0 ? first : (cut == 1 ? second : third));
+    uint32_t third, uint32_t cuts) {
+    const uint32_t lane = threadIdx.x;
+    if (lane < cuts) {
+        const uint32_t end = lane == 0 ? first : (lane == 1 ? second : third);
         const uint64_t producer = head + end - 1;
         const uint32_t slot = uint32_t(producer) & (depth - 1);
         const uint32_t owner = (producer & depth) == 0;
@@ -47,15 +69,14 @@ __aicore__ inline void CommitTerminalPost(
 
 __aicore__ inline uint64_t CompleteTerminalPost(
     const __gm__ KvafExecuteBatchGetKernelArgs* args, __gm__ FinalPost* post,
-    const TerminalBatches& batches, uint64_t head, uint64_t* lastDoorbell) {
+    const TerminalBatches& batches, uint64_t head) {
     auto entity = reinterpret_cast<const __gm__ KvafBatchGetDirectUrmaEntity*>(args->channel_entity);
     auto queue = reinterpret_cast<__gm__ KvafBatchGetQueueState*>(args->queue_state);
     auto result = DrainQueue(entity, queue, post->pending);
     uint32_t completed = result.completed;
     for (uint32_t batch = 1; batch < batches.count && !result.error; ++batch) {
-        const uint32_t end = batches.End(batch);
+        const uint32_t end = batches.ends[batch];
         PublishTerminalPrefix(args, entity, head + end);
-        if (lastDoorbell) *lastDoorbell = GetSystemCycle();
         post->count = end;
         result = DrainQueue(entity, queue, 1);
         completed += result.completed;

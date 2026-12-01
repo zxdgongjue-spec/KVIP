@@ -90,6 +90,7 @@ public:
     bool sequenceSplit_ = false;
 #if KVIP_FIXED_SCORE_SHARDS
     __gm__ uint32_t* fixedReady_ = nullptr;
+    __gm__ uint32_t* fixedColdReceipts_ = nullptr;
 #endif
     bool sequenceTopKOnly_ = false;
 #if !V9_UBMEM
@@ -919,6 +920,13 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
                     SetFlag<HardEvent::MTE3_S>(EVENT_ID5);
                     WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
                     uint32_t lane = tmpBlockIdx % 2;
+                    if constexpr (Reassign) {
+                        if (fixedColdReceipts_ && lane == 0 && slice.begin < slice.end) {
+                            auto line = fixedColdReceipts_ + aiCoreIdx * 32;
+                            line[epoch] = 1;
+                            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+                        }
+                    }
                     const bool leads = part == firstPart;
                     if (leads) {
                         if (firstPart != previousPart) {

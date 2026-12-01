@@ -21,11 +21,9 @@ if (( $# )); then
   exit 2
 fi
 
-export KVIP_LIFETCH_EXPERIMENT_FINAL_INFLIGHT="${KVIP_LIFETCH_EXPERIMENT_FINAL_INFLIGHT:-0}"
 if "$dry_run"; then
   for batch in "${batches[@]}"; do
-    printf 'BS%s Q4 H131072 R16384 miss=10 seed=43 windows=4 prefetch=1024 rank=1024 final_inflight=%s\n' \
-      "$batch" "$KVIP_LIFETCH_EXPERIMENT_FINAL_INFLIGHT"
+    printf 'BS%s Q4 H131072 R16384 miss=10 seed=43 windows=4 prefetch=1024 rank=1024\n' "$batch"
     printf '  LIFETCH_BS%s_SERIAL_REPLAY\n  LIFETCH_BS%s_FUSED_REPLAY\n' "$batch" "$batch"
   done
   exit 0
@@ -60,7 +58,7 @@ fi
 
 cd "$repo"
 mkdir -p "$results"
-out=$(mktemp -d "$(cd "$results" && pwd -P)/mr50-msprof-device${device}.XXXXXX")
+out=$(mktemp -d "$(cd "$results" && pwd -P)/mr49-msprof-device${device}.XXXXXX")
 git rev-parse HEAD >"$out/revision.txt"
 printf 'TRACE_ROOT=%s\n' "$out"
 
@@ -69,7 +67,6 @@ for batch in "${batches[@]}"; do
   mkdir "$case_dir"
   "$python" -B - "$case_dir" "$batch" "$device" "$kvaf" "$KVAF_SERVER" <<'PY'
 import json
-import os
 from pathlib import Path
 import sys
 
@@ -84,7 +81,7 @@ config = configuration([
     '--intermediate-fetches', '4', '--prefetch-tokens', '1024', '--prefetch-rank-start', '1024',
     '--warmup', '0', '--iterations', '1',
 ])
-job = vars(config) | dict(external_msprof=True, final_inflight=os.environ['KVIP_LIFETCH_EXPERIMENT_FINAL_INFLIGHT'])
+job = vars(config) | dict(external_msprof=True)
 (Path(directory) / 'config.json').write_text(json.dumps(job, default=str, indent=2) + '\n')
 PY
   printf 'PROFILE BS%s serial and fused\n' "$batch"

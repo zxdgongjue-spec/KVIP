@@ -76,7 +76,7 @@ lidu_dir=${KVIP_LIDU_ROOT:-csrc/operators/lidu}
 export PYTHONPATH="$lidu_dir/torch_extension${PYTHONPATH:+:$PYTHONPATH}"
 export ASCEND_CUSTOM_OPP_PATH="$lidu_dir/_custom_opp/vendors/customize${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
 
-python tests/operators/lifetch/test_lifetch.py bench \
+KVIP_LIFETCH_WINDOW_Q=1 python tests/operators/lifetch/test_lifetch.py bench \
   --transport urma --device "${KVIP_A5_DEVICE:-0}" \
   --kvaf-root "${KVIP_KVAF_ROOT:-third_party/KVAF}" --kvaf-server "$KVAF_SERVER" \
   --batches 1,2,4,8,16,20,24,28,32 --queries 4 \
@@ -86,31 +86,10 @@ python tests/operators/lifetch/test_lifetch.py bench \
 ```
 
 `KVIP_A5_DEVICE` 为容器内可见的设备编号，`KVAF_SERVER` 为已运行服务的地址。
-符合固定形状条件的 BS1／2／4／8 自动使用末窗并行排名和冷区打分重分配。
+`KVIP_LIFETCH_WINDOW_Q=1` 选择支持形状的 BS1／2／4／8 默认 Q1＋Cold 路径。
+改为 `=0` 可测同版原生窗口。BS16 和宽批在两种开关设置下均使用原生窗口。
 
 ## diagnose：算法与时间拆解
-
-### 宽批最终补取在途实验
-
-在 A5 容器中复用上述 KVAF 服务、LIDU 扩展和自定义 OPP 环境。使用有 32 个有效 AIC 的同一张卡，A/B 使用同一构建和同一批输入。
-
-```bash
-for budget in 0 512 640 768 832; do
-  KVIP_LIFETCH_EXPERIMENT_FINAL_INFLIGHT="$budget" \
-    python tests/operators/lifetch/test_lifetch.py diagnose \
-      --transport urma --device "${KVIP_A5_DEVICE:-0}" \
-      --kvaf-root "${KVIP_KVAF_ROOT:-third_party/KVAF}" --kvaf-server "$KVAF_SERVER" \
-      --batches 24,32 --queries 4 --history 131072 --resident 16384 \
-      --index-heads 32 --miss-percent 10 --seed 43 \
-      --intermediate-fetches 4 --prefetch-tokens 1024 --prefetch-rank-start 1024 \
-      --level 2 --warmup 4 --iterations 10 --timeout-seconds 3600 \
-      --output "tests/results/lifetch/final-inflight-${budget}"
-done
-```
-
-预算为 0 时沿用现有的按请求分批策略。其余档位改为每 Q 固定长度分段，将 Final READ 预算平分给 64 个常驻 Terminal AIV。640 档每个 AIV 每段最多提交 10 个 READ，收到本段的成功 CQE 后再下发下一段。该上限只覆盖一次成功执行的最终补取。窗口预取按原有方式执行，预取可能与补取共用传输资源。
-
-用无打点 Graph 的 KV ready 比较端到端，对照额外诊断回放的 `index_update_and_join`、`final_CQ_join` 和 `prefetch_CQ_join`。每 Q 的补取诊断包含 `entries`、`final_reads_per_aiv`、`doorbells` 和 `last_doorbell_cycles`。确认报告的每 AIV 额度为所选预算除以 64。至少一个 Q 的 `entries` 超过额度且 `doorbells` 等于分段数，才证明该用例触发了限流。若 10% 用例未触发，保留预取配置并提高 miss 率复测。完成一轮后可反序复跑以检查漂移。
 
 ```bash
 python tests/operators/lifetch/test_lifetch.py diagnose \
@@ -132,17 +111,16 @@ URMA 合成负载支持 Fetch-only；UBmem 和真实回放仍使用完整图诊�
 
 ### A5 宽批串行和融合 msprof 轨迹
 
-在共享仓库的 MR50 checkout 内，沿用上述 CANN、KVAF 和 LIDU 环境。
+在共享仓库的 MR49 checkout 内，沿用上述 CANN、KVAF 和 LIDU 环境。
 默认采集 BS20 和 BS32，固定 Q4、128K、resident 16K、miss 10%、seed 43、W4 和预取预算 1024。
 每档在同一份合成输入上各执行一次已校验的串行与融合图回放。
 
 ```bash
-bash tests/operators/lifetch/run_mr50_msprof_a5.sh --dry-run
-bash tests/operators/lifetch/run_mr50_msprof_a5.sh
+bash tests/operators/lifetch/run_mr49_msprof_a5.sh --dry-run
+bash tests/operators/lifetch/run_mr49_msprof_a5.sh
 ```
 
-可用 `--batch 20` 或 `--batch 32` 单独采集。默认使用现有最终补取策略，设置
-`KVIP_LIFETCH_EXPERIMENT_FINAL_INFLIGHT=640` 可采实验路线，是否实际分段取决于各 Q 的补取请求数。
+可用 `--batch 20` 或 `--batch 32` 单独采集。宽批融合臂走 MR49 原生路径。
 打开对应 BS 目录中 `timelines.txt` 列出的 `msprof_*.json`，搜索 `LIFETCH_BS*_SERIAL_REPLAY`
 和 `LIFETCH_BS*_FUSED_REPLAY`。原始轨迹保留 DDR Put 等准备阶段，业务回放由这两个 MSTX 区间标识。
 采集包含 task-block 与 PipeUtilization 数据。正确性回执在 `miss10/case-b*/report.json`。
