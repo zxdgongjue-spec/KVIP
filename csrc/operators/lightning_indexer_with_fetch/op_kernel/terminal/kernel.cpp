@@ -254,13 +254,23 @@ extern "C" __global__ __aicore__ void v9_parallel_terminal(GM_ADDR binding){
   }
   SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
   indexError=parallelLocal.GetValue(0);
+  // The parallel planner bails before it touches anything global (UB ctl only):
+  // 1 = too many changes, 2 = admitted != freed, 4 = plan exceeds UB. Bailing is
+  // not a failure of the row - it only means the swap below has to run serially.
+  // Telling UpdateIndex `applied` while the plan never ran skipped the swap but
+  // still retired the row, so the index table and the hot-valid table drifted
+  // from that round on. Keep the reason for the dump, then fall back.
+  bool indexApplied=(indexError==0);
+  uint32_t indexBail=indexApplied?0U:indexError;
   // Retirement is shared with the normal path; skip the already applied swap.
   Simt::VF_CALL<UpdateIndex>(Simt::Dim3{512,1,1},src,dst,n,s.resident,s.history,
    reinterpret_cast<__gm__ uint64_t*>(a->keys),reinterpret_cast<__gm__ uint32_t*>(a->scales),
    reinterpret_cast<__gm__ uint64_t*>(a->addresses),reinterpret_cast<__gm__ uint64_t*>(a->logical),
    work,ctx,total,q,first,reinterpret_cast<__gm__ uint32_t*>(rotating::TopKHeader(ctx))+query*32,
-   reinterpret_cast<__gm__ uint32_t*>(ctx->progress)+query*32,priorJournalCount,b,flags+(12+q)*32,true);
+   reinterpret_cast<__gm__ uint32_t*>(ctx->progress)+query*32,priorJournalCount,b,flags+(12+q)*32,indexApplied);
   SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
+  if(!indexApplied)indexError=work[TAIL_CONTROL];
+  if(profile && indexBail)ts[18]=indexBail;
  }
  ownError|=(indexError<<4);
  if(profile)ts[16]=GetSystemCycle();
