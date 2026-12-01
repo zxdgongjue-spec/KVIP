@@ -5,6 +5,7 @@ import ctypes as ct
 import hashlib
 import json
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 B, Q = 16, 4
@@ -40,12 +41,23 @@ def main():
     assert scalar("kvip_nextgen_local_binding_count") == 9
     assert scalar("kvip_nextgen_global_binding_count") == 10
 
+    planner_workspace_bytes = scalar("kvip_nextgen_planner_workspace_bytes")
+    pack_workspace_bytes = scalar("kvip_nextgen_pack_workspace_bytes")
+    host_workspace_bytes = scalar("kvip_nextgen_host_workspace_bytes")
+    assert planner_workspace_bytes >= 100 * 1024, planner_workspace_bytes
+    assert pack_workspace_bytes >= 13 * 1024, pack_workspace_bytes
+    assert host_workspace_bytes == planner_workspace_bytes + pack_workspace_bytes
+
     # Four physical K tiers, with four consecutive causal visible ends per row.
     tiers = (524288, 262144, 131072, 65536)
-    key_lengths = [tiers[b % len(tiers)] for b in range(B)]
-    visible = []
-    for k in key_lengths:
-        visible.extend((k - 3, k - 2, k - 1, k))
+    def fixture(seed):
+        key_lengths = [tiers[(b + seed) % len(tiers)] for b in range(B)]
+        visible = []
+        for k in key_lengths:
+            visible.extend((k - 3, k - 2, k - 1, k))
+        return key_lengths, visible
+
+    key_lengths, visible = fixture(0)
     assert len(visible) == B * Q
 
     U32P = ct.POINTER(ct.c_uint32)
@@ -53,6 +65,26 @@ def main():
     pack.argtypes = [U32P, U32P, ct.c_uint32, ct.c_uint32,
                      ct.c_void_p, ct.c_uint32, ct.POINTER(ct.c_uint32)]
     pack.restype = ct.c_int32
+
+    # Exercise same-thread reuse and concurrent per-thread isolation using
+    # different geometries. Compare the complete fixed-size DevicePlan image.
+    def pack_fixture(seed):
+        ks, vis = fixture(seed)
+        ks_c = (ct.c_uint32 * B)(*ks)
+        vis_c = (ct.c_uint32 * (B * Q))(*vis)
+        host_buf = ct.create_string_buffer(DEVICE_PLAN_BYTES)
+        count = ct.c_uint32(0)
+        rc = pack(ks_c, vis_c, 524288, 1, ct.cast(host_buf, ct.c_void_p),
+                  DEVICE_PLAN_BYTES, ct.byref(count))
+        assert rc == 0, ("parallel host pack", seed, rc)
+        return count.value, host_buf.raw
+
+    seeds = list(range(8))
+    serial_images = [pack_fixture(seed) for seed in seeds]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        parallel_images = list(pool.map(pack_fixture, seeds))
+    assert parallel_images == serial_images, "per-thread Host workspace contamination"
+
 
     # Page-locked host memory is required for a genuinely asynchronous H2D copy.
     host = torch.empty((DEVICE_PLAN_BYTES,), dtype=torch.uint8, pin_memory=True)
@@ -118,6 +150,9 @@ def main():
         device_plan_bytes=DEVICE_PLAN_BYTES,
         stage_status_bytes=STATUS_BYTES,
         binding_counts=dict(score=16, local=9, global_=10),
+        host_workspace_bytes=dict(planner=planner_workspace_bytes,
+                                  pack=pack_workspace_bytes,total=host_workspace_bytes),
+        concurrent_pack=dict(workers=8,fixtures=8,exact_image_match=True),
         host_plan_sha256=hashlib.sha256(raw).hexdigest(),
         device_plan_sha256=hashlib.sha256(copied).hexdigest(),
         scope="MTP Planner + DevicePlan Pack + caller-owned asynchronous H2D; no Score/TopK launch",

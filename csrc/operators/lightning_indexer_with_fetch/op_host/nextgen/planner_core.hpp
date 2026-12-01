@@ -28,7 +28,11 @@ struct Plan {
     std::array<uint32_t,C> shards{};
     uint32_t candidates=0,max_shards=0,merge_rows=0,max_load=0,max_trunks=0,max_nt=0;
     int n=0;
-    Plan(){head.fill(-1);tail.fill(-1);}
+    void reset(){
+        head.fill(-1);tail.fill(-1);load.fill(0);trunks.fill(0);nt.fill(0);shards.fill(0);
+        candidates=0;max_shards=0;merge_rows=0;max_load=0;max_trunks=0;max_nt=0;n=0;
+    }
+    Plan(){reset();}
     Plan(const Plan& x):Plan(){*this=x;}
     Plan& operator=(const Plan& x){
         if(this==&x)return *this;
@@ -76,20 +80,20 @@ std::array<Task,C> original(const Lens&l){
     for(int i=0;i<C;i++)a[i]={uint32_t(i/2),uint32_t(i%2),0,uint32_t(l[i/2])};
     return a;
 }
-Plan base_plan(const Lens&l){
-    Plan p;auto a=original(l);for(int i=0;i<C;i++)p.push(i,a[i]);return p;
+void base_plan(const Lens&l,Plan&p){
+    p.reset();auto a=original(l);for(int i=0;i<C;i++)p.push(i,a[i]);
 }
-Plan split_plan(const Lens&l,int cap,bool equal){
+void split_plan(const Lens&l,int cap,bool equal,Plan&p){
     std::array<Task,MAX> ts;int n=0,total=sum(l);
     for(auto t:original(l)){
         int k=size(t),s=equal?(k>=2*MIN?2:1):(k*B>total?std::max(1,std::min(cap,k/MIN)):1);
         for(int j=0;j<s;j++)ts[n++]={t.b,t.g,uint32_t(k*j/s),uint32_t(k*(j+1)/s)};
     }
-    std::sort(ts.begin(),ts.begin()+n,less_task);Plan p;
+    std::sort(ts.begin(),ts.begin()+n,less_task);p.reset();
     for(int j=0;j<n;j++){
         int c=int(std::min_element(p.load.begin(),p.load.end())-p.load.begin());
         p.push(c,ts[j]);
-    }return p;
+    }
 }
 bool paired(const Lens&l,Plan&p){
     int lo=*std::min_element(l.begin(),l.end()),hi=*std::max_element(l.begin(),l.end());
@@ -155,24 +159,41 @@ struct Candidates {
     bool contains(const Plan&q)const{for(int i=0;i<n;i++)if(same(p[i],q))return true;return false;}
     void add(int k,const Plan&q){if(!contains(q)){p[n]=q;label[n++]=k;}}
 };
-Candidates generate(const Lens&l,bool general){
-    Candidates a;a.add(Count,base_plan(l));
-    for(int cap:{2,4,8})a.add(cap==2?Split2:cap==4?Split4:Split8,split_plan(l,cap,false));
-    if(eight_eight(l)){
-        Plan p;if(paired(l,p))a.add(Fill,p);
-        a.add(Equal,split_plan(l,2,true));
+
+// Reused by the per-thread PlannerWorkspace. The seen Plan slots are reused
+// by the effective-target search after generate() has completed.
+struct GenerateWorkspace {
+    std::array<Plan,12> seen{};
+    Plan candidate{};
+    std::array<int,12> attempted_target{},attempted_cap{};
+    std::array<bool,12> succeeded{};
+};
+// The caller inserts the Count baseline first; this function appends the
+// remaining candidates in the original order.
+void generate(const Lens&l,bool general,Candidates&a,GenerateWorkspace&w){
+    Plan& p=w.candidate;
+    for(int cap:{2,4,8}){
+        split_plan(l,cap,false,p);
+        a.add(cap==2?Split2:cap==4?Split4:Split8,p);
     }
-    if(!general)return a;
+    if(eight_eight(l)){
+        p.reset();if(paired(l,p))a.add(Fill,p);
+        split_plan(l,2,true,p);a.add(Equal,p);
+    }
+    if(!general)return;
     int lower=ceildiv(sum(l),B),upper=*std::max_element(l.begin(),l.end());
     // Preserve Python's first-occurrence tie break and dedup across targets.
-    std::array<Plan,12> seen;int ns=0;Plan best;bool have=false;
+    auto& seen=w.seen;
+    int ns=0,best_index=-1;bool have=false;
     std::tuple<double,int,int,int> key{};
     auto ordered=original(l);std::sort(ordered.begin(),ordered.end(),less_task);
     // Capacity uses cap solely as an early-abort condition. For a fixed
     // target, once a smaller cap succeeds, a larger cap yields the same
     // deterministic queue. Failed attempts are reusable only at same cap.
-    std::array<int,12> attempted_target{},attempted_cap{};
-    std::array<bool,12> succeeded{};int attempts=0;
+    auto& attempted_target=w.attempted_target;
+    auto& attempted_cap=w.attempted_cap;
+    auto& succeeded=w.succeeded;
+    int attempts=0;
     for(int cap:{2,4,8})for(int pct:{0,5,10,20}){
         int target=std::max(ceildiv(lower*(100+pct),100),ceildiv(upper,cap));
         if(target>=upper)continue;
@@ -180,16 +201,16 @@ Candidates generate(const Lens&l,bool general){
         for(int j=0;j<attempts;j++)if(attempted_target[j]==target&&
             (succeeded[j]||attempted_cap[j]==cap)){skip=true;break;}
         if(skip)continue;
-        Plan p;bool ok=capacity(ordered,target,cap,p);
+        p.reset();bool ok=capacity(ordered,target,cap,p);
         attempted_target[attempts]=target;attempted_cap[attempts]=cap;succeeded[attempts++]=ok;
         if(!ok||a.contains(p))continue;
         bool duplicate=false;for(int i=0;i<ns;i++)if(same(seen[i],p)){duplicate=true;break;}
         if(duplicate)continue;
-        seen[ns++]=p;
+        seen[ns]=p;
         auto k=std::make_tuple(estimate(features(p),l),p.n,target,cap);
-        if(!have||k<key){best=p;key=k;have=true;}
+        if(!have||k<key){best_index=ns;key=k;have=true;}
+        ++ns;
     }
-    if(have) a.add(General,best);
-    return a;
+    if(have)a.add(General,seen[best_index]);
 }
 } // namespace

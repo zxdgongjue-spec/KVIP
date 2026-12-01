@@ -13,12 +13,32 @@ extern "C" uint32_t aclrtlaunch_v9_b16_global_topk_kernel(uint32_t,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_nextgen_finalize_kernel(uint32_t,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_streaming_resolve_update(uint32_t,void*,void*);
 
+namespace {
+struct HostPackWorkspace {
+    MtpPacked planned;
+    nextgen::DevicePlan image;
+};
+HostPackWorkspace& host_pack_workspace() {
+    thread_local HostPackWorkspace workspace{};
+    return workspace;
+}
+}
+
 // V4-C2.2 Host/DevicePlan bridge. The output host image may be ordinary or
 // page-locked memory; use page-locked memory for genuinely asynchronous H2D.
 // The caller owns both images. The host image must remain immutable until the
 // supplied stream has consumed the copy.
 extern "C" uint32_t kvip_nextgen_device_plan_bytes() {
     return static_cast<uint32_t>(sizeof(nextgen::DevicePlan));
+}
+extern "C" uint32_t kvip_nextgen_planner_workspace_bytes() {
+    return mtp_workspace_bytes();
+}
+extern "C" uint32_t kvip_nextgen_pack_workspace_bytes() {
+    return static_cast<uint32_t>(sizeof(HostPackWorkspace));
+}
+extern "C" uint32_t kvip_nextgen_host_workspace_bytes() {
+    return mtp_workspace_bytes() + static_cast<uint32_t>(sizeof(HostPackWorkspace));
 }
 extern "C" uint32_t kvip_nextgen_stage_status_bytes() {
     return nextgen::kStageStatusBytes;
@@ -32,14 +52,19 @@ extern "C" int32_t kvip_nextgen_pack_device_plan(
     uint32_t adaptive,void* output,uint32_t capacity,uint32_t* task_count) {
     if(!key_lengths||!visible||!output||capacity<sizeof(nextgen::DevicePlan)||adaptive>1)
         return -100;
-    MtpPacked planned{};
-    const int plan_rc=mtp_plan(key_lengths,visible,static_cast<int>(adaptive),&planned);
+    thread_local bool busy=false;
+    if(busy)return -101;
+    struct BusyReset { bool& flag; ~BusyReset(){flag=false;} };
+    busy=true;
+    BusyReset reset{busy};
+    auto& workspace=host_pack_workspace();
+    const int plan_rc=mtp_plan(key_lengths,visible,static_cast<int>(adaptive),&workspace.planned);
     if(plan_rc) return -200+plan_rc;
-    nextgen::DevicePlan image{};
-    const int pack_rc=nextgen::PackDevicePlan(planned,h_cap,key_lengths,visible,image);
+    const int pack_rc=nextgen::PackDevicePlan(
+        workspace.planned,h_cap,key_lengths,visible,workspace.image);
     if(pack_rc) return -300+pack_rc;
-    std::memcpy(output,&image,sizeof(image));
-    if(task_count) *task_count=planned.n;
+    std::memcpy(output,&workspace.image,sizeof(workspace.image));
+    if(task_count) *task_count=workspace.planned.n;
     return 0;
 }
 

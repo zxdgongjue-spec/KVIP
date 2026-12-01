@@ -18,6 +18,7 @@ struct MtpPacked {
 };
 
 int mtp_plan(const uint32_t*, const uint32_t*, int, MtpPacked*);
+uint32_t mtp_workspace_bytes();
 }
 
 static_assert(std::is_standard_layout_v<MtpPacked>);

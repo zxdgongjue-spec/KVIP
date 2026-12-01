@@ -26,6 +26,10 @@ uint32_t kvip_nextgen_prepare_shape(rotating::RuntimeShape* shape);
 // The host image must remain alive and unchanged until that stream consumes it.
 uint32_t kvip_nextgen_device_plan_bytes();
 uint32_t kvip_nextgen_stage_status_bytes();
+// Per-calling-thread persistent Host workspace sizes; excludes thread runtime overhead.
+uint32_t kvip_nextgen_planner_workspace_bytes();
+uint32_t kvip_nextgen_pack_workspace_bytes();
+uint32_t kvip_nextgen_host_workspace_bytes();
 int32_t kvip_nextgen_pack_device_plan(const uint32_t* key_lengths,
     const uint32_t* visible, uint32_t h_cap, uint32_t adaptive,
     void* output, uint32_t capacity, uint32_t* task_count);

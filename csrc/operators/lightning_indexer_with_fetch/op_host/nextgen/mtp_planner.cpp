@@ -102,24 +102,44 @@ MFeatures mf(const Plan&p,const Geometry&g,bool clip){
 // fallback to Count (F19: Target=252 costs more than Target=240).
 double cost(const MFeatures&f,const Geometry&g,int label,int mode);
 
-Plan effective(const Geometry&g){
-    std::array<int,C> order{};
+struct Choice {
+    const Plan* p=nullptr;
+    MFeatures f{};
+    int label=Count,mode=0,gate=0;
+    double predicted=0,base=0;
+};
+struct PlannerWorkspace {
+    Candidates candidates{};
+    GenerateWorkspace generate{};
+    std::array<MFeatures,9> effective_features{};
+    std::array<int,9> effective_targets{};
+    std::array<int,C> effective_order{};
+    Choice choice{};
+};
+
+const Plan& effective(const Geometry&g,PlannerWorkspace&ws){
+    auto& order=ws.effective_order;
     for(int i=0;i<C;i++)order[i]=i;
     std::sort(order.begin(),order.end(),[&](int a,int b){
         return std::make_tuple(-g.ends[a],a)<std::make_tuple(-g.ends[b],b);
     });
-    std::array<Plan,9> plans;
-    std::array<MFeatures,9> fs{};
-    std::array<int,9> targets{};
+    // generate() has finished; reuse its Plan slots for effective targets.
+    auto& plans=ws.generate.seen;
+    auto& fs=ws.effective_features;
+    auto& targets=ws.effective_targets;
     int n=0;uint32_t best=UINT32_MAX;
     for(int pct:{100,102,105,110,115,120,130,150,200}){
         int target=ceildiv(g.lower*pct,100);
         if(n&&targets[n-1]==target)continue;
-        Plan p;if(!effective_capacity(g,order,target,p))continue;
+        Plan& p=plans[n];p.reset();
+        if(!effective_capacity(g,order,target,p))continue;
         auto f=mf(p,g,true);
-        plans[n]=p;fs[n]=f;targets[n++]=target;best=std::min(best,f.max_tiles);
+        fs[n]=f;targets[n++]=target;best=std::min(best,f.max_tiles);
     }
-    if(!n)return base_plan(g.l);
+    if(!n){
+        base_plan(g.l,plans[0]);
+        return plans[0];
+    }
     int sel=-1;
     std::tuple<double,uint32_t,uint32_t,uint32_t,int> bestKey{};
     for(int i=0;i<n;i++)if(100*fs[i].max_tiles<=105*best){
@@ -153,13 +173,17 @@ double cost(const MFeatures&f,const Geometry&g,int label,int mode){
     if(label!=Count||mode)v+=45.;
     return v;
 }
-struct Choice {
-    Plan p;MFeatures f;int label=Count,mode=0,gate=0;double predicted=0,base=0;
-};
-Choice select_plan(const Geometry&g,bool baseline){
-    Choice out;out.p=base_plan(g.l);out.f=mf(out.p,g,false);
+void select_plan(const Geometry&g,bool baseline,PlannerWorkspace&ws){
+    auto& candidates=ws.candidates;
+    candidates.n=0;
+    base_plan(g.l,candidates.p[0]);
+    candidates.label[0]=Count;candidates.n=1;
+    Choice& out=ws.choice;
+    out=Choice{};
+    out.p=&candidates.p[0];
+    out.f=mf(*out.p,g,false);
     out.base=out.predicted=cost(out.f,g,Count,0);
-    if(baseline)return out;
+    if(baseline)return;
     // Model-only lower bound: sum of per-shard ceil(length/8192) is at
     // least ceil(full visible length/8192) for each logical row.
     // There are 64 Vector lanes. This is NOT a hardware time bound.
@@ -186,20 +210,20 @@ Choice select_plan(const Geometry&g,bool baseline){
         auto f=mf(p,g,mode!=0);
         double t=cost(f,g,label,mode);
         if(out.base-t>=std::max(5.,.05*out.base)&&t<out.predicted){
-            out.p=p;out.f=f;out.label=label;out.mode=mode;out.predicted=t;
+            out.p=&p;out.f=f;out.label=label;out.mode=mode;out.predicted=t;
         }
     };
-    auto a=generate(g.l,true);
-    for(int i=0;i<a.n;i++)for(int mode:{0,1})
-        consider(a.p[i],a.label[i],mode);
-    auto e=effective(g);consider(e,Effective,1);
-    return out;
+    generate(g.l,true,candidates,ws.generate);
+    for(int i=0;i<candidates.n;i++)for(int mode:{0,1})
+        consider(candidates.p[i],candidates.label[i],mode);
+    const Plan& e=effective(g,ws);consider(e,Effective,1);
 }
 }
 
 namespace {
 bool pack_mtp(const Choice&ch,const Geometry&g,MtpPacked&out){
-    auto&p=ch.p;out.label=ch.label;out.mode=ch.mode;out.n=p.n;
+    if(!ch.p)return false;
+    const Plan& p=*ch.p;out.label=ch.label;out.mode=ch.mode;out.n=p.n;
     out.merge=ch.label!=Count;out.gate=ch.gate;
     std::copy(g.v.begin(),g.v.end(),out.visible);
     std::array<std::array<int,8>,C> ids{};
@@ -240,8 +264,20 @@ bool pack_mtp(const Choice&ch,const Geometry&g,MtpPacked&out){
 
 }
 extern "C" {
+uint32_t mtp_workspace_bytes() {
+    return static_cast<uint32_t>(sizeof(PlannerWorkspace));
+}
 __attribute__((noinline)) int mtp_plan(const uint32_t*ks,const uint32_t*vis,int mode,MtpPacked*out){
-    Geometry g;if(!out||mode<0||mode>1||!geometry(ks,vis,g))return -1;
-    return pack_mtp(select_plan(g,mode==0),g,*out)?0:-2;
+    if(!out||mode<0||mode>1)return -1;
+    thread_local PlannerWorkspace workspace;
+    thread_local bool busy=false;
+    if(busy)return -3;
+    struct BusyReset { bool& flag; ~BusyReset(){flag=false;} };
+    busy=true;
+    BusyReset reset{busy};
+    Geometry g;
+    if(!geometry(ks,vis,g))return -1;
+    select_plan(g,mode==0,workspace);
+    return pack_mtp(workspace.choice,g,*out)?0:-2;
 }
 }
