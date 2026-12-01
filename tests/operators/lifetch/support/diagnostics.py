@@ -2202,7 +2202,9 @@ def terminal_diagnostics(stamps, rows, posts, events, destinations, service_lane
                     raise ValueError('Missing terminal submission/CQ timestamps')
                 groups.append(dict(block=b*4+q, query=q+1, lane=b, entries=count,
                     bytes=count*token_bytes, first_cycles=t[15], last_cycles=t[24],
-                    span_us=(t[24]-t[15])/clock_mhz))
+                    span_us=(t[24]-t[15])/clock_mhz,
+                    final_reads_per_aiv=int(t[25]), doorbells=int(t[27]),
+                    last_doorbell_cycles=int(t[28])))
         result.append(dict(batch=b, final_counts=counts))
     head = result[0]
     head['terminal_timeline'] = timeline

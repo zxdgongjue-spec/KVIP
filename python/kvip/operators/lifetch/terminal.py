@@ -1,9 +1,21 @@
 """Allocate immutable four-Q lease bindings before graph capture."""
 
 import ctypes
+import os
 import struct
 
+from kvip.operators.lifetch.geometry import LARGE_BATCHES
 from kvip.operators.lifetch.terminal_queues import ENTITY_BYTES, TEMPLATE_WORDS, bind_queues
+
+
+def _experimental_final_reads_per_aiv(batch, aic_count):
+    value = os.environ.get("KVIP_LIFETCH_EXPERIMENT_FINAL_INFLIGHT", "0")
+    if value == "0" or batch not in LARGE_BATCHES:
+        return 0
+    budget = int(value)
+    if aic_count != 32 or not 64 <= budget <= 64 * 2048 or budget % 64:
+        raise ValueError("Wide Final inflight requires 32 AICs and a positive multiple of 64 up to 131072")
+    return budget // 64
 
 
 class TerminalLeaseBinding:
@@ -88,6 +100,7 @@ class TerminalLeaseBinding:
         shape = self.rotating.runtime_shape
         if min(shape.batch, 16) * 4 > shape.aicCount * 2:
             raise ValueError("Four concurrent AIVs per request are required")
+        self.experimental_final_reads_per_aiv = _experimental_final_reads_per_aiv(shape.batch, shape.aicCount)
         torch, device = self.rotating.torch, self.rotating.device
         self.flags = torch.zeros((shape.batch, 32, 32), dtype=torch.int32, device=device)
         self.times = torch.zeros((shape.batch, 4, 32), dtype=torch.int64, device=device)
@@ -127,7 +140,7 @@ class TerminalLeaseBinding:
             0 if self.fixed_score_ready is None else self.fixed_score_ready.data_ptr(),
             0 if self.large_staged_misses is None else self.large_staged_misses.data_ptr(),
             0 if self.window_q1_scratch is None else self.window_q1_scratch.data_ptr(),
-            0, 0, 0,
+            0, 0, self.experimental_final_reads_per_aiv,
         )
         if len(blob) != 128:
             raise AssertionError("Terminal runtime ABI packing changed")

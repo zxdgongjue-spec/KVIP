@@ -1,4 +1,5 @@
 #include "terminal_runtime_abi.h"
+#include "terminal_batches.h"
 #include "large_batch_li.h"
 #include "window_types.h"
 #if defined(__CCE_AICORE__)
@@ -192,7 +193,8 @@ __aicore__ inline void RunTerminalRow(GM_ADDR binding, uint32_t b, uint32_t q){
  if(profile)ts[11]=GetSystemCycle();
  uint32_t own=postControl.GetValue(0);
  uint32_t total=postControl.GetValue(13);
- const auto batches=rotating::PlanTerminalBatches(own,total,priorSlots);
+ const uint32_t finalReadLimit=LargeBatch ? runtime->experimentalFinalReadsPerAiv : 0;
+ const auto batches=rotating::PlanTerminalBatches(own,total,priorSlots,finalReadLimit);
  uint32_t slotBase=postControl.GetValue(1);
  if(profile){ts[20]=own;ts[21]=own;ts[22]=slotBase;}
  if(profile)ts[12]=GetSystemCycle();
@@ -216,15 +218,19 @@ __aicore__ inline void RunTerminalRow(GM_ADDR binding, uint32_t b, uint32_t q){
    auto cfg = postWork[6144];
    auto sq = reinterpret_cast<__gm__ uint32_t*>(cfg.ReinterpretCast<uint64_t>().GetValue(12));
    Simt::VF_CALL<rotating::MarkTerminalPrefixes>(Simt::Dim3{32,1,1}, sq, cfg.GetValue(17), originalHead,
-       batches.ends[0], batches.ends[1], batches.ends[2], batches.count - 1);
+       batches.ends[0], batches.ends[1], batches.ends[2], batches.count - 1, batches.stride);
    SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
   }
  }
  if(profile)ts[14]=GetSystemCycle();
  // Logical IDs are emitted with slots after all admissions are visible.
  if(profile)ts[15]=GetSystemCycle();
- rotating::CommitTerminalPost(args,originalHead,batches.ends[0],post);
- if(profile)ts[4]=GetSystemCycle();
+ rotating::CommitTerminalPost(args,originalHead,batches.End(0),post);
+ uint64_t lastDoorbell=0;
+ if(profile){
+  ts[4]=GetSystemCycle();
+  if(own)lastDoorbell=ts[4];
+ }
 
  op.FreeEventID();
  if(profile)ts[5]=GetSystemCycle();
@@ -293,8 +299,13 @@ __aicore__ inline void RunTerminalRow(GM_ADDR binding, uint32_t b, uint32_t q){
  }
  ownError|=(indexError<<4);
  if(profile)ts[16]=GetSystemCycle();
- uint64_t cqError=rotating::CompleteTerminalPost(args,post,batches,originalHead);
- if(profile)ts[24]=GetSystemCycle();
+ uint64_t cqError=rotating::CompleteTerminalPost(args,post,batches,originalHead,profile ? &lastDoorbell : nullptr);
+ if(profile){
+  ts[24]=GetSystemCycle();
+  ts[25]=finalReadLimit;
+  ts[27]=own ? batches.count : 0;
+  ts[28]=lastDoorbell;
+ }
  if(q==1)rotating::CompleteTerminalPrefetch(ctx,b);
  ownError|=uint32_t(cqError);
  if(profile)ts[17]=GetSystemCycle();

@@ -90,6 +90,28 @@ python tests/operators/lifetch/test_lifetch.py bench \
 
 ## diagnose：算法与时间拆解
 
+### 宽批最终补取在途实验
+
+在 A5 容器中复用上述 KVAF 服务、LIDU 扩展和自定义 OPP 环境。使用有 32 个有效 AIC 的同一张卡，A/B 使用同一构建和同一批输入。
+
+```bash
+for budget in 0 512 640 768 832; do
+  KVIP_LIFETCH_EXPERIMENT_FINAL_INFLIGHT="$budget" \
+    python tests/operators/lifetch/test_lifetch.py diagnose \
+      --transport urma --device "${KVIP_A5_DEVICE:-0}" \
+      --kvaf-root "${KVIP_KVAF_ROOT:-third_party/KVAF}" --kvaf-server "$KVAF_SERVER" \
+      --batches 24,32 --queries 4 --history 131072 --resident 16384 \
+      --index-heads 32 --miss-percent 10 --seed 43 \
+      --intermediate-fetches 4 --prefetch-tokens 1024 --prefetch-rank-start 1024 \
+      --level 2 --warmup 4 --iterations 10 --timeout-seconds 3600 \
+      --output "tests/results/lifetch/final-inflight-${budget}"
+done
+```
+
+预算为 0 时沿用现有的按请求分批策略。其余档位改为每 Q 固定长度分段，将 Final READ 预算平分给 64 个常驻 Terminal AIV。640 档每个 AIV 每段最多提交 10 个 READ，收到本段的成功 CQE 后再下发下一段。该上限只覆盖一次成功执行的最终补取。窗口预取按原有方式执行，预取可能与补取共用传输资源。
+
+用无打点 Graph 的 KV ready 比较端到端，对照额外诊断回放的 `index_update_and_join`、`final_CQ_join` 和 `prefetch_CQ_join`。每 Q 的补取诊断包含 `entries`、`final_reads_per_aiv`、`doorbells` 和 `last_doorbell_cycles`。确认报告的每 AIV 额度为所选预算除以 64。至少一个 Q 的 `entries` 超过额度且 `doorbells` 等于分段数，才证明该用例触发了限流。若 10% 用例未触发，保留预取配置并提高 miss 率复测。完成一轮后可反序复跑以检查漂移。
+
 ```bash
 python tests/operators/lifetch/test_lifetch.py diagnose \
   --transport urma --device 4 \
