@@ -405,8 +405,9 @@ __aicore__ inline void RunPrefetchCandidateKernel(
     WaitFlag<HardEvent::V_S>(EVENT_ID0);
 
     for (uint32_t query = 0; query < kPrefetchQueries; ++query) {
+        // Continue scanning all four rows after the output budget is full:
+        // later rows must still be checked for invalid non-padding token IDs.
         const uint32_t output_base = state->candidate_count;
-        if (output_base >= budget) break;
         Simt::VF_CALL<CompactPrefetchQuery>(
             Simt::Dim3{kCandidateThreads, 1, 1},
             topk + uint64_t(query) * kPrefetchTopK,
