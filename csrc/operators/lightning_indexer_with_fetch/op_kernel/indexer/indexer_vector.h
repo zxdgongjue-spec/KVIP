@@ -850,7 +850,8 @@ __aicore__ inline void QLIVector<QLIT>::EmitFinalClassification(uint32_t query)
     auto errors=reinterpret_cast<__gm__ uint32_t*>(a->queryErrors);
     uint32_t b=query/SIM_Q;
     if (b>=runtimeShape_.batch || runtimeShape_.resident>131072 ||
-        !a->queryBitmaps || !a->queryErrors || !ctx->mapping || !ctx->lruSlots) {
+        !a->queryBitmaps || !a->queryErrors || !ctx ||
+        !ctx->locations || !ctx->rows || !ctx->mapping || !ctx->lruSlots) {
         if (errors && b<runtimeShape_.batch) { errors[query*32]=1; kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(errors+query*32),128); }
         return;
     }
