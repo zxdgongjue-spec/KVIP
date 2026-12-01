@@ -262,6 +262,11 @@ extern "C" __global__ __aicore__ void v9_parallel_terminal(GM_ADDR binding){
   // from that round on. Keep the reason for the dump, then fall back.
   bool indexApplied=(indexError==0);
   uint32_t indexBail=indexApplied?0U:indexError;
+  // The two numbers that decide the parity: how many resident rows this round
+  // wants to park, and how many it believes are free to reuse. The planner
+  // bails when they differ, before writing anything. Publish both so a dump
+  // shows the gap instead of only the code 2.
+  uint32_t parkRows=parallelLocal.GetValue(1),freeRows=parallelLocal.GetValue(2);
   // Retirement is shared with the normal path; skip the already applied swap.
   Simt::VF_CALL<UpdateIndex>(Simt::Dim3{512,1,1},src,dst,n,s.resident,s.history,
    reinterpret_cast<__gm__ uint64_t*>(a->keys),reinterpret_cast<__gm__ uint32_t*>(a->scales),
@@ -271,6 +276,8 @@ extern "C" __global__ __aicore__ void v9_parallel_terminal(GM_ADDR binding){
   SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
   if(!indexApplied)indexError=work[TAIL_CONTROL];
   if(profile && indexBail)ts[18]=indexBail;
+  {auto lane=flags+(28+q)*32;lane[17]=parkRows;lane[18]=freeRows;lane[19]=indexBail;
+   kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(lane+17),12);}
  }
  ownError|=(indexError<<4);
  if(profile)ts[16]=GetSystemCycle();
