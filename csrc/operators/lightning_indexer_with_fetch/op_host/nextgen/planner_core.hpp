@@ -12,8 +12,20 @@
 namespace {
 constexpr int B=16,C=32,Q=4,K=2048,TILE=128,MIN=16,MAX=256;
 enum Label { Count, Split2, Split4, Split8, Fill, Equal, General };
-struct Task { uint32_t b,g,lo,hi; };
-static_assert(sizeof(Task)==16);
+struct Task {
+    uint16_t b,g,lo,hi;
+
+    Task() = default;
+
+    Task(uint32_t b_, uint32_t g_, uint32_t lo_, uint32_t hi_) noexcept
+        : b(static_cast<uint16_t>(b_)),
+          g(static_cast<uint16_t>(g_)),
+          lo(static_cast<uint16_t>(lo_)),
+          hi(static_cast<uint16_t>(hi_)) {}
+};
+static_assert(sizeof(Task) == 8);
+static_assert(MAX - 1 <= std::numeric_limits<int16_t>::max());
+static_assert(524288 / TILE <= std::numeric_limits<uint16_t>::max());
 int size(Task t){return int(t.hi-t.lo);}
 bool less_task(Task a,Task b){
     if(size(a)!=size(b))return size(a)>size(b);
@@ -23,8 +35,9 @@ bool eq(Task a,Task b){return a.b==b.b&&a.g==b.g&&a.lo==b.lo&&a.hi==b.hi;}
 struct Plan {
     // Only the live prefix is initialized/copied; inactive slots are never read.
     std::array<Task,MAX> t;
-    std::array<int,MAX> next;
-    std::array<int,C> head{},tail{},load{},trunks{},nt{};
+    std::array<int16_t,MAX> next;
+    std::array<int16_t,C> head{},tail{};
+    std::array<int,C> load{},trunks{},nt{};
     std::array<uint32_t,C> shards{};
     uint32_t candidates=0,max_shards=0,merge_rows=0,max_load=0,max_trunks=0,max_nt=0;
     int n=0;
@@ -56,6 +69,10 @@ struct Plan {
         return true;
     }
 };
+
+static_assert(sizeof(Plan) == 3228,
+              "C2.4 compact Plan layout changed");
+
 bool same(const Plan&a,const Plan&b){
     if(a.n!=b.n||a.max_load!=b.max_load||a.max_shards!=b.max_shards||a.nt!=b.nt||a.load!=b.load)return false;
     for(int c=0;c<C;c++){
