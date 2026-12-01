@@ -1,6 +1,5 @@
 #include "kernel_operator.h"
 #include "context.h"
-#include "pipeline_types.h"
 #include "nextgen_stage_status.h"
 #include "nextgen_prefetch_abi.h"
 #include "kvaf_batch_get_device.h"
@@ -11,6 +10,8 @@
 #include "simt_api/device_functions.h"
 
 #if defined(__CCE_AICORE__)
+
+#include "pipeline_types.h"
 
 namespace nextgen {
 using namespace AscendC;
