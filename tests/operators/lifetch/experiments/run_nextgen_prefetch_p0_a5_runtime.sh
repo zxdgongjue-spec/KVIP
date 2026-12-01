@@ -36,9 +36,25 @@ printf '%s\n' "$PHYSICAL_NPU" > "$OUT/physical_npu.txt"
 printf '%s\n' "$JOBS" > "$OUT/build_jobs.txt"
 
 export USER="${USER:-$(id -un)}"
+
+echo "===== 0. LOAD CANN ENVIRONMENT ====="
+# The runner is launched with errexit enabled. A non-zero status from a
+# sourced vendor environment script would otherwise terminate this shell
+# before any useful build log or failure marker is emitted. Use an if-condition
+# so errexit is suppressed for the source operation, then report its status.
 set +u
-source "$CANN_ROOT/set_env.sh"
+if source "$CANN_ROOT/set_env.sh"; then
+    CANN_ENV_RC=0
+else
+    CANN_ENV_RC=$?
+fi
 set -Eeuo pipefail
+
+if [[ "$CANN_ENV_RC" != 0 ]]; then
+    echo "CANN_ENV_SETUP_FAILED rc=$CANN_ENV_RC" >&2
+    exit "$CANN_ENV_RC"
+fi
+echo "CANN_ENV_SETUP_PASS"
 
 export ASCEND_HOME_PATH="$CANN_ROOT"
 export KVAF_INCLUDE="$KVAF_INCLUDE"
