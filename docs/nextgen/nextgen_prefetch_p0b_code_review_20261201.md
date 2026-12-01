@@ -11,7 +11,7 @@
 - Repository: \`zxdgongjue-spec/KVIP\`
 - Branch: \`experiment/nextgen-v4-prefetch-p0-architecture\`
 - P0-A / P0-B 审计基线: \`62f6db8b358281f8193b65b2713244095008858b\`
-- 本报告覆盖的代码状态: \`0104c07eb7338c98c828344867b2f831dcfedec3\`
+- 本报告覆盖的代码状态: \`521a49a9407f62ce75fb0a43b23fe1ffda18a9ff\`
 - 目标环境: Ascend A5 / Ascend950DT_9582 / CANN 9.2.1
 - 本报告不代表 CCE 编译或 A5 设备运行已通过。
 
@@ -24,7 +24,7 @@
 3. P0-B 使用新的 \`v9_nextgen_finalize_prefetch_kernel(bindings, prefetch_args)\`。
 4. Finalize 仍调用现有 \`QLIVector::FinalizeExternalTopK(query)\`，复用 \`ClassifyTopkHalf()\` 及既有 Hot / Owner / Reserved / Direct Tail / Mapping / LRU 语义。
 5. Finalize 将每个 Query 的分类结果写入 \`ctx->locations[query][rank]\`。
-6. Finalize 成功完成并执行 \`FreeEventID()\` 后，才将本次 \`expected_global_epoch\` 写入 \`queryErrors[query*32+2]\`。
+6. P0-B invocation 开始时，Finalize 先清零本 Query 的旧 completion epoch；只有分类成功并执行 \`FreeEventID()\` 后，才将本次 \`expected_global_epoch\` 写入 \`queryErrors[query*32+2]\`。若参数校验或分类失败，Candidate 不能读到旧 epoch。
 
 旧路径保持独立：
 
@@ -73,7 +73,8 @@ candidate =
 4. GM Bitmap 用于跨 Query 精确去重。
 5. Warp 内计数前缀扫描 + 16 个 Warp 的二级前缀扫描，按 Rank 稳定压缩。
 6. 按 \`prefetch_limit\` 截断，最多输出 2048 个 Candidate ID。
-7. 成功路径清理 Candidate IDs 和 RequestState 对应 Cache Line。
+7. 达到预算后停止写输出，但仍扫描剩余 Query，继续检查非法 Token；任意 Query 出现非法非 Padding Token，整个 Request 置为 Failed 且 Candidate Count 清零。
+8. 成功路径清理 Candidate IDs 和 RequestState 对应 Cache Line。
 
 ### 2.3 Invocation Epoch 门控
 
@@ -98,7 +99,7 @@ P0-B 同时验证两个阶段的当前 Invocation 身份，避免把上一次 Gr
 - \`[2]\` 是 P0-B 新增的 Finalize completion epoch。
 - 每 Request 的 4 个 Query 都必须满足 \`[0] == 0\` 且 \`[2] == expected_global_epoch\`。
 
-Host 每次 Invocation 必须使用非零且递增的新 Epoch，并同步写入 Global StageStatus 的 expected_epoch 与 Prefetch Args。Graph Replay 不得长期复用固定 Epoch。
+Host 每次 Invocation 必须使用非零且递增的新 Epoch，并同步写入 Global StageStatus 的 expected_epoch 与 Prefetch Args。Graph Replay 必须让这两处 epoch 更新随每次 replay 生效，不得长期复用固定 Epoch。Host helper 已提供 StageStatus 初始化与 H2D staging。
 
 ## 3. ABI 与 Workspace
 
@@ -118,11 +119,23 @@ Workspace 分区：
 
 约束：
 
+- P0 固定 `batch=16`、`resident=16384`、`history=32K..512K` 且按 256 Token 对齐、`candidate_capacity=2048`；`prefetch_limit` 为每 Request 的 0..2048 个候选预算。
 - 所有分区按 128 B 对齐。
-- Device 检查 \`header.total_bytes <= args.workspace_bytes\` 后才访问变长分区。
+- Device 检查 `header.total_bytes <= args.workspace_bytes` 后才访问变长分区。
 - RequestState 的 64 B union 在 P0-B 用作 Prefix Scratch；P0-C 使用 Transport View 前必须重新初始化 Transport 字段。
-- Header 的 \`validation_status\` 只表示 Args / ABI / Layout 校验结果。
-- 每个 Request 的最终执行结果以其 \`RequestState.phase/error/candidate_count\` 为准。
+- Args 的 `flags` 必须包含 `kPrefetchFlagValidateGlobalStatus`；P0-B 不接受未知 flag。
+- `global_stage_status` 必须与 Global TopK Stage Bindings[9] 是同一设备地址；`global_topk_ids` 必须与 Global TopK Stage Bindings[7]、Finalize Bindings[9] 是同一设备地址。
+- Finalize Bindings 数组长度为 16，Host API 提供 `kvip_nextgen_finalize_binding_count()`。
+- Header 的 `validation_status` 只表示 Args / ABI / Layout 校验结果。
+- 每个 Request 的最终执行结果以其 `RequestState.phase/error/candidate_count` 为准。
+
+Host ABI 辅助 API 已提供：
+
+- `kvip_nextgen_prefetch_workspace_layout()`：计算 Header 和总 Workspace 字节数；
+- `kvip_nextgen_init_stage_status()`：按新 Epoch 初始化 64 条 StageStatus；
+- `kvip_nextgen_stage_prefetch_args()`、`kvip_nextgen_stage_prefetch_workspace_header()`、`kvip_nextgen_stage_global_stage_status()`：使用调用方 Buffer，在指定 Stream 上 enqueue H2D，不分配、不隐式同步。
+
+Args / StageStatus 每轮需更新 Epoch；Workspace Header 可在首次运行前复制一次。
 
 原始 Host Layout 测试曾通过，但 ABI 后续增加了 Workspace bytes、Global StageStatus 和校验字段；因此必须重跑当前版本测试，不能沿用旧 PASS。
 
@@ -132,7 +145,8 @@ Workspace 分区：
 |---|---|---|
 | \`tests/operators/lifetch/experiments/nextgen_prefetch_workspace_layout_test.cpp\` | ABI、偏移、Workspace 布局 | 已更新；当前版本待运行 |
 | \`tests/operators/lifetch/experiments/nextgen_prefetch_candidate_oracle_test.cpp\` | Cold Candidate、跨 Query 去重、预算截断、Epoch Gate Host Oracle | 已新增；当前版本待运行 |
-| \`tests/operators/lifetch/experiments/run_nextgen_prefetch_p0_host_tests.sh\` | 统一编译、运行、SHA256 固化 | 已新增；当前版本待运行 |
+| \`tests/operators/lifetch/experiments/run_nextgen_prefetch_p0_host_tests.sh\` | 统一编译、运行、SHA256 固化 | 已更新；当前版本待运行 |
+| \`tests/operators/lifetch/experiments/run_nextgen_prefetch_p0_device_build.sh\` | Host 测试 + A5 CCE / Host Bridge 编译 + 产物 SHA256 | 已新增；待在 A5 执行 |
 
 Host Oracle 覆盖：
 
@@ -143,15 +157,18 @@ Host Oracle 覆盖：
 - 2048 容量截断；
 - 非法 Token；
 - Global StageStatus 过期、未完成、错误状态；
-- Finalize Epoch 过期。
+- Finalize Epoch 过期；
+- 512-thread / 16-warp Prefix Scan 的 Host 等价模型与稳定输出顺序；
+- Q0 为空时继续从 Q1/Q2 取候选；Q0 饱和时按确定性 Q0 优先级截断；
+- Budget 已满后，Q3 的非法 Token 仍必须令整个 Request 失败。
 
-**Host Oracle 不会执行设备 Prefix Scan，也不能代替 CCE 编译或 A5 设备对照。**
+Host Oracle 额外实现了 512-thread / 16-warp Prefix Scan 的 CPU 等价模型，用于验证线程分组、Warp 前缀和输出 Rank 顺序；但它不执行实际 `asc_shfl_up` / GM atomic / CCE 指令，不能代替设备 Prefix Scan、CCE 编译或 A5 对照。
 
 ## 5. 已知风险与待评审项
 
 ### 5.1 Query 优先级不是公平分配
 
-当前 Candidate 顺序为 Q0→Q3。如果 Q0 单独产生的唯一 Cold Miss 已达到 \`prefetch_limit\`，Q1–Q3 将不再扫描。
+当前 Candidate 输出优先级为 Q0→Q3。如果 Q0 单独产生的唯一 Cold Miss 已达到 \`prefetch_limit\`，Q1–Q3 不再获得输出预算；但 Kernel 仍扫描 Q1–Q3，以检查非法 Token。
 
 这是确定性基线，不是 fair-share。进入 P0-C 前，必须验证：
 
@@ -193,8 +210,8 @@ P0-B 不应提前触碰上述状态。
 ## 6. 下一步执行顺序
 
 1. 将工作区更新到本报告对应分支 HEAD。
-2. 运行 \`run_nextgen_prefetch_p0_host_tests.sh\`，确认当前 ABI / Oracle / Epoch Gate 全部 PASS，并保留 SHA256。
-3. 编译 \`v9_bridge\`，确认两个 Finalize Kernel 入口与 Candidate Kernel 均生成并链接。
+2. 先运行 \`run_nextgen_prefetch_p0_host_tests.sh\`，确认当前 ABI / Oracle / Epoch Gate / Prefix 模型全部 PASS，并保留 SHA256。
+3. 再运行 \`run_nextgen_prefetch_p0_device_build.sh\`，编译 Candidate Kernel、Finalize Kernel 和 \`v9_bridge\`，并固化 .a/.so 产物 SHA256。
 4. A5 上用真实 Global StageStatus、Finalize bindings、Context 和 Streaming Workspace 运行 P0-B。
 5. 将每个 Request 的 Candidate IDs / Count 拷回 Host，与 Oracle 逐项比较。
 6. 覆盖 History=32K/64K/128K/512K、空 Query、跨 Query 重复、Budget 饱和、Epoch 过期和 Graph Replay。
