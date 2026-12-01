@@ -175,6 +175,8 @@ __aicore__ inline bool ValidateCandidateArgs(
     GM_ADDR expected_finalize_bindings,
     uint32_t block) {
     if (!args || !ctx || !header || !stream_args || !expected_finalize_bindings ||
+        (reinterpret_cast<uint64_t>(expected_finalize_bindings) &
+            (alignof(uint64_t) - 1U)) != 0U ||
         !args->finalize_bindings ||
         (args->workspace & (kPrefetchAlignment - 1U)) != 0U ||
         (args->global_topk_ids & (kPrefetchAlignment - 1U)) != 0U ||
@@ -275,7 +277,10 @@ __aicore__ inline void PublishCandidateValidationStatus(
 __aicore__ inline void RunPrefetchCandidateKernel(
     GM_ADDR raw_args, GM_ADDR expected_finalize_bindings) {
     auto args = reinterpret_cast<__gm__ NextgenPrefetchArgs*>(raw_args);
-    if (!args || !args->workspace) return;
+    if (!args ||
+        (reinterpret_cast<uint64_t>(args) &
+            (alignof(NextgenPrefetchArgs) - 1U)) != 0U ||
+        !args->workspace) return;
 
     const uint32_t block = GetBlockIdx();
     if (block >= 16U ||
