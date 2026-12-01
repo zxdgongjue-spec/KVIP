@@ -1,0 +1,202 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <type_traits>
+
+namespace nextgen {
+
+constexpr uint32_t kPrefetchMagic = 0x50524631U;  // "PRF1"
+constexpr uint32_t kPrefetchAbiVersion = 1;
+constexpr uint32_t kPrefetchAlignment = 128;
+constexpr uint32_t kPrefetchQueries = 4;
+constexpr uint32_t kPrefetchTopK = 2048;
+constexpr uint32_t kPrefetchMaxCandidates = 2048;
+constexpr uint32_t kPrefetchWqeBankSize = 256;
+
+constexpr uint32_t kPrefetchFlagValidateGlobalStatus = 1U << 0;
+constexpr uint32_t kPrefetchFlagCollectDiagnostics = 1U << 1;
+
+enum PrefetchPhase : uint32_t {
+    kPrefetchPhaseEmpty = 0,
+    kPrefetchPhaseFiltered = 1,
+    kPrefetchPhaseSubmitted = 2,
+    kPrefetchPhaseFailed = 3,
+};
+
+enum PrefetchLayoutStatus : int32_t {
+    kPrefetchLayoutOk = 0,
+    kPrefetchLayoutBadBatch = -1,
+    kPrefetchLayoutBadHistory = -2,
+    kPrefetchLayoutBadCapacity = -3,
+    kPrefetchLayoutOverflow = -4,
+};
+
+// Device-visible launch descriptor. All pointers are 64-bit addresses in the
+// device address space. The descriptor is immutable while its stream consumes it.
+struct alignas(64) NextgenPrefetchArgs {
+    uint64_t context;             // rotating::Context*
+    uint64_t global_topk_ids;     // int32[B][4][2048], read-only
+    uint64_t workspace;           // PrefetchWorkspaceHeader + payload
+    uint64_t global_stage_status; // Optional StageLaneStatus[64]
+
+    uint32_t magic;
+    uint32_t abi_version;
+    uint32_t struct_bytes;
+    uint32_t expected_global_epoch;
+
+    uint32_t batch;
+    uint32_t history;
+    uint32_t resident;
+    uint32_t token_bytes;
+
+    uint32_t topk_row_stride;     // 2048 elements
+    uint32_t topk_k;              // 2048
+    uint32_t prefetch_limit;      // 0..2048 per request
+    uint32_t candidate_capacity;  // P0: 2048 per request
+
+    uint32_t service_blocks;      // P0: equals batch
+    uint32_t wqe_bank_size;       // P0: 256
+    uint32_t flags;               // kPrefetchFlag*
+    uint32_t reserved0;
+
+    uint64_t reserved[4];
+};
+static_assert(std::is_standard_layout_v<NextgenPrefetchArgs>);
+static_assert(std::is_trivially_copyable_v<NextgenPrefetchArgs>);
+static_assert(alignof(NextgenPrefetchArgs) == 64);
+static_assert(sizeof(NextgenPrefetchArgs) == 128);
+static_assert(offsetof(NextgenPrefetchArgs, context) == 0);
+static_assert(offsetof(NextgenPrefetchArgs, magic) == 32);
+static_assert(offsetof(NextgenPrefetchArgs, batch) == 48);
+static_assert(offsetof(NextgenPrefetchArgs, topk_row_stride) == 64);
+static_assert(offsetof(NextgenPrefetchArgs, service_blocks) == 80);
+static_assert(offsetof(NextgenPrefetchArgs, reserved) == 96);
+
+// The header and all payload sections are independently 128-byte aligned.
+// Offsets are relative to the beginning of the Workspace allocation.
+struct alignas(128) PrefetchWorkspaceHeader {
+    uint32_t magic;
+    uint32_t abi_version;
+    uint32_t struct_bytes;
+    uint32_t flags;
+
+    uint32_t batch;
+    uint32_t history;
+    uint32_t bitmap_words_per_request;
+    uint32_t candidate_capacity;
+
+    uint32_t request_state_offset;
+    uint32_t request_state_stride_bytes;
+    uint32_t bitmap_offset;
+    uint32_t bitmap_stride_bytes;
+
+    uint32_t candidate_ids_offset;
+    uint32_t candidate_ids_stride_bytes;
+    uint32_t total_bytes;
+    uint32_t reserved0;
+
+    uint64_t reserved[8];
+};
+static_assert(std::is_standard_layout_v<PrefetchWorkspaceHeader>);
+static_assert(std::is_trivially_copyable_v<PrefetchWorkspaceHeader>);
+static_assert(alignof(PrefetchWorkspaceHeader) == 128);
+static_assert(sizeof(PrefetchWorkspaceHeader) == 128);
+
+// One request has exactly one writer in the P0 Prefetch Kernel.
+// CQ completion is written by the existing unique CompletePrefetch consumer;
+// the Prefetch Kernel must not claim DATA_READY on Doorbell success.
+struct alignas(128) PrefetchRequestState {
+    uint32_t generation;
+    uint32_t phase;
+    uint32_t error;
+    uint32_t candidate_count;
+    uint32_t accepted_count;
+    uint32_t submitted_wqes;
+    uint32_t submitted_batches;
+    uint32_t completed_batches;
+
+    uint64_t sq_head_begin;
+    uint64_t sq_head_end;
+    uint64_t cq_consumer_begin;
+    uint64_t cq_consumer_end;
+
+    uint32_t flags;
+    uint32_t owner;
+    uint32_t service_block;
+    uint32_t reserved0;
+    uint32_t reserved[12];
+};
+static_assert(std::is_standard_layout_v<PrefetchRequestState>);
+static_assert(std::is_trivially_copyable_v<PrefetchRequestState>);
+static_assert(alignof(PrefetchRequestState) == 128);
+static_assert(sizeof(PrefetchRequestState) == 128);
+
+// Checked host-side layout calculation. It performs no allocation and does not
+// mutate output on failure. The returned offsets describe:
+//   Header[1], RequestState[B], Bitmap[B][ceil(H/32)], CandidateIds[B][capacity].
+inline int32_t ComputePrefetchWorkspaceLayout(
+    uint32_t batch,
+    uint32_t history,
+    uint32_t candidate_capacity,
+    PrefetchWorkspaceHeader* output) noexcept {
+    if (!output || batch == 0 || batch > 16) {
+        return kPrefetchLayoutBadBatch;
+    }
+    if (history < 256 || history > 524288 || (history % 256) != 0) {
+        return kPrefetchLayoutBadHistory;
+    }
+    if (candidate_capacity != kPrefetchMaxCandidates) {
+        return kPrefetchLayoutBadCapacity;
+    }
+
+    const uint64_t bitmap_words = (uint64_t(history) + 31U) / 32U;
+    const uint64_t bitmap_bytes = bitmap_words * sizeof(uint32_t);
+    const uint64_t bitmap_stride =
+        (bitmap_bytes + kPrefetchAlignment - 1U) &
+        ~uint64_t(kPrefetchAlignment - 1U);
+    const uint64_t state_stride = sizeof(PrefetchRequestState);
+    const uint64_t candidate_stride =
+        uint64_t(candidate_capacity) * sizeof(int32_t);
+
+    const uint64_t state_offset = sizeof(PrefetchWorkspaceHeader);
+    const uint64_t bitmap_offset = state_offset + uint64_t(batch) * state_stride;
+    const uint64_t candidate_offset = bitmap_offset + uint64_t(batch) * bitmap_stride;
+    const uint64_t total_unaligned =
+        candidate_offset + uint64_t(batch) * candidate_stride;
+    const uint64_t total =
+        (total_unaligned + kPrefetchAlignment - 1U) &
+        ~uint64_t(kPrefetchAlignment - 1U);
+
+    if (bitmap_words > std::numeric_limits<uint32_t>::max() ||
+        bitmap_stride > std::numeric_limits<uint32_t>::max() ||
+        state_offset > std::numeric_limits<uint32_t>::max() ||
+        bitmap_offset > std::numeric_limits<uint32_t>::max() ||
+        candidate_offset > std::numeric_limits<uint32_t>::max() ||
+        candidate_stride > std::numeric_limits<uint32_t>::max() ||
+        total > std::numeric_limits<uint32_t>::max()) {
+        return kPrefetchLayoutOverflow;
+    }
+
+    PrefetchWorkspaceHeader layout{};
+    layout.magic = kPrefetchMagic;
+    layout.abi_version = kPrefetchAbiVersion;
+    layout.struct_bytes = sizeof(PrefetchWorkspaceHeader);
+    layout.batch = batch;
+    layout.history = history;
+    layout.bitmap_words_per_request = static_cast<uint32_t>(bitmap_words);
+    layout.candidate_capacity = candidate_capacity;
+    layout.request_state_offset = static_cast<uint32_t>(state_offset);
+    layout.request_state_stride_bytes = static_cast<uint32_t>(state_stride);
+    layout.bitmap_offset = static_cast<uint32_t>(bitmap_offset);
+    layout.bitmap_stride_bytes = static_cast<uint32_t>(bitmap_stride);
+    layout.candidate_ids_offset = static_cast<uint32_t>(candidate_offset);
+    layout.candidate_ids_stride_bytes = static_cast<uint32_t>(candidate_stride);
+    layout.total_bytes = static_cast<uint32_t>(total);
+
+    *output = layout;
+    return kPrefetchLayoutOk;
+}
+
+}  // namespace nextgen
