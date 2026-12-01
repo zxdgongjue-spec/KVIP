@@ -804,7 +804,7 @@ Expected payload semantics are computed independently:
 - Local: number of queued tasks and query-specific clipped tile count per AIV lane;
 - Global: number of shards and visible tile count per logical query row.
 
-The test also asserts pointer identity at each producer/consumer boundary:
+The test also asserts that all three StageStatus allocations are independently owned and 64-byte aligned, and checks pointer identity at each producer/consumer boundary:
 - Score output == Local input;
 - Local candidate scores == Global candidate-score input;
 - Local candidate indices == Global candidate-index input;
