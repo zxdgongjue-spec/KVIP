@@ -252,9 +252,8 @@ __aicore__ inline void Producer(__gm__ Args* a, uint32_t b) {
  if(inputError){auto status=reinterpret_cast<__gm__ uint32_t*>(ctx->rowStatus)+b*32;status[0]=inputError;status[1]=0;
   if(ctx->changeCount){
    auto count=reinterpret_cast<__gm__ uint32_t*>(ctx->changeCount)+b;
-   // Match the normal Resolver path: update changeCount without DCache.
-   // A 4-byte DCCI request can maintain the containing cache line and race
-   // with another Request updating an adjacent counter in that same line.
+   // changeCount is a packed per-Request array; counters may share a cache
+   // line. Match normal Resolver writers and avoid DCache maintenance here.
    WriteGmByPassDCache<uint32_t>(count,kLruSlots);
   }
   kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(status),128);
