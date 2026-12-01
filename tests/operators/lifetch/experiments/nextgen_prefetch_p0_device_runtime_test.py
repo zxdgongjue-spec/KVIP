@@ -216,7 +216,14 @@ def verify_workspace(np, workspace_bytes, header, epoch, expected,
         got = np.frombuffer(raw, dtype=np.uint32, count=count,
                             offset=candidate_offset + b * candidate_stride).tolist()
         assert got == exp_ids, (b, "candidate ids", got[:16], exp_ids[:16])
-        observed[b] = {"phase": phase, "error": error, "count": count}
+        ids_image = np.asarray(got, dtype=np.uint32).tobytes()
+        observed[b] = {
+            "phase": phase,
+            "error": error,
+            "count": count,
+            "ids_prefix": got[:16],
+            "ids_sha256": hashlib.sha256(ids_image).hexdigest(),
+        }
     return observed
 
 
