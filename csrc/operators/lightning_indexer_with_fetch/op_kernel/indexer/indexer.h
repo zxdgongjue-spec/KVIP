@@ -64,7 +64,7 @@ public:
                                 __gm__ uint8_t *sparseIndices,
                                 __gm__ uint8_t *workspace, const QLITilingData *__restrict tiling, TPipe *tPipe);
     __aicore__ inline void Process();
-    template <SequenceLiPhase Phase>
+    template <SequenceLiPhase Phase, bool Reassign = false>
     __aicore__ inline void ProcessSequenceSplit();
 
     // =================================类型定义区=================================
@@ -88,9 +88,19 @@ public:
 public:
     rotating::RuntimeShape runtimeShape_;
     bool sequenceSplit_ = false;
+#if KVIP_FIXED_SCORE_SHARDS
+    __gm__ uint32_t* fixedReady_ = nullptr;
+    __gm__ uint32_t* fixedColdReceipts_ = nullptr;
+#endif
     bool sequenceTopKOnly_ = false;
 #if !V9_UBMEM
     GM_ADDR rotationContext_ = nullptr;
+#if KVIP_LARGE_BATCH_LI
+    uint32_t assignedRow_ = 0;
+    __aicore__ inline void ProcessLargeScore(uint32_t begin, uint32_t end, bool cold, bool loadThreshold = true,
+                                            bool banksPrimed = false);
+    __aicore__ inline void ProcessLargeThreshold(uint32_t query);
+#endif
 #endif
 private:
     static constexpr uint32_t HEAD_DIM = 128;
@@ -460,7 +470,13 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::Init(__gm__ uint8_t *q
 
     // 获取分核信息
     if (sequenceSplit_) {
+#if KVIP_LARGE_BATCH_LI
+        splitCoreInfo.bN2Start = assignedRow_;
+#elif KVIP_FIXED_SCORE_SHARDS
+        splitCoreInfo.bN2Start = (aiCoreIdx % runtimeShape_.liCores) / 2;
+#else
         splitCoreInfo.bN2Start = aiCoreIdx / 2;
+#endif
         splitCoreInfo.bN2End = splitCoreInfo.bN2Start;
         splitCoreInfo.s2End = constInfo.kSeqSize / constInfo.s2BaseSize - 1;
     } else {
@@ -474,7 +490,13 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::Init(__gm__ uint8_t *q
     GlobalTensor<SCORE_T> scoreGm; // 存放vec核写出的score
     uint64_t singleCoreScoreSize = constInfo.s1BaseSize * QLICommon::Align((uint64_t)constInfo.kSeqSize,
                                     (uint64_t)constInfo.s2BaseSize)  * sizeof(SCORE_T);
+#if KVIP_LARGE_BATCH_LI
+    const uint32_t scoreRow = assignedRow_;
+#elif KVIP_FIXED_SCORE_SHARDS
+    uint32_t scoreRow = sequenceSplit_ ? splitCoreInfo.bN2Start : aiCoreIdx;
+#else
     uint32_t scoreRow = sequenceSplit_ ? aiCoreIdx / 2 : aiCoreIdx;
+#endif
     scoreGm.SetGlobalBuffer((__gm__ SCORE_T *)(workspace + scoreRow * singleCoreScoreSize));
     offset += GetBlockNum() * singleCoreScoreSize;
 
@@ -688,14 +710,26 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
 #else
         info.isFirstS2InnerLoop = loop == 0;
 #endif
+#if KVIP_FIXED_SCORE_SHARDS
+        // A split can stop after the first 128 tokens of a 256-token K bank.
+        // Retire that bank before jumping to a different span. Q remains
+        // resident across both window boundaries and the hot-to-ABC jump.
+        info.isLastS2InnerLoop = tile + 1 == end;
+        info.retainQuery = !last;
+#else
         info.isLastS2InnerLoop = last && tile + 1 == end;
+#endif
 #if !V9_UBMEM
         info.reuseQuery = newQuery && tile == begin;
 #endif
         if ASCEND_IS_AIC {
             matmulService.ComputeMm1(info);
         } else {
+#if KVIP_LARGE_BATCH_LI
+            vectorService.ProcessVec1(info, 0, false, shard == 2);
+#else
             vectorService.ProcessVec1(info, shard, tile + 1 == end);
+#endif
         }
     }
 #if !V9_UBMEM
@@ -748,11 +782,20 @@ __aicore__ inline bool QuantLightningIndexerKernel<QLIT>::ScoreRecent(
 }
 
 template <typename QLIT>
-template <SequenceLiPhase Phase>
+template <SequenceLiPhase Phase, bool Reassign>
 __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
 {
     uint32_t batch = splitCoreInfo.bN2Start;
     uint32_t shard = aiCoreIdx % 2;
+#if KVIP_FIXED_SCORE_SHARDS
+    const uint32_t parts = Reassign
+        ? GetBlockNum() / runtimeShape_.liCores
+        : fixed_score::GroupsPerRow(runtimeShape_.batch) / 2;
+    const uint32_t part = aiCoreIdx / runtimeShape_.liCores;
+    const uint32_t recentPart = shard * parts + part, recentParts = 2 * parts;
+#else
+    const uint32_t recentPart = shard, recentParts = 2;
+#endif
     CalcGS1LoopParams(batch);
     CalcS2LoopParams(batch, 0);
 
@@ -795,7 +838,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
             bool hasRecent = false;
             if (potentiallyRecent) {
                 auto recentRange = kvip_recent_index::RecentRange(ctxRecent, tempLoopInfo.bIdx, recentEnd);
-                auto recentTiles = kvip_recent_index::Tiles(recentRange, shard, 2);
+                auto recentTiles = kvip_recent_index::Tiles(recentRange, recentPart, recentParts);
                 hasRecent = recentTiles.begin != recentTiles.end;
             }
 #endif
@@ -803,30 +846,127 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
 #if !V9_UBMEM
             // Keep Q and its scale until the shard's recent tail finishes. Key
             // and key-scale banks still drain at each discontinuous range.
+#if KVIP_FIXED_SCORE_SHARDS
+            auto hot = fixed_score::Split(shard * half, (shard + 1) * half, part, parts);
+            ScanSequenceHalf(hot.begin, hot.end, shard, loop, scaleLoop, !hasRecent, false);
+#else
             ScanSequenceHalf(shard * half, (shard + 1) * half, shard, loop, scaleLoop, !hasRecent, false);
-            if (hasRecent) ScoreRecent(loop, 0, shard, 2, true);
+#endif
+            if (hasRecent) ScoreRecent(loop, 0, recentPart, recentParts, true);
 #else
             ScanSequenceHalf(shard * half, (shard + 1) * half, shard, loop, scaleLoop, true);
 #endif
         } else {
-            uint32_t halfTokens = rotating::SequenceHalfWindow(runtimeShape_);
+            uint32_t scanEnd = runtimeShape_.history;
+#if KVIP_URMA_WINDOW_LI
+            auto ends = reinterpret_cast<__gm__ const uint32_t*>(
+                reinterpret_cast<__gm__ rotating::Context*>(rotationContext_)->queryEnds);
+            scanEnd = rotating::ActiveScanHistory(runtimeShape_, ends, batch);
+#endif
+            uint32_t halfTokens = rotating::SequenceHalfWindow(runtimeShape_, scanEnd);
             uint32_t half = halfTokens / S2_BASE_SIZE;
-            uint32_t serviceEpoch = rotating::ServiceRank(runtimeShape_.batch, runtimeShape_.splitQ,
-                                                          aiCoreIdx) / runtimeShape_.serviceAics;
+#if KVIP_FIXED_SCORE_SHARDS
+            const uint32_t logicalCore = Reassign ? aiCoreIdx - part * runtimeShape_.liCores : aiCoreIdx;
+            const uint32_t ownerEpoch = rotating::ServiceRank(runtimeShape_.batch, runtimeShape_.splitQ,
+                                                             logicalCore) / runtimeShape_.serviceAics;
+            const uint32_t serviceEpoch = part == 0 ? ownerEpoch : runtimeShape_.rounds;
+            const bool retireOwner = Reassign && runtimeShape_.batch >= 4;
+#else
+            const uint32_t serviceEpoch = rotating::ServiceRank(runtimeShape_.batch, runtimeShape_.splitQ,
+                                                               aiCoreIdx) / runtimeShape_.serviceAics;
+#endif
+            uint32_t serviceHalf = halfTokens;
             if ASCEND_IS_AIV {
+#if KVIP_URMA_WINDOW_LI
+                // Each scorer serves a lane which may own a different request.
+                const uint32_t lane = rotating::ServiceLane(runtimeShape_.batch, runtimeShape_.splitQ,
+                    runtimeShape_.serviceAics, aiCoreIdx, tmpBlockIdx % 2);
+                if (runtimeShape_.history > rotating::kShortQ4History && lane != batch % runtimeShape_.serviceLanes) {
+                    serviceHalf = rotating::SequenceHalfWindow(runtimeShape_,
+                        rotating::ActiveScanHistory(runtimeShape_, ends, lane));
+                }
+#endif
                 vectorService.LoadSequenceSplitThresholds(batch);
-                vectorService.PrepareRotationProgress();
-                if (serviceEpoch == 0) vectorService.RotateFetch(0, halfTokens);
+#if KVIP_FIXED_SCORE_SHARDS
+                // The original half-owner can publish its own contiguous
+                // prefix tile by tile. Helpers never expose a hole.
+                if (!part)
+#endif
+                    vectorService.PrepareRotationProgress();
+                if (serviceEpoch == 0) vectorService.RotateFetch(0, serviceHalf);
             }
             uint32_t begin = resident_ / S2_BASE_SIZE + shard * half;
             for (uint32_t epoch = 1; epoch < runtimeShape_.rounds; ++epoch, begin += 2 * half) {
                 uint32_t end = begin + half;
-                if (end > runtimeShape_.history / S2_BASE_SIZE) end = runtimeShape_.history / S2_BASE_SIZE;
-                ScanSequenceHalf(begin, end, shard, loop, scaleLoop, epoch + 1 == runtimeShape_.rounds);
+                if (end > scanEnd / S2_BASE_SIZE) end = scanEnd / S2_BASE_SIZE;
+#if KVIP_FIXED_SCORE_SHARDS
+                const uint32_t firstPart = fixed_score_reassign::FirstPart(retireOwner, ownerEpoch, epoch);
+                const uint32_t previousPart = fixed_score_reassign::FirstPart(retireOwner, ownerEpoch, epoch - 1);
+                // The owner stays on its previous window's Service work. Its
+                // peers cover the next score span and elect the first peer.
+                if (part < firstPart) continue;
                 if ASCEND_IS_AIV {
-                    if (serviceEpoch == epoch) vectorService.RotateFetch(epoch, halfTokens);
+                    if (retireOwner) vectorService.fixedHelper_ = part != 0 || firstPart != previousPart;
+                }
+                auto slice = fixed_score::Split(begin, end, part - firstPart, parts - firstPart);
+                const bool lastScore = epoch + 1 == runtimeShape_.rounds ||
+                    (epoch + 2 == runtimeShape_.rounds &&
+                     part < fixed_score_reassign::FirstPart(retireOwner, ownerEpoch, epoch + 1));
+                ScanSequenceHalf(slice.begin, slice.end, shard, loop, scaleLoop, lastScore);
+                if ASCEND_IS_AIV {
+                    // Each original half has multiple disjoint producers. Make
+                    // its contiguous end visible only after this lane of each
+                    // producer has written its two queries' scores and hit bits.
+                    SetFlag<HardEvent::MTE3_S>(EVENT_ID5);
+                    WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
+                    uint32_t lane = tmpBlockIdx % 2;
+                    if constexpr (Reassign) {
+                        if (fixedColdReceipts_ && lane == 0 && slice.begin < slice.end) {
+                            auto line = fixedColdReceipts_ + aiCoreIdx * 32;
+                            line[epoch] = 1;
+                            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+                        }
+                    }
+                    const bool leads = part == firstPart;
+                    if (leads) {
+                        if (firstPart != previousPart) {
+                            auto prior = fixedReady_ + ((logicalCore + previousPart * runtimeShape_.liCores) * 2 + lane) * 32;
+                            do {
+                                kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(prior), 128);
+                            } while (*reinterpret_cast<__gm__ volatile uint32_t*>(prior) < epoch - 1);
+                        }
+                        for (uint32_t other = firstPart + 1; other < parts; ++other) {
+                            auto line = fixedReady_ + ((logicalCore + other * runtimeShape_.liCores) * 2 + lane) * 32;
+                            do {
+                                kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+                            } while (*reinterpret_cast<__gm__ volatile uint32_t*>(line) < epoch);
+                        }
+                        vectorService.PublishFixedHalf(batch, lane, shard, end * S2_BASE_SIZE);
+                        if (retireOwner) {
+                            // For a handoff, a leader signals only after its
+                            // complete contiguous half is visible in GM.
+                            SetFlag<HardEvent::MTE3_S>(EVENT_ID5);
+                            WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
+                        }
+                    }
+                    if (!leads || retireOwner) {
+                        auto line = fixedReady_ + tmpBlockIdx * 32;
+                        *line = epoch;
+                        kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+                    }
+                }
+#else
+                ScanSequenceHalf(begin, end, shard, loop, scaleLoop, epoch + 1 == runtimeShape_.rounds);
+#endif
+                if ASCEND_IS_AIV {
+                    if (serviceEpoch == epoch) vectorService.RotateFetch(epoch, serviceHalf);
                 }
             }
+#if KVIP_WINDOW_Q1
+            if ASCEND_IS_AIV {
+                vectorService.HelpLastWindowQ1(halfTokens);
+            }
+#endif
         }
 
         if ASCEND_IS_AIV {

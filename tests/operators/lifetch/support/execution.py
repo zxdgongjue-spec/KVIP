@@ -30,6 +30,7 @@ from diagnostics import actual_reads, collect_core, completion_failures, core_su
 from kvip.adapters.kvaf import UbmemLease
 from kvip.cache.index_storage import IndexCacheStorage
 from kvip.operators.lifetch.forward import LIFetchForward
+from kvip.operators.lifetch.geometry import LARGE_BATCHES
 from kvip.operators.lifetch.index_update import DirectIndexUpdate, UbmemIndexUpdate
 from kvip.operators.lifetch.workspace import UbmemWorkspace
 from kvip.operators.lifetch_ubmem.binding import UbmemBinding
@@ -233,7 +234,7 @@ def launch(config, directory):
                      environment=environment, show_case_details=config.mode not in ('bench', 'diagnose'))
 
 
-def run_config(path, shared_pool=None):
+def run_config(path, shared_pool=None, *, split_misses=True):
     """Internal worker protocol; the sole user-facing entry remains test_lifetch."""
     import json
 
@@ -244,8 +245,10 @@ def run_config(path, shared_pool=None):
     config.kvaf_root = Path(config.kvaf_root).resolve()
     config.output = path.parent
     use_pool = config.mode in ('bench', 'diagnose')
-    if use_pool and config.input == 'synthetic' and shared_pool is None:
-        pool = BenchPool(config)
+    if use_pool and config.input == 'synthetic' and split_misses:
+        # Wide cases use dedicated Get queues. Avoid holding a pool allocation
+        # while provisioning an independent runtime for a wide case.
+        pool = None if any(batch in LARGE_BATCHES for batch in config.batches) else BenchPool(config)
         misses = config.miss_percent if isinstance(config.miss_percent, list) else [config.miss_percent]
         failed = 0
         try:
@@ -253,22 +256,23 @@ def run_config(path, shared_pool=None):
                 child = path.parent / f'miss{miss:g}' / 'config.json'
                 atomic_json(child, {**json.loads(path.read_text()), 'miss_percent': miss})
                 progress(path.parent, f'BENCH START miss={miss:g} batches={config.batches}')
-                failed |= run_config(child, shared_pool=pool)
+                failed |= run_config(child, shared_pool=pool, split_misses=False)
                 cases_log = child.parent / 'cases.log'
                 if cases_log.is_file():
                     with (path.parent / 'cases.log').open('a') as output:
                         output.write(cases_log.read_text())
                 progress(path.parent, f'BENCH DONE miss={miss:g}')
-            pool.close()
-            stats = dict(transport=config.transport, max_batch=max(config.batches),
-                         cases=pool.borrows, runtime_workers=pool.workers,
-                         put_bytes=max(config.batches) * config.history * 656,
-                         additional_case_put_bytes=0, initialization_seconds=pool.phase_times)
-            atomic_json(path.parent / 'pool.json', stats)
-            pool_line = f'BENCH SHARED POOL: {stats}'
-            with (path.parent / 'cases.log').open('a') as output:
-                output.write(pool_line + '\n')
-            print(pool_line, flush=True)
+            if pool is not None:
+                pool.close()
+                stats = dict(transport=config.transport, max_batch=max(config.batches),
+                             cases=pool.borrows, runtime_workers=pool.workers,
+                             put_bytes=max(config.batches) * config.history * 656,
+                             additional_case_put_bytes=0, initialization_seconds=pool.phase_times)
+                atomic_json(path.parent / 'pool.json', stats)
+                pool_line = f'BENCH SHARED POOL: {stats}'
+                with (path.parent / 'cases.log').open('a') as output:
+                    output.write(pool_line + '\n')
+                print(pool_line, flush=True)
         except BaseException:
             # Unknown transfer completion: retain registered buffers until process exit.
             import traceback
@@ -300,6 +304,11 @@ def run_config(path, shared_pool=None):
             defaults.update(input='real', warmup=0, iterations=1)
             config = SimpleNamespace(**defaults)
         code = run_real(config, path.parent)
+        atomic_json(path.parent / 'worker-result.json', dict(exit_code=code))
+        return code
+    if getattr(config, 'check_suite', None) == 'long-history':
+        from long_history import check_max_history
+        code = check_max_history(config, path.parent, run_path)
         atomic_json(path.parent / 'worker-result.json', dict(exit_code=code))
         return code
     if getattr(config, 'check_suite', None) == 'stateful':
@@ -735,10 +744,14 @@ def native_payload(torch: Any, batch: int, tokens: int) -> Any:
     return torch.stack(rows)
 
 
-def create_kvaf_runtime(sdk, get_kernel, put_kernel, token_bytes, block_size, device_id, workers, transport):
+def create_kvaf_runtime(sdk, get_kernel, put_kernel, token_bytes, block_size, device_id, workers, transport,
+                        *, get_jettys=2):
     put = sdk.PutExecutionConfig(transport, "aiv")
     get = sdk.GetExecutionConfig(transport, "aiv", "direct")
-    jets = {"jettys": 2} if transport == "urma" else {}
+    # The URMA Put provider admits at most two jettys per worker. Only Get
+    # needs extra queues for the independent prefetch and per-query reads.
+    put_jets = {"jettys": 2} if transport == "urma" else {}
+    get_jets = {"jettys": get_jettys} if transport == "urma" else {}
     return sdk.NpuRuntime(
         batch_get_token_bytes=token_bytes,
         batch_get_tokens_per_block=block_size,
@@ -746,8 +759,8 @@ def create_kvaf_runtime(sdk, get_kernel, put_kernel, token_bytes, block_size, de
         transport_mode=transport,
         default_put=put,
         default_get=get,
-        put_resources=[(put, sdk.ExecutionResources(cores=workers, kernel_path=str(put_kernel), **jets))],
-        get_resources=[(get, sdk.ExecutionResources(cores=workers, kernel_path=str(get_kernel), **jets))],
+        put_resources=[(put, sdk.ExecutionResources(cores=workers, kernel_path=str(put_kernel), **put_jets))],
+        get_resources=[(get, sdk.ExecutionResources(cores=workers, kernel_path=str(get_kernel), **get_jets))],
     )
 
 
@@ -1438,13 +1451,21 @@ class NativeMtp:
         self.profiling = torch.empty((self.batch, 8, 32), dtype=torch.int64, device=device)
         self.initial_payload = (
             torch.stack(
-                [owner.session.cpu_payload[row, ids] for row, ids in enumerate(self.reverse_initial.cpu().long())]
+                [self.cpu_tokens(row, ids) for row, ids in enumerate(self.reverse_initial.cpu().long())]
             )
             .reshape(-1, self.token_bytes)
             .to(device)
         )
         self.output = self.initial_payload.clone()
         self.total = self.counts[self.batch :]
+
+    def cpu_tokens(self, row, ids):
+        """Reference bytes for exactly these logical IDs, outside every timed launch."""
+        session = self.owner.session
+        pages = getattr(session, 'replay_pages', None)
+        if pages is None:
+            return session.cpu_payload[row, ids]
+        return self.torch.from_numpy(pages.token_payload(row, ids.numpy()))
 
     def reset(self):
         self.forward.copy_(self.initial)
@@ -1530,7 +1551,7 @@ class NativeMtp:
                 expected = reference[row, ids[row].to(output.device)]
             else:
                 actual = output[row, slots]
-                expected = self.owner.session.cpu_payload[row, ids[row]]
+                expected = self.cpu_tokens(row, ids[row])
             if not self.torch.equal(actual, expected):
                 raise ValueError(f"native_mtp_payload_mismatch:row={row}")
         return counts
@@ -3594,11 +3615,16 @@ class NativeReplayState:
         for row in range(self.batch):
             hot = initial.captured_hot_valid[row] != 0
             mapping[row, initial.captured_layout[row, :self.resident][hot]] = np.flatnonzero(hot)
-        if not hasattr(pages, 'cpu_payload'):
-            pages.cpu_payload = torch.from_numpy(np.stack([
-                pages.token_payload(row, np.arange(self.history)) for row in range(self.batch)]))
-        session = SimpleNamespace(runtime=runtime, device_table=table, batch_get_attempted=False,
-                                  cpu_payload=pages.cpu_payload)
+        session = SimpleNamespace(runtime=runtime, device_table=table, batch_get_attempted=False)
+        if self.batch > 16 and not hasattr(pages, 'cpu_payload'):
+            # A BS32 all-history reference would materialize 2.57 GiB twice in
+            # list + stack, although only the initial hot and selected KV are read.
+            session.replay_pages = pages
+        else:
+            if not hasattr(pages, 'cpu_payload'):
+                pages.cpu_payload = torch.from_numpy(np.stack([
+                    pages.token_payload(row, np.arange(self.history)) for row in range(self.batch)]))
+            session.cpu_payload = pages.cpu_payload
         owner = SimpleNamespace(batch=self.batch, resident_budget=self.stride,
                                 cache_map=torch.from_numpy(mapping).to(device), lease=None, session=session)
         self.native = NativeMtp(torch, device, owner, self.fixture, source_tokens=self.history,
@@ -3936,15 +3962,22 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
     cann, headers = kvaf_build_paths(build)
     soc = acl.get_soc_name()
     aics = query_device_resources(cann, config.device)['effective_aic']
-    _, registration, _ = _load_native_operators('c8_offload')
-    registration.require_a5_dsa_registration(('lidu_fused_batch_get_prepare_mtp_out',))
     g = initial.geometry
+    if g['batch'] in LARGE_BATCHES and (config.transport != 'urma' or aics != 32 or g['heads'] != 32):
+        raise ValueError('BS20/24/28/32 requires URMA with 32 AICs and 32 Index heads')
+    if not fused:
+        _, registration, _ = _load_native_operators('c8_offload')
+        registration.require_a5_dsa_registration(('lidu_fused_batch_get_prepare_mtp_out',))
     width = g['token_bytes']
     workers = 40 if fused and config.transport == 'urma' else 2
+    get_jettys = 2
+    if fused and g['batch'] in LARGE_BATCHES:
+        workers = 32
+        get_jettys = (5 * g['batch'] + workers - 1) // workers
     borrowed = shared_pool.borrow(torch, device, g['batch'], g['history'], workers) if shared_pool else None
     runtime = borrowed.runtime if borrowed else create_kvaf_runtime(
         kvaf, build / 'bin/kvaf_execute_batch_get_kernels.o', build / 'bin/kvaf_execute_batch_put_kernels.o',
-        width, 128, config.device, workers, config.transport)
+        width, 128, config.device, workers, config.transport, get_jettys=get_jettys)
     state = graph = table = resources = None
     batch_states = []
     pending = False
@@ -3978,7 +4011,7 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
         expanded = SimpleNamespace(addresses=view.addresses[indices].contiguous(),
                                    valid=view.valid[indices].contiguous())
         page_addresses = expanded.addresses.cpu().numpy().view(np.uint64).reshape(g['batch'], -1)
-        logical_addresses = (page_addresses[:, :, None] + np.arange(128) * width).reshape(g['batch'], -1)
+        logical_addresses = (page_addresses[:, :, None] + np.arange(128, dtype=np.uint64) * np.uint64(width)).reshape(g['batch'], -1)
         if fused:
             if config.transport == 'urma':
                 (library,) = build_libraries(cache_dir=build / 'lifetch', cann=cann, headers=headers, soc=soc)
@@ -4142,14 +4175,13 @@ def run_synthetic_batch(config, directory, *, shared_pool=None):
     fixture = directory / 'fixture'
     key = ('graph_batch', config.history, config.resident, config.miss_percent,
            config.index_heads, config.seed)
-    pool = shared_pool or BenchPool(config)
-    owns_pool = shared_pool is None
-    if key in pool.fixtures:
-        fixture = pool.fixtures[key]
+    if shared_pool is not None and key in shared_pool.fixtures:
+        fixture = shared_pool.fixtures[key]
     else:
         prepare_compact_fixture(fixture, config.history, config.resident, config.miss_percent,
                                 config.index_heads, config.seed)
-        pool.fixtures[key] = fixture
+        if shared_pool is not None:
+            shared_pool.fixtures[key] = fixture
     h, r, heads = config.history, config.resident, config.index_heads
     # The previous synthetic runner treats physical fixture rows as logical
     # tokens. Preserve that identity and the exact Q/Index/scale bit patterns.
@@ -4166,45 +4198,42 @@ def run_synthetic_batch(config, directory, *, shared_pool=None):
     while slot >= 0:
         chain.append(slot); slot = int(policy.next[0, slot])
     failed = False
-    try:
-        for batch in config.batches:
-            def rows(value):
-                return np.broadcast_to(value, (batch, *value.shape))
-            g = dict(batch=batch, history=h, resident=r, heads=heads, token_bytes=TOKEN_BYTES,
-                     output_stride=r, sparse_mode=0)
-            inputs = ReplayRound(1, 1, tuple((0, str(i), i+1) for i in range(batch)), g,
-                rows(keys), rows(scales), rows(query), rows(weights), rows(qscale),
-                np.full((batch, 4), h, np.int32), np.zeros((batch, 2), np.int32),
-                np.ones((batch, h), np.uint8), tuple(tuple(None for _ in range(h//128)) for _ in range(batch)),
-                rows(np.arange(h)), np.ones((batch, r), np.int32), rows(np.asarray(chain, np.int32)),
-                (str(fixture),), rows(scores), np.ones((batch, 4, h), bool))
-            class Sequence:
-                rounds = ((SimpleNamespace(source_round=1, manifest_path=fixture/'fixture.json'),),)
-                def __iter__(self):
-                    yield inputs
-            sequence = Sequence()
-            pages = ReplayPagePlan(sequence)
-            # Shared DDR already holds payload(request, token), as before.
+    for batch in config.batches:
+        def rows(value):
+            return np.broadcast_to(value, (batch, *value.shape))
+        g = dict(batch=batch, history=h, resident=r, heads=heads, token_bytes=TOKEN_BYTES,
+                 output_stride=r, sparse_mode=0)
+        inputs = ReplayRound(1, 1, tuple((0, str(i), i+1) for i in range(batch)), g,
+            rows(keys), rows(scales), rows(query), rows(weights), rows(qscale),
+            np.full((batch, 4), h, np.int32), np.zeros((batch, 2), np.int32),
+            np.ones((batch, h), np.uint8), tuple(tuple(None for _ in range(h//128)) for _ in range(batch)),
+            rows(np.arange(h)), np.ones((batch, r), np.int32), rows(np.asarray(chain, np.int32)),
+            (str(fixture),), rows(scores), np.ones((batch, 4, h), bool))
+        class Sequence:
+            rounds = ((SimpleNamespace(source_round=1, manifest_path=fixture/'fixture.json'),),)
+            def __iter__(self):
+                yield inputs
+        sequence = Sequence()
+        pages = ReplayPagePlan(sequence)
+        if shared_pool is not None:
+            # Shared DDR uses logical token IDs instead of replay page IDs.
             from workloads import payload
             pages.token_payload = lambda row, ids: payload(row, np.asarray(ids))
-            folder = directory / f'case-b{batch}'
-            results = {}
-            for name in ('serial', 'fused'):
-                results[name] = run_path(config, folder / name, sequence, pages,
-                                         fused=name == 'fused', shared_pool=pool)
-                report = dict(batch=batch, miss_percent=config.miss_percent, input='synthetic',
-                              correctness='NOT_RUN', execution='INCOMPLETE',
-                              timing={'native_chain': results['serial']['all_rounds']})
-                if 'fused' in results:
-                    report.update(execution='COMPLETED', correctness='PASS' if all(
-                        result['correctness']=='PASS' for result in results.values()) else 'FAIL')
-                    report['timing']['prototype_with_update'] = results['fused']['all_rounds']
-                atomic_json(folder / 'report.json', report)
-            failed |= report['correctness'] != 'PASS'
-        return int(failed)
-    finally:
-        if owns_pool:
-            pool.close()
+        folder = directory / f'case-b{batch}'
+        results = {}
+        for name in ('serial', 'fused'):
+            results[name] = run_path(config, folder / name, sequence, pages,
+                                     fused=name == 'fused', shared_pool=shared_pool)
+            report = dict(batch=batch, miss_percent=config.miss_percent, input='synthetic',
+                          correctness='NOT_RUN', execution='INCOMPLETE',
+                          timing={'native_chain': results['serial']['all_rounds']})
+            if 'fused' in results:
+                report.update(execution='COMPLETED', correctness='PASS' if all(
+                    result['correctness']=='PASS' for result in results.values()) else 'FAIL')
+                report['timing']['prototype_with_update'] = results['fused']['all_rounds']
+            atomic_json(folder / 'report.json', report)
+        failed |= report['correctness'] != 'PASS'
+    return int(failed)
 
 
 def run_real(config, directory):

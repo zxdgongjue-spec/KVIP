@@ -35,6 +35,9 @@
 #if KVIP_URMA_WINDOW_LI
 #include "window_rank_pair.h"
 #endif
+#if KVIP_WINDOW_Q1
+#include "window_q1.h"
+#endif
 #endif
 
 namespace QLIKernel {
@@ -47,6 +50,9 @@ public:
     rotating::RuntimeShape runtimeShape_;
 #if !V9_UBMEM
 #include "incremental_methods.h"
+#if KVIP_LARGE_BATCH_LI
+#include "large_window_pair.h"
+#endif
 #endif
     __aicore__ inline void SetRotationContext(GM_ADDR p) {
         rotationContext_ = p;
@@ -54,6 +60,65 @@ public:
         rotationProgressGm_.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(
             reinterpret_cast<__gm__ rotating::Context*>(p)->progress));
     }
+#if KVIP_WINDOW_Q1
+    GM_ADDR windowQ1_ = nullptr;
+    bool windowQ2_ = false;
+
+    __aicore__ inline void HelpWindowQ1(uint32_t row, uint32_t query, uint32_t half) {
+        fixed_window_q1::Wait(windowQ1_, row, 0);
+        const uint32_t end = query + (windowQ2_ ? 2 : 1);
+        for (uint32_t q = query; q < end; ++q) {
+            RunWindowQ1(row, q, half, runtimeShape_.rounds - 1);
+            PublishWindowQuery(row, q);
+        }
+    }
+
+    __aicore__ inline void HelpLastWindowQ1(uint32_t half) {
+        if (!windowQ1_) return;
+#if KVIP_FIXED_SCORE_SHARDS
+        // Fixed score part 0 already owns every Service epoch. Part 1 has
+        // no Service work and has published its final score before this hook.
+        const uint32_t firstHelper = runtimeShape_.liCores * 2;
+        if (blockId_ < firstHelper) return;
+        const uint32_t helper = blockId_ - firstHelper;
+        const uint32_t row = helper / fixed_window_q1::kQueryCount;
+        const uint32_t query = helper % fixed_window_q1::kQueryCount + 1;
+        if (row < runtimeShape_.batch && query < fixed_window_q1::kQueryCount) {
+            PipeBarrier<PIPE_ALL>();
+            HelpWindowQ1(row, query, half);
+        }
+#else
+        // Each earlier Service owner finishes all Score and its own epoch
+        // before helping the last owner on the same lane.
+        const uint32_t rank = rotating::ServiceRank(runtimeShape_.batch, runtimeShape_.splitQ, blockId_ / 2);
+        const uint32_t query = rank / runtimeShape_.serviceAics + 1;
+        // Q2 reuses the retired lane originally assigned Query 2 for both
+        // upper queries. The last Service owner handles both lower queries.
+        if (query >= fixed_window_q1::kQueryCount || (windowQ2_ && query != 2)) return;
+        const uint32_t lane = (rank % runtimeShape_.serviceAics) * 2 + blockId_ % 2;
+        PipeBarrier<PIPE_ALL>();
+        for (uint32_t row = lane; row < runtimeShape_.batch; row += runtimeShape_.serviceLanes) {
+            HelpWindowQ1(row, query, half);
+        }
+#endif
+    }
+#endif
+#if KVIP_FIXED_SCORE_SHARDS
+    bool fixedHelper_ = false;
+    __aicore__ inline void PublishFixedHalf(uint32_t row, uint32_t lane, uint32_t half, uint32_t end) {
+        auto values = scoreOutLocal_.template ReinterpretCast<uint32_t>();
+        Duplicate(values, end, 16);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        DataCopyExtParams publish{2, 32, 0, 96, 0};
+        DataCopyPad(rotationProgressGm_[(row * SIM_Q + lane * 2) * 32 + half * 16], values, publish);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        // The temporary DMA source aliases the original per-tile table.
+        // Regenerate it before the first tile of the next contiguous prefix.
+        rotationProgressBase_ = UINT32_MAX;
+    }
+#endif
     __aicore__ inline void PrepareRotationProgress() {
         // Prefix scores have been published; this 4KB output is dead until final TopK.
         PipeBarrier<PIPE_ALL>();
@@ -68,13 +133,16 @@ public:
     __aicore__ inline LocalTensor<uint32_t> TerminalScratch() { return topkSharedTmpLocal_; }
     __aicore__ inline LocalTensor<uint32_t> TerminalIds() { return indicesOutLocal_; }
     __aicore__ inline LocalTensor<uint32_t> TerminalWork() { return mrgValueLocal_.template ReinterpretCast<uint32_t>(); }
-    __aicore__ inline void TerminalQuery(uint32_t query) {
+    template<bool LargeBatch = false>
+    __aicore__ inline void TerminalQuery(uint32_t query, uint32_t scanHistory) {
         exportWindowCold_=true;rankTrace_=false;rankedEpoch_=runtimeShape_.rounds;
         incrementalMetadataActive_=false;incrementalHasNext_=false;
         windowCoveredEmpty_=false;
-        uint32_t half=rotating::SequenceHalfWindow(runtimeShape_);
-        rankHalf_=half;rankReady_=uint64_t(runtimeShape_.history)|(uint64_t(runtimeShape_.history)<<32);
-        AdvanceIncremental(query,runtimeShape_.history,half?runtimeShape_.history:0,half);
+        // Replay the same shard boundaries as the LI producers. Score, mask
+        // and covered-row addresses still use the bound physical history.
+        uint32_t half=LargeBatch ? 0U : rotating::SequenceHalfWindow(runtimeShape_,scanHistory);
+        rankHalf_=half;rankReady_=uint64_t(scanHistory)|(uint64_t(scanHistory)<<32);
+        AdvanceIncremental<LargeBatch>(query,scanHistory,half?scanHistory:0,half);
         JoinColdOutput();
         if(incrementalOutputPending_){WaitFlag<HardEvent::MTE3_V>(EVENT_ID6);incrementalOutputPending_=false;}
         PipeBarrier<PIPE_ALL>();
@@ -82,7 +150,8 @@ public:
     }
 // Included inside the private terminal QLIVector class only.
 // The production hot/cold/window QLIVector is not changed.
-__aicore__ inline uint32_t TerminalQueryRuntime(uint32_t query) {
+template<bool LargeBatch = false>
+__aicore__ inline uint32_t TerminalQueryRuntime(uint32_t query, uint32_t scanHistory) {
     auto ctx=reinterpret_cast<__gm__ rotating::Context*>(rotationContext_);
     const uint32_t valid=ctx->queryEnds?
         reinterpret_cast<__gm__ uint32_t*>(ctx->queryEnds)[query]:runtimeShape_.history;
@@ -99,15 +168,39 @@ __aicore__ inline uint32_t TerminalQueryRuntime(uint32_t query) {
         PipeBarrier<PIPE_ALL>();
         return missing?1U:0U;
     }
-    TerminalQuery(query);
+    TerminalQuery<LargeBatch>(query,scanHistory);
     return 0;
 }
 
 #endif
     __aicore__ inline void RotateFetch(uint32_t epoch, uint32_t sequenceHalfWindow = 0) {
 #if !V9_UBMEM
-        AdvanceWindow(epoch,sequenceHalfWindow);
+#if KVIP_LARGE_BATCH_LI
+        if (epoch == 0) {
+            // LI2 already produced the four lists while their winners were in UB.
+            if (streamingWorkspace_ &&
+                (reinterpret_cast<__gm__ pipeline_ab::Args*>(streamingWorkspace_)->prefetchCount & 0x80000000U)) {
+                auto ctx = reinterpret_cast<__gm__ rotating::Context*>(rotationContext_);
+                uint32_t lane = rotating::ServiceLane(runtimeShape_.batch, runtimeShape_.splitQ,
+                    runtimeShape_.serviceAics, blockId_ / 2, blockId_ % 2);
+                auto event = reinterpret_cast<__gm__ rotating::Event*>(ctx->events) + lane;
+                uint64_t now = GetSystemCycle();
+                event->waitBegin = now;
+                auto stamp = reinterpret_cast<__gm__ uint64_t*>(event->pad);
+                stamp[2] = now;
+                stamp[3] = now;
+                stamp[4] = 0;
+                kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(event), 128);
+            }
+        } else
 #endif
+        {
+            AdvanceWindow(epoch, sequenceHalfWindow);
+        }
+#endif
+        PostWindow(epoch, sequenceHalfWindow);
+    }
+    __aicore__ inline void PostWindow(uint32_t epoch, uint32_t sequenceHalfWindow) {
         // Join this producer's hit publication. Other producers remain free.
         PipeBarrier<PIPE_ALL>();
 #if defined(V9_UBMEM) && V9_UBMEM
@@ -347,6 +440,23 @@ private:
         SetFlag<HardEvent::V_MTE3>(EVENT_ID5);WaitFlag<HardEvent::V_MTE3>(EVENT_ID5);
         DataCopy(windowScores,scoreOutLocal_,2048);DataCopy(windowIds,indicesOutLocal_,2048);
         SetFlag<HardEvent::MTE3_S>(EVENT_ID5);WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
+#if KVIP_LARGE_BATCH_LI
+        // Epoch zero covers the resident and recent seeds only. The tagged
+        // IDs and their scores are still in this Q's private UB. Reuse them
+        // before the owner joins the four Qs and posts any prefetch.
+        rankHalf_ = 0;
+        rankEnd0_ = rankEnd1_ = runtimeShape_.resident;
+        rankReady_ = runtimeShape_.resident;
+        rankedEpoch_ = 0;
+        rankTrace_ = streamingWorkspace_ &&
+            (reinterpret_cast<__gm__ pipeline_ab::Args*>(streamingWorkspace_)->prefetchCount & 0x80000000U);
+        windowRankCut_ = UINT32_MAX;
+        windowMeta[4] = rankReady_;
+        auto row = reinterpret_cast<__gm__ rotating::Row*>(context->rows) + batch;
+        windowCoveredEmpty_ = row->requests == 0;
+        ExportWindowCold(query);
+        JoinColdOutput();
+#endif
 #endif
         if (publishProgress) {
             SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
@@ -793,6 +903,10 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
     }
 #endif
 
+#if !KVIP_LARGE_BATCH_LI
+#if KVIP_FIXED_SCORE_SHARDS
+    if (!fixedHelper_)
+#endif
 #if !V9_UBMEM
     if (!scoreOnly && curS2Idx >= runtimeShape_.resident && (publishShardEnd || (info.s2Idx + 1) % ROTATION_PUBLISH_TILES == 0 || info.isLastS2InnerLoop ||
 #else
@@ -816,6 +930,7 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
         DataCopyPad(rotationProgressGm_[(info.bIdx * SIM_Q + curAivS1Idx) * 32 + progressShard * 16],
             rotationProgress_[(info.s2Idx % 64) * 16], publish);
     }
+#endif
     SetFlag<HardEvent::MTE3_V>(VEC1_MTE3_V_EVENT + pingpong);
     CrossCoreSetFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_V>(QLICommon::ConstInfo::CROSS_VC_EVENT + pingpong);   //V核处理完，通知C核可以把mm1Res搬运到UB
 }
@@ -1096,7 +1211,7 @@ __aicore__ inline void QLIVector<QLIT>::ProcessTopK(const QLICommon::RunInfo &in
 #if !V9_UBMEM
         if (!prefixActive_ && validS2Len >= runtimeShape_.resident &&
             (uint64_t(validS2Len)+127U)/128U*128U <= runtimeShape_.history) {
-            FinalIncremental(info.indiceOutOffset / topkCount_ + curS1Idx + rowIdx, validS2Len);
+            FinalIncremental(info.indiceOutOffset / topkCount_ + curS1Idx + rowIdx, validS2Len, queryRow < SIM_Q);
         } else if (validS2Len >= topkCount_) {
 #else
         if (validS2Len >= topkCount_) {
