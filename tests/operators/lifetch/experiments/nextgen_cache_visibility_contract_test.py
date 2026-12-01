@@ -32,17 +32,14 @@ stage = stage_path.read_text(encoding="utf-8")
 launch = launch_path.read_text(encoding="utf-8")
 workspace = workspace_path.read_text(encoding="utf-8")
 
-producer = re.search(
-    r"__aicore__\s+inline\s+void\s+Producer\s*\([^)]*\)\s*\{"
-    r"(?P<body>.*?)\n\s*\}\n",
-    streaming,
-    flags=re.DOTALL,
-)
-require(producer is not None, "Producer() body not found")
-producer_body = producer.group("body")
+producer_start = streaming.find("__aicore__ inline void Producer(")
+require(producer_start >= 0, "Producer() declaration not found")
+producer_end = streaming.find(" TPipe pipe;", producer_start)
+require(producer_end > producer_start, "Producer() error-path boundary not found")
+producer_body = streaming[producer_start:producer_end]
 
 error_match = re.search(
-    r"if\s*\(inputError\)\s*\{(?P<body>.*?)\n\s*return;\s*\}",
+    r"if\\s*\\(inputError\\)\\s*\\{(?P<body>.*?)return;\\s*\\}",
     producer_body,
     flags=re.DOTALL,
 )
