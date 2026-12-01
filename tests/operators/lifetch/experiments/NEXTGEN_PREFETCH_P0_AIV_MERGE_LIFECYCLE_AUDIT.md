@@ -2,13 +2,13 @@
 
 Date: 2026-12-01
 
-## 1. Confirmed results
+## 1. Confirmed raw-object experiment
 
 The raw AIV compile commands were selected by output target, not by source filename alone:
 
-- \`preprocess_obj\`: \`dav-c310-vec\` with \`-E\`; preprocessing only.
-- \`aiv_obj\`: \`dav-c310-vec\` with \`-c\`; actual AIV relocatable object.
-- \`aic_obj\`: \`dav-c310-cube\` with \`-c\`; actual AIC relocatable object.
+- `preprocess_obj`: `dav-c310-vec` with `-E`; preprocessing only.
+- `aiv_obj`: `dav-c310-vec` with `-c`; actual AIV relocatable object.
+- `aic_obj`: `dav-c310-cube` with `-c`; actual AIC relocatable object.
 
 Fresh raw objects were independently generated:
 
@@ -17,77 +17,80 @@ Fresh raw objects were independently generated:
 | Finalize AIV | 731,408 B | REL | PASS |
 | Global TopK AIV | 419,224 B | REL | PASS |
 
-Both passed:
+Both passed a single direct invocation of:
 
-\`\`\`bash
+```bash
 ld.lld -m aicorelinux -Ttext=0 input.raw.o -o output
-\`\`\`
+```
 
-Both linked outputs were valid ELF EXEC files. This demonstrates that the Finalize translation unit, including its two kernel entries, is accepted by the standalone CCE/LLD path. The earlier hypothesis that two kernel entries inherently make LLD reject Finalize is not supported.
+Both linked outputs were valid ELF EXEC files. The Finalize translation unit, including its two kernel entries, is accepted by the standalone CCE/LLD path. The hypothesis that two kernel entries inherently make LLD reject Finalize is not supported.
 
-## 2. Original build failure
+## 2. Serial build evidence
 
-The CMake build log reports:
+The serial diagnostic was run with `JOBS=1` and a fresh output directory.
 
-\`\`\`text
-ld.lld: error: .../nextgen_finalize.cpp.o: unknown file type
-\`\`\`
+Observed:
 
-The previously inspected Finalize and Global TopK AIV object paths were ELF EXEC, whereas freshly compiled raw objects are ELF REL.
+| Evidence | Result |
+|---|---:|
+| Finalize AIV compile log entries | 1 |
+| First Finalize AIV in-place LLD merge | Success |
+| Later Finalize AIV in-place LLD merge | Failure: `unknown file type` |
+| Finalize AIV object after failure | ELF EXEC |
+| Overall serial build | FAIL, RC=2 |
 
-The CANN merge helper performs an in-place transformation:
+The first merge target completed successfully. A later log entry invokes the same in-place link command against the same AIV object path, which has already become ELF EXEC. The second invocation fails.
 
-\`\`\`bash
+This rules out parallel scheduling as a necessary condition for reproducing the failure. It also rules out a source compile failure: the AIV translation unit compiled once and the first merge succeeded.
+
+The CANN merge command transforms the input path in place:
+
+```bash
 ld.lld -m aicorelinux -Ttext=0 input.o -o input.o
-\`\`\`
+```
 
-Consequently, the merge operation is not idempotent: after a successful REL-to-EXEC transformation, applying the same link step to that EXEC output can fail with \`unknown file type\`.
+This operation is not idempotent for the observed REL-to-EXEC transition.
 
-## 3. Current diagnosis
+## 3. Build-graph finding and patch
 
-Confirmed:
+The top-level KVIP CMakeLists links both `nextgen_finalize_kernel` and `nextgen_prefetch_candidate_kernel` into `v9_bridge`.
 
-1. Fresh Finalize AIV compilation succeeds.
-2. Fresh Finalize AIV object links successfully once.
-3. The original CMake merge invocation received an object that LLD rejected.
-4. The original inspected object was already ELF EXEC after the failed build.
+The previous device build script nevertheless requested all three as sibling top-level goals:
 
-Not yet confirmed:
+```bash
+cmake --build "$BUILD_DIR" \
+  --target nextgen_prefetch_candidate_kernel nextgen_finalize_kernel v9_bridge
+```
 
-- Whether the Finalize object was merged earlier by a duplicate/re-entrant build invocation.
-- Whether parallel ExternalProject scheduling caused two build processes to touch the same object.
-- Whether the actual AIV object was produced or replaced by an earlier CANN build step.
-- Whether the build log omitted an earlier successful merge invocation.
+That request is redundant. It creates a plausible re-entry path for the same AscendC ExternalProject sub-build while also asking for its consuming root target. The serial log's repeated in-place AIV merge is consistent with that build-graph problem, although the exact internal CMake re-entry mechanism remains to be confirmed by the patched build.
 
-Therefore no production Kernel split or CANN script modification is justified yet.
+The fix changes the build to a single root goal:
 
-## 4. Next validation
+```bash
+cmake --build "$BUILD_DIR" --target v9_bridge --parallel "$JOBS"
+```
 
-Run the committed serial diagnostic script from a clean checkout/build directory:
+Because `v9_bridge` links the NextGen libraries, this root target should transitively build Score, Local TopK, Global TopK, Finalize, and Prefetch Candidate. No kernel source, ABI, or CANN installation file is changed.
 
-\`\`\`bash
-export ASCEND_CANN_PACKAGE_PATH=/usr/local/Ascend/cann-9.2.1
-export SOC_VERSION=Ascend950DT_9582
-export KVAF_INCLUDE=/home/z00945955/Fuse/gitcode_proj/scripts/third_party/KVAF/access_operator/demo/aiv_batch_get/include
+## 4. Required validation of the patch
 
-bash tests/operators/lifetch/experiments/run_nextgen_prefetch_p0_aiv_serial_diag.sh
-\`\`\`
+Run the serial diagnostic again from the patched branch and a fresh output directory.
 
-The script runs the complete P0 build once with \`JOBS=1\`, uses a fresh output directory, and preserves:
+Expected evidence:
 
-- Finalize AIV object type, size, timestamp, and SHA256;
-- count of Finalize AIV compile log entries;
-- count of Finalize LLD merge log entries;
-- exact build error lines.
+1. Host ABI/oracle tests pass.
+2. CMake configure passes.
+3. Finalize AIV compile count is 1.
+4. Finalize AIV in-place LLD merge count is exactly 1.
+5. The Finalize AIV merge target completes.
+6. Finalize AIV and AIC device objects, merged device object, static kernel library, and `libv9_bridge.so` are generated.
+7. Artifact SHA256 verification passes.
+8. The complete serial build exits with RC=0.
 
-Interpretation:
-
-- Serial build PASS: parallel/re-entrant scheduling becomes the leading hypothesis; then compare against the previous parallel build.
-- Serial build FAIL with Finalize AIV object EXEC: inspect object creation/replacement before the merge target.
-- Serial build FAIL with Finalize AIV object REL: inspect the exact linker invocation and arguments.
+If the single-root build still shows two AIV LLD invocations, do not treat this patch as a fix. Capture the nested Finalize ExternalProject build.make/Makefile and the exact target dependency chain, then inspect the CANN-generated merge target.
 
 ## 5. Scope control
 
-No production Kernel source, Host ABI, Prefetch ABI, or CANN installation file is modified by this audit.
+No production Kernel source, Host ABI, Prefetch ABI, or CANN installation file is modified by this patch.
 
-The next code change should target the proven build-lifecycle cause only. Do not split Finalize entries, bypass AIV merge, or alter device metadata as a speculative workaround.
+Do not split the two Finalize kernel entries, bypass AIV merge, or alter device metadata unless a separate experiment proves such a change is required.
