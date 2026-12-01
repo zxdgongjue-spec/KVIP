@@ -61,11 +61,19 @@ bool ValidateRequestStageEpochs(
     return true;
 }
 
-bool ValidateFinalizeEpochs(const std::array<uint32_t, 4>& epochs,
-                            uint32_t expected_epoch) {
-    if (expected_epoch == 0U) return false;
-    for (uint32_t epoch : epochs) {
-        if (epoch != expected_epoch) return false;
+bool ValidateFinalizeRecords(
+    const std::array<uint32_t, nextgen::kStageStatusLanes * 32>& records,
+    uint32_t request, uint32_t expected_epoch) {
+    if (request >= 16U || expected_epoch == 0U) return false;
+    for (uint32_t q = 0; q < nextgen::kPrefetchQueries; ++q) {
+        const uint32_t base =
+            (request * nextgen::kPrefetchQueries + q) *
+            nextgen::kPrefetchQueryErrorStrideWords;
+        if (records[base] != 0U ||
+            records[base + nextgen::kPrefetchQueryFinalizeEpochWord] !=
+                expected_epoch) {
+            return false;
+        }
     }
     return true;
 }
@@ -129,10 +137,30 @@ int main() {
     stage[9].error = 0U;
     if (ValidateRequestStageEpochs(stage, 2U, 0U)) return 15;
 
-    std::array<uint32_t, 4> finalize_epochs{epoch, epoch, epoch, epoch};
-    if (!ValidateFinalizeEpochs(finalize_epochs, epoch)) return 16;
-    finalize_epochs[2] = epoch - 1U;
-    if (ValidateFinalizeEpochs(finalize_epochs, epoch)) return 17;
+    std::array<uint32_t, nextgen::kStageStatusLanes * 32> finalize_records{};
+    for (uint32_t request = 0; request < 16U; ++request) {
+        for (uint32_t q = 0; q < nextgen::kPrefetchQueries; ++q) {
+            const uint32_t base =
+                (request * nextgen::kPrefetchQueries + q) *
+                nextgen::kPrefetchQueryErrorStrideWords;
+            finalize_records[base + nextgen::kPrefetchQueryFinalizeEpochWord] = epoch;
+            // Word 1 is the existing compact-miss count, not the error flag.
+            finalize_records[base + 1U] = 3U;
+        }
+    }
+    if (!ValidateFinalizeRecords(finalize_records, 2U, epoch)) return 16;
+    if (!ValidateFinalizeRecords(finalize_records, 3U, epoch)) return 17;
+    const uint32_t stale =
+        (2U * nextgen::kPrefetchQueries + 2U) *
+        nextgen::kPrefetchQueryErrorStrideWords;
+    finalize_records[stale + nextgen::kPrefetchQueryFinalizeEpochWord] = epoch - 1U;
+    if (ValidateFinalizeRecords(finalize_records, 2U, epoch)) return 18;
+    if (!ValidateFinalizeRecords(finalize_records, 3U, epoch)) return 19;
+    finalize_records[stale + nextgen::kPrefetchQueryFinalizeEpochWord] = epoch;
+    finalize_records[stale] = 1U;
+    if (ValidateFinalizeRecords(finalize_records, 2U, epoch)) return 20;
+    finalize_records[stale] = 0U;
+    if (ValidateFinalizeRecords(finalize_records, 2U, 0U)) return 21;
     std::puts("EPOCH_GATE_ORACLE_PASS");
 
     // 1. All TopK rows already resolve to a valid slot: no Prefetch candidates.
@@ -142,7 +170,7 @@ int main() {
             Put(topk, locations, q, r, q * 2048 + r, q * 2048 + r);
         }
     }
-    result = BuildOracle(topk, locations, 16384, 2048);
+    result = BuildOracle(topk, locations, 32768, 2048);
     if (!Expect("all_resolved", result, {})) return 1;
 
     // 2. Cross-query duplicates retain the first Query/rank occurrence.
@@ -158,7 +186,7 @@ int main() {
     Put(topk, locations, 2, 1, 12);
     Put(topk, locations, 3, 0, 12);
     Put(topk, locations, 3, 1, 13);
-    result = BuildOracle(topk, locations, 16384, 2048);
+    result = BuildOracle(topk, locations, 32768, 2048);
     if (!Expect("cross_query_dedup", result, {7, 8, 9, 10, 11, 12, 13})) return 2;
 
     // 3. Existing slots are excluded; -1 padding is ignored.
@@ -169,7 +197,7 @@ int main() {
     Put(topk, locations, 1, 1, 3, 20000);
     Put(topk, locations, 2, 0, UINT32_MAX);
     Put(topk, locations, 3, 0, 4);
-    result = BuildOracle(topk, locations, 16384, 2048);
+    result = BuildOracle(topk, locations, 32768, 2048);
     if (!Expect("resolved_and_padding", result, {2, 4})) return 3;
 
     // 4. Budget truncation is stable and happens after deduplication.
@@ -187,7 +215,7 @@ int main() {
     Init(topk, locations);
     for (uint32_t r = 0; r < 2048; ++r) Put(topk, locations, 0, r, r);
     for (uint32_t r = 0; r < 2048; ++r) Put(topk, locations, 1, r, 4096 + r);
-    result = BuildOracle(topk, locations, 16384, 2048);
+    result = BuildOracle(topk, locations, 32768, 2048);
     if (result.ids.size() != 2048 || result.ids.front() != 0 ||
         result.ids.back() != 2047) {
         std::fprintf(stderr, "capacity_2048: mismatch\n");
@@ -198,8 +226,8 @@ int main() {
     // 6. A non-padding ID outside History is an error; no partial list is exposed.
     Init(topk, locations);
     Put(topk, locations, 0, 0, 30);
-    Put(topk, locations, 1, 0, 16384);
-    result = BuildOracle(topk, locations, 16384, 2048);
+    Put(topk, locations, 1, 0, 32768);
+    result = BuildOracle(topk, locations, 32768, 2048);
     if (!Expect("invalid_token", result, {}, true)) return 7;
 
     std::puts("NEXTGEN_PREFETCH_CANDIDATE_ORACLE_PASS");
