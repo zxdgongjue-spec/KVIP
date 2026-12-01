@@ -64,6 +64,8 @@ __aicore__ inline uint32_t WindowCoverage(uint32_t end0, uint32_t end1, uint32_t
     const uint32_t resident = runtimeShape_.resident;
     if (!half) return kvip_coverage::Covered(end0, end1, resident, valid, 0, recent.begin, recent.end);
     const auto schedule = rotating::ColdWindows(runtimeShape_, rotating::ColdScoreGroups(runtimeShape_));
+    if (schedule.firstHalf == schedule.middleHalf && schedule.firstHalf == schedule.tailHalf)
+        return kvip_coverage::Covered(end0, end1, resident, valid, schedule.firstHalf, recent.begin, recent.end);
     return kvip_coverage::Covered(end0, end1, resident, valid, schedule.firstHalf, recent.begin, recent.end,
                                  schedule.middleHalf, schedule.middleTokens, schedule.tailHalf);
 }

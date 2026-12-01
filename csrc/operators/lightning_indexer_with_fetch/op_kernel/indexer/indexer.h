@@ -863,6 +863,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
             const uint32_t serviceEpoch = rotating::ServiceRank(runtimeShape_.batch, runtimeShape_.splitQ,
                                                                aiCoreIdx) / runtimeShape_.serviceAics;
 #endif
+            const bool hotFirst = rotating::HotFirstSequenceWindows(runtimeShape_);
             uint32_t serviceHalf = halfTokens;
             if ASCEND_IS_AIV {
                 vectorService.LoadSequenceSplitThresholds(batch);
@@ -872,9 +873,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
                 if (!part && runtimeShape_.rounds)
 #endif
                     vectorService.PrepareRotationProgress();
-#if V9_UBMEM
-                if (serviceEpoch == 0) vectorService.RotateFetch(0, serviceHalf);
-#endif
+                if (hotFirst && serviceEpoch == 0) vectorService.RotateFetch(0, serviceHalf);
             }
             const uint32_t segments = rotating::SequenceSegments(runtimeShape_);
             for (uint32_t span = 0; span < segments; ++span) {
@@ -926,12 +925,9 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
                 ScanSequenceHalf(begin, end, shard, loop, scaleLoop, lastScore);
 #endif
                 if ASCEND_IS_AIV {
-#if V9_UBMEM
-                    if (serviceEpoch == epoch) vectorService.RotateFetch(epoch, serviceHalf);
-#else
-                    if (span < runtimeShape_.rounds && serviceEpoch == span)
-                        vectorService.RotateFetch(span, serviceHalf);
-#endif
+                    const uint32_t window = hotFirst ? epoch : span;
+                    if (window < runtimeShape_.rounds && serviceEpoch == window)
+                        vectorService.RotateFetch(window, serviceHalf);
 #if KVIP_WINDOW_Q1
                     if (span + 1 == runtimeShape_.rounds)
                         vectorService.HelpLastWindowQ1(halfTokens);

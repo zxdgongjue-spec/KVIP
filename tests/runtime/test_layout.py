@@ -748,7 +748,7 @@ int main() {
     assert(!recent.matmulService.occupied && recent.matmulService.loads == 1 && recent.matmulService.releases == 1);
     const unsigned requestedGaps[] = {12, 14, 16};
     const unsigned expectedWindowCounts[] = {4, 4, 3};
-    const unsigned expectedWindowPositions[][4] = {{10,22,34,46}, {7,21,35,49}, {12,28,44}};
+    const unsigned expectedWindowPositions[][4] = {{0,38400,76800,114688}, {0,38400,76800,114688}, {0,57344,114688}};
     for (unsigned i = 0; i < 3; ++i) {
         rotating::RuntimeShape shape{};
         shape.batch=16; shape.history=131072; shape.resident=16384;
@@ -757,11 +757,11 @@ int main() {
         assert(!rotating::PrepareShape(&shape));
         assert(shape.rounds == expectedWindowCounts[i]);
         for (unsigned w = 0; w < shape.rounds; ++w)
-            assert(rotating::ColdWindowEnd(shape, w) == shape.resident + 2*1024*expectedWindowPositions[i][w]);
+            assert(rotating::ColdWindowEnd(shape, w) == shape.resident + expectedWindowPositions[i][w]);
     }
     const unsigned expectedRounds[] = {0, 0, 1, 2, 4};
     const unsigned expectedGroupsPerRow[] = {16, 16, 8, 4, 2};
-    const unsigned expectedTriggers[][4] = {{}, {}, {7}, {8,20}, {10,22,34,46}};
+    const unsigned expectedTriggers[][4] = {{}, {}, {57344}, {32768,81920}, {0,38400,76800,114688}};
     unsigned batchIndex = 0;
     for (unsigned batch : {1u,2u,4u,8u,16u}) {
         constexpr unsigned history = 131072;
@@ -777,9 +777,9 @@ int main() {
         unsigned visits[history / 128]{};
         const auto schedule = rotating::ColdWindows(s, 2 * parts);
         const auto segments = rotating::SequenceSegments(s);
-        assert(segments == s.rounds + 1);
+        assert(segments == (batch == 16 ? s.rounds - 1 : s.rounds + 1));
         for (unsigned epoch = 0; epoch < s.rounds; ++epoch)
-            assert(rotating::ColdWindowEnd(s, epoch) == s.resident + 2 * parts * 1024 * expectedTriggers[batchIndex][epoch]);
+            assert(rotating::ColdWindowEnd(s, epoch) == s.resident + expectedTriggers[batchIndex][epoch]);
         ++batchIndex;
         for (unsigned side=0; side<2; ++side) for (unsigned p=0; p<parts; ++p) {
             QuantLightningIndexerKernel<int> op;

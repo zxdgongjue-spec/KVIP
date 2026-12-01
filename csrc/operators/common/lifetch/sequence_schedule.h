@@ -4,12 +4,16 @@
 #else
 #define LIFETCH_SCHEDULE_DEVICE
 #endif
-LIFETCH_SCHEDULE_DEVICE inline uint32_t SequenceSegments(const RuntimeShape& s) {
+LIFETCH_SCHEDULE_DEVICE inline bool HotFirstSequenceWindows(const RuntimeShape& s) {
 #ifdef LIFETCH_HOT_FIRST_WINDOWS
-    return s.rounds > 1 ? s.rounds - 1 : 0;
+    return true;
 #else
-    return s.rounds + 1;
+    return s.batch == 16 && s.rounds > 1;
 #endif
+}
+LIFETCH_SCHEDULE_DEVICE inline uint32_t SequenceSegments(const RuntimeShape& s) {
+    if (HotFirstSequenceWindows(s)) return s.rounds > 1 ? s.rounds - 1 : 0;
+    return s.rounds + 1;
 }
 // Each shard owns half of the resident range and half of every cold window.
 // Align halves to two tiles so neither shard loads its sibling's Key page.
@@ -58,6 +62,8 @@ struct ColdWindowSchedule {
         return !span ? firstHalf : (span == rounds ? tailHalf : middleHalf);
     }
     LIFETCH_SCHEDULE_DEVICE SequenceSlice SliceAt(uint32_t token, uint32_t resident) const {
+        if (firstHalf == middleHalf && firstHalf == tailHalf)
+            return SequenceSliceAt(token, resident, firstHalf);
         if (token < resident) return {0, resident};
         const uint32_t middle = resident + 2 * firstHalf;
         const uint32_t tail = middle + middleTokens;
@@ -77,7 +83,7 @@ LIFETCH_SCHEDULE_DEVICE inline ColdWindowSchedule ColdWindows(const RuntimeShape
     const uint32_t gap = groups * s.coldWindowTokens;
     const uint32_t gaps = s.rounds - 1;
     // Explicit legacy window counts can exceed the spacing capacity.
-    if (gap * gaps + 1024 > cold) {
+    if (HotFirstSequenceWindows(s) || gap * gaps + 1024 > cold) {
         const uint32_t half = SequenceHalfWindow(s);
         return {half, half, 2 * half * gaps, half};
     }
@@ -93,6 +99,8 @@ LIFETCH_SCHEDULE_DEVICE inline uint32_t ColdScoreGroups(const RuntimeShape& s) {
 }
 
 LIFETCH_SCHEDULE_DEVICE inline uint32_t ColdWindowEnd(const RuntimeShape& s, uint32_t epoch) {
+    if (HotFirstSequenceWindows(s))
+        return SequenceWindowEnd(s.history, s.resident, SequenceHalfWindow(s), epoch);
     return s.resident + ColdWindows(s, ColdScoreGroups(s)).Offset(epoch + 1);
 }
 #endif
