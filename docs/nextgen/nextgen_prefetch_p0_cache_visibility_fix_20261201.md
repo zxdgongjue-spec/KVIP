@@ -851,3 +851,77 @@ P0-C1 acceptance is:
 - exact Score output, Local candidate membership/padding and Global TopK membership match their CPU oracles;
 - rank-order exactness is reported explicitly, not hidden inside membership PASS;
 - no downstream stage launches after an upstream gate fails.
+
+## 16. C2.1 unified-build runner: CANN environment source under strict mode — 2026-12-01
+
+### 16.1 Observed failure
+
+The current-source C2.1 build at KVIP commit `8a0f9d0e6d75d4056d2c0a9fd93bece75f90fa46` created its output directory and wrote `test_commit.txt`, but did not create `source-sha256.txt`, either CMake build directory, `libv9_bridge.so`, or `evidence-sha256.txt`. The first build log contained only:
+
+- `OUTPUT_DIR=...`
+- the expected source commit
+
+Therefore the runner exited before source hashing and before either CMake configure step. No CCE compile, link, or NPU runtime execution occurred.
+
+### 16.2 Root cause
+
+The runner started with `set -Eeuo pipefail` and previously disabled only nounset around:
+
+```bash
+set +u
+source "$CANN/set_env.sh"
+set -u
+```
+
+The A5 CANN 9.2.1 environment script contains an optional driver-install metadata probe:
+
+```bash
+driver_install_path_param="$(grep -iw driver_install_path_param $dep_info_file | cut --only-delimited -d"=" -f2-)"
+```
+
+The probe is guarded by existence of `/etc/ascend_install.info`. When the optional key is absent, `grep` returns 1; with `pipefail`, the command substitution assignment returns 1. Since the caller still has `errexit` enabled, sourcing the vendor script aborts at this optional probe before the rest of the environment setup completes.
+
+The A5 diagnostic confirmed:
+- strict-mode source exits at the optional grep assignment with status 1;
+- sourcing with `errexit` disabled completes with source return code 0;
+- `ASCEND_HOME_PATH` is set to `/usr/local/Ascend/cann-9.2.1`;
+- `ASCEND_CANN_PACKAGE_PATH` is intentionally exported by the KVIP runner after sourcing, not by this CANN script;
+- the parent interactive shell survives when the strict diagnostic is run in a subshell.
+
+This is a shell error-mode interaction, not evidence of a broken CANN installation or a CMake/CCE failure.
+
+### 16.3 Minimal runner fix
+
+Updated `tests/operators/lifetch/experiments/run_nextgen_v4_c2_unified_build.sh` to:
+1. keep `pipefail` enabled;
+2. temporarily disable `errexit` and `nounset` only while sourcing the vendor CANN environment script;
+3. capture and explicitly check the final `source` return code;
+4. validate that `ASCEND_HOME_PATH` is nonempty and points to an existing directory;
+5. restore `nounset` and `errexit` immediately after sourcing;
+6. explicitly export `ASCEND_HOME_PATH`, `ASCEND_CANN_PACKAGE_PATH`, and `SOC_VERSION` for the build.
+
+The vendor CANN installation is not modified. Strict failure handling remains active for all subsequent source hashing, CMake configuration, compilation, linking, symbol checks, dependency checks and evidence generation.
+
+### 16.4 Current code submission
+
+- Branch: `experiment/nextgen-v4-prefetch-p0c-c1-global-integration`
+- Fix commit: `d9c0cedb58bd2eb972eeac5aca47b64f8817b684`
+- Updated runner: `tests/operators/lifetch/experiments/run_nextgen_v4_c2_unified_build.sh`
+
+### 16.5 Validation status and next gate
+
+| Check | Status |
+|---|---|
+| A5 CANN 9.2.1 strict-source failure reproduced | PASS |
+| Same CANN source without errexit completes | PASS |
+| Parent interactive shell survives subshell diagnostic | PASS |
+| Runner source updated and committed | PASS |
+| Runner Bash syntax on A5 | NOT RUN |
+| CANN environment gate in updated runner | NOT RUN |
+| Source SHA manifest generation | NOT RUN |
+| Default-OFF CMake configure/target gate | NOT RUN |
+| Opt-in CMake configure / CCE build | NOT RUN |
+| Unified shared library / symbols / dependencies | NOT RUN |
+| A5 device kernel runtime | NOT RUN |
+
+The next action is to fetch the fix commit, verify the clean worktree and `bash -n`, then rerun the C2.1 build in a child shell that preserves the user's interactive container shell. Do not mark the build PASS until the runner exits zero and the library, manifest, commit, SHA256, symbols and dependency checks all exist and pass.
