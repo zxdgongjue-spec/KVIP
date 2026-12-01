@@ -96,18 +96,28 @@ fi
 CHECK_RC=0
 if [[ "$RUNTIME_RC" == 0 ]]; then
     test "$(grep -c "PREFETCH_DEVICE_INPUT_PREFLIGHT_PASS" "$OUT/runtime.log" || true)" -eq 2 || CHECK_RC=1
-    grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 cross_query_dedup" \
-        "$OUT/runtime.log" || CHECK_RC=1
-    grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 cross_request_isolation" \
-        "$OUT/runtime.log" || CHECK_RC=1
-    grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 capacity_2048" \
-        "$OUT/runtime.log" || CHECK_RC=1
-    grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 stale_global_epoch" \
-        "$OUT/runtime.log" || CHECK_RC=1
-    grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 524288 invalid_after_budget" \
-        "$OUT/runtime.log" || CHECK_RC=1
+    for history in 32768 524288; do
+        for scenario in \
+            cross_query_dedup \
+            cross_request_isolation \
+            resolved_and_padding \
+            all_resolved \
+            budget_zero \
+            q0_budget_priority \
+            capacity_2048 \
+            invalid_after_budget \
+            stale_global_epoch \
+            stale_finalize_epoch; do
+            grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS $history $scenario" \
+                "$OUT/runtime.log" || CHECK_RC=1
+        done
+    done
     grep -Fq "NEXTGEN_PREFETCH_P0_CANDIDATE_A5_RUNTIME_PASS" \
         "$OUT/runtime.log" || CHECK_RC=1
+    if grep -Fq "PREFETCH_CANDIDATE_KERNEL_DEBUG" "$OUT/runtime.log"; then
+        echo "Unexpected temporary Candidate diagnostic output remains" >&2
+        CHECK_RC=1
+    fi
 fi
 
 EVIDENCE_FILES=(
