@@ -219,9 +219,32 @@ def verify_workspace(np, workspace_bytes, header, epoch, expected,
         exp_phase = exp["phase"]
         exp_error = exp["error"]
         exp_ids = exp["ids"]
-        assert phase == exp_phase, (b, "phase", phase, exp_phase)
-        assert error == exp_error, (b, "error", hex(error), hex(exp_error))
-        assert count == len(exp_ids), (b, "count", count, len(exp_ids))
+        debug_words = [int(x) for x in state[24:32]]
+        debug_queries = []
+        for q in range(QUERIES):
+            packed = debug_words[q]
+            observed_word = debug_words[4 + q]
+            debug_queries.append({
+                "output_base": packed & 0xFFFF,
+                "scan_total": (packed >> 16) & 0xFFFF,
+                "first_token": observed_word & 0xFFFFF,
+                "first_location_is_u32max": (observed_word >> 20) & 1,
+                "first_token_is_u32max": (observed_word >> 21) & 1,
+                "first_token_lt_history": (observed_word >> 22) & 1,
+                "thread0_selected_mask": (observed_word >> 23) & 0xF,
+                "thread0_selected_count": (observed_word >> 27) & 0xF,
+            })
+        if b == 0:
+            print("PREFETCH_CANDIDATE_KERNEL_DEBUG",
+                  json.dumps({"history": header.history, "epoch": epoch,
+                              "state_count": count,
+                              "queries": debug_queries}), flush=True)
+        assert phase == exp_phase, (b, "phase", phase, exp_phase,
+                                    "debug", debug_queries)
+        assert error == exp_error, (b, "error", hex(error), hex(exp_error),
+                                    "debug", debug_queries)
+        assert count == len(exp_ids), (b, "count", count, len(exp_ids),
+                                       "debug", debug_queries)
         assert count <= limit <= TOPK
         got = np.frombuffer(raw, dtype=np.uint32, count=count,
                             offset=candidate_offset + b * candidate_stride).tolist()
