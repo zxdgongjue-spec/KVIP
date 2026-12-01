@@ -37,9 +37,14 @@ cmake -S "$SRC" -B "$BUILD_DIR" \
     2>&1 | tee "$OUT/cmake-configure.log"
 
 echo
-echo "===== 3. BUILD PREFETCH + FINALIZE + BRIDGE ====="
+echo "===== 3. BUILD NEXTGEN THROUGH SINGLE ROOT TARGET ====="
+# v9_bridge links all NextGen AscendC libraries, including Finalize and
+# Prefetch Candidate. Build only this root target. Listing those libraries
+# again as sibling top-level goals can re-enter their ExternalProject
+# sub-builds; the CANN merge_aiv_obj_text step rewrites its input .o in place
+# (REL -> EXEC), so a second invocation on the same object is not idempotent.
 cmake --build "$BUILD_DIR" \
-    --target nextgen_prefetch_candidate_kernel nextgen_finalize_kernel v9_bridge \
+    --target v9_bridge \
     --parallel "$JOBS" \
     2>&1 | tee "$OUT/cmake-build.log"
 
