@@ -88,6 +88,8 @@ class StreamingArgs(ct.Structure):
         ("liveCount", ct.c_uint64), ("completedRows", ct.c_uint64),
         ("completedEvents", ct.c_uint64), ("completedMapping", ct.c_uint64),
         ("completedJournal", ct.c_uint64),
+        # pipeline_ab::Args is alignas(128): 192 bytes of fields plus 64 padding.
+        ("alignment_padding", ct.c_uint8 * 64),
     ]
 
 
@@ -238,7 +240,7 @@ def failure(error):
 def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     assert ct.sizeof(RuntimeShape) == 80
     assert ct.sizeof(RotatingContext) == 352
-    assert ct.sizeof(StreamingArgs) == 192
+    assert ct.sizeof(StreamingArgs) == 256
     assert ct.sizeof(NextgenPrefetchArgs) == 128
     assert ct.sizeof(PrefetchWorkspaceHeader) == 128
     assert int(api["args_bytes"]()) == 128
