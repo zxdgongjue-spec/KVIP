@@ -3,16 +3,16 @@ set -Eeuo pipefail
 
 # Run the complete P0 build once, serially, in a fresh directory, then
 # preserve the Finalize AIV object state even when the build fails.
-SCRIPT_DIR="$(cd -- "$(dirname -- "\${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 RUNNER="$SCRIPT_DIR/run_nextgen_prefetch_p0_device_build.sh"
 
-OUT="\${OUT:-/tmp/nextgen-prefetch-p0-aiv-serial-diag-$(date +%Y%m%d-%H%M%S)}"
-BUILD_DIR="\${BUILD_DIR:-$OUT/build}"
+OUT="${OUT:-/tmp/nextgen-prefetch-p0-aiv-serial-diag-$(date +%Y%m%d-%H%M%S)}"
+BUILD_DIR="${BUILD_DIR:-$OUT/build}"
 
-CANN_ROOT="\${ASCEND_CANN_PACKAGE_PATH:-/usr/local/Ascend/cann}"
-KVAF_INCLUDE="\${KVAF_INCLUDE:?Set KVAF_INCLUDE to the patched KVAF aiv_batch_get/include directory}"
-SOC_VERSION="\${SOC_VERSION:-Ascend950DT_9582}"
+CANN_ROOT="${ASCEND_CANN_PACKAGE_PATH:-/usr/local/Ascend/cann}"
+KVAF_INCLUDE="${KVAF_INCLUDE:?Set KVAF_INCLUDE to the patched KVAF aiv_batch_get/include directory}"
+SOC_VERSION="${SOC_VERSION:-Ascend950DT_9582}"
 
 test -f "$RUNNER"
 test -f "$CANN_ROOT/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake"
@@ -20,7 +20,7 @@ test -f "$KVAF_INCLUDE/kvaf_batch_get_device.h"
 test ! -e "$OUT"
 test ! -e "$BUILD_DIR"
 
-export USER="\${USER:-$(id -un)}"
+export USER="${USER:-$(id -un)}"
 export ASCEND_CANN_PACKAGE_PATH="$CANN_ROOT"
 export SOC_VERSION
 export KVAF_INCLUDE
@@ -36,7 +36,7 @@ echo "CANN_ROOT=$CANN_ROOT"
 set +e
 OUT="$OUT" BUILD_DIR="$BUILD_DIR" JOBS=1 \
     bash "$RUNNER" 2>&1 | tee "$OUT.runner.log"
-BUILD_RC=\${PIPESTATUS[0]}
+BUILD_RC=${PIPESTATUS[0]}
 set -e
 
 echo
