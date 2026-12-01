@@ -8,6 +8,7 @@ from tempfile import NamedTemporaryFile
 from math import isfinite
 from pathlib import Path
 from statistics import mean, median
+from zipfile import BadZipFile
 
 from export_large_rank_evidence import observation
 from four_rank_tail_clocks import expected_final_prefixes
@@ -23,6 +24,7 @@ GROUPS = (7, 2)
 CLOCKS = ("first_post_to_first_cq_us", "first_post_to_last_cq_us",
           "tail_entry_to_first_cq_us", "tail_entry_to_last_cq_us")
 METRICS = ("graph", "LI", "tail", *CLOCKS)
+INITIAL_SEED_REVISION = "72e4b1fe4f5a3137df1af6c8bd87df73ba24a49d"
 
 
 def require(condition, message):
@@ -208,6 +210,51 @@ def candidate(out, group, block, post):
                 workload=(work, traffic, boundary), li_image=data["li_binary_sha256"])
 
 
+def recover_untimed_plan(out, group, dest):
+    """Recover only the completed seed of the original dedicated-Post experiment."""
+    from dedicated_post_worker import load_plan
+
+    boot, card = field(out, "boot_id"), field(out, "physical_npu")
+    if not boot or not card:
+        return False
+    published = portable_summary(out, REFERENCE_FILE)[group, 32]
+    prefix = (f"INPUT G{group} BS32 sha256={published['sequence_sha256']} "
+              f"donor_rows={published['donor_rows']} pages=")
+    for root in sorted(out.parent.glob(f"large-q4-dedicated-post-*-NPU{card}-{INITIAL_SEED_REVISION}-{boot}")):
+        if (root == out or field(root, "native") != INITIAL_SEED_REVISION or not same_card(root, out)
+                or any(not field(out, k) or field(out, k) != field(root, k)
+                       for k in ("boot_id", "kvaf", "kvaf_tree"))):
+            continue
+        source = root / f"g{group}/frozen-plan.npz"
+        log = root / f"p16/g{group}/bs32/block1/fused/worker.log"
+        if not source.is_file() or not log.is_file():
+            continue
+        marker = f"FROZEN_PLAN_SOURCE=untimed_candidate calls=10 file={source}"
+        lines = log.read_text(errors="replace").splitlines()
+        inputs = [i for i, line in enumerate(lines) if line.startswith("INPUT ") and " donor_rows=" in line]
+        if len(inputs) != 1 or not lines[inputs[0]].startswith(prefix) or marker not in lines[inputs[0]+1:]:
+            continue
+        # The old seed was published with os.replace after validating every call. Read
+        # the complete copied NPZ (including ZIP CRCs) before exposing it to a retry.
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=dest.parent, suffix=".npz", delete=False) as temp:
+            pending = Path(temp.name)
+        try:
+            shutil.copyfile(source, pending)
+            load_plan(pending)
+            digest = sha(pending)
+            require(digest == sha(source), f"Archived plan changed during copy: {source}")
+            pending.replace(dest)
+        except (BadZipFile, ValueError, KeyError, EOFError, OSError) as error:
+            print(f"PLAN G{group} rejected_untimed_source={source} reason={error}")
+            continue
+        finally:
+            pending.unlink(missing_ok=True)
+        print(f"PLAN G{group} source=archived_untimed_candidate calls=10 sha256={digest} path={source}")
+        return True
+    return False
+
+
 def reuse_plan(out, group):
     """Ten independent calls require ten raw journals with reservation offsets. A hash or one diagnostic call cannot bind them."""
     dest = out / f"g{group}/frozen-plan.npz"
@@ -240,7 +287,8 @@ def reuse_plan(out, group):
                     pending.unlink(missing_ok=True)
                 print(f"PLAN G{group} source=archived_ten_call_candidate path={source}")
                 return
-    print(f"PLAN G{group} source=prepare_once_on_candidate reason=no_compatible_raw_ten_call_plan")
+    if not recover_untimed_plan(out, group, dest):
+        print(f"PLAN G{group} source=prepare_once_on_candidate reason=no_compatible_raw_ten_call_plan")
 
 
 def display(values, *, signed=False):

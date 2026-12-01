@@ -76,6 +76,10 @@ def seed_on_candidate(path, states, inputs, frozen, stream, quarantine):
         validate_physical_operands(journal, inputs, state.pages)
         journals.append(journal)
         offsets.append(relative_offsets(counts, state.forward.terminal.times.cpu().numpy()[:, :, 22]))
+        # The journal uses pre-call source positions. Index has just swapped them;
+        # restore the input snapshot after reading the journal and keep CQ cursors live.
+        frozen.reset(state)
+    stream.synchronize()
     save_plan(path, journals, np.stack(offsets))
     print(f"FROZEN_PLAN_SOURCE=untimed_candidate calls={CALLS} file={path}", flush=True)
 

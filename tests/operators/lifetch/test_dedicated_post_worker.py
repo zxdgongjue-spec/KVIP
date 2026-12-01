@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from pathlib import Path
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -8,6 +10,55 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent / "support"))
 from dedicated_post_worker import KEYS, SCRATCH_LINES, load_plan, read_cqs, save_plan
 from four_rank_tail_clocks import expected_final_prefixes
+
+
+def test_seed_preserves_journal_then_restores_pre_call_get_addresses(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    import dedicated_post_worker as worker
+    from four_rank_controlled import validate_bound_addresses
+
+    initial = torch.arange(66, dtype=torch.int64).reshape(33, 2) + 1
+    inputs = SimpleNamespace(geometry=dict(history=2, resident=2, token_bytes=656),
+                             captured_layout=np.tile([0, 1], (32, 1)),
+                             logical_address_valid=np.ones((32, 2), dtype=bool))
+    pages = SimpleNamespace(page_indices=np.zeros((32, 1), dtype=int))
+    journal = {k: np.empty((0, 5), dtype="<i4") for k in KEYS}
+    journal["r0_w0"] = np.array([[1, 1, 0, 656, 0]], dtype="<i4")
+    windows = np.zeros((32, 4), dtype=int)
+    windows[0, 0] = 1
+    counts = dict(row_window_prefetch=windows, row_query_final=np.zeros_like(windows))
+    states = []
+    for _ in range(10):
+        addresses = initial.clone()
+        owners = torch.arange(1, 33, dtype=torch.int32)
+        context = torch.zeros(44, dtype=torch.int64)
+        context[23:26] = torch.tensor([owners.data_ptr(), addresses.data_ptr(), addresses.stride(0)])
+        forward = Mock(side_effect=lambda a=addresses: a[1].copy_(a[1].flip(0)))
+        forward._context = context
+        forward.terminal.times = torch.zeros((32, 4, 24), dtype=torch.int64)
+        states.append(SimpleNamespace(torch=torch, device="cpu", batch=32, pages=pages, forward=forward,
+                                      storage=SimpleNamespace(addresses=addresses), check_completion=Mock(),
+                                      logical_addresses=initial[1:].numpy().astype(np.uint64),
+                                      workspace=SimpleNamespace(inputs=SimpleNamespace(row_owners=owners))))
+
+    def capture(state, *_):
+        # The seed has committed its Index. A pre-call GET cannot be rebound here.
+        with pytest.raises(ValueError, match="different registered memory"):
+            validate_bound_addresses(state, journal)
+        return journal
+
+    monkeypatch.setattr(worker, "device_journal", capture)
+    stream = Mock()
+    frozen = SimpleNamespace(reset=lambda s: s.storage.addresses.copy_(initial), traffic=[],
+                             validate=lambda *_: frozen.traffic.append(counts))
+    path = tmp_path / "plan.npz"
+    worker.seed_on_candidate(path, states, inputs, frozen, stream, Mock())
+    recorded, _ = load_plan(path)
+    for state, entries in zip(states, recorded, strict=True):
+        validate_bound_addresses(state, entries)
+    states[-1].storage.addresses[1, 1] += 1
+    with pytest.raises(ValueError, match="different registered memory"):
+        validate_bound_addresses(states[-1], recorded[-1])
 
 
 def test_roundtrip_preserves_call_row_queue_and_order(tmp_path):

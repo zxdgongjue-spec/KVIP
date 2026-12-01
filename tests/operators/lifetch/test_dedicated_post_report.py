@@ -82,6 +82,48 @@ def test_private_cq_count_cannot_move_between_qs(tmp_path):
         study.candidate(out, 7, 2, 8)
 
 
+@pytest.mark.parametrize("change", ["none", "other_boot", "other_machine", "other_card", "other_sdk",
+                                     "wrong_input", "wrong_donors", "unfinished", "truncated", "missing_call"])
+def test_resume_interrupted_seed_requires_hardware_input_and_all_ten_calls(tmp_path, change, capsys):
+    import numpy as np
+
+    rev = study.INITIAL_SEED_REVISION
+    old = meta(tmp_path / f"large-q4-dedicated-post-B20-NPU7-{rev}-sameboot", rev)
+    out = meta(tmp_path / "candidate", "new")
+    for root, site in ((old, "B20"), (out, "B16")):
+        (root / "site.txt").write_text(site)
+        (root / "boot_id.txt").write_text("sameboot")
+    if change in ("other_boot", "other_machine", "other_card", "other_sdk"):
+        key = {"other_boot":"boot_id", "other_machine":"machine_id", "other_card":"physical_npu",
+               "other_sdk":"kvaf_tree"}[change]
+        (old / f"{key}.txt").write_text("different")
+
+    plan = old / "g7/frozen-plan.npz"
+    plan.parent.mkdir()
+    calls = 9 if change == "missing_call" else 10
+    sizes = np.zeros((calls, 256), dtype="<i4")
+    sizes[:, 0] = 1
+    np.savez_compressed(plan, sizes=sizes, rows=np.zeros((calls, 5), dtype="<i4"),
+                        offsets=np.zeros((calls, 32, 4), dtype="<i4"))
+    if change == "truncated":
+        plan.write_bytes(plan.read_bytes()[:-25])
+    pub = study.portable_summary(out, study.REFERENCE_FILE)[7, 32]
+    fingerprint = "0"*64 if change == "wrong_input" else pub["sequence_sha256"]
+    donors = [] if change == "wrong_donors" else pub["donor_rows"]
+    log = old / "p16/g7/bs32/block1/fused/worker.log"
+    log.parent.mkdir(parents=True)
+    receipt = f"FROZEN_PLAN_SOURCE=untimed_candidate calls=10 file={plan}\n" if change != "unfinished" else ""
+    log.write_text(f"INPUT G7 BS32 sha256={fingerprint} donor_rows={donors} pages=32\n" + receipt)
+    study.reuse_plan(out, 7)
+    dest = out / "g7/frozen-plan.npz"
+    if change == "none":
+        assert dest.read_bytes() == plan.read_bytes()
+        assert "source=archived_untimed_candidate calls=10" in capsys.readouterr().out
+    else:
+        assert not dest.exists()
+        assert "source=prepare_once_on_candidate" in capsys.readouterr().out
+
+
 def test_runner_only_executes_candidates_and_resumes(tmp_path):
     import subprocess
     from pathlib import Path

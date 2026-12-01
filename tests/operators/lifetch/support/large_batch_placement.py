@@ -2,6 +2,8 @@
 """Reuse this card's URMA placement and compare the actual registered regions."""
 import argparse
 import json
+import socket
+import sys
 from pathlib import Path
 
 
@@ -30,6 +32,40 @@ def same_card(root, out):
     if machine and other:
         return machine == other
     return bool(field(out, 'boot_id') and field(out, 'boot_id') == field(root, 'boot_id'))
+
+
+def dedicated_site(area, requested, card, boot, host):
+    """Identify this boot and card from verified ordinary-arm results on this host."""
+    sites = set()
+    for root in area.glob('large-q4-*'):
+        if (not boot or not root.is_dir() or root.name.startswith('large-q4-dedicated-post-') or
+                field(root, 'boot_id') != boot or field(root, 'host') != host or
+                field(root, 'physical_npu') != card):
+            continue
+        site = field(root, 'site')
+        if site not in ('B12', 'B16', 'B20', 'B24'):
+            continue
+        bases = [root / 'off', root / 'fine_order']
+        if root.name.startswith('large-q4-matrix-'):
+            bases.append(root)
+        cells = (base / f'g{group}/bs32/block{block}/fused' for base in bases
+                 for group in (7, 2) for block in (1, 2))
+        if any((cell / 'placement_verified').is_file() and (cell / 'packed_result.json').is_file()
+               and (cell / 'packed_result.json').stat().st_size for cell in cells):
+            sites.add(site)
+    if len(sites) == 1:
+        site = sites.pop()
+        if requested != site:
+            print(f'SITE_FROM_ARCHIVE requested={requested} selected={site} physical_NPU={card} boot={boot}',
+                  file=sys.stderr)
+        return site
+    if requested != 'AUTO' and (not sites or requested in sites):
+        if sites:
+            print(f'SITE_AMBIGUOUS labels={sorted(sites)} using_explicit={requested}', file=sys.stderr)
+        return requested
+    detail = ','.join(sorted(sites)) or 'none'
+    raise ValueError(f'Cannot infer site on this boot and NPU{card} (verified archive labels: {detail}). '
+                     'Pass the actual server as b12, b16, b20 or b24.')
 
 
 def find_archive(out, explicit=None):
@@ -75,6 +111,10 @@ if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     cmds = cli.add_subparsers(dest='mode', required=True)
     cmds.add_parser('find').add_argument('out', type=Path)
+    site = cmds.add_parser('dedicated-site')
+    site.add_argument('area', type=Path)
+    site.add_argument('requested', choices=('AUTO', 'B12', 'B16', 'B20', 'B24'))
+    site.add_argument('card')
     archive = cmds.add_parser('archive')
     archive.add_argument('out', type=Path)
     archive.add_argument('root', nargs='?', type=Path)
@@ -85,6 +125,12 @@ if __name__ == '__main__':
     args = cli.parse_args()
     if args.mode == 'find':
         print(*find(args.out))
+    elif args.mode == 'dedicated-site':
+        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        try:
+            print(dedicated_site(args.area, args.requested, args.card, boot, socket.gethostname()))
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
     elif args.mode == 'archive':
         root = find_archive(args.out, args.root)
         if root is not None:

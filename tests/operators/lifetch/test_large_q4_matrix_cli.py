@@ -189,6 +189,7 @@ def test_b20_matrix_only_uses_same_card_receipts_and_published_reference(tmp_pat
 @pytest.mark.parametrize(("mode", "card", "explicit"), [
     ("b12", 4, False), *(("b12", card, "cq-credit-flow") for card in (0, 7)),
     ("b16", 0, False), *(("b16", card, "window-w2-natural") for card in range(8)),
+    ("auto", 0, "dedicated-post"), ("b20", 0, "dedicated-post"),
     ("b20-npu0", 0, False), ("b20", 7, False), ("b20", 6, "tail-pair"), ("b24", 1, "tail-pair"),
     *((site, card, True) for site in ("b20", "b24") for card in range(8)),
 ])
@@ -197,6 +198,12 @@ def test_entry_pins_the_requested_card_without_a_b24_archive(tmp_path, mode, car
     base = repo / "tests/operators/lifetch"
     (base / "support").mkdir(parents=True)
     (base / "support/b24_npu3_ten_call_reference.json").write_text("{}")
+    (base / "support/large_batch_placement.py").write_text("""import sys
+from pathlib import Path
+assert sys.argv[1] == 'dedicated-site' and Path(sys.argv[2]).name == 'peer-baseline'
+assert sys.argv[3] in ('AUTO', 'B20') and sys.argv[4] == '0'
+print('B16')
+""")
     (base / "support/b12_matrix_inputs.py").write_text("""import sys
 from pathlib import Path
 cache = Path(sys.argv[3])
@@ -233,4 +240,35 @@ echo "$PEER_MATRIX_SITE-NPU$PEER_PHYSICAL_NPU-ready"
     result = subprocess.run(["bash", str(ENTRY / "large_q4_matrix.sh"), str(repo), rev, *args],
                             env=env, text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == f"{mode[:3].upper()}-NPU{card}-ready"
+    expected_site = "B16" if explicit == "dedicated-post" else mode[:3].upper()
+    assert result.stdout.strip() == f"{expected_site}-NPU{card}-ready"
+
+
+def test_dedicated_site_reads_only_placed_controls_on_this_boot_and_card(tmp_path):
+    from support.large_batch_placement import dedicated_site
+
+    def archive(site, boot, card, name, checked=True):
+        root = tmp_path / f'large-q4-{name}'
+        cell = root / 'off/g7/bs32/block2/fused'
+        cell.mkdir(parents=True)
+        for key, value in dict(host='localhost', site=site, boot_id=boot, physical_npu=card).items():
+            (root / f'{key}.txt').write_text(value)
+        (cell / 'packed_result.json').write_text('{}')
+        if checked:
+            (cell / 'placement_verified').touch()
+
+    archive('B20', 'other-boot', '0', 'foreign')
+    archive('B20', 'this-boot', '7', 'other-card')
+    archive('B20', 'this-boot', '0', 'incomplete', checked=False)
+    archive('B20', 'this-boot', '0', 'dedicated-post-failed')
+    args = ('0', 'this-boot', 'localhost')
+    with pytest.raises(ValueError, match='verified archive labels: none'):
+        dedicated_site(tmp_path, 'AUTO', *args)
+    assert dedicated_site(tmp_path, 'B16', *args) == 'B16'
+    archive('B16', 'this-boot', '0', 'already-checked')
+    for label in ('AUTO', 'B20', 'B16'):
+        assert dedicated_site(tmp_path, label, *args) == 'B16'
+    archive('B24', 'this-boot', '0', 'conflicting-tag')
+    with pytest.raises(ValueError, match='B16,B24'):
+        dedicated_site(tmp_path, 'AUTO', *args)
+    assert dedicated_site(tmp_path, 'B16', *args) == 'B16'
