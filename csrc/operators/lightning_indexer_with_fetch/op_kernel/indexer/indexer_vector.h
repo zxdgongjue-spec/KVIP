@@ -117,7 +117,7 @@ public:
     __aicore__ inline void HelpLastWindowQ1(uint32_t half) {
         if (!windowQ1_) return;
         // Fixed score part 0 already owns every Service epoch. Part 1 has
-        // no Service work and has published its final score before this hook.
+        // no Service work and has published its scores for this span.
         const uint32_t firstHelper = runtimeShape_.liCores * 2;
         if (blockId_ < firstHelper) return;
         const uint32_t helper = blockId_ - firstHelper;
@@ -885,7 +885,7 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
 #endif
 
 #if KVIP_FIXED_SCORE_SHARDS
-    if (!fixedHelper_)
+    if (!fixedHelper_ && runtimeShape_.rounds)
 #endif
 #if !V9_UBMEM
     if (!scoreOnly && curS2Idx >= runtimeShape_.resident && (publishShardEnd || (info.s2Idx + 1) % ROTATION_PUBLISH_TILES == 0 || info.isLastS2InnerLoop ||

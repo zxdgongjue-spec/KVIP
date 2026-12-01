@@ -59,6 +59,7 @@ def test_workspace_spec_matches_all_reserved_buffers():
         spec = rotation_spec(
             batch, 4096, 2048, final_aivs(batch), geo["intermediate_fetches"], geo["service_aivs_per_window"], 1216
         )
+        spec["events"] = ((1, 2 * geo["rotating_aic"], 128), "uint8")
         assert workspace.scratch.keys() == spec.keys()
         for name, (shape, dtype) in spec.items():
             assert tuple(workspace.scratch[name].shape) == shape
@@ -590,6 +591,15 @@ extern "C" uint32_t kvip_fixed_q4_reassign_cold_groups(const rotating::RuntimeSh
     return fixed_score_reassign::ColdGroups(*s);
 }
 extern "C" void prove_tiles() {
+    for (uint32_t history : {65536u, 131072u, 131328u}) for (uint32_t batch : {1u, 2u}) {
+        rotating::RuntimeShape shape{};
+        shape.batch=batch; shape.history=history; shape.resident=16384;
+        shape.indexHeads=32; shape.aicCount=32; shape.splitQ=1; shape.tokenBytes=656;
+        shape.rounds=rotating::kAutoWindows;
+        assert(!rotating::PrepareShape(&shape));
+        assert(fixed_score_reassign::ColdGroups(shape) == batch * 16);
+        assert(shape.rounds == 0);
+    }
     for (uint32_t batch : {1u, 2u, 4u, 8u}) {
         const uint32_t parts = fixed_score::GroupsPerRow(batch) / 2;
         for (uint32_t n = 0; n <= 1025; ++n) {
@@ -628,7 +638,7 @@ extern "C" void prove_tiles() {
     )
     shapes = [
         (1, 131072, 16), (2, 131072, 32), (4, 131072, 32), (8, 131072, 32),
-        (16, 131072, 0), (4, 131328, 0),
+        (16, 131072, 0), (4, 131328, 32), (1, 65536, 16), (2, 65536, 32),
     ]
     for batch, history, expected in shapes:
         shape = RuntimeShape()
@@ -668,6 +678,7 @@ def test_disjoint_windows_return_key_bank_and_keep_query(tmp_path):
 #include <cassert>
 #include <initializer_list>
 #include "runtime_shape.h"
+#include "coverage_rank.h"
 namespace rotating {
 #include "sequence_schedule.h"
 }
@@ -720,24 +731,60 @@ int main() {
     assert(!recent.matmulService.occupied && !recent.matmulService.releases);
     recent.ScanSequenceHalf(20, 21, 0, loop, scale, true);
     assert(!recent.matmulService.occupied && recent.matmulService.loads == 1 && recent.matmulService.releases == 1);
-    for (unsigned history : {131072u,131328u}) for (unsigned batch : {1u,2u,4u,8u}) {
+    const unsigned expectedRounds[] = {0, 0, 1, 2, 4};
+    const unsigned expectedGroupsPerRow[] = {16, 16, 8, 4, 2};
+    const unsigned expectedTriggers[][4] = {{}, {}, {7}, {8,20}, {10,22,34,46}};
+    unsigned batchIndex = 0;
+    for (unsigned batch : {1u,2u,4u,8u,16u}) {
+        constexpr unsigned history = 131072;
         rotating::RuntimeShape s{};
         s.batch=batch; s.history=history; s.resident=16384; s.indexHeads=32; s.aicCount=32;
-        s.rounds=batch==1 ? 2 : 4; s.splitQ=1; s.tokenBytes=656;
+        s.rounds=rotating::kAutoWindows; s.splitQ=1; s.tokenBytes=656;
         assert(!rotating::PrepareShape(&s));
-        auto half=rotating::SequenceHalfWindow(s)/128, parts=fixed_score::LaunchGroups(s)/(2*batch);
+        assert(s.rounds == expectedRounds[batchIndex]);
+        assert(rotating::UseSequenceSplit(s));
+        const auto groups = fixed_score_reassign::ColdGroups(s);
+        const auto parts = groups ? groups / (2 * batch) : 1;
+        assert(2 * parts == expectedGroupsPerRow[batchIndex]);
+        unsigned visits[history / 128]{};
+        const auto schedule = rotating::ColdWindows(s, 2 * parts);
+        const auto segments = rotating::SequenceSegments(s);
+        assert(segments == s.rounds + 1);
+        for (unsigned epoch = 0; epoch < s.rounds; ++epoch)
+            assert(rotating::ColdWindowEnd(s, epoch) == s.resident + 2 * parts * 1024 * expectedTriggers[batchIndex][epoch]);
+        ++batchIndex;
         for (unsigned side=0; side<2; ++side) for (unsigned p=0; p<parts; ++p) {
             QuantLightningIndexerKernel<int> op;
             op.matmulService.history=history/128;
             unsigned loop=0, scale=0;
-            for (unsigned epoch=1; epoch<s.rounds; ++epoch) {
-                auto begin=s.resident/128+(2*(epoch-1)+side)*half;
+            for (unsigned span=0; span<segments; ++span) {
+                const auto half = schedule.Half(span, s.rounds) / 128;
+                auto begin=(s.resident+schedule.Offset(span))/128+side*half;
                 auto slice=fixed_score::Split(begin,std::min(begin+half,history/128),p,parts);
-                bool last=epoch+1==s.rounds;
+                for (auto tile = slice.begin; tile < slice.end; ++tile) {
+                    ++visits[tile];
+                    const auto readSlice = schedule.SliceAt(tile * 128, s.resident);
+                    assert(readSlice.shard == side && readSlice.end >= (tile + 1) * 128);
+                }
+                bool last=span+1==segments;
                 op.ScanSequenceHalf(slice.begin,slice.end,side,loop,scale,last);
                 assert(!op.matmulService.occupied);
                 assert(op.matmulService.loads==1 && op.matmulService.releases==unsigned(last));
             }
+        }
+        for (unsigned tile = s.resident / 128; tile < history / 128; ++tile) assert(visits[tile] == 1);
+        // A window can observe different completed cursors for the two shards.
+        const unsigned tailBegin = history - 1152, tailEnd = history - 256;
+        for (unsigned cursor = s.resident; cursor < history; cursor += 1664) {
+            const unsigned next = std::min(history, cursor + 1024);
+            unsigned covered = s.resident;
+            for (unsigned tile = s.resident; tile < history; tile += 128) {
+                const auto side = schedule.SliceAt(tile, s.resident).shard;
+                if (tile < (side ? next : cursor) || (tile >= tailBegin && tile < tailEnd))
+                    covered += 128;
+            }
+            assert(covered == kvip_coverage::Covered(cursor, next, s.resident, history, schedule.firstHalf,
+                tailBegin, tailEnd, schedule.middleHalf, schedule.middleTokens, schedule.tailHalf));
         }
     }
 }
@@ -745,5 +792,6 @@ int main() {
     )
     exe = tmp_path / "bank"
     subprocess.run([compiler, "-std=c++17", "-O2", "-I", str(operators / "lightning_indexer_with_fetch/include"),
-                    "-I", str(operators / "common/lifetch"), str(source), "-o", str(exe)], check=True)
+                    "-I", str(operators / "common/lifetch"), "-I",
+                    str(indexer.parent), str(source), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=5)

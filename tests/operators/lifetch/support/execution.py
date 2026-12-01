@@ -2018,7 +2018,6 @@ def run_urma_case(
         history=h,
         resident=r,
         aic_count=aics,
-        intermediate_fetches=args.intermediate_fetches,
         final_workers=0,
         prefetch_limit=args.prefetch_tokens,
         prefetch_rank_start=getattr(args, "prefetch_rank_start", 1024),
@@ -2483,6 +2482,7 @@ def run_urma_case(
         correctness=correctness.status,
         correctness_failures=correctness.failures,
         boundary_coverage=boundary_phases,
+        actual_windows=rotating.rounds,
         counter_clock_mhz=counter_clock_mhz,
         timing=completed_timings, wall_costs=wall_costs,
         full_trace=full_trace,
@@ -3309,7 +3309,7 @@ class FusedReplayState:
                 self.rotating = LIFetchBinding(
                     torch, library, self.workspace.arguments(self.storage), owner,
                     batch=self.batch, history=self.history, resident=self.resident,
-                    intermediate_fetches=windows, prefetch_limit=prefetch_tokens,
+                    prefetch_limit=prefetch_tokens,
                     prefetch_rank_start=prefetch_rank_start,
                     aic_count=aics, token_bytes=self.token_bytes, **binding)
             update_type = UbmemIndexUpdate if ubmem else DirectIndexUpdate
@@ -3834,6 +3834,9 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                         initial['logical_ids'] = state.input_layout.copy()
                     detail_before.append(initial)
                     state.forward.times.zero_()
+                    trace = getattr(getattr(state.forward, 'terminal', None), 'cold_trace', None)
+                    if trace is not None:
+                        trace.zero_()
                     if hasattr(state.rotating, 'rank_progress'):
                         state.rotating.rank_progress.zero_()
                 stream.synchronize()
@@ -3845,6 +3848,17 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                 for i, state in enumerate(states):
                     sample = dict(round=i, source_round=inputs.source_round,
                                   streaming_cycles=state.forward.diagnostic_cycles())
+                    terminal = getattr(state.forward, 'terminal', None)
+                    trace = getattr(terminal, 'cold_trace', None)
+                    if config.level == 3 and trace is not None:
+                        sample['cold_score_clock_mhz'] = clock_mhz
+                        sample['cold_score_cores'] = [
+                            dict(aic=j // 3, unit=('AIC', 'AIV0', 'AIV1')[j % 3],
+                                 start=row[0], end=row[1], scan=row[2], publish=row[3],
+                                 tiles=row[4], request=row[5],
+                                 tile16_credit=row[6], tile16_key=row[7])
+                            for j, row in enumerate(trace[:, :8].cpu().tolist()) if row[0]
+                        ]
                     if getattr(state.forward, 'terminal', None) is not None:
                         sample['algorithm'] = algorithm_after(state.rotating, detail_before[i],
                             admissions=state.forward.events_src.cpu().numpy())
@@ -3857,6 +3871,25 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                             for epoch, word in enumerate(epochs[:state.rotating.rounds]) if word]
                     details.append(sample)
                 atomic_json(directory / 'diagnose' / f'round-{inputs.source_round}' / 'detail_samples.json', details)
+                if config.level == 3 and 'cold_score_cores' in details[0]:
+                    summary = []
+                    for sample in details:
+                        cores = sample['cold_score_cores']
+                        if not cores:
+                            continue
+                        origin = min(core['start'] for core in cores)
+                        last = max(cores, key=lambda core: core['end'])
+                        group = {'repeat': sample['round'], 'tiles': sorted({core['tiles'] for core in cores}),
+                                 'last': [last['request'], last['aic'], last['unit']],
+                                 'span_us': round((last['end'] - origin) / clock_mhz, 2)}
+                        for unit in ('AIC', 'AIV0', 'AIV1'):
+                            per_unit = [core for core in cores if core['unit'] == unit]
+                            if not per_unit:
+                                continue
+                            group[unit] = {key + '_max_us': round(max(core[key] for core in per_unit) / clock_mhz, 2)
+                                           for key in ('scan', 'publish', 'tile16_credit', 'tile16_key')}
+                        summary.append(group)
+                    print("COLD_SCORE " + json.dumps({'batch': states[0].batch, 'samples': summary}), flush=True)
         if (fused and config.mode == 'diagnose' and config.level == 3 and config.transport == 'urma'
                 and 'fetch' in config.stages and getattr(states[0].forward, 'terminal', None) is None):
             from performance import compare_fetch_only
@@ -4049,6 +4082,8 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
             result.update(transport=config.transport, path='fused' if fused else 'serial',
                           runtime_workers=shared_pool.workers if borrowed else workers, geometry=g,
                           input_paths=[str(ref.manifest_path) for refs in sequence.rounds for ref in refs])
+            if fused:
+                result['actual_windows'] = state.rotating.rounds
             atomic_json(directory / 'path_result.json', result)
             return result
         state.reset()
@@ -4096,6 +4131,8 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                       if config.input == 'real' else 'deterministic C8; synthetic controlled Q/Index'),
                       lru_initialization='captured 2048 oldest slots; remaining order initialized by slot ID',
                       geometry=g, input_paths=[str(ref.manifest_path) for refs in sequence.rounds for ref in refs])
+        if fused:
+            result['actual_windows'] = state.rotating.rounds
         atomic_json(directory / 'path_result.json', result)
         if config.mode == 'diagnose' and fused:
             from diagnostics import collect_replay

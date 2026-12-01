@@ -91,8 +91,14 @@ V9_DEVICE inline uint32_t FinalQueue(uint32_t rt_batch,uint32_t rt_finalWorkers,
 V9_DEVICE inline uint32_t Trigger(uint32_t rt_history,uint32_t rt_resident,uint32_t rt_rounds,uint32_t epoch) {
     // Zero rounds disables service; keep this helper valid without division by zero.
     if (rt_rounds == 0) return rt_resident / 128;
-    return rt_resident / 128 +
-        ((rt_history - rt_resident) / 128) * epoch / (rt_rounds > 1 ? rt_rounds - 1 : 1);
+    const uint32_t cold = rt_history - rt_resident;
+    const uint32_t gap = kColdTokensPerWindow;
+    const uint32_t gaps = rt_rounds - 1;
+    if (gap * gaps + 256 <= cold) {
+        const uint32_t first = (cold - gap * gaps) / 256 * 128;
+        return (rt_resident + first + epoch * gap) / 128;
+    }
+    return rt_resident / 128 + (cold / 128) * (epoch + 1) / (rt_rounds + 1);
 }
 V9_DEVICE inline bool IsTrigger(uint32_t rt_history,uint32_t rt_resident,uint32_t rt_rounds,uint32_t tileEnd) {
     for (uint32_t e = 0; e < rt_rounds; ++e) if (Trigger(rt_history,rt_resident,rt_rounds,e) == tileEnd) return true;

@@ -51,7 +51,7 @@ __aicore__ inline void RunLi(GM_ADDR bindings
     auto args = reinterpret_cast<__gm__ terminal_runtime::Binding*>(terminal);
     auto ready = args && splitSequence ? reinterpret_cast<__gm__ uint32_t*>(args->reserved[3]) : nullptr;
     if (!ready && physical >= shape.liCores) return;
-    auto windowQ1 = ready ? reinterpret_cast<GM_ADDR>(args->reserved[5]) : nullptr;
+    auto windowQ1 = ready && shape.rounds ? reinterpret_cast<GM_ADDR>(args->reserved[5]) : nullptr;
     if constexpr (Phase == SequenceLiPhase::Hot) {
         if ASCEND_IS_AIV {
             if (ready) {
@@ -74,6 +74,11 @@ __aicore__ inline void RunLi(GM_ADDR bindings
     op.runtimeShape_ = shape;
 #if KVIP_FIXED_SCORE_SHARDS
     op.fixedReady_ = ready;
+    if constexpr (Phase == SequenceLiPhase::Cold) {
+        if (ready && args->reserved[6] &&
+            (reinterpret_cast<__gm__ pipeline_ab::Args*>(args->pipeline)->prefetchCount & 0x80000000U))
+            op.coldTrace_ = reinterpret_cast<__gm__ uint64_t*>(args->reserved[6]);
+    }
     op.vectorService.fixedHelper_ = ready && physical >= shape.liCores;
 #endif
 #if !V9_UBMEM

@@ -79,6 +79,8 @@ class LIFetchWorkspace:
             shape["service_aivs_per_window"],
             status_bytes,
         )
+        # Any schedule uses at most two event frames per logical AIC.
+        spec["events"] = ((1, 2 * shape["rotating_aic"], 128), "uint8")
         self.scratch = {
             name: torch.zeros(size, dtype=getattr(torch, dtype), device=self.topk.device)
             for name, (size, dtype) in spec.items()
