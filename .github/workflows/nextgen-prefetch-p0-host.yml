@@ -1,0 +1,70 @@
+name: NextGen Prefetch P0 Host Validation
+
+on:
+  push:
+    branches:
+      - experiment/nextgen-v4-prefetch-p0-a5-runtime-audit
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nextgen-prefetch-p0-host-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  host-validation:
+    name: Host ABI, Oracle and Cache Visibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Record toolchain
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          echo "commit=$(git rev-parse HEAD)"
+          echo "branch=$(git branch --show-current)"
+          g++ --version
+          python3 --version
+          bash --version | head -n 1
+
+      - name: Validate runner syntax
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          bash -n tests/operators/lifetch/experiments/run_nextgen_prefetch_p0_host_tests.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("tests/operators/lifetch/experiments/nextgen_cache_visibility_contract_test.py")
+          compile(path.read_text(encoding="utf-8"), str(path), "exec")
+          print("HOST_TEST_SCRIPT_SYNTAX_PASS")
+          PY
+
+      - name: Run Host ABI and Candidate tests
+        shell: bash
+        env:
+          CXX: g++
+        run: |
+          set -Eeuo pipefail
+          OUT="${RUNNER_TEMP}/nextgen-prefetch-p0-host-tests-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          bash tests/operators/lifetch/experiments/run_nextgen_prefetch_p0_host_tests.sh "$OUT"
+
+      - name: Upload immutable test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextgen-prefetch-p0-host-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nextgen-prefetch-p0-host-tests-${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: warn
+          retention-days: 30
