@@ -351,7 +351,18 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     scenarios.append(("resolved_and_padding", epoch, TOPK, topk, locations,
                       {b: success(expected_ids[b]) for b in range(BATCH)}, None, None))
 
-    # 3. Zero budget must still complete cleanly with no output.
+    # 3. All resolved IDs produce an empty, successful Candidate result.
+    epoch += 1
+    topk, locations, put = make_fixture(np, history)
+    for b in range(BATCH):
+        base = b * 32
+        put(b, 0, 0, base + 14, 1)
+        put(b, 1, 0, base + 15, 2)
+        put(b, 2, 0, base + 16, 3)
+    scenarios.append(("all_resolved", epoch, TOPK, topk, locations,
+                      {b: success([]) for b in range(BATCH)}, None, None))
+
+    # 4. Zero budget must still complete cleanly with no output.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     for b in range(BATCH):
