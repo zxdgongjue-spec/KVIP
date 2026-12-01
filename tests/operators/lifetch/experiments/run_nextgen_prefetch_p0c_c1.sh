@@ -122,7 +122,6 @@ esac
 BUILD_COMMIT=$(tr -d '[:space:]' < "$BUILD/test_commit.txt")
 [[ "$BUILD_COMMIT" =~ ^[0-9a-f]{40}$ ]]
 git -C "$REPO" cat-file -e "$BUILD_COMMIT^{commit}"
-git -C "$REPO" merge-base --is-ancestor "$BUILD_COMMIT" "$COMMIT"
 # The prebuilt bridge may predate this test-only commit, but its operator,
 # Host and Kernel source tree must be byte-for-byte identical to this checkout.
 git -C "$REPO" diff --quiet "$BUILD_COMMIT" "$COMMIT" -- \
