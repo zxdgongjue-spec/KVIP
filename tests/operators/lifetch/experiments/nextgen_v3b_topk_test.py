@@ -358,7 +358,7 @@ def device_run(a,h,ks,aq,vis,plans):
                             tiles+=(end+TILE-1)//TILE-lo
                     local_expected.append((1 if tiles else 2,len(queue),tiles))
             expected_status=(expected_status[0],local_expected,expected_status[2])
-            assert all(len(x)==STAGE_LANES for x in expected_status)
+            assert all(len(x)==B*Q for x in expected_status)
 
             plan_dev=None;host_plan=None;plan_raw=None;plan_sha256=None;ctrl=None
             plan_pack_once_us=None;plan_h2d_elapsed_us=None
