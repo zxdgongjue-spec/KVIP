@@ -262,3 +262,58 @@ P0-C fix committed in this branch:
 - Retain the existing `SetFlag<HardEvent::V_S>/WaitFlag<HardEvent::V_S>` VF completion protocol and SIMT `asc_threadfence()`; the change is specifically the AICore read path, not a replacement of execution synchronization.
 
 The expected output_base sequence for this fixture is now 0, 3, 5, 6, with final candidate_count=6. This is a source-level diagnosis and targeted fix, not yet an A5 runtime PASS. Rebuild and rerun the device runtime test before declaring the issue fixed. Keep P0-B diagnostics until the new run confirms the expected bases and final count; remove temporary reserved-word instrumentation after confirmation.
+
+
+## 11. Fourth A5 device execution — 2026-12-01 16:09 (P0-C)
+
+The P0-C DCache-bypass fix was built and executed on A5 using the existing isolated Candidate-only runtime harness.
+
+Source revision under test: `aad23267ea0a2e6ae1559d4e4334e22f9b0c0dbc` (P0-C source fix; this report update is a later documentation commit).
+
+### Build and evidence
+
+- Single-root `v9_bridge` build: PASS.
+- Finalize AIC/AIV/Host and Candidate AIC/AIV/Host/precompile/preprocess build completion markers: present.
+- Host test runner and its evidence manifest: SHA256 verification passed.
+- Candidate device build artifacts and evidence manifest: SHA256 verification passed.
+- Python syntax check: PASS.
+- Before/after `npu-smi` snapshots and runtime metadata were included in the output evidence manifest.
+- Runtime terminal marker: `NEXTGEN_PREFETCH_P0_CANDIDATE_A5_RUNTIME_PASS`.
+- Audit terminal marker: `NEXTGEN_PREFETCH_P0_A5_RUNTIME_AUDIT_PASS`.
+
+Output directory:
+`/tmp/nextgen-prefetch-p0-a5-p0c-20261201-160900`
+
+### P0-C counter visibility confirmation
+
+For request 0, History=32768, the device diagnostic now reports:
+
+| Query | AICore output_base | SIMT scan_total | thread-0 selected_count | first bitmap prior bit |
+|---|---:|---:|---:|---:|
+| Q0 | 0 | 3 | 3 | 0 |
+| Q1 | 3 | 2 | 2 | 1 |
+| Q2 | 5 | 1 | 1 | 1 |
+| Q3 | 6 | 0 | 0 | 0 |
+
+Final `state_count=6`. This is the expected stable cross-query dedup result. The previously observed all-zero `output_base` sequence is no longer present.
+
+### Runtime matrix result
+
+Both History endpoints passed all ten scenarios (20/20 scenario runs total):
+
+- History=32768: cross-query dedup, cross-request isolation, resolved/padding, all-resolved, zero budget, Q0 budget priority, capacity 2048, invalid-after-budget, stale Global epoch, stale Finalize epoch.
+- History=524288: the same ten scenarios.
+
+The Python verifier checks all 16 request states per scenario, including generation, phase, error, candidate count, transport counters remaining zero, and exact Candidate ID order against the independent fixture oracle. The run therefore validates the Candidate AIV kernel's isolated behavior over the tested synthetic inputs at both supported History endpoints.
+
+### Scope boundary — do not overstate this PASS
+
+This result certifies the isolated Candidate AIV runtime test only. The test deliberately injects synthetic epoch-valid Global TopK status and Finalize query-error records. It does **not** execute the real Score/Local/Global chain, `FinalizeExternalTopK`, KVAF WQE submission, Resolver, CQ completion, or an end-to-end Prefetch request. It also provides no performance result. Gate B (real Finalize + Candidate integration) and Gate C (KVAF transport integration) remain open.
+
+### Remaining diagnostic cleanup
+
+The Candidate kernel still writes P0-B diagnostic values into `PrefetchRequestState::reserved[0..7]`, and the Python test decodes those words to print per-query diagnostics. This is intentionally retained for this confirmation run. Before transport integration, audit all readers/writers of the request-state tail, remove the temporary diagnostic writes and test decoding, and verify that the 128-byte ABI/layout and transport ownership remain unchanged. Do not remove the diagnostics before preserving this passing output and its SHA256 manifest.
+
+### Shell wrapper note
+
+The captured output ends with `bash: USER: unbound variable` after both runtime and audit PASS markers and after the output directory was printed. The runner itself defines a safe `USER` fallback before sourcing CANN's environment. This trailing message is therefore not evidence of a Candidate device failure; inspect the outer invoking shell/wrapper for an unguarded `$USER` expansion under `set -u`. Preserve the existing runtime evidence and fix the wrapper separately rather than rerunning the NPU test solely for this shell-variable message.
