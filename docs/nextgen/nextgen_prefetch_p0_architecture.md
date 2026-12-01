@@ -118,7 +118,7 @@ csrc/operators/lightning_indexer_with_fetch/include/nextgen_prefetch_abi.h
 
 该文件只保留 Host / Device 共用的 POD 结构与布局常量；Host-only Workspace 计算器和 type-traits 检查在 `!__CCE_AICORE__` 下编译，避免把 `std::numeric_limits` 等 Host 标准库实现带入 CCE Device 编译。
 
-建议结构（字段顺序是设计提案，落代码前需用 static_assert 固化）：
+当前实现已固化以下 Host / Device ABI；字段顺序、偏移和总尺寸均由 `static_assert` 固定：
 
 ~~~cpp
 struct alignas(64) NextgenPrefetchArgs {
@@ -166,6 +166,8 @@ static_assert(alignof(NextgenPrefetchArgs) == 64);
 - \`global_stage_status_bytes\` 必须等于 \`kStageStatusBytes = 4096\`；\`expected_global_epoch\` 必须非零，并与本次 Global TopK 的 64 个 \`StageLaneStatus.expected_epoch\` 相同；Host 每次 invocation 必须使用新 epoch。每个 Request 的 Candidate Block 校验自己对应的 4 个 lane 的 \`published_epoch/code/error\`（16 个 Request 合计覆盖 64 lanes）。Finalize 在每个 Query 成功完成后把该 epoch 写入 \`queryErrors[query*32+2]\`，Candidate 再校验本 Request 四个 Query 的 Finalize epoch，拒绝上轮残留的 TopK / locations。该 epoch 同时写入 RequestState.generation。
 - Workspace Header 的固定 \`validation_status\` 仅由 AIV block 0 写入，表示 ABI / 布局校验状态；每个 Request 的最终候选状态以其 \`PrefetchRequestState.phase/error/candidate_count\` 为准。Global StageStatus 和 Finalize epoch 检查共同避免复用上轮的 TopK / locations。
 - Args 和 Workspace 在 Graph Capture 前分配；Forward 热路径不得临时 malloc、重新 pack 或做隐式 Host 同步。
+- Host 已提供 `kvip_nextgen_prefetch_workspace_layout()`、`kvip_nextgen_init_stage_status()`、`kvip_nextgen_stage_prefetch_args()`、`kvip_nextgen_stage_prefetch_workspace_header()` 和 `kvip_nextgen_stage_global_stage_status()`。所有 H2D helper 都使用调用方提供的 Host / Device Buffer，并只在传入 Stream 上 enqueue，不分配、不同步。
+- Workspace Header 在首次运行前复制一次；每次 invocation 必须生成新 epoch，重新初始化 64 条 StageStatus Host 记录，并更新 Prefetch Args 的 `expected_global_epoch)，将两者复制到 Device 后再启动本轮 Score / Local / Global。Graph Replay 必须让这两份 epoch 更新随每次 replay 生效，不能用静态旧 epoch 重放。
 
 ### 3.2 新增 Host 入口，不破坏旧入口
 
@@ -177,28 +179,22 @@ kvip_nextgen_finalize_and_resolve(..., prefetch_limit, upstream_validated);
 
 其旧行为不变，\`prefetch_limit != 0\` 仍然拒绝。
 
-新增 opt-in 入口：
+P0-B 当前已实现的 opt-in 验证入口：
 
 ~~~cpp
-uint32_t kvip_nextgen_prefetch_finalize_and_resolve(
-    void* bindings,
-    void* update,
-    void* resolver_workspace,
-    void* device_prefetch_args,
-    void* stream,
-    const rotating::RuntimeShape* shape,
-    uint32_t workers,
-    uint32_t upstream_validated);
+uint32_t kvip_nextgen_finalize_and_build_prefetch_candidates(
+    void* bindings, void* device_prefetch_args, void* stream,
+    const rotating::RuntimeShape* shape, uint32_t upstream_validated);
 ~~~
 
-该入口只负责按固定顺序 enqueue：
+它只 enqueue 两个 Kernel：
 
-1. NextGen Finalize Kernel，先生成每个 Query 的权威 `ctx->locations` 分类；
-2. NextGen Prefetch Candidate Kernel，读取 Global TopK 与分类结果，生成候选列表；
-3. P0-C Prefetch WQE Producer，预留目标 Slot 并提交 WQE；
-4. Streaming Resolve / Update，复用现有 `CompletePrefetch()` 完成 CQ Drain。
+1. `NextGen Finalize Prefetch Kernel`：生成每个 Query 的权威 `ctx->locations` 分类，并发布该 Query 的 Finalize epoch；
+2. `NextGen Prefetch Candidate Kernel`：验证本 Request 的 4 条 Global StageStatus 和 4 条 Finalize epoch，生成候选列表。
 
-P0-B 只实现第 2 步，不提交 WQE；P0-C 必须在候选正确性通过后接入传输。
+当前 P0-B 不接收 Resolver Workspace、不启动 Resolver、不提交 WQE，也不执行 CQ。候选数据由调用方从独立 Workspace 回读并与 Host Oracle 比较。
+
+后续 P0-C/D 才增加完整入口 `kvip_nextgen_prefetch_finalize_and_resolve(...)`，按 Finalize -> Candidate/Producer -> Streaming Resolve/Update 顺序 enqueue，并复用现有 `CompletePrefetch()` CQ Consumer。
 
 不在 Host wrapper 内做隐藏的 stream synchronize。
 
@@ -217,7 +213,7 @@ P0 第一轮沿用当前 \`upstream_validated\` 合约：调用方只有在 Glob
 
 ### 4.2 P0 Workspace 分区
 
-建议采用以下布局：
+当前 Host ABI 采用以下固定布局：
 
 | 分区 | 维度 | 类型 | 用途 |
 |---|---|---|---|
