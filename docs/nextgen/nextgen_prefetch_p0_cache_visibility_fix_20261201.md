@@ -831,7 +831,7 @@ bash tests/operators/lifetch/experiments/run_nextgen_prefetch_p0c_c1.sh \
   "$UNIFIED_LIBRARY" 7 smoke
 ```
 
-The runtime manifest must define `VENV`, `VPY`, and `CANN`. The build evidence directory must contain `test_commit.txt` and `binary-sha256.txt`. The runner verifies that the unified library hash matches the evidence, the required C2 symbols are exported, and the build commit's `csrc/operators/lightning_indexer_with_fetch` tree is identical to the current checkout. It also runs the read-only physical-NPU resource gate and preserves the logs, JSON result, library hash, planner hash and source commit.
+The runtime manifest must define `VENV`, `VPY`, and `CANN`. The build evidence directory must contain `test_commit.txt` and either `binary-sha256.txt` or `evidence-sha256.txt`. The latter is the filename emitted by `run_nextgen_v4_c2_unified_build.sh`; the runner accepts both formats and verifies the exact unified-library path and SHA-256, required C2 symbols, and byte-identical `csrc/operators/lightning_indexer_with_fetch` source tree between the build commit and test checkout. It also runs the read-only physical-NPU resource gate and preserves the logs, JSON result, library hash, planner hash and source commit.
 
 Recommended sequence:
 1. Run `host` first.
