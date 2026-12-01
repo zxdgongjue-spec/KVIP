@@ -32,7 +32,8 @@ __aicore__ inline void RunLiFinalize(GM_ADDR bindings, GM_ADDR prefetch_args_add
         reinterpret_cast<__gm__ rotating::Context*>(a[14]));
     const uint32_t query=GetBlockIdx();
     if (query>=shape.batch*4) return;
-    if (prefetch) {
+    if (prefetch && prefetch->streaming_workspace == a[15] &&
+        prefetch->context == a[14]) {
         auto query_errors=reinterpret_cast<__gm__ uint32_t*>(stream_args->queryErrors);
         auto error_word=query_errors+
             uint64_t(query)*nextgen::kPrefetchQueryErrorStrideWords;
