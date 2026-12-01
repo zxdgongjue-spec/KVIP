@@ -34,7 +34,8 @@ uint32_t kvip_nextgen_stage_status_bytes();
 // P0-B caller-owned Prefetch ABI / Workspace preparation. Host/device Args
 // require 64-B alignment; Workspace header/GM allocation require 128-B;
 // StageLaneStatus host/device buffers require 64-B. H2D helpers enqueue on the
-// supplied stream and perform no allocation or synchronization.
+// supplied stream and perform no allocation or explicit device sync. Use
+// page-locked Host images when genuinely asynchronous H2D is required.
 uint32_t kvip_nextgen_prefetch_args_bytes();
 uint32_t kvip_nextgen_prefetch_workspace_header_bytes();
 int32_t kvip_nextgen_prefetch_workspace_layout(uint32_t batch,
