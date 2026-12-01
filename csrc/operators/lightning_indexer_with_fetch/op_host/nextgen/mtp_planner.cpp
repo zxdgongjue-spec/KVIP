@@ -117,6 +117,9 @@ struct PlannerWorkspace {
     Choice choice{};
 };
 
+static_assert(sizeof(PlannerWorkspace) <= 70 * 1024,
+              "C2.4 PlannerWorkspace exceeds 70 KiB");
+
 const Plan& effective(const Geometry&g,PlannerWorkspace&ws){
     auto& order=ws.effective_order;
     for(int i=0;i<C;i++)order[i]=i;
