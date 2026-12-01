@@ -25,8 +25,6 @@ ascendc_compile_options(v9_kernel PRIVATE -DKVIP_STREAMING_LI=1 -DKVIP_OUTPUT_WO
   -DV9_PARTIAL_SCAN_SIMD=1 -DV9_PROBE_EPOCH=0 -DV9_INTERMEDIATE_PROFILING=0
   -DV9_BATCH_POST=2 -DSIM_Q=4 -DSIM_CAPTURE_HITS=1 -DV9_SIMULATION=0 -DROTATION_PUBLISH_TILES=1)
 add_library(v9_bridge SHARED op_host/launch.cpp)
-set_target_properties(v9_bridge PROPERTIES
-  CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS OFF)
 target_include_directories(v9_bridge PRIVATE ${KVAF_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/include ${_base}/include)
 target_compile_definitions(v9_bridge PRIVATE KVIP_OUTPUT_WORKER=$<BOOL:${KVIP_OUTPUT_WORKER}>)
 target_link_libraries(v9_bridge PRIVATE v9_kernel host_intf_pub ascendcl)
@@ -45,6 +43,10 @@ target_link_libraries(v9_bridge PRIVATE parallel_terminal_kernel)
 # the default path; no NextGen source is compiled unless explicitly enabled.
 option(KVIP_ENABLE_NEXTGEN_DYNAMIC "Build the unified NextGen Score/TopK/Finalizer path" OFF)
 if(KVIP_ENABLE_NEXTGEN_DYNAMIC)
+  # The Prefetch ABI uses C++17 type-traits and over-aligned POD assertions.
+  set_target_properties(v9_bridge PROPERTIES
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS OFF)
+
   # V2 Score requires a scoreOnly-specific QScale release lifetime. Generate
   # a private include overlay; never patch the production indexer_vector.h.
   set(_nextgen_score_fix_dir "${CMAKE_CURRENT_BINARY_DIR}/nextgen_score_include")
