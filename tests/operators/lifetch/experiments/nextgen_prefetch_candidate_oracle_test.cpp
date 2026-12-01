@@ -294,8 +294,31 @@ int main() {
             BuildKernelCompactionModel(topk, locations, 32768, 1), result)) return 25;
     result = BuildOracle(topk, locations, 32768, 0);
     if (!Expect("budget_zero", result, {})) return 5;
+    if (!ExpectKernelModel("budget_zero",
+            BuildKernelCompactionModel(topk, locations, 32768, 0), result)) return 28;
 
-    // 5. More than the output capacity: only the first 2048 stable misses remain.
+    // 5. Query priority is deterministic: empty Q0 does not block later rows.
+    Init(topk, locations);
+    Put(topk, locations, 1, 0, 40);
+    Put(topk, locations, 1, 1, 41);
+    Put(topk, locations, 2, 0, 42);
+    result = BuildOracle(topk, locations, 32768, 2);
+    if (!Expect("q0_empty_later_queries", result, {40, 41})) return 29;
+    if (!ExpectKernelModel("q0_empty_later_queries",
+            BuildKernelCompactionModel(topk, locations, 32768, 2), result)) return 30;
+
+    // 6. When Q0 fills the budget, later Query candidates are not emitted.
+    Init(topk, locations);
+    Put(topk, locations, 0, 0, 50);
+    Put(topk, locations, 0, 1, 51);
+    Put(topk, locations, 1, 0, 52);
+    Put(topk, locations, 2, 0, 53);
+    result = BuildOracle(topk, locations, 32768, 2);
+    if (!Expect("q0_budget_priority", result, {50, 51})) return 31;
+    if (!ExpectKernelModel("q0_budget_priority",
+            BuildKernelCompactionModel(topk, locations, 32768, 2), result)) return 32;
+
+    // 7. More than the output capacity: only the first 2048 stable misses remain.
     Init(topk, locations);
     for (uint32_t r = 0; r < 2048; ++r) Put(topk, locations, 0, r, r);
     for (uint32_t r = 0; r < 2048; ++r) Put(topk, locations, 1, r, 4096 + r);
