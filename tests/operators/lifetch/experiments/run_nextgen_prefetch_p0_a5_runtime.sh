@@ -81,6 +81,7 @@ echo "===== 3. A5 CANDIDATE KERNEL RUNTIME TEST ====="
     --output "$OUT/runtime.json" \
     2>&1 | tee "$OUT/runtime.log"
 
+test "$(grep -c "PREFETCH_DEVICE_INPUT_PREFLIGHT_PASS" "$OUT/runtime.log")" -eq 2
 grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 cross_query_dedup" \
     "$OUT/runtime.log"
 grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 cross_request_isolation" \
