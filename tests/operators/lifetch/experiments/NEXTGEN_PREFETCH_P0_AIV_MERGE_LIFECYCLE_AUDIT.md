@@ -134,7 +134,42 @@ The final EXEC type is expected after the single successful in-place CANN LLD me
 
 This result validates the single-root build correction for a clean serial build. It also confirms that the two Finalize kernel entries do not need to be split to make this build succeed.
 
-## 5. What this validation does and does not prove
+## 5. Patched parallel build validation — PASS
+
+A second fresh build was executed with `JOBS=8` using the same single-root build script. The script resolves `JOBS` from the environment and passes it to `cmake --build --parallel "$JOBS"`; the supplied invocation explicitly set `JOBS=8`.
+
+Evidence output directory:
+
+`/tmp/nextgen-prefetch-p0-parallel-20261201-151334`
+
+Observed counters and artifacts:
+
+| Evidence | Result |
+|---|---:|
+| Requested build parallelism | 8 |
+| Host ABI / Oracle tests | PASS |
+| CMake configure | PASS |
+| Finalize AIV LLD merge invocations | 1 |
+| Finalize AIC LLD merge invocations | 1 |
+| Finalize AIC/AIV device build targets | PASS |
+| Prefetch Candidate AIC/AIV device build targets | PASS |
+| Finalize static library | Generated |
+| Prefetch Candidate static library | Generated |
+| `libv9_bridge.so` | Generated |
+| Artifact SHA256 verification | PASS |
+| Complete parallel build | PASS |
+
+Decisive output:
+
+```text
+NEXTGEN_PREFETCH_P0_DEVICE_BUILD_PASS
+FINALIZE_AIV_LLD_COUNT=1
+FINALIZE_AIC_LLD_COUNT=1
+NEXTGEN_PREFETCH_P0_PARALLEL_BUILD_PASS
+```
+
+This independently confirms that the single-root build correction also avoids duplicate Finalize LLD merge execution with the configured parallel build. The parallel build gate is closed for the tested `JOBS=8` configuration.
+
 
 Proven:
 
@@ -152,7 +187,7 @@ Not yet proven:
 3. Correct KVAF WQE submission / Prefetch execution and completion ordering.
 4. End-to-end LI correctness with Prefetch enabled under replay and repeated invocations.
 5. Any latency, TPOT, HBM traffic, or throughput benefit.
-6. Parallel build behavior with `JOBS>1`; this run deliberately used `JOBS=1`.
+6. Other parallelism levels and repeated clean-build stress beyond the tested `JOBS=8` run.
 
 Therefore the build-lifecycle P0 is closed for the tested serial configuration, but Prefetch P0 device-runtime validation remains open.
 
@@ -160,7 +195,7 @@ Therefore the build-lifecycle P0 is closed for the tested serial configuration, 
 
 ### Gate A — clean parallel build
 
-Run the same single-root script in a fresh output directory with a controlled parallelism such as `JOBS=8`. Verify that Finalize AIV/AIC merge invocation counts remain exactly one and that all artifact hashes pass.
+`JOBS=8` passed in a fresh output directory. The tested parallel-build gate is closed. Additional parallelism stress is optional and should be driven by CI/build requirements, not block runtime correctness work.
 
 ### Gate B — device runtime correctness
 
