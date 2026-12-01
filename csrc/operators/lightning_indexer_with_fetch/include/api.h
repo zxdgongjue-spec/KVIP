@@ -17,6 +17,12 @@ uint32_t kvip_nextgen_global_topk(void* stage_bindings, void* stream);
 uint32_t kvip_nextgen_finalize_and_build_prefetch_candidates(
     void* bindings, void* device_prefetch_args, void* stream,
     const rotating::RuntimeShape* shape, uint32_t upstream_validated);
+// P0-B diagnostic entry: launch Candidate Kernel only against caller-prepared
+// Finalize output / Global TopK status. It does not run Finalize, submit WQEs,
+// launch Resolver, or validate upstream Score/Local completion for the caller.
+// The caller must establish those prerequisites on the same stream.
+uint32_t kvip_nextgen_prefetch_candidates_only(
+    void* device_prefetch_args, void* bindings, void* stream);
 uint32_t kvip_nextgen_finalize_and_resolve(void* bindings, void* update,
     void* workspace, void* stream, const rotating::RuntimeShape* shape,
     uint32_t workers, uint32_t prefetch_limit, uint32_t upstream_validated);
