@@ -73,6 +73,7 @@ inline void CompactPrefetchQuery(
     // The casts satisfy its signature only; these TopK/Locations inputs remain read-only.
     uint32_t tokens[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
     uint32_t first_location = UINT32_MAX;
+    uint32_t first_previous_bit = 0U;
 
     for (uint32_t j = 0; j < 4; ++j) {
         const uint32_t rank = tid * 4U + j;
@@ -98,6 +99,9 @@ inline void CompactPrefetchQuery(
 
         const uint32_t bit = 1U << (token & 31U);
         const uint32_t previous = asc_atomic_or(bitmap + (token >> 5U), bit);
+        if (j == 0U) {
+            first_previous_bit = (previous & bit) != 0U;
+        }
         if ((previous & bit) == 0U) {
             selected |= 1U << j;
         }
@@ -162,6 +166,7 @@ inline void CompactPrefetchQuery(
         if (tokens[0] < history) debug |= 1U << 22U;
         debug |= (selected & 0xFU) << 23U;
         debug |= (own & 0xFU) << 27U;
+        if (first_previous_bit != 0U) debug |= 1U << 31U;
         asc_stcg(&state->reserved[4U + query], debug);
     }
     asc_threadfence();
