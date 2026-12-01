@@ -119,7 +119,7 @@ struct alignas(64) NextgenPrefetchArgs {
     uint64_t context;             // rotating::Context*
     uint64_t global_topk_ids;     // int32[B][4][2048]，只读
     uint64_t workspace;           // NextgenPrefetchWorkspace*
-    uint64_t reserved_status;    // P0 保留；不与 StageStatus 混用
+    uint64_t global_stage_status; // Optional StageLaneStatus[64]
 
     uint32_t magic;
     uint32_t abi_version;
