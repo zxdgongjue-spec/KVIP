@@ -46,7 +46,6 @@ sha256sum \
     "$INCLUDE/context.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/pipeline_types.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h" \
-    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp" \
     "$ROOT/python/kvip/operators/lifetch/workspace.py" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_finalize.cpp" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/indexer/indexer_vector.h" \
