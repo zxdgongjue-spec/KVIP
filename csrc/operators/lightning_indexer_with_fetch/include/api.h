@@ -31,6 +31,21 @@ uint32_t kvip_nextgen_prepare_shape(rotating::RuntimeShape* shape);
 // The host image must remain alive and unchanged until that stream consumes it.
 uint32_t kvip_nextgen_device_plan_bytes();
 uint32_t kvip_nextgen_stage_status_bytes();
+// P0-B caller-owned Prefetch ABI / Workspace preparation. All H2D helpers
+// enqueue on the supplied stream and perform no allocation or synchronization.
+uint32_t kvip_nextgen_prefetch_args_bytes();
+uint32_t kvip_nextgen_prefetch_workspace_header_bytes();
+int32_t kvip_nextgen_prefetch_workspace_layout(uint32_t batch,
+    uint32_t history, uint32_t candidate_capacity,
+    void* host_header, uint32_t header_capacity);
+int32_t kvip_nextgen_init_stage_status(void* host_status,
+    uint32_t status_capacity, uint32_t expected_epoch);
+uint32_t kvip_nextgen_stage_prefetch_args(const void* host_args,
+    void* device_args, uint32_t device_capacity, void* stream);
+uint32_t kvip_nextgen_stage_prefetch_workspace_header(const void* host_header,
+    void* device_workspace, uint32_t workspace_capacity, void* stream);
+uint32_t kvip_nextgen_stage_global_stage_status(const void* host_status,
+    void* device_status, uint32_t device_capacity, void* stream);
 int32_t kvip_nextgen_pack_device_plan(const uint32_t* key_lengths,
     const uint32_t* visible, uint32_t h_cap, uint32_t adaptive,
     void* output, uint32_t capacity, uint32_t* task_count);
