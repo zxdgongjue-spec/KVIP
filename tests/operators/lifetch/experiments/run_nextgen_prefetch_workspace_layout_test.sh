@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-ROOT="$(git rev-parse --show-toplevel)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 CXX="\${CXX:-g++}"
 OUT="\${1:-/tmp/nextgen-prefetch-workspace-layout-test}"
 INCLUDE="$ROOT/csrc/operators/lightning_indexer_with_fetch/include"
