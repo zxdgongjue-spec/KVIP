@@ -193,6 +193,22 @@ extern "C" uint32_t kvip_nextgen_global_topk(void* stage_bindings,void* stream) 
     return aclrtlaunch_v9_b16_global_topk_kernel(32,stream,stage_bindings);
 }
 
+// P0-B device diagnostic: launch only the AIV Candidate Kernel. This is
+// intentionally lower-level than finalize_and_build_prefetch_candidates so
+// the Candidate stage can be isolated with synthetic, epoch-valid upstream
+// records. The caller owns and validates Finalize/Global TopK prerequisites.
+extern "C" uint32_t kvip_nextgen_prefetch_candidates_only(
+    void* device_prefetch_args, void* bindings, void* stream) {
+    if (!device_prefetch_args || !bindings || !stream ||
+        (reinterpret_cast<std::uintptr_t>(device_prefetch_args) %
+            alignof(nextgen::NextgenPrefetchArgs)) != 0U ||
+        (reinterpret_cast<std::uintptr_t>(bindings) % alignof(uint64_t)) != 0U) {
+        return 100000;
+    }
+    return aclrtlaunch_v9_nextgen_prefetch_candidate_kernel(
+        16, stream, device_prefetch_args, bindings);
+}
+
 // V4-B1 consumes Global TopK already written to bindings[9]. Score/Local/Global
 // are launched by the staged caller before this function on the same stream.
 // This entry never launches legacy LI or waits on native Rotation event 8.
