@@ -19,8 +19,6 @@ constexpr uint32_t kPrefetchWqeBankSize = 256;
 constexpr uint32_t kPrefetchQueryErrorStrideWords = 32;
 constexpr uint32_t kPrefetchQueryFinalizeEpochWord = 2;
 
-constexpr uint32_t kPrefetchFlagValidateGlobalStatus = 1U << 0;
-constexpr uint32_t kPrefetchFlagCollectDiagnostics = 1U << 1;
 
 enum PrefetchPhase : uint32_t {
     kPrefetchPhaseEmpty = 0,
@@ -33,7 +31,6 @@ enum PrefetchDeviceStatus : uint32_t {
     kPrefetchDeviceStatusUninitialized = 0,
     kPrefetchDeviceStatusRunning = 1,
     kPrefetchDeviceStatusSuccess = 2,
-    kPrefetchDeviceStatusFailed = 3,
     kPrefetchDeviceStatusBadArgs = 4,
 };
 
@@ -71,7 +68,7 @@ struct alignas(64) NextgenPrefetchArgs {
 
     uint32_t service_blocks;      // P0: equals batch
     uint32_t wqe_bank_size;       // P0: 256
-    uint32_t flags;               // kPrefetchFlag*
+    uint32_t flags;               // reserved for ABI-compatible future use
     uint32_t reserved0;
 
     uint64_t workspace_bytes;       // caller-provided allocation size in bytes
