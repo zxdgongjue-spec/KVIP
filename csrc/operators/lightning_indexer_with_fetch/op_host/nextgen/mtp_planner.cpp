@@ -192,7 +192,7 @@ void select_plan(const Geometry&g,bool baseline,PlannerWorkspace&ws){
         0.015531602670248825*(double(sum(g.l))/B)+
         1.7811570487347388*ceildiv(scans,B*Q)+45.;
     if(out.base-optimistic+1e-8<std::max(5.,.05*out.base)){
-        out.gate=1;return out;
+        out.gate=1;return;
     }
     // Audit A4-01: every non-Count label pays at least the fixed Merge
     // and H2D terms, even when the physical plan happens to have no split.
@@ -201,9 +201,9 @@ void select_plan(const Geometry&g,bool baseline,PlannerWorkspace&ws){
     const double required=std::max(5.,.05*out.base);
     const double split_lower=optimistic+8.100773020100553+40.;
     if(out.base-split_lower+1e-8<required){
-        const double count_clip=cost(mf(out.p,g,true),g,Count,1);
+        const double count_clip=cost(mf(*out.p,g,true),g,Count,1);
         if(out.base-count_clip+1e-8<required){
-            out.gate=1;return out;
+            out.gate=1;return;
         }
     }
     auto consider=[&](const Plan&p,int label,int mode){

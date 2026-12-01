@@ -36,6 +36,12 @@ echo "===== 3. EXACT OUTPUT + THREAD-LOCAL ISOLATION ====="
 
 echo
 echo "===== 4. STACK USAGE COMPARISON ====="
+test -s "$OUT/libbaseline_planner.so"
+test -s "$OUT/libcandidate_planner.so"
+test -s "$OUT/planner-diff.json"
+test -s "$OUT/baseline.su"
+test -s "$OUT/candidate.su"
+
 "$PYTHON" - "$OUT/baseline.su" "$OUT/candidate.su" <<'PY'
 import pathlib, sys
 

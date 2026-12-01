@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# V4-C2.1 unified opt-in build. Compile/link only; no NPU context or kernel launch.
+# V4-C2.3 unified opt-in build. Compile/link only; no NPU context or kernel launch.
 set -Eeuo pipefail
 umask 077
 [[ $# == 3 ]] || {
@@ -96,5 +96,5 @@ sha256sum "$LIB" "$OUT/exported-symbols.txt" "$OUT/ldd.txt" \
   "$OUT/on/compile_commands.json" "$OUT/off-targets.txt" \
   "$OUT/on/nextgen_score_include/indexer_vector.h" > "$OUT/evidence-sha256.txt"
 test -z "$(git -C "$ROOT" status --porcelain)"
-echo "C2_1_UNIFIED_BUILD_PASS"
+echo "C2_3_UNIFIED_BUILD_PASS"
 echo "OUTPUT_DIR=$OUT"

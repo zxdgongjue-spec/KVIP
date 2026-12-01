@@ -105,3 +105,26 @@ Then rebuild the unified C2 bridge and run the existing C2.2.2 smoke/v07/v08/v09
 - No change to device-side kernel outputs or DevicePlan ABI.
 
 A successful host differential test is not a substitute for the A5 CANN build and NPU replay gates.
+
+
+## 2026-12-01 build incident and correction
+
+The first C2.3-B candidate commit did not compile. The compiler found three incomplete
+`Choice::p` pointer-migration edits in `select_plan()`:
+- two early-gate branches still returned `out` from a `void` function;
+- the Count+clip gate passed `out.p` rather than `*out.p` to `mf()`.
+
+The corrective commit changes only those expressions. It does not alter Planner policy,
+candidate ordering, cost coefficients, Plan contents, MtpPacked layout, or device code.
+
+The first operator log also exposed a shell-wrapper issue: the parent shell piped strict
+child scripts through `tee` without enabling `pipefail`, then continued after failed
+`grep`/artifact checks. The child scripts themselves were strict; the parent pipeline
+masked their exit status. All invocations must start with `set -Eeuo pipefail`.
+The host runner now checks that both shared libraries, the differential JSON and both
+GCC stack-usage files exist before emitting its PASS marker. The unified build marker is
+renamed to `C2_3_UNIFIED_BUILD_PASS` and is emitted only after the library, symbols,
+header isolation and dependency gates succeed.
+
+This correction is not yet a validation pass. Re-run the Host differential and unified
+build from the corrective commit before any NPU replay.
