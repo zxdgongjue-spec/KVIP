@@ -64,7 +64,7 @@ public:
                                 __gm__ uint8_t *sparseIndices,
                                 __gm__ uint8_t *workspace, const QLITilingData *__restrict tiling, TPipe *tPipe);
     __aicore__ inline void Process();
-    template <SequenceLiPhase Phase, bool Reassign = false>
+    template <SequenceLiPhase Phase>
     __aicore__ inline void ProcessSequenceSplit();
 
     // =================================类型定义区=================================
@@ -703,8 +703,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
         // A split can stop after the first 128 tokens of a 256-token K bank.
         // Retire that bank before jumping to a different span. Q remains
         // resident across both window boundaries and the hot-to-ABC jump.
-        info.isLastS2InnerLoop = tile + 1 == end;
-        info.retainQuery = !last;
+        info.isLastS2InnerLoop = (fixedReady_ || last) && tile + 1 == end;
+        if (fixedReady_) info.retainQuery = !last;
 #else
         info.isLastS2InnerLoop = last && tile + 1 == end;
 #endif
@@ -767,15 +767,13 @@ __aicore__ inline bool QuantLightningIndexerKernel<QLIT>::ScoreRecent(
 }
 
 template <typename QLIT>
-template <SequenceLiPhase Phase, bool Reassign>
+template <SequenceLiPhase Phase>
 __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
 {
     uint32_t batch = splitCoreInfo.bN2Start;
     uint32_t shard = aiCoreIdx % 2;
 #if KVIP_FIXED_SCORE_SHARDS
-    const uint32_t parts = Reassign
-        ? GetBlockNum() / runtimeShape_.liCores
-        : fixed_score::GroupsPerRow(runtimeShape_.batch) / 2;
+    const uint32_t parts = GetBlockNum() / runtimeShape_.liCores;
     const uint32_t part = aiCoreIdx / runtimeShape_.liCores;
     const uint32_t recentPart = shard * parts + part, recentParts = 2 * parts;
 #else
@@ -846,11 +844,11 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
             uint32_t halfTokens = rotating::SequenceHalfWindow(runtimeShape_);
             uint32_t half = halfTokens / S2_BASE_SIZE;
 #if KVIP_FIXED_SCORE_SHARDS
-            const uint32_t logicalCore = Reassign ? aiCoreIdx - part * runtimeShape_.liCores : aiCoreIdx;
+            const uint32_t logicalCore = aiCoreIdx - part * runtimeShape_.liCores;
             const uint32_t ownerEpoch = rotating::ServiceRank(runtimeShape_.batch, runtimeShape_.splitQ,
                                                              logicalCore) / runtimeShape_.serviceAics;
             const uint32_t serviceEpoch = part == 0 ? ownerEpoch : runtimeShape_.rounds;
-            const bool retireOwner = Reassign && runtimeShape_.batch >= 4;
+            const bool retireOwner = parts > 1 && runtimeShape_.batch >= 4;
 #else
             const uint32_t serviceEpoch = rotating::ServiceRank(runtimeShape_.batch, runtimeShape_.splitQ,
                                                                aiCoreIdx) / runtimeShape_.serviceAics;
@@ -885,6 +883,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
                      part < fixed_score_reassign::FirstPart(retireOwner, ownerEpoch, epoch + 1));
                 ScanSequenceHalf(slice.begin, slice.end, shard, loop, scaleLoop, lastScore);
                 if ASCEND_IS_AIV {
+                    if (parts > 1) {
                     // Each original half has multiple disjoint producers. Make
                     // its contiguous end visible only after this lane of each
                     // producer has written its two queries' scores and hit bits.
@@ -917,6 +916,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
                         auto line = fixedReady_ + tmpBlockIdx * 32;
                         *line = epoch;
                         kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+                    }
                     }
                 }
 #else

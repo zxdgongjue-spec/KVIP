@@ -55,3 +55,53 @@ inline uint32_t PrepareShape(RuntimeShape* s) {
     return 0;
 }
 }
+
+namespace fixed_score {
+#if defined(__CCE_AICORE__)
+#define KVIP_FIXED_DEVICE __aicore__
+#else
+#define KVIP_FIXED_DEVICE
+#endif
+// liCores is deliberately the original two groups per row. It defines window
+// timing, progress halves and the queue schedule, even with extra producers.
+KVIP_FIXED_DEVICE inline uint32_t GroupsPerRow(uint32_t batch) {
+    return batch == 8 ? 4U : 8U;
+}
+KVIP_FIXED_DEVICE inline uint32_t LaunchGroups(const rotating::RuntimeShape& s) {
+    const uint32_t b = s.batch;
+    if ((b != 1 && b != 2 && b != 4 && b != 8) || !s.splitQ || s.aicCount != 32 ||
+        s.indexHeads != 32 || s.resident != 16384 || (s.history != 131072 && s.history != 131328) ||
+        s.rounds != (b == 1 ? 2U : 4U) || s.finalWorkers != 4 || s.liCores != 2 * b ||
+        s.tokenBytes != 656) return 0;
+    return b * GroupsPerRow(b);
+}
+struct Slice { uint32_t begin, end; };
+KVIP_FIXED_DEVICE inline Slice Split(uint32_t begin, uint32_t end, uint32_t part, uint32_t count) {
+    const uint32_t tiles = end - begin;
+    return {begin + tiles * part / count, begin + tiles * (part + 1) / count};
+}
+#undef KVIP_FIXED_DEVICE
+} // namespace fixed_score
+
+namespace fixed_score_reassign {
+#if defined(__CCE_AICORE__)
+#define KVIP_REASSIGN_DEVICE __aicore__
+#else
+#define KVIP_REASSIGN_DEVICE
+#endif
+
+KVIP_REASSIGN_DEVICE inline uint32_t ColdGroups(const rotating::RuntimeShape& shape) {
+    const uint32_t hotGroups = fixed_score::LaunchGroups(shape);
+    if (!hotGroups || shape.history != 131072 || shape.serviceAics != (shape.batch + 1) / 2 ||
+        shape.serviceLanes != 2 * shape.serviceAics) {
+        return 0;
+    }
+    return shape.batch <= 2 ? 2 * hotGroups : hotGroups;
+}
+
+KVIP_REASSIGN_DEVICE inline uint32_t FirstPart(bool reassign, uint32_t ownerEpoch, uint32_t epoch) {
+    return reassign && (epoch == 2 || epoch == 3) && ownerEpoch + 1 == epoch ? 1U : 0U;
+}
+
+#undef KVIP_REASSIGN_DEVICE
+} // namespace fixed_score_reassign
