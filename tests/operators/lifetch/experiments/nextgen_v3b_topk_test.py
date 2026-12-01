@@ -505,20 +505,21 @@ def device_run(a,h,ks,aq,vis,plans):
                 samples[(label,scope)]=[]
                 print("V3B_GRAPH_PASS",a.case,label,scope,flush=True)
         # Equal samples, rotating policy order. No diagnostic reads inside timed region.
-        keys=list(graphs)
-        for i in range(60):
-            order=keys[i%len(keys):]+keys[:i%len(keys)]
-            if i%2:order.reverse()
-            for key in order:
-                graph,_=graphs[key]
-                start,end=[torch.npu.Event(enable_timing=True) for _ in range(2)]
-                start.record(stream);graph.replay();end.record(stream);end.synchronize()
-                if i>=10:samples[key].append(start.elapsed_time(end)*1000)
-        for (label,scope),(graph,cap) in graphs.items():
-            st=states[label];reset(st);stream.synchronize();graph.replay();stream.synchronize()
-            verify(st,False,label)
-            verify_completions(st,{"score":(0,),"direct":(0,1),"three_stage":(0,1,2)}[scope])
-            if scope!="score":verify_topk(st,label,scope=="three_stage")
+        if graphs:
+            keys=list(graphs)
+            for i in range(60):
+                order=keys[i%len(keys):]+keys[:i%len(keys)]
+                if i%2:order.reverse()
+                for key in order:
+                    graph,_=graphs[key]
+                    start,end=[torch.npu.Event(enable_timing=True) for _ in range(2)]
+                    start.record(stream);graph.replay();end.record(stream);end.synchronize()
+                    if i>=10:samples[key].append(start.elapsed_time(end)*1000)
+            for (label,scope),(graph,cap) in graphs.items():
+                st=states[label];reset(st);stream.synchronize();graph.replay();stream.synchronize()
+                verify(st,False,label)
+                verify_completions(st,{"score":(0,),"direct":(0,1),"three_stage":(0,1,2)}[scope])
+                if scope!="score":verify_topk(st,label,scope=="three_stage")
     finally:
         for graph,cap in graphs.values():graph.reset()
     if a.correctness_only:
