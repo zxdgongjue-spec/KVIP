@@ -319,3 +319,28 @@ The Candidate kernel still writes P0-B diagnostic values into `PrefetchRequestSt
 ### Shell wrapper note
 
 The captured output ends with `bash: USER: unbound variable` after both runtime and audit PASS markers and after the output directory was printed. The runner itself defines a safe `USER` fallback before sourcing CANN's environment. This trailing message is therefore not evidence of a Candidate device failure; inspect the outer invoking shell/wrapper for an unguarded `$USER` expansion under `set -u`. Preserve the existing runtime evidence and fix the wrapper separately rather than rerunning the NPU test solely for this shell-variable message.
+
+
+## 12. Post-PASS diagnostic cleanup — 2026-12-01
+
+After preserving the passing P0-B device log and SHA256 manifest, the temporary per-query diagnostics were removed in two source commits:
+
+- Kernel cleanup: `d2154390e456ece5a6798bc8fa89cebe6c6c5ca5`
+- Runtime test cleanup: `8bba5fe1cb5ceed47605929ad415fa9b1f55baac`
+
+Changes:
+- Removed the per-query writes into `PrefetchRequestState::reserved[0..7]`.
+- Removed diagnostic-only first-token Location / bitmap-prior-bit capture.
+- Removed the now-unused `query` parameter from the internal `CompactPrefetchQuery` helper.
+- Removed Python decoding/printing of `PREFETCH_CANDIDATE_KERNEL_DEBUG`.
+- Added an explicit assertion that the reserved tail remains zero for every request.
+
+ABI and algorithm boundaries:
+- `PrefetchRequestState` remains 128 bytes and 128-byte aligned.
+- The 64-byte `prefix_scratch[16]` / `transport` union is unchanged.
+- The 32-byte `reserved[8]` tail remains reserved and is initialized to zero; it is no longer used as a diagnostic channel.
+- Candidate filtering, Bitmap deduplication, prefix scan, output budget, DCache-bypass reads, state transitions, and output layout are unchanged.
+
+**Verification status:** this is a source cleanup only. The previous A5 PASS belongs to the pre-cleanup source revision `aad23267ea0a2e6ae1559d4e4334e22f9b0c0dbc`. The cleaned source has not yet been rebuilt or rerun on A5. Re-run the Host/device build and the same two-History, ten-scenario A5 runtime suite before treating the cleaned revision as verified.
+
+The cleanup is still part of P0-B Candidate stabilization. It does not implement architecture P0-C (WQE / SQ submission).
