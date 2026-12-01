@@ -75,19 +75,23 @@ __aicore__ inline void ExportWindowCold(uint32_t query) {
     if(valid>runtimeShape_.history)valid=runtimeShape_.history;
     // The complete Top2048 remains untouched for the next incremental window.
     auto compact=incrementalNew_.template ReinterpretCast<uint32_t>();
-    auto recent=kvip_recent_index::RecentRange(ctx,query/4,valid);
-    uint32_t coveredCount;
-    uint32_t rank=WindowRank(ctx, valid, rankEnd0_, rankEnd1_, rankHalf_, recent, coveredCount);
-    if(rankTrace_ && rankedEpoch_<32) {
-        uint32_t ready=kvip_coverage::Covered(uint32_t(rankReady_), uint32_t(rankReady_ >> 32),
-            runtimeShape_.resident, valid, rankHalf_, recent.begin, recent.end);
-        uint64_t record=uint64_t(ready)|(uint64_t(coveredCount)<<18)|(uint64_t(rank)<<36);
-        if(runtimeShape_.history>=(1U<<18))
-            record=(1ULL<<63)|uint64_t(ready)|(uint64_t(coveredCount)<<26)|(uint64_t(rank-1)<<52);
-        auto trace=reinterpret_cast<__gm__ uint64_t*>(ctx->incremental+
-            runtimeShape_.batch*(512+4*2048*6+1024+(runtimeShape_.history+255)/256*32));
-        trace[query*32+rankedEpoch_]=record;
-        kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(trace+query*32+rankedEpoch_),8);
+    // The Hot window contains the resident prefix and seeded tail only.
+    uint32_t rank = ctx->prefetchRankStart ? uint32_t(ctx->prefetchRankStart) : 1024;
+    if (rankedEpoch_ || !runtimeShape_.rounds || rankTrace_) {
+        auto recent=kvip_recent_index::RecentRange(ctx,query/4,valid);
+        uint32_t coveredCount;
+        rank=WindowRank(ctx, valid, rankEnd0_, rankEnd1_, rankHalf_, recent, coveredCount);
+        if(rankTrace_ && rankedEpoch_<32) {
+            uint32_t ready=kvip_coverage::Covered(uint32_t(rankReady_), uint32_t(rankReady_ >> 32),
+                runtimeShape_.resident, valid, rankHalf_, recent.begin, recent.end);
+            uint64_t record=uint64_t(ready)|(uint64_t(coveredCount)<<18)|(uint64_t(rank)<<36);
+            if(runtimeShape_.history>=(1U<<18))
+                record=(1ULL<<63)|uint64_t(ready)|(uint64_t(coveredCount)<<26)|(uint64_t(rank-1)<<52);
+            auto trace=reinterpret_cast<__gm__ uint64_t*>(ctx->incremental+
+                runtimeShape_.batch*(512+4*2048*6+1024+(runtimeShape_.history+255)/256*32));
+            trace[query*32+rankedEpoch_]=record;
+            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(trace+query*32+rankedEpoch_),8);
+        }
     }
     uint32_t b=query/4;
     auto covered=reinterpret_cast<__gm__ uint32_t*>(kvip_prefetch_rank::CoveredAddress(
@@ -390,6 +394,7 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
     auto countLocal=maskLocal[rawCapacity/8].template ReinterpretCast<uint32_t>();
     uint32_t packed=0,packBase=0;
     const uint16_t cutoff=uint16_t(incrementalMetadataActive_?incrementalMetadata_.GetValue(mi+2):meta[2]);
+    const auto seeded = kvip_recent_index::RecentRange(ctx, batch, mappedValid_);
     Duplicate(mrgValueLocal_[2048],uint16_t(0),trunkLen_);
     for (uint32_t base=Min(prior[0],half?prior[1]:prior[0]);base<Max(end0,half?end1:end0);) {
         uint32_t shard=0,limit=end0;
@@ -426,7 +431,6 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
         DataCopy(rawLocal,raw[base],n);DataCopy(maskLocal,bitmap[base/8],n/8);
         SetFlag<HardEvent::MTE2_V>(EVENT_ID5);WaitFlag<HardEvent::MTE2_V>(EVENT_ID5);
         }
-        auto seeded=kvip_recent_index::RecentRange(reinterpret_cast<__gm__ rotating::Context*>(rotationContext_),query/4,mappedValid_);
         if(base<seeded.end && base+n>seeded.begin) {
             kvip_recent_index::ExcludeSeeded(reinterpret_cast<__ubuf__ uint16_t*>(maskLocal.GetPhyAddr()),base,n,seeded.begin,seeded.end);
             PipeBarrier<PIPE_V>();
@@ -517,7 +521,13 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
         }
         }
         uint32_t stop=base+n;
-        if(contiguous && (!half || stop==end0)) {prior[0]=stop;prior[1]=stop;base=stop;}
+        // A contiguous chunk consumed every position up to stop. Both shard
+        // cursors can move there even when the chunk ends inside one half.
+        if (contiguous) {
+            prior[0] = stop;
+            prior[1] = stop;
+            base = stop;
+        }
         while(base<stop) {
             auto slice=half?rotating::SequenceSliceAt(base, runtimeShape_.resident, half):rotating::SequenceSlice{0,stop};
             base=Min(slice.end,stop);prior[slice.shard]=base;
@@ -529,9 +539,8 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
     PreloadIncremental(half);
 #if KVIP_URMA_WINDOW_LI
     if (packed && packed<=1024 && exportWindowCold_ && rankedEpoch_<runtimeShape_.rounds) {
-        const auto recent=kvip_recent_index::RecentRange(ctx,query/4,mappedValid_);
         uint32_t covered;
-        windowRank_=WindowRank(ctx, mappedValid_, prior[0], prior[1], half, recent, covered);
+        windowRank_=WindowRank(ctx, mappedValid_, prior[0], prior[1], half, seeded, covered);
         windowFloor_=cutoff;
     }
 #endif

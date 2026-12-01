@@ -814,6 +814,9 @@ int main() {
             }
             assert(covered == kvip_coverage::Covered(cursor, next, s.resident, history, half * 128,
                 tailBegin, tailEnd));
+            const unsigned shared = cursor + tailEnd - std::clamp(cursor, tailBegin, tailEnd);
+            assert(shared == kvip_coverage::Covered(cursor, cursor, s.resident, history, half * 128,
+                tailBegin, tailEnd));
         }
     }
 }

@@ -13,6 +13,9 @@ KVIP_COVERAGE_DEVICE inline uint32_t Shard(uint32_t x,uint32_t half,uint32_t sha
 }
 KVIP_COVERAGE_DEVICE inline uint32_t Covered(uint32_t end0,uint32_t end1,
     uint32_t resident,uint32_t valid,uint32_t half,uint32_t tailBegin,uint32_t tailEnd) {
+    // Both shards have published the same prefix. Every position up to that
+    // cursor is ready, so count the range without splitting it by shard.
+    if (end0 == end1) half = 0;
     uint32_t hot=resident<valid?resident:valid;
     if(tailBegin>valid)tailBegin=valid;
     if(tailBegin<hot)tailBegin=hot;
