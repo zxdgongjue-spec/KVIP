@@ -187,3 +187,21 @@ The A5 runtime audit branch head containing the diagnostic launcher, test, runne
 The final runner/test refinements are recorded in subsequent commits on the same branch. Always pull the branch head rather than pinning this earlier revision.
 
 The runtime matrix also includes `cross_request_isolation`: every request receives the same token IDs, and all 16 requests must independently emit them. This detects accidental sharing of the per-request dedup bitmap.
+
+## 8. First A5 device execution — 2026-12-01
+
+The first device run reached the Candidate result checker:
+
+- Device build and all recorded build SHA256 checks: PASS.
+- Python syntax gate: PASS.
+- Candidate launch returned success and stream synchronization completed far enough to copy back and inspect Workspace.
+- Workspace `validation_status == Success`.
+- Request 0 passed generation, phase (`Filtered`), error (zero), accepted-count, and WQE-counter checks.
+- First failing assertion: request 0 `candidate_count == 0`, while the `cross_query_dedup` fixture expected 6 IDs.
+- The process emitted an `ERR99999 UNKNOWN application exception` after the Python assertion.
+
+This does **not** yet establish a Candidate algorithm defect. The state shows that the descriptor/workspace validation and request-level upstream epoch gates passed, but the Candidate filter emitted no IDs. The unresolved causes include the actual device-visible TopK/Locations fixture contents, the Context pointer image, or Candidate bitmap/filter/compaction behavior.
+
+A diagnostic-only preflight was added in the subsequent commit. Before the next Candidate launch it synchronizes and reads back the first device TopK row, Locations row, `rotating::Context.locations` pointer and shape, binding slots 9/14/15, and `pipeline_ab::Args.queryErrors`. It asserts the expected device-visible fixture values and prints `PREFETCH_DEVICE_INPUT_PREFLIGHT_PASS`. This is intended to distinguish H2D/ABI fixture corruption from a kernel-side filtering issue without changing the Candidate algorithm.
+
+Next run must use the current branch HEAD, not the earlier pinned SHA. Do not mark Candidate runtime PASS until both history lengths and all ten cases pass.
