@@ -756,3 +756,98 @@ For the first P0-C correctness run, use host readback/synchronization gates afte
 Before removing those host gates for an asynchronous production path, Candidate must have a device-enforced proof that Score, Local and Global all completed for the same epoch. The current `NextgenPrefetchArgs` carries only the Global StageStatus pointer, and the current Candidate checks only Global plus Finalize. A future ABI/gate change should preserve three independent status records (or a validated contiguous status bundle); a single reused buffer cannot prove all three stages after later stages overwrite it.
 
 Do not enter KVAF WQE/SQ, Resolver, CQ or performance profiling until the P0-C producer/consumer gate passes.
+
+
+## 15. P0-C1 implementation — strict real-device Score / Local / Global validation
+
+### 15.1 Reuse decision
+
+Repository inspection found that `tests/operators/lifetch/experiments/nextgen_v3b_topk_test.py` already contains the real B16 Score → Local TopK → Global TopK device path, DevicePlan packing/H2D, and an independent CPU TopK oracle. It was not necessary to create a second copy of the device fixture or binding construction.
+
+The existing test was extended with `--correctness-only` for P0-C1. This mode is deliberately different from the existing asynchronous-chain/performance mode:
+- It requires `--device-plan` and the unified C2 bridge.
+- It rejects `--async-chain`.
+- It synchronizes and validates after each stage before launching the next stage.
+- It skips Graph capture, replay, and performance sampling.
+- It runs both Count and Adaptive DevicePlan policies for the selected case.
+
+### 15.2 Strict Host-gated sequence
+
+For each policy, the test now executes:
+
+1. Enqueue DevicePlan H2D on the test stream and verify the copied 6688-byte image.
+2. Launch Score; synchronize; compare the entire logical Score output with the deterministic positive-dyadic CPU fixture and verify all 64 Score completion records.
+3. Launch Local TopK; synchronize; verify all 64 Local completion records and independently compare every task/lane's candidate membership, score/index pairing, and padding with the CPU oracle. Global is not launched if this gate fails.
+4. Launch Global TopK; synchronize; verify all 64 Global completion records and compare each final row's TopK membership with the CPU oracle. Rank-order exactness is recorded separately in `order_exact`; membership PASS must not be misreported as rank-order PASS.
+
+This is a real execution of the compiled A5 Score, Local and Global kernels, but uses the established deterministic kernel fixture rather than captured GLM production tensors. It is a correctness integration test, not a model replay or performance measurement.
+
+### 15.3 StageStatus protocol strengthened in the test
+
+Each policy allocates three distinct device StageStatus buffers:
+- Score completion: binding `a[15]`;
+- Local completion: binding `a[8]`;
+- Global completion: binding `a[9]`.
+
+The test assigns a nonzero invocation epoch derived from the process ID and policy ordinal, clears all 16 words in every record, and writes that epoch to word 0 before launch. The same epoch is used across the three stage buffers for that invocation. Count and Adaptive use different epochs.
+
+The test now validates all of the following for all 64 records of each stage:
+- `expected_epoch == invocation_epoch`;
+- `published_epoch == invocation_epoch`;
+- `code` equals the CPU-derived Complete/Empty expectation;
+- `tasks` and `tiles` equal the stage-specific CPU-derived payload;
+- `error == 0`;
+- reserved words remain zero.
+
+Expected payload semantics are computed independently:
+- Score: active task count and clipped tile count per physical AIC queue, repeated for its two AIV lanes;
+- Local: number of queued tasks and query-specific clipped tile count per AIV lane;
+- Global: number of shards and visible tile count per logical query row.
+
+The test also asserts pointer identity at each producer/consumer boundary:
+- Score output == Local input;
+- Local candidate scores == Global candidate-score input;
+- Local candidate indices == Global candidate-index input;
+- each stage's completion pointer refers to its own distinct StageStatus allocation.
+
+### 15.4 New runner
+
+Added:
+`tests/operators/lifetch/experiments/run_nextgen_prefetch_p0c_c1.sh`
+
+Host preflight:
+
+```bash
+bash tests/operators/lifetch/experiments/run_nextgen_prefetch_p0c_c1.sh \
+  host "$RUNTIME_MANIFEST"
+```
+
+Device execution:
+
+```bash
+CONFIRM_NEXTGEN_NPU_IDLE=1 \
+bash tests/operators/lifetch/experiments/run_nextgen_prefetch_p0c_c1.sh \
+  device "$RUNTIME_MANIFEST" "$UNIFIED_BUILD_EVIDENCE" \
+  "$UNIFIED_LIBRARY" 7 smoke
+```
+
+The runtime manifest must define `VENV`, `VPY`, and `CANN`. The build evidence directory must contain `test_commit.txt` and `binary-sha256.txt`. The runner verifies that the unified library hash matches the evidence, the required C2 symbols are exported, and the build commit's `csrc/operators/lightning_indexer_with_fetch` tree is identical to the current checkout. It also runs the read-only physical-NPU resource gate and preserves the logs, JSON result, library hash, planner hash and source commit.
+
+Recommended sequence:
+1. Run `host` first.
+2. Run device `smoke` on an exclusively allocated A5 device.
+3. Only after smoke PASS, run `v07` to exercise the 512K history configuration.
+4. Keep these correctness results separate from any Graph P50/P95 performance report.
+
+### 15.5 Scope and current status
+
+This change only modifies the experiment test and runner plus this audit document. It does not modify the Score, Local, Global, Finalize or Candidate Kernel, Host ABI, or production dispatch.
+
+The P0-C1 code and runner are committed, but no A5 device execution is claimed by this commit. Host preflight and device execution must be run in the target A5 environment. P0-C1 does not include FinalizeExternalTopK, Candidate, WQE/SQ, Resolver or CQ; those remain P0-C2/P0-C3.
+
+P0-C1 acceptance is:
+- Count and Adaptive both pass the strict Score → Local → Global Host gates;
+- all 192 StageStatus records (64 × 3) match their stage-specific epoch and payload oracle for each policy;
+- exact Score output, Local candidate membership/padding and Global TopK membership match their CPU oracles;
+- rank-order exactness is reported explicitly, not hidden inside membership PASS;
+- no downstream stage launches after an upstream gate fails.
