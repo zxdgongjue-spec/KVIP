@@ -208,7 +208,8 @@ extern "C" uint32_t kvip_nextgen_finalize_and_build_prefetch_candidates(
 
     auto prepared = *shape;
     if (rotating::PrepareNextgenShape(&prepared) != 0 ||
-        std::memcmp(&prepared, shape, sizeof(prepared)) != 0) {
+        std::memcmp(&prepared, shape, sizeof(prepared)) != 0 ||
+        shape->history < 32768U || shape->history > 524288U) {
         return 100000;
     }
 
