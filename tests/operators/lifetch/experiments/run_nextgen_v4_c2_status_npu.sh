@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# C2.2.1 NPU gate: staged DevicePlan directly drives Score/Local/Global.
-# Reuses a verified C2.2 opt-in libv9_bridge.so; this branch changes tests only.
+# C2.3 NPU gate: persistent per-thread Host workspace plus staged DevicePlan.
+# Rebuild the unified opt-in bridge from this exact worktree before running.
 set -Eeuo pipefail
 umask 077
 [[ $# == 5 ]] || {
@@ -31,6 +31,8 @@ printf '%s\n' "$PHYSICAL" > "$OUT/physical_npu.txt"
 sha256sum "$SCRIPT" "$LIB" \
   "$ROOT/tests/operators/lifetch/experiments/nextgen_v4_c2_staging_test.py" \
   "$ROOT/tests/operators/lifetch/experiments/nextgen_v3b_topk_test.py" \
+  "$ROOT/tests/operators/lifetch/experiments/nextgen_v4_c23_planner_diff_test.py" \
+  "$ROOT/tests/operators/lifetch/experiments/run_nextgen_v4_c23_host_workspace.sh" \
   > "$OUT/input-sha256.txt"
 export USER="${USER:-$(id -un)}"
 set +u

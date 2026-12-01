@@ -46,7 +46,11 @@ sha256sum "$SRC/CMakeLists.txt" "$SRC/op_host/launch.cpp" \
   "$SRC/op_host/nextgen/device_plan.cpp" \
   "$SRC/op_kernel/nextgen_finalize.cpp" \
   "$ROOT/tests/operators/lifetch/experiments/nextgen_v3b_topk_test.py" \
-  "$ROOT/tests/operators/lifetch/experiments/b16_score_queue_test.py" > "$OUT/source-sha256.txt"
+  "$ROOT/tests/operators/lifetch/experiments/b16_score_queue_test.py" \
+  "$ROOT/tests/operators/lifetch/experiments/nextgen_v4_c2_staging_test.py" \
+  "$ROOT/tests/operators/lifetch/experiments/nextgen_v4_c23_planner_diff_test.py" \
+  "$ROOT/tests/operators/lifetch/experiments/run_nextgen_v4_c23_host_workspace.sh" \
+  "$ROOT/tests/operators/lifetch/experiments/NEXTGEN_V4_C23_HOST_WORKSPACE.md" > "$OUT/source-sha256.txt"
 
 echo "===== 1. DEFAULT-OFF CONFIGURE / TARGET GATE ====="
 cmake -S "$SRC" -B "$OUT/off" "${args[@]}" -DKVIP_ENABLE_NEXTGEN_DYNAMIC=OFF
@@ -63,8 +67,9 @@ cmake --build "$OUT/on" --target v9_bridge --parallel 2
 LIB="$OUT/on/libv9_bridge.so"
 test -s "$LIB"
 nm -D --defined-only "$LIB" > "$OUT/exported-symbols.txt"
-for symbol in mtp_plan kvip_nextgen_prepare_shape kvip_nextgen_device_plan_bytes \
-              kvip_nextgen_stage_status_bytes kvip_nextgen_pack_device_plan \
+for symbol in mtp_plan mtp_workspace_bytes kvip_nextgen_prepare_shape kvip_nextgen_device_plan_bytes \
+              kvip_nextgen_planner_workspace_bytes kvip_nextgen_pack_workspace_bytes \
+              kvip_nextgen_host_workspace_bytes kvip_nextgen_stage_status_bytes kvip_nextgen_pack_device_plan \
               kvip_nextgen_stage_device_plan kvip_nextgen_score_binding_count \
               kvip_nextgen_local_binding_count kvip_nextgen_global_binding_count \
               kvip_nextgen_score_queue kvip_nextgen_local_topk \
