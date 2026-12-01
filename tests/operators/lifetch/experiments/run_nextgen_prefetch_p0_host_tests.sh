@@ -19,6 +19,13 @@ test -f "$OP_KERNEL_INCLUDE/nextgen_stage_status.h"
 test ! -e "$OUT"
 mkdir -p "$OUT"
 
+git -C "$ROOT" rev-parse HEAD > "$OUT/test_commit.txt"
+git -C "$ROOT" branch --show-current > "$OUT/test_branch.txt"
+date -u +%FT%TZ > "$OUT/test_time_utc.txt"
+uname -a > "$OUT/host_uname.txt"
+"$CXX" --version > "$OUT/compiler_version.txt"
+python3 --version > "$OUT/python_version.txt"
+
 "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror \
     -I"$INCLUDE" "$LAYOUT_SOURCE" -o "$LAYOUT_BIN"
 
@@ -46,6 +53,7 @@ sha256sum \
     "$INCLUDE/context.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/pipeline_types.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h" \
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/streaming.cpp" \
     "$ROOT/python/kvip/operators/lifetch/workspace.py" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_finalize.cpp" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/indexer/indexer_vector.h" \
@@ -63,6 +71,12 @@ sha256sum \
     "$OUT/layout.stdout.log" \
     "$OUT/candidate.stdout.log" \
     "$OUT/cache_visibility_contract.stdout.log" \
+    "$OUT/test_commit.txt" \
+    "$OUT/test_branch.txt" \
+    "$OUT/test_time_utc.txt" \
+    "$OUT/host_uname.txt" \
+    "$OUT/compiler_version.txt" \
+    "$OUT/python_version.txt" \
     > "$OUT/evidence-sha256.txt"
 
 sha256sum -c "$OUT/evidence-sha256.txt"
