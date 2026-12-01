@@ -277,7 +277,9 @@ extern "C" __global__ __aicore__ void v9_parallel_terminal(GM_ADDR binding){
   if(!indexApplied)indexError=work[TAIL_CONTROL];
   if(profile && indexBail)ts[18]=indexBail;
   {auto lane=flags+(28+q)*32;lane[17]=parkRows;lane[18]=freeRows;lane[19]=indexBail;
-   kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(lane+17),12);}
+   // Same two populations measured in the destination's own namespace.
+   lane[20]=parallelLocal.GetValue(3);lane[21]=parallelLocal.GetValue(4);
+   kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(lane+16),24);}
  }
  ownError|=(indexError<<4);
  if(profile)ts[16]=GetSystemCycle();

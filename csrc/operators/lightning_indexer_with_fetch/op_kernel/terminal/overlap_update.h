@@ -36,7 +36,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ApplyParallelIndex(
  auto ctl=work;auto sourceBits=work+128;auto destBits=sourceBits+words;
  auto ps=destBits+words;auto pd=ps+2*count;
  auto payload=pd+2*count;
- if(!t){ctl[0]=0;ctl[1]=0;ctl[2]=0;}
+ if(!t){ctl[0]=0;ctl[1]=0;ctl[2]=0;ctl[3]=inverse?0U:UINT32_MAX;ctl[4]=inverse?0U:UINT32_MAX;}
  for(uint32_t i=t;i<(inverse?words:2*words);i+=512)sourceBits[i]=bitmap?0U:UINT32_MAX;
  asc_syncthreads();
  for(uint32_t i=t;i<count;i+=512){
@@ -64,6 +64,26 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ApplyParallelIndex(
   if(!t){ctl[1]+=ctl[47]&65535U;ctl[2]+=ctl[47]>>16;}
   asc_syncthreads();
  }
+ // Parity diagnosis in the destination's own namespace. `ctl[1]`/`ctl[2]` are
+ // counted against a token set while the destinations are physical slots, so
+ // they only agree while a slot number happens to equal its token. Count the
+ // same two populations by reading `inverse` at the destination slot:
+ // 3 = destination slots that hold no resident token (a pure admission),
+ // 4 = destination slots whose resident ordinal is already beyond this round.
+ if(inverse){
+  uint32_t emptyBits=0,staleBits=0;
+  for(uint32_t i=t,k=0;i<count;i+=512,++k){
+   uint32_t slot=pd[i];
+   if(slot>=resident)continue;
+   int32_t ordinal=asc_ldcg(inverse+slot);
+   if(ordinal<0)emptyBits|=1U<<k;
+   else if(uint32_t(ordinal)>=count)staleBits|=1U<<k;
+  }
+  prefix(__popc(emptyBits)|(__popc(staleBits)<<16),ctl+32);
+  asc_syncthreads();
+  if(!t){ctl[3]=ctl[47]&65535U;ctl[4]=ctl[47]>>16;}
+ }
+ asc_syncthreads();
  uint32_t moves=count+ctl[1],begin=moves*q/4,end=moves*(q+1)/4;
  if(ctl[1]!=ctl[2]){if(!t)ctl[0]=2U;return;}
  if constexpr(Large){
