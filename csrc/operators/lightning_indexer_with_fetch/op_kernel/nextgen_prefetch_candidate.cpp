@@ -64,7 +64,7 @@ inline void CompactPrefetchQuery(
     const uint32_t warp = tid / 32U;
     const uint32_t lane = tid % 32U;
     uint32_t selected = 0U;
-// CANN 9.2.1's asc_ldcg load intrinsic is not const-qualified.
+    // CANN 9.2.1's asc_ldcg load intrinsic is not const-qualified.
     // The casts satisfy its signature only; these TopK/Locations inputs remain read-only.
     uint32_t tokens[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
 
