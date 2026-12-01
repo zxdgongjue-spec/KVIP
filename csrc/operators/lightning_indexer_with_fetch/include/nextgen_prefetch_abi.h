@@ -40,6 +40,7 @@ enum PrefetchLayoutStatus : int32_t {
     kPrefetchLayoutBadHistory = -2,
     kPrefetchLayoutBadCapacity = -3,
     kPrefetchLayoutOverflow = -4,
+    kPrefetchLayoutBadOutput = -5,
 };
 
 // Device-visible launch descriptor. All pointers are 64-bit addresses in the
