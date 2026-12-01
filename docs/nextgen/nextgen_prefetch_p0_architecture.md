@@ -321,7 +321,9 @@ N_{\text{candidate}}
 \leq \min(\text{prefetch\_limit}, 2048)
 \]
 
-四个 Query 按序处理；每个 Query 内 TopK 位置由稳定前缀压缩输出。NextGen Global TopK 对每个 Query 合并互不重叠的连续 Task 分片，每个分片 TopK 位置唯一，因此单行 TopK ID 唯一；跨 Query 重复由 GM Bitmap 精确去重。P0-B 必须加入重复 ID 的跨 Query 测试；如果上游 TopK 不能保证单行唯一，则先补充稳定的单行去重算法，不得依赖 atomic_add 的执行先后决定保留哪一个 rank。
+四个 Query 按序处理；每个 Query 内 TopK 位置由稳定前缀压缩输出。NextGen Global TopK 对每个 Query 合并互不重叠的连续 Task 分片，每个分片 TopK 位置唯一，因此单行 TopK ID 唯一；跨 Query 重复由 GM Bitmap 精确去重。
+
+预算策略是确定性的 Query 优先级：Q0 的候选先占用预算，再依次处理 Q1–Q3。预算满后不再写入后续 Query 的候选，但仍继续扫描剩余行，以便发现非法 Token。该策略不是四个 Query 的公平配额；P0-B 先固定这一语义，公平分配留待性能覆盖率数据证明有必要后再设计。P0-B 必须加入重复 ID 的跨 Query 测试；如果上游 TopK 不能保证单行唯一，则先补充稳定的单行去重算法，不得依赖 atomic_add 的执行先后决定保留哪一个 rank。
 
 ## 6. Service Owner 与 SQ / CQ 所有权
 
