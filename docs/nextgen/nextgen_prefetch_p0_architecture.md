@@ -307,7 +307,8 @@ q = 0 -> 3
   rank = 0 -> 2047
     filter
     deduplicate against the request Bitmap (first Query occurrence wins)
-    append in rank order until per-request budget is reached
+    append in rank order while output budget remains
+    continue validating remaining rows after output budget is full
 ~~~
 
 注意：该策略是确定性的 Query 优先级，不是公平分配。若 Q0 单独产生的唯一 Cold Miss 已达到 `prefetch_limit`，Q1–Q3 将不再扫描，预算可能被 Q0 独占。P0-B 先固定这一语义以验证正确性；P0-C 前必须用 Q0 饱和、四 Query 均匀 Miss、长短 Query 混合三类数据评估。如果 Q0 优先导致明显的 Prefetch 覆盖率损失，再单独设计 rank-interleaved / fair-share 策略，不在当前正确性阶段隐式改变顺序。
@@ -483,7 +484,7 @@ OFF 不应清除上一轮已经成功、仍然有效的缓存映射；但必须�
 - 每个 Request 一个唯一 Block Owner；
 - 读取原始 Global TopK IDs 与 Finalize 已写出的 `ctx->locations`；
 - 使用 `token != UINT32_MAX && token < history && location == UINT32_MAX` 判定候选；
-- 四个 Query 按序去重，稳定压缩输出 Candidate IDs 和每 Request 计数；
+- 四个 Query 按序去重，稳定压缩输出 Candidate IDs 和每 Request 计数；预算达到上限后停止写输出，但仍扫描剩余 Query，确保后续行的非法 Token 不会被预算提前截断而漏检；
 - 不重算 Hot / Reserved / Tail / Mapping 分类，不修改 Context；
 - 不提交 WQE；P0-B 只验证 Candidate 结果，不宣称传输已完成。
 
