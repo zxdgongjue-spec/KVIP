@@ -9,14 +9,14 @@ umask 077
     exit 2
 }
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "\${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 CANN_ROOT="$(realpath "$1")"
 KVAF_INCLUDE="$(realpath "$2")"
 PHYSICAL_NPU="$3"
 OUT="$4"
-JOBS="\${JOBS:-8}"
-PYTHON="\${PYTHON:-python3}"
+JOBS="${JOBS:-8}"
+PYTHON="${PYTHON:-python3}"
 
 [[ "$PHYSICAL_NPU" == 0 || "$PHYSICAL_NPU" == 6 || "$PHYSICAL_NPU" == 7 ]]
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]
@@ -35,7 +35,7 @@ printf '%s\n' "$BRANCH" > "$OUT/test_branch.txt"
 printf '%s\n' "$PHYSICAL_NPU" > "$OUT/physical_npu.txt"
 printf '%s\n' "$JOBS" > "$OUT/build_jobs.txt"
 
-export USER="\${USER:-$(id -un)}"
+export USER="${USER:-$(id -un)}"
 set +u
 source "$CANN_ROOT/set_env.sh"
 set -Eeuo pipefail
