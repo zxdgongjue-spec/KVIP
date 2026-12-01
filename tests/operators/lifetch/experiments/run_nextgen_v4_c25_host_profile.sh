@@ -82,9 +82,78 @@ FLAGS=(-std=c++17 -O3 -ffp-contract=off -Wall -Wextra -Werror
 test -s "$OUT/libc25_host_profile.so"
 test -s "$OUT/profile.su"
 nm -D --defined-only "$OUT/libc25_host_profile.so" \
-    | awk '{print $3}' | grep -Fxq 'mtp_plan_profile'
-nm -D --defined-only "$OUT/libc25_host_profile.so" \
-    | awk '{print $3}' | grep -Fxq 'mtp_workspace_bytes'
+    > "$OUT/dynamic-symbols.txt"
+grep -Fxq '0000000000000000 T mtp_plan_profile' "$OUT/dynamic-symbols.txt" || \
+    grep -Eq '[[:space:]]T mtp_plan_profile
+
+echo "C25_PROFILE_BUILD_PASS"
+
+echo
+echo "===== 4. SERIAL STAGE PROFILE + EXACT OUTPUT CHECK ====="
+"$PYTHON" -u "$TEST" \
+    --library "$OUT/libc25_host_profile.so" \
+    --output "$OUT/profile.json" \
+    --samples 300 \
+    --warmup 30 \
+    --workers 8 \
+    --concurrent-loops 100 \
+    2>&1 | tee "$OUT/profile.log"
+
+grep -Fxq 'C25_HOST_PLANNER_PROFILE_PASS' "$OUT/profile.log"
+grep -Fq 'C25_CONCURRENT_PASS' "$OUT/profile.log"
+test -s "$OUT/profile.json"
+
+echo
+echo "===== 5. EVIDENCE INTEGRITY ====="
+sha256sum "$CORE" "$PLANNER" "$HEADER" "$SHIM" "$TEST" "$RUNNER" \
+    > "$OUT/input-sha256.txt"
+sha256sum "$OUT/libc25_host_profile.so" "$OUT/profile.o" \
+    "$OUT/profile.su" "$OUT/profile.json" "$OUT/profile.log" \
+    "$OUT/compiler.txt" "$OUT/python.txt" "$OUT/source-commit.txt" \
+    > "$OUT/evidence-sha256.txt"
+
+sha256sum -c "$OUT/input-sha256.txt"
+sha256sum -c "$OUT/evidence-sha256.txt"
+
+echo
+echo "C25_HOST_PROFILE_PASS"
+echo "OUTPUT_DIR=$OUT"
+ "$OUT/dynamic-symbols.txt"
+grep -Eq '[[:space:]]T mtp_workspace_bytes
+
+echo "C25_PROFILE_BUILD_PASS"
+
+echo
+echo "===== 4. SERIAL STAGE PROFILE + EXACT OUTPUT CHECK ====="
+"$PYTHON" -u "$TEST" \
+    --library "$OUT/libc25_host_profile.so" \
+    --output "$OUT/profile.json" \
+    --samples 300 \
+    --warmup 30 \
+    --workers 8 \
+    --concurrent-loops 100 \
+    2>&1 | tee "$OUT/profile.log"
+
+grep -Fxq 'C25_HOST_PLANNER_PROFILE_PASS' "$OUT/profile.log"
+grep -Fq 'C25_CONCURRENT_PASS' "$OUT/profile.log"
+test -s "$OUT/profile.json"
+
+echo
+echo "===== 5. EVIDENCE INTEGRITY ====="
+sha256sum "$CORE" "$PLANNER" "$HEADER" "$SHIM" "$TEST" "$RUNNER" \
+    > "$OUT/input-sha256.txt"
+sha256sum "$OUT/libc25_host_profile.so" "$OUT/profile.o" \
+    "$OUT/profile.su" "$OUT/profile.json" "$OUT/profile.log" \
+    "$OUT/compiler.txt" "$OUT/python.txt" "$OUT/source-commit.txt" \
+    > "$OUT/evidence-sha256.txt"
+
+sha256sum -c "$OUT/input-sha256.txt"
+sha256sum -c "$OUT/evidence-sha256.txt"
+
+echo
+echo "C25_HOST_PROFILE_PASS"
+echo "OUTPUT_DIR=$OUT"
+ "$OUT/dynamic-symbols.txt"
 
 echo "C25_PROFILE_BUILD_PASS"
 
