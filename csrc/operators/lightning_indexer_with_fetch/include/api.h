@@ -58,6 +58,7 @@ uint32_t kvip_nextgen_stage_device_plan(const void* host_plan,
 uint32_t kvip_nextgen_score_binding_count();
 uint32_t kvip_nextgen_local_binding_count();
 uint32_t kvip_nextgen_global_binding_count();
+uint32_t kvip_nextgen_finalize_binding_count();
 
 uint32_t v9_init(void* bindings, void* stream,const rotating::RuntimeShape* shape);
 uint32_t v9_li(void* bindings, void* stream,const rotating::RuntimeShape* shape);
