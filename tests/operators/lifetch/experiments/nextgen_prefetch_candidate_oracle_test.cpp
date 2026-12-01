@@ -302,10 +302,11 @@ int main() {
     Put(topk, locations, 1, 0, 40);
     Put(topk, locations, 1, 1, 41);
     Put(topk, locations, 2, 0, 42);
-    result = BuildOracle(topk, locations, 32768, 2);
-    if (!Expect("q0_empty_later_queries", result, {40, 41})) return 29;
+    Put(topk, locations, 3, 0, 43);
+    result = BuildOracle(topk, locations, 32768, 4);
+    if (!Expect("q0_empty_later_queries", result, {40, 41, 42, 43})) return 29;
     if (!ExpectKernelModel("q0_empty_later_queries",
-            BuildKernelCompactionModel(topk, locations, 32768, 2), result)) return 30;
+            BuildKernelCompactionModel(topk, locations, 32768, 4), result)) return 30;
 
     // 6. When Q0 fills the budget, later Query candidates are not emitted.
     Init(topk, locations);
