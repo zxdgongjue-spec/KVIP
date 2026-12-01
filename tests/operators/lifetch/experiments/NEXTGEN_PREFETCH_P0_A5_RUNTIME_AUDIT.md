@@ -344,3 +344,14 @@ ABI and algorithm boundaries:
 **Verification status:** this is a source cleanup only. The previous A5 PASS belongs to the pre-cleanup source revision `aad23267ea0a2e6ae1559d4e4334e22f9b0c0dbc`. The cleaned source has not yet been rebuilt or rerun on A5. Re-run the Host/device build and the same two-History, ten-scenario A5 runtime suite before treating the cleaned revision as verified.
 
 The cleanup is still part of P0-B Candidate stabilization. It does not implement architecture P0-C (WQE / SQ submission).
+
+
+## 13. Runtime gate hardening — 2026-12-01
+
+The A5 runner's post-test marker checks were strengthened in:
+
+- `b9fe8eae00e2e97b42186ccc7667371d95e50ff8`
+
+The runner now requires every one of the ten named Candidate scenarios to emit its PASS marker at both History endpoints (20 required markers), rather than checking only a sample of scenarios. It also rejects any remaining `PREFETCH_CANDIDATE_KERNEL_DEBUG` output after diagnostic cleanup.
+
+This changes only the test acceptance gate; it does not change the device algorithm or ABI. The cleaned source and hardened runner still require a fresh A5 execution.
