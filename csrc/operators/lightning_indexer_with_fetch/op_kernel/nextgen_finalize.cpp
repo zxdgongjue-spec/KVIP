@@ -30,6 +30,19 @@ __aicore__ inline void RunLiFinalize(GM_ADDR bindings, GM_ADDR prefetch_args_add
     if (prefetch && (!stream_args || !stream_args->queryErrors)) return;
     auto shape=rotating::LoadRuntimeShape(
         reinterpret_cast<__gm__ rotating::Context*>(a[14]));
+    const uint32_t query=GetBlockIdx();
+    if (query>=shape.batch*4) return;
+    if (prefetch) {
+        auto query_errors=reinterpret_cast<__gm__ uint32_t*>(stream_args->queryErrors);
+        auto error_word=query_errors+
+            uint64_t(query)*nextgen::kPrefetchQueryErrorStrideWords;
+        // Clear the prior invocation's Finalize epoch before any validation or
+        // classification can fail. Candidate must observe this invocation's
+        // publication, never an old matching epoch left in replayed Workspace.
+        error_word[nextgen::kPrefetchQueryFinalizeEpochWord]=0U;
+        kvaf_device::CleanCacheLines(
+            reinterpret_cast<__gm__ uint8_t*>(error_word),128);
+    }
     if (prefetch &&
         (prefetch->magic != nextgen::kPrefetchMagic ||
          prefetch->abi_version != nextgen::kPrefetchAbiVersion ||
@@ -48,9 +61,6 @@ __aicore__ inline void RunLiFinalize(GM_ADDR bindings, GM_ADDR prefetch_args_add
             if (!a[i]) return;
         }
     }
-    const uint32_t query=GetBlockIdx();
-    if (query>=shape.batch*4) return;
-
     TPipe pipe;
     QLIKernel::QuantLightningIndexerKernel<Type> op;
     op.runtimeShape_=shape;
