@@ -332,14 +332,14 @@ int main() {
     }
     std::puts("CANDIDATE_ORACLE_PASS capacity_2048 count=2048");
 
-    // 6. A non-padding ID outside History is an error; no partial list is exposed.
+    // 8. A non-padding ID outside History is an error; no partial list is exposed.
     Init(topk, locations);
     Put(topk, locations, 0, 0, 30);
     Put(topk, locations, 1, 0, 32768);
     result = BuildOracle(topk, locations, 32768, 2048);
     if (!Expect("invalid_token", result, {}, true)) return 7;
 
-    // 7. Invalid IDs in later Query rows must still fail after the budget fills.
+    // 9. Invalid IDs in later Query rows must still fail after the budget fills.
     Init(topk, locations);
     Put(topk, locations, 0, 0, 30);
     Put(topk, locations, 1, 0, 31);
