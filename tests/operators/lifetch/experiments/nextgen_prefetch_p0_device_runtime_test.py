@@ -233,6 +233,7 @@ def verify_workspace(np, workspace_bytes, header, epoch, expected,
                 "first_token_lt_history": (observed_word >> 22) & 1,
                 "thread0_selected_mask": (observed_word >> 23) & 0xF,
                 "thread0_selected_count": (observed_word >> 27) & 0xF,
+                "first_bitmap_bit_was_already_set": (observed_word >> 31) & 1,
             })
         if b == 0:
             print("PREFETCH_CANDIDATE_KERNEL_DEBUG",
