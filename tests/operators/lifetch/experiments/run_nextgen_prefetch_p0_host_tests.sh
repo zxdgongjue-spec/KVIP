@@ -7,12 +7,15 @@ CXX="${CXX:-g++}"
 OUT="${1:-/tmp/nextgen-prefetch-p0-host-tests}"
 
 INCLUDE="$ROOT/csrc/operators/lightning_indexer_with_fetch/include"
+OP_KERNEL_INCLUDE="$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel"
 LAYOUT_SOURCE="$ROOT/tests/operators/lifetch/experiments/nextgen_prefetch_workspace_layout_test.cpp"
 CANDIDATE_SOURCE="$ROOT/tests/operators/lifetch/experiments/nextgen_prefetch_candidate_oracle_test.cpp"
 
 LAYOUT_BIN="$OUT/nextgen_prefetch_workspace_layout_test"
 CANDIDATE_BIN="$OUT/nextgen_prefetch_candidate_oracle_test"
 
+test -f "$INCLUDE/nextgen_prefetch_abi.h"
+test -f "$OP_KERNEL_INCLUDE/nextgen_stage_status.h"
 test ! -e "$OUT"
 mkdir -p "$OUT"
 
@@ -20,7 +23,8 @@ mkdir -p "$OUT"
     -I"$INCLUDE" "$LAYOUT_SOURCE" -o "$LAYOUT_BIN"
 
 "$CXX" -std=c++17 -O2 -Wall -Wextra -Werror \
-    -I"$INCLUDE" "$CANDIDATE_SOURCE" -o "$CANDIDATE_BIN"
+    -I"$INCLUDE" -I"$OP_KERNEL_INCLUDE" \
+    "$CANDIDATE_SOURCE" -o "$CANDIDATE_BIN"
 
 "$LAYOUT_BIN" | tee "$OUT/layout.stdout.log"
 "$CANDIDATE_BIN" | tee "$OUT/candidate.stdout.log"
