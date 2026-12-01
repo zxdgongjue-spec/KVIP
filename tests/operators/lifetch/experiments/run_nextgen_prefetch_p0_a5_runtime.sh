@@ -17,9 +17,12 @@ PHYSICAL_NPU="$3"
 OUT="$4"
 JOBS="${JOBS:-8}"
 PYTHON="${PYTHON:-python3}"
+CXX="${CXX:-g++}"
+SOC_VERSION="${SOC_VERSION:-Ascend950DT_9582}"
 
 [[ "$PHYSICAL_NPU" == 0 || "$PHYSICAL_NPU" == 6 || "$PHYSICAL_NPU" == 7 ]]
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]
+[[ "$SOC_VERSION" == Ascend950DT_9582 ]]
 test -f "$CANN_ROOT/set_env.sh"
 test -f "$CANN_ROOT/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake"
 test -f "$KVAF_INCLUDE/kvaf_batch_get_device.h"
@@ -34,6 +37,9 @@ printf '%s\n' "$COMMIT" > "$OUT/test_commit.txt"
 printf '%s\n' "$BRANCH" > "$OUT/test_branch.txt"
 printf '%s\n' "$PHYSICAL_NPU" > "$OUT/physical_npu.txt"
 printf '%s\n' "$JOBS" > "$OUT/build_jobs.txt"
+printf '%s\n' "$CANN_ROOT" > "$OUT/cann_root.txt"
+printf '%s\n' "$KVAF_INCLUDE" > "$OUT/kvaf_include.txt"
+printf '%s\n' "$SOC_VERSION" > "$OUT/soc_version.txt"
 
 export USER="${USER:-$(id -un)}"
 
@@ -59,9 +65,16 @@ echo "CANN_ENV_SETUP_PASS"
 export ASCEND_HOME_PATH="$CANN_ROOT"
 export KVAF_INCLUDE="$KVAF_INCLUDE"
 export ASCEND_CANN_PACKAGE_PATH="$CANN_ROOT"
-export SOC_VERSION=Ascend950DT_9582
+export SOC_VERSION="$SOC_VERSION"
 export ASCEND_RT_VISIBLE_DEVICES="$PHYSICAL_NPU"
 export DEVICE_ID=0
+
+cmake --version > "$OUT/cmake_version.txt"
+"$CXX" --version > "$OUT/compiler_version.txt"
+"$PYTHON" --version > "$OUT/python_version.txt"
+sha256sum "$CANN_ROOT/set_env.sh" \
+    "$KVAF_INCLUDE/kvaf_batch_get_device.h" \
+    > "$OUT/external-dependency-sha256.txt"
 
 echo "OUTPUT_DIR=$OUT"
 echo "TEST_COMMIT=$COMMIT"
@@ -138,17 +151,29 @@ fi
 
 EVIDENCE_FILES=(
     "$SCRIPT_DIR/run_nextgen_prefetch_p0_a5_runtime.sh"
+    "$SCRIPT_DIR/run_nextgen_prefetch_p0_device_build.sh"
+    "$SCRIPT_DIR/run_nextgen_prefetch_p0_host_tests.sh"
+    "$SCRIPT_DIR/nextgen_cache_visibility_contract_test.py"
     "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py"
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/api.h"
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/nextgen_prefetch_abi.h"
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/context.h"
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/streaming.cpp"
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/python/kvip/operators/lifetch/workspace.py"
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp"
     "$LIB"
     "$OUT/build.runner.log"
     "$OUT/runtime.log"
     "$OUT/exported-symbols.txt"
+    "$OUT/cann_root.txt"
+    "$OUT/kvaf_include.txt"
+    "$OUT/soc_version.txt"
+    "$OUT/cmake_version.txt"
+    "$OUT/compiler_version.txt"
+    "$OUT/python_version.txt"
+    "$OUT/external-dependency-sha256.txt"
     "$OUT/npu-smi.before.txt"
     "$OUT/npu-smi.after.txt"
 )
