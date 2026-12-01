@@ -29,6 +29,8 @@ grep -Fx "NEXTGEN_PREFETCH_WORKSPACE_LAYOUT_PASS" "$OUT/layout.stdout.log"
 grep -Fx "NEXTGEN_PREFETCH_CANDIDATE_ORACLE_PASS" "$OUT/candidate.stdout.log"
 grep -Fx "EPOCH_GATE_ORACLE_PASS" "$OUT/candidate.stdout.log"
 grep -F "KERNEL_COMPACTION_MODEL_PASS cross_query_dedup" "$OUT/candidate.stdout.log"
+grep -F "KERNEL_COMPACTION_MODEL_PASS q0_empty_later_queries" "$OUT/candidate.stdout.log"
+grep -F "KERNEL_COMPACTION_MODEL_PASS q0_budget_priority" "$OUT/candidate.stdout.log"
 
 sha256sum \
     "$INCLUDE/nextgen_prefetch_abi.h" \
