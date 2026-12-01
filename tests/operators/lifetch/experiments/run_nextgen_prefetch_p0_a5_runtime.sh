@@ -113,6 +113,7 @@ if [[ "$CANN_ENV_RC" != 0 ]]; then
         "$OUT/cann_root.txt"
         "$OUT/kvaf_include.txt"
         "$OUT/soc_version.txt"
+        "$OUT/soc_version_input.txt"
         "$OUT/cann_env_source.log"
         "$OUT/cann_env_setup.txt"
         "$OUT/external-dependency-sha256.txt"
