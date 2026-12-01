@@ -424,6 +424,8 @@ def device_run(a,h,ks,aq,vis,plans):
             completion_ptrs=[score_completion.data_ptr(),local_completion.data_ptr(),
                              global_completion.data_ptr()]
             assert len(set(completion_ptrs))==3,"StageStatus buffers must be independent"
+            assert all(ptr%64==0 for ptr in completion_ptrs),(
+                "StageStatus buffers must be 64-byte aligned",completion_ptrs)
             lb=torch.tensor(lb_ptrs,dtype=torch.uint64,device=dev)
             gb=torch.tensor(gb_ptrs,dtype=torch.uint64,device=dev)
             epoch=((os.getpid() & 0x7fffffff)+len(states)+1) & 0x7fffffff
