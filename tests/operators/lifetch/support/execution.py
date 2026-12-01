@@ -30,6 +30,7 @@ from diagnostics import actual_reads, collect_core, completion_failures, core_su
 from kvip.adapters.kvaf import UbmemLease
 from kvip.cache.index_storage import IndexCacheStorage
 from kvip.operators.lifetch.forward import LIFetchForward
+from kvip.operators.lifetch.geometry import LARGE_BATCHES
 from kvip.operators.lifetch.index_update import DirectIndexUpdate, UbmemIndexUpdate
 from kvip.operators.lifetch.workspace import UbmemWorkspace
 from kvip.operators.lifetch_ubmem.binding import UbmemBinding
@@ -233,7 +234,7 @@ def launch(config, directory):
                      environment=environment, show_case_details=config.mode not in ('bench', 'diagnose'))
 
 
-def run_config(path, shared_pool=None):
+def run_config(path, shared_pool=None, *, split_misses=True):
     """Internal worker protocol; the sole user-facing entry remains test_lifetch."""
     import json
 
@@ -244,8 +245,10 @@ def run_config(path, shared_pool=None):
     config.kvaf_root = Path(config.kvaf_root).resolve()
     config.output = path.parent
     use_pool = config.mode in ('bench', 'diagnose')
-    if use_pool and config.input == 'synthetic' and shared_pool is None:
-        pool = BenchPool(config)
+    if use_pool and config.input == 'synthetic' and split_misses:
+        # Wide cases use dedicated Get queues. Avoid holding a pool allocation
+        # while provisioning an independent runtime for a wide case.
+        pool = None if any(batch in LARGE_BATCHES for batch in config.batches) else BenchPool(config)
         misses = config.miss_percent if isinstance(config.miss_percent, list) else [config.miss_percent]
         failed = 0
         try:
@@ -253,22 +256,23 @@ def run_config(path, shared_pool=None):
                 child = path.parent / f'miss{miss:g}' / 'config.json'
                 atomic_json(child, {**json.loads(path.read_text()), 'miss_percent': miss})
                 progress(path.parent, f'BENCH START miss={miss:g} batches={config.batches}')
-                failed |= run_config(child, shared_pool=pool)
+                failed |= run_config(child, shared_pool=pool, split_misses=False)
                 cases_log = child.parent / 'cases.log'
                 if cases_log.is_file():
                     with (path.parent / 'cases.log').open('a') as output:
                         output.write(cases_log.read_text())
                 progress(path.parent, f'BENCH DONE miss={miss:g}')
-            pool.close()
-            stats = dict(transport=config.transport, max_batch=max(config.batches),
-                         cases=pool.borrows, runtime_workers=pool.workers,
-                         put_bytes=max(config.batches) * config.history * 656,
-                         additional_case_put_bytes=0, initialization_seconds=pool.phase_times)
-            atomic_json(path.parent / 'pool.json', stats)
-            pool_line = f'BENCH SHARED POOL: {stats}'
-            with (path.parent / 'cases.log').open('a') as output:
-                output.write(pool_line + '\n')
-            print(pool_line, flush=True)
+            if pool is not None:
+                pool.close()
+                stats = dict(transport=config.transport, max_batch=max(config.batches),
+                             cases=pool.borrows, runtime_workers=pool.workers,
+                             put_bytes=max(config.batches) * config.history * 656,
+                             additional_case_put_bytes=0, initialization_seconds=pool.phase_times)
+                atomic_json(path.parent / 'pool.json', stats)
+                pool_line = f'BENCH SHARED POOL: {stats}'
+                with (path.parent / 'cases.log').open('a') as output:
+                    output.write(pool_line + '\n')
+                print(pool_line, flush=True)
         except BaseException:
             # Unknown transfer completion: retain registered buffers until process exit.
             import traceback
@@ -3716,18 +3720,10 @@ class NativeReplayState:
         pass  # No lease: caller owns the ordinary KVAF Runtime and table.
 
 
-def measure_replay_batch(torch, states, sequence, config, directory, *, fused, profile=None, frozen=None):
+def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
     """One graph contains iterations independent cache states, reused per round."""
     from diagnostics import algorithm_before, algorithm_after
     from performance import profile_graph_batch
-    profile = profile or profile_graph_batch
-    reset = (lambda state: state.reset()) if frozen is None else frozen.reset
-    def prepare(state, inputs):
-        if frozen is None:
-            state.prepare(inputs)
-        elif inputs is not frozen.inputs:
-            raise ValueError('Frozen batch received a different replay round')
-        # The frozen reset has already restored every mutable input to this round.
     directory = Path(directory)
     stream = torch.npu.current_stream(states[0].device)
     graph = torch.npu.NPUGraph()
@@ -3751,10 +3747,7 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused, p
         nonlocal pending
         pending = True
         for i, state in enumerate(states):
-            if frozen is not None and label == 'measured':
-                checks.check(f'measured/input{i}/round{inputs.source_round}',
-                             lambda: frozen.validate(state, inputs, i))
-            elif not compact or (label == 'measured' and i in (0, len(states) - 1)):
+            if not compact or (label == 'measured' and i in (0, len(states) - 1)):
                 check = f'{label}/input{i}/round{inputs.source_round}'
                 try:
                     checks.check(check, lambda state=state: state.validate(inputs))
@@ -3766,7 +3759,7 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused, p
     resources = None
     try:
         for state in states:
-            reset(state)
+            state.reset()
             if fused:
                 state.forward.set_diagnostics(False)
         # KVAF registers each distinct caller output lazily on its first Get.
@@ -3783,7 +3776,7 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused, p
             elif fused:
                 state.check_completion()
             pending = False
-            reset(state)
+            state.reset()
         stream.synchronize()
         def forward_batch():
             for state in states:
@@ -3799,7 +3792,7 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused, p
                 resources = scopes.enter_context(capture_native_get(states[0].native.owner.session.runtime,
                                                                     capture, forward_batch))
                 for state in states:
-                    reset(state)
+                    state.reset()
             with torch.npu.graph(graph, stream=capture):
                 forward_batch()
             capture.synchronize()
@@ -3810,28 +3803,28 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused, p
                     lease.retain_graph(graph)
         for warmup in range(config.warmup):
             for state in states:
-                reset(state)
+                state.reset()
             for inputs in sequence:
                 for state in states:
-                    prepare(state, inputs)
+                    state.prepare(inputs)
                 stream.synchronize()
                 replay()
                 stream.synchronize()
                 validate_all(inputs, f'warmup{warmup}')
         for state in states:
-            reset(state)
+            state.reset()
         rounds = {}
         for inputs in sequence:
             before = []
             for state in states:
-                prepare(state, inputs)
+                state.prepare(inputs)
                 if fused and config.mode == 'diagnose':
                     initial = algorithm_before(state.rotating)
                     initial['logical_ids'] = state.input_layout.copy()
                     before.append(initial)
             stream.synchronize()
             folder = directory / 'diagnose' / f'round-{inputs.source_round}'
-            measured = profile(torch, TrackedGraph(), calls=len(states), folder=folder,
+            measured = profile_graph_batch(torch, TrackedGraph(), calls=len(states), folder=folder,
                                            serial=not fused, transport=config.transport, stream=stream)
             validate_all(inputs, 'measured')
             rounds[inputs.source_round] = measured['timing']
@@ -3854,13 +3847,13 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused, p
         if fused and config.mode == 'diagnose' and config.level >= 2:
             clock_mhz = states[0].forward.calibrate_counter_mhz()
             for state in states:
-                reset(state)
+                state.reset()
                 state.forward.counter_clock_mhz = clock_mhz
                 state.forward.set_diagnostics(True)
             for inputs in sequence:
                 detail_before = []
                 for state in states:
-                    prepare(state, inputs)
+                    state.prepare(inputs)
                     initial = None
                     if getattr(state.forward, 'terminal', None) is not None:
                         initial = algorithm_before(state.rotating)
@@ -3950,8 +3943,7 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused, p
                 resources.close()
 
 
-def run_path(config, directory, sequence, pages, *, fused, round_check=None, shared_pool=None, measure=None,
-             preserve_initial_lru=False):
+def run_path(config, directory, sequence, pages, *, fused, round_check=None, shared_pool=None):
     import acl
     import kvaf
     import torch
@@ -3970,14 +3962,16 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
     cann, headers = kvaf_build_paths(build)
     soc = acl.get_soc_name()
     aics = query_device_resources(cann, config.device)['effective_aic']
+    g = initial.geometry
+    if g['batch'] in LARGE_BATCHES and (config.transport != 'urma' or aics != 32 or g['heads'] != 32):
+        raise ValueError('BS20/24/28/32 requires URMA with 32 AICs and 32 Index heads')
     if not fused:
         _, registration, _ = _load_native_operators('c8_offload')
         registration.require_a5_dsa_registration(('lidu_fused_batch_get_prepare_mtp_out',))
-    g = initial.geometry
     width = g['token_bytes']
     workers = 40 if fused and config.transport == 'urma' else 2
     get_jettys = 2
-    if fused and config.transport == 'urma' and g['batch'] > 16:
+    if fused and g['batch'] in LARGE_BATCHES:
         workers = 32
         get_jettys = (5 * g['batch'] + workers - 1) // workers
     borrowed = shared_pool.borrow(torch, device, g['batch'], g['history'], workers) if shared_pool else None
@@ -4020,8 +4014,7 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
         logical_addresses = (page_addresses[:, :, None] + np.arange(128, dtype=np.uint64) * np.uint64(width)).reshape(g['batch'], -1)
         if fused:
             if config.transport == 'urma':
-                cache_dir = Path(os.environ.get("KVIP_A5_CROSS_BUILD_CACHE", build / "lifetch"))
-                (library,) = build_libraries(cache_dir=cache_dir, cann=cann, headers=headers, soc=soc)
+                (library,) = build_libraries(cache_dir=build / 'lifetch', cann=cann, headers=headers, soc=soc)
             else:
                 shape = UbmemGeometry(g['batch'], g['history'], g['resident'], g['heads'], width,
                                       aics, config.intermediate_fetches, soc)
@@ -4033,11 +4026,7 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                 prefetch_rank_start=getattr(config, "prefetch_rank_start", 1024))
         else:
             state = NativeReplayState(torch, torch_npu, runtime, expanded, initial, pages, device=device)
-        # A packed comparison fingerprints its initial cache state and shares
-        # it across both arms. The generic synthetic benchmark still seeds the
-        # serial LRU from the native TopK it actually observes.
-        if (config.mode in ('bench', 'diagnose') and g.get('sparse_mode') == 0
-                and not fused and not preserve_initial_lru):
+        if config.mode in ('bench', 'diagnose') and g.get('sparse_mode') == 0 and not fused:
             from kvip.cache.lru import SlotLRU
             selected = state.native_li(torch_npu, state.fixture).cpu().numpy().reshape(g['batch'], -1)
             chains = []
@@ -4086,8 +4075,7 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                     replica = NativeReplayState(torch, torch_npu, runtime, expanded, initial, pages, device=device)
                 batch_states.append(replica)
             replay_stage(f'one graph with {len(batch_states)} independent inputs; event + profiler')
-            benchmark = measure or measure_replay_batch
-            result = benchmark(torch, batch_states, sequence, config, directory, fused=fused)
+            result = measure_replay_batch(torch, batch_states, sequence, config, directory, fused=fused)
             if checks.failures:
                 result['correctness'] = 'FAIL'
                 result['failures'] = checks.failures + result['failures']
@@ -4187,14 +4175,13 @@ def run_synthetic_batch(config, directory, *, shared_pool=None):
     fixture = directory / 'fixture'
     key = ('graph_batch', config.history, config.resident, config.miss_percent,
            config.index_heads, config.seed)
-    pool = shared_pool or BenchPool(config)
-    owns_pool = shared_pool is None
-    if key in pool.fixtures:
-        fixture = pool.fixtures[key]
+    if shared_pool is not None and key in shared_pool.fixtures:
+        fixture = shared_pool.fixtures[key]
     else:
         prepare_compact_fixture(fixture, config.history, config.resident, config.miss_percent,
                                 config.index_heads, config.seed)
-        pool.fixtures[key] = fixture
+        if shared_pool is not None:
+            shared_pool.fixtures[key] = fixture
     h, r, heads = config.history, config.resident, config.index_heads
     # The previous synthetic runner treats physical fixture rows as logical
     # tokens. Preserve that identity and the exact Q/Index/scale bit patterns.
@@ -4211,45 +4198,42 @@ def run_synthetic_batch(config, directory, *, shared_pool=None):
     while slot >= 0:
         chain.append(slot); slot = int(policy.next[0, slot])
     failed = False
-    try:
-        for batch in config.batches:
-            def rows(value):
-                return np.broadcast_to(value, (batch, *value.shape))
-            g = dict(batch=batch, history=h, resident=r, heads=heads, token_bytes=TOKEN_BYTES,
-                     output_stride=r, sparse_mode=0)
-            inputs = ReplayRound(1, 1, tuple((0, str(i), i+1) for i in range(batch)), g,
-                rows(keys), rows(scales), rows(query), rows(weights), rows(qscale),
-                np.full((batch, 4), h, np.int32), np.zeros((batch, 2), np.int32),
-                np.ones((batch, h), np.uint8), tuple(tuple(None for _ in range(h//128)) for _ in range(batch)),
-                rows(np.arange(h)), np.ones((batch, r), np.int32), rows(np.asarray(chain, np.int32)),
-                (str(fixture),), rows(scores), np.ones((batch, 4, h), bool))
-            class Sequence:
-                rounds = ((SimpleNamespace(source_round=1, manifest_path=fixture/'fixture.json'),),)
-                def __iter__(self):
-                    yield inputs
-            sequence = Sequence()
-            pages = ReplayPagePlan(sequence)
-            # Shared DDR already holds payload(request, token), as before.
+    for batch in config.batches:
+        def rows(value):
+            return np.broadcast_to(value, (batch, *value.shape))
+        g = dict(batch=batch, history=h, resident=r, heads=heads, token_bytes=TOKEN_BYTES,
+                 output_stride=r, sparse_mode=0)
+        inputs = ReplayRound(1, 1, tuple((0, str(i), i+1) for i in range(batch)), g,
+            rows(keys), rows(scales), rows(query), rows(weights), rows(qscale),
+            np.full((batch, 4), h, np.int32), np.zeros((batch, 2), np.int32),
+            np.ones((batch, h), np.uint8), tuple(tuple(None for _ in range(h//128)) for _ in range(batch)),
+            rows(np.arange(h)), np.ones((batch, r), np.int32), rows(np.asarray(chain, np.int32)),
+            (str(fixture),), rows(scores), np.ones((batch, 4, h), bool))
+        class Sequence:
+            rounds = ((SimpleNamespace(source_round=1, manifest_path=fixture/'fixture.json'),),)
+            def __iter__(self):
+                yield inputs
+        sequence = Sequence()
+        pages = ReplayPagePlan(sequence)
+        if shared_pool is not None:
+            # Shared DDR uses logical token IDs instead of replay page IDs.
             from workloads import payload
             pages.token_payload = lambda row, ids: payload(row, np.asarray(ids))
-            folder = directory / f'case-b{batch}'
-            results = {}
-            for name in ('serial', 'fused'):
-                results[name] = run_path(config, folder / name, sequence, pages,
-                                         fused=name == 'fused', shared_pool=pool)
-                report = dict(batch=batch, miss_percent=config.miss_percent, input='synthetic',
-                              correctness='NOT_RUN', execution='INCOMPLETE',
-                              timing={'native_chain': results['serial']['all_rounds']})
-                if 'fused' in results:
-                    report.update(execution='COMPLETED', correctness='PASS' if all(
-                        result['correctness']=='PASS' for result in results.values()) else 'FAIL')
-                    report['timing']['prototype_with_update'] = results['fused']['all_rounds']
-                atomic_json(folder / 'report.json', report)
-            failed |= report['correctness'] != 'PASS'
-        return int(failed)
-    finally:
-        if owns_pool:
-            pool.close()
+        folder = directory / f'case-b{batch}'
+        results = {}
+        for name in ('serial', 'fused'):
+            results[name] = run_path(config, folder / name, sequence, pages,
+                                     fused=name == 'fused', shared_pool=shared_pool)
+            report = dict(batch=batch, miss_percent=config.miss_percent, input='synthetic',
+                          correctness='NOT_RUN', execution='INCOMPLETE',
+                          timing={'native_chain': results['serial']['all_rounds']})
+            if 'fused' in results:
+                report.update(execution='COMPLETED', correctness='PASS' if all(
+                    result['correctness']=='PASS' for result in results.values()) else 'FAIL')
+                report['timing']['prototype_with_update'] = results['fused']['all_rounds']
+            atomic_json(folder / 'report.json', report)
+        failed |= report['correctness'] != 'PASS'
+    return int(failed)
 
 
 def run_real(config, directory):
@@ -4330,16 +4314,7 @@ class StreamingForward(LIFetchForward):
     def __init__(self, rotating, update, torch, prefetch_limit, *, fused_final=True, q_workers=2):
         if torch is not rotating.torch or prefetch_limit != rotating.prefetch_limit or not fused_final:
             raise ValueError("Diagnostics must use the exact public LIFetch binding and budget")
-        options = {}
-        width = os.environ.get("KVIP_LARGE_WINDOW_QUERIES_PER_WORKER")
-        if width is not None:
-            options["large_window_queries_per_worker"] = int(width)
-        small_width = os.environ.get("KVIP_SMALL_WINDOW_QUERIES_PER_WORKER")
-        if small_width is not None:
-            options["small_window_queries_per_worker"] = int(small_width)
-        if os.environ.get("KVIP_BENCH_EXPLICIT_Q1") == "1":
-            options.update(window_q=True, score_reassign=False)
-        super().__init__(rotating, update, q_workers=q_workers, **options)
+        super().__init__(rotating, update, q_workers=q_workers)
 
     def calibrate_counter_mhz(self):
         """Approximate cycle frequency against a long independent graph event."""

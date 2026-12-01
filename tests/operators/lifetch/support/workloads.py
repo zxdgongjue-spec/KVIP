@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from kvip.operators.lifetch.geometry import LARGE_BATCHES
 
 ROOT = Path(__file__).resolve().parents[4]
 
@@ -88,8 +89,8 @@ def batch_values(value):
         batches = tuple(int(item) for item in csv_values(value))
     except ValueError as error:
         raise argparse.ArgumentTypeError('BS must be comma-separated integers') from error
-    if any(not 1 <= batch <= 16 for batch in batches):
-        raise argparse.ArgumentTypeError('LIFetch supports BS1..16')
+    if any(not 1 <= batch <= 16 and batch not in LARGE_BATCHES for batch in batches):
+        raise argparse.ArgumentTypeError('LIFetch supports BS1..16, 20, 24, 28 and 32')
     return batches
 
 
@@ -177,6 +178,9 @@ def configuration(argv=None):
             misses = args.miss_percent if isinstance(args.miss_percent, tuple) else (args.miss_percent,)
             if any(not math.isfinite(miss) or not 0 <= miss <= 100 for miss in misses) or args.queries != 4:
                 parser.error('current full-chain fixture supports Q4 and miss in 0..100')
+            if any(batch in LARGE_BATCHES for batch in args.batches) and (
+                    args.transport != 'urma' or args.index_heads != 32):
+                parser.error('BS20/24/28/32 requires URMA with 32 Index heads')
             if (args.history % 256 or args.resident % 256 or args.resident < 2048
                     or args.history <= args.resident + 4 or args.index_heads not in (32, 64)
                     or args.seed < 0):
@@ -802,7 +806,7 @@ class ReplayRound:
                 self.logical_address_valid[rows, layout])
 
 
-def assemble_round(references, *, captures=None):
+def assemble_round(references):
     """Merge selected DPs; retain page aliasing within DP, separate DP arenas."""
     if not references:
         raise ValueError('Cannot assemble an empty replay round')
@@ -819,7 +823,7 @@ def assemble_round(references, *, captures=None):
         if ref.dp_rank in seen_ranks:
             raise ValueError('Duplicate DP in a replay round')
         seen_ranks.add(ref.dp_rank)
-        capture = load_score_capture(ref.manifest_path) if captures is None else captures[ref.dp_rank]
+        capture = load_score_capture(ref.manifest_path)
         arrays, source_geometry = capture.arrays, capture.manifest['geometry']
         current = {name: source_geometry[name] for name in
                    ('history', 'resident', 'heads', 'token_bytes', 'output_stride')}
