@@ -10,6 +10,7 @@ import argparse
 import ctypes as ct
 import hashlib
 import json
+import os
 from pathlib import Path
 
 BATCH = 16
@@ -371,7 +372,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     scenarios.append(("budget_zero", epoch, 0, topk, locations,
                       {b: success([]) for b in range(BATCH)}, None, None))
 
-    # 4. Query priority is deterministic when Q0 consumes the full budget.
+    # 5. Query priority is deterministic when Q0 consumes the full budget.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     expected_ids = {}
@@ -385,7 +386,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     scenarios.append(("q0_budget_priority", epoch, 2, topk, locations,
                       {b: success(expected_ids[b]) for b in range(BATCH)}, None, None))
 
-    # 5. Exact output-capacity boundary: 2048 IDs/request, no overwrite.
+    # 6. Exact output-capacity boundary: 2048 IDs/request, no overwrite.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     expected_ids = {}
@@ -397,7 +398,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     scenarios.append(("capacity_2048", epoch, TOPK, topk, locations,
                       {b: success(expected_ids[b]) for b in range(BATCH)}, None, None))
 
-    # 6. A bad token after the budget is full must still fail that request only.
+    # 7. A bad token after the budget is full must still fail that request only.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     expected = {}
@@ -413,7 +414,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     scenarios.append(("invalid_after_budget", epoch, 1, topk, locations,
                       expected, None, None))
 
-    # 7. A stale Global TopK lane fails only its owning request.
+    # 8. A stale Global TopK lane fails only its owning request.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     expected = {}
@@ -424,7 +425,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     scenarios.append(("stale_global_epoch", epoch, TOPK, topk, locations,
                       expected, stage_mutation, None))
 
-    # 8. A stale Finalize epoch fails only its owning request.
+    # 9. A stale Finalize epoch fails only its owning request.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     expected = {}
@@ -539,8 +540,12 @@ def main():
     import acl
 
     assert torch.npu.device_count() == 1
+    physical_npu = int(os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "-1"))
+    assert physical_npu in (0, 6, 7), physical_npu
     torch.npu.set_device(0)
     assert acl.get_soc_name() == "Ascend950DT_9582", acl.get_soc_name()
+    properties = torch.npu.get_device_properties(0)
+    assert properties.cube_core_num == 32 and properties.vector_core_num == 64, properties
     device = torch.device("npu:0")
     stream = torch.npu.current_stream(device)
 
@@ -564,6 +569,8 @@ def main():
     report = {
         "status": "PASS",
         "soc": acl.get_soc_name(),
+        "physical_npu": physical_npu,
+        "device_properties": str(properties),
         "batch": BATCH,
         "queries_per_request": QUERIES,
         "topk": TOPK,
