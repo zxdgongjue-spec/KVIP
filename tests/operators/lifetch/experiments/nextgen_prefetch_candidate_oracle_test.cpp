@@ -121,6 +121,7 @@ OracleResult BuildKernelCompactionModel(
             }
         }
 
+        const uint32_t output_base = static_cast<uint32_t>(result.ids.size());
         for (uint32_t tid = 0; tid < 512U; ++tid) {
             const uint32_t warp = tid / 32U;
             uint32_t output = warp_prefix[warp];
@@ -132,7 +133,7 @@ OracleResult BuildKernelCompactionModel(
                 const uint32_t rank = tid * 4U + j;
                 const uint32_t token =
                     topk[q * nextgen::kPrefetchTopK + rank];
-                if (result.ids.size() < limit) result.ids.push_back(token);
+                if (output_base + output < limit) result.ids.push_back(token);
                 ++output;
             }
         }
