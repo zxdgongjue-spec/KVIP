@@ -201,7 +201,10 @@ extern "C" uint32_t kvip_nextgen_finalize_and_build_prefetch_candidates(
     void* bindings, void* device_prefetch_args, void* stream,
     const rotating::RuntimeShape* shape, uint32_t upstream_validated) {
     if (!bindings || !device_prefetch_args || !stream || !shape ||
-        upstream_validated != 1) return 100000;
+        upstream_validated != 1 ||
+        (reinterpret_cast<std::uintptr_t>(bindings) % alignof(uint64_t)) != 0U ||
+        (reinterpret_cast<std::uintptr_t>(device_prefetch_args) %
+            alignof(nextgen::NextgenPrefetchArgs)) != 0U) return 100000;
 
     auto prepared = *shape;
     if (rotating::PrepareNextgenShape(&prepared) != 0 ||
