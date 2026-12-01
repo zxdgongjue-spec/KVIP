@@ -75,7 +75,8 @@ extern "C" int32_t kvip_nextgen_init_stage_status(
 
 // These are explicit, caller-owned H2D staging operations. Enqueue them on
 // the same stream before the corresponding staged kernels; no allocation or
-// synchronization is hidden in these helpers.
+// explicit device synchronization is hidden. Use page-locked Host images for
+// genuinely asynchronous H2D.
 extern "C" uint32_t kvip_nextgen_stage_prefetch_args(
     const void* host_args, void* device_args, uint32_t device_capacity,
     void* stream) {
