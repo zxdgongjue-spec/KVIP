@@ -175,3 +175,11 @@ Stop and preserve evidence if any of the following occurs:
 
 Record the exact output directory, physical NPU, CANN version, torch_npu version, bridge SHA256, test commit, stdout/stderr, and \`npu-smi info\` before cleanup.
 
+
+## 7. Source revision
+
+The A5 runtime audit branch head containing the diagnostic launcher, test, runner, and this report is:
+
+`7e77ec45bfe2c3b98f58534b3e22598682ba4419`
+
+The final runner/test refinements are recorded in subsequent commits on the same branch. Always pull the branch head rather than pinning this earlier revision.
