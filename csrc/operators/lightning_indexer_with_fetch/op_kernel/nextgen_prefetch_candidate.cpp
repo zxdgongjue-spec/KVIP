@@ -154,8 +154,8 @@ inline void CompactPrefetchQuery(
         // P0-B diagnostic only: preserve per-query scan totals and the first
         // token/Location as observed by the Candidate SIMT kernel. These fields
         // occupy the currently unused reserved words and do not change the ABI.
-        state->reserved[query] =
-            (output_base & 0xFFFFU) | ((total & 0xFFFFU) << 16U);
+        asc_stcg(&state->reserved[query],
+                 (output_base & 0xFFFFU) | ((total & 0xFFFFU) << 16U));
         uint32_t debug = tokens[0] & 0xFFFFFU;
         if (first_location == UINT32_MAX) debug |= 1U << 20U;
         if (tokens[0] == UINT32_MAX) debug |= 1U << 21U;
