@@ -620,3 +620,139 @@ The next gate should integrate real upstream producers:
 4. Reuse Workspace across consecutive epochs and Graph Replay to expose stale-state and publication-order defects.
 
 Only after this Producer→Candidate gate passes should the work move to the separate transport gate for KVAF WQE/SQ submission, Resolver and CQ completion. Candidate-only PASS does not certify those transport stages and must not be described as end-to-end Prefetch PASS.
+
+
+## 14. P0-C source audit — real Global / Finalize → Candidate call chain
+
+Audit baseline: code commit `41b400164bd581c75a5909d129bfae50ac9a51af`; this documentation update does not modify Kernel or Host code.
+
+### 14.1 Actual Host launch chain
+
+The current API is staged, not a single end-to-end orchestrator:
+
+1. `kvip_nextgen_score_queue(stage_bindings, stream)` launches `v9_b16_score_clip_kernel` with blockDim 32.
+2. `kvip_nextgen_local_topk(stage_bindings, stream)` launches `v9_b16_local_topk_kernel` with blockDim 32.
+3. `kvip_nextgen_global_topk(stage_bindings, stream)` launches `v9_b16_global_topk_kernel` with blockDim 32.
+4. `kvip_nextgen_finalize_and_build_prefetch_candidates(bindings, device_prefetch_args, stream, shape, upstream_validated)` launches `v9_nextgen_finalize_prefetch_kernel`, then `v9_nextgen_prefetch_candidate_kernel`, both on the supplied stream.
+5. `kvip_nextgen_prefetch_candidates_only(device_prefetch_args, bindings, stream)` launches Candidate alone and explicitly does not launch Finalize or validate the caller's upstream stages.
+
+The three Score/Local/Global APIs each issue one launch and no hidden synchronization. The combined Finalize+Candidate wrapper does not launch Score/Local/Global. Correct ordering therefore depends on the caller launching all five stages on the same stream. The CMake option `KVIP_ENABLE_NEXTGEN_DYNAMIC` defaults to OFF; this is an opt-in NextGen path and is not the default Generic LI execution path.
+
+### 14.2 Producer/consumer pointer graph
+
+| Producer / output | Binding slot | Required consumer alias |
+|---|---:|---|
+| Score logical output | Score `a[9]` | Local `a[0]` |
+| Local candidate scores | Local `a[4]` | Global `a[0]` |
+| Local candidate indices | Local `a[5]` | Global `a[1]` |
+| Global final TopK IDs | Global `a[7]` | Finalize `bindings[9]` and Prefetch Args `global_topk_ids` |
+| Global completion status | Global `a[9]` | Prefetch Args `global_stage_status` |
+| Finalize Context | Finalize `bindings[14]` | Prefetch Args `context`; Candidate reads `Context.locations` |
+| Finalize Streaming Args | Finalize `bindings[15]` | Prefetch Args `streaming_workspace`; Candidate reads `queryErrors` |
+| Finalize binding pointer array | Finalize device binding array | Prefetch Args `finalize_bindings` and Candidate's second kernel argument must be the same device pointer |
+
+The Candidate validates several Finalize-side aliases (slots 9, 14 and 15, and the exact binding-array address). It cannot independently compare the Global binding array with the Finalize binding array because the Global binding array is not passed to Candidate. The Host integration harness must explicitly assert:
+- `global_bindings[7] == finalize_bindings[9] == prefetch_args.global_topk_ids`;
+- `global_bindings[9] == prefetch_args.global_stage_status`;
+- `finalize_bindings[14] == prefetch_args.context`;
+- `finalize_bindings[15] == prefetch_args.streaming_workspace`.
+
+### 14.3 StageStatus semantics and important limitation
+
+`StageLaneStatus` is 64 bytes, 64-byte aligned, with 64 records (4096 bytes). Host initializes every lane with the invocation's nonzero `expected_epoch`; the device publisher writes status payload (code/tasks/tiles/error), executes a DDR barrier, writes `published_epoch` last, then executes another DDR barrier.
+
+The three stage kernels publish into different binding slots:
+- Score: `a[15]`;
+- Local TopK: `a[8]`;
+- Global TopK: `a[9]`.
+
+Score and Local lane IDs are AIV lane IDs (0..63); Global lane IDs are logical query rows (0..63). Global status is therefore directly indexed as `request * 4 + query` by Candidate.
+
+**Do not reuse one StageStatus buffer for all three stages in the P0-C audit.** A later stage would overwrite earlier stage records, making it impossible to prove each producer independently completed. Allocate three separate 4096-byte buffers (`score_status`, `local_status`, `global_status`), initialize them with the same invocation epoch, and bind each to its corresponding stage. Candidate receives only `global_status` in the current ABI.
+
+Candidate validates its four Global records per request: expected epoch, published epoch, zero error, and code `Complete` or `Empty`. It does **not** validate Score or Local StageStatus. A Global PASS therefore does not prove that Score and Local completed correctly if their output buffers were stale or partially written.
+
+### 14.4 Planner / Global empty-row compatibility
+
+The current planner/DevicePlan contract is narrower than arbitrary B16/Q4 masks:
+- Batch is fixed at 16; there are 32 Q2 groups and 64 logical query rows.
+- Each request must have at least two active queries; total active queries must be 56..64.
+- Active query lengths form a prefix and satisfy the planner's monotonic visibility constraints.
+- History is 256-aligned; each physical key length is at least 2048 and 128-aligned.
+- Every logical row must have at least one shard; each row is covered contiguously to its physical key length and has at most eight shards.
+
+This is consistent with Global's `first >= last` rejection and its later `visible == 0` branch: an empty-visible row still needs a valid task/shard mapping, after which Global writes 2048 `-1` entries and publishes `kStageEmpty`. The current `mtp_plan` / `PackDevicePlan` path constructs and validates nonempty row mappings, including zero-visible Q2 groups. The integration test must use a DevicePlan accepted by these exact constraints; arbitrary sparse masks are not valid test inputs for this kernel.
+
+### 14.5 Finalize data and epoch contract
+
+`RunLiFinalize` uses:
+- Finalize binding slot 9 as the externally generated Global TopK row;
+- slot 14 as `rotating::Context`;
+- slot 15 as `pipeline_ab::Args`;
+- `pipeline_ab::Args.queryErrors` as 64 per-query records, each 32 uint32 words (128 bytes).
+
+For a Prefetch invocation, Finalize first clears query-error word 2 (the Finalize epoch) when the descriptor's Context and Streaming Args pointers match. It then validates descriptor/binding consistency and calls `FinalizeExternalTopK(query)`. That function copies the external TopK row into its local indices and invokes the existing final classification. `EmitFinalClassification` writes `Context.locations`, query bitmaps, and query-error words 0 and 1. The existing Resolver reads word 1 as `n = word1 - 1`; word 1 is a count encoding, **not** the Finalize error field. Word 0 is the error field. After Finalize's event retirement, the wrapper publishes word 2 = expected epoch only when word 0 is zero, then cleans the 128-byte query-error record.
+
+Candidate checks word 0 and word 2 for each of the request's four queries. It correctly treats any query error or missing/stale Finalize epoch as a request-level failure. The Candidate-only runtime fixture previously tested this consumer logic with synthetic records; it did not test the real Finalize producer.
+
+### 14.6 Findings and risk classification
+
+| ID | Severity | Finding | Required handling |
+|---|---|---|---|
+| C1 | P0 | `upstream_validated` is a caller-supplied trust bit. The combined wrapper checks it equals 1 but does not read or validate Score/Local/Global status records. | P0-C test must host-read and validate all three separate status arrays before calling Finalize+Candidate. Do not set the flag from launch return codes alone. |
+| C2 | P0 | Candidate validates Global status only; it has no Score or Local status pointers. | Host gate is mandatory for the first integration test. Before an asynchronous production path, add a device-side upstream gate or extend the Prefetch ABI to carry the complete status bundle. |
+| C3 | P0 | Global output/status pointer aliasing is a caller contract; Candidate cannot compare the Global binding array with Finalize bindings. | Add host-side pointer-identity assertions before any launch. |
+| C4 | P0 | The wrappers do not enforce that Score, Local, Global, Finalize and Candidate use the same stream. | One stream handle must be used for every H2D stage and every Kernel launch. A different-stream execution requires explicit event dependencies and is outside this P0-C test. |
+| C5 | P1 / unresolved | Candidate calls `CleanCacheLines` before ordinary scalar reads of Global StageStatus and Finalize queryErrors. Finalize also uses it to publish the cleared and completed query-error records. The exact deployed implementation of `kvaf_device::CleanCacheLines` was not present in the accessible KVIP source snapshot, so this audit cannot certify whether its semantics are sufficient for consumer-side cache invalidation and producer-to-consumer ordering on A5. | Inspect the exact deployed `kvaf_batch_get_device.h` and pin its SHA. Verify Clean/Invalidate semantics and ordering. Add a consumer-side cache-visibility contract test; do not infer it from the existing StageStatus publisher test. |
+| C6 | P1 | The existing cache visibility static test checks StageStatus publisher ordering and a Resolver changeCount contract, but does not check Candidate's StageStatus/queryErrors consumer reads or the Finalize epoch commit protocol. | Extend the static contract test and verify it on device with stale-cache/replay cases. |
+| C7 | P1 | There is no public Finalize-only Host wrapper; the current convenience API combines Finalize and Candidate. | Add a small opt-in Finalize-only launch API for P0-C diagnosis, or use the combined wrapper for the positive path and Candidate-only for separately prepared negative cases. |
+
+No confirmed data-corruption defect is asserted from C5: it is an unresolved memory-model dependency requiring the exact deployed helper implementation and device evidence.
+
+### 14.7 Minimal P0-C integration test design
+
+**Test goal:** prove real Global TopK → real Finalize classification → real Candidate consumption on A5, without WQE/SQ, Resolver or CQ.
+
+**Fixed geometry:** B=16, Q=4, Resident=16384, TopK=2048; first use History=32768, then History=524288. Use a valid MTP input pattern accepted by `mtp_plan` / `PackDevicePlan` (56..64 active queries, at least two per request, valid prefix visibility and physical key lengths).
+
+**Host/device buffers:**
+- one device stream for all H2D copies and all kernels;
+- one 6688-byte aligned DevicePlan image and device copy;
+- distinct Score, Local and Global StageStatus buffers (4096 bytes each, 64-byte aligned);
+- the actual Score/Local/Global input and output buffers;
+- Finalize binding array, Context, Streaming Args, locations and queryErrors;
+- Prefetch Workspace, 128-byte Workspace header, and 128-byte Prefetch Args.
+
+**Pre-launch pointer assertions:**
+- Score output aliases Local input;
+- Local candidate score/index buffers alias Global inputs;
+- Global output aliases Finalize slot 9 and Prefetch Args `global_topk_ids`;
+- Global status aliases Prefetch Args `global_stage_status`;
+- Finalize Context/Streaming Args alias Prefetch Args fields;
+- Candidate's Finalize binding pointer equals the exact device Finalize binding-array address.
+
+**Positive sequence (debug correctness mode):**
+1. Initialize the three StageStatus host images with the same fresh, nonzero epoch E; stage all three to device on the one stream. Stage DevicePlan, Context/Streaming Args, Workspace header and Prefetch Args on that stream.
+2. Launch Score. Copy back `score_status`, synchronize, and require all 64 records to have `expected_epoch == published_epoch == E`, zero error, and code Complete/Empty. Abort immediately on any missing or failed lane.
+3. Launch Local TopK. Independently validate all 64 `local_status` records with the same rule. Abort on failure.
+4. Launch Global TopK. Independently validate all 64 `global_status` records. Copy back Global TopK and compare against a CPU TopK oracle derived from the completed logical Score rows, respecting each query's visible end and -1 padding.
+5. Launch real Finalize (prefer a new Finalize-only API for this step). Copy back all 64 `queryErrors` records and `Context.locations`. Require every query to have word 0 == 0 and word 2 == E; check word 1 against the classification miss-count contract. Validate locations against the classification oracle.
+6. Launch Candidate-only on the same stream. Copy back Workspace and require exact per-request ordered IDs equal to the CPU oracle: iterate Q0..Q3 and rank order, retain non-padding TopK IDs whose finalized location is `UINT32_MAX`, deduplicate within the request, then apply `prefetch_limit`. Verify generation, phase, error and candidate_count for all 16 requests.
+
+**Negative cases:**
+- Skip Global or leave one Global lane unpublished: Candidate must fail only the owning request (or all requests if the entire Global stage is absent).
+- Corrupt one Global lane's epoch/code/error: only its request must fail.
+- Corrupt one Finalize query's word 0 or word 2: only its owning request must fail.
+- Inject a Score or Local status failure: the Host gate must abort before launching downstream stages. Current Candidate cannot detect these failures itself.
+- Run epoch E then E+1 on the same Workspace and status allocations. Verify all three status arrays are freshly initialized and no old Finalize epoch can satisfy E+1.
+- Mismatch any pointer alias or stream handle: Host preflight must reject before device launch.
+
+**Acceptance:** all 64 lanes of each real stage publish for the same epoch; Global TopK matches the Score-derived oracle; all 64 Finalize records publish the same epoch with zero error; Candidate IDs/count/order match the CPU oracle for all 16 requests; no stale state across E→E+1. This is a correctness test only and must not be used as a performance result.
+
+### 14.8 Production-path recommendation
+
+For the first P0-C correctness run, use host readback/synchronization gates after Score, Local and Global. This is deliberately conservative and is not a performance configuration.
+
+Before removing those host gates for an asynchronous production path, Candidate must have a device-enforced proof that Score, Local and Global all completed for the same epoch. The current `NextgenPrefetchArgs` carries only the Global StageStatus pointer, and the current Candidate checks only Global plus Finalize. A future ABI/gate change should preserve three independent status records (or a validated contiguous status bundle); a single reused buffer cannot prove all three stages after later stages overwrite it.
+
+Do not enter KVAF WQE/SQ, Resolver, CQ or performance profiling until the P0-C producer/consumer gate passes.
