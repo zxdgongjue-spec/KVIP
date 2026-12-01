@@ -70,7 +70,11 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
   asc_threadfence_block();
   uint32_t slotBase=0;if(!lane && count)slotBase=asc_atomic_add(&row->slots,count);slotBase=asc_shfl(slotBase,0);
   if(slotBase>slotCapacity || count>slotCapacity-slotBase){
-   if(!lane)asc_atomic_or(error,8U);count=0;
+   // The reservation above already moved row->slots. Leaving it there makes
+   // the next round start from an inflated count, so the producer rejects the
+   // row on `row->slots>kPrefetch` and the failure becomes permanent for this
+   // batch slot. Give the reservation back; other lanes' adds stay intact.
+   if(!lane){uint32_t reserved=count;asc_atomic_or(error,8U);asc_atomic_add(&row->slots,uint32_t(0U-reserved));}count=0;
   }
   if(!lane){counter[0]=count;counter[1]=slotBase;}
   asc_threadfence_block();if(!lane)*reinterpret_cast<__ubuf__ volatile uint32_t*>(counter+2)=1;
