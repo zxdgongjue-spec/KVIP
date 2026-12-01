@@ -207,3 +207,5 @@ The fixture now uses cold token IDs in `[resident, history)`, while keeping expl
 A diagnostic-only preflight was also added. Before the first Candidate launch at each history length it synchronizes and reads back the first device TopK row, Locations row, `rotating::Context.locations` pointer and shape, binding slots 9/14/15, and `pipeline_ab::Args.queryErrors`. It asserts the expected device-visible fixture values and prints `PREFETCH_DEVICE_INPUT_PREFLIGHT_PASS`. This distinguishes H2D/ABI fixture corruption from a kernel-side filtering issue without changing the Candidate algorithm.
 
 Next run must use the current branch HEAD, not the earlier pinned SHA. Do not mark Candidate runtime PASS until both history lengths and all ten cases pass.
+
+The runner now preserves the post-run `npu-smi` snapshot and a SHA256 manifest even when the Python runtime test fails. This prevents a failing Candidate case from discarding the evidence needed for diagnosis. The manifest includes the runner, runtime test, relevant ABI/kernel/Host sources, bridge library, build log, runtime log, exported symbols, and before/after device snapshots.
