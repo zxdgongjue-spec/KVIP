@@ -217,6 +217,17 @@ P0 第一轮沿用当前 \`upstream_validated\` 合约：调用方只有在 Glob
 建议的 Request State：
 
 ~~~cpp
+struct alignas(128) PrefetchWorkspaceHeader {
+    uint32_t magic, abi_version, struct_bytes, flags;
+    uint32_t batch, history, bitmap_words_per_request, candidate_capacity;
+    uint32_t request_state_offset, request_state_stride_bytes;
+    uint32_t bitmap_offset, bitmap_stride_bytes;
+    uint32_t candidate_ids_offset, candidate_ids_stride_bytes;
+    uint32_t total_bytes, reserved0;
+    uint64_t reserved[8];
+};
+static_assert(sizeof(PrefetchWorkspaceHeader) == 128);
+
 struct alignas(128) PrefetchRequestState {
     uint32_t generation;
     uint32_t phase;             // EMPTY / FILTERED / SUBMITTED / FAILED
@@ -225,11 +236,13 @@ struct alignas(128) PrefetchRequestState {
     uint32_t accepted_count;
     uint32_t submitted_wqes;
     uint32_t submitted_batches;
-    uint32_t reserved0;
+    uint32_t completed_batches;
     uint64_t sq_head_begin;
     uint64_t sq_head_end;
-    uint64_t reserved1[4];
-    uint32_t reserved2[8];
+    uint64_t cq_consumer_begin;
+    uint64_t cq_consumer_end;
+    uint32_t flags, owner, service_block, reserved0;
+    uint32_t reserved[12];
 };
 static_assert(sizeof(PrefetchRequestState) == 128);
 ~~~
