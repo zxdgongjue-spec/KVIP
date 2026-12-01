@@ -45,7 +45,9 @@ __aicore__ inline void PublishStageStatus(__gm__ uint32_t* base,
     using namespace AscendC;
     if (!base || lane >= kStageStatusLanes) return;
     auto p = base + lane * kStageStatusWords;
-    const uint32_t epoch = p[0];
+    // Host refreshes expected_epoch for each invocation / Graph Replay.
+    // Bypass DCache so this publisher cannot consume a stale prior epoch.
+    const uint32_t epoch = ReadGmByPassDCache<uint32_t>(p);
     if (epoch == 0) {
         code = kStageErrorBase + 1;
         error = 1;
