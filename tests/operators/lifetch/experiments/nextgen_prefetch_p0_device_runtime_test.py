@@ -16,6 +16,7 @@ from pathlib import Path
 BATCH = 16
 QUERIES = 4
 TOPK = 2048
+RESIDENT = 16384
 STAGE_LANES = 64
 STAGE_STATUS_BYTES = 4096
 QUERY_ERROR_STRIDE = 32
@@ -290,14 +291,14 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     ctx.locations = dev_locations.data_ptr()
     ctx.shape.batch = BATCH
     ctx.shape.history = history
-    ctx.shape.resident = 16384
+    ctx.shape.resident = RESIDENT
     ctx.shape.tokenBytes = 656
     ct.memmove(host_context.data_ptr(), ct.byref(ctx), ct.sizeof(ctx))
 
     stream_args = StreamingArgs()
     stream_args.context = dev_context.data_ptr()
     stream_args.history = history
-    stream_args.resident = 16384
+    stream_args.resident = RESIDENT
     stream_args.queryErrors = dev_query_errors.data_ptr()
     ct.memmove(host_stream_args.data_ptr(), ct.byref(stream_args),
                ct.sizeof(stream_args))
@@ -330,7 +331,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     topk, locations, put = make_fixture(np, history)
     expected_ids = {}
     for b in range(BATCH):
-        base = b * 32
+        base = RESIDENT + b * 32
         for rank, token in enumerate((7, 8, 9)):
             put(b, 0, rank, base + token)
         for rank, token in enumerate((8, 10, 7, 11)):
@@ -350,21 +351,21 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     for b in range(BATCH):
-        put(b, 0, 0, 101)
-        put(b, 1, 0, 102)
+        put(b, 0, 0, RESIDENT + 101)
+        put(b, 1, 0, RESIDENT + 102)
     scenarios.append(("cross_request_isolation", epoch, TOPK, topk, locations,
-                      {b: success([101, 102]) for b in range(BATCH)}, None, None))
+                      {b: success([RESIDENT + 101, RESIDENT + 102]) for b in range(BATCH)}, None, None))
 
     # 3. Resolved IDs and -1 padding are excluded; duplicates across Q are stable.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     expected_ids = {}
     for b in range(BATCH):
-        base = b * 32
+        base = RESIDENT + b * 32
         put(b, 0, 0, base + 1, 1)
         put(b, 0, 1, base + 2)
         put(b, 1, 0, base + 2)
-        put(b, 1, 1, base + 3, 20000)
+        put(b, 1, 1, base + 3, 10)
         put(b, 3, 0, base + 4)
         expected_ids[b] = [base + 2, base + 4]
     scenarios.append(("resolved_and_padding", epoch, TOPK, topk, locations,
@@ -374,7 +375,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     for b in range(BATCH):
-        base = b * 32
+        base = RESIDENT + b * 32
         put(b, 0, 0, base + 14, 1)
         put(b, 1, 0, base + 15, 2)
         put(b, 2, 0, base + 16, 3)
@@ -385,8 +386,8 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     for b in range(BATCH):
-        put(b, 0, 0, b * 32 + 5)
-        put(b, 1, 0, b * 32 + 6)
+        put(b, 0, 0, RESIDENT + b * 32 + 5)
+        put(b, 1, 0, RESIDENT + b * 32 + 6)
     scenarios.append(("budget_zero", epoch, 0, topk, locations,
                       {b: success([]) for b in range(BATCH)}, None, None))
 
@@ -395,7 +396,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     topk, locations, put = make_fixture(np, history)
     expected_ids = {}
     for b in range(BATCH):
-        base = b * 32
+        base = RESIDENT + b * 32
         put(b, 0, 0, base + 10)
         put(b, 0, 1, base + 11)
         put(b, 1, 0, base + 12)
@@ -409,7 +410,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     topk, locations, put = make_fixture(np, history)
     expected_ids = {}
     for b in range(BATCH):
-        first = b * TOPK
+        first = RESIDENT
         for rank in range(TOPK):
             put(b, 0, rank, first + rank)
         expected_ids[b] = list(range(first, first + TOPK))
@@ -421,7 +422,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     topk, locations, put = make_fixture(np, history)
     expected = {}
     for b in range(BATCH):
-        base = b * 32
+        base = RESIDENT + b * 32
         put(b, 0, 0, base + 30)
         put(b, 1, 0, base + 31)
         if b == 4:
@@ -438,7 +439,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     expected = {}
     stage_mutation = (5, 2, epoch - 1, STATUS_COMPLETE)
     for b in range(BATCH):
-        put(b, 0, 0, b * 32 + 20)
+        put(b, 0, 0, RESIDENT + b * 32 + 20)
         expected[b] = failure(ERR_GLOBAL_STAGE_INCOMPLETE) if b == 5 else success([b * 32 + 20])
     scenarios.append(("stale_global_epoch", epoch, TOPK, topk, locations,
                       expected, stage_mutation, None))
@@ -449,7 +450,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     expected = {}
     query_mutation = (9, 3, epoch - 1)
     for b in range(BATCH):
-        put(b, 0, 0, b * 32 + 21)
+        put(b, 0, 0, RESIDENT + b * 32 + 21)
         expected[b] = failure(ERR_FINALIZE | ERR_FINALIZE_INCOMPLETE) if b == 9 else success([b * 32 + 21])
     scenarios.append(("stale_finalize_epoch", epoch, TOPK, topk, locations,
                       expected, None, query_mutation))
@@ -539,7 +540,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
         prefetch.expected_global_epoch = epoch
         prefetch.batch = BATCH
         prefetch.history = history
-        prefetch.resident = 16384
+        prefetch.resident = RESIDENT
         prefetch.token_bytes = 656
         prefetch.topk_row_stride = TOPK
         prefetch.topk_k = TOPK
