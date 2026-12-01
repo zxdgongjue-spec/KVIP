@@ -440,7 +440,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     stage_mutation = (5, 2, epoch - 1, STATUS_COMPLETE)
     for b in range(BATCH):
         put(b, 0, 0, RESIDENT + b * 32 + 20)
-        expected[b] = failure(ERR_GLOBAL_STAGE_INCOMPLETE) if b == 5 else success([b * 32 + 20])
+        expected[b] = failure(ERR_GLOBAL_STAGE_INCOMPLETE) if b == 5 else success([RESIDENT + b * 32 + 20])
     scenarios.append(("stale_global_epoch", epoch, TOPK, topk, locations,
                       expected, stage_mutation, None))
 
@@ -451,7 +451,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     query_mutation = (9, 3, epoch - 1)
     for b in range(BATCH):
         put(b, 0, 0, RESIDENT + b * 32 + 21)
-        expected[b] = failure(ERR_FINALIZE | ERR_FINALIZE_INCOMPLETE) if b == 9 else success([b * 32 + 21])
+        expected[b] = failure(ERR_FINALIZE | ERR_FINALIZE_INCOMPLETE) if b == 9 else success([RESIDENT + b * 32 + 21])
     scenarios.append(("stale_finalize_epoch", epoch, TOPK, topk, locations,
                       expected, None, query_mutation))
 
@@ -495,7 +495,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
             stream.synchronize()
             topk_probe = dev_topk[0, 0, :4].cpu().tolist()
             locations_probe = dev_locations[0, 0, :4].cpu().tolist()
-            assert topk_probe == [7, 8, 9, -1], (
+            assert topk_probe == [RESIDENT + 7, RESIDENT + 8, RESIDENT + 9, -1], (
                 "device TopK fixture mismatch", topk_probe
             )
             assert locations_probe == [-1, -1, -1, -1], (
