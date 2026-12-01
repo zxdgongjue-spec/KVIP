@@ -12,7 +12,7 @@ Usage:
   CONFIRM_NEXTGEN_NPU_IDLE=1 $0 device RUNTIME_MANIFEST BUILD_EVIDENCE UNIFIED_LIBRARY PHYSICAL_NPU CASE
 
 RUNTIME_MANIFEST must define VENV, VPY and (device mode) CANN.
-BUILD_EVIDENCE must contain test_commit.txt and binary-sha256.txt.
+BUILD_EVIDENCE must contain test_commit.txt and either binary-sha256.txt or evidence-sha256.txt.
 CASE: smoke | smoke_q2 | v05 | v07 | v08 | v09 | v10
 EOF
     exit 2
@@ -113,7 +113,16 @@ UNIFIED_LIBRARY=$(realpath "$4")
 PHYSICAL="$5"
 CASE="$6"
 : "$CANN"
-[[ -d "$BUILD" && -s "$BUILD/test_commit.txt" && -s "$BUILD/binary-sha256.txt" ]]
+[[ -d "$BUILD" && -s "$BUILD/test_commit.txt" ]]
+if [[ -s "$BUILD/binary-sha256.txt" ]]; then
+    BUILD_HASH_MANIFEST="$BUILD/binary-sha256.txt"
+elif [[ -s "$BUILD/evidence-sha256.txt" ]]; then
+    # The canonical C2.1 unified-build runner emits evidence-sha256.txt.
+    BUILD_HASH_MANIFEST="$BUILD/evidence-sha256.txt"
+else
+    echo "MISSING_BUILD_HASH_MANIFEST: expected binary-sha256.txt or evidence-sha256.txt" >&2
+    exit 2
+fi
 [[ -s "$UNIFIED_LIBRARY" ]]
 [[ -f "$CANN/set_env.sh" ]]
 [[ "$PHYSICAL" == 0 || "$PHYSICAL" == 6 || "$PHYSICAL" == 7 ]]
@@ -134,7 +143,7 @@ git -C "$REPO" cat-file -e "$BUILD_COMMIT^{commit}"
 git -C "$REPO" diff --quiet "$BUILD_COMMIT" "$COMMIT" -- \
     csrc/operators/lightning_indexer_with_fetch
 EXPECTED_SO_SHA=$(awk -v path="$UNIFIED_LIBRARY" '$2==path {print $1}' \
-    "$BUILD/binary-sha256.txt")
+    "$BUILD_HASH_MANIFEST")
 [[ "$EXPECTED_SO_SHA" =~ ^[0-9a-f]{64}$ ]] || {
     echo "UNIFIED_LIBRARY_NOT_IN_BUILD_EVIDENCE=$UNIFIED_LIBRARY" >&2
     exit 2
@@ -160,7 +169,7 @@ printf '%s\n' "$BUILD_COMMIT" > "$OUT/library-build-commit.txt"
 printf '%s\n' "$UNIFIED_LIBRARY" > "$OUT/unified-library-path.txt"
 printf '%s\n' "$ACTUAL_SO_SHA" > "$OUT/unified-library-sha256.txt"
 cp "$BUILD/test_commit.txt" "$OUT/library-test-commit.txt"
-cp "$BUILD/binary-sha256.txt" "$OUT/library-binary-sha256.txt"
+cp "$BUILD_HASH_MANIFEST" "$OUT/library-hash-manifest.txt"
 echo "LIBRARY_BUILD_COMMIT=$BUILD_COMMIT"
 echo "LIBRARY_SHA256=$ACTUAL_SO_SHA"
 
