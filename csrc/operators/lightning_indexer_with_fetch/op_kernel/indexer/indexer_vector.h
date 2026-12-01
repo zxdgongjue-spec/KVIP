@@ -62,20 +62,14 @@ public:
     }
 #if KVIP_WINDOW_Q1
     GM_ADDR windowQ1_ = nullptr;
-    bool windowQ2_ = false;
-
     __aicore__ inline void HelpWindowQ1(uint32_t row, uint32_t query, uint32_t half) {
         fixed_window_q1::Wait(windowQ1_, row, 0);
-        const uint32_t end = query + (windowQ2_ ? 2 : 1);
-        for (uint32_t q = query; q < end; ++q) {
-            RunWindowQ1(row, q, half, runtimeShape_.rounds - 1);
-            PublishWindowQuery(row, q);
-        }
+        RunWindowQ1(row, query, half, runtimeShape_.rounds - 1);
+        PublishWindowQuery(row, query);
     }
 
     __aicore__ inline void HelpLastWindowQ1(uint32_t half) {
         if (!windowQ1_) return;
-#if KVIP_FIXED_SCORE_SHARDS
         // Fixed score part 0 already owns every Service epoch. Part 1 has
         // no Service work and has published its final score before this hook.
         const uint32_t firstHelper = runtimeShape_.liCores * 2;
@@ -87,20 +81,6 @@ public:
             PipeBarrier<PIPE_ALL>();
             HelpWindowQ1(row, query, half);
         }
-#else
-        // Each earlier Service owner finishes all Score and its own epoch
-        // before helping the last owner on the same lane.
-        const uint32_t rank = rotating::ServiceRank(runtimeShape_.batch, runtimeShape_.splitQ, blockId_ / 2);
-        const uint32_t query = rank / runtimeShape_.serviceAics + 1;
-        // Q2 reuses the retired lane originally assigned Query 2 for both
-        // upper queries. The last Service owner handles both lower queries.
-        if (query >= fixed_window_q1::kQueryCount || (windowQ2_ && query != 2)) return;
-        const uint32_t lane = (rank % runtimeShape_.serviceAics) * 2 + blockId_ % 2;
-        PipeBarrier<PIPE_ALL>();
-        for (uint32_t row = lane; row < runtimeShape_.batch; row += runtimeShape_.serviceLanes) {
-            HelpWindowQ1(row, query, half);
-        }
-#endif
     }
 #endif
 #if KVIP_FIXED_SCORE_SHARDS

@@ -76,7 +76,7 @@ lidu_dir=${KVIP_LIDU_ROOT:-csrc/operators/lidu}
 export PYTHONPATH="$lidu_dir/torch_extension${PYTHONPATH:+:$PYTHONPATH}"
 export ASCEND_CUSTOM_OPP_PATH="$lidu_dir/_custom_opp/vendors/customize${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
 
-KVIP_LIFETCH_WINDOW_Q=1 python tests/operators/lifetch/test_lifetch.py bench \
+python tests/operators/lifetch/test_lifetch.py bench \
   --transport urma --device "${KVIP_A5_DEVICE:-0}" \
   --kvaf-root "${KVIP_KVAF_ROOT:-third_party/KVAF}" --kvaf-server "$KVAF_SERVER" \
   --batches 1,2,4,8,16,20,24,28,32 --queries 4 \
@@ -86,8 +86,7 @@ KVIP_LIFETCH_WINDOW_Q=1 python tests/operators/lifetch/test_lifetch.py bench \
 ```
 
 `KVIP_A5_DEVICE` 为容器内可见的设备编号，`KVAF_SERVER` 为已运行服务的地址。
-`KVIP_LIFETCH_WINDOW_Q=1` 选择支持形状的 BS1／2／4／8 默认 Q1＋Cold 路径。
-改为 `=0` 可测同版原生窗口。BS16 和宽批在两种开关设置下均使用原生窗口。
+符合固定形状条件的 BS1／2／4／8 自动使用末窗并行排名和冷区打分重分配。
 
 ## diagnose：算法与时间拆解
 

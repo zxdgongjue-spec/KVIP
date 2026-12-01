@@ -155,27 +155,6 @@ def test_actual_operator_cmake_resolves_relocated_sources(tmp_path):
                 assert any((folder / include).is_file() for folder in [cpp.parent, *includes]), (cpp, include)
 
 
-def test_ubmem_does_not_export_urma_window_q_entries(tmp_path):
-    import shutil
-    import subprocess
-
-    import pytest
-
-    compiler = shutil.which("c++")
-    if not compiler:
-        pytest.skip("C++ preprocessor required for the LI entry-point check")
-    (tmp_path / "kernel_operator.h").touch()
-    indexer = ROOT / "csrc/operators/lightning_indexer_with_fetch/op_kernel/indexer.cpp"
-    commands = [compiler, "-E", "-P", f"-I{tmp_path}", "-DKVIP_STREAMING_LI=1", str(indexer)]
-    urma = subprocess.check_output([*commands, "-DV9_UBMEM=0"], text=True)
-    ubmem = subprocess.check_output([*commands, "-DV9_UBMEM=1"], text=True)
-    for name in ("v9_li_window_q1_threshold", "v9_li_window_q1_cold", "v9_li_window_q2_cold"):
-        assert name in urma and name not in ubmem
-    for suffix in ("", "_1", "_2", "_3"):
-        name = f"v9_li_kernel{suffix}("
-        assert name in urma and name in ubmem
-
-
 def test_ubmem_previous_import_paths_resolve_to_merged_modules():
     from kvip.adapters.ubmem import UbmemLease as old_lease
     from kvip.adapters.kvaf import UbmemLease
