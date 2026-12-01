@@ -83,6 +83,8 @@ echo "===== 3. A5 CANDIDATE KERNEL RUNTIME TEST ====="
 
 grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 cross_query_dedup" \
     "$OUT/runtime.log"
+grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 cross_request_isolation" \
+    "$OUT/runtime.log"
 grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 capacity_2048" \
     "$OUT/runtime.log"
 grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 stale_global_epoch" \
