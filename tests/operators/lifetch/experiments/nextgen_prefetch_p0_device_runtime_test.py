@@ -570,7 +570,7 @@ def main():
     lib = ct.CDLL(str(args.library.resolve()))
     api = bind_library(lib)
     assert ct.sizeof(RotatingContext) == 352
-    assert ct.sizeof(StreamingArgs) == 192
+    assert ct.sizeof(StreamingArgs) == 256
     assert ct.sizeof(NextgenPrefetchArgs) == 128
     assert ct.sizeof(PrefetchWorkspaceHeader) == 128
 
