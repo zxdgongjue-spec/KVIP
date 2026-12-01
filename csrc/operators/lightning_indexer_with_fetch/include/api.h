@@ -2,7 +2,7 @@
 #include <cstdint>
 #include "runtime_shape.h"
 
-// Stable host ABI; implementations live in launch.cpp.
+// Legacy streaming ABI lives in launch.cpp; opt-in NextGen Host helpers live in nextgen_launch.cpp.
 extern "C" {
 uint32_t kvip_lifetch_streaming_forward(void* bindings, void* update, void* workspace, void* stream, const rotating::RuntimeShape* shape, uint32_t workers);
 
