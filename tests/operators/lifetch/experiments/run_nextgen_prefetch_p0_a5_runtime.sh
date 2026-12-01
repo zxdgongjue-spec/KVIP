@@ -68,6 +68,10 @@ echo "===== 2. PYTHON SYNTAX CHECK ====="
 PYTHONPYCACHEPREFIX="$OUT/pycache" "$PYTHON" -m py_compile \
     "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py"
 
+if command -v npu-smi >/dev/null 2>&1; then
+    npu-smi info > "$OUT/npu-smi.before.txt" 2>&1 || true
+fi
+
 echo "===== 3. A5 CANDIDATE KERNEL RUNTIME TEST ====="
 "$PYTHON" -u \
     "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py" \
@@ -86,6 +90,10 @@ grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 524288 invalid_after_budget" \
 grep -Fq "NEXTGEN_PREFETCH_P0_CANDIDATE_A5_RUNTIME_PASS" \
     "$OUT/runtime.log"
 
+if command -v npu-smi >/dev/null 2>&1; then
+    npu-smi info > "$OUT/npu-smi.after.txt" 2>&1 || true
+fi
+
 sha256sum \
     "$SCRIPT_DIR/run_nextgen_prefetch_p0_a5_runtime.sh" \
     "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py" \
@@ -97,6 +105,7 @@ sha256sum \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp" \
     "$LIB" "$OUT/build.runner.log" "$OUT/runtime.log" "$OUT/runtime.json" \
     "$OUT/exported-symbols.txt" \
+    "$OUT/npu-smi.before.txt" "$OUT/npu-smi.after.txt" \
     > "$OUT/evidence-sha256.txt"
 sha256sum -c "$OUT/evidence-sha256.txt"
 
