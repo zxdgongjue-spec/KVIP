@@ -95,6 +95,8 @@ New low-level diagnostic entry:
 
 It launches only the 16-block Candidate AIV kernel. It is intentionally lower-level than \`kvip_nextgen_finalize_and_build_prefetch_candidates\`, so the Candidate kernel can be tested independently with synthetic upstream status and Finalize records. It performs pointer/alignment checks but does not validate upstream Score/Local completion on behalf of the caller.
 
+The runtime fixture mirrors `pipeline_ab::Args` as a 256-byte `alignas(128)` object (192 bytes of fields plus tail padding); the Candidate kernel reads its `context`, `history`, `resident`, and `queryErrors` fields. The host/device buffer is allocated at 128-byte alignment.
+
 New files:
 
 - \`nextgen_prefetch_p0_device_runtime_test.py\`: constructs the exact C ABI images, allocates A5 device buffers, stages descriptor/header and synthetic inputs on one stream, launches Candidate, synchronizes, and checks every request state and candidate row.
