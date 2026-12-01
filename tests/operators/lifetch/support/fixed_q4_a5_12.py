@@ -150,7 +150,12 @@ def wait_for_service(process, log, port):
 
 
 def run_arm(args, directory, batch, arm, source_options, group, node, cpus, *,
-            oracle=None, adapter=None, window_q1=False, large_window_queries_per_worker=None):
+            oracle=None, adapter=None, window_q1=False, window_q2=False, native_window=False,
+            large_window_queries_per_worker=None, support=None, env=None):
+    support = SUPPORT if support is None else support
+    modes = (window_q1, window_q2, native_window, large_window_queries_per_worker is not None)
+    if sum(modes) > 1 or (any(modes) and arm != "fused"):
+        raise ValueError("A fused arm accepts at most one explicit window mode")
     directory.mkdir(parents=True)
     port = free_tcp_port()
     cpu_log = directory / "cpu.log"
@@ -162,7 +167,7 @@ def run_arm(args, directory, batch, arm, source_options, group, node, cpus, *,
     if adapter:
         command += ["--ub-device", adapter]
     worker = [
-        sys.executable, "-B", str(SUPPORT / "large_batch_pair.py"),
+        sys.executable, "-B", str(support / "large_batch_pair.py"),
         *source_options, "--group", str(group), "--round", "1",
         "--batch", str(batch), "--cohort", str(COHORT),
         "--arm", arm, "--device", str(args.device), "--physical-npu", str(args.physical_npu),
@@ -174,11 +179,13 @@ def run_arm(args, directory, batch, arm, source_options, group, node, cpus, *,
     if args.keep_trace:
         worker.append("--keep-trace")
     worker.append("--q1-study")
-    if ((args.window_q1_pair or args.large_window_q1_pair or args.large_window_q_policy)
-            and arm == "fused" and not window_q1 and large_window_queries_per_worker is None):
+    legacy_comparison = args.window_q1_pair or args.large_window_q1_pair or args.large_window_q_policy
+    if native_window or (legacy_comparison and arm == "fused" and not any(modes)):
         worker.append("--native-window")
     if window_q1:
         worker.append("--window-q1")
+    if window_q2:
+        worker.append("--window-q2")
     if large_window_queries_per_worker is not None:
         worker += ["--large-window-queries-per-worker", str(large_window_queries_per_worker)]
 
@@ -188,10 +195,10 @@ def run_arm(args, directory, batch, arm, source_options, group, node, cpus, *,
         switch = f" window_route={directory.name}"
     print(f"CASE_BEGIN {label} BS{batch} cohort={COHORT} arm={arm}{switch} output={directory}", flush=True)
     with ExitStack() as stack:
-        def launch(command, log):
+        def launch(command, log, *, env=None):
             output = stack.enter_context(log.open("w"))
             process = subprocess.Popen(command, cwd=directory, stdin=subprocess.DEVNULL,
-                                       stdout=output, stderr=subprocess.STDOUT)
+                                       stdout=output, stderr=subprocess.STDOUT, env=env)
             stack.callback(stop, process)
             return process
 
@@ -199,13 +206,13 @@ def run_arm(args, directory, batch, arm, source_options, group, node, cpus, *,
         wait_for_service(cpu, cpu_log, port)
         monitor_log = directory / "placement.log"
         monitor = launch(
-            [sys.executable, "-B", str(SUPPORT / "peer_thp.py"), "--unified-sdk",
+            [sys.executable, "-B", str(support / "peer_thp.py"), "--unified-sdk",
              "--pid", str(cpu.pid), "--log", str(cpu_log), "--output", str(thp),
              "--timeout", str(args.timeout_seconds)],
             monitor_log,
         )
         worker_log = directory / "worker.log"
-        job = launch(worker, worker_log)
+        job = launch(worker, worker_log, env=env)
         if job.wait(timeout=args.timeout_seconds):
             raise RuntimeError(f"{label} BS{batch} {arm} worker failed; see {worker_log}")
         if monitor.wait(timeout=10):

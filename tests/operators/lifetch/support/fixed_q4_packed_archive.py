@@ -41,6 +41,9 @@ def same_production(repo, archived, current):
 
 
 def verify_q1_production(repo, current):
+    # The pinned native baseline precedes the Q1 branch. It shares the packed protocol.
+    if current == NATIVE:
+        return
     subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", Q1_BASE, current], check=True)
     subprocess.run(
         ["git", "-C", str(repo), "diff", "--quiet", Q1_BASE, current, "--",

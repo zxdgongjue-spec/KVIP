@@ -4020,7 +4020,8 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
         logical_addresses = (page_addresses[:, :, None] + np.arange(128, dtype=np.uint64) * np.uint64(width)).reshape(g['batch'], -1)
         if fused:
             if config.transport == 'urma':
-                (library,) = build_libraries(cache_dir=build / 'lifetch', cann=cann, headers=headers, soc=soc)
+                cache_dir = Path(os.environ.get("KVIP_A5_CROSS_BUILD_CACHE", build / "lifetch"))
+                (library,) = build_libraries(cache_dir=cache_dir, cann=cann, headers=headers, soc=soc)
             else:
                 shape = UbmemGeometry(g['batch'], g['history'], g['resident'], g['heads'], width,
                                       aics, config.intermediate_fetches, soc)
@@ -4329,12 +4330,16 @@ class StreamingForward(LIFetchForward):
     def __init__(self, rotating, update, torch, prefetch_limit, *, fused_final=True, q_workers=2):
         if torch is not rotating.torch or prefetch_limit != rotating.prefetch_limit or not fused_final:
             raise ValueError("Diagnostics must use the exact public LIFetch binding and budget")
+        options = {}
         width = os.environ.get("KVIP_LARGE_WINDOW_QUERIES_PER_WORKER")
-        explicit_q1 = os.environ.get("KVIP_BENCH_EXPLICIT_Q1") == "1"
-        super().__init__(rotating, update, q_workers=q_workers,
-                         window_q=True if explicit_q1 else None,
-                         large_window_queries_per_worker=int(width) if width is not None else None,
-                         score_reassign=False if explicit_q1 else None)
+        if width is not None:
+            options["large_window_queries_per_worker"] = int(width)
+        small_width = os.environ.get("KVIP_SMALL_WINDOW_QUERIES_PER_WORKER")
+        if small_width is not None:
+            options["small_window_queries_per_worker"] = int(small_width)
+        if os.environ.get("KVIP_BENCH_EXPLICIT_Q1") == "1":
+            options.update(window_q=True, score_reassign=False)
+        super().__init__(rotating, update, q_workers=q_workers, **options)
 
     def calibrate_counter_mhz(self):
         """Approximate cycle frequency against a long independent graph event."""
