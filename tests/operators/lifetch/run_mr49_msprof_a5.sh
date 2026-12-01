@@ -1,25 +1,30 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Run inside the A5 container with CANN and the existing KVAF service.
+# Run inside the A5 container with CANN and an existing or temporary KVAF service.
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd -P)
 support="$repo/tests/operators/lifetch/support"
 batches=(20 32)
 dry_run=false
-if [[ "${1:-}" == --batch && $# -ge 2 && ( "$2" == 20 || "$2" == 32 ) ]]; then
-  batches=("$2")
-  shift 2
-fi
-case "${1:-}" in
-  --dry-run) dry_run=true; shift ;;
-  '') ;;
-  *) echo "Usage: $0 [--batch 20|32] [--dry-run]" >&2; exit 2 ;;
-esac
-if (( $# )); then
-  echo "Usage: $0 [--batch 20|32] [--dry-run]" >&2
-  exit 2
-fi
+local_kvaf=false
+usage() {
+  echo "Usage: $0 [--batch 20|32] [--local-kvaf] [--dry-run]" >&2
+}
+while (( $# )); do
+  case "$1" in
+    --batch)
+      case "${2:-}" in
+        20|32) batches=("$2"); shift ;;
+        *) usage; exit 2 ;;
+      esac
+      ;;
+    --local-kvaf) local_kvaf=true ;;
+    --dry-run) dry_run=true ;;
+    *) usage; exit 2 ;;
+  esac
+  shift
+done
 
 if "$dry_run"; then
   for batch in "${batches[@]}"; do
@@ -29,7 +34,6 @@ if "$dry_run"; then
   exit 0
 fi
 
-: "${KVAF_SERVER:?Set KVAF_SERVER to the running URMA service address}"
 python=${KVIP_PYTHON:-python3}
 device=${KVIP_A5_DEVICE:-0}
 kvaf=$(cd -- "${KVIP_KVAF_ROOT:-$repo/third_party/KVAF}" && pwd -P)
@@ -40,6 +44,29 @@ test -f "$kvaf/build-npu/python/kvaf/__init__.py"
 test -f "$lidu/_custom_opp/vendors/customize/op_api/lib/libcust_opapi.so"
 export PYTHONPATH="$repo/python:$support:$kvaf/build-npu/python:$lidu/torch_extension${PYTHONPATH:+:$PYTHONPATH}"
 export ASCEND_CUSTOM_OPP_PATH="$lidu/_custom_opp/vendors/customize${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+
+if "$local_kvaf"; then
+  cpu_service="$kvaf/build-cpu/runtime/kvaf_cpu_service"
+  if [[ ! -x "$cpu_service" ]]; then
+    printf 'Missing KVAF CPU service executable %s\n' "$cpu_service" >&2
+    exit 2
+  fi
+else
+  : "${KVAF_SERVER:?Set KVAF_SERVER to the running URMA service address or pass --local-kvaf}"
+  "$python" -B - "$KVAF_SERVER" <<'PYTHON'
+import socket
+import sys
+
+address = sys.argv[1]
+host, _, port = address.rpartition(':')
+try:
+    with socket.create_connection((host.strip('[]'), int(port)), timeout=3):
+        pass
+except (OSError, ValueError) as error:
+    raise SystemExit(f'Cannot connect to KVAF at {address} ({error}). '
+                     'Set KVAF_SERVER to an active service or use --local-kvaf.')
+PYTHON
+fi
 
 msprof=$(command -v msprof)
 help=$("$msprof" --help 2>&1 || true)
@@ -62,10 +89,48 @@ out=$(mktemp -d "$(cd "$results" && pwd -P)/mr49-msprof-device${device}.XXXXXX")
 git rev-parse HEAD >"$out/revision.txt"
 printf 'TRACE_ROOT=%s\n' "$out"
 
-for batch in "${batches[@]}"; do
+for batch in "${batches[@]}"; do (
   case_dir="$out/bs$batch"
   mkdir "$case_dir"
-  "$python" -B - "$case_dir" "$batch" "$device" "$kvaf" "$KVAF_SERVER" <<'PY'
+  server=${KVAF_SERVER:-}
+  if "$local_kvaf"; then
+    port=$("$python" -B - <<'PYTHON'
+import socket
+
+with socket.socket() as listener:
+    listener.bind(('127.0.0.1', 0))
+    print(listener.getsockname()[1])
+PYTHON
+)
+    server="127.0.0.1:$port"
+    command=("$cpu_service" --listen 127.0.0.1 --port "$port" --memory-page-mode thp)
+    if [[ -n "${KVIP_KVAF_UB_DEVICE:-}" ]]; then
+      command+=(--ub-device "$KVIP_KVAF_UB_DEVICE")
+    fi
+    if [[ -n "${KVIP_KVAF_CPU_LIST:-}" ]]; then
+      command=(taskset -c "$KVIP_KVAF_CPU_LIST" "${command[@]}")
+    fi
+    "${command[@]}" </dev/null >"$case_dir/kvaf_cpu.log" 2>&1 &
+    service_pid=$!
+    trap 'kill "$service_pid" 2>/dev/null || true; wait "$service_pid" 2>/dev/null || true' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    ready=false
+    for _ in {1..20}; do
+      kill -0 "$service_pid" 2>/dev/null || break
+      if grep -Fq "LISTEN address=127.0.0.1 port=$port" "$case_dir/kvaf_cpu.log"; then
+        ready=true
+        break
+      fi
+      sleep 1
+    done
+    if ! "$ready"; then
+      printf 'KVAF CPU service did not become ready at %s. See %s\n' "$server" "$case_dir/kvaf_cpu.log" >&2
+      tail -20 "$case_dir/kvaf_cpu.log" >&2
+      exit 1
+    fi
+  fi
+  "$python" -B - "$case_dir" "$batch" "$device" "$kvaf" "$server" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -84,11 +149,14 @@ config = configuration([
 job = vars(config) | dict(external_msprof=True)
 (Path(directory) / 'config.json').write_text(json.dumps(job, default=str, indent=2) + '\n')
 PY
-  printf 'PROFILE BS%s serial and fused\n' "$batch"
-  timeout "$deadline" "$msprof" --output="$case_dir/msprof" \
+  printf 'PROFILE BS%s serial and fused | KVAF %s\n' "$batch" "$server"
+  if ! timeout "$deadline" "$msprof" --output="$case_dir/msprof" \
     --task-time=l1 --ai-core=on --aic-mode=task-based --aic-metrics=PipeUtilization \
     --task-block=on "$mstx" "$python" -B -u "$support/execution.py" "$case_dir/config.json" \
-    2>&1 | tee "$case_dir/worker.log"
+    2>&1 | tee "$case_dir/worker.log"; then
+    printf 'BS%s profiling command failed. See %s\n' "$batch" "$case_dir/worker.log" >&2
+    exit 1
+  fi
 
   "$python" -B - "$case_dir" "$batch" <<'PY' | tee "$case_dir/timelines.txt"
 import json
@@ -98,7 +166,12 @@ import sys
 
 directory, batch = Path(sys.argv[1]), sys.argv[2]
 case = directory / 'miss10' / f'case-b{batch}'
-if json.loads((case / 'report.json').read_text())['correctness'] != 'PASS':
+receipt = directory / 'worker-result.json'
+report = case / 'report.json'
+if (not receipt.is_file() or json.loads(receipt.read_text())['exit_code'] != 0
+        or not report.is_file()):
+    raise SystemExit(f'BS{batch} replay worker did not complete. See {directory / "worker.log"}.')
+if json.loads(report.read_text())['correctness'] != 'PASS':
     raise SystemExit(f'KV/Index validation failed: {case}')
 markers = {f'LIFETCH_BS{batch}_{route}_REPLAY' for route in ('SERIAL', 'FUSED')}
 kernel_groups = [
@@ -124,5 +197,5 @@ if missing:
 for path in timelines:
     print(path)
 PY
-done
+); done
 printf 'TRACE_COMPLETE=%s\n' "$out"

@@ -121,6 +121,9 @@ bash tests/operators/lifetch/run_mr49_msprof_a5.sh
 ```
 
 可用 `--batch 20` 或 `--batch 32` 单独采集。宽批融合臂走 MR49 原生路径。
+如容器中没有 KVAF 服务，追加 `--local-kvaf`。脚本使用所选 KVAF 构建的
+`build-cpu/runtime/kvaf_cpu_service`，每档在本容器的临时端口启动服务，结束时退出，日志保存在该档的 `kvaf_cpu.log`。
+需要复用已验证的 CPU／URMA 位置时，可设置 `KVIP_KVAF_CPU_LIST` 和 `KVIP_KVAF_UB_DEVICE`。
 打开对应 BS 目录中 `timelines.txt` 列出的 `msprof_*.json`，搜索 `LIFETCH_BS*_SERIAL_REPLAY`
 和 `LIFETCH_BS*_FUSED_REPLAY`。原始轨迹保留 DDR Put 等准备阶段，业务回放由这两个 MSTX 区间标识。
 采集包含 task-block 与 PipeUtilization 数据。正确性回执在 `miss10/case-b*/report.json`。
