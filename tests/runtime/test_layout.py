@@ -759,11 +759,11 @@ int main() {
         assert(!rotating::PrepareShape(&shape));
         assert(shape.rounds == expectedWindowCounts[i]);
         for (unsigned w = 0; w < shape.rounds; ++w)
-            assert(rotating::ColdWindowEnd(shape, w) == shape.resident + expectedWindowPositions[i][w]);
+            assert(rotating::SequenceWindowEnd(shape.history, shape.resident, rotating::SequenceHalfWindow(shape), w) == shape.resident + expectedWindowPositions[i][w]);
     }
     const unsigned expectedRounds[] = {0, 0, 1, 2, 4};
     const unsigned expectedGroupsPerRow[] = {16, 16, 8, 4, 2};
-    const unsigned expectedTriggers[][4] = {{}, {}, {57344}, {32768,81920}, {0,38400,76800,114688}};
+    const unsigned expectedTriggers[][4] = {{}, {}, {0}, {0,114688}, {0,38400,76800,114688}};
     unsigned batchIndex = 0;
     for (unsigned batch : {1u,2u,4u,8u,16u}) {
         constexpr unsigned history = 131072;
@@ -777,23 +777,22 @@ int main() {
         const auto parts = groups ? groups / (2 * batch) : 1;
         assert(2 * parts == expectedGroupsPerRow[batchIndex]);
         unsigned visits[history / 128]{};
-        const auto schedule = rotating::ColdWindows(s, 2 * parts);
+        const auto half = rotating::SequenceHalfWindow(s) / 128;
         const auto segments = rotating::SequenceSegments(s);
-        assert(segments == (batch == 16 ? s.rounds - 1 : s.rounds + 1));
+        assert(segments == (s.rounds > 1 ? s.rounds - 1 : 1));
         for (unsigned epoch = 0; epoch < s.rounds; ++epoch)
-            assert(rotating::ColdWindowEnd(s, epoch) == s.resident + expectedTriggers[batchIndex][epoch]);
+            assert(rotating::SequenceWindowEnd(s.history, s.resident, half * 128, epoch) == s.resident + expectedTriggers[batchIndex][epoch]);
         ++batchIndex;
         for (unsigned side=0; side<2; ++side) for (unsigned p=0; p<parts; ++p) {
             QuantLightningIndexerKernel<int> op;
             op.matmulService.history=history/128;
             unsigned loop=0, scale=0;
             for (unsigned span=0; span<segments; ++span) {
-                const auto half = schedule.Half(span, s.rounds) / 128;
-                auto begin=(s.resident+schedule.Offset(span))/128+side*half;
+                auto begin=s.resident / 128 + (2 * span + side) * half;
                 auto slice=fixed_score::Split(begin,std::min(begin+half,history/128),p,parts);
                 for (auto tile = slice.begin; tile < slice.end; ++tile) {
                     ++visits[tile];
-                    const auto readSlice = schedule.SliceAt(tile * 128, s.resident);
+                    const auto readSlice = rotating::SequenceSliceAt(tile * 128, s.resident, half * 128);
                     assert(readSlice.shard == side && readSlice.end >= (tile + 1) * 128);
                 }
                 bool last=span+1==segments;
@@ -809,12 +808,12 @@ int main() {
             const unsigned next = std::min(history, cursor + 1024);
             unsigned covered = s.resident;
             for (unsigned tile = s.resident; tile < history; tile += 128) {
-                const auto side = schedule.SliceAt(tile, s.resident).shard;
+                const auto side = rotating::SequenceSliceAt(tile, s.resident, half * 128).shard;
                 if (tile < (side ? next : cursor) || (tile >= tailBegin && tile < tailEnd))
                     covered += 128;
             }
-            assert(covered == kvip_coverage::Covered(cursor, next, s.resident, history, schedule.firstHalf,
-                tailBegin, tailEnd, schedule.middleHalf, schedule.middleTokens, schedule.tailHalf));
+            assert(covered == kvip_coverage::Covered(cursor, next, s.resident, history, half * 128,
+                tailBegin, tailEnd));
         }
     }
 }

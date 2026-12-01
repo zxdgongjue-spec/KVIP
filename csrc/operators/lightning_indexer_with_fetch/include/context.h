@@ -88,20 +88,15 @@ __aicore__ inline RuntimeShape LoadRuntimeShape(const __gm__ Context* ctx) {
 V9_DEVICE inline uint32_t FinalQueue(uint32_t rt_batch,uint32_t rt_finalWorkers,uint32_t batch,uint32_t worker) {
     return worker==0 ? batch*2+1 : rt_batch*2+batch*(rt_finalWorkers-1)+worker-1;
 }
-V9_DEVICE inline uint32_t Trigger(uint32_t rt_history,uint32_t rt_resident,uint32_t rt_rounds,uint32_t epoch,uint32_t gap) {
+V9_DEVICE inline uint32_t Trigger(uint32_t rt_history,uint32_t rt_resident,uint32_t rt_rounds,uint32_t epoch) {
     // Zero rounds disables service; keep this helper valid without division by zero.
     if (rt_rounds == 0) return rt_resident / 128;
-    const uint32_t cold = rt_history - rt_resident;
-    const uint32_t gaps = rt_rounds - 1;
-    if (gap * gaps + 256 <= cold) {
-        const uint32_t first = (cold - gap * gaps) / 256 * 128;
-        return (rt_resident + first + epoch * gap) / 128;
-    }
-    return rt_resident / 128 + (cold / 128) * (epoch + 1) / (rt_rounds + 1);
+    return rt_resident / 128 +
+        ((rt_history - rt_resident) / 128) * epoch / (rt_rounds > 1 ? rt_rounds - 1 : 1);
 }
 V9_DEVICE inline bool IsTrigger(const RuntimeShape& s,uint32_t tileEnd) {
     for (uint32_t e = 0; e < s.rounds; ++e)
-        if (Trigger(s.history,s.resident,s.rounds,e,s.coldWindowTokens) == tileEnd) return true;
+        if (Trigger(s.history,s.resident,s.rounds,e) == tileEnd) return true;
     return false;
 }
 // Prefer one split-query AIC from each batch before borrowing its sibling.
@@ -118,7 +113,7 @@ V9_DEVICE inline uint32_t ServiceLane(uint32_t rt_batch,uint32_t rt_splitQ,uint3
 V9_DEVICE inline int32_t EpochAt(const RuntimeShape& s,uint32_t tileEnd,uint32_t core) {
     const uint32_t epoch = ServiceRank(s.batch,s.splitQ,core) / s.serviceAics;
     return epoch < s.rounds &&
-        Trigger(s.history,s.resident,s.rounds,epoch,s.coldWindowTokens) == tileEnd ? int32_t(epoch) : -1;
+        Trigger(s.history,s.resident,s.rounds,epoch) == tileEnd ? int32_t(epoch) : -1;
 }
 
 #include "../../common/lifetch/sequence_schedule.h"

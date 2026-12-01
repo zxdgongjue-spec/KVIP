@@ -59,21 +59,11 @@ bool mappedExport_=false;uint32_t mappedValid_=0;
 // QLIVector member: called after ID recovery while the complete Q is in UB.
 bool exportWindowCold_=false;bool rankTrace_=false;
 uint32_t rankedEpoch_=0;bool windowCoveredEmpty_=false;
-__aicore__ inline uint32_t WindowCoverage(uint32_t end0, uint32_t end1, uint32_t valid,
-    uint32_t half, kvip_recent_index::Range recent) const {
-    const uint32_t resident = runtimeShape_.resident;
-    if (!half) return kvip_coverage::Covered(end0, end1, resident, valid, 0, recent.begin, recent.end);
-    const auto schedule = rotating::ColdWindows(runtimeShape_, rotating::ColdScoreGroups(runtimeShape_));
-    if (schedule.firstHalf == schedule.middleHalf && schedule.firstHalf == schedule.tailHalf)
-        return kvip_coverage::Covered(end0, end1, resident, valid, schedule.firstHalf, recent.begin, recent.end);
-    return kvip_coverage::Covered(end0, end1, resident, valid, schedule.firstHalf, recent.begin, recent.end,
-                                 schedule.middleHalf, schedule.middleTokens, schedule.tailHalf);
-}
 __aicore__ inline uint32_t WindowRank(__gm__ rotating::Context* ctx, uint32_t valid,
     uint32_t end0, uint32_t end1, uint32_t half, kvip_recent_index::Range recent, uint32_t& covered) const {
     const auto resident = runtimeShape_.resident;
     const auto initial = kvip_coverage::Covered(0, 0, resident, valid, 0, recent.begin, recent.end);
-    covered = WindowCoverage(end0, end1, valid, half, recent);
+    covered = kvip_coverage::Covered(end0, end1, resident, valid, half, recent.begin, recent.end);
     return kvip_coverage::Rank(covered, initial, valid, ctx->prefetchRankStart ? uint32_t(ctx->prefetchRankStart) : 1024);
 }
 __aicore__ inline void ExportWindowCold(uint32_t query) {
@@ -89,7 +79,8 @@ __aicore__ inline void ExportWindowCold(uint32_t query) {
     uint32_t coveredCount;
     uint32_t rank=WindowRank(ctx, valid, rankEnd0_, rankEnd1_, rankHalf_, recent, coveredCount);
     if(rankTrace_ && rankedEpoch_<32) {
-        uint32_t ready=WindowCoverage(uint32_t(rankReady_),uint32_t(rankReady_>>32),valid,rankHalf_,recent);
+        uint32_t ready=kvip_coverage::Covered(uint32_t(rankReady_), uint32_t(rankReady_ >> 32),
+            runtimeShape_.resident, valid, rankHalf_, recent.begin, recent.end);
         uint64_t record=uint64_t(ready)|(uint64_t(coveredCount)<<18)|(uint64_t(rank)<<36);
         if(runtimeShape_.history>=(1U<<18))
             record=(1ULL<<63)|uint64_t(ready)|(uint64_t(coveredCount)<<26)|(uint64_t(rank-1)<<52);
@@ -284,7 +275,6 @@ __aicore__ inline bool PreviousServiceReady(uint32_t epoch,uint32_t lane) {
 // Snapshot the next Q before submitting any DMA. The owner of this service
 // lane is the only writer of these incremental states until the window ends.
 __aicore__ inline void PreloadIncremental(uint32_t half) {
-    const auto schedule = rotating::ColdWindows(runtimeShape_, rotating::ColdScoreGroups(runtimeShape_));
     if(!incrementalPipeline_ || !incrementalHasNext_)return;
     uint32_t mi=incrementalNextIndex_*16;
     uint64_t source=incrementalMetadata_.GetValue(mi);
@@ -296,13 +286,13 @@ __aicore__ inline void PreloadIncremental(uint32_t half) {
     if(half && (prior[0]!=prior[1] || ends[0]!=ends[1])) {
     while(base<Max(ends[0],half?ends[1]:ends[0])) {
         if(!half)break;
-        auto slice=schedule.SliceAt(base, runtimeShape_.resident);
+        auto slice=rotating::SequenceSliceAt(base, runtimeShape_.resident, half);
         if(base<prior[slice.shard]){base=Min(slice.end,prior[slice.shard]);continue;}
         limit=Min(slice.end,ends[slice.shard]);
         if(base>=limit){base=slice.end;continue;}
         uint32_t next=limit;
         while(next<Max(ends[0],ends[1]) && next-base<kIncrementalInputTokens) {
-            auto following=schedule.SliceAt(next, runtimeShape_.resident);
+            auto following=rotating::SequenceSliceAt(next, runtimeShape_.resident, half);
             if(next<prior[following.shard] || next>=ends[following.shard])break;
             uint32_t stop=Min(following.end,ends[following.shard]);
             if(stop<=next)break;
@@ -335,7 +325,6 @@ __aicore__ inline void PreloadIncremental(uint32_t half) {
     incrementalInputPending_=true;
 }
 __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t end1,uint32_t half) {
-    const auto schedule = rotating::ColdWindows(runtimeShape_, rotating::ColdScoreGroups(runtimeShape_));
 #if KVIP_URMA_WINDOW_LI
     windowRank_=0; windowRankCut_=UINT32_MAX;
 #endif
@@ -406,7 +395,7 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
         uint32_t shard=0,limit=end0;
         bool contiguous=!half || (prior[0]==prior[1] && end0==end1);
         if (half && !contiguous) {
-            auto slice=schedule.SliceAt(base, runtimeShape_.resident);
+            auto slice=rotating::SequenceSliceAt(base, runtimeShape_.resident, half);
             shard=slice.shard;limit=Min(slice.end,ends[shard]);
             if (base<prior[shard]) {base=Min(slice.end,prior[shard]);continue;}
             if (base>=limit) {base=slice.end;continue;}
@@ -416,7 +405,7 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
         if(half && !contiguous) {
             uint32_t next=limit;
             while(next<Max(end0,end1) && next-base<rawCapacity) {
-                auto slice=schedule.SliceAt(next, runtimeShape_.resident);
+                auto slice=rotating::SequenceSliceAt(next, runtimeShape_.resident, half);
                 if(next<prior[slice.shard] || next>=ends[slice.shard])break;
                 uint32_t stop=Min(slice.end,ends[slice.shard]);
                 if(stop<=next)break;
@@ -530,7 +519,7 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
         uint32_t stop=base+n;
         if(contiguous && (!half || stop==end0)) {prior[0]=stop;prior[1]=stop;base=stop;}
         while(base<stop) {
-            auto slice=half?schedule.SliceAt(base, runtimeShape_.resident):rotating::SequenceSlice{0,stop};
+            auto slice=half?rotating::SequenceSliceAt(base, runtimeShape_.resident, half):rotating::SequenceSlice{0,stop};
             base=Min(slice.end,stop);prior[slice.shard]=base;
         }
     }
@@ -599,7 +588,7 @@ __aicore__ inline void RunWindowQ1(uint32_t row, uint32_t query, uint32_t half, 
     auto snapshot = fixed_window_q1::Frontier(windowQ1_, row);
     kvaf_device::CleanCacheLines(fixed_window_q1::Line(windowQ1_, row, 0), fixed_window_q1::kLineBytes);
     const uint64_t ready = snapshot->frontier[query];
-    const uint32_t cap = rotating::ColdWindowEnd(runtimeShape_, epoch);
+    const uint32_t cap = rotating::SequenceWindowEnd(runtimeShape_.history, runtimeShape_.resident, half, epoch);
     const uint32_t end0 = Min(uint32_t(ready), cap), end1 = Min(uint32_t(ready >> 32), cap);
     incrementalCalls_ = 0;
     incrementalScanned_ = 0;
@@ -723,8 +712,8 @@ __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
     } else
 #endif
     {
-    uint32_t cap=half?rotating::ColdWindowEnd(runtimeShape_, epoch):
-        rotating::Trigger(runtimeShape_.history,runtimeShape_.resident,runtimeShape_.rounds,epoch,runtimeShape_.coldWindowTokens)*128;
+    uint32_t cap=half?rotating::SequenceWindowEnd(runtimeShape_.history, runtimeShape_.resident, half, epoch):
+        rotating::Trigger(runtimeShape_.history,runtimeShape_.resident,runtimeShape_.rounds,epoch)*128;
     for(uint32_t b=lane;b<runtimeShape_.batch;b+=runtimeShape_.serviceLanes) for(uint32_t q=0;q<4;++q) {
         // Init clears covered; the posting path records every admission in
         // requests. The predecessor fence makes the row and bitmap visible.

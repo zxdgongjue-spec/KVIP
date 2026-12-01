@@ -51,7 +51,7 @@ __aicore__ inline void RunLi(GM_ADDR bindings
     auto args = reinterpret_cast<__gm__ terminal_runtime::Binding*>(terminal);
     auto ready = args && splitSequence ? reinterpret_cast<__gm__ uint32_t*>(args->reserved[3]) : nullptr;
     if (!ready && physical >= shape.liCores) return;
-    auto windowQ1 = ready && shape.rounds ? reinterpret_cast<GM_ADDR>(args->reserved[5]) : nullptr;
+    auto windowQ1 = ready && shape.rounds > 1 ? reinterpret_cast<GM_ADDR>(args->reserved[5]) : nullptr;
     if constexpr (Phase == SequenceLiPhase::Hot) {
         if ASCEND_IS_AIV {
             if (ready) {
