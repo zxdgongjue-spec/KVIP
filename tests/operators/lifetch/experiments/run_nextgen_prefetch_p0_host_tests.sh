@@ -36,6 +36,9 @@ sha256sum \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/pipeline_types.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_finalize.cpp" \
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/indexer/indexer_vector.h" \
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/staged_topk_classify.h" \
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/compact_misses.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/CMakeLists.txt" \
