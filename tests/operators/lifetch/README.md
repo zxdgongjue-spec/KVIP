@@ -175,9 +175,17 @@ bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-large-q-policy
 ```bash
 bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-main-quick --dry-run
 bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-main-quick
-# BS8 加测同版原生和普通 Q1
+# BS8 分别对比两个中间版本和完整优化
 bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-main-quick --batch 8 --isolate
 ```
+
+| 对照主仓 `main_native` | 候选路径的变更 |
+|---|---|
+| `candidate_native` | 使用 Fixed Q4 Score 分核，末窗仍逐 Q 更新 Top2048 |
+| `last_q1` | 沿用 Fixed Q4 Score 分核，末窗由四个 AIV 按 Q 并行更新 Top2048，再由 owner 汇合 |
+| `last_q1_cold` | 在 Q1 路径上启用 Cold 扩组或分片重排 |
+
+报告同时比较 `candidate_native → last_q1` 的末窗 Q1 增量，以及 `last_q1 → last_q1_cold` 的 Cold 分核增量。后一组在 Hot 阶段初始化 Cold 分组的就绪标记，这部分开销计入 Hot Score。
 
 `stages.csv` 和 `gains.md` 给出 Hot、Resident Threshold、Cold＋Service（含末窗 Top2048 与预取提交）、Terminal、图空档与 KV ready 的耗时对照。`summary.csv` 和 `rounds.csv` 保存正反序耗时和 Get 次数。追加 `--batch 16` 可测原生对照。宽批使用下方支持该形状的 `af52a02b` 基线。
 

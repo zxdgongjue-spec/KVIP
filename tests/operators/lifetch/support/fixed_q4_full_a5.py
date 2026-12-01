@@ -216,8 +216,12 @@ def main_comparisons(summary):
     selected = "last_q1_cold" if "last_q1_cold" in rows else "candidate_native"
     pairs = [("main_native", selected)]
     if "last_q1" in rows:
-        pairs.extend((("main_native", "candidate_native"), ("candidate_native", "last_q1"),
-                      ("last_q1", "last_q1_cold")))
+        pairs.extend((
+            ("main_native", "candidate_native"),
+            ("main_native", "last_q1"),
+            ("candidate_native", "last_q1"),
+            ("last_q1", "last_q1_cold"),
+        ))
     return [(rows[reference], rows[arm]) for reference, arm in pairs]
 
 
