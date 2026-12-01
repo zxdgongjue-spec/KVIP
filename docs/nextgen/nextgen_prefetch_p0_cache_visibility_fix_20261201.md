@@ -925,3 +925,59 @@ The vendor CANN installation is not modified. Strict failure handling remains ac
 | A5 device kernel runtime | NOT RUN |
 
 The next action is to fetch the fix commit, verify the clean worktree and `bash -n`, then rerun the C2.1 build in a child shell that preserves the user's interactive container shell. Do not mark the build PASS until the runner exits zero and the library, manifest, commit, SHA256, symbols and dependency checks all exist and pass.
+
+## 17. CANN source follow-up: errexit must be suppressed for the entire sourced file — 2026-12-01
+
+### 17.1 Evidence that the first fix was insufficient
+
+After commit `d9c0cedb58bd2eb972eeac5aca47b64f8817b684`, the A5 diagnostic was run with:
+- `set -Eeuo pipefail`;
+- `set +e` and `set +u` before `source`;
+- `pipefail` deliberately retained.
+
+The subshell returned `DIAGNOSTIC_RC=1`, but did not print `CANN_SOURCE_RC`, `ASCEND_HOME_PATH`, or the post-source marker. The rebuilt C2.1 runner likewise exited with code 1 after writing only `OUTPUT_DIR` and `test_commit.txt`. No source hash manifest or CMake directory was created.
+
+This proves the earlier temporary `set +e` sequence did not protect the source operation on this host. The evidence is consistent with the sourced vendor script re-enabling `errexit` internally (or otherwise terminating the source operation); the exact internal option mutation has not yet been confirmed from a full trace. Do not describe the earlier fix as validated.
+
+### 17.2 Corrected source invocation
+
+The C2.1 runner was updated again. It now executes the vendor script as the condition of an `if` statement:
+
+```bash
+set +u
+if source "$CANN/set_env.sh"; then
+  CANN_SOURCE_RC=0
+else
+  CANN_SOURCE_RC=$?
+fi
+set -Eeuo pipefail
+```
+
+Bash suppresses `errexit` throughout a command/function executed in an `if` test context, including a sourced script, even if that script attempts to enable `errexit` internally. The runner then explicitly restores `-E -e -u -o pipefail` after the source returns. `pipefail` remains enabled during sourcing; `nounset` is disabled to tolerate vendor-script optional variables.
+
+The source output is captured in `$OUT/cann-set-env.log`. The runner checks the source return code and verifies that `ASCEND_HOME_PATH` exists before proceeding. All subsequent build commands execute under strict mode.
+
+A local Bash semantic test confirmed that a sourced script containing `set -e`, a failing command, and a later export completes when sourced in an `if` condition; the caller regains strict mode afterward. This validates the shell-control-flow technique, not yet the actual A5 CANN script.
+
+### 17.3 Submission
+
+- Branch: `experiment/nextgen-v4-prefetch-p0c-c1-global-integration`
+- Corrective runner commit: `eb4ce1a773eefa6a01618f9ba03549ddd39e6c71`
+- File: `tests/operators/lifetch/experiments/run_nextgen_v4_c2_unified_build.sh`
+
+### 17.4 Remaining validation
+
+| Check | Status |
+|---|---|
+| First temporary-`set +e` fix shown insufficient on A5 | PASS (failure reproduced) |
+| Conditional-source Bash semantics | PASS (isolated shell test) |
+| Corrected runner committed | PASS |
+| Corrected runner fetched and clean-worktree gate | NOT RUN |
+| Corrected runner `bash -n` on A5 | NOT RUN |
+| Actual CANN 9.2.1 source returns and prints PASS marker | NOT RUN |
+| Source log captured | NOT RUN |
+| Source manifest / CMake configure / CCE build | NOT RUN |
+| Unified library / symbol / dependency evidence | NOT RUN |
+| A5 kernel runtime | NOT RUN |
+
+Next gate: fetch commit `eb4ce1a773eefa6a01618f9ba03549ddd39e6c71`, verify `bash -n`, then rerun the build. If the CANN source gate still fails, inspect the captured `cann-set-env.log` and the vendor script's option/exit statements before making any further changes. Do not proceed to device execution until the complete C2.1 build evidence passes.
