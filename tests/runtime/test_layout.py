@@ -746,6 +746,19 @@ int main() {
     assert(!recent.matmulService.occupied && !recent.matmulService.releases);
     recent.ScanSequenceHalf(20, 21, 0, loop, scale, true);
     assert(!recent.matmulService.occupied && recent.matmulService.loads == 1 && recent.matmulService.releases == 1);
+    const unsigned requestedGaps[] = {12, 14, 16};
+    const unsigned expectedWindowCounts[] = {4, 4, 3};
+    const unsigned expectedWindowPositions[][4] = {{10,22,34,46}, {7,21,35,49}, {12,28,44}};
+    for (unsigned i = 0; i < 3; ++i) {
+        rotating::RuntimeShape shape{};
+        shape.batch=16; shape.history=131072; shape.resident=16384;
+        shape.indexHeads=32; shape.aicCount=32; shape.splitQ=1; shape.tokenBytes=656;
+        shape.rounds=rotating::kAutoWindows; shape.coldWindowTokens=requestedGaps[i]*1024;
+        assert(!rotating::PrepareShape(&shape));
+        assert(shape.rounds == expectedWindowCounts[i]);
+        for (unsigned w = 0; w < shape.rounds; ++w)
+            assert(rotating::ColdWindowEnd(shape, w) == shape.resident + 2*1024*expectedWindowPositions[i][w]);
+    }
     const unsigned expectedRounds[] = {0, 0, 1, 2, 4};
     const unsigned expectedGroupsPerRow[] = {16, 16, 8, 4, 2};
     const unsigned expectedTriggers[][4] = {{}, {}, {7}, {8,20}, {10,22,34,46}};

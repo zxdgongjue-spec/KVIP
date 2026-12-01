@@ -74,7 +74,7 @@ LIFETCH_SCHEDULE_DEVICE inline ColdWindowSchedule ColdWindows(const RuntimeShape
         return {half, half, 0, half};
     }
 
-    const uint32_t gap = groups * kColdTokensPerWindow;
+    const uint32_t gap = groups * s.coldWindowTokens;
     const uint32_t gaps = s.rounds - 1;
     // Explicit legacy window counts can exceed the spacing capacity.
     if (gap * gaps + 1024 > cold) {

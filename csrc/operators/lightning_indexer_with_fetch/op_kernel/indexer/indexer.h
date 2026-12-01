@@ -1056,7 +1056,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::FinishBaseBlock(const 
     uint32_t s2LoopIdx = runInfo.s2Idx;
     if ASCEND_IS_AIC {
 #endif
-        if (!rotationServed_ && rotating::EpochAt(runtimeShape_.batch,runtimeShape_.history,runtimeShape_.resident,runtimeShape_.splitQ,runtimeShape_.rounds,runtimeShape_.serviceAics,s2LoopIdx + 1, aiCoreIdx) >= 0) {
+        if (!rotationServed_ && rotating::EpochAt(runtimeShape_,s2LoopIdx + 1, aiCoreIdx) >= 0) {
             CrossCoreWaitFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_FIX>(8);
             rotationServed_ = true;
         }
@@ -1069,8 +1069,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::FinishBaseBlock(const 
             vectorService.ProcessResidentTopK(runInfo);
             vectorService.PrepareRotationProgress();
         }
-        if (!rotationServed_ && rotating::EpochAt(runtimeShape_.batch,runtimeShape_.history,runtimeShape_.resident,runtimeShape_.splitQ,runtimeShape_.rounds,runtimeShape_.serviceAics,s2LoopIdx + 1, aiCoreIdx) >= 0) {
-            vectorService.RotateFetch(rotating::EpochAt(runtimeShape_.batch,runtimeShape_.history,runtimeShape_.resident,runtimeShape_.splitQ,runtimeShape_.rounds,runtimeShape_.serviceAics,s2LoopIdx + 1, aiCoreIdx));
+        if (!rotationServed_ && rotating::EpochAt(runtimeShape_,s2LoopIdx + 1, aiCoreIdx) >= 0) {
+            vectorService.RotateFetch(rotating::EpochAt(runtimeShape_,s2LoopIdx + 1, aiCoreIdx));
             CrossCoreSetFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_V>(8);
             rotationServed_ = true;
         }

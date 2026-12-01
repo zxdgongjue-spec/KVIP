@@ -3258,7 +3258,7 @@ class FusedReplayState:
     state must not have live graphs or unfinished device work.
     """
     def __init__(self, torch, runtime, table, library, initial, pages, addresses,
-                 *, transport, device, aics, windows, prefetch_tokens, soc, prefetch_rank_start=1024, lease=None):
+                 *, transport, device, aics, windows, prefetch_tokens, soc, prefetch_rank_start=1024, cold_window_tokens=0, lease=None):
         from kvip.adapters.kvaf import KvafGetLease, KvafQueueView, UbmemLease
         from kvip.cache.index_storage import IndexCacheStorage
         from kvip.operators.lifetch.binding import LIFetchBinding
@@ -3310,7 +3310,7 @@ class FusedReplayState:
                     torch, library, self.workspace.arguments(self.storage), owner,
                     batch=self.batch, history=self.history, resident=self.resident,
                     prefetch_limit=prefetch_tokens,
-                    prefetch_rank_start=prefetch_rank_start,
+                    prefetch_rank_start=prefetch_rank_start, cold_window_tokens=cold_window_tokens,
                     aic_count=aics, token_bytes=self.token_bytes, **binding)
             update_type = UbmemIndexUpdate if ubmem else DirectIndexUpdate
             self.update = update_type(
@@ -4023,7 +4023,8 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                 torch, runtime, view, library, initial, pages, logical_addresses,
                 transport=config.transport, device=device, aics=aics, windows=config.intermediate_fetches,
                 prefetch_tokens=config.prefetch_tokens, soc=soc,
-                prefetch_rank_start=getattr(config, "prefetch_rank_start", 1024))
+                prefetch_rank_start=getattr(config, "prefetch_rank_start", 1024),
+                cold_window_tokens=getattr(config, "cold_window_tokens", 0))
         else:
             state = NativeReplayState(torch, torch_npu, runtime, expanded, initial, pages, device=device)
         if config.mode in ('bench', 'diagnose') and g.get('sparse_mode') == 0 and not fused:
@@ -4069,7 +4070,8 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                         torch, runtime, view, library, initial, pages, logical_addresses,
                         transport=config.transport, device=device, aics=aics, windows=config.intermediate_fetches,
                         prefetch_tokens=config.prefetch_tokens, soc=soc,
-                        prefetch_rank_start=getattr(config, 'prefetch_rank_start', 1024), lease=state.lease)
+                        prefetch_rank_start=getattr(config, 'prefetch_rank_start', 1024),
+                        cold_window_tokens=getattr(config, 'cold_window_tokens', 0), lease=state.lease)
                     replica.failure_directory = directory
                 else:
                     replica = NativeReplayState(torch, torch_npu, runtime, expanded, initial, pages, device=device)
@@ -4084,6 +4086,8 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                           input_paths=[str(ref.manifest_path) for refs in sequence.rounds for ref in refs])
             if fused:
                 result['actual_windows'] = state.rotating.rounds
+                if config.transport == 'urma':
+                    result['cold_window_tokens'] = state.rotating.runtime_shape.scanTokens
             atomic_json(directory / 'path_result.json', result)
             return result
         state.reset()
@@ -4133,6 +4137,8 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                       geometry=g, input_paths=[str(ref.manifest_path) for refs in sequence.rounds for ref in refs])
         if fused:
             result['actual_windows'] = state.rotating.rounds
+            if config.transport == 'urma':
+                result['cold_window_tokens'] = state.rotating.runtime_shape.scanTokens
         atomic_json(directory / 'path_result.json', result)
         if config.mode == 'diagnose' and fused:
             from diagnostics import collect_replay

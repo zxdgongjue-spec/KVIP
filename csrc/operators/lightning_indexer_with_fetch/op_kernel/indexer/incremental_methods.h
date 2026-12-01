@@ -722,7 +722,7 @@ __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
 #endif
     {
     uint32_t cap=half?rotating::ColdWindowEnd(runtimeShape_, epoch):
-        rotating::Trigger(runtimeShape_.history,runtimeShape_.resident,runtimeShape_.rounds,epoch)*128;
+        rotating::Trigger(runtimeShape_.history,runtimeShape_.resident,runtimeShape_.rounds,epoch,runtimeShape_.coldWindowTokens)*128;
     for(uint32_t b=lane;b<runtimeShape_.batch;b+=runtimeShape_.serviceLanes) for(uint32_t q=0;q<4;++q) {
         // Init clears covered; the posting path records every admission in
         // requests. The predecessor fence makes the row and bitmap visible.

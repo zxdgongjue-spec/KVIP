@@ -22,7 +22,7 @@ struct RuntimeShape {
     uint32_t postThreads;
     uint32_t postBank;
     uint32_t batchedRows;
-    uint32_t scanTokens;
+    uint32_t coldWindowTokens;
 };
 static_assert(sizeof(RuntimeShape)==80,"Runtime shape ABI");
 constexpr uint32_t kAutoWindows = 33;
@@ -38,6 +38,8 @@ inline uint32_t PrepareShape(RuntimeShape* s) {
         s->history>210944 || s->rounds>kAutoWindows || s->splitQ>1) return 100000;
     s->splitQ = s->splitQ && 2*s->batch<=s->aicCount;
     s->liCores = s->batch*(1+s->splitQ);
+    if (!s->coldWindowTokens) s->coldWindowTokens = kColdTokensPerWindow;
+    if (s->coldWindowTokens % 128 || s->coldWindowTokens > 210944) return 100000;
     if(s->rounds==kAutoWindows)s->rounds=AutoWindows(*s);
     if(s->rounds>s->liCores)s->rounds=s->liCores;
     if((s->history-s->resident)/128<=s->rounds)return 100000;
@@ -56,7 +58,6 @@ inline uint32_t PrepareShape(RuntimeShape* s) {
     s->postThreads=s->postGroups<=1?512:(s->postGroups<=2?256:(s->postGroups<=4?128:64));
     s->postBank=s->postGroups<=1?448:(s->postGroups<=2?240:(s->postGroups<=4?120:56));
     s->batchedRows=s->batch<=16;
-    s->scanTokens=s->batchedRows?23808:28672;
     if(s->batchedRows && (s->postGroups*1024>8448 ||
         ((s->postGroups-1)*s->postBank+((s->postBank+63)/64)*64)*64>32000))return 100000;
     return 0;
@@ -118,6 +119,6 @@ inline uint32_t AutoWindows(const RuntimeShape& shape) {
     const uint32_t groups = fixedGroups ? fixedGroups / shape.batch : (sequenceSplit ? 2 : 1);
     const uint32_t tiles = (cold + 127) / 128;
     const uint32_t longest = ((tiles + groups - 1) / groups) * 128;
-    return longest / kColdTokensPerWindow;
+    return longest / shape.coldWindowTokens;
 }
 } // namespace rotating

@@ -26,7 +26,7 @@ class RuntimeShape(ctypes.Structure):
             "postThreads",
             "postBank",
             "batchedRows",
-            "scanTokens",
+            "scanTokens",  # URMA uses this ABI slot for cold_window_tokens.
         ]
     ]
 
@@ -45,6 +45,7 @@ class RuntimeShape(ctypes.Structure):
         service_aics=0,
         final_workers=0,
         token_bytes=656,
+        cold_window_tokens=0,
     ):
         shape = cls(
             batch=batch,
@@ -57,6 +58,7 @@ class RuntimeShape(ctypes.Structure):
             serviceAics=service_aics,
             finalWorkers=final_workers,
             tokenBytes=token_bytes,
+            scanTokens=cold_window_tokens,
         )
         function = library.kvip_prepare_shape
         function.argtypes = [ctypes.POINTER(cls)]
