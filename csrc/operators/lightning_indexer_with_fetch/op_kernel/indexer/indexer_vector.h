@@ -32,6 +32,9 @@
 #include "recent_seed.h"
 #include "incremental_vector_helpers.h"
 #include "window_fast_vector.h"
+#if KVIP_WINDOW_Q1
+#include "window_q1.h"
+#endif
 #if KVIP_URMA_WINDOW_LI
 #include "window_rank_pair.h"
 #endif
@@ -54,6 +57,45 @@ public:
         rotationProgressGm_.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(
             reinterpret_cast<__gm__ rotating::Context*>(p)->progress));
     }
+#if KVIP_WINDOW_Q1
+    GM_ADDR windowQ1_ = nullptr;
+    __aicore__ inline void HelpWindowQ1(uint32_t row, uint32_t query, uint32_t half) {
+        fixed_window_q1::Wait(windowQ1_, row, 0);
+        RunWindowQ1(row, query, half, runtimeShape_.rounds - 1);
+        PublishWindowQuery(row, query);
+    }
+
+    __aicore__ inline void HelpLastWindowQ1(uint32_t half) {
+        if (!windowQ1_) return;
+        // Fixed score part 0 already owns every Service epoch. Part 1 has
+        // no Service work and has published its final score before this hook.
+        const uint32_t firstHelper = runtimeShape_.liCores * 2;
+        if (blockId_ < firstHelper) return;
+        const uint32_t helper = blockId_ - firstHelper;
+        const uint32_t row = helper / fixed_window_q1::kQueryCount;
+        const uint32_t query = helper % fixed_window_q1::kQueryCount + 1;
+        if (row < runtimeShape_.batch && query < fixed_window_q1::kQueryCount) {
+            PipeBarrier<PIPE_ALL>();
+            HelpWindowQ1(row, query, half);
+        }
+    }
+#endif
+#if KVIP_FIXED_SCORE_SHARDS
+    bool fixedHelper_ = false;
+    __aicore__ inline void PublishFixedHalf(uint32_t row, uint32_t lane, uint32_t half, uint32_t end) {
+        auto values = scoreOutLocal_.template ReinterpretCast<uint32_t>();
+        Duplicate(values, end, 16);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        DataCopyExtParams publish{2, 32, 0, 96, 0};
+        DataCopyPad(rotationProgressGm_[(row * SIM_Q + lane * 2) * 32 + half * 16], values, publish);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        // The temporary DMA source aliases the original per-tile table.
+        // Regenerate it before the first tile of the next contiguous prefix.
+        rotationProgressBase_ = UINT32_MAX;
+    }
+#endif
     __aicore__ inline void PrepareRotationProgress() {
         // Prefix scores have been published; this 4KB output is dead until final TopK.
         PipeBarrier<PIPE_ALL>();
@@ -793,6 +835,9 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
     }
 #endif
 
+#if KVIP_FIXED_SCORE_SHARDS
+    if (!fixedHelper_)
+#endif
 #if !V9_UBMEM
     if (!scoreOnly && curS2Idx >= runtimeShape_.resident && (publishShardEnd || (info.s2Idx + 1) % ROTATION_PUBLISH_TILES == 0 || info.isLastS2InnerLoop ||
 #else
