@@ -12,6 +12,7 @@
 - Branch: \`experiment/nextgen-v4-prefetch-p0-architecture\`
 - P0-A / P0-B 审计基线: \`62f6db8b358281f8193b65b2713244095008858b\`
 - 本报告覆盖的代码状态: \`521a49a9407f62ce75fb0a43b23fe1ffda18a9ff\`
+- 本报告与交接文档 HEAD: \`54b9b3347ea0e04393a4b7c4994e210f227fffba\`（该提交更新报告；代码状态仍为上一行 SHA）
 - 目标环境: Ascend A5 / Ascend950DT_9582 / CANN 9.2.1
 - 本报告不代表 CCE 编译或 A5 设备运行已通过。
 
