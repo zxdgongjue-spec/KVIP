@@ -883,7 +883,7 @@ The probe is guarded by existence of `/etc/ascend_install.info`. When the option
 
 The A5 diagnostic confirmed:
 - strict-mode source exits at the optional grep assignment with status 1;
-- sourcing with `errexit` disabled completes with source return code 0;
+- sourcing with `errexit`, `nounset`, and `pipefail` disabled completes with source return code 0; the committed minimal fix keeps `pipefail` enabled and disables only `errexit`/`nounset`, so that exact combination still requires the A5 confirmation step below;
 - `ASCEND_HOME_PATH` is set to `/usr/local/Ascend/cann-9.2.1`;
 - `ASCEND_CANN_PACKAGE_PATH` is intentionally exported by the KVIP runner after sourcing, not by this CANN script;
 - the parent interactive shell survives when the strict diagnostic is run in a subshell.
