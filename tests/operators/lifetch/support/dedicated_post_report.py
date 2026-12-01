@@ -255,7 +255,7 @@ def recover_untimed_plan(out, group, dest):
     return False
 
 
-def reuse_plan(out, group, *, row_cq=False):
+def reuse_plan(out, group, *, study="dedicated-post"):
     """Ten independent calls require ten raw journals with reservation offsets. A hash or one diagnostic call cannot bind them."""
     dest = out / f"g{group}/frozen-plan.npz"
     if dest.is_file():
@@ -263,10 +263,19 @@ def reuse_plan(out, group, *, row_cq=False):
         return
     pattern = f"large-q4-dedicated-post-{field(out,'site')}-NPU{field(out,'physical_npu')}-*"
     sources = [(r, candidate) for r in sorted(out.parent.glob(pattern), key=lambda r: r.stat().st_mtime_ns, reverse=True)]
-    if row_cq:
+    if study in ("dedicated-post-row-cq", "dedicated-post-progress", "dedicated-post-credit"):
+        from functools import partial
         from dedicated_natural_report import candidate as natural_candidate
-        from dedicated_post_previous import roots
-        sources = [(r, natural_candidate) for r in roots(out, row_cq=True)] + sources
+        from dedicated_post_previous import PREDECESSOR, roots
+        # The pinned parent has first choice; older plans can seed a candidate
+        # when this card has only older jobs. Timings always require the exact parent.
+        before = []
+        mode = study
+        while PREDECESSOR[mode][0] != "dedicated-post":
+            previous = PREDECESSOR[mode][0]
+            before.extend((r, partial(natural_candidate, study=previous)) for r in roots(out, mode))
+            mode = previous
+        sources = before + sources
     for root, reader in sources:
         if (root == out or not same_card(root,out) or not (root/f"g{group}/frozen-plan.npz").is_file()
                 or any(field(root,k) != field(out,k) for k in ("site", "kvaf", "kvaf_tree"))):
@@ -442,31 +451,35 @@ def report(out, group):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
-    for action in ("select", "original", "reuse-plan", "check", "report", "check-natural", "report-natural",
-                   "reuse-row-plan", "check-row-cq", "report-row-cq"):
+    commands = {name: mode for suffix, mode in (("natural", "dedicated-post-natural"),
+                ("row-cq", "dedicated-post-row-cq"), ("progress", "dedicated-post-progress"), ("credit", "dedicated-post-credit"))
+                for name in (f"check-{suffix}", f"report-{suffix}")}
+    for action in ("select", "original", "reuse-plan", "check", "report", "reuse-row-plan", "reuse-progress-plan", "reuse-credit-plan", *commands):
         cmd = actions.add_parser(action)
         cmd.add_argument("out", type=Path)
         if action != "select":
             cmd.add_argument("group", type=int, choices=GROUPS)
-        if action in ("original", "check", "check-natural", "check-row-cq"):
+        if action in ("original", "check") or action.startswith("check-"):
             cmd.add_argument("block", type=int, choices=BLOCKS)
-        if action in ("check", "check-natural", "check-row-cq"):
+        if action == "check" or action.startswith("check-"):
             cmd.add_argument("post", type=int, choices=CORES)
     args = parser.parse_args()
-    if args.action in ("check-natural", "check-row-cq"):
+    if args.action in commands and args.action.startswith("check-"):
         import dedicated_natural_report as natural
         natural.show_cell(natural.candidate(args.out, args.group, args.block, args.post,
-                                            row_cq=args.action == "check-row-cq"),
+                                            study=commands[args.action]),
                           args.group, args.block, args.post)
-    elif args.action in ("report-natural", "report-row-cq"):
+    elif args.action in commands:
         import dedicated_natural_report as natural
-        natural.report(args.out, args.group, row_cq=args.action == "report-row-cq")
+        natural.report(args.out, args.group, study=commands[args.action])
     elif args.action == "select":
         select(args.out)
     elif args.action == "original":
         print(original(args.out, args.group, args.block) or "")
-    elif args.action in ("reuse-plan", "reuse-row-plan"):
-        reuse_plan(args.out, args.group, row_cq=args.action == "reuse-row-plan")
+    elif args.action in ("reuse-plan", "reuse-row-plan", "reuse-progress-plan", "reuse-credit-plan"):
+        reuse_plan(args.out, args.group, study={"reuse-plan": "dedicated-post",
+                   "reuse-row-plan": "dedicated-post-row-cq", "reuse-progress-plan": "dedicated-post-progress",
+                   "reuse-credit-plan": "dedicated-post-credit"}[args.action])
     elif args.action == "check":
         r = candidate(args.out, args.group, args.block, args.post)
         print(f"G{args.group} BS32 P{args.post} block={args.block} CHECK TopK_score/KV/ordered_Index/"

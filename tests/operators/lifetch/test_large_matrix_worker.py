@@ -91,11 +91,13 @@ def test_measurement_block_is_cell_specific(tmp_path):
         worker.measurement_block(cell, 10, 28)
 
 
-@pytest.mark.parametrize("by_row", [False, True])
-def test_dedicated_natural_times_original_li_before_enabling_any_guard(tmp_path, monkeypatch, by_row):
+@pytest.mark.parametrize(("by_row", "progress", "cap"), [(False, False, 0), (True, False, 0), (True, True, 0), (True, False, 128)])
+def test_dedicated_natural_times_original_li_before_enabling_any_guard(tmp_path, monkeypatch, by_row, progress, cap):
     import dedicated_post_worker as dedicated
 
-    monkeypatch.setenv("PEER_MATRIX_STUDY", "dedicated-post-row-cq" if by_row else "dedicated-post-natural")
+    mode = "dedicated-post-row-cq" if by_row else "dedicated-post-natural"
+    mode = "dedicated-post-progress" if progress else mode
+    monkeypatch.setenv("PEER_MATRIX_STUDY", "dedicated-post-credit" if cap else mode)
     monkeypatch.setenv("PEER_DEDICATED_POST", "8")
     image = tmp_path / "unmodified.so"
     image.write_bytes(b"natural production library")
@@ -105,7 +107,9 @@ def test_dedicated_natural_times_original_li_before_enabling_any_guard(tmp_path,
                  _bs20_stage_libraries=[NS(_name=image)]) for _ in range(10)]
     sequence = NS(rounds=[object()], inputs=object())
     stages = []
-    def attach(states, _, arm, *, post_cores, row_owned_prefetch=False):
+    def attach(states, _, arm, *, post_cores, row_owned_prefetch=False, private_progress=False, private_token_cap=0):
+        assert private_token_cap == cap
+        assert private_progress == progress
         assert row_owned_prefetch == by_row
         assert post_cores == 8 and arm == "fine_order" and all(s.large_window_launch is launch for s in states)
         return "v9_parallel_terminal_large_bs32_fine_order", "tail"
@@ -115,6 +119,8 @@ def test_dedicated_natural_times_original_li_before_enabling_any_guard(tmp_path,
         stages.append("time")
         return dict(correctness="PASS", failures=[])
     def diagnostics(ex, proofs, torch, states, frozen, sequence, config, directory, repo, cores):
+        assert proofs["private_token_cap"] == cap
+        assert proofs["private_progress"] == progress
         assert proofs["row_owned_prefetch"] == by_row
         assert not proofs["guarded_li"] and cores == 8
         assert proofs["li_binary_sha256"] == proofs["li_hot_binary_sha256"] == worker.sha256(image)

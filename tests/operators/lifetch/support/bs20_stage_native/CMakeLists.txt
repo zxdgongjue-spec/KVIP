@@ -29,6 +29,15 @@ if(NOT KVIP_FIXED_ROW_PREFETCH MATCHES "^(0|1)$" OR
    (KVIP_FIXED_ROW_PREFETCH AND NOT KVIP_FIXED_POST_CORES EQUAL 8))
     message(FATAL_ERROR "Independent row prefetch requires eight private Post owners")
 endif()
+set(KVIP_FIXED_READY_PAIR 0 CACHE STRING "Retire the first completed row in each BS32 pair")
+if(NOT KVIP_FIXED_READY_PAIR MATCHES "^(0|1)$" OR (KVIP_FIXED_READY_PAIR AND NOT KVIP_FIXED_ROW_PREFETCH))
+    message(FATAL_ERROR "Ready-row retirement requires the eight-owner row-prefetch tail")
+endif()
+set(KVIP_FIXED_PRIVATE_TOKEN_CAP 0 CACHE STRING "Maximum outstanding batch tokens per private Post owner")
+if(NOT KVIP_FIXED_PRIVATE_TOKEN_CAP MATCHES "^(0|128)$" OR
+   (KVIP_FIXED_PRIVATE_TOKEN_CAP AND (NOT KVIP_FIXED_ROW_PREFETCH OR KVIP_FIXED_READY_PAIR)))
+    message(FATAL_ERROR "The private token cap requires the original eight-owner row-prefetch tail")
+endif()
 set(RUN_MODE npu)
 include(${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake)
 ascendc_library(staged_kernel STATIC kernel.cpp)
@@ -36,7 +45,8 @@ ascendc_include_directories(staged_kernel PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${
   ${OP}/include ${OP}/op_kernel ${OP}/op_kernel/indexer ${KVAF_INCLUDE}
   ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/asc/include)
 ascendc_compile_options(staged_kernel PRIVATE -DKVIP_PARALLEL_TERMINAL=1 -DKVIP_FIXED_POST_CORES=${KVIP_FIXED_POST_CORES}
-  -DKVIP_FIXED_ROW_PREFETCH=${KVIP_FIXED_ROW_PREFETCH}
+  -DKVIP_FIXED_ROW_PREFETCH=${KVIP_FIXED_ROW_PREFETCH} -DKVIP_FIXED_READY_PAIR=${KVIP_FIXED_READY_PAIR}
+  -DKVIP_FIXED_PRIVATE_TOKEN_CAP=${KVIP_FIXED_PRIVATE_TOKEN_CAP}
   -DKVIP_STAGE_ORDER=${KVIP_STAGE_ORDER} -DKVIP_STAGE_BATCH=${KVIP_STAGE_BATCH} -DKVIP_STAGE_FLOW=${KVIP_STAGE_FLOW}
   -O2 -g --cce-auto-sync=off -mllvm -user-reserved-ub-size=223232
   -DV9_USER_UB_BYTES=223232 -DV9_BATCH_POST=2 -DSIM_Q=4 -DSIM_CAPTURE_HITS=1

@@ -87,7 +87,7 @@ def seed_on_candidate(path, states, inputs, frozen, stream, quarantine):
 def read_cqs(scratch, tails, route, post_cores, mhz=None):
     shapes = [(SCRATCH_LINES, 16)]
     if post_cores == 8:
-        shapes.append((SCRATCH_LINES + BATCH, 16))
+        shapes.extend([(SCRATCH_LINES + BATCH, 16), (SCRATCH_LINES + BATCH + post_cores, 16)])
     if scratch.shape not in shapes or post_cores not in (4, 8, 16):
         raise ValueError("Invalid dedicated Post/CQ geometry")
     entry = int(scratch[0, 0])
@@ -127,9 +127,52 @@ def read_cqs(scratch, tails, route, post_cores, mhz=None):
     return sample
 
 
+def pair_finish_order(scratch, route, tails):
+    """Read the team leader's decision after all four Qs have left the row join."""
+    decisions = []
+    for first, second in route["pairs"]:
+        ticket = scratch[1 + 8*first]
+        word = int(ticket[14])
+        code = word >> 32
+        both_empty = not any(tails[first]) and not any(tails[second])
+        if word & 0xFFFFFFFF or code not in (1, 2, 3) or (code == 3) != both_empty:
+            raise ValueError(f"Invalid paired retirement decision for rows {first}/{second}: {word}")
+        decisions.append(code)
+    return decisions
+
+
+def read_owner_credit(scratch, route, tails, cap):
+    """Cross-check hardware credit accounting against each private Q's original prefix plan."""
+    if cap != 128 or scratch.shape != (SCRATCH_LINES + BATCH + 8, 16):
+        raise ValueError("Unexpected private token-credit workspace or limit")
+    jobs = [[] for _ in range(8)]
+    for team, pair in enumerate(route["pairs"]):
+        for q in range(4):
+            for row in pair:
+                own = tails[row][q]
+                ends = expected_final_prefixes(own, sum(tails[row]))
+                batches = [end - start for start, end in zip([0] + ends, ends)]
+                jobs[(team + q) % 8].append(batches)
+    summaries = []
+    for owner, queues in enumerate(jobs):
+        line = scratch[SCRATCH_LINES + BATCH + owner]
+        version, source, limit, peak, alone, mask, posted, retired, pending, failed, largest, issued, seen = map(int, line[:13])
+        sizes = [size for batches in queues for size in batches]
+        active = sum(1 << i for i, batches in enumerate(queues) if batches)
+        if (len(queues) != 16 or (version, source, limit) != (1, owner + 1, cap)
+                or pending or failed or mask < 0 or mask & ~active
+                or posted != sum(sizes) or retired != posted or issued != len(sizes) or seen != issued
+                or largest != max(sizes, default=0) or alone != sum(size > cap for size in sizes)
+                or not largest <= peak <= min(posted, max(cap, largest))):
+            raise ValueError(f"P{owner} private credit receipt does not match its submitted and retired GET batches")
+        summaries.append(dict(owner=owner, posted_tokens=posted, retired_tokens=retired, peak_tokens=peak,
+                              max_batch_tokens=largest, oversize_alone=alone, blocked_Qs=mask.bit_count()))
+    return summaries
+
+
 def read_row_prefetch(scratch, schedule, mhz):
     """Decode the independent clock graph after the native four-Index completion fence."""
-    if (scratch.shape != (SCRATCH_LINES + BATCH, 16) or not np.isfinite(mhz)
+    if (scratch.shape not in ((SCRATCH_LINES + BATCH, 16), (SCRATCH_LINES + BATCH + 8, 16)) or not np.isfinite(mhz)
             or mhz <= 0 or int(scratch[0, 0]) <= 0):
         raise ValueError("Invalid row-owned prefetch clock graph")
     entry = int(scratch[0, 0])
@@ -214,11 +257,17 @@ def verify_call(state, inputs, traffic, journal, cores, mhz=None):
     stamps = state.forward.terminal.times.cpu().numpy()
     work = committed(state, inputs, traffic, trace=(journal, stamps[:, :, 22]))
     work.update(tail_by_q=list_digest(actual, "q"), ambiguous_rows=[])
-    clocks = read_cqs(state._dedicated_scratch.cpu().numpy(), tails, route, cores, mhz)
+    scratch = state._dedicated_scratch.cpu().numpy()
+    clocks = read_cqs(scratch, tails, route, cores, mhz)
+    cap = getattr(state, "_dedicated_private_token_cap", 0)
+    if cap:
+        clocks["credit_by_owner"] = read_owner_credit(scratch, route, tails, cap)
+    if getattr(state, "_dedicated_ready_pair", False):
+        clocks["pair_finish_order_codes"] = pair_finish_order(scratch, route, tails)
     return route, work, clocks
 
 
-def bind_fixed(states, inputs, timed, journals, offsets, cores, *, row_owned_prefetch=False):
+def bind_fixed(states, inputs, timed, journals, offsets, cores, *, row_owned_prefetch=False, private_progress=False, private_token_cap=0):
     from large_two_cold import build
 
     launch = controlled_build(build)(*states[0].large_window_build_args)
@@ -235,6 +284,10 @@ def bind_fixed(states, inputs, timed, journals, offsets, cores, *, row_owned_pre
         state.large_window_launch = launch
         bind_ordered(state, journal)
     options = {"row_owned_prefetch": True} if row_owned_prefetch else {}
+    if private_token_cap:
+        options["private_token_cap"] = private_token_cap
+    if private_progress:
+        options["private_progress"] = True
     symbol, key = attach(states, timed, "fine_order", final_counts=counts, post_cores=cores, **options)
     if len({s._dedicated_scratch.data_ptr() for s in states}) != CALLS:
         raise ValueError("Two graph invocations alias the same Post/Index workspace")
@@ -247,6 +300,11 @@ def bind_fixed(states, inputs, timed, journals, offsets, cores, *, row_owned_pre
 def natural_call(state, inputs, counts, schedule, cores, mhz=None):
     scratch = state._dedicated_scratch.cpu().numpy()
     sample = read_cqs(scratch, counts["row_query_final"], schedule, cores, mhz)
+    cap = getattr(state, "_dedicated_private_token_cap", 0)
+    if cap:
+        sample["credit_by_owner"] = read_owner_credit(scratch, schedule, counts["row_query_final"], cap)
+    if getattr(state, "_dedicated_ready_pair", False):
+        sample["pair_finish_order_codes"] = pair_finish_order(scratch, schedule, counts["row_query_final"])
     starts = scratch[1:SCRATCH_LINES:2, 15].reshape(BATCH, 4)
     offsets = relative_offsets(counts, starts)
     journal = {}
@@ -292,9 +350,17 @@ def collect_natural(ex, proofs, torch, states, frozen, sequence, config, directo
     stream = torch.npu.current_stream(states[0].device)
     inputs, official = sequence.inputs, proofs["traffic"]
     measured, journals, offsets = [], [], []
+    progress = proofs.get("private_progress", False)
+    cap = proofs.get("private_token_cap", 0)
+    routes = {"natural": [], "clock": [], "fixed": []}
+    credits = {"natural": [], "clock": [], "fixed": []}
     seed = not path.is_file()
     for state, counts, schedule in zip(states, official, proofs["schedules"], strict=True):
-        _, work, journal, starts = natural_call(state, inputs, counts, schedule, cores)
+        sample, work, journal, starts = natural_call(state, inputs, counts, schedule, cores)
+        if cap:
+            credits["natural"].append(sample["credit_by_owner"])
+        if progress:
+            routes["natural"].append(sample["pair_finish_order_codes"])
         measured.append(work)
         if seed:
             validate_physical_operands(journal, inputs, state.pages)
@@ -318,6 +384,10 @@ def collect_natural(ex, proofs, torch, states, frozen, sequence, config, directo
         sample, work, _, _ = natural_call(state, inputs, counts, read_schedule(state, "fine_order"), cores, mhz)
         if row_owned:
             row_clocks.append(sample.pop("row_prefetch"))
+        if cap:
+            credits["clock"].append(sample.pop("credit_by_owner"))
+        if progress:
+            routes["clock"].append(sample.pop("pair_finish_order_codes"))
         samples.append(sample)
         same_counts = all(counts[k] == official[i][k] for k in ("row_window_prefetch", "row_query_final"))
         clock_match += int(same_counts)
@@ -329,12 +399,17 @@ def collect_natural(ex, proofs, torch, states, frozen, sequence, config, directo
     stream.synchronize()
     journals, offsets = load_plan(path)
     opts = {"row_owned_prefetch": True} if row_owned else {}
+    if cap:
+        opts["private_token_cap"] = cap
+    if progress:
+        opts["private_progress"] = True
     fixed_li, symbol, _ = bind_fixed(states, inputs, timed, journals, offsets, cores, **opts)
     frozen.traffic = []
     frozen.exact = 0
     previous = os.environ.get("PEER_DEDICATED_PREVIOUS_CELL")
     if previous:
-        perf = dict(previous_cell=previous, row_owned_prefetch=row_owned, li_binary_sha256=sha256(fixed_li.matrix_library),
+        perf = dict(previous_cell=previous, row_owned_prefetch=row_owned, private_progress=progress, private_token_cap=cap,
+                    li_binary_sha256=sha256(fixed_li.matrix_library),
                     tail_binary_sha256=sha256(states[0]._bs20_stage_libraries[-1]._name))
         time_fixed(ex, torch, states, sequence, config, Path(directory).parent/"frozen-performance",
                    frozen, symbol, perf)
@@ -346,8 +421,16 @@ def collect_natural(ex, proofs, torch, states, frozen, sequence, config, directo
     for i, (state, journal) in enumerate(zip(states, journals, strict=True)):
         if not previous:
             frozen.validate(state, inputs, i)
-        _, work, _ = verify_call(state, inputs, frozen.traffic[i], journal, cores)
+        _, work, sample = verify_call(state, inputs, frozen.traffic[i], journal, cores)
+        if cap:
+            credits["fixed"].append(sample["credit_by_owner"])
+        if progress:
+            routes["fixed"].append(sample["pair_finish_order_codes"])
         fixed_work.append(work)
+    if cap:
+        proofs["private_credit_by_owner"] = credits
+    if progress:
+        proofs["pair_finish_order_codes"] = routes
     if row_owned:
         proofs["row_prefetch_diagnostics"] = row_clocks
     proofs.update(committed_work=measured, dedicated_post_cores=cores, dedicated_first_last=samples,

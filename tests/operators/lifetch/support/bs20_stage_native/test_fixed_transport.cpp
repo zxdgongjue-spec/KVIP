@@ -131,8 +131,131 @@ Port Bind(terminal_runtime::Binding*,rotating::Context*,uint32_t row,uint32_t q)
 }
 #include "fixed_transport.h"
 
+#if KVIP_FIXED_PRIVATE_TOKEN_CAP
+static void TestTokenCredit() {
+    const uint32_t sizes[] = {80, 70, 156, 23};
+    auto init = [&](fixed_post::Job* jobs) {
+        for (uint32_t i=0;i<4;++i) {
+            queues[i]={};
+            posts[i]={};
+            jobs[i]={};
+            auto& j=jobs[i];
+            static_cast<joint_tail::Port&>(j.port)=joint_tail::Bind(nullptr,nullptr,0,i);
+            assert(joint_tail::Begin(j.progress,0,i));
+            assert(joint_tail::Arm(j.progress,0,0,1,&sizes[i],sizes[i],false,1,j.port.Key()));
+        }
+    };
+    fixed_post::Job jobs[4]{};
+    fixed_post::PrivateTokenCredit c{};
+    auto step = [&](uint32_t i) { c.Advance(jobs[i].progress,jobs[i].port,1U<<i); };
+    init(jobs);
+    step(0); step(1); step(2); step(3);
+    assert(c.pending==103 && c.sent==103 && c.deferred==6 && c.solo==0);
+    step(0); step(2); step(3); step(2);
+    assert(c.pending==156 && c.solo==1 && c.peak==156);
+    step(1); step(2); step(1); step(1);
+    assert(!c.pending && c.sent==329 && c.returned==329 && c.posts==4 && c.receipts==4);
+
+    init(jobs);
+    c={};
+    step(0); step(3);
+    queues[0].neverReady=true;
+    for (unsigned i=0;i<jobs[0].port.Limit();++i) step(0);
+    assert(c.stopped && c.pending==103 && !c.returned && jobs[0].progress.error==11);
+    step(1); step(2); step(3);
+    assert(c.pending==80 && c.returned==23 && c.sent==103);
+    assert(!jobs[1].progress.issued && jobs[1].progress.error && jobs[2].progress.error);
+    assert(queues[3].consumed==1 && !jobs[3].progress.error);
+
+    init(jobs);
+    c={};
+    queues[0].injectError=true;
+    step(0); step(0);
+    assert(!c.stopped && !c.pending && c.returned==80 && jobs[0].progress.error==13);
+    step(1); step(1);
+    assert(c.sent==150 && c.returned==150 && !jobs[1].progress.error);
+}
+#endif
+#if KVIP_FIXED_READY_PAIR
+// Simulate a delayed whole-row prefetch or private CQ by withholding its completion flag.
+// Selection only coordinates the team; the ordinary retirement path still handles errors.
+static void TestPairChoice(terminal_runtime::Binding& r) {
+    const uint32_t rows[]{11, 3};
+    constexpr uint32_t gen = 78;
+    constexpr uint32_t originalError = 0x206;
+    RowState states[2]{};
+    for (uint32_t scenario = 0; scenario < 9; ++scenario) {
+        fixed_post::Reset(&r);
+        const bool emptyPair = scenario == 5;
+        for (uint32_t side = 0; side < 2; ++side) {
+            auto& s = states[side];
+            s = {};
+            s.generation = gen + side;
+            s.priorSlots = 12;
+            s.total = emptyPair ? 12 : 20;
+            s.own = emptyPair ? 0 : 2;
+            s.topError = originalError;
+            s.batches.count = emptyPair ? 0 : 1;
+            s.batches.ends[0] = s.own;
+            s.safe = true;
+            for (uint32_t q = 0; q < 4; ++q) {
+                // An empty, safe Q receives no response until its owner rejoins.
+                auto state = s;
+                if (q == 2 && side == 1) { state.own = 0; state.batches.count = 0; }
+                if (scenario == 8 && side == 0 && q == 3) {
+                    state.own = 0;
+                    state.batches.count = 0;
+                    state.safe = false;
+                }
+                fixed_post::Publish(&r, rows[side], q, state, emptyPair && side == 0 && q == 0);
+                auto line = fixed_post::Response(&r, rows[side], q);
+                line[0] = state.own ? 1 : 0;
+                line[1] = 0;
+                line[10] = s.generation;
+            }
+            fixed_post::PrefetchCompletion(&r, rows[side])[4] = s.generation;
+        }
+        uint32_t expected = 0;
+        auto pending = fixed_post::Response(&r,rows[0],3);
+        if (scenario == 1) { pending[0] = 0; expected = 1; }
+        if (scenario == 2) { pending[10] = gen-1; expected = 1; }
+        if (scenario == 3) { fixed_post::PrefetchCompletion(&r,rows[0])[4] = gen-1; expected = 1; }
+        if (scenario == 4) { pending[1] = 13; }
+        if (scenario == 7) {
+            // A valid response cannot consume an old preparation ticket.
+            fixed_post::Request(&r,rows[0],3)[8] = gen-1;
+            expected = 1;
+        }
+        if (scenario == 8) {
+            // An unsafe empty Q must publish its error response before retiring.
+            expected = 1;
+        }
+        if (scenario == 6) {
+            // The leader can wait for the second row while the first is unready.
+            pending[0] = 0;
+            auto completion = fixed_post::PrefetchCompletion(&r,rows[1]);
+            completion[4] = gen;
+            kvaf_device::delayedLine = completion;
+            kvaf_device::generationToRelease = gen+1;
+            kvaf_device::pollsLeft = 3;
+            expected = 1;
+        }
+        if (emptyPair) {
+            // With no newly reserved slot, retain the original order even if both row drains are late.
+            for (auto row : rows) fixed_post::PrefetchCompletion(&r,row)[4] = 0;
+        }
+        for (uint32_t q = 0; q < 4; ++q) {
+            assert(fixed_post::FirstSide(&r,rows,q,states) == expected);
+        }
+        const uint64_t packed = fixed_post::Request(&r,rows[0],0)[14];
+        assert(uint32_t(packed) == originalError && !kvaf_device::delayedLine);
+        if (scenario == 4) assert(pending[1] == 13);
+    }
+}
+#endif
+
 int main() {
-    alignas(128) std::array<uint64_t,(257+32)*16> scratch{};
+    alignas(128) std::array<uint64_t,(257+32+8)*16> scratch{};
     // Use a nonidentity schedule and SQ/CQ cursors near wrap.
     TerminalRowSchedule schedule{};
     rotating::Context ctx{};
@@ -142,6 +265,12 @@ int main() {
     std::array<uint32_t,32*1024> flags{};
     r.flags=uint64_t(flags.data()); r.options=1; r.reserved[8]=1;
     for(uint32_t t=0;t<32;++t)schedule.order[t]=(t*11)%32;
+#if KVIP_FIXED_READY_PAIR
+    TestPairChoice(r);
+#endif
+#if KVIP_FIXED_PRIVATE_TOKEN_CAP
+    TestTokenCredit();
+#endif
     for(uint32_t run=0;run<6;++run) {
         const bool clocks=run%2;
         slowPrivate=run==5;
@@ -233,6 +362,10 @@ int main() {
                 }
                 assert(saved.issued==queue.issued && saved.seen==queue.consumed);
                 assert(posts[i].error==0);
+#if KVIP_FIXED_PRIVATE_TOKEN_CAP
+                // A stranded credit on the same owner cancels other unissued work.
+                if (run==3 && saved.error==9 && saved.issued==saved.seen) continue;
+#endif
                 if(queue.injectError){assert(saved.error==13 && saved.seen==1 && !saved.success);continue;}
                 if(queue.neverReady){assert(saved.error==11 && saved.issued==1 && !saved.seen);continue;}
                 assert(!saved.error && saved.success==src.batches.count);

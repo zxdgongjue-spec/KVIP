@@ -11,6 +11,12 @@ run_dedicated_post() {
         report=report-row-cq
         seed=reuse-row-plan
         first=8
+    elif [[ ${PEER_MATRIX_STUDY:-} == dedicated-post-progress || ${PEER_MATRIX_STUDY:-} == dedicated-post-credit ]]; then
+        local suffix=${PEER_MATRIX_STUDY#dedicated-post-}
+        check="check-$suffix"
+        report="report-$suffix"
+        seed="reuse-$suffix-plan"
+        first=8
     fi
     local -a order
     "$PYTHON" -B "$tool" select "$out" >&3
@@ -30,7 +36,7 @@ run_dedicated_post() {
                 basis=$(matrix_local_placement "$group" 32 "$block")
             fi
             order=(16 8 4)
-            if [[ $report == report-row-cq ]]; then
+            if [[ $first == 8 ]]; then
                 order=(8)
             elif [[ $block == 2 ]]; then
                 order=(4 8 16)

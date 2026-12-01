@@ -17,22 +17,22 @@ case "$mode" in
             "$python" -B - "$work"
         exit
         ;;
-    auto) [[ ${5:-} == dedicated-post || ${5:-} == dedicated-post-natural || ${5:-} == dedicated-post-row-cq ]] || { echo 'auto site is supported for the dedicated Post studies only' >&2; exit 2; }
+    auto) [[ ${5:-} == dedicated-post || ${5:-} == dedicated-post-natural || ${5:-} == dedicated-post-row-cq || ${5:-} == dedicated-post-progress || ${5:-} == dedicated-post-credit ]] || { echo 'auto site is supported for the dedicated Post studies only' >&2; exit 2; }
           site=AUTO; card=$4 ;;
     b12) site=B12; card=${4-4} ;;
     b16) site=B16; card=${4-0} ;;
     b20) site=B20; card=${4-7} ;;
     b20-npu0) [[ $# == 3 ]] || exit 2; site=B20; card=0 ;;
     b24) site=B24; card=${4-3} ;;
-    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION b12|b16|b20|b24|auto PHYSICAL_CARD [tail-pair|staged-clocks|first-wave-visibility|last-window-pair|ready-cq-prefix|window-flow|window-phase|window-w2-natural|window-tail-factorial|cq-credit-flow|dedicated-post|dedicated-post-natural|dedicated-post-row-cq]" >&2; exit 2 ;;
+    *) echo "Usage: large_q4_matrix.sh REPOSITORY REVISION b12|b16|b20|b24|auto PHYSICAL_CARD [tail-pair|staged-clocks|first-wave-visibility|last-window-pair|ready-cq-prefix|window-flow|window-phase|window-w2-natural|window-tail-factorial|cq-credit-flow|dedicated-post|dedicated-post-natural|dedicated-post-row-cq|dedicated-post-progress|dedicated-post-credit]" >&2; exit 2 ;;
 esac
 [[ $card =~ ^[0-7]$ ]] || { echo "Select one physical NPU, 0 through 7: $card" >&2; exit 2; }
 unset PEER_MATRIX_TAIL PEER_MATRIX_STUDY PEER_MATRIX_PHASE_ARM KVIP_LARGE_MATRIX_THREE_BATCH KVIP_LARGE_MATRIX_FINAL_BATCHES KVIP_LARGE_MATRIX_FINAL_SHAPE
 if (( $# == 5 )); then
-    [[ $5 == tail-pair || $5 == staged-clocks || $5 == first-wave-visibility || $5 == last-window-pair || $5 == ready-cq-prefix || $5 == window-flow || $5 == window-phase || $5 == window-w2-natural || $5 == window-tail-factorial || $5 == cq-credit-flow || $5 == dedicated-post || $5 == dedicated-post-natural || $5 == dedicated-post-row-cq ]] || { echo "Unknown matrix study: $5" >&2; exit 2; }
+    [[ $5 == tail-pair || $5 == staged-clocks || $5 == first-wave-visibility || $5 == last-window-pair || $5 == ready-cq-prefix || $5 == window-flow || $5 == window-phase || $5 == window-w2-natural || $5 == window-tail-factorial || $5 == cq-credit-flow || $5 == dedicated-post || $5 == dedicated-post-natural || $5 == dedicated-post-row-cq || $5 == dedicated-post-progress || $5 == dedicated-post-credit ]] || { echo "Unknown matrix study: $5" >&2; exit 2; }
     export PEER_MATRIX_STUDY="$5"
 fi
-if [[ ${PEER_MATRIX_STUDY:-} == dedicated-post || ${PEER_MATRIX_STUDY:-} == dedicated-post-natural || ${PEER_MATRIX_STUDY:-} == dedicated-post-row-cq ]]; then
+if [[ ${PEER_MATRIX_STUDY:-} == dedicated-post || ${PEER_MATRIX_STUDY:-} == dedicated-post-natural || ${PEER_MATRIX_STUDY:-} == dedicated-post-row-cq || ${PEER_MATRIX_STUDY:-} == dedicated-post-progress || ${PEER_MATRIX_STUDY:-} == dedicated-post-credit ]]; then
     python=/usr/local/python3.12.13/bin/python3
     [[ -x $python ]] || python=python3
     site=$(git -C "$repo" show "${rev}:tests/operators/lifetch/support/large_batch_placement.py" |

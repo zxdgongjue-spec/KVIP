@@ -80,7 +80,9 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
         raise ValueError("Unexpected LI combination or capture shape")
     policy = os.environ.get("PEER_MATRIX_TAIL", "fine_order")
     study = os.environ.get("PEER_MATRIX_STUDY")
-    row_owned_prefetch = study == "dedicated-post-row-cq"
+    private_progress = study == "dedicated-post-progress"
+    private_token_cap = 128 if study == "dedicated-post-credit" else 0
+    row_owned_prefetch = study in ("dedicated-post-row-cq", "dedicated-post-progress", "dedicated-post-credit")
     dedicated_natural = row_owned_prefetch or study == "dedicated-post-natural"
     if dedicated_natural:
         post_cores = int(os.environ["PEER_DEDICATED_POST"])
@@ -145,6 +147,10 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
         kwargs = {"post_cores": post_cores} if dedicated_natural else {}
         if row_owned_prefetch:
             kwargs["row_owned_prefetch"] = True
+        if private_token_cap:
+            kwargs["private_token_cap"] = private_token_cap
+        if private_progress:
+            kwargs["private_progress"] = True
         tail_symbol, tail_key = attach(states, timed, "fine_order", **kwargs)
         if tail_symbol != f"v9_parallel_terminal_large_bs{batch}_fine_order":
             raise ValueError(f"Unexpected measured tail: {tail_symbol}")
@@ -224,6 +230,8 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
                       measured_scorer=launch.matrix_scorer, natural_phase_arm="off", natural_phase_step_ticks=0,
                       prefetch_pool_tokens=0, terminal_long_row_batches=4, terminal_final_shape="original")
         proofs["row_owned_prefetch"] = row_owned_prefetch
+        proofs["private_progress"] = private_progress
+        proofs["private_token_cap"] = private_token_cap
         collect_natural(ex, proofs, torch, states, frozen, sequence, config, directory, timed, post_cores)
     if factorial:
         batches = final_batches if credit else (3 if arm in ("three", "both") else 4)

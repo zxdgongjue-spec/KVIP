@@ -13,8 +13,8 @@ from four_rank_tail_clocks import expected_final_prefixes
 
 
 @pytest.mark.parametrize(("have_plan", "previous"), [(True, True), (True, False), (False, False)])
-@pytest.mark.parametrize("by_row", [False, True])
-def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path, monkeypatch, have_plan, previous, by_row):
+@pytest.mark.parametrize(("by_row", "progress", "cap"), [(False, False, 0), (True, False, 0), (True, True, 0), (True, False, 128)])
+def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path, monkeypatch, have_plan, previous, by_row, progress, cap):
     import dedicated_post_worker as worker
 
     path = tmp_path / "journal.npz"
@@ -31,7 +31,7 @@ def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path,
                               terminal_final_shape="original", pages=None) for i in range(10)]
     original = [dict(row_window_prefetch=[i], row_query_final=[i]) for i in range(10)]
     width = 8 if by_row else 16
-    proofs = dict(traffic=original, schedules=[None]*10, row_owned_prefetch=by_row)
+    proofs = dict(traffic=original, schedules=[None]*10, row_owned_prefetch=by_row, private_progress=progress, private_token_cap=cap)
     events = []
     phase = "official"
     def validate(state, _, i):
@@ -54,6 +54,10 @@ def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path,
         i = state.index
         digest = "clock-other" if phase == "clock" and i == 2 else i
         stamps = dict(us=i)
+        if cap:
+            stamps["credit_by_owner"] = [dict(owner=i) for i in range(8)]
+        if progress:
+            stamps["pair_finish_order_codes"] = [2]*16
         if by_row and mhz:
             stamps["row_prefetch"] = dict(drained_rows=32)
         return stamps, {"digest": digest}, {"index": i}, np.full((32,4), i)
@@ -63,7 +67,9 @@ def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path,
         assert offsets.shape == (10,32,4)
         path.write_bytes(b"measured-plan")
 
-    def bind(states, inputs, timed, journals, offsets, cores, *, row_owned_prefetch=False):
+    def bind(states, inputs, timed, journals, offsets, cores, *, row_owned_prefetch=False, private_progress=False, private_token_cap=0):
+        assert private_token_cap == cap
+        assert private_progress == progress
         assert row_owned_prefetch == by_row and cores == width
         assert events.count("restore") == 10 and stream.synchronize.called
         events.append("bind")
@@ -84,7 +90,7 @@ def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path,
     monkeypatch.setattr(worker, "time_fixed", measure_fixed)
     monkeypatch.setattr(worker, "validate_physical_operands", lambda *_: None)
     monkeypatch.setattr(worker, "read_schedule", lambda *_: None)
-    monkeypatch.setattr(worker, "verify_call", lambda state, *_: (None, state.index, None))
+    monkeypatch.setattr(worker, "verify_call", lambda state, *_: (None, state.index, {"pair_finish_order_codes": [3]*16, "credit_by_owner": [dict(owner=i) for i in range(8)]}))
     worker.collect_natural(None, proofs, torch, states, frozen, SimpleNamespace(inputs=None), None, tmp_path/"path", None, width)
     assert events == ["official-read"]*10 + ["clock"] + ["clock-read"]*10 + ["restore"]*10 + ["bind", "paired-time" if previous else "fixed"]
     assert proofs["committed_work"] == [{"digest":i} for i in range(10)]
@@ -92,7 +98,12 @@ def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path,
     assert proofs["dedicated_clock_work_matches"] == 8
     assert proofs["fixed_work"] == list(range(10)) and proofs["fixed_get_checked_calls"] == 10
     assert len(proofs.get("row_prefetch_diagnostics", [])) == 10 * by_row
+    if cap:
+        assert all(proofs["private_credit_by_owner"][key] == [[dict(owner=i) for i in range(8)]]*10 for key in ("natural", "clock", "fixed"))
+    if progress:
+        assert proofs["pair_finish_order_codes"] == dict(natural=[[2]*16]*10, clock=[[2]*16]*10, fixed=[[3]*16]*10)
     if previous:
+        assert proofs["fixed_performance"]["private_progress"] == progress
         assert proofs["fixed_performance"]["row_owned_prefetch"] == by_row
         assert proofs["fixed_performance"]["previous_cell"] == str(tmp_path/"old-cell")
         assert proofs["fixed_performance"]["unprofiled_graph_us"] == [1000]*3
@@ -233,3 +244,42 @@ def test_prefetch_clock_uses_actual_row_and_folds_only_after_all_index_chunks(fa
             changed[:] = 0
         with pytest.raises(ValueError, match="R31"):
             read_row_prefetch(data, {"pairs": rows}, 2)
+
+
+def test_team_finish_order_checks_the_device_decision_against_both_rows():
+    from dedicated_post_worker import pair_finish_order
+    scratch = np.zeros((SCRATCH_LINES + 32, 16), dtype=np.int64)
+    pairs = [[row, 31 - row] for row in range(16)]
+    tails = [[0]*4 for _ in range(32)]
+    tails[31][3] = 2
+    for row, _ in pairs:
+        scratch[1 + 8*row, 14] = (2 if row == 0 else 3) << 32
+    assert pair_finish_order(scratch, {"pairs": pairs}, tails) == [2] + [3]*15
+    for bad in (0, 3 << 32, 4 << 32, (1 << 32) + 1):
+        scratch[1, 14] = bad
+        with pytest.raises(ValueError, match="retirement decision"):
+            pair_finish_order(scratch, {"pairs": pairs}, tails)
+
+
+def test_private_credit_verifies_token_charges_by_owner_and_real_batch():
+    from dedicated_post_worker import read_owner_credit
+    pairs = [[r, 31-r] for r in range(16)]
+    scratch = np.zeros((SCRATCH_LINES + 32 + 8, 16), dtype=np.int64)
+    records = scratch[-8:]
+    tails = [[0]*4 for _ in range(32)]
+    tails[0][0] = 150
+    tails[31][0] = 25
+    for owner, row in enumerate(records):
+        row[:3] = [1, owner+1, 128]
+    # Owner 0, separate private queues for r0/q0 and r31/q0. The
+    # indivisible 150-token request may proceed alone after the 25 retire.
+    records[0, 3:13] = [150, 1, 3, 175, 175, 0, 0, 150, 2, 2]
+    result = read_owner_credit(scratch, {"pairs": pairs}, tails, 128)
+    assert result[0] == dict(owner=0, posted_tokens=175, retired_tokens=175, peak_tokens=150,
+                             max_batch_tokens=150, oversize_alone=1, blocked_Qs=2)
+    for field, bad in ((0,0), (3,151), (4,0), (5,4), (6,176), (7,150), (8,25), (9,1), (11,3), (12,1)):
+        old = records[0, field]
+        records[0, field] = bad
+        with pytest.raises(ValueError, match="credit receipt"):
+            read_owner_credit(scratch, {"pairs": pairs}, tails, 128)
+        records[0, field] = old

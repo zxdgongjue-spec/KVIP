@@ -24,7 +24,15 @@ __aicore__ inline void FlushLine(__gm__ uint64_t* line) {
 }
 __aicore__ inline bool Flag(__gm__ uint64_t* line) {
     kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), sizeof(*line));
+#if KVIP_FIXED_READY_PAIR || KVIP_FIXED_PRIVATE_TOKEN_CAP
+    // A ready ticket publishes both of its 64-byte device-cache lines.
+    // Load the upper generation/error fields from this invocation as well.
+    if (*reinterpret_cast<__gm__ volatile uint64_t*>(line) != 1) return false;
+    kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line+8), sizeof(*line));
+    return true;
+#else
     return *reinterpret_cast<__gm__ volatile uint64_t*>(line) == 1;
+#endif
 }
 __aicore__ inline void Release(__gm__ uint64_t* line) {
     // Complete payload writeback before publishing the flag. Exactly one writer per line.
@@ -101,7 +109,11 @@ __aicore__ inline void Reset(__gm__ Binding* r) {
     SetFlag<HardEvent::V_S>(EVENT_ID0);
     WaitFlag<HardEvent::V_S>(EVENT_ID0);
 }
-__aicore__ inline void Publish(__gm__ Binding* r, uint32_t row, uint32_t q, const RowState& state) {
+__aicore__ inline void Publish(__gm__ Binding* r, uint32_t row, uint32_t q, const RowState& state
+#if KVIP_FIXED_READY_PAIR
+                               , bool emptyPairLeader = false
+#endif
+                               ) {
     auto line = Request(r, row, q);
     // VF reset bypassed scalar cache; acquire the cleared line before changing payload.
     FlushLine(line);
@@ -116,7 +128,13 @@ __aicore__ inline void Publish(__gm__ Binding* r, uint32_t row, uint32_t q, cons
     line[11] = state.priorJournalCount;
     line[12] = state.scan;
     line[13] = state.total;
+#if KVIP_FIXED_READY_PAIR
+    // The same Q0 that publishes this prepared ticket later publishes the choice.
+    // Borrowed Index consumes only the low 32-bit TopK error.
+    line[14] = uint64_t(state.topError) | (uint64_t(emptyPairLeader ? 3U : 0U) << 32);
+#else
     line[14] = state.topError;
+#endif
     line[15] = state.slotBase;
     Release(line);
 }
@@ -126,6 +144,73 @@ __aicore__ inline void AwaitReady(__gm__ Binding* r, uint32_t row, uint32_t q) {
 __aicore__ inline void Await(__gm__ Binding* r, uint32_t row, uint32_t q) {
     while (!Flag(Response(r,row,q))) {}
 }
+
+#if KVIP_FIXED_READY_PAIR
+// Once observed, each prerequisite remains true until all four Qs retire this row.
+// A clean empty Q writes its own private status only when retiring; awaiting a
+// response for it here would create a circular dependency. Unsafe Qs (even
+// empty ones) follow the Post owner's error path and must publish a response.
+struct RowPrerequisites {
+    uint32_t tickets = 15;
+    uint32_t transport = 0;
+    bool prefetch = false;
+};
+__aicore__ inline bool RetirementReady(__gm__ Binding* r, uint32_t row, uint32_t gen,
+                                       RowPrerequisites& rem) {
+    for (uint32_t mask = rem.tickets; mask; mask &= mask-1) {
+        const uint32_t q = __builtin_ctz(mask), bit = 1U << q;
+        auto request = Request(r,row,q);
+        FlushLine(request);
+        auto ticket = reinterpret_cast<__gm__ volatile uint64_t*>(request);
+        if (ticket[0] == 1 && ticket[8] == gen) {
+            rem.tickets &= ~bit;
+            if (ticket[2] || !ticket[9]) rem.transport |= bit;
+        }
+    }
+    for (uint32_t mask = rem.transport; mask; mask &= mask-1) {
+        const uint32_t q = __builtin_ctz(mask);
+        auto response = Response(r,row,q);
+        FlushLine(response);
+        auto status = reinterpret_cast<__gm__ volatile uint64_t*>(response);
+        if (status[0] == 1 && status[10] == gen) rem.transport &= ~(1U << q);
+    }
+    if (rem.tickets || rem.transport) return false;
+    if (!rem.prefetch) {
+        auto receipt = PrefetchCompletion(r,row);
+        FlushLine(receipt);
+        rem.prefetch = reinterpret_cast<__gm__ volatile uint64_t*>(receipt)[4] == gen;
+    }
+    return rem.prefetch;
+}
+
+__aicore__ inline uint32_t FirstSide(__gm__ Binding* r, const uint32_t* rows,
+                                     uint32_t q, const RowState* states) {
+    // Pack snapshots row->slots after all four Qs have reserved their slots.
+    // Thus every team member knows the same empty-pair result without polling.
+    if (states[0].total == states[0].priorSlots && states[1].total == states[1].priorSlots)
+        return 0;
+    auto leader = Request(r,rows[0],0);
+    const uint32_t gen = states[0].generation;
+    if (q) {
+        // Reset cleared the current capture's ready bit. The distinguishing
+        // generation alone is insufficient when a replay restores old input.
+        auto ticket = reinterpret_cast<__gm__ volatile uint64_t*>(leader);
+        for (;;) {
+            // The choice lives in the second half of the 128-byte ticket.
+            FlushLine(leader);
+            if (ticket[0] != 1 || ticket[8] != gen) continue;
+            const uint32_t code = uint32_t(ticket[14] >> 32);
+            if (code) return code == 2 ? 1U : 0U;
+        }
+    }
+    RowPrerequisites pending[2]{};
+    uint32_t first = 0;
+    while (!RetirementReady(r,rows[first],states[first].generation,pending[first])) first ^= 1;
+    leader[14] = uint64_t(states[0].topError) | (uint64_t(first+1) << 32);
+    FlushLine(leader);
+    return first;
+}
+#endif
 
 // Record exactly the commit boundaries. Empty polls, zero-length Qs, and error CQEs
 // cannot produce successful completion clocks.
@@ -153,6 +238,9 @@ struct Job {
     uint32_t generation;
     bool indexReady;
 };
+#if KVIP_FIXED_PRIVATE_TOKEN_CAP
+#include "fixed_token_credit.h"
+#endif
 
 __aicore__ inline void Start(Job& job, __gm__ Binding* r, __gm__ rotating::Context* ctx, bool timed) {
     auto& s = job.progress;
@@ -229,6 +317,9 @@ __aicore__ inline void Serve(__gm__ Binding* r, uint32_t agent, uint32_t physica
     const bool timed = control[1] != 0;
     constexpr uint32_t nJobs = kRows*kQueries/kAgents;
     Job jobs[nJobs]{};
+#if KVIP_FIXED_PRIVATE_TOKEN_CAP
+    PrivateTokenCredit tokenCredit{};
+#endif
     uint32_t used = 0;
     for (uint32_t team = 0; team < 16; ++team) {
         uint32_t q = (agent+kAgents-team%kAgents)%kAgents;
@@ -273,6 +364,9 @@ __aicore__ inline void Serve(__gm__ Binding* r, uint32_t agent, uint32_t physica
 #if !KVIP_FIXED_ROW_PREFETCH
             auto seen = s.seen;
 #endif
+#if KVIP_FIXED_PRIVATE_TOKEN_CAP
+            tokenCredit.Advance(s,job.port,bit);
+#else
             joint_tail::PollOne(s,job.port);
 #if !KVIP_FIXED_ROW_PREFETCH
             progress |= s.seen != seen;
@@ -282,6 +376,7 @@ __aicore__ inline void Serve(__gm__ Binding* r, uint32_t agent, uint32_t physica
                 s.error = job.port.Invalid();
                 s.stop = true;
             }
+#endif
             if (joint_tail::Settled(s)) {
                 active &= ~bit;
 #if KVIP_FIXED_ROW_PREFETCH
@@ -338,6 +433,9 @@ __aicore__ inline void Serve(__gm__ Binding* r, uint32_t agent, uint32_t physica
         }
 #endif
     }
+#if KVIP_FIXED_PRIVATE_TOKEN_CAP
+    tokenCredit.Publish(r,agent);
+#endif
 }
 __aicore__ inline void LoadSettled(__gm__ Binding* r, uint32_t row, uint32_t q,
                                   const RowState& state, joint_tail::Saved& s) {

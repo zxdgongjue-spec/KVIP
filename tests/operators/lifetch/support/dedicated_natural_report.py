@@ -8,13 +8,47 @@ from statistics import mean
 from dedicated_post_report import (BLOCKS, CLOCKS, CORES, DIGEST, REFERENCE_FILE, compare_work,
                                    cuts, display, events, field, load, original, reference,
                                    require, sha)
+from dedicated_post_previous import NATURAL_MODE, ROW_MODE, PROGRESS_MODE, CREDIT_MODE, matches_roles
+from dedicated_credit_report import read_private_credit, credit_report
 from large_matrix_tail_report import read_work
 from large_q4_combined_report import checked_block, portable_summary
 from reporting import atomic_json
 from window_tail_factorial_report import matching_serial
 
 
-def candidate(out, group, block, post, *, row_cq=False):
+ROUTE_GRAPHS = ("natural", "fixed", "clock")
+
+
+def read_pair_routes(data, group, cell):
+    routes = data.get("pair_finish_order_codes")
+    require(isinstance(routes, dict) and set(routes) == set(ROUTE_GRAPHS),
+            f"Missing measured two-row route graphs at {cell}")
+    for graph in ROUTE_GRAPHS:
+        calls = routes[graph]
+        require(isinstance(calls, list) and len(calls) == 10,
+                f"Incomplete ten-call {graph} two-row routes at {cell}")
+        for i, codes in enumerate(calls, 1):
+            require(isinstance(codes, list) and len(codes) == 16
+                    and all(type(v) is int and v in (1, 2, 3) for v in codes),
+                    f"Incomplete {graph} call {i} two-row route markers at {cell}")
+            if group == 2:
+                require(all(v == 3 for v in codes), f"Unexpected final GET route in G2 {graph} call {i} at {cell}")
+    return routes
+
+
+def summarize_pair_routes(rows):
+    # Keep the three independent executions separate. Counts cover actual group
+    # completions and the original per-call records retain team order.
+    result = {}
+    for graph in ROUTE_GRAPHS:
+        by_block = {b: r["pair_routes"][graph] for b, r in rows.items()}
+        histogram = [sum(codes.count(i) for calls in by_block.values() for codes in calls) for i in (1, 2, 3)]
+        result[graph] = dict(first_row_first=histogram[0], second_row_first=histogram[1],
+                             both_zero_get=histogram[2], codes_by_block=by_block)
+    return result
+
+
+def candidate(out, group, block, post, *, study=NATURAL_MODE):
     base = out / f"p{post}"
     times, version, identity = checked_block(out, group, 32, block,
         published=portable_summary(out, REFERENCE_FILE)[group, 32], results_root=base)
@@ -27,8 +61,8 @@ def candidate(out, group, block, post, *, row_cq=False):
             and data.get("terminal_long_row_batches") == 4 and data.get("terminal_final_shape") == "original"
             and data.get("fixed_get_checked_calls") == data.get("four_batch_boundaries_checked_calls") == 10,
             f"Missing natural workload, dedicated roles, fixed-work audit or batch receipts at {cell}")
-    require(data.get("row_owned_prefetch", False) is row_cq and (not row_cq or post == 8),
-            f"Incorrect prefetch CQ ownership at {cell}")
+    require(matches_roles(data, study) and (study == NATURAL_MODE or post == 8),
+            f"Incorrect dedicated private or prefetch role at {cell}")
     digest = data["fixed_plan_sha256"]
     require(DIGEST.fullmatch(digest) and sha(out/f"g{group}/frozen-plan.npz") == digest,
             f"Changed diagnostic plan at {cell}")
@@ -60,7 +94,9 @@ def candidate(out, group, block, post, *, row_cq=False):
     require(event is not None, f"Missing ten-call event-only timing at {cell}")
     return dict(times=times, graph=event, cq=cq, clock_counts=clock_count, clock_exact=clock_exact,
                 workload=(work, traffic, cuts(traffic)), version=version, identity=identity,
-                digest=digest, fixed_work=fixed_work, prefetch_clocks=data.get("row_prefetch_diagnostics"))
+                digest=digest, fixed_work=fixed_work, prefetch_clocks=data.get("row_prefetch_diagnostics"),
+                private_credit=read_private_credit(data, traffic, cell) if study == CREDIT_MODE else None,
+                pair_routes=read_pair_routes(data, group, cell) if study == PROGRESS_MODE else None)
 
 
 @lru_cache(maxsize=48)
@@ -170,14 +206,14 @@ def show_cell(row, group, block, post):
           display((row["graph"], row["times"]["LI"], row["times"]["tail"])))
 
 
-def report(out, group, *, row_cq=False):
+def report(out, group, *, study=NATURAL_MODE):
     from dedicated_post_previous import report_fixed_delta, report_previous_natural
 
     paths = {b: original(out, group, b) for b in BLOCKS}
     old = {b: reference(out, cell, group, b) for b, cell in paths.items() if cell}
     controls = {b: dict(r["times"], graph=r["event_graph"]) for b, r in old.items()}
-    posts = (8,) if row_cq else CORES
-    cells = {p: {b: candidate(out, group, b, p, row_cq=row_cq) for b in BLOCKS} for p in posts}
+    posts = CORES if study == NATURAL_MODE else (8,)
+    cells = {p: {b: candidate(out, group, b, p, study=study) for b in BLOCKS} for p in posts}
     first = cells[posts[0]][1]
     published = portable_summary(out, REFERENCE_FILE)[group, 32]
     serial = matching_serial(out, group, 32, published, first["identity"])
@@ -236,11 +272,21 @@ def report(out, group, *, row_cq=False):
                              paired=diffs, profiled_serial_gain_pct=graph_gain,
                              cq_diagnostic_count_matches={b:r["clock_counts"] for b,r in rows.items()},
                              cq_diagnostic_ordered_matches={b:r["clock_exact"] for b,r in rows.items()})
-        results[post]["vs_previous_fixed"] = report_fixed_delta(out, group, post, rows, row_cq=row_cq)
-        if row_cq:
-            results[post]["vs_previous_natural"] = report_previous_natural(out, group, post, rows)
+        results[post]["vs_previous_fixed"] = report_fixed_delta(out, group, post, rows, study=study)
+        if study in (PROGRESS_MODE, CREDIT_MODE):
+            from dedicated_serial_target import report_targets
+            results[post]["same_card_targets"] = report_targets(out, group, serial, rows, published)
+        if study == CREDIT_MODE:
+            results[post]["private_credit_by_owner"] = credit_report(tag, rows)
+        if study == PROGRESS_MODE:
+            routes = summarize_pair_routes(rows)
+            results[post]["pair_finish_order"] = routes
+            for graph, r in routes.items():
+                print(f"{tag} P{post} {graph} row1_first/row2_first/both_zero_GET="
+                      f"{r['first_row_first']}/{r['second_row_first']}/{r['both_zero_get']} teams=320")
+        if study in (ROW_MODE, PROGRESS_MODE, CREDIT_MODE):
+            results[post]["vs_previous_natural"] = report_previous_natural(out, group, post, rows, study)
             results[post]["row_prefetch_clock_graph"] = row_clock_report(tag, rows)
-    study = "dedicated-post-row-cq" if row_cq else "dedicated-post-natural"
     path = out / f"g{group}-bs32-{study}.json"
     atomic_json(path, dict(site=field(out,"site"), physical_npu=int(field(out,"physical_npu")), group=group,
                            batch=32, units="us", original_paths={b:str(c) for b,c in paths.items() if c},

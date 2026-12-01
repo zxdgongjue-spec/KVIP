@@ -106,15 +106,15 @@ def row_pair(tmp_path):
         new["row_prefetch_diagnostics"] = [dict(drained_rows=32, owners=list(range(8,40)),
             last_prefetch_observed_from_entry_us=300., max_owner_drain_span_us=7.)]*10
         write(newfile, new)
-        rows[block] = natural.candidate(out,7,block,8,row_cq=True)
+        rows[block] = natural.candidate(out,7,block,8,study=previous.ROW_MODE)
         cells[block] = oldfile.parent
     return out, root, rows, cells
 
 
 def test_new_report_pairs_natural_and_fixed_independently(row_pair):
     out, _, _, cells = row_pair
-    assert previous.find_cell(out,7,1,8,cells[1]/"thp.json",row_cq=True) == cells[1]
-    natural.report(out,7,row_cq=True)
+    assert previous.find_cell(out,7,1,8,cells[1]/"thp.json",study=previous.ROW_MODE) == cells[1]
+    natural.report(out,7,study=previous.ROW_MODE)
     row = previous.load(out/"g7-bs32-dedicated-post-row-cq.json")["candidates"]["8"]
     assert row["vs_previous_fixed"]["1"]["saved_us"] == dict(graph=21., LI=1., tail=20.)
     assert row["vs_previous_natural"]["1"]["saved_us"]["graph"] == 10.
@@ -138,11 +138,11 @@ def test_row_drain_refuses_to_substitute_another_measurement(row_pair, fault):
         old["fixed_work"][3]["tail_by_q"] = "e"*64
     write(path,old)
     if fault == "no_perf":
-        assert previous.find_cell(out,7,1,8,row_cq=True) is None
-        assert previous.find_cell(out,7,1,8,row_cq=True,need_fixed=False) == cells[1]
+        assert previous.find_cell(out,7,1,8,study=previous.ROW_MODE) is None
+        assert previous.find_cell(out,7,1,8,study=previous.ROW_MODE,need_fixed=False) == cells[1]
     else:
         with pytest.raises(ValueError):
-            previous.report_fixed_delta(out,7,8,rows,row_cq=True)
+            previous.report_fixed_delta(out,7,8,rows,study=previous.ROW_MODE)
 
 
 def test_row_owned_plan_prefers_previous_natural_and_survives_relabeling(row_pair):
@@ -151,7 +151,7 @@ def test_row_owned_plan_prefers_previous_natural_and_survives_relabeling(row_pai
     path = out / "g7/frozen-plan.npz"
     expected = path.read_bytes()
     path.unlink()
-    reuse_plan(out,7,row_cq=True)
+    reuse_plan(out,7,study=previous.ROW_MODE)
     assert path.read_bytes() == expected
 
 
@@ -162,3 +162,243 @@ def test_row_clocks_only_aggregate_count_matched_graphs(row_pair):
     isolated = natural.row_clock_report("G7 BS32", rows)
     assert isolated["count_matched_calls"] == 10
     assert isolated["means_us"]["last_prefetch_observed_from_entry_us"] == 300.
+
+
+@pytest.fixture
+def progress_pair(row_pair):
+    out, _, _, _ = row_pair
+    old = out.parent / f"large-q4-{previous.ROW_MODE}-B20-NPU7-{previous.ROW_CQ}-boot"
+    shutil.copytree(out, old)
+    (old/"native.txt").write_text(previous.ROW_CQ)
+    rows = {}
+    for block in previous.BLOCKS:
+        rel = f"p8/g7/bs32/block{block}/fused/packed_result.json"
+        a = previous.load(old/rel)
+        a["identity"]["native"] = previous.ROW_CQ
+        a["fixed_performance"]["mean_us"]["graph"] = 499.
+        for c in a["row_prefetch_diagnostics"]:
+            c["last_prefetch_minus_last_private_cq_us"] = -44.
+        write(old/rel, a)
+        b = previous.load(out/rel)
+        b["private_progress"] = True
+        b["pair_finish_order_codes"] = {
+            graph: [[2] * n + [1] * (16 - n) for _ in range(10)]
+            for n, graph in enumerate(natural.ROUTE_GRAPHS, 1)}
+        b["unprofiled_graph_us"] = [2790.] * 3
+        b["fixed_performance"].update(private_progress=True, previous_cell=str((old/rel).parent),
+                                      unprofiled_graph_us=[4670.]*3, mean_us=dict(graph=495., LI=199., tail=216.))
+        for c in b["row_prefetch_diagnostics"]:
+            c["last_prefetch_minus_last_private_cq_us"] = 28.
+        write(out/rel, b)
+        rows[block] = natural.candidate(out,7,block,8,study=previous.PROGRESS_MODE)
+    return out, old, rows
+
+
+def test_progress_pairs_against_only_row_owned_previous(progress_pair):
+    from dedicated_post_report import reuse_plan
+    out, old, _ = progress_pair
+    plan = out/"g7/frozen-plan.npz"
+    plan.unlink()
+    reuse_plan(out, 7, study=previous.PROGRESS_MODE)
+    assert plan.read_bytes() == (old/"g7/frozen-plan.npz").read_bytes()
+    natural.report(out,7,study=previous.PROGRESS_MODE)
+    r = previous.load(out/"g7-bs32-dedicated-post-progress.json")["candidates"]["8"]
+    for n, graph in enumerate(natural.ROUTE_GRAPHS, 1):
+        stats = r["pair_finish_order"][graph]
+        assert (stats["first_row_first"],stats["second_row_first"],stats["both_zero_get"]) == (320-20*n,20*n,0)
+        assert len(stats["codes_by_block"]["2"]) == 10
+    for b in ("1", "2"):
+        fixed = r["vs_previous_fixed"][b]
+        measured = r["vs_previous_natural"][b]
+        assert fixed["previous_revision"] == measured["previous_revision"] == previous.ROW_CQ
+        assert fixed["saved_us"] == dict(graph=12., LI=0., tail=14.)
+        assert fixed["profiled_saved_us"] == dict(graph=4.)
+        assert measured["saved_us"]["graph"] == 11.
+        assert measured["previous_clock_order"] == dict(private_calls=10,prefetch_later=0,mean_prefetch_minus_private_us=-44.)
+        assert measured["new_clock_order"] == dict(private_calls=10,prefetch_later=10,mean_prefetch_minus_private_us=28.)
+
+
+@pytest.mark.parametrize("fault", ["wrong_root", "bad_natural_role", "bad_fixed_role", "bad_current_role",
+                                   "missing_fixed", "wrong_hot", "wrong_cold", "wrong_window"])
+def test_progress_refuses_missing_foreign_or_unmatched_source(progress_pair, fault):
+    out, old, rows = progress_pair
+    rel = "p8/g7/bs32/block1/fused/packed_result.json"
+    a = previous.load(old/rel)
+    b = previous.load(out/rel)
+    if fault == "wrong_root":
+        (old/"native.txt").write_text(previous.NATURAL)
+    elif fault == "wrong_hot":
+        a["li_hot_binary_sha256"] = "7"*64
+    elif fault == "wrong_cold":
+        a["fixed_performance"]["li_binary_sha256"] = "7"*64
+    elif fault == "bad_natural_role":
+        a["row_owned_prefetch"] = False
+    elif fault == "bad_fixed_role":
+        a["fixed_performance"]["private_progress"] = True
+    elif fault == "bad_current_role":
+        del b["fixed_performance"]["private_progress"]
+    elif fault == "wrong_window":
+        a["fixed_work"][5]["windows"] = "8"*64
+    else:
+        a.pop("fixed_performance")
+    write(old/rel, a)
+    write(out/rel, b)
+    if fault == "missing_fixed":
+        assert previous.find_cell(out,7,1,8,study=previous.PROGRESS_MODE) is None
+        assert previous.find_cell(out,7,1,8,study=previous.PROGRESS_MODE,need_fixed=False) == (old/rel).parent
+        return
+    with pytest.raises(ValueError):
+        previous.report_fixed_delta(out,7,8,rows,study=previous.PROGRESS_MODE)
+
+
+@pytest.mark.parametrize("fault", ["absent", "missing_clock", "short_block", "short_call", "bool", "not_written"])
+def test_progress_requires_device_route_markers(progress_pair, fault):
+    out, _, _ = progress_pair
+    path = out/"p8/g7/bs32/block1/fused/packed_result.json"
+    data = previous.load(path)
+    routes = data["pair_finish_order_codes"]
+    if fault == "absent":
+        del data["pair_finish_order_codes"]
+    elif fault == "missing_clock":
+        del routes["clock"]
+    elif fault == "short_block":
+        routes["natural"].pop()
+    elif fault == "short_call":
+        routes["fixed"][9].pop()
+    else:
+        routes["clock"][5][12] = True if fault == "bool" else 0
+    write(path, data)
+    with pytest.raises(ValueError, match="two-row route"):
+        natural.candidate(out, 7, 1, 8, study=previous.PROGRESS_MODE)
+
+
+def test_progress_g2_zero_get_routes():
+    routes = {k: [[3] * 16 for _ in range(10)] for k in natural.ROUTE_GRAPHS}
+    data = dict(pair_finish_order_codes=routes)
+    assert natural.read_pair_routes(data, 2, "test") == routes
+    routes["clock"][5][8] = 2
+    with pytest.raises(ValueError, match="Unexpected final GET"):
+        natural.read_pair_routes(data, 2, "test")
+
+
+def test_progress_with_only_local_original_and_no_previous_candidate(progress_pair):
+    out, old, _ = progress_pair
+    shutil.rmtree(old)
+    for block in previous.BLOCKS:
+        path = out / f"p8/g7/bs32/block{block}/fused/packed_result.json"
+        data = previous.load(path)
+        del data["fixed_performance"]
+        write(path, data)
+    natural.report(out, 7, study=previous.PROGRESS_MODE)
+    r = previous.load(out/"g7-bs32-dedicated-post-progress.json")["candidates"]["8"]
+    assert r["paired"]["graph"]["blocks"] == [1, 2]
+    assert not r["vs_previous_fixed"] and not r["vs_previous_natural"]
+    assert r["profiled_serial_gain_pct"] is None
+    assert len(r["pair_finish_order"]["fixed"]["codes_by_block"]["1"]) == 10
+
+
+def test_progress_serial_targets_require_identical_graph_protocol(progress_pair, capsys):
+    from dedicated_serial_target import report_targets
+    from large_q4_combined_report import REFERENCE, local_control
+    from test_b20_q4_matrix_report import meta, packed
+
+    out, _, rows = progress_pair
+    group = 7
+    pub = natural.portable_summary(out, natural.REFERENCE_FILE)[group, 32]
+    old = meta(out.parent / "serial-raw", REFERENCE)
+    for block in previous.BLOCKS:
+        packed(old, group, 32, block, "serial", 320 + block, sha=pub["sequence_sha256"])
+    serial = local_control(out, [old.name], pub, "serial", rows[1]["identity"])
+    assert serial["root"] == str(old)
+    clean = report_targets(out, group, serial, rows, pub)
+    assert clean["profiled_graph"]["two_blocks_verified"] is True
+    assert clean["unprofiled_graph"] is None
+    assert "unprofiled_graph=UNAVAILABLE" in capsys.readouterr().out
+
+    alt = meta(out.parent/"another-serial-run", REFERENCE)
+    for block, event_us in ((1, 310.), (2, 380.)):
+        path = packed(alt, group, 32, block, "serial", 405+block, sha=pub["sequence_sha256"])
+        record = previous.load(path)
+        record["unprofiled_graph_us"] = [event_us*10+5, event_us*10, event_us*10-10]
+        write(path,record)
+        pair = report_targets(out, group, serial, rows, pub)
+        event = pair["unprofiled_graph"]
+        assert event["two_blocks_verified"] is (block == 2)
+        assert event["source"] == str(alt)
+        assert pair["profiled_graph"] == clean["profiled_graph"]
+        now = event["by_block"][block]
+        assert now["serial_us"] == event_us and now["candidate_us"] == rows[block]["graph"]
+        assert now["gap15_us"] == pytest.approx(rows[block]["graph"] - event_us * 0.85)
+        assert now["gap20_us"] == pytest.approx(rows[block]["graph"] - event_us * 0.80)
+    assert event["by_block"][1]["gap15_us"] > 0 and event["by_block"][2]["gap20_us"] < 0
+    assert event["paired_mean"]["gap15_us"] == pytest.approx(279.-0.85*345.)
+    (alt/"machine_id.txt").write_text("foreign")
+    assert report_targets(out, group, serial, rows, pub)["unprofiled_graph"] is None
+
+
+@pytest.fixture
+def credited(progress_pair):
+    out, old, _ = progress_pair
+    for b in previous.BLOCKS:
+        path = out/f"p8/g7/bs32/block{b}/fused/packed_result.json"
+        record = previous.load(path)
+        record.pop("pair_finish_order_codes")
+        record.update(private_token_cap=128, private_progress=False)
+        record["fixed_performance"].update(private_token_cap=128, private_progress=False)
+        record["private_credit_by_owner"] = {
+            graph: [[dict(owner=i, posted_tokens=1024, retired_tokens=1024, peak_tokens=128,
+                          max_batch_tokens=90, oversize_alone=0, blocked_Qs=i % 2)
+                     for i in range(8)] for _ in range(10)] for graph in natural.ROUTE_GRAPHS}
+        write(path,record)
+    return out, old
+
+
+def test_credit_pairs_with_row_owned_parent_and_reports_trigger(credited):
+    out, old = credited
+    natural.report(out, 7, study=previous.CREDIT_MODE)
+    row = previous.load(out/"g7-bs32-dedicated-post-credit.json")["candidates"]["8"]
+    assert "pair_finish_order" not in row
+    assert row["vs_previous_fixed"]["1"]["previous_revision"] == previous.ROW_CQ
+    for b in previous.BLOCKS:
+        assert row["vs_previous_natural"][str(b)]["previous_cell"].startswith(str(old))
+    for graph in natural.ROUTE_GRAPHS:
+        receipt = row["private_credit_by_owner"][graph]
+        assert receipt["blocked_calls"] == 20 and receipt["blocked_Q_occurrences"] == 80
+        assert receipt["max_owner_peak_tokens"] == 128 and receipt["posted_tokens"] == 20*8192
+        assert len(receipt["records_by_block"]["2"][9]) == 8
+    assert row["same_card_targets"]["unprofiled_graph"] is None
+
+
+@pytest.mark.parametrize("fault", ["missing", "wrong_owner", "overflow", "bad_retire", "wrong_payload",
+                                   "oversize", "blocked", "progress", "wrong_cap", "short_graph"])
+def test_credit_rejects_unverified_counters_and_combined_treatment(credited, fault):
+    out, _ = credited
+    file = out/"p8/g7/bs32/block1/fused/packed_result.json"
+    r = previous.load(file)
+    counts = r["private_credit_by_owner"]["natural"][0]
+    x = counts[0]
+    if fault == "missing": del r["private_credit_by_owner"]
+    if fault == "wrong_owner": x["owner"] = 1
+    if fault == "overflow": x["peak_tokens"] = 129
+    if fault == "bad_retire": x["retired_tokens"] -= 1
+    if fault == "wrong_payload": x.update(posted_tokens=1023,retired_tokens=1023)
+    if fault == "oversize": x["oversize_alone"] = 1
+    if fault == "blocked": x["blocked_Qs"] = 17
+    if fault == "progress": r["private_progress"] = True
+    if fault == "wrong_cap": r["private_token_cap"] = 127
+    if fault == "short_graph": r["private_credit_by_owner"]["fixed"].pop()
+    write(file,r)
+    with pytest.raises(ValueError):
+        natural.candidate(out,7,1,8,study=previous.CREDIT_MODE)
+
+
+def test_credit_allows_indivisible_oversize_only_and_zero_get():
+    from dedicated_credit_report import read_private_credit
+    rec = {g:[[dict(owner=i, posted_tokens=0, retired_tokens=0, peak_tokens=0, max_batch_tokens=0,
+                    oversize_alone=0, blocked_Qs=0) for i in range(8)] for _ in range(10)] for g in natural.ROUTE_GRAPHS}
+    traffic = [dict(final=0) for _ in range(10)]
+    assert read_private_credit(dict(private_credit_by_owner=rec), traffic, "zero") == rec
+    traffic[0]["final"] = 190
+    rec["natural"][0][3].update(posted_tokens=190, retired_tokens=190, peak_tokens=190,
+                                 max_batch_tokens=190, oversize_alone=1)
+    assert read_private_credit(dict(private_credit_by_owner=rec), traffic, "oversize") == rec

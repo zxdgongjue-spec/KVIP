@@ -99,7 +99,14 @@ __aicore__ inline void Run(GM_ADDR binding,const uint32_t* rows,uint32_t q,RowSt
     const uint32_t block = GetBlockIdx();
     const uint32_t team = block / 4;
     FlushTracePair(r,rows,q);
+#if KVIP_FIXED_READY_PAIR
+    const bool noFinal = !q && states[0].total == states[0].priorSlots &&
+                         states[1].total == states[1].priorSlots;
+    fixed_post::Publish(r,rows[0],q,states[0],noFinal);
+    fixed_post::Publish(r,rows[1],q,states[1]);
+#else
     for (uint32_t side=0; side<2; ++side) fixed_post::Publish(r,rows[side],q,states[side]);
+#endif
     if (team < kPostTeams) {
         fixed_post::Serve(r,block,block);
         for (uint32_t side=0; side<2; ++side) AwaitIndex(r,rows[side],q,states[side]);
@@ -121,7 +128,13 @@ __aicore__ inline void Run(GM_ADDR binding,const uint32_t* rows,uint32_t q,RowSt
 
     // Each original lane rejoins its original Q after both stages have
     // finished. Preserve the four-Q shared commit and the common row order.
+#if KVIP_FIXED_READY_PAIR
+    const uint32_t first = fixed_post::FirstSide(r,rows,q,states);
+    for (uint32_t ordinal=0; ordinal<2; ++ordinal) {
+        const uint32_t side = first ^ ordinal;
+#else
     for (uint32_t side=0; side<2; ++side) {
+#endif
         const uint32_t row = rows[side];
         joint_tail::Saved saved{};
         fixed_post::LoadSettled(r,row,q,states[side],saved);

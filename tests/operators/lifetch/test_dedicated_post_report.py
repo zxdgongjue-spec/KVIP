@@ -125,7 +125,8 @@ def test_resume_interrupted_seed_requires_hardware_input_and_all_ten_calls(tmp_p
 
 
 @pytest.mark.parametrize("mode,suffix", [("dedicated-post",""), ("dedicated-post-natural","-natural"),
-                                          ("dedicated-post-row-cq","-row-cq")])
+                                          ("dedicated-post-row-cq","-row-cq"),
+                                          ("dedicated-post-progress","-progress"), ("dedicated-post-credit","-credit")])
 def test_runner_only_executes_candidates_and_resumes(tmp_path, mode, suffix):
     import subprocess
     from pathlib import Path
@@ -146,8 +147,8 @@ mock() {
         return
     fi
     case $3 in
-        select|reuse-plan|reuse-row-plan) : ;;
-        check|report|check-natural|report-natural|check-row-cq|report-row-cq) echo "$3" >>"$out/actions" ;;
+        select|reuse-plan|reuse-row-plan|reuse-progress-plan|reuse-credit-plan) : ;;
+        check|report|check-natural|report-natural|check-row-cq|report-row-cq|check-progress|report-progress|check-credit|report-credit) echo "$3" >>"$out/actions" ;;
         original) if [[ $5 == 7 ]]; then echo "$out/original"; fi ;;
         get) echo '3 test' ;;
         compare) [[ $4 == "$out/original/thp.json" || -f $4 ]] ;;
@@ -174,7 +175,7 @@ run_dedicated_post
 run_dedicated_post
 '''
     subprocess.run(["bash","-c",shell,"dedicated",str(tmp_path),str(support),mode],check=True)
-    order = (8,8) if suffix == "-row-cq" else (16,8,4,4,8,16)
+    order = (8,8) if suffix in ("-row-cq", "-progress", "-credit") else (16,8,4,4,8,16)
     assert (tmp_path/"seen").read_text().splitlines() == [
         f"{g} {p}" for g in (7,2) for p in order]
     assert (tmp_path/"actions").read_text().splitlines() == (
