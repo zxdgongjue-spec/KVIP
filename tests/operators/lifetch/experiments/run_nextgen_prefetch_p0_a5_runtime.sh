@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# P0-B A5 runtime audit: build the opt-in bridge, then run isolated Candidate AIV tests.
+# P0-B A5 build/runtime audit. Set PREFETCH_P0_BUILD_ONLY=1 to stop after Host + CCE build.
 # This does not certify Finalize integration, KVAF WQE submission, Resolver, CQ, or performance.
 set -Eeuo pipefail
 umask 077
