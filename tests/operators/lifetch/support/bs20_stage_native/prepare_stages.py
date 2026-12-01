@@ -235,6 +235,14 @@ struct RowState {
  if(profile)ts[16]=GetSystemCycle();pipe.Destroy();
 }
 '''
+    # Normally Index and Post share an AIV. Once queue ownership moves, an
+    # Index worker must never clean a transport or live-row cache line.
+    for cache_clean in (
+        "kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue),64);",
+        "kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(ctx->rows)+uint64_t(b)*sizeof(rotating::Row),128);",
+    ):
+        original_index = replace(original_index, cache_clean,
+                                 "#if !KVIP_FIXED_POST_CORES\n " + cache_clean + "\n#endif")
     generated+=original_index
     generated+='#if KVIP_STAGE_ORDER == 2\n#include "fine_progress.h"\n'
     generated+=instrument_index(original_index)

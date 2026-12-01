@@ -27,6 +27,9 @@ __aicore__ inline void Dispatch(GM_ADDR binding,uint32_t team,uint32_t q) {
     auto schedule=reinterpret_cast<__gm__ TerminalRowSchedule*>(r->reserved[1]);
     constexpr uint32_t batch=KVIP_STAGE_BATCH;
     if(!team && !q){
+#if KVIP_FIXED_POST_CORES
+        fixed_post::Reset(r);
+#endif
         Simt::VF_CALL<PrepareTerminalTeams>(Simt::Dim3{32,1,1},schedule,c,batch,a);
         SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
     }
@@ -35,6 +38,15 @@ __aicore__ inline void Dispatch(GM_ADDR binding,uint32_t team,uint32_t q) {
     const auto secondRank=stage_route::SecondRank(batch,team);
     const auto second=secondRank<batch?LoadScheduleWord(schedule->order+secondRank):batch;
     const bool safe=LoadScheduleWord(schedule->reserved+16)!=0;
+#if KVIP_FIXED_POST_CORES
+    static_assert(KVIP_STAGE_BATCH==32 && KVIP_STAGE_ORDER==2, "dedicated Post requires BS32 fine-order");
+    if (second < batch && safe) {
+        RunFine(binding,first,second,q);
+    } else {
+        fixed_index::RejectRoute(a,c,first,q);
+        if (second < batch) fixed_index::RejectRoute(a,c,second,q);
+    }
+#else
 #if KVIP_STAGE_ORDER==2
     if(second<batch && safe)RunFine(binding,first,second,q);
     else
@@ -43,9 +55,17 @@ __aicore__ inline void Dispatch(GM_ADDR binding,uint32_t team,uint32_t q) {
     else
 #endif
     for(uint32_t i=0;i<(second<batch?2U:1U);++i)RunTerminalRow<true>(binding,i?second:first,q);
+#endif
     Simt::VF_CALL<Record>(Simt::Dim3{32,1,1},schedule,team,q,first,second,safe && second<batch && KVIP_STAGE_ORDER);
     SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
     if(!q){
+#if KVIP_FIXED_POST_CORES
+        // Rejection skips the native four-Q row join. Ensure all four lanes
+        // have passed the boot signal before the last team clears it.
+        if (!safe || second>=batch) {
+            while (LoadScheduleWord(schedule->arrivals+first)!=15U) {}
+        }
+#endif
         Simt::VF_CALL<RetireTerminalTeam>(Simt::Dim3{32,1,1},schedule);
         SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
     }

@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0
+run_dedicated_post() {
+    local tool="$workers/dedicated_post_report.py"
+    local group trace prepared_bank block post pair cell original basis placement backup
+    local -a order
+    "$PYTHON" -B "$tool" select "$out" >&3
+    for group in 7 2; do
+        matrix_prepare_group "$group"
+        "$PYTHON" -B "$tool" reuse-plan "$out" "$group" >&3
+        export PEER_DEDICATED_JOURNAL="$out/g$group/frozen-plan.npz"
+        for block in 1 2; do
+            original=$("$PYTHON" -B "$tool" original "$out" "$group" "$block")
+            export PEER_DEDICATED_ORIGINAL="$original"
+            basis=
+            if [[ -n $original ]]; then
+                basis="$original/thp.json"
+            elif [[ -f $out/p16/g$group/bs32/block1/fused/placement_verified ]]; then
+                basis="$out/p16/g$group/bs32/block1/fused/thp.json"
+            else
+                basis=$(matrix_local_placement "$group" 32 "$block")
+            fi
+            order=(16 8 4)
+            if [[ $block == 2 ]]; then order=(4 8 16); fi
+            for post in "${order[@]}"; do
+                pair="$out/p$post/g$group/bs32/block$block"
+                cell="$pair/fused"
+                if [[ -f $cell/placement_verified && -s $cell/packed_result.json ]]; then
+                    "$PYTHON" -B "$tool" check "$out" "$group" "$block" "$post"
+                    echo "REUSED G$group BS32 Post/CQ=$post block=$block" >&3
+                    continue
+                fi
+                if [[ -n $basis ]]; then
+                    placement=$("$PYTHON" -B "$workers/large_batch_placement.py" get "$basis")
+                    read -r planned_node planned_adapter <<< "$placement"
+                    set_cpu_placement "$planned_node" "$planned_adapter" archived
+                else
+                    set_cpu_placement auto auto
+                fi
+                mkdir -p "$pair"
+                if [[ -e $cell ]]; then
+                    backup=$(mktemp -d "$pair/incomplete.XXXXXX")
+                    mv -- "$cell" "$backup/fused"
+                fi
+                echo "CASE_BEGIN G$group BS32 Post/CQ=$post Index=$((64-post)) block=$block NPU=$peer_physical_npu" >&3
+                PEER_DEDICATED_POST=$post PEER_MATRIX_TAIL=fine_order KVIP_LARGE_MATRIX_FINAL_BATCHES=4 KVIP_LARGE_MATRIX_FINAL_SHAPE=original run_arm "$group" 32 "$trace" fused "$pair"
+                if [[ -n $basis ]]; then
+                    "$PYTHON" -B "$workers/large_batch_placement.py" compare "$basis" "$cell/thp.json"
+                else
+                    "$PYTHON" -B "$workers/large_batch_placement.py" get "$cell/thp.json" >/dev/null
+                    basis="$cell/thp.json"
+                fi
+                touch "$cell/placement_verified"
+                "$PYTHON" -B "$tool" check "$out" "$group" "$block" "$post" >&3
+            done
+        done
+        "$PYTHON" -B "$tool" report "$out" "$group" >&3
+    done
+    echo "DEDICATED_POST_COMPLETE RESULT_ROOT=$out" >&3
+}

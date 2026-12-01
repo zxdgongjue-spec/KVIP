@@ -81,6 +81,11 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
         raise ValueError("Unexpected LI combination or capture shape")
     policy = os.environ.get("PEER_MATRIX_TAIL", "fine_order")
     study = os.environ.get("PEER_MATRIX_STUDY")
+    if study == "dedicated-post":
+        from dedicated_post_worker import measure
+        if batch != 32 or policy != "fine_order":
+            raise ValueError("Dedicated Post requires BS32 and the fixed two-row preparation")
+        return measure(ex, proofs, oracle, torch, states, sequence, config, directory, timed=timed)
     credit = study == "cq-credit-flow"
     factorial = study in ("window-tail-factorial", "cq-credit-flow")
     if factorial or study == "window-w2-natural":

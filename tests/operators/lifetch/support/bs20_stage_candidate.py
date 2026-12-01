@@ -18,7 +18,7 @@ ARMS = {"row_order": 0, "stage_order": 1, "fine_order": 2}
 
 
 def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, clocks=False,
-          visibility=False, ready_prefix=False, final_batches=4, final_shape="original"):
+          visibility=False, ready_prefix=False, final_batches=4, final_shape="original", post_cores=0):
     from kvip.runtime.build import build_failure, kvaf_build_paths
 
     cann, headers = kvaf_build_paths(sdk_build)
@@ -30,6 +30,11 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
                                    "retained_top.h", "window_gate.h")]
     sources += [support / "bs20_overlap_native" / n for n in ("near_row.h","ahead.h")]
     sources += [support / "terminal_two_row_native" / n for n in ("resume.h","device.h","binding_guard.h")]
+    if post_cores:
+        if (post_cores not in (4, 8, 16) or batch != 32 or arm != "fine_order" or
+                flow or clocks or visibility or ready_prefix or final_batches != 4 or final_shape != "original"):
+            raise ValueError("Dedicated Post/CQ requires the BS32 original four-prefix plan")
+        sources.extend([owned / "fixed_transport.h", owned / "fixed_index.h"])
     if ready_prefix:
         if batch != 32 or arm != "fine_order" or clocks or visibility or flow:
             raise ValueError("Prefix retirement requires the fixed BS32 fine-order tail")
@@ -48,6 +53,8 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
     if final_shape not in ("original", "quarter") or (final_shape == "quarter" and final_batches != 3):
         raise ValueError("The quarter first Post requires the three-batch final GET plan")
     key = hashlib.sha256()
+    if post_cores:
+        key.update(f"dedicated-post-cores={post_cores}\0".encode())
     if final_batches != 4:
         key.update(f"long-row-final-batches={final_batches}\0".encode())
     if final_shape != "original":
@@ -90,6 +97,7 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
                      f"-DKVIP_STAGE_ORDER={ARMS[arm]}", f"-DKVIP_STAGE_BATCH={batch}",
                      f"-DKVIP_STAGE_FLOW={int(flow)}", f"-DKVIP_STAGE_FINAL_BATCHES={final_batches}",
                      f"-DKVIP_STAGE_FINAL_SHAPE={final_shape}",
+                     f"-DKVIP_FIXED_POST_CORES={post_cores}",
                      *(["-DKVIP_STAGE_CLOCKS=1"] if clocks else [])],
                     ["cmake", "--build", "build", "--target", "bs20_stages", "--parallel", "2"],
                 ):
@@ -111,7 +119,7 @@ def expected_table(values, batch=20):
     return table
 
 
-def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=None, ready_prefix=False):
+def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=None, ready_prefix=False, post_cores=0):
     batch=states[0].batch if states else 0
     if arm not in ARMS or batch not in BATCHES or any(s.batch!=batch or s.large_window_launch.window_policy!="four-ranks"
                          or s.large_window_launch.trace_only for s in states):
@@ -135,6 +143,10 @@ def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=
     final_batches = int(batches)
     final_shape = os.environ.get("KVIP_LARGE_MATRIX_FINAL_SHAPE", "original")
     options = {"ready_prefix": True} if ready_prefix else {}
+    if post_cores:
+        if index_workers is not None or flow is not None or ready_prefix:
+            raise ValueError("Dedicated Post has exclusive use of binding reserved[7]")
+        options["post_cores"] = post_cores
     if final_shape != "original":
         options["final_shape"] = final_shape
     if final_batches != 4:
@@ -162,9 +174,24 @@ def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=
         prior_probe = getattr(state, "_bs20_index_probe", None)
         prior_flow = getattr(state, "_bs20_flow", None)
         prior_policy = prior_flow if prior_flow is not None else prior_probe
+        fixed = getattr(state, "_dedicated_scratch", None)
+        if fixed is not None:
+            if prior_policy is not None or not post_cores:
+                raise ValueError("Dedicated workspace already bound to another terminal policy")
+            prior_policy = fixed
         if arm == "fine_order" and int(target[14].item()) != (prior_policy.data_ptr() if prior_policy is not None else 0):
             raise ValueError("Terminal binding reserved[7] is occupied")
-        if flow is not None:
+        if post_cores:
+            if fixed is None:
+                if prior_policy is not None:
+                    raise ValueError("Binding reserved[7] is already in use")
+                from dedicated_post_worker import SCRATCH_LINES
+                fixed = torch.zeros((SCRATCH_LINES, 16), dtype=torch.int64, device=state.device)
+                if fixed.data_ptr() % 128:
+                    raise ValueError("Dedicated Post workspace requires 128-byte alignment")
+                state._dedicated_scratch = fixed
+                target[14] = fixed.data_ptr()
+        elif flow is not None:
             if prior_flow is None:
                 prior_flow = torch.zeros((1 + batch*4, 16), dtype=torch.int64, device=state.device)
             prior_flow[0, 0] = int(flow)

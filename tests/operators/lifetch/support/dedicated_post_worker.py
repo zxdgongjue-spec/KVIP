@@ -1,0 +1,258 @@
+# SPDX-License-Identifier: Apache-2.0
+"""BS32 tail role comparison on a persisted ten-call ordered GET journal."""
+from contextlib import ExitStack
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import numpy as np
+
+from bs20_roster_replay import bind_ordered, committed
+from bs20_stage_candidate import attach, read_schedule
+from fixed_q4_packed_worker import FrozenPackedRound
+from four_rank_accept_worker import device_journal
+from four_rank_controlled import clear_evidence, controlled_build, evidence, list_digest, validate_physical_operands
+from four_rank_tail_clocks import expected_final_prefixes
+from last_window_gate_worker import relative_offsets
+
+SCRATCH_LINES = 257
+CALLS = 10
+BATCH = 32
+KEYS = tuple(f"r{r}_{kind}{k}" for r in range(BATCH) for kind in ("w", "q") for k in range(4))
+
+
+def save_plan(path, journals, offsets):
+    """Atomic publication: a retry either gets all ten ordered calls or starts a fresh seed."""
+    if len(journals) != CALLS or offsets.shape != (CALLS, BATCH, 4):
+        raise ValueError("Exactly ten independent calls are required to publish a frozen plan")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, suffix=".npz", delete=False) as temp:
+        pending = Path(temp.name)
+    try:
+        shapes = [[len(j[k]) for k in KEYS] for j in journals]
+        rows = np.concatenate([j[k] for j in journals for k in KEYS])
+        np.savez_compressed(pending, sizes=np.asarray(shapes, dtype="<i4"), rows=rows, offsets=offsets)
+        os.replace(pending, path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def load_plan(path):
+    with np.load(path, allow_pickle=False) as f:
+        sizes, rows, offsets = (f[k] for k in ("sizes", "rows", "offsets"))
+    if (sizes.shape != (CALLS, len(KEYS)) or sizes.dtype != np.dtype("<i4") or np.any(sizes < 0)
+            or np.any(sizes > 2048) or rows.shape != (int(sizes.sum()), 5)
+            or rows.dtype != np.dtype("<i4") or offsets.shape != (CALLS, BATCH, 4)
+            or offsets.dtype != np.dtype("<i4")):
+        raise ValueError(f"Invalid ten-call BS32 frozen journal: {path}")
+    result, at = [], 0
+    for call in sizes:
+        journal = {}
+        for size, key in zip(call, KEYS, strict=True):
+            journal[key] = rows[at:at+size]
+            at += size
+        result.append(journal)
+    return result, offsets
+
+
+def seed_on_candidate(path, states, inputs, frozen, stream, quarantine):
+    journals, offsets = [], []
+    for i, state in enumerate(states):
+        frozen.reset(state)
+        state.forward.set_diagnostics(True)
+        state.forward.events_src.fill_(-1)
+        state.forward.events_dst.fill_(-1)
+        state.forward.terminal.times.zero_()
+        try:
+            state.forward()
+            stream.synchronize()
+            state.check_completion()
+        except BaseException as error:
+            quarantine("dedicated_post_seed_completion_uncertain", error)
+            raise
+        frozen.validate(state, inputs, i)
+        counts = frozen.traffic[-1]
+        journal = device_journal(state, inputs, state.pages, counts)
+        validate_physical_operands(journal, inputs, state.pages)
+        journals.append(journal)
+        offsets.append(relative_offsets(counts, state.forward.terminal.times.cpu().numpy()[:, :, 22]))
+    save_plan(path, journals, np.stack(offsets))
+    print(f"FROZEN_PLAN_SOURCE=untimed_candidate calls={CALLS} file={path}", flush=True)
+
+
+def read_cqs(scratch, tails, route, post_cores, mhz=None):
+    if scratch.shape != (SCRATCH_LINES, 16) or post_cores not in (4, 8, 16):
+        raise ValueError("Invalid dedicated Post/CQ geometry")
+    entry = int(scratch[0, 0])
+    if mhz is not None and (not np.isfinite(mhz) or mhz <= 0 or entry <= 0):
+        raise ValueError("Missing calibrated terminal entry clock")
+    pairs = route["pairs"]
+    if len(pairs) != 16 or sorted(r for pair in pairs for r in pair) != list(range(32)):
+        raise ValueError("Incomplete native two-row route")
+    teams = {row: t for t, pair in enumerate(pairs) for row in pair}
+    first_post, first_cq, last_cq = [], [], []
+    for row, qs in enumerate(tails):
+        total = sum(qs)
+        for q, own in enumerate(qs):
+            at = 1 + 2*(4*row + q)
+            ticket, result = scratch[at:at+2]
+            ends = expected_final_prefixes(own, total)
+            if (ticket[0] != 1 or ticket[2] != own or ticket[3] != len(ends)
+                    or ticket[4:4+len(ends)].tolist() != ends or result[0] != 1 or result[1]
+                    or result[6] != len(ends) or result[7] != len(ends)):
+                raise ValueError(f"R{row}/Q{q} prepared, issued or retired a different four-prefix plan")
+            owner = (teams[row] + q) % post_cores
+            if result[5] != (owner+1 if own else 0):
+                raise ValueError(f"R{row}/Q{q} was posted by the wrong physical AIV")
+            if mhz is not None and own:
+                post, first, last = map(int, result[2:5])
+                if not entry <= post <= first <= last or not post:
+                    raise ValueError(f"R{row}/Q{q} missing ordered Post/first/last CQ ticks")
+                first_post.append(post)
+                first_cq.append(first)
+                last_cq.append(last)
+    sample = dict.fromkeys(("first_post_to_first_cq_us", "first_post_to_last_cq_us",
+                            "tail_entry_to_first_cq_us", "tail_entry_to_last_cq_us"))
+    if first_post:
+        start, first, last = min(first_post), min(first_cq), max(last_cq)
+        sample.update(first_post_to_first_cq_us=(first-start)/mhz, first_post_to_last_cq_us=(last-start)/mhz,
+                      tail_entry_to_first_cq_us=(first-entry)/mhz, tail_entry_to_last_cq_us=(last-entry)/mhz)
+    return sample
+
+
+class OrderedRound(FrozenPackedRound):
+    def reset(self, state):
+        super().reset(state)
+        if hasattr(state, "frozen_binding"):
+            clear_evidence(state)
+        if getattr(state, "_bs20_stage_guard", None) is not None:
+            state._bs20_stage_guard[:, :, 2:].zero_()
+
+
+def clock_replay(ex, torch, states, frozen, stream):
+    """Isolate first/last CQ clock reads from the performance graph."""
+    mhz = states[0].forward.calibrate_counter_mhz()
+    graph, capture = torch.npu.NPUGraph(), torch.npu.Stream()
+    pending = False
+    try:
+        for state in states:
+            state._dedicated_scratch[0, 1] = 1
+            frozen.reset(state)
+        stream.synchronize()
+        pending = True
+        with ExitStack() as scopes:
+            scopes.enter_context(states[0].lease.capture_scope())
+            scopes.enter_context(torch.npu.stream(capture))
+            with torch.npu.graph(graph, stream=capture):
+                for state in states:
+                    state.forward()
+        capture.synchronize()
+        pending = False
+        if hasattr(states[0].lease, "retain_graph"):
+            states[0].lease.retain_graph(graph)
+        for state in states:
+            frozen.reset(state)
+        stream.synchronize()
+        pending = True
+        graph.replay()
+        stream.synchronize()
+        for state in states:
+            state.check_completion()
+        pending = False
+    except BaseException as error:
+        if pending:
+            ex.NativeFetchSession.quarantine("dedicated_post_clock_completion_uncertain", error)
+        raise
+    finally:
+        if not pending:
+            graph.reset()
+    return mhz
+
+
+def verify_call(state, inputs, traffic, journal, cores, mhz=None):
+    actual = device_journal(state, inputs, state.pages, traffic)
+    windows, tails = traffic["row_window_prefetch"], traffic["row_query_final"]
+    proof = evidence(journal, actual, np.asarray(windows), state.frozen_binding[2].cpu().numpy(),
+                     state.frozen_binding[4][:, :, 0].cpu().numpy())
+    if not proof["ordered_match"] or state._bs20_stage_guard[:, :, 2:].cpu().numpy().any():
+        raise ValueError(f"Ordered GET guard failed: {proof}")
+    route = read_schedule(state, "fine_order")
+    stamps = state.forward.terminal.times.cpu().numpy()
+    work = committed(state, inputs, traffic, trace=(journal, stamps[:, :, 22]))
+    work.update(tail_by_q=list_digest(actual, "q"), ambiguous_rows=[])
+    clocks = read_cqs(state._dedicated_scratch.cpu().numpy(), tails, route, cores, mhz)
+    return route, work, clocks
+
+
+def measure(ex, proofs, oracle, torch, states, sequence, config, directory, *, timed):
+    from fixed_q4_packed_timing import profile_fixed_graph_batch
+    from large_matrix_worker import sha256
+    from large_two_cold import build, FOUR_WINDOW_RANKS, MATRIX_SYMBOL
+    from reporting import atomic_json
+
+    cores = int(os.environ["PEER_DEDICATED_POST"])
+    if cores not in (4, 8, 16) or len(states) != CALLS or len(set(map(id, states))) != CALLS:
+        raise ValueError("Expected ten independent calls and 16, 8 or 4 Post cores")
+    path = Path(os.environ["PEER_DEDICATED_JOURNAL"])
+    stream = torch.npu.current_stream(states[0].device)
+    inputs = sequence.inputs
+    frozen = OrderedRound(states, inputs, oracle, True)
+    if not path.is_file():
+        attach(states, timed, "fine_order", post_cores=cores)
+        seed_on_candidate(path, states, inputs, frozen, stream, ex.NativeFetchSession.quarantine)
+        frozen.traffic.clear()
+        frozen.exact = 0
+    journals, offsets = load_plan(path)
+    launch = controlled_build(build)(*states[0].large_window_build_args)
+    counts = []
+    for i, (state, journal) in enumerate(zip(states, journals, strict=True)):
+        validate_physical_operands(journal, inputs, state.pages)
+        final = np.array([[len(journal[f"r{r}_q{q}"]) for q in range(4)] for r in range(32)], dtype="<i4")
+        win = np.array([[len(journal[f"r{r}_w{q}"]) for q in range(4)] for r in range(32)], dtype="<i4")
+        starts = win.sum(axis=1)[:, None] + offsets[i]
+        if not np.array_equal(relative_offsets({"row_query_final":final, "row_window_prefetch":win}, starts),
+                              offsets[i]):
+            raise ValueError("Corrupt frozen private reservation")
+        counts.append(final)
+        state.large_window_launch = launch
+        bind_ordered(state, journal)
+    symbol, key = attach(states, timed, "fine_order", final_counts=counts, post_cores=cores)
+    if len({s._dedicated_scratch.data_ptr() for s in states}) != CALLS:
+        raise ValueError("Two graph invocations alias the same Post/Index workspace")
+    for state, offset in zip(states, offsets, strict=True):
+        state._bs20_stage_guard[:, :, 1].copy_(torch.from_numpy(offset).to(state.device))
+        state._dedicated_scratch[0, 1] = 0
+
+    def profile(*args, **kwargs):
+        result = profile_fixed_graph_batch(*args, batch=32, expected_li23=MATRIX_SYMBOL, expected_tail=symbol, **kwargs)
+        proofs.update(result["packed"])
+        return result
+
+    repeats = []
+    result = ex.measure_replay_batch(torch, states, sequence, config, directory, fused=True, profile=profile,
+                                     frozen=frozen, unprofiled_graph_us=repeats)
+    if result["correctness"] != "PASS" or result["failures"] or len(frozen.traffic) != CALLS:
+        raise ValueError("Incomplete BS32 measured candidate")
+    schedules, work, _ = zip(*(verify_call(s, inputs, traffic, j, cores) for s, traffic, j in
+                               zip(states, frozen.traffic, journals, strict=True)), strict=True)
+    traffic, exact = frozen.traffic.copy(), frozen.exact
+    frozen.traffic.clear()
+    mhz = clock_replay(ex, torch, states, frozen, stream)
+    samples = []
+    for i, state in enumerate(states):
+        frozen.validate(state, inputs, i)
+        _, clock_work, sample = verify_call(state, inputs, frozen.traffic[i], journals[i], cores, mhz)
+        if clock_work != work[i]:
+            raise ValueError("Clock graph work differs from the timed graph")
+        samples.append(sample)
+    proofs.update(unprofiled_graph_us=repeats, dedicated_post_cores=cores, guarded_li=True,
+                  fixed_plan_sha256=sha256(path), dedicated_first_last=samples, four_batch_boundaries_checked_calls=CALLS,
+                  committed_work=list(work), schedules=list(schedules), traffic=traffic, exact_ID_sets=exact,
+                  measured_cold_symbol=MATRIX_SYMBOL, measured_tail_symbol=symbol, measured_scorer="current",
+                  donor_phase=0, li_build_fingerprint=launch.source_fingerprint, tail_build_fingerprint=key,
+                  li_binary_sha256=sha256(launch.matrix_library),
+                  tail_binary_sha256=sha256(states[0]._bs20_stage_libraries[-1]._name),
+                  window_ranks=list(FOUR_WINDOW_RANKS), tail_policy="fine_order", flow_gate=False, terminal_long_row_batches=4,
+                  terminal_final_shape="original", ordered_Index_checked_rows=320, private_CQ_checked_queries=1280)
+    atomic_json(Path(directory).parent/"dedicated_cq.json", dict(counter_mhz=mhz, samples=samples))
+    return result

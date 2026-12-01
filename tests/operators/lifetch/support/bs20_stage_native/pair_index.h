@@ -28,7 +28,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void JoinPairIndex(
 __aicore__ inline void IndexBoth(GM_ADDR binding, uint32_t first, uint32_t second,
                                   uint32_t q, RowState* states, FineProgress& progress) {
     auto r = reinterpret_cast<__gm__ terminal_runtime::Binding*>(binding);
-#if KVIP_STAGE_FLOW
+#if KVIP_STAGE_FLOW || KVIP_FIXED_POST_CORES
     constexpr bool useFour = false;
 #else
     auto policy = reinterpret_cast<__gm__ volatile uint64_t*>(r->reserved[7]);

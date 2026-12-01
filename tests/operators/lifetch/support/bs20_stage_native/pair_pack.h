@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Included in bs20_stages after the original guarded row operations.
 #include "retained_top.h"
+#if KVIP_FIXED_POST_CORES
+#include "fixed_transport.h"
+#include "fixed_index.h"
+#endif
 __simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void PairFenceVF(
         __gm__ uint32_t* flags,uint32_t q,uint32_t generation,uint32_t column) {
     const uint32_t lane=threadIdx.x;
@@ -96,7 +100,9 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(64) inline void CompactLocalPair(
 __aicore__ inline void RunFine(GM_ADDR binding,uint32_t first,uint32_t second,uint32_t q){
     const uint32_t rows[2]={first,second};
     RowState states[2]{};
+#if !KVIP_FIXED_POST_CORES
     FineProgress progress{};
+#endif
     auto r=reinterpret_cast<__gm__ terminal_runtime::Binding*>(binding);
     auto a=reinterpret_cast<__gm__ pipeline_ab::Args*>(r->pipeline);
     auto c=reinterpret_cast<__gm__ rotating::Context*>(a->context);
@@ -176,6 +182,10 @@ __aicore__ inline void RunFine(GM_ADDR binding,uint32_t first,uint32_t second,ui
     }
     // Only private host-built addresses and this Q's saved scalar values are read in Prepare.
     // No new SQ doorbell is visible until every Q has finished preparing both rows' WQEs.
+#if KVIP_FIXED_POST_CORES
+    PairFence(firstFlags,q,gen,24U);
+    fixed_index::Run(binding,rows,q,states);
+#else
     Simt::VF_CALL<PairFenceVF>(Simt::Dim3{32,1,1},firstFlags,q,gen,24U);
     SetFlag<HardEvent::V_S>(EVENT_ID0);
     for(uint32_t i=0;i<2;++i){
@@ -214,4 +224,5 @@ __aicore__ inline void RunFine(GM_ADDR binding,uint32_t first,uint32_t second,ui
     }
 #endif
     progress.Finish(r,states);
+#endif
 }
