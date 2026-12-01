@@ -365,3 +365,65 @@ The source checkpoint immediately before this report update was:
 `5a8a09b8d0956cf7443a9e15abffd14286d55b9c`
 
 These are Git Blob SHAs for file identity, not SHA256 checksums of the built binaries. The A5 runner produces a separate runtime `evidence-sha256.txt` for actual build artifacts and logs.
+
+
+## 11. A5 Build-Only runner preflight failure — 2026-12-01
+
+### 11.1 Confirmed root cause
+
+The first Build-Only invocation returned `RC=1` before creating its output directory or printing the first CANN-stage marker.
+
+The user-side diagnostic established:
+- CANN `set_env.sh`: present;
+- AscendC `ascendc.cmake`: present;
+- KVAF `kvaf_batch_get_device.h`: present;
+- Git worktree: clean;
+- output directory: absent;
+- external dependency SHA256 commands: successful;
+- inherited environment: `SOC_VERSION=ascend950dt_9582`.
+
+The runner previously used:
+
+```bash
+SOC_VERSION="${SOC_VERSION:-Ascend950DT_9582}"
+[[ "$SOC_VERSION" == Ascend950DT_9582 ]]
+```
+
+Because the lower-case variable was already defined, the default was not selected. The strict, case-sensitive comparison returned false under `set -e`, terminating the script before `mkdir -p "$OUT"` and before the first log marker. This exactly explains the empty output directory and silent `RC=1`.
+
+This was a runner preflight defect, not a CANN, KVAF, Host ABI, CCE, or device-kernel failure.
+
+### 11.2 Committed correction
+
+The A5 runner now:
+- captures the incoming value as `SOC_VERSION_INPUT`;
+- accepts the case-insensitive spelling `ascend950dt_9582`;
+- canonicalizes it to `Ascend950DT_9582` before exporting it to CMake/CANN;
+- explicitly reports unsupported SoC values and other preflight failures;
+- prints a `PREFLIGHT_PASS` marker with the original and canonical SoC values;
+- records both `soc_version_input.txt` and canonical `soc_version.txt` in build/runtime evidence and CANN setup failure evidence.
+
+Commits:
+- `ed870ca253eaa9a8d72bf6210bf0bb5a48a9e51f` — normalize SoC and make preflight failures explicit;
+- `6a9bd3edb6b7155e8e861cb3cf125a412b4af6e6` — include original SoC spelling in CANN failure evidence.
+
+### 11.3 Verification boundary
+
+The correction is committed to the audit branch. It has not yet been executed on the A5 host. The next invocation must use a clean worktree at the new branch HEAD. Expected first marker:
+
+`PREFLIGHT_PASS soc_version_input=ascend950dt_9582 soc_version=Ascend950DT_9582 physical_npu=6 jobs=8 build_only=1`
+
+Only after this marker and `CANN_ENV_SETUP_PASS` can we claim the runner has passed preflight and CANN environment loading. Host tests and CCE build remain separate gates.
+
+### 11.4 Updated acceptance state
+
+| Gate | State |
+|---|---|
+| Root cause of silent RC=1 | CONFIRMED — SOC_VERSION case-sensitive preflight |
+| Runner normalization and diagnostics committed | PASS — commits above |
+| Runner shell syntax / workflow execution on new HEAD | NOT YET VERIFIED |
+| A5 preflight on new HEAD | NOT RUN |
+| CANN environment loading | NOT RUN |
+| Host ABI / Oracle / Cache Visibility tests | NOT RUN on new HEAD |
+| CANN 9.2.1 CCE build | NOT RUN |
+| A5 Candidate runtime / Epoch / Graph Replay | NOT RUN |
