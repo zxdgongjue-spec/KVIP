@@ -55,6 +55,13 @@ test -s "$OUT/artifacts.txt"
 grep -F "nextgen_prefetch_candidate" "$OUT/artifacts.txt"
 grep -F "nextgen_finalize" "$OUT/artifacts.txt"
 grep -F "libv9_bridge.so" "$OUT/artifacts.txt"
+find "$BUILD_DIR" -type f \
+    \( -name '*nextgen_prefetch_candidate*' \
+       -o -name '*nextgen_finalize*' \
+       -o -name 'libv9_bridge.so' \) \
+    -print0 | sort -z | xargs -0 -r sha256sum > "$OUT/artifacts-sha256.txt"
+test -s "$OUT/artifacts-sha256.txt"
+sha256sum -c "$OUT/artifacts-sha256.txt"
 
 echo
 echo "===== 5. SOURCE / LOG EVIDENCE ====="
@@ -76,9 +83,11 @@ sha256sum \
     "$SCRIPT_DIR/run_nextgen_prefetch_p0_host_tests.sh" \
     "$SCRIPT_DIR/run_nextgen_prefetch_p0_device_build.sh" \
     "$OUT/host-tests.runner.log" \
+    "$OUT/host-tests/evidence-sha256.txt" \
     "$OUT/cmake-configure.log" \
     "$OUT/cmake-build.log" \
     "$OUT/artifacts.txt" \
+    "$OUT/artifacts-sha256.txt" \
     > "$OUT/evidence-sha256.txt"
 
 sha256sum -c "$OUT/evidence-sha256.txt"
