@@ -238,14 +238,21 @@ def device_run(a,h,ks,aq,vis,plans):
         st["status"].zero_()
         for completion in st["completion"]:
             completion.zero_()
-            completion[:,0]=1
+            completion[:,0]=st["epoch"]
     def verify_completion(st,index):
         raw=st["completion"][index].cpu().numpy()
-        assert np.all(raw[:,0]==1),("expected epoch",index,raw[:,0])
-        assert np.all(raw[:,1]==1),("completion epoch",index,raw[:,1])
+        epoch=st["epoch"]
+        assert epoch != 0
+        assert np.all(raw[:,0]==epoch),("expected epoch",index,raw[:,0],epoch)
+        assert np.all(raw[:,1]==epoch),("published epoch",index,raw[:,1],epoch)
         assert np.all(np.isin(raw[:,2],[1,2])),("completion code",index,raw[:,2])
         assert np.all(raw[:,5]==0),("completion error",index,raw[:,5])
         assert np.all(raw[:,6:]==0),("completion reserved",index)
+        expected=np.asarray(st["expected_status"][index],dtype=np.uint32)
+        assert expected.shape==(STAGE_LANES,3)
+        assert np.array_equal(raw[:,2:5],expected),(
+            "completion payload",index,
+            raw[:,2:5].tolist(),expected.tolist())
     def verify_completions(st,ops):
         for index in ops: verify_completion(st,index)
     def guarded(st,key,dtype,shape):
@@ -269,6 +276,24 @@ def device_run(a,h,ks,aq,vis,plans):
                 want=[1 if n else 2,n,t]
                 assert stat[2*c,:3].tolist()==want and stat[2*c+1,:3].tolist()==want,(c,stat[2*c:2*c+2,:3],want)
         else:assert not stat.any(),"trace unexpectedly written"
+    def verify_local_candidates(st,label):
+        flat=st["flat"];n=len(flat)
+        cs=guarded(st,"cs",np.uint16,(n,2,K))
+        ci=guarded(st,"ci",np.uint32,(n,2,K))
+        local_order=True
+        for i,(b,g,lo,hi) in enumerate(flat):
+            for lane in range(2):
+                q=2*g+lane
+                want=reference(expected[b,q],lo*TILE,min(hi*TILE,vis[b][q]))
+                count=len(want);got=ci[i,lane,:count].astype(np.int64)
+                assert np.array_equal(np.sort(got),np.sort(want)),f"{label} local membership task={i} lane={lane}"
+                local_order &= bool(np.array_equal(got,want))
+                assert np.array_equal(cs[i,lane,:count],expected[b,q,got]),"candidate pair mismatch"
+                assert np.all(cs[i,lane,count:]==0xffff) and np.all(ci[i,lane,count:]==0xffffffff),"candidate padding"
+        order_exact[label+"_local"]={"local_order":local_order}
+        print("V3B_LOCAL_ORACLE_PASS",label,
+              json.dumps({"membership":True,"rank_order_exact":local_order}),flush=True)
+
     def verify_topk(st,label,merged=True):
         flat=st["flat"];n=len(flat)
         cs=guarded(st,"cs",np.uint16,(n,2,K))
@@ -314,6 +339,26 @@ def device_run(a,h,ks,aq,vis,plans):
             def buffer(size):return torch.empty(size+2*GUARD,dtype=torch.uint8,device=dev)
             cs,ci,final=buffer(n*2*K*2),buffer(n*2*K*4),buffer(B*Q*K*4)
             ro,ri=row_table(flat,ks)
+            expected_status = (
+                [(1 if active else 2,active,tiles)
+                 for active,tiles in plan["active"] for _ in range(2)],
+                [],
+                [(2 if vis[row]==0 else 1,
+                  ro[row+1]-ro[row],
+                  (vis[row]+TILE-1)//TILE)
+                 for row in range(B*Q)]
+            )
+            local_expected=[]
+            for queue in queues:
+                for sub in range(2):
+                    tiles=0
+                    for b,g,lo,hi in queue:
+                        end=min(hi*TILE,vis[b*Q+2*g+sub])
+                        if end>lo*TILE:
+                            tiles+=(end+TILE-1)//TILE-lo
+                    local_expected.append((1 if tiles else 2,len(queue),tiles))
+            expected_status=(expected_status[0],local_expected,expected_status[2])
+            assert all(len(x)==STAGE_LANES for x in expected_status)
 
             plan_dev=None;host_plan=None;plan_raw=None;plan_sha256=None;ctrl=None
             plan_pack_once_us=None;plan_h2d_elapsed_us=None
@@ -360,22 +405,36 @@ def device_run(a,h,ks,aq,vis,plans):
                       "score=0,local=32,global=64,offsets=96,tasks=256,row_offsets=4352,row_ids=4640",
                       flush=True)
             binding=torch.tensor(ptrs,dtype=torch.uint64,device=dev)
-            lb=torch.tensor([
+            lb_ptrs=[
                 out.data_ptr()+GUARD,offsets_ptr,tasks_ptr,local_ctrl_ptr,
                 cs.data_ptr()+GUARD,ci.data_ptr()+GUARD,inputs[6].data_ptr(),
                 visible.data_ptr(),local_completion.data_ptr()
-            ],dtype=torch.uint64,device=dev)
-            gb=torch.tensor([
+            ]
+            gb_ptrs=[
                 cs.data_ptr()+GUARD,ci.data_ptr()+GUARD,tasks_ptr,
                 row_offsets_ptr,row_ids_ptr,global_ctrl_ptr,inputs[6].data_ptr(),
                 final.data_ptr()+GUARD,visible.data_ptr(),global_completion.data_ptr()
-            ],dtype=torch.uint64,device=dev)
+            ]
+            assert ptrs[9]==lb_ptrs[0],"Score output must alias Local input"
+            assert lb_ptrs[4]==gb_ptrs[0],"Local score output must alias Global input"
+            assert lb_ptrs[5]==gb_ptrs[1],"Local index output must alias Global input"
+            assert ptrs[15]==score_completion.data_ptr(),"Score completion pointer mismatch"
+            assert lb_ptrs[8]==local_completion.data_ptr(),"Local completion pointer mismatch"
+            assert gb_ptrs[9]==global_completion.data_ptr(),"Global completion pointer mismatch"
+            completion_ptrs=[score_completion.data_ptr(),local_completion.data_ptr(),
+                             global_completion.data_ptr()]
+            assert len(set(completion_ptrs))==3,"StageStatus buffers must be independent"
+            lb=torch.tensor(lb_ptrs,dtype=torch.uint64,device=dev)
+            gb=torch.tensor(gb_ptrs,dtype=torch.uint64,device=dev)
+            epoch=((os.getpid() & 0x7fffffff)+len(states)+1) & 0x7fffffff
+            if epoch==0:epoch=1
             st=dict(out=out,status=status,ctrl=ctrl,plan_dev=plan_dev,
                     plan_raw=plan_raw,plan_sha256=plan_sha256,
                     plan_pack_once_us=plan_pack_once_us,
                     plan_h2d_elapsed_us=None,
                     cs=cs,ci=ci,final=final,flat=flat,
                     completion=(score_completion,local_completion,global_completion),
+                    expected_status=expected_status,epoch=epoch,
                     binds=(binding,lb,gb),keep=keep)
             # Finish all allocations, bindings and output initialization before
             # H2D. In async-chain mode the stream order is then exactly:
@@ -416,7 +475,7 @@ def device_run(a,h,ks,aq,vis,plans):
                 launch(st,stream,(0,));stream.synchronize();verify(st,True,label);verify_completion(st,0)
                 print("V3B_SCORE_PASS",a.case,label,flush=True)
                 launch(st,stream,(1,));stream.synchronize();verify_completion(st,1)
-                if label=="count":verify_topk(st,label,False)
+                verify_local_candidates(st,label)
                 launch(st,stream,(2,));stream.synchronize();verify_completion(st,2);verify_topk(st,label)
                 print("V3B_EAGER_TOPK_PASS",a.case,label,flush=True)
             if a.device_plan:
@@ -424,6 +483,14 @@ def device_run(a,h,ks,aq,vis,plans):
             else:
                 ctrl[4]=0
             stream.synchronize()
+            if a.correctness_only:
+                print("V3B_P0C1_POLICY_PASS",a.case,label,
+                      json.dumps({"epoch":epoch,"score_status_records":64,
+                                  "local_status_records":64,"global_status_records":64,
+                                  "separate_stage_status_buffers":True,
+                                  "score_oracle":True,"local_oracle":True,
+                                  "global_membership_oracle":True}),flush=True)
+                continue
             scopes={"score":(0,),"three_stage":(0,1,2)}
             if label=="count":scopes["direct"]=(0,1)
             for scope,ops in scopes.items():
@@ -454,6 +521,28 @@ def device_run(a,h,ks,aq,vis,plans):
             if scope!="score":verify_topk(st,label,scope=="three_stage")
     finally:
         for graph,cap in graphs.values():graph.reset()
+    if a.correctness_only:
+        result=dict(status="PASS",case=a.case,physical_npu=physical,history=h,
+                    actual_k=ks,actual_q=aq,visibility=vis,
+                    scope="P0-C1 strict host-gated Score -> Local TopK -> Global TopK; no Finalize, Fetch, WQE, Resolver, CQ or performance profiling",
+                    device_plan_staged=bool(a.device_plan),
+                    library_sha256={"unified":hashlib.sha256(a.unified_library.read_bytes()).hexdigest()},
+                    order_exact=order_exact,policies={})
+        for label,plan in plans.items():
+            result["policies"][label]=dict(
+                **plan,stage_status_records=64,
+                stage_status_payload_verified=True,
+                separate_stage_status_buffers=True,
+                score_exact=True,local_exact_membership=True,
+                global_exact_membership=True,
+                rank_order_exact=order_exact.get(label+"_merge",{}),
+                device_plan_sha256=states[label]["plan_sha256"],
+                device_plan_pack_once_us=states[label]["plan_pack_once_us"])
+        a.output.parent.mkdir(parents=True,exist_ok=True)
+        a.output.write_text(json.dumps(result,indent=2)+"\\n")
+        print("V3B_P0C1_CORRECTNESS_PASS",a.case,
+              json.dumps({"policies":list(plans),"order_exact":order_exact}),flush=True)
+        return
     result=dict(status="PASS",case=a.case,physical_npu=physical,history=h,actual_k=ks,actual_q=aq,
                 visibility=vis,
                 scope=("DevicePlan Pack + H2D + Score/Local/Global; planner/upload excluded from Kernel P50; Fetch excluded"
@@ -496,8 +585,13 @@ def main():
                    help="Pack and H2D DevicePlan, then bind Score/Local/Global directly to it")
     p.add_argument("--async-chain",action="store_true",
                    help="Enqueue H2D and Score/Local/Global on one stream; synchronize once after Global")
+    p.add_argument("--correctness-only",action="store_true",
+                   help="Run strict per-stage Host gates and CPU oracles; skip Graph capture and timing")
     a=p.parse_args();assert __debug__
     assert not a.async_chain or a.device_plan,"--async-chain requires --device-plan"
+    if a.correctness_only:
+        assert a.mode=="device" and a.device_plan and a.unified_library
+        assert not a.async_chain,"P0-C1 correctness mode requires a Host gate between every stage"
     if a.mode=="host":
         for name in CASES:geometry(name,a.planner)
         host_oracle()
