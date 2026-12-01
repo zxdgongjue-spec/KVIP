@@ -21,10 +21,29 @@ OUT=$(mktemp -d /tmp/nextgen-v4-c21-unified.XXXXXX)
 echo "OUTPUT_DIR=$OUT"
 git -C "$ROOT" rev-parse HEAD | tee "$OUT/test_commit.txt"
 export USER="${USER:-$(id -un)}"
+
+# CANN 9.2.1 set_env.sh probes the optional driver_install_path_param
+# with grep. On hosts where that key is absent, grep returns 1; under this
+# runner's errexit the sourced environment script would abort even though
+# the field is optional and CANN initialization completes successfully.
+# Keep pipefail enabled, but temporarily disable errexit/nounset only while
+# sourcing the vendor script. Validate its final status and required result.
+set +e
 set +u
 source "$CANN/set_env.sh"
+CANN_SOURCE_RC=$?
 set -u
+set -e
+if [[ "$CANN_SOURCE_RC" -ne 0 ]]; then
+  echo "CANN_ENV_SOURCE_FAILED rc=$CANN_SOURCE_RC" >&2
+  exit 6
+fi
+if [[ -z "${ASCEND_HOME_PATH:-}" || ! -d "$ASCEND_HOME_PATH" ]]; then
+  echo "CANN_ENV_INVALID_ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-UNSET}" >&2
+  exit 6
+fi
 export ASCEND_HOME_PATH="$CANN" ASCEND_CANN_PACKAGE_PATH="$CANN" SOC_VERSION="$SOC"
+echo "CANN_ENV_SOURCE_PASS ASCEND_HOME_PATH=$ASCEND_HOME_PATH"
 args=(-DRUN_MODE=npu "-DSOC_VERSION=$SOC" "-DASCEND_CANN_PACKAGE_PATH=$CANN"
       "-DKVAF_INCLUDE=$KVAF_INCLUDE" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
       "-DPython3_EXECUTABLE=${PYTHON:-$(command -v python3)}")
