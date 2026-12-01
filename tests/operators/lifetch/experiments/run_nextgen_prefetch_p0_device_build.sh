@@ -51,10 +51,10 @@ find "$BUILD_DIR" -type f \
        -o -name 'libv9_bridge.so' \) \
     -print | sort | tee "$OUT/artifacts.txt"
 
-grep -F "Built target nextgen_prefetch_candidate_kernel" "$OUT/cmake-build.log"
-grep -F "Built target nextgen_finalize_kernel" "$OUT/cmake-build.log"
-grep -F "Built target v9_bridge" "$OUT/cmake-build.log"
 test -s "$OUT/artifacts.txt"
+grep -F "nextgen_prefetch_candidate" "$OUT/artifacts.txt"
+grep -F "nextgen_finalize" "$OUT/artifacts.txt"
+grep -F "libv9_bridge.so" "$OUT/artifacts.txt"
 
 echo
 echo "===== 5. SOURCE / LOG EVIDENCE ====="
