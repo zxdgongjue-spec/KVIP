@@ -62,7 +62,6 @@ inline void CompactPrefetchQuery(
     __gm__ uint32_t* candidate_ids,
     __gm__ PrefetchRequestState* state,
     uint32_t history,
-    uint32_t query,
     uint32_t output_base,
     uint32_t budget) {
     const uint32_t tid = threadIdx.x;
@@ -72,9 +71,6 @@ inline void CompactPrefetchQuery(
     // CANN 9.2.1's asc_ldcg load intrinsic is not const-qualified.
     // The casts satisfy its signature only; these TopK/Locations inputs remain read-only.
     uint32_t tokens[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
-    uint32_t first_location = UINT32_MAX;
-    uint32_t first_previous_bit = 0U;
-
     for (uint32_t j = 0; j < 4; ++j) {
         const uint32_t rank = tid * 4U + j;
         const uint32_t token = asc_ldcg(
@@ -82,10 +78,6 @@ inline void CompactPrefetchQuery(
         const uint32_t location = asc_ldcg(
             const_cast<__gm__ uint32_t*>(classified_locations + rank));
         tokens[j] = token;
-        if (j == 0U) {
-            first_location = location;
-        }
-
         if (token == UINT32_MAX) {
             continue;
         }
@@ -99,9 +91,6 @@ inline void CompactPrefetchQuery(
 
         const uint32_t bit = 1U << (token & 31U);
         const uint32_t previous = asc_atomic_or(bitmap + (token >> 5U), bit);
-        if (j == 0U) {
-            first_previous_bit = (previous & bit) != 0U;
-        }
         if ((previous & bit) == 0U) {
             selected |= 1U << j;
         }
@@ -155,19 +144,6 @@ inline void CompactPrefetchQuery(
             ? total : (budget - output_base);
         asc_stcg(&state->candidate_count, output_base + admitted);
 
-        // P0-B diagnostic only: preserve per-query scan totals and the first
-        // token/Location as observed by the Candidate SIMT kernel. These fields
-        // occupy the currently unused reserved words and do not change the ABI.
-        asc_stcg(&state->reserved[query],
-                 (output_base & 0xFFFFU) | ((total & 0xFFFFU) << 16U));
-        uint32_t debug = tokens[0] & 0xFFFFFU;
-        if (first_location == UINT32_MAX) debug |= 1U << 20U;
-        if (tokens[0] == UINT32_MAX) debug |= 1U << 21U;
-        if (tokens[0] < history) debug |= 1U << 22U;
-        debug |= (selected & 0xFU) << 23U;
-        debug |= (own & 0xFU) << 27U;
-        if (first_previous_bit != 0U) debug |= 1U << 31U;
-        asc_stcg(&state->reserved[4U + query], debug);
     }
     asc_threadfence();
     asc_syncthreads();
@@ -448,7 +424,7 @@ __aicore__ inline void RunPrefetchCandidateKernel(
             topk + uint64_t(query) * kPrefetchTopK,
             locations + uint64_t(query) * kPrefetchTopK,
             bitmap, candidates, state, args->history,
-            query, output_base, budget);
+            output_base, budget);
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         if (ReadGmByPassDCache<uint32_t>(&state->error) != 0U) break;
