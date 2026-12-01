@@ -231,3 +231,5 @@ Interpretation of the next diagnostic:
 - Correct totals and bases but final state count zero: inspect the state publication/overwrite path after the query loop.
 
 This is diagnostic instrumentation only. Remove it (and restore the reserved words to their intended transport-state ownership) after the failure mechanism is identified, before any production integration or performance measurement.
+
+The per-query SIMT diagnostic also records whether the first token's bitmap bit was already set when its `asc_atomic_or` executed. This distinguishes a failed bitmap clear / stale bitmap state from a token/Location filter or prefix-scan issue.
