@@ -183,3 +183,5 @@ The A5 runtime audit branch head containing the diagnostic launcher, test, runne
 `7e77ec45bfe2c3b98f58534b3e22598682ba4419`
 
 The final runner/test refinements are recorded in subsequent commits on the same branch. Always pull the branch head rather than pinning this earlier revision.
+
+The runtime matrix also includes `cross_request_isolation`: every request receives the same token IDs, and all 16 requests must independently emit them. This detects accidental sharing of the per-request dedup bitmap.
