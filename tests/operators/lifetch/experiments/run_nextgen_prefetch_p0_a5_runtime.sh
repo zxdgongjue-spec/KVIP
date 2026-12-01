@@ -64,7 +64,11 @@ nm -D --defined-only "$LIB" > "$OUT/exported-symbols.txt"
 grep -Eq '[[:space:]]kvip_nextgen_prefetch_candidates_only$' \
     "$OUT/exported-symbols.txt"
 
-echo "===== 2. A5 CANDIDATE KERNEL RUNTIME TEST ====="
+echo "===== 2. PYTHON SYNTAX CHECK ====="
+PYTHONPYCACHEPREFIX="$OUT/pycache" "$PYTHON" -m py_compile \
+    "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py"
+
+echo "===== 3. A5 CANDIDATE KERNEL RUNTIME TEST ====="
 "$PYTHON" -u \
     "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py" \
     --library "$LIB" \
