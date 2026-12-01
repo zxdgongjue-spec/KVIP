@@ -18,18 +18,55 @@ OUT="$4"
 JOBS="${JOBS:-8}"
 PYTHON="${PYTHON:-python3}"
 CXX="${CXX:-g++}"
-SOC_VERSION="${SOC_VERSION:-Ascend950DT_9582}"
+SOC_VERSION_INPUT="${SOC_VERSION:-Ascend950DT_9582}"
 PREFETCH_P0_BUILD_ONLY="${PREFETCH_P0_BUILD_ONLY:-0}"
 
-[[ "$PHYSICAL_NPU" == 0 || "$PHYSICAL_NPU" == 6 || "$PHYSICAL_NPU" == 7 ]]
-[[ "$JOBS" =~ ^[1-9][0-9]*$ ]]
-[[ "$SOC_VERSION" == Ascend950DT_9582 ]]
-[[ "$PREFETCH_P0_BUILD_ONLY" == 0 || "$PREFETCH_P0_BUILD_ONLY" == 1 ]]
-test -f "$CANN_ROOT/set_env.sh"
-test -f "$CANN_ROOT/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake"
-test -f "$KVAF_INCLUDE/kvaf_batch_get_device.h"
-test -z "$(git -C "$ROOT" status --porcelain)"
-test ! -e "$OUT"
+# Normalize the common lowercase container environment spelling to the
+# canonical CANN target spelling before passing it to CMake.
+case "${SOC_VERSION_INPUT,,}" in
+    ascend950dt_9582) SOC_VERSION="Ascend950DT_9582" ;;
+    *)
+        printf 'PREFLIGHT_FAIL unsupported SOC_VERSION=%s (expected Ascend950DT_9582)\n' "$SOC_VERSION_INPUT" >&2
+        exit 2
+        ;;
+esac
+case "$PHYSICAL_NPU" in
+    0|6|7) ;;
+    *)
+        printf 'PREFLIGHT_FAIL unsupported PHYSICAL_NPU=%s (allowed: 0, 6, 7)\n' "$PHYSICAL_NPU" >&2
+        exit 2
+        ;;
+esac
+if [[ ! "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'PREFLIGHT_FAIL invalid JOBS=%s\n' "$JOBS" >&2
+    exit 2
+fi
+if [[ "$PREFETCH_P0_BUILD_ONLY" != 0 && "$PREFETCH_P0_BUILD_ONLY" != 1 ]]; then
+    printf 'PREFLIGHT_FAIL invalid PREFETCH_P0_BUILD_ONLY=%s\n' "$PREFETCH_P0_BUILD_ONLY" >&2
+    exit 2
+fi
+if [[ ! -f "$CANN_ROOT/set_env.sh" ]]; then
+    printf 'PREFLIGHT_FAIL missing CANN set_env.sh: %s\n' "$CANN_ROOT" >&2
+    exit 2
+fi
+if [[ ! -f "$CANN_ROOT/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake" ]]; then
+    printf 'PREFLIGHT_FAIL missing AscendC CMake module under %s\n' "$CANN_ROOT" >&2
+    exit 2
+fi
+if [[ ! -f "$KVAF_INCLUDE/kvaf_batch_get_device.h" ]]; then
+    printf 'PREFLIGHT_FAIL missing KVAF device header under %s\n' "$KVAF_INCLUDE" >&2
+    exit 2
+fi
+if [[ -n "$(git -C "$ROOT" status --porcelain)" ]]; then
+    printf 'PREFLIGHT_FAIL worktree is not clean: %s\n' "$ROOT" >&2
+    git -C "$ROOT" status --short >&2
+    exit 2
+fi
+if [[ -e "$OUT" ]]; then
+    printf 'PREFLIGHT_FAIL output directory already exists: %s\n' "$OUT" >&2
+    exit 2
+fi
+echo "PREFLIGHT_PASS soc_version_input=$SOC_VERSION_INPUT soc_version=$SOC_VERSION physical_npu=$PHYSICAL_NPU jobs=$JOBS build_only=$PREFETCH_P0_BUILD_ONLY"
 mkdir -p "$OUT"
 OUT="$(realpath "$OUT")"
 sha256sum "$CANN_ROOT/set_env.sh" \
@@ -45,6 +82,7 @@ printf '%s\n' "$JOBS" > "$OUT/build_jobs.txt"
 printf '%s\n' "$CANN_ROOT" > "$OUT/cann_root.txt"
 printf '%s\n' "$KVAF_INCLUDE" > "$OUT/kvaf_include.txt"
 printf '%s\n' "$SOC_VERSION" > "$OUT/soc_version.txt"
+printf '%s\n' "$SOC_VERSION_INPUT" > "$OUT/soc_version_input.txt"
 
 export USER="${USER:-$(id -un)}"
 
@@ -146,6 +184,7 @@ if [[ "$PREFETCH_P0_BUILD_ONLY" == 1 ]]; then
         "$OUT/cann_root.txt"
         "$OUT/kvaf_include.txt"
         "$OUT/soc_version.txt"
+        "$OUT/soc_version_input.txt"
         "$OUT/cmake_version.txt"
         "$OUT/compiler_version.txt"
         "$OUT/python_version.txt"
@@ -247,6 +286,7 @@ EVIDENCE_FILES=(
     "$OUT/cann_root.txt"
     "$OUT/kvaf_include.txt"
     "$OUT/soc_version.txt"
+    "$OUT/soc_version_input.txt"
     "$OUT/cmake_version.txt"
     "$OUT/compiler_version.txt"
     "$OUT/python_version.txt"
