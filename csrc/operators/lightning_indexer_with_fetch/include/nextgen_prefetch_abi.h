@@ -173,7 +173,7 @@ inline int32_t ComputePrefetchWorkspaceLayout(
     uint32_t history,
     uint32_t candidate_capacity,
     PrefetchWorkspaceHeader* output) noexcept {
-    if (!output || batch == 0 || batch > 16) {
+    if (!output || batch != 16) {
         return kPrefetchLayoutBadBatch;
     }
     if (history < 32768 || history > 524288 || (history % 256) != 0) {
