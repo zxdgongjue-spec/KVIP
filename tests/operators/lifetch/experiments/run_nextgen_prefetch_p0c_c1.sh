@@ -68,6 +68,13 @@ for name in \
         exit 2
     }
 done
+sha256sum \
+    "$DIR/b16_cpp_planner_fast.cpp" \
+    "$DIR/b16_mtp_cpp_planner.cpp" \
+    "$DIR/b16_score_queue_test.py" \
+    "$DIR/nextgen_v3b_topk_test.py" \
+    "$DIR/nextgen_v3b_resource_gate.py" \
+    "$SCRIPT" | tee "$OUT/source-sha256.txt"
 git -C "$REPO" diff --quiet HEAD -- csrc/operators/lightning_indexer_with_fetch \
     tests/operators/lifetch/experiments
 git -C "$REPO" diff --cached --quiet -- csrc/operators/lightning_indexer_with_fetch \
