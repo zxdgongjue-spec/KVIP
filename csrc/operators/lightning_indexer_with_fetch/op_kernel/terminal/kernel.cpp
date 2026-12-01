@@ -222,16 +222,6 @@ extern "C" __global__ __aicore__ void v9_parallel_terminal(GM_ADDR binding){
  indexError=total>rotating::kChangeCapacity?1U:local.GetValue(TAIL_CONTROL);
 
  bool residentUpdate=(indexError&0x80000000U)!=0;
- // 17..21 are the parity the index planner writes on a resident-update round,
- // but FinishTerminalRow copies them every round: clear them first so a plain
- // round reports zeros instead of the previous round's verdict. 22..24 are
- // republished every round because they describe the round itself - `total`
- // already counts every earlier round, `own` is one worker's count, and
- // `slotBase` is where this worker started, so only their combination says
- // whether the plan validated an appended prefix or a fresh array.
- {auto lane=flags+(28+q)*32;lane[17]=0;lane[18]=0;lane[19]=0;lane[20]=0;lane[21]=0;
-  lane[22]=total;lane[23]=own;lane[24]=slotBase;
-  kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(lane+16),40);}
  if(residentUpdate){
   // No old TopK buffer is read after this point. Reuse its UB allocation for
   // the production planner, which snapshots aliases before writing any row.
@@ -272,11 +262,6 @@ extern "C" __global__ __aicore__ void v9_parallel_terminal(GM_ADDR binding){
   // from that round on. Keep the reason for the dump, then fall back.
   bool indexApplied=(indexError==0);
   uint32_t indexBail=indexApplied?0U:indexError;
-  // The two numbers that decide the parity: how many resident rows this round
-  // wants to park, and how many it believes are free to reuse. The planner
-  // bails when they differ, before writing anything. Publish both so a dump
-  // shows the gap instead of only the code 2.
-  uint32_t parkRows=parallelLocal.GetValue(1),freeRows=parallelLocal.GetValue(2);
   // Retirement is shared with the normal path; skip the already applied swap.
   Simt::VF_CALL<UpdateIndex>(Simt::Dim3{512,1,1},src,dst,n,s.resident,s.history,
    reinterpret_cast<__gm__ uint64_t*>(a->keys),reinterpret_cast<__gm__ uint32_t*>(a->scales),
@@ -286,10 +271,6 @@ extern "C" __global__ __aicore__ void v9_parallel_terminal(GM_ADDR binding){
   SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
   if(!indexApplied)indexError=work[TAIL_CONTROL];
   if(profile && indexBail)ts[18]=indexBail;
-  {auto lane=flags+(28+q)*32;lane[17]=parkRows;lane[18]=freeRows;lane[19]=indexBail;
-   // Same two populations measured in the destination's own namespace.
-   lane[20]=parallelLocal.GetValue(3);lane[21]=parallelLocal.GetValue(4);
-   kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(lane+16),40);}
  }
  ownError|=(indexError<<4);
  if(profile)ts[16]=GetSystemCycle();
