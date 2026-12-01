@@ -94,6 +94,7 @@ int main() {
     }
 
     if (!CheckReject(0, 32768, 2048, nextgen::kPrefetchLayoutBadBatch) ||
+        !CheckReject(15, 32768, 2048, nextgen::kPrefetchLayoutBadBatch) ||
         !CheckReject(17, 32768, 2048, nextgen::kPrefetchLayoutBadBatch) ||
         !CheckReject(16, 0, 2048, nextgen::kPrefetchLayoutBadHistory) ||
         !CheckReject(16, 16384, 2048, nextgen::kPrefetchLayoutBadHistory) ||
