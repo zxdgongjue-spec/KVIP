@@ -91,6 +91,46 @@ def test_measurement_block_is_cell_specific(tmp_path):
         worker.measurement_block(cell, 10, 28)
 
 
+def test_dedicated_natural_times_original_li_before_enabling_any_guard(tmp_path, monkeypatch):
+    import dedicated_post_worker as dedicated
+
+    monkeypatch.setenv("PEER_MATRIX_STUDY", "dedicated-post-natural")
+    monkeypatch.setenv("PEER_DEDICATED_POST", "8")
+    image = tmp_path / "unmodified.so"
+    image.write_bytes(b"natural production library")
+    launch = NS(matrix_li=True, matrix_library=str(image), matrix_scorer="current", trace_only=False,
+                window_policy="four-ranks", source_fingerprint="native")
+    states = [NS(batch=32, large_window_launch=launch, large_window_build_args=(None, image),
+                 _bs20_stage_libraries=[NS(_name=image)]) for _ in range(10)]
+    sequence = NS(rounds=[object()], inputs=object())
+    stages = []
+    def attach(states, _, arm, *, post_cores):
+        assert post_cores == 8 and arm == "fine_order" and all(s.large_window_launch is launch for s in states)
+        return "v9_parallel_terminal_large_bs32_fine_order", "tail"
+    def timed(*_, **kwargs):
+        assert kwargs["unprofiled_graph_us"] == []
+        kwargs["unprofiled_graph_us"].extend([1000]*3)
+        stages.append("time")
+        return dict(correctness="PASS", failures=[])
+    def diagnostics(ex, proofs, torch, states, frozen, sequence, config, directory, repo, cores):
+        assert not proofs["guarded_li"] and cores == 8
+        assert proofs["li_binary_sha256"] == proofs["li_hot_binary_sha256"] == worker.sha256(image)
+        assert proofs["unprofiled_graph_us"] == [1000]*3
+        stages.append("audit")
+    monkeypatch.setattr(worker, "attach", attach)
+    monkeypatch.setattr(dedicated, "OrderedRound", lambda *_: NS(exact=0,traffic=[{}]*10))
+    monkeypatch.setattr(dedicated, "collect_natural", diagnostics)
+    monkeypatch.setattr(worker, "check_natural_index", lambda *_: None)
+    monkeypatch.setattr(worker, "read_schedule", lambda *_: dict(staged_pairs=16,retired_queries=128))
+    worker.measure_matrix(NS(measure_replay_batch=timed), {}, None, None, states, sequence,
+                          NS(mode="bench",warmup=4), tmp_path, fused=True, timed=tmp_path)
+    assert stages == ["time", "audit"]
+    launch.frozen_guard_sha256 = "different"
+    with pytest.raises(ValueError, match="ordinary four-window"):
+        worker.measure_matrix(None, {}, None, None, states, sequence, NS(mode="bench", warmup=4),
+                              tmp_path, fused=True, timed=tmp_path)
+
+
 def test_natural_w2_uses_once_calibrated_native_image_for_all_five_groups(tmp_path, monkeypatch):
     import large_two_cold as cold
 

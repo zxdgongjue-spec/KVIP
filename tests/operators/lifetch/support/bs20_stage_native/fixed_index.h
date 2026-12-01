@@ -22,12 +22,15 @@ __aicore__ inline void FlushTracePair(__gm__ terminal_runtime::Binding* r,
 // The error and its generation occupy two unused words in the original Q's
 // diagnostic line. All accesses to this cross-core signal bypass scalar cache.
 __simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void IndexDoneVF(
-        __gm__ uint32_t* flags, uint32_t row, uint32_t q, uint32_t generation, uint32_t error) {
-    if (!threadIdx.x) {
+        __gm__ uint32_t* flags, uint32_t q, uint32_t rowA, uint32_t rowB,
+        uint32_t genA, uint32_t genB, uint32_t errorA, uint32_t errorB) {
+    const uint32_t side = threadIdx.x;
+    if (side < 2) {
+        uint32_t row = side ? rowB : rowA;
         auto line = flags + uint64_t(row)*terminal_runtime::kFlagWordsPerRow + (12 + q) * 32;
-        asc_stcg(line+29,error);
+        asc_stcg(line+29, side ? errorB : errorA);
         asc_threadfence();
-        asc_stcg(line+30,generation);
+        asc_stcg(line+30, side ? genB : genA);
         asc_threadfence();
     }
 }
@@ -36,9 +39,9 @@ __aicore__ inline void PublishIndex(__gm__ terminal_runtime::Binding* r,
                                      const uint32_t* rows, uint32_t q, const RowState* states) {
     auto flags = reinterpret_cast<__gm__ uint32_t*>(r->flags);
     FlushTracePair(r,rows,q);
-    for (uint32_t side=0; side<2; ++side)
-        Simt::VF_CALL<IndexDoneVF>(Simt::Dim3{32,1,1},flags,rows[side],q,
-                                  states[side].generation,states[side].indexError);
+    Simt::VF_CALL<IndexDoneVF>(Simt::Dim3{32,1,1},flags,q,rows[0],rows[1],
+                               states[0].generation,states[1].generation,
+                               states[0].indexError,states[1].indexError);
     SetFlag<HardEvent::V_S>(EVENT_ID0);
     WaitFlag<HardEvent::V_S>(EVENT_ID0);
 }

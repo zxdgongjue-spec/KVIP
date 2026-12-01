@@ -133,14 +133,14 @@ class OrderedRound(FrozenPackedRound):
             state._bs20_stage_guard[:, :, 2:].zero_()
 
 
-def clock_replay(ex, torch, states, frozen, stream):
+def clock_replay(ex, torch, states, frozen, stream, *, clocks=True):
     """Isolate first/last CQ clock reads from the performance graph."""
-    mhz = states[0].forward.calibrate_counter_mhz()
+    mhz = states[0].forward.calibrate_counter_mhz() if clocks else None
     graph, capture = torch.npu.NPUGraph(), torch.npu.Stream()
     pending = False
     try:
         for state in states:
-            state._dedicated_scratch[0, 1] = 1
+            state._dedicated_scratch[0, 1] = int(clocks)
             frozen.reset(state)
         stream.synchronize()
         pending = True
@@ -188,25 +188,9 @@ def verify_call(state, inputs, traffic, journal, cores, mhz=None):
     return route, work, clocks
 
 
-def measure(ex, proofs, oracle, torch, states, sequence, config, directory, *, timed):
-    from fixed_q4_packed_timing import profile_fixed_graph_batch
-    from large_matrix_worker import sha256
-    from large_two_cold import build, FOUR_WINDOW_RANKS, MATRIX_SYMBOL
-    from reporting import atomic_json
+def bind_fixed(states, inputs, timed, journals, offsets, cores):
+    from large_two_cold import build
 
-    cores = int(os.environ["PEER_DEDICATED_POST"])
-    if cores not in (4, 8, 16) or len(states) != CALLS or len(set(map(id, states))) != CALLS:
-        raise ValueError("Expected ten independent calls and 16, 8 or 4 Post cores")
-    path = Path(os.environ["PEER_DEDICATED_JOURNAL"])
-    stream = torch.npu.current_stream(states[0].device)
-    inputs = sequence.inputs
-    frozen = OrderedRound(states, inputs, oracle, True)
-    if not path.is_file():
-        attach(states, timed, "fine_order", post_cores=cores)
-        seed_on_candidate(path, states, inputs, frozen, stream, ex.NativeFetchSession.quarantine)
-        frozen.traffic.clear()
-        frozen.exact = 0
-    journals, offsets = load_plan(path)
     launch = controlled_build(build)(*states[0].large_window_build_args)
     counts = []
     for i, (state, journal) in enumerate(zip(states, journals, strict=True)):
@@ -224,19 +208,131 @@ def measure(ex, proofs, oracle, torch, states, sequence, config, directory, *, t
     if len({s._dedicated_scratch.data_ptr() for s in states}) != CALLS:
         raise ValueError("Two graph invocations alias the same Post/Index workspace")
     for state, offset in zip(states, offsets, strict=True):
-        state._bs20_stage_guard[:, :, 1].copy_(torch.from_numpy(offset).to(state.device))
+        state._bs20_stage_guard[:, :, 1].copy_(state.torch.from_numpy(offset).to(state.device))
         state._dedicated_scratch[0, 1] = 0
+    return launch, symbol, key
+
+
+def natural_call(state, inputs, counts, schedule, cores, mhz=None):
+    scratch = state._dedicated_scratch.cpu().numpy()
+    sample = read_cqs(scratch, counts["row_query_final"], schedule, cores, mhz)
+    starts = scratch[1::2, 15].reshape(BATCH, 4)
+    offsets = relative_offsets(counts, starts)
+    journal = {}
+    work = committed(state, inputs, counts, reservations=(starts, journal))
+    return sample, work, journal, offsets
+
+
+def time_fixed(ex, torch, states, sequence, config, directory, frozen, symbol, receipt):
+    from fixed_q4_packed_timing import profile_fixed_graph_batch
+    from large_two_cold import MATRIX_SYMBOL
 
     def profile(*args, **kwargs):
-        result = profile_fixed_graph_batch(*args, batch=32, expected_li23=MATRIX_SYMBOL, expected_tail=symbol, **kwargs)
-        proofs.update(result["packed"])
-        return result
+        sample = profile_fixed_graph_batch(*args, batch=BATCH, expected_li23=MATRIX_SYMBOL,
+                                           expected_tail=symbol, **kwargs)
+        receipt.update(sample["packed"])
+        return sample
 
-    repeats = []
+    receipt["unprofiled_graph_us"] = []
     result = ex.measure_replay_batch(torch, states, sequence, config, directory, fused=True, profile=profile,
-                                     frozen=frozen, unprofiled_graph_us=repeats)
+                                     frozen=frozen, unprofiled_graph_us=receipt["unprofiled_graph_us"])
     if result["correctness"] != "PASS" or result["failures"] or len(frozen.traffic) != CALLS:
-        raise ValueError("Incomplete BS32 measured candidate")
+        raise ValueError("Incomplete BS32 fixed-work measurement")
+    return result
+
+
+def collect_natural(ex, proofs, torch, states, frozen, sequence, config, directory, timed, cores):
+    """Keep natural timings separate from the clock replay and optional fixed-work measurement."""
+    from large_matrix_worker import sha256
+
+    if (len({s._dedicated_scratch.data_ptr() for s in states}) != CALLS
+            or any(s.terminal_long_row_batches != 4 or s.terminal_final_shape != "original"
+                   for s in states)):
+        raise ValueError("Expected independent natural BS32 workspaces and original four-batch policy")
+    if any(hasattr(s, "frozen_binding") or s._bs20_stage_guard is not None for s in states):
+        raise ValueError("Natural timing unexpectedly ran with a bound ordered-GET guard")
+    path = Path(os.environ["PEER_DEDICATED_JOURNAL"])
+    stream = torch.npu.current_stream(states[0].device)
+    inputs, official = sequence.inputs, proofs["traffic"]
+    measured, journals, offsets = [], [], []
+    seed = not path.is_file()
+    for state, counts, schedule in zip(states, official, proofs["schedules"], strict=True):
+        _, work, journal, starts = natural_call(state, inputs, counts, schedule, cores)
+        measured.append(work)
+        if seed:
+            validate_physical_operands(journal, inputs, state.pages)
+            journals.append(journal)
+            offsets.append(starts)
+    if journals:
+        save_plan(path, journals, np.stack(offsets))
+        print(f"FROZEN_PLAN_SOURCE=natural_committed_ledger calls={CALLS} file={path}", flush=True)
+
+    # Keep normal LI diagnostics disabled. Only the dedicated tail's local clock switch changes.
+    frozen.traffic = []
+    frozen.exact = 0
+    mhz = clock_replay(ex, torch, states, frozen, stream)
+    samples = []
+    clock_match, clock_work_match = 0, 0
+    for i, state in enumerate(states):
+        frozen.validate(state, inputs, i)
+        counts = frozen.traffic[i]
+        sample, work, _, _ = natural_call(state, inputs, counts, read_schedule(state, "fine_order"), cores, mhz)
+        samples.append(sample)
+        same_counts = all(counts[k] == official[i][k] for k in ("row_window_prefetch", "row_query_final"))
+        clock_match += int(same_counts)
+        clock_work_match += int(same_counts and work == measured[i])
+    # All natural observations are now on host. Restore each pre-call address table
+    # before installing the checked overlay, exactly once and outside the timed graph.
+    for state in states:
+        frozen.reset(state)
+    stream.synchronize()
+    journals, offsets = load_plan(path)
+    fixed_li, symbol, _ = bind_fixed(states, inputs, timed, journals, offsets, cores)
+    frozen.traffic = []
+    frozen.exact = 0
+    previous = os.environ.get("PEER_DEDICATED_PREVIOUS_CELL")
+    if previous:
+        perf = dict(previous_cell=previous, li_binary_sha256=sha256(fixed_li.matrix_library),
+                    tail_binary_sha256=sha256(states[0]._bs20_stage_libraries[-1]._name))
+        time_fixed(ex, torch, states, sequence, config, Path(directory).parent/"frozen-performance",
+                   frozen, symbol, perf)
+        perf["traffic"] = frozen.traffic
+        proofs["fixed_performance"] = perf
+    else:
+        clock_replay(ex, torch, states, frozen, stream, clocks=False)
+    fixed_work = []
+    for i, (state, journal) in enumerate(zip(states, journals, strict=True)):
+        if not previous:
+            frozen.validate(state, inputs, i)
+        _, work, _ = verify_call(state, inputs, frozen.traffic[i], journal, cores)
+        fixed_work.append(work)
+    proofs.update(committed_work=measured, dedicated_post_cores=cores, dedicated_first_last=samples,
+                  dedicated_clock_match_calls=clock_match, dedicated_clock_work_matches=clock_work_match,
+                  dedicated_counter_mhz=mhz, four_batch_boundaries_checked_calls=len(measured),
+                  fixed_get_checked_calls=len(fixed_work), fixed_plan_sha256=sha256(path), fixed_work=fixed_work)
+
+
+def measure(ex, proofs, oracle, torch, states, sequence, config, directory, *, timed):
+    from large_matrix_worker import sha256
+    from large_two_cold import FOUR_WINDOW_RANKS, MATRIX_SYMBOL
+    from reporting import atomic_json
+
+    cores = int(os.environ["PEER_DEDICATED_POST"])
+    if cores not in (4, 8, 16) or len(states) != CALLS or len(set(map(id, states))) != CALLS:
+        raise ValueError("Expected ten independent calls and 16, 8 or 4 Post cores")
+    path = Path(os.environ["PEER_DEDICATED_JOURNAL"])
+    stream = torch.npu.current_stream(states[0].device)
+    inputs = sequence.inputs
+    frozen = OrderedRound(states, inputs, oracle, True)
+    if not path.is_file():
+        attach(states, timed, "fine_order", post_cores=cores)
+        seed_on_candidate(path, states, inputs, frozen, stream, ex.NativeFetchSession.quarantine)
+        frozen.traffic.clear()
+        frozen.exact = 0
+    journals, offsets = load_plan(path)
+    launch, symbol, key = bind_fixed(states, inputs, timed, journals, offsets, cores)
+
+    result = time_fixed(ex, torch, states, sequence, config, directory, frozen, symbol, proofs)
     schedules, work, _ = zip(*(verify_call(s, inputs, traffic, j, cores) for s, traffic, j in
                                zip(states, frozen.traffic, journals, strict=True)), strict=True)
     traffic, exact = frozen.traffic.copy(), frozen.exact
@@ -249,7 +345,7 @@ def measure(ex, proofs, oracle, torch, states, sequence, config, directory, *, t
         if clock_work != work[i]:
             raise ValueError("Clock graph work differs from the timed graph")
         samples.append(sample)
-    proofs.update(unprofiled_graph_us=repeats, dedicated_post_cores=cores, guarded_li=True,
+    proofs.update(dedicated_post_cores=cores, guarded_li=True,
                   fixed_plan_sha256=sha256(path), dedicated_first_last=samples, four_batch_boundaries_checked_calls=CALLS,
                   committed_work=list(work), schedules=list(schedules), traffic=traffic, exact_ID_sets=exact,
                   measured_cold_symbol=MATRIX_SYMBOL, measured_tail_symbol=symbol, measured_scorer="current",

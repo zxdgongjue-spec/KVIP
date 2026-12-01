@@ -246,6 +246,14 @@ def test_timed_slot_ledger_matches_actual_ordered_sources_and_rejects_reordering
     journal["r0_q2"] = np.array([[218, 37, 7, 37*656, 2]])
     trace = journal, np.array([[3, 0, 2, 0]])
     expected = work_hashes(slots, layout, *counts, inp, pages, trace=trace)
+    captured = {}
+    natural = work_hashes(slots, layout, *counts, inp, pages, reservations=(trace[1], captured))
+    from four_rank_controlled import list_digest
+    assert natural == dict(expected, tail_by_q=list_digest(journal, "q"), ambiguous_rows=[])
+    assert sorted(captured) == sorted(journal)
+    assert all(np.array_equal(captured[key], journal[key]) for key in journal)
+    with pytest.raises(ValueError, match="overlap or leave a gap"):
+        work_hashes(slots, layout, *counts, inp, pages, reservations=(np.array([[2,0,2,0]]), {}))
     actual = work_hashes(slots[:, [1, 0, 2, 3]], layout, *counts, inp, pages)
     assert actual["windows"] != expected["windows"] and actual["tail"] == expected["tail"]
     with pytest.raises(ValueError, match="pre-retirement"):

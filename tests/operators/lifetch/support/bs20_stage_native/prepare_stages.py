@@ -137,6 +137,9 @@ namespace bs20_stages {
 struct RowState {
  uint32_t generation{},priorJournalCount{},priorSlots{},scan{},topError{},packError{},indexError{};
  uint32_t total{},first{},n{},own{},candidateCount{};
+ #if KVIP_FIXED_POST_CORES
+ uint32_t slotBase{};
+ #endif
  uint64_t head{};
  rotating::TerminalBatches batches{};
  bool safe{},staged{};
@@ -190,6 +193,9 @@ struct RowState {
  SetFlag<HardEvent::MTE2_V>(EVENT_ID5);WaitFlag<HardEvent::MTE2_V>(EVENT_ID5);
 '''
     save=''' saved.own=own;saved.total=total;saved.head=originalHead;saved.batches=batches;
+ #if KVIP_FIXED_POST_CORES
+ saved.slotBase=slotBase;
+ #endif
  saved.packError=packError;saved.safe=safe;
  if(profile)ts[14]=GetSystemCycle();
  // The descriptor writes must become visible before this Q destroys its pipe.

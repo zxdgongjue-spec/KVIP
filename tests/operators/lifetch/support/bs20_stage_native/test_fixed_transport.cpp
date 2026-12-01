@@ -40,7 +40,7 @@ struct Context {uint64_t rowOwners; uint32_t drains[32];};
 void CompleteTerminalPrefetch(Context* c,uint32_t row){++c->drains[row];}
 }
 struct RowState {
-    uint32_t generation{}, priorSlots{}, priorJournalCount{}, scan{}, total{}, topError{},
+    uint32_t slotBase{}, generation{}, priorSlots{}, priorJournalCount{}, scan{}, total{}, topError{},
         own{}, first{}, n{}, indexError{}, packError{};
     uint64_t head{};
     struct {uint32_t ends[4]{},count{};} batches;
@@ -56,6 +56,9 @@ struct Post {uint32_t pending{},error{},count{};uint64_t head{};};
 std::array<Queue,128> queues;
 std::array<Post,128> posts;
 std::vector<uint32_t> firstWave;
+uint32_t privateBinds = 0, privateSeenByAgent = 0, readyBeforePrivateCQ = 0;
+bool slowPrivate = false;
+std::array<uint32_t,32> prefetchProbes{};
 namespace joint_tail {
 struct Port {
     Queue* queue{};
@@ -86,15 +89,19 @@ struct Port {
     }
     void Consume(uint64_t next,bool) {
         assert(post->pending==1 && next==queue->cq+1);
+        ++privateSeenByAgent;
         ++queue->consumed; queue->cq=next; --post->pending;
     }
 };
 void EarlyOwnPrefetch(rotating::Context* ctx,Saved& s) {
     if (s.row%3 && s.query==1 && Settled(s)) {
+        if (slowPrivate && ++prefetchProbes[s.row] == 1) return;
+        if (slowPrivate && privateSeenByAgent == 0) ++readyBeforePrivateCQ;
         rotating::CompleteTerminalPrefetch(ctx,s.row);s.prefetched=true;
     }
 }
 Port Bind(terminal_runtime::Binding*,rotating::Context*,uint32_t row,uint32_t q) {
+    ++privateBinds;
     uint32_t i=row*4+q;
     return {&queues[i],&posts[i],i};
 }
@@ -112,8 +119,9 @@ int main() {
     std::array<uint32_t,32*1024> flags{};
     r.flags=uint64_t(flags.data()); r.options=1; r.reserved[8]=1;
     for(uint32_t t=0;t<32;++t)schedule.order[t]=(t*11)%32;
-    for(uint32_t run=0;run<4;++run) {
+    for(uint32_t run=0;run<6;++run) {
         const bool clocks=run%2;
+        slowPrivate=run==5;
         scratch[1]=clocks;
         fixed_post::Reset(&r);
         assert(bool(scratch[0])==bool(clocks) && scratch[1]==clocks);
@@ -122,14 +130,17 @@ int main() {
             auto row=i/4,q=i%4;
             auto &s=states[i]; auto &queue=queues[i];
             // Failures live in a separate pass so the success-only cases cover every Q.
-            queue={};queue.sq=2345+i*3;queue.cq=63+i;queue.delay=i%4+1;
+            queue={};queue.sq=2345+i*3;queue.cq=63+i;queue.delay=slowPrivate ? 22 : i%4+1;
             queue.poisoned=run==3 && i==9;
             queue.injectError=run==3 && i==17;
             queue.neverReady=run==3 && i==33;
             posts[i]={};
-            if (queue.poisoned) posts[i].pending=1;
+            if(run==4 && i==5) queue.poisoned=true;
+            if (queue.poisoned || (run==4 && i==9)) posts[i].pending=1;
+            posts[i].error=91;
             s.safe=true;s.generation=100+run;s.head=queue.sq;
-            s.batches.count=i%5; s.own=4*s.batches.count;
+            s.slotBase=7*i;
+            s.batches.count=run==4 ? 0 : slowPrivate ? uint32_t(q!=1) : i%5; s.own=4*s.batches.count;
             for(uint32_t k=0;k<s.batches.count;++k)s.batches.ends[k]=4*(k+1);
             flags[terminal_runtime::RowFlagOffset(row)+(12+q)*32+30]=s.generation;
             assert(!fixed_post::Flag(fixed_post::Request(&r,row,q)));
@@ -137,7 +148,14 @@ int main() {
             fixed_post::Publish(&r,row,q,s);
         }
         auto oldDrains=ctx.drains[0];
-        for(uint32_t agent=0;agent<KVIP_FIXED_POST_CORES;++agent) fixed_post::Serve(&r,agent,agent);
+        privateBinds=0;
+        for(uint32_t agent=0;agent<KVIP_FIXED_POST_CORES;++agent) {
+            privateSeenByAgent=0;
+            fixed_post::Serve(&r,agent,agent);
+        }
+        if (slowPrivate) assert(readyBeforePrivateCQ>0);
+        // Count only transport-core binds before the original Qs rejoin Index.
+        assert(privateBinds==(run==4 ? 0U : slowPrivate ? 96U : 102U));
         for(uint32_t t=0;t<32;++t) {
             uint32_t row=schedule.order[t];
             assert(ctx.drains[row]==oldDrains+1);
@@ -148,12 +166,14 @@ int main() {
                 fixed_post::LoadSettled(&r,row,q,src,saved);
                 assert(joint_tail::Settled(saved) && line[0]==1 && line[10]==src.generation);
                 assert(saved.prefetched==(q==1));
-                if(queue.poisoned) {
+                assert(fixed_post::Request(&r,row,q)[15]==src.slotBase);
+                if(queue.poisoned || (run==4 && i==9)) {
                     assert(saved.error==9 && saved.issued==1 && saved.seen==0);
                     assert(line[5]==0 && line[6]==0 && line[12]==1 && queue.issued==0);
                     continue;
                 }
                 assert(saved.issued==queue.issued && saved.seen==queue.consumed);
+                assert(posts[i].error==0);
                 if(queue.injectError){assert(saved.error==13 && saved.seen==1 && !saved.success);continue;}
                 if(queue.neverReady){assert(saved.error==11 && saved.issued==1 && !saved.seen);continue;}
                 assert(!saved.error && saved.success==src.batches.count);

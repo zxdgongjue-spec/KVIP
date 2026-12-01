@@ -437,17 +437,24 @@ def report(out, group):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
-    for action in ("select", "original", "reuse-plan", "check", "report"):
+    for action in ("select", "original", "reuse-plan", "check", "report", "check-natural", "report-natural"):
         cmd = actions.add_parser(action)
         cmd.add_argument("out", type=Path)
         if action != "select":
             cmd.add_argument("group", type=int, choices=GROUPS)
-        if action in ("original", "check"):
+        if action in ("original", "check", "check-natural"):
             cmd.add_argument("block", type=int, choices=BLOCKS)
-        if action == "check":
+        if action in ("check", "check-natural"):
             cmd.add_argument("post", type=int, choices=CORES)
     args = parser.parse_args()
-    if args.action == "select":
+    if args.action == "check-natural":
+        import dedicated_natural_report as natural
+        natural.show_cell(natural.candidate(args.out, args.group, args.block, args.post),
+                          args.group, args.block, args.post)
+    elif args.action == "report-natural":
+        import dedicated_natural_report as natural
+        natural.report(args.out, args.group)
+    elif args.action == "select":
         select(args.out)
     elif args.action == "original":
         print(original(args.out, args.group, args.block) or "")

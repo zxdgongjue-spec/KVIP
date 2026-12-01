@@ -69,6 +69,7 @@ __aicore__ inline void Publish(__gm__ Binding* r, uint32_t row, uint32_t q, cons
     line[12] = state.scan;
     line[13] = state.total;
     line[14] = state.topError;
+    line[15] = state.slotBase;
     Release(line);
 }
 __aicore__ inline void AwaitReady(__gm__ Binding* r, uint32_t row, uint32_t q) {
@@ -102,6 +103,7 @@ struct Job {
     joint_tail::Saved progress;
     PrivatePort port;
     uint32_t generation;
+    bool indexReady;
 };
 
 __aicore__ inline void Start(Job& job, __gm__ Binding* r, __gm__ rotating::Context* ctx, bool timed) {
@@ -155,6 +157,19 @@ __aicore__ inline void Finish(Job& job, __gm__ Binding* r, uint32_t physicalCore
     s.phase = joint_tail::Phase::Done;
 }
 
+__aicore__ inline void FinishPrefetch(Job& job, __gm__ Binding* r, uint32_t physicalCore) {
+    if (job.port.queue) { // ordinary private queue, including its checked error path
+        Finish(job,r,physicalCore);
+    } else {
+        // A clean, empty private Q still depends on its row's real prefetch CQ.
+        // Only this agent changes 0 -> 2. The original Q consumes 2 before publishing 1.
+        auto line = Response(r,job.progress.row,job.progress.query);
+        FlushLine(line);
+        *reinterpret_cast<__gm__ volatile uint64_t*>(line) = 2;
+        FlushLine(line);
+    }
+}
+
 // Each agent owns all batches (and the CQ consumer) of each assigned private Q.
 // Interleave queues: a late WQE ticket or an empty CQ never blocks another ready Q.
 __aicore__ inline void Serve(__gm__ Binding* r, uint32_t agent, uint32_t physicalCore) {
@@ -175,75 +190,89 @@ __aicore__ inline void Serve(__gm__ Binding* r, uint32_t agent, uint32_t physica
         joint_tail::Begin(jobs[used++].progress,first,q);
         joint_tail::Begin(jobs[used++].progress,second,q);
     }
-    uint32_t remaining = used;
-    // q=1 additionally owns the row's private prefetch CQ. Probe settled rows while
-    // other queues make progress; never block a still-eligible private doorbell.
-    bool hasPrefetch = false;
-    while (remaining) {
-        bool progressed = false;
-        for (uint32_t i = 0; i < used; ++i) {
+    static_assert(nJobs <= 32, "one bit per assigned private Q");
+    uint32_t active = UINT32_MAX >> (32 - nJobs);
+    uint32_t prefetch = 0, idlePasses = 0, nextPrefetch = 0;
+    while (active || prefetch) {
+        bool progress = false;
+        for (uint32_t scan=active; scan; scan &= scan-1) {
+            const uint32_t i = __builtin_ctz(scan), bit = 1U << i;
             auto& job = jobs[i];
             auto& s = job.progress;
-            if (s.phase == joint_tail::Phase::Done || s.phase == joint_tail::Phase::Retiring) continue;
             if (s.phase == joint_tail::Phase::Preparing) {
-                if (!Flag(Request(r,s.row,s.query))) continue;
+                auto ticket = Request(r,s.row,s.query);
+                if (!Flag(ticket)) continue;
+                if (!ticket[2] && ticket[9]) {
+                    // No private WQE was prepared. The original Q later checks its
+                    // own SQ and records its empty status in parallel with the other Qs.
+                    active &= ~bit;
+                    if (s.query == 1) {
+                        s.phase = joint_tail::Phase::Prepared;
+                        job.generation = ticket[8];
+                        prefetch |= bit;
+                    }
+                    progress = true;
+                    continue;
+                }
                 Start(job,r,ctx,timed);
             }
             auto seen = s.seen;
             joint_tail::PollOne(s,job.port);
-            progressed |= s.seen != seen;
+            progress |= s.seen != seen;
             if (joint_tail::PostOne(s,job.port) &&
                 job.port.Producer() != s.sqHead+s.ends[s.issued-1]) {
-                // The actual owner validates the doorbell advanced its own SQ before polling.
                 s.error = job.port.Invalid();
                 s.stop = true;
             }
             if (joint_tail::Settled(s)) {
-                // Retire non-prefetch owners immediately. Q1 owns this row's outstanding
-                // LI prefetch and only drains it here when ready.
+                active &= ~bit;
                 if (s.query != 1) Finish(job,r,physicalCore);
-                else {
-                    s.phase = joint_tail::Phase::Retiring;
-                    hasPrefetch = true;
-                }
-                --remaining;
+                else prefetch |= bit;
+                progress = true;
             }
         }
-        if (hasPrefetch && progressed && remaining) {
-            hasPrefetch = false;
-            for (uint32_t i = 0; i < used; ++i) {
-                auto& job = jobs[i];
-                auto& s = job.progress;
-                if (s.phase != joint_tail::Phase::Retiring) continue;
+        uint32_t inspect = prefetch;
+        if (active && !progress) {
+            // A new prefetch completion can appear while every private CQ is
+            // still empty. Probe one pending row fairly every fourth idle pass.
+            if (!prefetch || (++idlePasses & 3U)) continue;
+            uint32_t fromNext = prefetch & (UINT32_MAX << nextPrefetch);
+            uint32_t i = __builtin_ctz(fromNext ? fromNext : prefetch);
+            inspect = 1U << i;
+            nextPrefetch = (i+1) % nJobs;
+        } else idlePasses = 0;
+
+        // Probe each eligible row before allowing a blocking drain. With no
+        // private GETs in this call all 32 real prefetch CQs still have an owner.
+        uint32_t readyIndex = 0;
+        for (uint32_t scan=inspect; scan; scan &= scan-1) {
+            const uint32_t i = __builtin_ctz(scan), bit = 1U << i;
+            auto& job = jobs[i];
+            auto& s = job.progress;
+            if (!job.indexReady) {
                 auto flags = reinterpret_cast<__gm__ uint32_t*>(r->flags)
                            + terminal_runtime::RowFlagOffset(s.row);
                 bool ready = true;
-                for (uint32_t q = 0; q < kQueries && ready; ++q)
+                for (uint32_t q=0; q<kQueries && ready; ++q)
                     ready = LoadScheduleWord(flags+(12+q)*32+30) == job.generation;
-                if (ready) {
-                    s.phase = joint_tail::Phase::Prepared;
-                    s.checkedPrefetch = false;
-                    joint_tail::EarlyOwnPrefetch(ctx,s);
-                    if (s.prefetched) { Finish(job,r,physicalCore); continue; }
-                    s.phase = joint_tail::Phase::Retiring;
-                }
-                hasPrefetch = true;
+                if (!ready) continue; // drain writes back a cache line shared with Index
+                job.indexReady = true;
             }
+            s.checkedPrefetch = false;
+            joint_tail::EarlyOwnPrefetch(ctx,s);
+            if (s.prefetched) {
+                FinishPrefetch(job,r,physicalCore);
+                prefetch &= ~bit;
+            } else readyIndex |= bit;
         }
-    }
-    for (uint32_t i = 0; i < used; ++i) {
-        auto& job = jobs[i];
-        auto& s = job.progress;
-        if (s.phase != joint_tail::Phase::Retiring) continue;
-        // Index uses a SIMT store to slots, on the cache line the scalar prefetch cleanup
-        // writes back. All four Index outputs precede that writeback, even for tiny rows.
-        auto flags = reinterpret_cast<__gm__ uint32_t*>(r->flags)
-                   + terminal_runtime::RowFlagOffset(s.row);
-        for (uint32_t q = 0; q < kQueries; ++q) {
-            while (LoadScheduleWord(flags+(12+q)*32+30) != job.generation) {}
+        if (!active && readyIndex) {
+            // The underlying drain enforces KVAF's timeout and error handling.
+            const uint32_t i = __builtin_ctz(readyIndex);
+            auto& job = jobs[i];
+            rotating::CompleteTerminalPrefetch(ctx,job.progress.row);
+            FinishPrefetch(job,r,physicalCore);
+            prefetch &= ~(1U << i);
         }
-        rotating::CompleteTerminalPrefetch(ctx,s.row);
-        Finish(job,r,physicalCore);
     }
 }
 __aicore__ inline void LoadSettled(__gm__ Binding* r, uint32_t row, uint32_t q,
@@ -252,7 +281,11 @@ __aicore__ inline void LoadSettled(__gm__ Binding* r, uint32_t row, uint32_t q,
     auto ctx = reinterpret_cast<__gm__ rotating::Context*>(a->context);
     auto p = joint_tail::Bind(r,ctx,row,q);
     auto line = Response(r,row,q);
-    Await(r,row,q);
+    const bool empty = state.safe && !state.own;
+    if (!empty) Await(r,row,q);
+    else if (q == 1) {
+        do { FlushLine(line); } while (*reinterpret_cast<__gm__ volatile uint64_t*>(line) != 2);
+    }
     kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(p.queue),sizeof(*p.queue));
     kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(p.post),sizeof(*p.post));
     joint_tail::Begin(s,row,q);
@@ -269,6 +302,29 @@ __aicore__ inline void LoadSettled(__gm__ Binding* r, uint32_t row, uint32_t q,
     s.generation = state.generation;
     s.prefetched = q == 1;
     s.count = state.own ? state.batches.count : 0;
+    if (empty) {
+        // This queue is exclusively ours: the pinned Post owner only reads its
+        // preparation ticket. No SQ doorbell or private CQ read is issued here.
+        if (!p.Key() || p.queue->poisoned || p.Depth()<2 ||
+                p.Producer()!=state.head || p.post->pending) {
+            s.stop = true;
+            s.error = p.queue->last_error ? p.queue->last_error : p.Invalid();
+            s.issued = p.post->pending;
+        } else {
+            p.post->head = state.head;
+            p.post->count = 0;
+            p.post->error = 0;
+        }
+        for (uint32_t i=1; i<=12; ++i) line[i]=0;
+        line[1] = s.error;
+        line[10] = s.generation;
+        auto control = reinterpret_cast<__gm__ uint64_t*>(r->reserved[7]);
+        line[11] = control[1] ? GetSystemCycle() : 0;
+        line[12] = s.issued;
+        line[0] = 1;
+        FlushLine(line);
+        return;
+    }
     s.issued = uint32_t(line[12]+line[9]);
     s.success = uint32_t(line[7]);
     s.seen = uint32_t(line[9]);

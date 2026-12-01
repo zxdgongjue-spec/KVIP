@@ -2,6 +2,11 @@
 run_dedicated_post() {
     local tool="$workers/dedicated_post_report.py"
     local group trace prepared_bank block post pair cell original basis placement backup
+    local check=check report=report
+    if [[ ${PEER_MATRIX_STUDY:-} == dedicated-post-natural ]]; then
+        check=check-natural
+        report=report-natural
+    fi
     local -a order
     "$PYTHON" -B "$tool" select "$out" >&3
     for group in 7 2; do
@@ -25,9 +30,17 @@ run_dedicated_post() {
                 pair="$out/p$post/g$group/bs32/block$block"
                 cell="$pair/fused"
                 if [[ -f $cell/placement_verified && -s $cell/packed_result.json ]]; then
-                    "$PYTHON" -B "$tool" check "$out" "$group" "$block" "$post"
+                    "$PYTHON" -B "$tool" "$check" "$out" "$group" "$block" "$post"
                     echo "REUSED G$group BS32 Post/CQ=$post block=$block" >&3
                     continue
+                fi
+                if [[ $check == check-natural ]]; then
+                    PEER_DEDICATED_PREVIOUS_CELL=$("$PYTHON" -B "$workers/dedicated_post_previous.py" \
+                        "$out" "$group" "$block" "$post" "$basis")
+                    export PEER_DEDICATED_PREVIOUS_CELL
+                    if [[ -n $PEER_DEDICATED_PREVIOUS_CELL && -z $basis ]]; then
+                        basis="$PEER_DEDICATED_PREVIOUS_CELL/thp.json"
+                    fi
                 fi
                 if [[ -n $basis ]]; then
                     placement=$("$PYTHON" -B "$workers/large_batch_placement.py" get "$basis")
@@ -50,10 +63,10 @@ run_dedicated_post() {
                     basis="$cell/thp.json"
                 fi
                 touch "$cell/placement_verified"
-                "$PYTHON" -B "$tool" check "$out" "$group" "$block" "$post" >&3
+                "$PYTHON" -B "$tool" "$check" "$out" "$group" "$block" "$post" >&3
             done
         done
-        "$PYTHON" -B "$tool" report "$out" "$group" >&3
+        "$PYTHON" -B "$tool" "$report" "$out" "$group" >&3
     done
     echo "DEDICATED_POST_COMPLETE RESULT_ROOT=$out" >&3
 }

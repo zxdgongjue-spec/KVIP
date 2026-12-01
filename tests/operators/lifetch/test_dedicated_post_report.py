@@ -124,21 +124,29 @@ def test_resume_interrupted_seed_requires_hardware_input_and_all_ten_calls(tmp_p
         assert "source=prepare_once_on_candidate" in capsys.readouterr().out
 
 
-def test_runner_only_executes_candidates_and_resumes(tmp_path):
+@pytest.mark.parametrize("mode,suffix", [("dedicated-post",""), ("dedicated-post-natural","-natural")])
+def test_runner_only_executes_candidates_and_resumes(tmp_path, mode, suffix):
     import subprocess
     from pathlib import Path
 
     support = Path(study.__file__).parent
     shell = r'''
 set -euo pipefail
-out=$1 workers=$2 peer_physical_npu=6 PYTHON=mock
+out=$1 workers=$2 PEER_MATRIX_STUDY=$3 peer_physical_npu=6 PYTHON=mock
 exec 3>/dev/null
 source "$workers/dedicated_post_loop.sh"
 matrix_prepare_group() { trace=trace; prepared_bank=bank; }
 matrix_local_placement() { :; }
 mock() {
+    if [[ $2 == "$workers/dedicated_post_previous.py" ]]; then
+        [[ $PEER_MATRIX_STUDY == dedicated-post-natural && $3 == "$out" && $# == 7 ]]
+        echo "$4 $6" >>"$out/previous_checks"
+        if [[ $4 == 7 ]]; then echo "$out/previous/g$4/block$5/p$6"; fi
+        return
+    fi
     case $3 in
-        select|reuse-plan|report|check) : ;;
+        select|reuse-plan) : ;;
+        check|report|check-natural|report-natural) echo "$3" >>"$out/actions" ;;
         original) if [[ $5 == 7 ]]; then echo "$out/original"; fi ;;
         get) echo '3 test' ;;
         compare) [[ $4 == "$out/original/thp.json" || -f $4 ]] ;;
@@ -151,6 +159,11 @@ run_arm() {
     [[ $2 == 32 && $3 == trace && $4 == fused && $prepared_bank == bank ]]
     [[ $PEER_MATRIX_TAIL == fine_order && $KVIP_LARGE_MATRIX_FINAL_BATCHES == 4 ]]
     [[ $PEER_DEDICATED_JOURNAL == "$out/g$1/frozen-plan.npz" ]]
+    if [[ $PEER_MATRIX_STUDY == dedicated-post-natural && $1 == 7 ]]; then
+        [[ $PEER_DEDICATED_PREVIOUS_CELL == "$out/previous/g7/"*"/p$PEER_DEDICATED_POST" ]]
+    else
+        [[ -z ${PEER_DEDICATED_PREVIOUS_CELL:-} ]]
+    fi
     echo "$1 $PEER_DEDICATED_POST" >>"$out/seen"
     mkdir -p "$5/fused"
     echo '{}' >"$5/fused/packed_result.json"
@@ -159,6 +172,14 @@ run_arm() {
 run_dedicated_post
 run_dedicated_post
 '''
-    subprocess.run(["bash","-c",shell,"dedicated",str(tmp_path),str(support)],check=True)
+    subprocess.run(["bash","-c",shell,"dedicated",str(tmp_path),str(support),mode],check=True)
     assert (tmp_path/"seen").read_text().splitlines() == [
         f"{g} {p}" for g in (7,2) for p in (16,8,4,4,8,16)]
+    assert (tmp_path/"actions").read_text().splitlines() == (
+        [f"check{suffix}"]*6 + [f"report{suffix}"]
+    ) * 4
+    found = tmp_path/"previous_checks"
+    if suffix:
+        assert found.read_text() == (tmp_path/"seen").read_text()
+    else:
+        assert not found.exists()

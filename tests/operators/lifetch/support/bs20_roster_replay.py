@@ -109,7 +109,8 @@ def check_owners(events, table):
     return owners
 
 
-def work_hashes(slots, layout, totals, windows, tails, inputs, pages, *, trace=None, winners=None):
+def work_hashes(slots, layout, totals, windows, tails, inputs, pages, *, trace=None, winners=None,
+                reservations=None):
     """After retirement sources are erased, but dst[ordinal] and committed Index[dst] survive."""
     from four_rank_controlled import list_digest
     chunks = {}
@@ -134,10 +135,27 @@ def work_hashes(slots, layout, totals, windows, tails, inputs, pages, *, trace=N
         for w, count in enumerate(win):
             name = f"r{r}_w{w}"
             chunks[name] = records[off:off+count]
+            if reservations is not None:
+                reservations[1][name] = chunks[name]
             if trace and not np.array_equal(chunks[name], trace[0][name]):
                 raise ValueError(f"{name}: committed ledger differs from pre-retirement GET journal")
             off += count
         chunks[f"r{r}_qall"] = records[off:]
+        if reservations is not None:
+            starts, journal = reservations
+            # The producer ticket retains its actual row-relative slot reservation.
+            # Different Qs can win the allocator race in a different order.
+            cursor = off
+            for begin, size in sorted((int(a), int(n)) for a, n in zip(starts[r], tail, strict=True) if n):
+                if size < 0 or begin != cursor:
+                    raise ValueError(f"R{r}: private GET reservations overlap or leave a gap")
+                cursor += size
+            if cursor != n:
+                raise ValueError(f"R{r}: private GET reservations do not cover committed work")
+            for q, count in enumerate(tail):
+                begin = int(starts[r, q]) if count else 0
+                key = f"r{r}_q{q}"
+                queries[key] = journal[key] = records[begin:begin+count]
         if winners is not None:
             from bs32_stream_work import tail_partition
             partition = tail_partition(records[off:, 0], tail, winners[r])
@@ -153,16 +171,16 @@ def work_hashes(slots, layout, totals, windows, tails, inputs, pages, *, trace=N
                 if not np.array_equal(records[begin:begin+count], journal[f"r{r}_q{q}"]):
                     raise ValueError(f"R{r} Q{q} terminal ledger differs from direct journal")
     out = {k: list_digest(chunks, kind) for k, kind in (("windows", "w"), ("tail", "q"))}
-    if winners is not None:
+    if winners is not None or reservations is not None:
         out.update(tail_by_q=None if ambiguous else list_digest(queries, "q"), ambiguous_rows=ambiguous)
     return out
 
 
-def committed(state, inputs, counts, *, trace=None, resolve_queries=False):
+def committed(state, inputs, counts, *, trace=None, resolve_queries=False, reservations=None):
     return work_hashes(state.rotating.change_slots.cpu().numpy(),
                        state.storage.logical_ids[1:, :state.resident].cpu().numpy(),
                        state.rotating.change_count.cpu().numpy(), counts["row_window_prefetch"],
-                       counts["row_query_final"], inputs, state.pages, trace=trace,
+                       counts["row_query_final"], inputs, state.pages, trace=trace, reservations=reservations,
                        winners=state.workspace.topk.cpu().numpy().reshape(state.batch, 4, -1) if resolve_queries else None)
 
 

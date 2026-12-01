@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Measure the combined fixed-Q4 candidate on the original large-batch captures."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,11 +10,11 @@ from bs20_tail_recovery import check_natural_index
 from fixed_q4_packed_timing import profile_fixed_graph_batch
 from fixed_q4_packed_worker import FrozenPackedRound
 from large_batch_pair import CALLS, WARMUP
+from workloads import digest
 
 
 def sha256(path):
-    with Path(path).open("rb") as src:
-        return hashlib.file_digest(src, "sha256").hexdigest()
+    return digest(Path(path))
 
 
 def measurement_block(directory, group, batch):
@@ -81,6 +80,14 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
         raise ValueError("Unexpected LI combination or capture shape")
     policy = os.environ.get("PEER_MATRIX_TAIL", "fine_order")
     study = os.environ.get("PEER_MATRIX_STUDY")
+    dedicated_natural = study == "dedicated-post-natural"
+    if dedicated_natural:
+        post_cores = int(os.environ["PEER_DEDICATED_POST"])
+        if (post_cores not in (16, 8, 4) or batch != 32 or policy != "fine_order"
+                or launch.matrix_scorer != "current" or hasattr(launch, "frozen_guard_sha256")
+                or getattr(launch, "natural_w2_step_ticks", 0)
+                or any(hasattr(s, "frozen_binding") for s in states)):
+            raise ValueError("Natural BS32 timing requires the ordinary four-window LI and dedicated tail")
     if study == "dedicated-post":
         from dedicated_post_worker import measure
         if batch != 32 or policy != "fine_order":
@@ -134,7 +141,8 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
         tail_symbol, tail_key, tail_library = bind_dynamic(states, launch)
         expected_tail = None  # Profiler default checks the exact production large-tail symbol.
     elif policy == "fine_order":
-        tail_symbol, tail_key = attach(states, timed, "fine_order")
+        kwargs = {"post_cores": post_cores} if dedicated_natural else {}
+        tail_symbol, tail_key = attach(states, timed, "fine_order", **kwargs)
         if tail_symbol != f"v9_parallel_terminal_large_bs{batch}_fine_order":
             raise ValueError(f"Unexpected measured tail: {tail_symbol}")
         expected_tail = tail_symbol
@@ -165,7 +173,11 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
         return measure(ex, proofs, oracle, torch, states, sequence.inputs, timed, visibility=study == "first-wave-visibility")
     # FrozenPackedRound validates the TopK score, all selected KV bytes, per-Q
     # transport receipts, slot mappings and private queue isolation for every call.
-    frozen = FrozenPackedRound(states, sequence.inputs, oracle, True)
+    if dedicated_natural:
+        from dedicated_post_worker import OrderedRound
+        frozen = OrderedRound(states, sequence.inputs, oracle, True)
+    else:
+        frozen = FrozenPackedRound(states, sequence.inputs, oracle, True)
 
     def profile(*args, **kwargs):
         measurement = profile_fixed_graph_batch(*args, batch=batch, expected_li23=MATRIX_SYMBOL,
@@ -173,9 +185,9 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
         proofs.update(measurement["packed"])
         return measurement
 
-    if factorial:
+    if factorial or dedicated_natural:
         proofs["unprofiled_graph_us"] = []
-    extra = {"unprofiled_graph_us": proofs["unprofiled_graph_us"]} if factorial else {}
+    extra = {"unprofiled_graph_us": proofs["unprofiled_graph_us"]} if factorial or dedicated_natural else {}
     result = ex.measure_replay_batch(torch, states, sequence, config, directory,
                                      fused=True, profile=profile, frozen=frozen, **extra)
     if result["correctness"] != "PASS" or result["failures"] or len(frozen.traffic) != CALLS:
@@ -203,6 +215,12 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
                   window_ranks=list(FOUR_WINDOW_RANKS), tail_policy=policy, flow_gate=False,
                   ordered_Index_checked_rows=CALLS*batch, private_CQ_checked_queries=CALLS*batch*4,
                   exact_ID_sets=frozen.exact, traffic=frozen.traffic, schedules=schedules)
+    if dedicated_natural:
+        from dedicated_post_worker import collect_natural
+        proofs.update(li_hot_binary_sha256=sha256(states[0].large_window_build_args[1]), guarded_li=False,
+                      measured_scorer=launch.matrix_scorer, natural_phase_arm="off", natural_phase_step_ticks=0,
+                      prefetch_pool_tokens=0, terminal_long_row_batches=4, terminal_final_shape="original")
+        collect_natural(ex, proofs, torch, states, frozen, sequence, config, directory, timed, post_cores)
     if factorial:
         batches = final_batches if credit else (3 if arm in ("three", "both") else 4)
         if any(s.terminal_long_row_batches != batches for s in states):

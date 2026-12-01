@@ -12,6 +12,86 @@ from dedicated_post_worker import KEYS, SCRATCH_LINES, load_plan, read_cqs, save
 from four_rank_tail_clocks import expected_final_prefixes
 
 
+@pytest.mark.parametrize(("have_plan", "previous"), [(True, True), (True, False), (False, False)])
+def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path, monkeypatch, have_plan, previous):
+    import dedicated_post_worker as worker
+
+    path = tmp_path / "journal.npz"
+    if have_plan:
+        path.write_bytes(b"old-checked-plan")
+    monkeypatch.setenv("PEER_DEDICATED_JOURNAL", str(path))
+    monkeypatch.delenv("PEER_DEDICATED_PREVIOUS_CELL", raising=False)
+    if previous:
+        monkeypatch.setenv("PEER_DEDICATED_PREVIOUS_CELL", str(tmp_path/"old-cell"))
+    stream = Mock()
+    torch = SimpleNamespace(npu=SimpleNamespace(current_stream=lambda device: stream))
+    states = [SimpleNamespace(index=i, device="cpu", _bs20_stage_guard=None, _bs20_stage_libraries=[SimpleNamespace(_name=path)],
+                              _dedicated_scratch=Mock(data_ptr=lambda i=i: i), terminal_long_row_batches=4,
+                              terminal_final_shape="original", pages=None) for i in range(10)]
+    original = [dict(row_window_prefetch=[i], row_query_final=[i]) for i in range(10)]
+    proofs = dict(traffic=original, schedules=[None]*10)
+    events = []
+    phase = "official"
+    def validate(state, _, i):
+        assert state is states[i]
+        out = dict(original[i])
+        if phase == "clock" and i == 1:
+            out["row_query_final"] = [-1]
+        frozen.traffic.append(out)
+    frozen = SimpleNamespace(validate=validate, reset=lambda s: events.append("restore"))
+
+    def run_graph(*args, clocks=True):
+        nonlocal phase
+        phase = "clock" if clocks else "fixed"
+        events.append(phase)
+        return 1000 if clocks else None
+
+    def read(state, inputs, counts, schedule, cores, mhz=None):
+        assert phase in ("official", "clock") and cores == 16
+        events.append(phase + "-read")
+        i = state.index
+        digest = "clock-other" if phase == "clock" and i == 2 else i
+        return {"us": i}, {"digest": digest}, {"index": i}, np.full((32,4), i)
+
+    def save(path, calls, offsets):
+        assert not have_plan and [c["index"] for c in calls] == list(range(10))
+        assert offsets.shape == (10,32,4)
+        path.write_bytes(b"measured-plan")
+
+    def bind(states, inputs, timed, journals, offsets, cores):
+        assert events.count("restore") == 10 and stream.synchronize.called
+        events.append("bind")
+        return SimpleNamespace(matrix_library=path), "tail-symbol", None
+
+    def measure_fixed(ex, torch, states, sequence, config, directory, frozen, symbol, receipt):
+        assert directory == tmp_path/"frozen-performance" and symbol == "tail-symbol" and previous
+        events.append("paired-time")
+        for i, state in enumerate(states):
+            frozen.validate(state, None, i)
+        receipt["unprofiled_graph_us"] = [1000]*3
+
+    monkeypatch.setattr(worker, "clock_replay", run_graph)
+    monkeypatch.setattr(worker, "natural_call", read)
+    monkeypatch.setattr(worker, "save_plan", save)
+    monkeypatch.setattr(worker, "load_plan", lambda path: (list(range(10)), None))
+    monkeypatch.setattr(worker, "bind_fixed", bind)
+    monkeypatch.setattr(worker, "time_fixed", measure_fixed)
+    monkeypatch.setattr(worker, "validate_physical_operands", lambda *_: None)
+    monkeypatch.setattr(worker, "read_schedule", lambda *_: None)
+    monkeypatch.setattr(worker, "verify_call", lambda state, *_: (None, state.index, None))
+    worker.collect_natural(None, proofs, torch, states, frozen, SimpleNamespace(inputs=None), None, tmp_path/"path", None, 16)
+    assert events == ["official-read"]*10 + ["clock"] + ["clock-read"]*10 + ["restore"]*10 + ["bind", "paired-time" if previous else "fixed"]
+    assert proofs["committed_work"] == [{"digest":i} for i in range(10)]
+    assert proofs["traffic"] == original and proofs["dedicated_clock_match_calls"] == 9
+    assert proofs["dedicated_clock_work_matches"] == 8
+    assert proofs["fixed_work"] == list(range(10)) and proofs["fixed_get_checked_calls"] == 10
+    if previous:
+        assert proofs["fixed_performance"]["previous_cell"] == str(tmp_path/"old-cell")
+        assert proofs["fixed_performance"]["unprofiled_graph_us"] == [1000]*3
+    else:
+        assert "fixed_performance" not in proofs
+
+
 def test_seed_preserves_journal_then_restores_pre_call_get_addresses(tmp_path, monkeypatch):
     torch = pytest.importorskip("torch")
     import dedicated_post_worker as worker
