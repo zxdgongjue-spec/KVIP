@@ -344,7 +344,16 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     scenarios.append(("cross_query_dedup", epoch, TOPK, topk, locations,
                       {b: success(expected_ids[b]) for b in range(BATCH)}, None, None))
 
-    # 2. Resolved IDs and -1 padding are excluded; duplicates across Q are stable.
+    # 2. Request-local bitmaps must not deduplicate IDs across different requests.
+    epoch += 1
+    topk, locations, put = make_fixture(np, history)
+    for b in range(BATCH):
+        put(b, 0, 0, 101)
+        put(b, 1, 0, 102)
+    scenarios.append(("cross_request_isolation", epoch, TOPK, topk, locations,
+                      {b: success([101, 102]) for b in range(BATCH)}, None, None))
+
+    # 3. Resolved IDs and -1 padding are excluded; duplicates across Q are stable.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     expected_ids = {}
@@ -359,7 +368,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     scenarios.append(("resolved_and_padding", epoch, TOPK, topk, locations,
                       {b: success(expected_ids[b]) for b in range(BATCH)}, None, None))
 
-    # 3. All resolved IDs produce an empty, successful Candidate result.
+    # 4. All resolved IDs produce an empty, successful Candidate result.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     for b in range(BATCH):
@@ -370,7 +379,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     scenarios.append(("all_resolved", epoch, TOPK, topk, locations,
                       {b: success([]) for b in range(BATCH)}, None, None))
 
-    # 4. Zero budget must still complete cleanly with no output.
+    # 5. Zero budget must still complete cleanly with no output.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     for b in range(BATCH):
@@ -379,7 +388,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     scenarios.append(("budget_zero", epoch, 0, topk, locations,
                       {b: success([]) for b in range(BATCH)}, None, None))
 
-    # 5. Query priority is deterministic when Q0 consumes the full budget.
+    # 6. Query priority is deterministic when Q0 consumes the full budget.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     expected_ids = {}
@@ -393,7 +402,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     scenarios.append(("q0_budget_priority", epoch, 2, topk, locations,
                       {b: success(expected_ids[b]) for b in range(BATCH)}, None, None))
 
-    # 6. Exact output-capacity boundary: 2048 IDs/request, no overwrite.
+    # 7. Exact output-capacity boundary: 2048 IDs/request, no overwrite.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     expected_ids = {}
@@ -405,7 +414,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     scenarios.append(("capacity_2048", epoch, TOPK, topk, locations,
                       {b: success(expected_ids[b]) for b in range(BATCH)}, None, None))
 
-    # 7. A bad token after the budget is full must still fail that request only.
+    # 8. A bad token after the budget is full must still fail that request only.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     expected = {}
@@ -421,7 +430,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     scenarios.append(("invalid_after_budget", epoch, 1, topk, locations,
                       expected, None, None))
 
-    # 8. A stale Global TopK lane fails only its owning request.
+    # 9. A stale Global TopK lane fails only its owning request.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     expected = {}
@@ -432,7 +441,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     scenarios.append(("stale_global_epoch", epoch, TOPK, topk, locations,
                       expected, stage_mutation, None))
 
-    # 9. A stale Finalize epoch fails only its owning request.
+    # 10. A stale Finalize epoch fails only its owning request.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     expected = {}
