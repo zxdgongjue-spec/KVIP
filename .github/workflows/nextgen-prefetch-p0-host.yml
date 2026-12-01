@@ -44,6 +44,8 @@ jobs:
         run: |
           set -Eeuo pipefail
           bash -n tests/operators/lifetch/experiments/run_nextgen_prefetch_p0_host_tests.sh
+          bash -n tests/operators/lifetch/experiments/run_nextgen_prefetch_p0_device_build.sh
+          bash -n tests/operators/lifetch/experiments/run_nextgen_prefetch_p0_a5_runtime.sh
           python3 - <<'PY'
           from pathlib import Path
           path = Path("tests/operators/lifetch/experiments/nextgen_cache_visibility_contract_test.py")
