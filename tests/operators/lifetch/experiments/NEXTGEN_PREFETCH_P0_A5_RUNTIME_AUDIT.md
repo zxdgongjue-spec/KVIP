@@ -264,11 +264,11 @@ P0-C fix committed in this branch:
 The expected output_base sequence for this fixture is now 0, 3, 5, 6, with final candidate_count=6. This is a source-level diagnosis and targeted fix, not yet an A5 runtime PASS. Rebuild and rerun the device runtime test before declaring the issue fixed. Keep P0-B diagnostics until the new run confirms the expected bases and final count; remove temporary reserved-word instrumentation after confirmation.
 
 
-## 11. Fourth A5 device execution — 2026-12-01 16:09 (P0-C)
+## 11. Fourth A5 device execution — 2026-12-01 16:09 (P0-B counter-visibility fix)
 
-The P0-C DCache-bypass fix was built and executed on A5 using the existing isolated Candidate-only runtime harness.
+The P0-B Candidate counter-visibility fix (DCache-bypass reads of SIMT-published state) was built and executed on A5 using the existing isolated Candidate-only runtime harness.
 
-Source revision under test: `aad23267ea0a2e6ae1559d4e4334e22f9b0c0dbc` (P0-C source fix; this report update is a later documentation commit).
+Source revision under test: `aad23267ea0a2e6ae1559d4e4334e22f9b0c0dbc` (Candidate source fix; this report update is a later documentation commit).
 
 ### Build and evidence
 
@@ -284,7 +284,7 @@ Source revision under test: `aad23267ea0a2e6ae1559d4e4334e22f9b0c0dbc` (P0-C sou
 Output directory:
 `/tmp/nextgen-prefetch-p0-a5-p0c-20261201-160900`
 
-### P0-C counter visibility confirmation
+### Candidate counter visibility confirmation
 
 For request 0, History=32768, the device diagnostic now reports:
 
@@ -309,6 +309,8 @@ The Python verifier checks all 16 request states per scenario, including generat
 ### Scope boundary — do not overstate this PASS
 
 This result certifies the isolated Candidate AIV runtime test only. The test deliberately injects synthetic epoch-valid Global TopK status and Finalize query-error records. It does **not** execute the real Score/Local/Global chain, `FinalizeExternalTopK`, KVAF WQE submission, Resolver, CQ completion, or an end-to-end Prefetch request. It also provides no performance result. Gate B (real Finalize + Candidate integration) and Gate C (KVAF transport integration) remain open.
+
+**Milestone naming:** this is a corrective substep within P0-B Candidate generation. It is not the architecture's separate P0-C milestone (WQE / SQ submission), which remains unimplemented and blocked on the SQ Credit / ownership audit.
 
 ### Remaining diagnostic cleanup
 
