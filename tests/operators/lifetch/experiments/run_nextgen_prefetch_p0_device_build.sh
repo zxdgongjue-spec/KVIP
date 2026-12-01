@@ -76,6 +76,7 @@ sha256sum \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/context.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/pipeline_types.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h" \
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/streaming.cpp" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_finalize.cpp" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/indexer/indexer_vector.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/staged_topk_classify.h" \
@@ -85,6 +86,7 @@ sha256sum \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/CMakeLists.txt" \
     "$SCRIPT_DIR/nextgen_prefetch_workspace_layout_test.cpp" \
     "$SCRIPT_DIR/nextgen_prefetch_candidate_oracle_test.cpp" \
+    "$SCRIPT_DIR/nextgen_cache_visibility_contract_test.py" \
     "$SCRIPT_DIR/run_nextgen_prefetch_p0_host_tests.sh" \
     "$SCRIPT_DIR/run_nextgen_prefetch_p0_device_build.sh" \
     "$OUT/host-tests.runner.log" \
