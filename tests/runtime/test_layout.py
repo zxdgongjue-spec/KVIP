@@ -667,8 +667,6 @@ extern "C" void prove_tiles() {
         lease.args, lease.templates = Tensor(), Tensor()
         lease.attach_workspace(SimpleNamespace(rotating=lease.rotating, workspace=Tensor()))
         fields = struct.unpack("<6Q2I9Q", bytes(lease.workspace.data))
-        assert lease.cold_trace.dims == ((expected or shape.liCores) * 3, 16)
-        assert fields[14] == lease.cold_trace.data_ptr()
         if expected:
             assert lease.fixed_score_ready.dims == (2 * expected, 32)
             assert fields[11] == lease.fixed_score_ready.data_ptr()
@@ -748,22 +746,9 @@ int main() {
     assert(!recent.matmulService.occupied && !recent.matmulService.releases);
     recent.ScanSequenceHalf(20, 21, 0, loop, scale, true);
     assert(!recent.matmulService.occupied && recent.matmulService.loads == 1 && recent.matmulService.releases == 1);
-    const unsigned requestedGaps[] = {12, 14, 16};
-    const unsigned expectedWindowCounts[] = {4, 4, 3};
-    const unsigned expectedWindowPositions[][4] = {{0,38400,76800,114688}, {0,38400,76800,114688}, {0,57344,114688}};
-    for (unsigned i = 0; i < 3; ++i) {
-        rotating::RuntimeShape shape{};
-        shape.batch=16; shape.history=131072; shape.resident=16384;
-        shape.indexHeads=32; shape.aicCount=32; shape.splitQ=1; shape.tokenBytes=656;
-        shape.rounds=rotating::kAutoWindows; shape.coldWindowTokens=requestedGaps[i]*1024;
-        assert(!rotating::PrepareShape(&shape));
-        assert(shape.rounds == expectedWindowCounts[i]);
-        for (unsigned w = 0; w < shape.rounds; ++w)
-            assert(rotating::SequenceWindowEnd(shape.history, shape.resident, rotating::SequenceHalfWindow(shape), w) == shape.resident + expectedWindowPositions[i][w]);
-    }
-    const unsigned expectedRounds[] = {0, 0, 1, 2, 4};
+    const unsigned expectedRounds[] = {0, 0, 0, 1, 3};
     const unsigned expectedGroupsPerRow[] = {16, 16, 8, 4, 2};
-    const unsigned expectedTriggers[][4] = {{}, {}, {0}, {0,114688}, {0,38400,76800,114688}};
+    const unsigned expectedTriggers[][3] = {{}, {}, {}, {0}, {0,57344,114688}};
     unsigned batchIndex = 0;
     for (unsigned batch : {1u,2u,4u,8u,16u}) {
         constexpr unsigned history = 131072;

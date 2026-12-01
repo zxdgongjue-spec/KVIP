@@ -40,10 +40,6 @@ public:
     __aicore__ inline void FreeEventID();
     __aicore__ inline void ComputeMm1(const QLICommon::RunInfo &runInfo);
 
-#if KVIP_FIXED_SCORE_SHARDS
-    bool traceCold_ = false;
-    uint64_t coldCreditCycles_ = 0, coldKeyCycles_ = 0;
-#endif
     static constexpr uint64_t KEY_BUF_NUM = 3;
     static constexpr uint64_t QUERY_BUF_NUM = 2;
     static constexpr uint64_t L0_BUF_NUM = 2;
@@ -160,19 +156,8 @@ QLIMatmul<QLIT>::InitMm1GlobalTensor(const GlobalTensor<int32_t> &blkTableGm, co
 template <typename QLIT>
 __aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &runInfo)
 {
-#if KVIP_FIXED_SCORE_SHARDS
-    // Sample one steady-state tile in the diagnostic replay only.
-    const bool sampleCold = traceCold_ && runInfo.loop == 16;
-    const uint64_t creditBegin = sampleCold ? AscendC::GetSystemCycle() : 0;
-#endif
     CrossCoreWaitFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_FIX>(QLICommon::ConstInfo::CROSS_VC_EVENT + runInfo.loop % 2);
     CrossCoreWaitFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_FIX>(QLICommon::ConstInfo::CROSS_VC_EVENT + runInfo.loop % 2 + QLICommon::ConstInfo::AIV0_AIV1_OFFSET);
-#if KVIP_FIXED_SCORE_SHARDS
-    if (sampleCold) {
-        AscendC::PipeBarrier<PIPE_ALL>();
-        coldCreditCycles_ = AscendC::GetSystemCycle() - creditBegin;
-    }
-#endif
     uint64_t s2GmBaseOffset = runInfo.s2Idx * constInfo_.s2BaseSize;
     uint64_t s1gProcessSize = runInfo.actMBaseSize;
     uint64_t s2ProcessSize = runInfo.actualSingleProcessSInnerSize;
@@ -259,9 +244,6 @@ __aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &run
             if (!keyCacheHit) {
                 WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + keyL1BufIdx_ % KEY_BUF_NUM);
                 // 缓存未命中，需要从GM搬到L1 min（256, 剩余s2）
-#if KVIP_FIXED_SCORE_SHARDS
-                const uint64_t keyBegin = sampleCold ? AscendC::GetSystemCycle() : 0;
-#endif
                 uint64_t s2TotalRemainNum = runInfo.actS2Size - s2GmBaseOffset;
                 uint64_t s2L1LoadSize = (s2TotalRemainNum < s2BasicBlock_) ? s2TotalRemainNum : s2BasicBlock_;
                 if (PAGE_ATTENTION) {
@@ -273,12 +255,6 @@ __aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &run
                 SetFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
                 WaitFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
 
-#if KVIP_FIXED_SCORE_SHARDS
-                if (sampleCold) {
-                    AscendC::PipeBarrier<PIPE_ALL>();
-                    coldKeyCycles_ = AscendC::GetSystemCycle() - keyBegin;
-                }
-#endif
                 isKeyCacheValid_ = true;
                 keyGmStart_ = s2GmBaseOffset;
                 keyLoadedSize_ = s2L1LoadSize;

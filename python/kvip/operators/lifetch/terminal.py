@@ -105,7 +105,6 @@ class TerminalLeaseBinding:
         self.window_q1_scratch = (
             torch.empty((shape.batch, 5, 32), dtype=torch.int32, device=device) if groups else None
         )
-        self.cold_trace = torch.empty(((groups or shape.liCores) * 3, 16), dtype=torch.int64, device=device)
         blob = struct.pack(
             "<6Q2I9Q",
             forward.workspace.data_ptr(),
@@ -121,7 +120,7 @@ class TerminalLeaseBinding:
             0 if self.fixed_score_ready is None else self.fixed_score_ready.data_ptr(),
             0,
             0 if self.window_q1_scratch is None else self.window_q1_scratch.data_ptr(),
-            self.cold_trace.data_ptr(), 0, 0,
+            0, 0, 0,
         )
         if len(blob) != 128:
             raise AssertionError("Terminal runtime ABI packing changed")

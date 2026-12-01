@@ -74,12 +74,6 @@ __aicore__ inline void RunLi(GM_ADDR bindings
     op.runtimeShape_ = shape;
 #if KVIP_FIXED_SCORE_SHARDS
     op.fixedReady_ = ready;
-    if constexpr (Phase == SequenceLiPhase::Cold) {
-        if (args && args->reserved[6] &&
-            (reinterpret_cast<__gm__ pipeline_ab::Args*>(args->pipeline)->prefetchCount & 0x80000000U))
-            op.coldTrace_ = reinterpret_cast<__gm__ uint64_t*>(args->reserved[6]);
-    }
-    op.vectorService.fixedHelper_ = ready && physical >= shape.liCores;
 #endif
 #if !V9_UBMEM
     op.rotationContext_ = P(14);

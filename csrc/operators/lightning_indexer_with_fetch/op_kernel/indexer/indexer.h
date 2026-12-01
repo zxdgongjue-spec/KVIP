@@ -90,7 +90,6 @@ public:
     bool sequenceSplit_ = false;
 #if KVIP_FIXED_SCORE_SHARDS
     __gm__ uint32_t* fixedReady_ = nullptr;
-    __gm__ uint64_t* coldTrace_ = nullptr;
 #endif
     bool sequenceTopKOnly_ = false;
 #if !V9_UBMEM
@@ -841,12 +840,6 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
             ScanSequenceHalf(shard * half, (shard + 1) * half, shard, loop, scaleLoop, true);
 #endif
         } else {
-#if KVIP_FIXED_SCORE_SHARDS
-            const uint64_t started = coldTrace_ ? AscendC::GetSystemCycle() : 0;
-            uint64_t scanCycles = 0, publishCycles = 0;
-            uint32_t tiles = 0;
-            if ASCEND_IS_AIC { matmulService.traceCold_ = coldTrace_ != nullptr; }
-#endif
             uint32_t scanEnd = runtimeShape_.history;
             uint32_t halfTokens = rotating::SequenceHalfWindow(runtimeShape_);
             const uint32_t half = halfTokens / S2_BASE_SIZE;
@@ -881,15 +874,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
                 if (end > scanEnd / S2_BASE_SIZE) end = scanEnd / S2_BASE_SIZE;
 #if KVIP_FIXED_SCORE_SHARDS
                 const auto slice = fixed_score::Split(begin, end, part, parts);
-                const uint64_t scanBegin = coldTrace_ ? AscendC::GetSystemCycle() : 0;
                 ScanSequenceHalf(slice.begin, slice.end, shard, loop, scaleLoop, lastScore);
-                uint64_t scanEndCycle = 0;
-                if (coldTrace_) {
-                    AscendC::PipeBarrier<PIPE_ALL>();
-                    scanEndCycle = AscendC::GetSystemCycle();
-                    scanCycles += scanEndCycle - scanBegin;
-                    tiles += slice.end - slice.begin;
-                }
                 if ASCEND_IS_AIV {
                     if (runtimeShape_.rounds && parts > 1) {
                         // Publish the contiguous half after every producer has
@@ -912,7 +897,6 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
                         }
                     }
                 }
-                if (coldTrace_) publishCycles += AscendC::GetSystemCycle() - scanEndCycle;
 #else
                 ScanSequenceHalf(begin, end, shard, loop, scaleLoop, lastScore);
 #endif
@@ -925,24 +909,6 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
 #endif
                 }
             }
-#if KVIP_FIXED_SCORE_SHARDS
-            if (coldTrace_) {
-                uint32_t lane = 0;
-                if ASCEND_IS_AIV { lane = tmpBlockIdx % 2 + 1; }
-                auto row = coldTrace_ + (aiCoreIdx * 3 + lane) * 16;
-                row[0] = started;
-                row[1] = AscendC::GetSystemCycle();
-                row[2] = scanCycles;
-                row[3] = publishCycles;
-                row[4] = tiles;
-                row[5] = batch;
-                if ASCEND_IS_AIC {
-                    row[6] = matmulService.coldCreditCycles_;
-                    row[7] = matmulService.coldKeyCycles_;
-                }
-                kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(row), 128);
-            }
-#endif
         }
 
         if ASCEND_IS_AIV {

@@ -135,7 +135,7 @@ extern "C" uint32_t kvip_parallel_tail_forward(void* bindings,void* terminal,
     uint32_t result = aclrtlaunch_v9_li_kernel(hotGroups, stream, bindings, coldGroups ? terminal : nullptr);
     if (!result) result = aclrtlaunch_v9_li_kernel_1(shape->liCores, stream, bindings);
     if (!result) result = aclrtlaunch_v9_li_kernel_2(coldGroups ? coldGroups : shape->liCores,
-                                                    stream, bindings, terminal);
+                                                    stream, bindings, coldGroups ? terminal : nullptr);
     if(!result)result=aclrtlaunch_v9_parallel_terminal(shape->batch*4,stream,terminal);
     return result;
 }

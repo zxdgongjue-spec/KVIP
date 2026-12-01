@@ -134,8 +134,6 @@ def configuration(argv=None):
             command.add_argument('--prefetch-tokens', type=int, default=512)
             command.add_argument('--prefetch-rank-start', type=int, default=1024,
                                  help='URMA initial admission rank (1..2048); progresses to 2048 by per-Q coverage')
-            command.add_argument('--cold-window-tokens', type=int, default=12 * 1024,
-                                 help='URMA score tokens per group used to size and space automatic prefetch windows')
             command.add_argument('--intermediate-fetches', type=int, default=8)
             command.add_argument('--warmup', type=int, default=4, help='whole-graph warmup repetitions')
             command.add_argument('--iterations', type=int, default=20, help='independent complete invocations captured in one measured graph')
@@ -183,10 +181,6 @@ def configuration(argv=None):
                     or args.history <= args.resident + 4 or args.index_heads not in (32, 64)
                     or args.seed < 0):
                 parser.error('invalid synthetic geometry or seed')
-        if not 128 <= args.cold_window_tokens <= 210944 or args.cold_window_tokens % 128:
-            parser.error('--cold-window-tokens must be a positive multiple of 128, at most 210944')
-        if args.transport != 'urma' and args.cold_window_tokens != 12 * 1024:
-            parser.error('--cold-window-tokens requires URMA')
         if not 1 <= args.prefetch_rank_start <= 2048:
             parser.error('prefetch-rank-start must be in 1..2048')
         if args.transport != 'urma' and args.prefetch_rank_start != 1024:
