@@ -252,9 +252,14 @@ __aicore__ inline void Producer(__gm__ Args* a, uint32_t b) {
  if(inputError){auto status=reinterpret_cast<__gm__ uint32_t*>(ctx->rowStatus)+b*32;status[0]=inputError;status[1]=0;
   if(ctx->changeCount){
    auto count=reinterpret_cast<__gm__ uint32_t*>(ctx->changeCount)+b;
-   count[0]=kLruSlots;kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(count),4);
+   // Match the normal Resolver path: update changeCount without DCache.
+   // A 4-byte DCCI request can maintain the containing cache line and race
+   // with another Request updating an adjacent counter in that same line.
+   WriteGmByPassDCache<uint32_t>(count,kLruSlots);
   }
   kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(status),128);
+  // Make the count/status writes visible before publishing error-ready flags.
+  DataSyncBarrier<MemDsbT::DDR>();
   for(uint32_t q=0;q<kFlagCount;++q){if(q==6 || (q>=7 && q<12))continue;flags[q].count=0;flags[q].error=inputError;flags[q].ready=1;kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(flags+q),kBatchFlagPayloadBytes);}
   return;}
  TPipe pipe;TBuf<TPosition::VECCALC> scratch;pipe.InitBuffer(scratch,kFinalScratchBytes);auto local=scratch.Get<uint32_t>();
