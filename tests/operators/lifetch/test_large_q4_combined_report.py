@@ -13,7 +13,7 @@ def result(root, group, batch, block, arm, graph, candidate=False):
     folder.mkdir(parents=True)
     identity = dict.fromkeys(IDENTITY_KEYS, "same-runtime")
     identity.update(group=group, batch=batch, native=(root/"native.txt").read_text(), physical_npu=3, host="B24",
-                    protocol=PACKED, calls=10, warmup=4, donor_rows=donor_rows(batch))
+                    protocol=PACKED, calls=10, warmup=4, token_bytes=656, donor_rows=donor_rows(batch))
     packed = dict(arm=arm, calls=10, identity=identity, correctness="PASS", checked_queries=40*batch,
                   checked_rows=10*batch, graph_mean_us=graph, graph_event_us=graph*10, mean_us=dict(LI=63., tail=22.),
                   full_KV_Index_checked_calls=10, get_workers=2 if arm=="serial" else 32, samples=[{}]*10)

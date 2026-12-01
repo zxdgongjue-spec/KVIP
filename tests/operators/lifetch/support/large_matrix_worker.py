@@ -82,7 +82,8 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
     study = os.environ.get("PEER_MATRIX_STUDY")
     private_progress = study == "dedicated-post-progress"
     private_token_cap = 128 if study == "dedicated-post-credit" else 0
-    row_owned_prefetch = study in ("dedicated-post-row-cq", "dedicated-post-progress", "dedicated-post-credit")
+    private_pipeline = study == "dedicated-post-pipeline"
+    row_owned_prefetch = private_pipeline or study in ("dedicated-post-row-cq", "dedicated-post-progress", "dedicated-post-credit")
     dedicated_natural = row_owned_prefetch or study == "dedicated-post-natural"
     if dedicated_natural:
         post_cores = int(os.environ["PEER_DEDICATED_POST"])
@@ -149,6 +150,8 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
             kwargs["row_owned_prefetch"] = True
         if private_token_cap:
             kwargs["private_token_cap"] = private_token_cap
+        if private_pipeline:
+            kwargs["private_pipeline"] = True
         if private_progress:
             kwargs["private_progress"] = True
         tail_symbol, tail_key = attach(states, timed, "fine_order", **kwargs)
@@ -232,6 +235,7 @@ def measure_matrix(ex, proofs, oracle, torch, states, sequence, config, director
         proofs["row_owned_prefetch"] = row_owned_prefetch
         proofs["private_progress"] = private_progress
         proofs["private_token_cap"] = private_token_cap
+        proofs["private_pipeline"] = private_pipeline
         collect_natural(ex, proofs, torch, states, frozen, sequence, config, directory, timed, post_cores)
     if factorial:
         batches = final_batches if credit else (3 if arm in ("three", "both") else 4)

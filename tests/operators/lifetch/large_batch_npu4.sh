@@ -121,7 +121,7 @@ if [[ -n $matrix_archive ]]; then
     paired_arm=large-q4-combined
     packed_blocks=2
     case ${PEER_MATRIX_STUDY:-} in
-        dedicated-post|dedicated-post-natural|dedicated-post-row-cq|dedicated-post-progress|dedicated-post-credit) groups=(7 2); batches=(32) ;;
+        dedicated-post|dedicated-post-natural|dedicated-post-row-cq|dedicated-post-progress|dedicated-post-credit|dedicated-post-pipeline) groups=(7 2); batches=(32) ;;
         window-w2-natural) batches=(32) ;;
         window-tail-factorial|cq-credit-flow)
             read -r -a groups <<< "${PEER_FLOW_GROUPS:-7 2}"
@@ -470,7 +470,7 @@ if [[ -n $matrix_archive ]]; then
     printf '%s\n' "$matrix_archive" > "$out/reference.txt"
     printf '%s\n' "$matrix_site" > "$out/site.txt"
     printf '%s\n' "$packed_blocks" > "$out/candidate_blocks.txt"
-    if [[ ${PEER_MATRIX_STUDY:-} == dedicated-post-row-cq || ${PEER_MATRIX_STUDY:-} == dedicated-post-progress || ${PEER_MATRIX_STUDY:-} == dedicated-post-credit ]]; then
+    if [[ ${PEER_MATRIX_STUDY:-} == dedicated-post-row-cq || ${PEER_MATRIX_STUDY:-} == dedicated-post-progress || ${PEER_MATRIX_STUDY:-} == dedicated-post-credit || ${PEER_MATRIX_STUDY:-} == dedicated-post-pipeline ]]; then
         echo "CONFIG study=$PEER_MATRIX_STUDY site=$matrix_site physical_NPU=$peer_physical_npu groups=7,2 BS=32 post_cores=8 timed_LI=natural prefetch_CQ=row_owner fixed_GET_audit=separate blocks=2 calls_per_graph=10 baseline_runs=0" >&3
     elif [[ ${PEER_MATRIX_STUDY:-} == dedicated-post-natural ]]; then
         echo "CONFIG study=dedicated-post-natural site=$matrix_site physical_NPU=$peer_physical_npu groups=7,2 BS=32 post_cores=16,8,4 timed_LI=natural fixed_GET_audit=separate blocks=2 calls_per_graph=10 baseline_runs=0" >&3
@@ -759,7 +759,7 @@ run_arm() (
 )
 if [[ -n $matrix_archive ]]; then
     source "$controller_root/tests/operators/lifetch/support/large_q4_matrix_loop.sh"
-    if [[ ${PEER_MATRIX_STUDY:-} == dedicated-post || ${PEER_MATRIX_STUDY:-} == dedicated-post-natural || ${PEER_MATRIX_STUDY:-} == dedicated-post-row-cq || ${PEER_MATRIX_STUDY:-} == dedicated-post-progress || ${PEER_MATRIX_STUDY:-} == dedicated-post-credit ]]; then
+    if [[ ${PEER_MATRIX_STUDY:-} == dedicated-post || ${PEER_MATRIX_STUDY:-} == dedicated-post-natural || ${PEER_MATRIX_STUDY:-} == dedicated-post-row-cq || ${PEER_MATRIX_STUDY:-} == dedicated-post-progress || ${PEER_MATRIX_STUDY:-} == dedicated-post-credit || ${PEER_MATRIX_STUDY:-} == dedicated-post-pipeline ]]; then
         source "$workers/dedicated_post_loop.sh"
         run_dedicated_post
     elif [[ ${PEER_MATRIX_STUDY:-} == tail-pair || ${PEER_MATRIX_STUDY:-} == window-w2-natural || ${PEER_MATRIX_STUDY:-} == window-tail-factorial || ${PEER_MATRIX_STUDY:-} == cq-credit-flow ]]; then

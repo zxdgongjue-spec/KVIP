@@ -91,12 +91,14 @@ def test_measurement_block_is_cell_specific(tmp_path):
         worker.measurement_block(cell, 10, 28)
 
 
-@pytest.mark.parametrize(("by_row", "progress", "cap"), [(False, False, 0), (True, False, 0), (True, True, 0), (True, False, 128)])
-def test_dedicated_natural_times_original_li_before_enabling_any_guard(tmp_path, monkeypatch, by_row, progress, cap):
+@pytest.mark.parametrize(("by_row", "progress", "cap", "pipe"), [(False, False, 0, False), (True, False, 0, False), (True, True, 0, False), (True, False, 128, False), (True, False, 0, True)])
+def test_dedicated_natural_times_original_li_before_enabling_any_guard(tmp_path, monkeypatch, by_row, progress, cap, pipe):
     import dedicated_post_worker as dedicated
 
     mode = "dedicated-post-row-cq" if by_row else "dedicated-post-natural"
     mode = "dedicated-post-progress" if progress else mode
+    if pipe:
+        mode = "dedicated-post-pipeline"
     monkeypatch.setenv("PEER_MATRIX_STUDY", "dedicated-post-credit" if cap else mode)
     monkeypatch.setenv("PEER_DEDICATED_POST", "8")
     image = tmp_path / "unmodified.so"
@@ -107,7 +109,8 @@ def test_dedicated_natural_times_original_li_before_enabling_any_guard(tmp_path,
                  _bs20_stage_libraries=[NS(_name=image)]) for _ in range(10)]
     sequence = NS(rounds=[object()], inputs=object())
     stages = []
-    def attach(states, _, arm, *, post_cores, row_owned_prefetch=False, private_progress=False, private_token_cap=0):
+    def attach(states, _, arm, *, post_cores, row_owned_prefetch=False, private_progress=False, private_token_cap=0, private_pipeline=False):
+        assert private_pipeline == pipe
         assert private_token_cap == cap
         assert private_progress == progress
         assert row_owned_prefetch == by_row
@@ -119,6 +122,7 @@ def test_dedicated_natural_times_original_li_before_enabling_any_guard(tmp_path,
         stages.append("time")
         return dict(correctness="PASS", failures=[])
     def diagnostics(ex, proofs, torch, states, frozen, sequence, config, directory, repo, cores):
+        assert proofs["private_pipeline"] == pipe
         assert proofs["private_token_cap"] == cap
         assert proofs["private_progress"] == progress
         assert proofs["row_owned_prefetch"] == by_row

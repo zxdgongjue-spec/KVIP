@@ -19,7 +19,7 @@ ARMS = {"row_order": 0, "stage_order": 1, "fine_order": 2}
 
 def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, clocks=False,
           visibility=False, ready_prefix=False, final_batches=4, final_shape="original", post_cores=0,
-          row_owned_prefetch=False, private_progress=False, private_token_cap=0):
+          row_owned_prefetch=False, private_progress=False, private_token_cap=0, private_pipeline=False):
     from kvip.runtime.build import build_failure, kvaf_build_paths
 
     cann, headers = kvaf_build_paths(sdk_build)
@@ -31,6 +31,8 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
                                    "retained_top.h", "window_gate.h")]
     sources += [support / "bs20_overlap_native" / n for n in ("near_row.h","ahead.h")]
     sources += [support / "terminal_two_row_native" / n for n in ("resume.h","device.h","binding_guard.h")]
+    if private_pipeline and (not row_owned_prefetch or private_progress or private_token_cap):
+        raise ValueError("Private pipeline requires the ordinary-order eight-owner tail without a shared cap")
     if private_token_cap:
         if private_token_cap != 128 or not row_owned_prefetch or private_progress:
             raise ValueError("Private token credit requires the eight-owner, ordinary-order row-prefetch tail")
@@ -66,6 +68,8 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
         key.update(f"dedicated-post-cores={post_cores}\0".encode())
     if row_owned_prefetch:
         key.update(b"row-owned-prefetch\0")
+    if private_pipeline:
+        key.update(b"private-two-batch-pipeline\0")
     if private_token_cap:
         key.update(f"private-token-cap={private_token_cap}\0".encode())
     if private_progress:
@@ -114,6 +118,7 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
                      f"-DKVIP_STAGE_FINAL_SHAPE={final_shape}",
                      f"-DKVIP_FIXED_POST_CORES={post_cores}",
                      *(["-DKVIP_FIXED_ROW_PREFETCH=1"] if row_owned_prefetch else []),
+                     *(["-DKVIP_FIXED_PRIVATE_PIPE=1"] if private_pipeline else []),
                      *([f"-DKVIP_FIXED_PRIVATE_TOKEN_CAP={private_token_cap}"] if private_token_cap else []),
                      *(["-DKVIP_FIXED_READY_PAIR=1"] if private_progress else []),
                      *(["-DKVIP_STAGE_CLOCKS=1"] if clocks else [])],
@@ -138,7 +143,7 @@ def expected_table(values, batch=20):
 
 
 def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=None, ready_prefix=False, post_cores=0,
-           row_owned_prefetch=False, private_progress=False, private_token_cap=0):
+           row_owned_prefetch=False, private_progress=False, private_token_cap=0, private_pipeline=False):
     batch=states[0].batch if states else 0
     if arm not in ARMS or batch not in BATCHES or any(s.batch!=batch or s.large_window_launch.window_policy!="four-ranks"
                          or s.large_window_launch.trace_only for s in states):
@@ -166,6 +171,8 @@ def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=
         if post_cores != 8:
             raise ValueError("Row-owned prefetch requires eight private Post/CQ workers")
         options["row_owned_prefetch"] = True
+    if private_pipeline:
+        options["private_pipeline"] = True
     if private_token_cap:
         if private_token_cap != 128 or not row_owned_prefetch or private_progress:
             raise ValueError("Private token credit requires the eight-owner, ordinary-order row-prefetch tail")
@@ -187,6 +194,7 @@ def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=
     for idx,state in enumerate(states):
         state._dedicated_ready_pair = private_progress
         state._dedicated_private_token_cap = private_token_cap
+        state._dedicated_private_pipeline = private_pipeline
         state.terminal_long_row_batches = final_batches
         state.terminal_final_shape = final_shape
         torch=state.torch

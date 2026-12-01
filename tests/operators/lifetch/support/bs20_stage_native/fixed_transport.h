@@ -24,7 +24,7 @@ __aicore__ inline void FlushLine(__gm__ uint64_t* line) {
 }
 __aicore__ inline bool Flag(__gm__ uint64_t* line) {
     kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), sizeof(*line));
-#if KVIP_FIXED_READY_PAIR || KVIP_FIXED_PRIVATE_TOKEN_CAP
+#if KVIP_FIXED_READY_PAIR || KVIP_FIXED_PRIVATE_TOKEN_CAP || KVIP_FIXED_PRIVATE_PIPE
     // A ready ticket publishes both of its 64-byte device-cache lines.
     // Load the upper generation/error fields from this invocation as well.
     if (*reinterpret_cast<__gm__ volatile uint64_t*>(line) != 1) return false;
@@ -237,6 +237,10 @@ struct Job {
     PrivatePort port;
     uint32_t generation;
     bool indexReady;
+#if KVIP_FIXED_PRIVATE_PIPE
+    uint32_t peakPending{}, issuedAtFirstCQ{};
+    uint64_t secondDoorbell{};
+#endif
 };
 #if KVIP_FIXED_PRIVATE_TOKEN_CAP
 #include "fixed_token_credit.h"
@@ -256,7 +260,14 @@ __aicore__ inline void Start(Job& job, __gm__ Binding* r, __gm__ rotating::Conte
     for (uint32_t i=0; i<4; ++i) ends[i] = uint32_t(line[4+i]);
     job.generation = uint32_t(line[8]);
     bool clean = line[9] && !p.queue->poisoned && p.Depth() >= 2 && p.Producer() == head;
-    if (clean && joint_tail::Arm(s,head,p.Cursor(),count,ends,own,false,1,p.Key())) {
+    uint32_t credit = 1;
+#if KVIP_FIXED_PRIVATE_PIPE
+    // All WQEs are already reserved in this Q's private SQ. KVAF keeps one
+    // entry free in both rings. CQ depth two can safely hold just one CQE.
+    clean = clean && !p.post->pending && own < p.entity->sq_depth;
+    if (p.Depth() > 2) credit = 2;
+#endif
+    if (clean && joint_tail::Arm(s,head,p.Cursor(),count,ends,own,false,credit,p.Key())) {
         // Account for each real doorbell including the first with the original private SQ.
         p.post->head = head;
         p.post->count = 0;
@@ -269,6 +280,31 @@ __aicore__ inline void Start(Job& job, __gm__ Binding* r, __gm__ rotating::Conte
         s.issued = p.post->pending;
     }
 }
+#if KVIP_FIXED_PRIVATE_PIPE
+__aicore__ inline void AdvancePrivatePipe(Job& job) {
+    auto& s = job.progress;
+    auto& p = job.port;
+    // One doorbell per visit. Give ready sibling queues their first Post
+    // before revisiting this Q and submitting its second original prefix.
+    const bool prime = !s.stop && !s.error && s.issued < s.count && s.issued < s.credit;
+    if (!prime) {
+        const uint32_t before = s.seen;
+        joint_tail::PollOne(s,p);
+        if (!before && s.seen) job.issuedAtFirstCQ = s.issued;
+    }
+    if (!joint_tail::PostOne(s,p)) return;
+    if (p.Producer() != s.sqHead+s.ends[s.issued-1]) {
+        // Producer ownership is uncertain. Leave every unretired batch in
+        // pending and propagate the failure to the original Q for quarantine.
+        s.error = p.Invalid();
+        s.stop = true;
+        return;
+    }
+    const uint32_t pending = s.issued-s.seen;
+    if (pending > job.peakPending) job.peakPending = pending;
+    if (s.issued == 2 && p.timed) job.secondDoorbell = GetSystemCycle();
+}
+#endif
 __aicore__ inline void Finish(Job& job, __gm__ Binding* r, uint32_t physicalCore) {
     auto& s = job.progress;
     auto& p = job.port;
@@ -289,6 +325,11 @@ __aicore__ inline void Finish(Job& job, __gm__ Binding* r, uint32_t physicalCore
     line[10] = job.generation;
     line[11] = p.timed ? GetSystemCycle() : 0;
     line[12] = s.issued-s.seen; // Preserve already-pending CQEs on a failed ownership check.
+#if KVIP_FIXED_PRIVATE_PIPE
+    line[13] = job.peakPending;
+    line[14] = (uint64_t(s.credit) << 32) | job.issuedAtFirstCQ;
+    line[15] = job.secondDoorbell;
+#endif
     Release(line);
     s.phase = joint_tail::Phase::Done;
 }
@@ -366,6 +407,8 @@ __aicore__ inline void Serve(__gm__ Binding* r, uint32_t agent, uint32_t physica
 #endif
 #if KVIP_FIXED_PRIVATE_TOKEN_CAP
             tokenCredit.Advance(s,job.port,bit);
+#elif KVIP_FIXED_PRIVATE_PIPE
+            AdvancePrivatePipe(job);
 #else
             joint_tail::PollOne(s,job.port);
 #if !KVIP_FIXED_ROW_PREFETCH
@@ -482,6 +525,9 @@ __aicore__ inline void LoadSettled(__gm__ Binding* r, uint32_t row, uint32_t q,
             p.post->error = 0;
         }
         for (uint32_t i=1; i<=12; ++i) line[i]=0;
+#if KVIP_FIXED_PRIVATE_PIPE
+        line[13]=line[14]=line[15]=0;
+#endif
         line[1] = s.error;
         line[10] = s.generation;
         auto control = reinterpret_cast<__gm__ uint64_t*>(r->reserved[7]);

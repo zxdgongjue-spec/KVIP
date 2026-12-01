@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "row_kernel.h"
+#if KVIP_PURE_P8
+#include "../terminal_two_row_native/resume.h"
+#endif
 
 #if defined(__CCE_AICORE__)
 namespace {
-constexpr uint32_t kQueries = 80;
+constexpr uint32_t kQueries = KVIP_PURE_P8 ? 128 : 80;
 constexpr uint32_t kNoRow = 20;
 
 struct PureBinding {
     uint64_t args, prepared, plan, routes, receipts, arrivals, failed;
+#if KVIP_PURE_P8
+    uint64_t credit;
+#endif
 };
 
 // Plans are per private Q: [start, count, nbatches, end1..end4, reserved].
@@ -56,7 +62,8 @@ __aicore__ inline void Prepare(__gm__ PureBinding* cfg,uint32_t c) {
         rec[1]=q->cq_consumer_index;
         rec[2]=args->queue_state;
         rec[3]=args->channel_entity;
-        if (q->last_error || plan[1]>=ent->sq_depth || rec[0]>UINT64_MAX-plan[1]) {
+        if (q->last_error || q->poisoned || plan[1]>=ent->sq_depth || rec[0]>UINT64_MAX-plan[1]
+            || ent->cq_depth<2 || rec[1]>UINT64_MAX-plan[2]) {
             auto failed=reinterpret_cast<__gm__ uint32_t*>(cfg->failed);
             *failed=1;
             kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(failed),4);
@@ -73,6 +80,10 @@ __aicore__ inline void Prepare(__gm__ PureBinding* cfg,uint32_t c) {
         kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(rec),32);
     }
 }
+
+#if KVIP_PURE_P8
+#include "p8_issue.h"
+#endif
 
 // DrainCq still owns completion/error checks, queue advancement and acknowledgement.
 // Timestamp the first valid CQE read, before its consumer index and CQ doorbell are written.
@@ -155,6 +166,12 @@ extern "C" __global__ __aicore__ void v9_pure_prepare(GM_ADDR binding) {
 extern "C" __global__ __aicore__ void v9_pure_issue(GM_ADDR binding) {
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    if ASCEND_IS_AIV { Issue(reinterpret_cast<__gm__ PureBinding*>(binding),GetBlockIdx()); }
+    if ASCEND_IS_AIV {
+#if KVIP_PURE_P8
+        IssueP8(reinterpret_cast<__gm__ PureBinding*>(binding),GetBlockIdx());
+#else
+        Issue(reinterpret_cast<__gm__ PureBinding*>(binding),GetBlockIdx());
+#endif
+    }
 #endif
 }

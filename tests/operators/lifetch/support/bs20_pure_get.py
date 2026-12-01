@@ -12,7 +12,7 @@ import tempfile
 import numpy as np
 
 
-def load_library(state, repo):
+def load_library(state, repo, *, p8=False):
     from kvip.runtime.build import build_failure, kvaf_build_paths
 
     _, normal, sdk, soc, _ = state.large_window_build_args
@@ -22,7 +22,9 @@ def load_library(state, repo):
     for file in sorted(src.iterdir()):
         if file.is_file():
             h.update(file.read_bytes())
-    root = normal.parent / ("bs20-pure-get-" + h.hexdigest()[:16])
+    if p8:
+        h.update((src.parent/"terminal_two_row_native/resume.h").read_bytes())
+    root = normal.parent / (("bs32-p8-pure-get-" if p8 else "bs20-pure-get-") + h.hexdigest()[:16])
     root.mkdir(exist_ok=True)
     lib = root / "libpure_get_bridge.so"
     with (root / "build.lock").open("w") as lock:
@@ -31,7 +33,8 @@ def load_library(state, repo):
             with tempfile.TemporaryDirectory(dir=root) as build, (root / "build.log").open("w") as log:
                 op = Path(repo) / "csrc/operators/lightning_indexer_with_fetch"
                 for cmd in (["cmake", "-S", str(src), "-B", build, f"-DOP={op}", f"-DSOC_VERSION={soc}",
-                             f"-DASCEND_CANN_PACKAGE_PATH={cann}", f"-DKVAF_INCLUDE={headers}"],
+                             f"-DASCEND_CANN_PACKAGE_PATH={cann}", f"-DKVAF_INCLUDE={headers}",
+                             f"-DKVIP_PURE_P8={int(p8)}"],
                             ["cmake", "--build", build, "--target", "pure_get_bridge", "--parallel", "2"]):
                     result = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT)
                     if result.returncode:
@@ -73,23 +76,45 @@ def routes(assignments):
     return order
 
 
-def prepare(state, journal, tail, failed):
+def p8_plan(journal, verified):
+    from four_rank_tail_clocks import expected_final_prefixes
+    pairs = np.asarray(verified["route"]["pairs"], dtype="<i4")
+    counts = np.asarray(verified["traffic"]["row_query_final"])
+    if (pairs.shape != (16, 2) or sorted(pairs.ravel().tolist()) != list(range(32))
+            or counts.shape != (32, 4) or counts.dtype.kind not in "iu"):
+        raise ValueError("Invalid BS32 row pairs or per-private-Q counts")
+    cuts = {}
+    for row in range(32):
+        for q in range(4):
+            n = len(journal[f"r{row}_q{q}"])
+            if n != int(counts[row, q]):
+                raise ValueError("Frozen final Q journal differs from its validated traffic")
+            cuts[row, q] = expected_final_prefixes(n, int(counts[row].sum()))
+    return pairs.ravel(), cuts
+
+
+def prepare(state, journal, tail, failed, *, p8=False):
     torch = state.torch
-    decoded = tail["decoded"]
-    observed = {(v["row"], v["query"]-1): v for v in decoded["qs"]}
-    route = routes(decoded["team_assignments"])
+    if p8:
+        route, cuts = p8_plan(journal, tail)
+    else:
+        decoded = tail["decoded"]
+        cuts = {(v["row"], v["query"]-1): [b["prefix_end"] for b in v["batches"]] for v in decoded["qs"]}
+        route = routes(decoded["team_assignments"])
+    batch = 32 if p8 else 20
+    nq = batch * 4
     terminal = state.forward.terminal
     owners = state.workspace.inputs.row_owners.cpu().tolist()
-    if (state.batch != 20 or state.token_bytes != 656 or len(owners) != 20
-            or len(terminal.bindings) != 80 or len(set(terminal.queue_views)) != 80):
+    if (state.batch != batch or state.token_bytes != 656 or len(owners) != batch
+            or len(terminal.bindings) != nq or len(set(terminal.queue_views)) != nq):
         raise ValueError("Unexpected pure GET geometry or shared private queue")
-    plan = np.zeros((80, 8), dtype="<u4")
+    plan = np.zeros((nq, 8), dtype="<u4")
     words, slots, expected, identities = [], [], [], []
     count = 0
     for i, binding in enumerate(terminal.bindings):
         r, q = divmod(i, 4)
         events = journal[f"r{r}_q{q}"]
-        ends = [b["prefix_end"] for b in observed[r,q]["batches"]]
+        ends = cuts[r,q]
         if (len(ends)>4 or ends!=sorted(set(ends)) or any(e<=0 for e in ends)
                 or (ends[-1] if ends else 0)!=len(events) or len(events)>=binding.template[17]
                 or binding.row != r or binding.query != q or binding.view != terminal.queue_views[i]
@@ -131,37 +156,61 @@ def prepare(state, journal, tail, failed):
     if not np.array_equal(hot.index_select(0,indices).cpu().numpy(), expected):
         raise ValueError("Diagnostic bytes and replay payload differ at selected HBM destinations")
     image = np.concatenate(words)
-    receipts = torch.zeros((80,32),dtype=torch.int64,device=state.device)
+    receipts = torch.zeros((nq,32),dtype=torch.int64,device=state.device)
     arrays = [terminal.args, upload(image.view("<i4")), upload(plan.view("<i4")), upload(route),
-              receipts, torch.zeros((20,32),dtype=torch.int32,device=state.device), failed]
+              receipts, torch.zeros((batch,32),dtype=torch.int32,device=state.device), failed]
     ptrs = struct.pack("<7Q", *(t.data_ptr() for t in arrays))
+    digester = hashlib.sha256(image.tobytes()+plan.tobytes()+route.tobytes())
+    if p8:
+        ptrs += struct.pack("<Q", 1)
+        digester.update(np.asarray(identities,dtype="<u8").tobytes())
     binding = torch.tensor(list(ptrs),dtype=torch.uint8,device=state.device)
     # Keep prepared bindings and all buffers live through graph destruction and readback.
     return dict(binding=binding, arrays=arrays, indices=indices, hot=hot, expected=expected,
                 poison=upload(np.bitwise_not(expected)), plan=plan, receipts=receipts,
-                identities=identities, digest=hashlib.sha256(image.tobytes()+plan.tobytes()+route.tobytes()).hexdigest())
+                identities=identities, route=route, digest=digester.hexdigest())
 
 
-def read_call(call, ordinal, mhz):
+def read_call(call, ordinal, mhz, *, depth=None):
     clocks = call["receipts"].cpu().numpy().view("<u8")
     begins, posted, ends = [], [], []
     per_q = []
     nbytes = 0
+    multi = overlapping = fallback = 0
+    if depth:
+        teams={int(row): team for team, pair in enumerate(call["route"].reshape(16,2)) for row in pair}
     for i, plan in enumerate(call["plan"]):
         c = [int(t) for t in clocks[i]]
         own, n = int(plan[1]), int(plan[2])
+        if depth and (c[24] != 1+(teams[i//4] + i%4)%8 or c[25] not in (1, depth)):
+            raise ValueError(f"Unexpected P8 private queue owner or depth for Q{i}")
         if (tuple(c[2:4]) != call["identities"][i] or c[4]-c[0] != own
                 or c[5]-c[1] != n or c[6] != n or c[7]):
             raise RuntimeError(f"Pure GET private SQ/CQ deltas or live entity mismatch in state {ordinal} Q{i}")
         batches = []
         for b in range(n):
             start, post_end, cq = c[8+b*3:11+b*3]
-            if not 0 < start <= post_end <= cq or (b and start < batches[-1][-1]):
+            credit = c[25] if depth else 1
+            if (not 0 < start <= post_end <= cq or
+                    (b and (start < batches[-1][1] or cq < batches[-1][2])) or
+                    (b >= credit and start < batches[b-credit][2])):
                 raise ValueError("Pure GET counter chronology invalid")
             batches.append([start,post_end,cq])
             begins.append(start)
             posted.append(post_end)
             ends.append(cq)
+        if depth and n>1:
+            multi += 1
+            # The native owner records its issued count at its first FIFO consume.
+            # Stamps can tie within one device tick even on a strict depth-one queue.
+            ahead = c[26] == 2
+            if (c[26] != c[25] or (ahead and batches[1][1] > batches[0][2]) or
+                    (not ahead and batches[1][0] < batches[0][2])):
+                raise ValueError(f"Q{i}: private second Post did not obey its effective credit")
+            overlapping += int(ahead)
+            fallback += int(depth == 2 and c[25] == 1)
+        elif depth and c[26] != n:
+            raise ValueError(f"Q{i}: invalid first CQ receipt for a short private queue")
         per_q.append(dict(row=i//4, query=i%4+1, tokens=own, prefix_ends=plan[3:3+n].tolist(),
                           post_begin_post_end_cq_cycles=batches))
         nbytes += own*656
@@ -171,22 +220,56 @@ def read_call(call, ordinal, mhz):
     if not np.array_equal(call["hot"].index_select(0,call["indices"]).cpu().numpy(), call["expected"]):
         raise ValueError(f"Pure GET destination payload mismatch in state {ordinal}")
     return dict(ordinal=ordinal, bytes=nbytes, first_post_to_last_cq_us=elapsed,
+                first_post_to_first_cq_us=(min(ends)-min(begins))/mhz,
                 first_post_end_to_last_cq_us=(max(ends)-min(posted))/mhz,
                 gb_per_s=nbytes/(elapsed*1000), private_cqes=len(ends),
-                private_queues_checked=80, overwritten_tokens=nbytes//656,
-                live_address_queue_plan_sha256=call["digest"], per_q=per_q)
+                private_queues_checked=len(call["plan"]), overwritten_tokens=nbytes//656,
+                live_address_queue_plan_sha256=call["digest"], per_q=per_q,
+                **(dict(multi_batch_Qs=multi, two_batches_in_flight_Qs=overlapping,
+                        depth_one_fallback_Qs=fallback) if depth else {}))
+
+
+def measure_p8(torch, states, journals, verified_calls, mhz, repo, quarantine):
+    # These status words are the same checked by diagnostics.completion_failures.
+    # A failed read cannot be overwritten by new work on the same registered queue.
+    for state in states:
+        rows=state.rotating.rows.cpu().numpy()
+        posts=state.rotating.final_posts.cpu().numpy()
+        if (rows.shape[0]!=32 or rows.shape[1]<=248 or posts.shape[:2]!=(32,4)
+                or rows[:,[11,211,248]].any() or posts[:,:,1:3].any()):
+            error=RuntimeError("Previous BS32 graph still has a pending GET or queue error")
+            quarantine("pure_get_completion_uncertain",error)
+            raise error
+    return _measure(torch, states, journals, verified_calls, mhz, repo, quarantine, p8=True)
 
 
 def measure(torch, states, journals, tails, mhz, repo, quarantine):
+    return _measure(torch, states, journals, tails, mhz, repo, quarantine, p8=False)
+
+
+def _measure(torch, states, journals, tails, mhz, repo, quarantine, *, p8):
     """One separate ten-state graph after validating the ten fused calls; only final Q reads are issued."""
     if len(states)!=10 or len(journals)!=10 or len(tails)!=10 or not math.isfinite(mhz) or mhz<=0:
         raise ValueError("Ten fused journals and calibrated counter required")
     if len({id(s.lease) for s in states})!=1 or len({s.output.data_ptr() for s in states})!=10:
         raise ValueError("Missing original lease or per-state HBM allocations")
-    launch = load_library(states[0],repo)
+    launch = load_library(states[0],repo,p8=p8)
     stream = torch.npu.current_stream(states[0].device)
     failed = torch.zeros(32,dtype=torch.int32,device=states[0].device)
-    calls = [prepare(s,j,t,failed) for s,j,t in zip(states,journals,tails,strict=True)]
+    calls = [prepare(s,j,t,failed,p8=p8) for s,j,t in zip(states,journals,tails,strict=True)]
+    if not p8:
+        return _replay(torch, states, calls, failed, stream, launch, mhz, quarantine)
+    pair={}
+    for depth in (1,2):
+        for call in calls:
+            # The same buffers, queues, WQE image and address plan are used in both graphs.
+            call["binding"][56]=depth
+        stream.synchronize()
+        pair[f"depth{depth}"]=_replay(torch,states,calls,failed,stream,launch,mhz,quarantine,depth=depth)
+    return pair
+
+
+def _replay(torch, states, calls, failed, stream, launch, mhz, quarantine, *, depth=None):
     graph = torch.npu.NPUGraph()
     capture = torch.npu.Stream()
     stream.synchronize()
@@ -211,11 +294,12 @@ def measure(torch, states, journals, tails, mhz, repo, quarantine):
         stream.synchronize()
         if int(failed[0].item()):
             raise RuntimeError("Pure GET SQ/CQ failure")
-        results = [read_call(c,i,mhz) for i,c in enumerate(calls)]
+        results = [read_call(c,i,mhz,depth=depth) for i,c in enumerate(calls)]
         pending = False
         return dict(correctness="PASS", calls=results, clock_mhz=mhz, graph_submissions=1,
                     stage="prepared private SQ / first Post begin through last software-observed CQ",
-                    inherited="live queue bindings, DDR and HBM addresses, Q order, per-Q cuts, 16-team row routes",
+                    inherited=("128 live private queues, identical DDR/HBM addresses, eight owners, per-Q cuts"
+                               if depth else "live queue bindings, DDR and HBM addresses, Q order, per-Q cuts, 16-team row routes"),
                     excludes="LI, prefetch, TopK, Index, WQE preparation, HBM poisoning and payload readback")
     except BaseException as error:
         if pending:

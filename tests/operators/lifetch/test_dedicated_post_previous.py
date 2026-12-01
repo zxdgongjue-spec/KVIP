@@ -402,3 +402,71 @@ def test_credit_allows_indivisible_oversize_only_and_zero_get():
     rec["natural"][0][3].update(posted_tokens=190, retired_tokens=190, peak_tokens=190,
                                  max_batch_tokens=190, oversize_alone=1)
     assert read_private_credit(dict(private_credit_by_owner=rec), traffic, "oversize") == rec
+
+
+def test_pipeline_diagnostics_use_independent_graphs_and_archive(progress_pair):
+    out, _, _ = progress_pair
+    for b in previous.BLOCKS:
+        rec = out/f"p8/g7/bs32/block{b}/fused/packed_result.json"
+        data = previous.load(rec)
+        data.pop("pair_finish_order_codes")
+        data.update(private_pipeline=True, private_progress=False)
+        data["fixed_performance"].update(private_pipeline=True, private_progress=False)
+        data["private_pipeline_calls"] = {g: [dict(nonempty_Q=32, long_Q=32, depth_two_Q=30, second_before_first_CQ_Q=30,
+                                                       peak_batches_in_flight=2,Q_fallback_depth_one=2) for _ in range(10)]
+                                            for g in natural.ROUTE_GRAPHS}
+        if b == 1:
+            data["isolated_private_get"] = {k: dict(correctness="PASS", graph_submissions=1, calls=[dict(ordinal=i, bytes=2048*656,
+                first_post_to_last_cq_us=us, first_post_to_first_cq_us=5,
+                live_address_queue_plan_sha256=str(i)*64) for i in range(10)])
+                for k, us in (("fused_fixed", 100), ("depth1", 80), ("depth2", 60))}
+        data["dedicated_clock_match_calls"] = 5
+        for s in data["dedicated_first_last"]:
+            s.update(dict(zip(previous.CLOCKS, (20, 40*b, 30, 40*b+10))), final_tokens=500*b)
+        write(rec,data)
+    natural.report(out, 7, study=previous.PIPELINE_MODE)
+    r = previous.load(out/"g7-bs32-dedicated-post-pipeline.json")["candidates"]["8"]
+    assert r["vs_previous_fixed"]["1"]["previous_revision"] == previous.ROW_CQ
+    measurements = r["private_get_bandwidth"]
+    first = measurements["1"]["candidate"]
+    assert first["first_cq_to_last_cq_mean_us"] == 20 and first["diagnostic_order_matched_calls"] == 0
+    assert first["diagnostic_count_matched_calls"] == 5 and first["payload_bytes"] == 10*500*656
+    assert measurements["pooled"]["candidate"]["GBps"] == pytest.approx((500+1000)*656/(120*1000))
+    assert measurements["pooled"]["candidate"]["first_cq_to_last_cq_mean_us"] == 40.
+    assert measurements["pooled"]["natural_event_graph_saved_us"] == pytest.approx(11.)
+    assert "previous" in measurements["1"] and "same_card_targets" in r
+    assert r["private_pipeline_calls"]["fixed"]["second_before_first_CQ_Q"] == 600
+    assert r["isolated_private_get"]["depth2"]["GBps"] == pytest.approx(2048*656/60000)
+
+
+def test_pipeline_diagnostic_empty_partial_and_invalid_spans():
+    from dedicated_pipeline_report import clock_bandwidth, pool
+    rows = dict(diagnostic_calls=[dict.fromkeys(previous.CLOCKS) for _ in range(10)],
+                identity=({"token_bytes":656},None), workload=(None,[dict(final=0) for _ in range(10)]),
+                clock_counts=10, clock_exact=0)
+    sample = clock_bandwidth(rows)
+    assert sample["payload_bytes"] == 0 and pool([sample])["GBps"] is None
+    rows["clock_counts"] = 9
+    assert clock_bandwidth(rows) is None
+    for s in rows["diagnostic_calls"]:
+        s.update(final_tokens=1)
+    with pytest.raises(ValueError,match="intervals"):
+        clock_bandwidth(rows)
+    rows["clock_counts"] = 10
+    with pytest.raises(ValueError,match="count"):
+        clock_bandwidth(rows)
+
+
+@pytest.mark.parametrize("fault", ["mismatch_address", "different_payload", "missing_ordinal", "short", "missing_cell"])
+def test_isolated_pure_get_requires_three_matching_calls(fault):
+    from dedicated_pipeline_report import read_isolated
+    groups = {k: dict(correctness="PASS", graph_submissions=1, calls=[dict(ordinal=i, bytes=656, live_address_queue_plan_sha256="a"*64,
+                                 first_post_to_last_cq_us=20, first_post_to_first_cq_us=2) for i in range(10)])
+              for k in ("depth1", "depth2", "fused_fixed")}
+    if fault == "mismatch_address": groups["depth2"]["calls"][9]["live_address_queue_plan_sha256"] = "b"*64
+    elif fault == "different_payload": groups["fused_fixed"]["calls"][0]["bytes"] += 1
+    elif fault == "missing_ordinal": groups["depth1"]["calls"][4]["ordinal"] += 1
+    elif fault == "short": groups["fused_fixed"]["calls"].pop()
+    else: groups.pop("depth1")
+    with pytest.raises(ValueError):
+        read_isolated(dict(isolated_private_get=groups), True)

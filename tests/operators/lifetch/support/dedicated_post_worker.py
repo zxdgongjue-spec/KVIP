@@ -84,7 +84,7 @@ def seed_on_candidate(path, states, inputs, frozen, stream, quarantine):
     print(f"FROZEN_PLAN_SOURCE=untimed_candidate calls={CALLS} file={path}", flush=True)
 
 
-def read_cqs(scratch, tails, route, post_cores, mhz=None):
+def read_cqs(scratch, tails, route, post_cores, mhz=None, *, pipeline=False):
     shapes = [(SCRATCH_LINES, 16)]
     if post_cores == 8:
         shapes.extend([(SCRATCH_LINES + BATCH, 16), (SCRATCH_LINES + BATCH + post_cores, 16)])
@@ -98,6 +98,8 @@ def read_cqs(scratch, tails, route, post_cores, mhz=None):
         raise ValueError("Incomplete native two-row route")
     teams = {row: t for t, pair in enumerate(pairs) for row in pair}
     first_post, first_cq, last_cq = [], [], []
+    pipe = dict(nonempty_Q=0, long_Q=0, depth_two_Q=0, second_before_first_CQ_Q=0,
+                peak_batches_in_flight=0, Q_fallback_depth_one=0)
     for row, qs in enumerate(tails):
         total = sum(qs)
         for q, own in enumerate(qs):
@@ -111,6 +113,28 @@ def read_cqs(scratch, tails, route, post_cores, mhz=None):
             owner = (teams[row] + q) % post_cores
             if result[5] != (owner+1 if own else 0):
                 raise ValueError(f"R{row}/Q{q} was posted by the wrong physical AIV")
+            if pipeline:
+                peak, packed, second_tick = map(int, result[13:16])
+                limit, before_first = divmod(packed, 1 << 32)
+                if own and limit not in (1, 2):
+                    raise ValueError(f"R{row}/Q{q} invalid private pipeline depth")
+                primed = min(len(ends), limit)
+                if peak != primed or before_first != primed or (not own and limit != 0):
+                    raise ValueError(f"R{row}/Q{q} missing ordered pipeline receipts")
+                if mhz is not None and len(ends) > 1:
+                    first, first_seen, last = map(int, result[2:5])
+                    if (not first <= second_tick <= last or
+                            (limit == 2 and second_tick > first_seen) or
+                            (limit == 1 and second_tick < first_seen)):
+                        raise ValueError(f"R{row}/Q{q} second doorbell chronology is invalid")
+                elif second_tick:
+                    raise ValueError(f"R{row}/Q{q} unexpected second doorbell timestamp")
+                pipe["nonempty_Q"] += int(bool(ends))
+                pipe["long_Q"] += int(len(ends) > 1)
+                pipe["depth_two_Q"] += int(len(ends) > 1 and limit == 2)
+                pipe["Q_fallback_depth_one"] += int(len(ends) > 1 and limit == 1)
+                pipe["second_before_first_CQ_Q"] += int(before_first == 2)
+                pipe["peak_batches_in_flight"] = max(pipe["peak_batches_in_flight"], peak)
             if mhz is not None and own:
                 post, first, last = map(int, result[2:5])
                 if not entry <= post <= first <= last or not post:
@@ -124,6 +148,9 @@ def read_cqs(scratch, tails, route, post_cores, mhz=None):
         start, first, last = min(first_post), min(first_cq), max(last_cq)
         sample.update(first_post_to_first_cq_us=(first-start)/mhz, first_post_to_last_cq_us=(last-start)/mhz,
                       tail_entry_to_first_cq_us=(first-entry)/mhz, tail_entry_to_last_cq_us=(last-entry)/mhz)
+    if pipeline:
+        sample["private_pipeline"] = pipe
+        sample["final_tokens"] = sum(sum(map(int, qs)) for qs in tails)
     return sample
 
 
@@ -258,7 +285,7 @@ def verify_call(state, inputs, traffic, journal, cores, mhz=None):
     work = committed(state, inputs, traffic, trace=(journal, stamps[:, :, 22]))
     work.update(tail_by_q=list_digest(actual, "q"), ambiguous_rows=[])
     scratch = state._dedicated_scratch.cpu().numpy()
-    clocks = read_cqs(scratch, tails, route, cores, mhz)
+    clocks = read_cqs(scratch, tails, route, cores, mhz, pipeline=getattr(state, "_dedicated_private_pipeline", False))
     cap = getattr(state, "_dedicated_private_token_cap", 0)
     if cap:
         clocks["credit_by_owner"] = read_owner_credit(scratch, route, tails, cap)
@@ -267,7 +294,7 @@ def verify_call(state, inputs, traffic, journal, cores, mhz=None):
     return route, work, clocks
 
 
-def bind_fixed(states, inputs, timed, journals, offsets, cores, *, row_owned_prefetch=False, private_progress=False, private_token_cap=0):
+def bind_fixed(states, inputs, timed, journals, offsets, cores, *, row_owned_prefetch=False, private_progress=False, private_token_cap=0, private_pipeline=False):
     from large_two_cold import build
 
     launch = controlled_build(build)(*states[0].large_window_build_args)
@@ -286,6 +313,8 @@ def bind_fixed(states, inputs, timed, journals, offsets, cores, *, row_owned_pre
     options = {"row_owned_prefetch": True} if row_owned_prefetch else {}
     if private_token_cap:
         options["private_token_cap"] = private_token_cap
+    if private_pipeline:
+        options["private_pipeline"] = True
     if private_progress:
         options["private_progress"] = True
     symbol, key = attach(states, timed, "fine_order", final_counts=counts, post_cores=cores, **options)
@@ -299,7 +328,8 @@ def bind_fixed(states, inputs, timed, journals, offsets, cores, *, row_owned_pre
 
 def natural_call(state, inputs, counts, schedule, cores, mhz=None):
     scratch = state._dedicated_scratch.cpu().numpy()
-    sample = read_cqs(scratch, counts["row_query_final"], schedule, cores, mhz)
+    sample = read_cqs(scratch, counts["row_query_final"], schedule, cores, mhz,
+                      pipeline=getattr(state, "_dedicated_private_pipeline", False))
     cap = getattr(state, "_dedicated_private_token_cap", 0)
     if cap:
         sample["credit_by_owner"] = read_owner_credit(scratch, schedule, counts["row_query_final"], cap)
@@ -336,6 +366,28 @@ def time_fixed(ex, torch, states, sequence, config, directory, frozen, symbol, r
     return result
 
 
+def measure_frozen_transfers(ex, torch, states, frozen, stream, inputs, journals, fixed_work, repo, cores):
+    from bs20_pure_get import measure_p8
+
+    frozen.traffic = []
+    frozen.exact = 0
+    mhz = clock_replay(ex, torch, states, frozen, stream)
+    verified, timed = [], []
+    for i, (state, journal) in enumerate(zip(states, journals, strict=True)):
+        frozen.validate(state, inputs, i)
+        traffic = frozen.traffic[i]
+        route, work, sample = verify_call(state, inputs, traffic, journal, cores, mhz)
+        if work != fixed_work[i]:
+            raise ValueError(f"Fixed transfer clock graph changed the ordered work for call {i}")
+        timed.append(dict(ordinal=i, bytes=sample["final_tokens"] * state.token_bytes,
+                          first_post_to_first_cq_us=sample["first_post_to_first_cq_us"],
+                          first_post_to_last_cq_us=sample["first_post_to_last_cq_us"]))
+        verified.append(dict(route=route, traffic=traffic, clocks=sample))
+    probe = measure_p8(torch, states, journals, verified, mhz, repo, ex.NativeFetchSession.quarantine)
+    probe["fused_fixed"] = dict(calls=timed)
+    return probe
+
+
 def collect_natural(ex, proofs, torch, states, frozen, sequence, config, directory, timed, cores):
     """Keep natural timings separate from the clock replay and optional fixed-work measurement."""
     from large_matrix_worker import sha256
@@ -352,11 +404,15 @@ def collect_natural(ex, proofs, torch, states, frozen, sequence, config, directo
     measured, journals, offsets = [], [], []
     progress = proofs.get("private_progress", False)
     cap = proofs.get("private_token_cap", 0)
+    pipe = proofs.get("private_pipeline", False)
+    pipe_calls = {"natural": [], "clock": [], "fixed": []}
     routes = {"natural": [], "clock": [], "fixed": []}
     credits = {"natural": [], "clock": [], "fixed": []}
     seed = not path.is_file()
     for state, counts, schedule in zip(states, official, proofs["schedules"], strict=True):
         sample, work, journal, starts = natural_call(state, inputs, counts, schedule, cores)
+        if pipe:
+            pipe_calls["natural"].append(sample.pop("private_pipeline"))
         if cap:
             credits["natural"].append(sample["credit_by_owner"])
         if progress:
@@ -384,6 +440,8 @@ def collect_natural(ex, proofs, torch, states, frozen, sequence, config, directo
         sample, work, _, _ = natural_call(state, inputs, counts, read_schedule(state, "fine_order"), cores, mhz)
         if row_owned:
             row_clocks.append(sample.pop("row_prefetch"))
+        if pipe:
+            pipe_calls["clock"].append(sample.pop("private_pipeline"))
         if cap:
             credits["clock"].append(sample.pop("credit_by_owner"))
         if progress:
@@ -401,6 +459,8 @@ def collect_natural(ex, proofs, torch, states, frozen, sequence, config, directo
     opts = {"row_owned_prefetch": True} if row_owned else {}
     if cap:
         opts["private_token_cap"] = cap
+    if pipe:
+        opts["private_pipeline"] = True
     if progress:
         opts["private_progress"] = True
     fixed_li, symbol, _ = bind_fixed(states, inputs, timed, journals, offsets, cores, **opts)
@@ -408,7 +468,7 @@ def collect_natural(ex, proofs, torch, states, frozen, sequence, config, directo
     frozen.exact = 0
     previous = os.environ.get("PEER_DEDICATED_PREVIOUS_CELL")
     if previous:
-        perf = dict(previous_cell=previous, row_owned_prefetch=row_owned, private_progress=progress, private_token_cap=cap,
+        perf = dict(previous_cell=previous, row_owned_prefetch=row_owned, private_progress=progress, private_token_cap=cap, private_pipeline=pipe,
                     li_binary_sha256=sha256(fixed_li.matrix_library),
                     tail_binary_sha256=sha256(states[0]._bs20_stage_libraries[-1]._name))
         time_fixed(ex, torch, states, sequence, config, Path(directory).parent/"frozen-performance",
@@ -422,11 +482,18 @@ def collect_natural(ex, proofs, torch, states, frozen, sequence, config, directo
         if not previous:
             frozen.validate(state, inputs, i)
         _, work, sample = verify_call(state, inputs, frozen.traffic[i], journal, cores)
+        if pipe:
+            pipe_calls["fixed"].append(sample.pop("private_pipeline"))
         if cap:
             credits["fixed"].append(sample["credit_by_owner"])
         if progress:
             routes["fixed"].append(sample["pair_finish_order_codes"])
         fixed_work.append(work)
+    if pipe:
+        proofs["private_pipeline_calls"] = pipe_calls
+        if proofs["measurement_block"] == 1 and any(call["final"] for call in frozen.traffic):
+            proofs["isolated_private_get"] = measure_frozen_transfers(
+                ex, torch, states, frozen, stream, inputs, journals, fixed_work, timed, cores)
     if cap:
         proofs["private_credit_by_owner"] = credits
     if progress:

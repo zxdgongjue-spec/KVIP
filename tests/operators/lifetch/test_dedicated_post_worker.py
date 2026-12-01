@@ -13,8 +13,8 @@ from four_rank_tail_clocks import expected_final_prefixes
 
 
 @pytest.mark.parametrize(("have_plan", "previous"), [(True, True), (True, False), (False, False)])
-@pytest.mark.parametrize(("by_row", "progress", "cap"), [(False, False, 0), (True, False, 0), (True, True, 0), (True, False, 128)])
-def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path, monkeypatch, have_plan, previous, by_row, progress, cap):
+@pytest.mark.parametrize(("by_row", "progress", "cap", "pipe"), [(False, False, 0, False), (True, False, 0, False), (True, True, 0, False), (True, False, 128, False), (True, False, 0, True)])
+def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path, monkeypatch, have_plan, previous, by_row, progress, cap, pipe):
     import dedicated_post_worker as worker
 
     path = tmp_path / "journal.npz"
@@ -31,7 +31,7 @@ def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path,
                               terminal_final_shape="original", pages=None) for i in range(10)]
     original = [dict(row_window_prefetch=[i], row_query_final=[i]) for i in range(10)]
     width = 8 if by_row else 16
-    proofs = dict(traffic=original, schedules=[None]*10, row_owned_prefetch=by_row, private_progress=progress, private_token_cap=cap)
+    proofs = dict(traffic=original, schedules=[None]*10, row_owned_prefetch=by_row, private_progress=progress, private_token_cap=cap, private_pipeline=pipe, measurement_block=2)
     events = []
     phase = "official"
     def validate(state, _, i):
@@ -54,6 +54,8 @@ def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path,
         i = state.index
         digest = "clock-other" if phase == "clock" and i == 2 else i
         stamps = dict(us=i)
+        if pipe:
+            stamps["private_pipeline"] = {"depth_two_Q": 72}
         if cap:
             stamps["credit_by_owner"] = [dict(owner=i) for i in range(8)]
         if progress:
@@ -67,7 +69,8 @@ def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path,
         assert offsets.shape == (10,32,4)
         path.write_bytes(b"measured-plan")
 
-    def bind(states, inputs, timed, journals, offsets, cores, *, row_owned_prefetch=False, private_progress=False, private_token_cap=0):
+    def bind(states, inputs, timed, journals, offsets, cores, *, row_owned_prefetch=False, private_progress=False, private_token_cap=0, private_pipeline=False):
+        assert private_pipeline == pipe
         assert private_token_cap == cap
         assert private_progress == progress
         assert row_owned_prefetch == by_row and cores == width
@@ -90,7 +93,7 @@ def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path,
     monkeypatch.setattr(worker, "time_fixed", measure_fixed)
     monkeypatch.setattr(worker, "validate_physical_operands", lambda *_: None)
     monkeypatch.setattr(worker, "read_schedule", lambda *_: None)
-    monkeypatch.setattr(worker, "verify_call", lambda state, *_: (None, state.index, {"pair_finish_order_codes": [3]*16, "credit_by_owner": [dict(owner=i) for i in range(8)]}))
+    monkeypatch.setattr(worker, "verify_call", lambda state, *_: (None, state.index, {"private_pipeline": {"depth_two_Q": 72}, "pair_finish_order_codes": [3]*16, "credit_by_owner": [dict(owner=i) for i in range(8)]}))
     worker.collect_natural(None, proofs, torch, states, frozen, SimpleNamespace(inputs=None), None, tmp_path/"path", None, width)
     assert events == ["official-read"]*10 + ["clock"] + ["clock-read"]*10 + ["restore"]*10 + ["bind", "paired-time" if previous else "fixed"]
     assert proofs["committed_work"] == [{"digest":i} for i in range(10)]
@@ -98,6 +101,9 @@ def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path,
     assert proofs["dedicated_clock_work_matches"] == 8
     assert proofs["fixed_work"] == list(range(10)) and proofs["fixed_get_checked_calls"] == 10
     assert len(proofs.get("row_prefetch_diagnostics", [])) == 10 * by_row
+    if pipe:
+        assert proofs["private_pipeline_calls"] == {key: [{"depth_two_Q": 72}]*10 for key in ("natural", "clock", "fixed")}
+        assert "isolated_private_get" not in proofs
     if cap:
         assert all(proofs["private_credit_by_owner"][key] == [[dict(owner=i) for i in range(8)]]*10 for key in ("natural", "clock", "fixed"))
     if progress:
@@ -283,3 +289,77 @@ def test_private_credit_verifies_token_charges_by_owner_and_real_batch():
         with pytest.raises(ValueError, match="credit receipt"):
             read_owner_credit(scratch, {"pairs": pairs}, tails, 128)
         records[0, field] = old
+
+
+@pytest.mark.parametrize("cap,clocks", [(2, None), (2, 100), (1, 100)])
+def test_pipeline_depth_and_second_doorbell_are_validated(cap, clocks):
+    tails = np.zeros((32, 4), dtype=int)
+    tails[0] = (207, 50, 1, 0)
+    scratch = np.zeros((SCRATCH_LINES + 32, 16), dtype=np.int64)
+    scratch[0, 0] = 10
+    pairs = [[i, i + 16] for i in range(16)]
+    for team, pair in enumerate(pairs):
+        for row in pair:
+            for q, count in enumerate(tails[row]):
+                a = 1 + 2*(row*4 + q)
+                ticket, result = scratch[a:a+2]
+                ends = expected_final_prefixes(count, sum(tails[row]))
+                ticket[0], ticket[2], ticket[3] = 1, count, len(ends)
+                ticket[4:4+len(ends)] = ends
+                result[0] = 1
+                if count:
+                    primed = min(cap, len(ends))
+                    result[5:8] = 1+(team+q)%8, len(ends), len(ends)
+                    result[13:15] = primed, (cap << 32) | primed
+                    if clocks:
+                        result[2:5] = 20, 70, 100
+                        if len(ends) > 1:
+                            result[15] = 40 if cap == 2 else 90
+    def read():
+        return read_cqs(scratch, tails, {"pairs": pairs}, 8, clocks, pipeline=True)
+    value = read()
+    assert value["final_tokens"] == 258
+    long_q = sum(len(expected_final_prefixes(n, 258)) > 1 for n in tails[0])
+    assert long_q > 0
+    assert value["private_pipeline"]["depth_two_Q"] == (long_q if cap == 2 else 0)
+    assert value["private_pipeline"]["Q_fallback_depth_one"] == (long_q if cap == 1 else 0)
+    if clocks:
+        old = scratch[2, 15]
+        scratch[2, 15] = 200
+        with pytest.raises(ValueError, match="chronology"):
+            read()
+        scratch[2, 15] = old
+    scratch[2, 13] = 0
+    with pytest.raises(ValueError, match="pipeline receipts"):
+        read()
+
+
+@pytest.mark.parametrize("changed_plan", [False, True])
+def test_pure_transfer_requires_same_ordered_work_as_fixed_performance(monkeypatch, changed_plan):
+    import bs20_pure_get
+    import dedicated_post_worker as worker
+
+    states = [SimpleNamespace(token_bytes=656, ordinal=i) for i in range(10)]
+    journals = list(range(10))
+    fixed = [{"id": i} for i in journals]
+    frozen = SimpleNamespace()
+    frozen.validate = lambda s, inputs, i: frozen.traffic.append({"final": i+1})
+    monkeypatch.setattr(worker, "clock_replay", lambda *args: 50)
+    def verify(state, inputs, traffic, journal, cores, mhz):
+        assert journal == state.ordinal and cores == 8 and mhz == 50
+        return {"pairs": journal}, {"id": journal + int(changed_plan)}, dict(
+            final_tokens=traffic["final"], first_post_to_first_cq_us=20, first_post_to_last_cq_us=30)
+    monkeypatch.setattr(worker, "verify_call", verify)
+    probe = Mock(return_value={"depth1": {}, "depth2": {}})
+    monkeypatch.setattr(bs20_pure_get, "measure_p8", probe)
+    ex = SimpleNamespace(NativeFetchSession=SimpleNamespace(quarantine=Mock()))
+    args = (ex, None, states, frozen, None, None, journals, fixed, Path("."), 8)
+    if changed_plan:
+        with pytest.raises(ValueError, match="changed the ordered work"):
+            worker.measure_frozen_transfers(*args)
+        probe.assert_not_called()
+    else:
+        result = worker.measure_frozen_transfers(*args)
+        assert [r["bytes"] for r in result["fused_fixed"]["calls"]] == [656*(i+1) for i in journals]
+        assert [v["route"]["pairs"] for v in probe.call_args.args[3]] == journals
+        assert probe.call_args.args[-1] == ex.NativeFetchSession.quarantine

@@ -189,7 +189,7 @@ def test_b20_matrix_only_uses_same_card_receipts_and_published_reference(tmp_pat
 @pytest.mark.parametrize(("mode", "card", "explicit"), [
     ("b12", 4, False), *(("b12", card, "cq-credit-flow") for card in (0, 7)),
     ("b16", 0, False), *(("b16", card, "window-w2-natural") for card in range(8)),
-    ("auto", 0, "dedicated-post"), ("auto", 0, "dedicated-post-natural"), ("b20", 7, "dedicated-post-row-cq"), ("auto", 3, "dedicated-post-progress"), ("auto", 3, "dedicated-post-credit"), ("b20", 0, "dedicated-post"),
+    ("auto", 0, "dedicated-post"), ("auto", 0, "dedicated-post-natural"), ("b20", 7, "dedicated-post-row-cq"), ("auto", 3, "dedicated-post-progress"), ("auto", 3, "dedicated-post-credit"), ("auto", 3, "dedicated-post-pipeline"), ("b20", 0, "dedicated-post"),
     ("b20-npu0", 0, False), ("b20", 7, False), ("b20", 6, "tail-pair"), ("b24", 1, "tail-pair"),
     *((site, card, True) for site in ("b20", "b24") for card in range(8)),
 ])
@@ -240,7 +240,7 @@ echo "$PEER_MATRIX_SITE-NPU$PEER_PHYSICAL_NPU-ready"
     result = subprocess.run(["bash", str(ENTRY / "large_q4_matrix.sh"), str(repo), rev, *args],
                             env=env, text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
-    expected_site = "B16" if explicit in ("dedicated-post", "dedicated-post-natural", "dedicated-post-row-cq", "dedicated-post-progress", "dedicated-post-credit") else mode[:3].upper()
+    expected_site = "B16" if explicit in ("dedicated-post", "dedicated-post-natural", "dedicated-post-row-cq", "dedicated-post-progress", "dedicated-post-credit", "dedicated-post-pipeline") else mode[:3].upper()
     assert result.stdout.strip() == f"{expected_site}-NPU{card}-ready"
 
 

@@ -7,6 +7,9 @@
 #include <cstring>
 #include <vector>
 #include "../terminal_two_row_native/resume.h"
+#ifndef KVIP_FIXED_PRIVATE_PIPE
+#define KVIP_FIXED_PRIVATE_PIPE 0
+#endif
 #define __aicore__
 #define __simt_vf__
 #define __gm__
@@ -72,6 +75,7 @@ struct RowState {
 struct Queue {
     bool poisoned{}, injectError{}, neverReady{};
     uint32_t delay{}, issued{}, consumed{};
+    uint32_t sq_depth{4096}, cq_depth{64}, failCQ{}, wrongSQHead{};
     uint64_t last_error{}, sq{}, cq{};
     std::vector<uint64_t> heads;
 };
@@ -87,7 +91,8 @@ struct Port {
     Queue* queue{};
     ::Post* post{};
     uint32_t id{};
-    uint32_t Depth(){return 64;}
+    Queue* entity{};
+    uint32_t Depth(){return queue->cq_depth;}
     uint64_t Key(){return id+1;}
     uint64_t Producer(){return queue->sq;}
     uint64_t Cursor(){return queue->cq;}
@@ -96,22 +101,22 @@ struct Port {
     uint64_t Failure(){return 13;}
     uint32_t Limit(){return 50;}
     void Issue(uint64_t head) {
-        assert(post->pending == 0 && head > queue->sq);
+        assert(post->pending < (KVIP_FIXED_PRIVATE_PIPE && Depth()>2 ? 2U : 1U) && head > queue->sq);
         if (queue->issued==0) firstWave.push_back(id);
         post->count=uint32_t(head-post->head);
         ++post->pending; ++queue->issued;
         queue->heads.push_back(head);
-        queue->sq=head;
+        queue->sq=head + (queue->wrongSQHead == queue->issued);
     }
     uint32_t Read(uint32_t slot) {
         assert(slot==queue->cq%Depth());
         uint32_t empty=uint32_t((queue->cq/Depth())&1)<<2;
         if (queue->delay) {--queue->delay; return empty;}
         if (queue->neverReady) return empty;
-        return (queue->injectError ? 1U<<16 : 0) | (empty^4);
+        return (queue->injectError || queue->failCQ == queue->consumed+1 ? 1U<<16 : 0) | (empty^4);
     }
     void Consume(uint64_t next,bool) {
-        assert(post->pending==1 && next==queue->cq+1);
+        assert(post->pending && post->pending<Depth() && next==queue->cq+1);
         ++privateSeenByAgent;
         ++queue->consumed; queue->cq=next; --post->pending;
     }
@@ -126,11 +131,57 @@ void EarlyOwnPrefetch(rotating::Context* ctx,Saved& s) {
 Port Bind(terminal_runtime::Binding*,rotating::Context*,uint32_t row,uint32_t q) {
     ++privateBinds;
     uint32_t i=row*4+q;
-    return {&queues[i],&posts[i],i};
+    return {&queues[i],&posts[i],i,&queues[i]};
 }
 }
 #include "fixed_transport.h"
 
+#if KVIP_FIXED_PRIVATE_PIPE
+static void TestPrivatePipe(terminal_runtime::Binding& r, rotating::Context& ctx) {
+    auto& queue = queues[0];
+    for (uint32_t scenario=0; scenario<7; ++scenario) {
+        queue={}; posts[0]={};
+        queue.cq = 63;
+        queue.sq = 4091;
+        if (scenario==1) queue.cq_depth=2;
+        if (scenario==2) queue.failCQ=1;
+        if (scenario==3) queue.failCQ=2;
+        if (scenario==4) queue.wrongSQHead=2;
+        if (scenario==5) queue.sq_depth=20;
+        if (scenario==6) posts[0].pending=1;
+        RowState state{};
+        state.safe=true; state.generation=12; state.head=queue.sq;
+        state.own=20; state.batches.count=4;
+        for (uint32_t b=0;b<4;++b) state.batches.ends[b]=(b+1)*5;
+        fixed_post::Publish(&r,0,0,state);
+        fixed_post::Job job{};
+        auto& s=job.progress;
+        assert(joint_tail::Begin(s,0,0));
+        fixed_post::Start(job,&r,&ctx,true);
+        for (unsigned i=0;!joint_tail::Settled(s) && i<16;++i) fixed_post::AdvancePrivatePipe(job);
+        assert(joint_tail::Settled(s));
+        fixed_post::Finish(job,&r,0);
+        auto receipt=fixed_post::Response(&r,0,0);
+        assert(receipt[10]==12 && receipt[12]==posts[0].pending);
+        if (scenario>=5) {
+            assert(s.error && queue.issued==0 && queue.consumed==0 && receipt[12]==(scenario==6));
+            continue;
+        }
+        if (scenario==4) {
+            assert(s.stop && s.error && queue.issued==2 && !queue.consumed && receipt[12]==2);
+            continue;
+        }
+        uint32_t cap=scenario==1 ? 1 : 2;
+        assert(receipt[13]==cap && (receipt[14]>>32)==cap && uint32_t(receipt[14])==cap);
+        assert(receipt[15] && (scenario==1 ? receipt[3]<receipt[15] : receipt[15]<receipt[3]));
+        uint32_t posted=scenario==2 ? 2 : scenario==3 ? 3 : 4;
+        assert(queue.issued==posted && queue.consumed==posted && receipt[12]==0);
+        assert(s.success==posted-uint32_t(scenario==2 || scenario==3));
+        assert(s.error==((scenario==2 || scenario==3) ? job.port.Failure() : 0));
+        for (uint32_t b=0;b<posted;++b) assert(queue.heads[b]==state.head+state.batches.ends[b]);
+    }
+}
+#endif
 #if KVIP_FIXED_PRIVATE_TOKEN_CAP
 static void TestTokenCredit() {
     const uint32_t sizes[] = {80, 70, 156, 23};
@@ -271,6 +322,9 @@ int main() {
 #if KVIP_FIXED_PRIVATE_TOKEN_CAP
     TestTokenCredit();
 #endif
+#if KVIP_FIXED_PRIVATE_PIPE
+    TestPrivatePipe(r,ctx);
+#endif
     for(uint32_t run=0;run<6;++run) {
         const bool clocks=run%2;
         slowPrivate=run==5;
@@ -366,13 +420,19 @@ int main() {
                 // A stranded credit on the same owner cancels other unissued work.
                 if (run==3 && saved.error==9 && saved.issued==saved.seen) continue;
 #endif
-                if(queue.injectError){assert(saved.error==13 && saved.seen==1 && !saved.success);continue;}
-                if(queue.neverReady){assert(saved.error==11 && saved.issued==1 && !saved.seen);continue;}
+                const uint32_t initial=KVIP_FIXED_PRIVATE_PIPE ? std::min(src.batches.count,2U) : 1U;
+                if(queue.injectError){assert(saved.error==13 && saved.seen==initial && !saved.success);continue;}
+                if(queue.neverReady){assert(saved.error==11 && saved.issued==initial && !saved.seen);continue;}
                 assert(!saved.error && saved.success==src.batches.count);
                 for(uint32_t k=0;k<queue.heads.size();++k)
                     assert(queue.heads[k]==src.head+src.batches.ends[k]);
                 auto team=std::min(t,31-t);
                 assert(line[5] == (src.own ? 1+(team+q)%KVIP_FIXED_POST_CORES : 0));
+#if KVIP_FIXED_PRIVATE_PIPE
+                assert(line[13]==initial && uint32_t(line[14])==initial);
+                assert((line[14]>>32)==(src.own ? 2U : 0U));
+                assert(bool(line[15])==(clocks && src.batches.count>=2));
+#endif
                 if(clocks && src.own) {
                     assert(line[2]<line[3] && line[3]<=line[4] &&
                            line[2]<=line[8] && line[8]<line[4]);

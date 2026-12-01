@@ -11,7 +11,7 @@ run_dedicated_post() {
         report=report-row-cq
         seed=reuse-row-plan
         first=8
-    elif [[ ${PEER_MATRIX_STUDY:-} == dedicated-post-progress || ${PEER_MATRIX_STUDY:-} == dedicated-post-credit ]]; then
+    elif [[ ${PEER_MATRIX_STUDY:-} == dedicated-post-progress || ${PEER_MATRIX_STUDY:-} == dedicated-post-credit || ${PEER_MATRIX_STUDY:-} == dedicated-post-pipeline ]]; then
         local suffix=${PEER_MATRIX_STUDY#dedicated-post-}
         check="check-$suffix"
         report="report-$suffix"

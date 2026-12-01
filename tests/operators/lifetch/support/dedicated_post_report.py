@@ -263,7 +263,7 @@ def reuse_plan(out, group, *, study="dedicated-post"):
         return
     pattern = f"large-q4-dedicated-post-{field(out,'site')}-NPU{field(out,'physical_npu')}-*"
     sources = [(r, candidate) for r in sorted(out.parent.glob(pattern), key=lambda r: r.stat().st_mtime_ns, reverse=True)]
-    if study in ("dedicated-post-row-cq", "dedicated-post-progress", "dedicated-post-credit"):
+    if study in ("dedicated-post-row-cq", "dedicated-post-progress", "dedicated-post-credit", "dedicated-post-pipeline"):
         from functools import partial
         from dedicated_natural_report import candidate as natural_candidate
         from dedicated_post_previous import PREDECESSOR, roots
@@ -452,9 +452,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     commands = {name: mode for suffix, mode in (("natural", "dedicated-post-natural"),
-                ("row-cq", "dedicated-post-row-cq"), ("progress", "dedicated-post-progress"), ("credit", "dedicated-post-credit"))
+                ("row-cq", "dedicated-post-row-cq"), ("progress", "dedicated-post-progress"), ("credit", "dedicated-post-credit"), ("pipeline", "dedicated-post-pipeline"))
                 for name in (f"check-{suffix}", f"report-{suffix}")}
-    for action in ("select", "original", "reuse-plan", "check", "report", "reuse-row-plan", "reuse-progress-plan", "reuse-credit-plan", *commands):
+    for action in ("select", "original", "reuse-plan", "check", "report", "reuse-row-plan", "reuse-progress-plan", "reuse-credit-plan", "reuse-pipeline-plan", *commands):
         cmd = actions.add_parser(action)
         cmd.add_argument("out", type=Path)
         if action != "select":
@@ -476,10 +476,10 @@ if __name__ == "__main__":
         select(args.out)
     elif args.action == "original":
         print(original(args.out, args.group, args.block) or "")
-    elif args.action in ("reuse-plan", "reuse-row-plan", "reuse-progress-plan", "reuse-credit-plan"):
+    elif args.action in ("reuse-plan", "reuse-row-plan", "reuse-progress-plan", "reuse-credit-plan", "reuse-pipeline-plan"):
         reuse_plan(args.out, args.group, study={"reuse-plan": "dedicated-post",
                    "reuse-row-plan": "dedicated-post-row-cq", "reuse-progress-plan": "dedicated-post-progress",
-                   "reuse-credit-plan": "dedicated-post-credit"}[args.action])
+                   "reuse-credit-plan": "dedicated-post-credit", "reuse-pipeline-plan": "dedicated-post-pipeline"}[args.action])
     elif args.action == "check":
         r = candidate(args.out, args.group, args.block, args.post)
         print(f"G{args.group} BS32 P{args.post} block={args.block} CHECK TopK_score/KV/ordered_Index/"

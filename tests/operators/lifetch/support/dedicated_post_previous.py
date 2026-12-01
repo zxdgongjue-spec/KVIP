@@ -16,14 +16,17 @@ NATURAL_MODE = "dedicated-post-natural"
 ROW_MODE = "dedicated-post-row-cq"
 PROGRESS_MODE = "dedicated-post-progress"
 CREDIT_MODE = "dedicated-post-credit"
+PIPELINE_MODE = "dedicated-post-pipeline"
 PREDECESSOR = {NATURAL_MODE: ("dedicated-post", PREVIOUS),
                ROW_MODE: (NATURAL_MODE, NATURAL),
-               PROGRESS_MODE: (ROW_MODE, ROW_CQ), CREDIT_MODE: (ROW_MODE, ROW_CQ)}
+               PROGRESS_MODE: (ROW_MODE, ROW_CQ), CREDIT_MODE: (ROW_MODE, ROW_CQ),
+               PIPELINE_MODE: (ROW_MODE, ROW_CQ)}
 STAGES = ("graph", "LI", "tail")
 
 
 def matches_roles(record, study):
-    return (record.get("row_owned_prefetch", False) is (study in (ROW_MODE, PROGRESS_MODE, CREDIT_MODE)) and
+    return (record.get("row_owned_prefetch", False) is (study in (ROW_MODE, PROGRESS_MODE, CREDIT_MODE, PIPELINE_MODE)) and
+            record.get("private_pipeline", False) is (study == PIPELINE_MODE) and
             record.get("private_progress", False) is (study == PROGRESS_MODE) and
             record.get("private_token_cap", 0) == (128 if study == CREDIT_MODE else 0))
 
@@ -121,7 +124,7 @@ def report_fixed_delta(out, group, post, rows, *, study=NATURAL_MODE):
         result[block] = dict(previous_cell=str(source), previous_revision=revision, same_guarded_li_elf=same_li,
                              previous_us=before, candidate_us=current,
                              saved_us={k: before[k] - v for k, v in current.items()})
-        if study in (PROGRESS_MODE, CREDIT_MODE):
+        if study in (PROGRESS_MODE, CREDIT_MODE, PIPELINE_MODE):
             keys = ("graph", "inter_kernel_gap", "between_calls", "event_edges")
             result[block]["profiled_saved_us"] = {
                 k: previous_perf["mean_us"][k] - measured["mean_us"][k] for k in keys
@@ -132,7 +135,7 @@ def report_fixed_delta(out, group, post, rows, *, study=NATURAL_MODE):
               + display(delta.values(), signed=True)
               + f" matched_blocks={list(result)} same_ordered_work={10*len(result)}/{10*len(result)}"
               + f" guarded_LI_ELF_matches={sum(r['same_guarded_li_elf'] for r in result.values())}/{len(result)}")
-        if study in (PROGRESS_MODE, CREDIT_MODE):
+        if study in (PROGRESS_MODE, CREDIT_MODE, PIPELINE_MODE):
             for b, r in result.items():
                 profiled = r["profiled_saved_us"]
                 fields = ("graph", "inter_kernel_gap", "between_calls", "event_edges")
@@ -167,7 +170,10 @@ def report_previous_natural(out, group, post, rows, study):
                              work_matches=matches, cq_diagnostic_saved_us=cq,
                              previous_clock_to_timed_ordered_calls=old["clock_exact"],
                              new_clock_to_timed_ordered_calls=now["clock_exact"])
-        if study in (PROGRESS_MODE, CREDIT_MODE) and old["clock_counts"] == now["clock_counts"] == 10:
+        if study == PIPELINE_MODE:
+            from dedicated_pipeline_report import clock_bandwidth
+            result[block]["previous_diagnostic_bandwidth"] = clock_bandwidth(old)
+        if study in (PROGRESS_MODE, CREDIT_MODE, PIPELINE_MODE) and old["clock_counts"] == now["clock_counts"] == 10:
             # Times are observed within each separate clock replay, including both
             # completions of the same call. No private CQ exists on a zero-GET call.
             for which, sample in (("previous", old), ("new", now)):

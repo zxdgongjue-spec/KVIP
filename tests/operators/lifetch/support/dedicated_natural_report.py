@@ -8,8 +8,9 @@ from statistics import mean
 from dedicated_post_report import (BLOCKS, CLOCKS, CORES, DIGEST, REFERENCE_FILE, compare_work,
                                    cuts, display, events, field, load, original, reference,
                                    require, sha)
-from dedicated_post_previous import NATURAL_MODE, ROW_MODE, PROGRESS_MODE, CREDIT_MODE, matches_roles
+from dedicated_post_previous import NATURAL_MODE, ROW_MODE, PROGRESS_MODE, CREDIT_MODE, PIPELINE_MODE, matches_roles
 from dedicated_credit_report import read_private_credit, credit_report
+from dedicated_pipeline_report import pipeline_receipts, pipeline_report, bandwidth_report, read_isolated, isolated_report
 from large_matrix_tail_report import read_work
 from large_q4_combined_report import checked_block, portable_summary
 from reporting import atomic_json
@@ -92,9 +93,13 @@ def candidate(out, group, block, post, *, study=NATURAL_MODE):
             cq = {k: sum(row[k] or 0 for row in samples) / 10 for k in CLOCKS}
     event = events(data)
     require(event is not None, f"Missing ten-call event-only timing at {cell}")
+    pipeline = pipeline_receipts(data, cell) if study == PIPELINE_MODE else None
+    pure = read_isolated(data, block == 1 and any(v["nonempty_Q"] for v in pipeline["fixed"])) if pipeline else None
     return dict(times=times, graph=event, cq=cq, clock_counts=clock_count, clock_exact=clock_exact,
                 workload=(work, traffic, cuts(traffic)), version=version, identity=identity,
                 digest=digest, fixed_work=fixed_work, prefetch_clocks=data.get("row_prefetch_diagnostics"),
+                diagnostic_calls=data["dedicated_first_last"],
+                isolated=pure, pipeline_calls=pipeline,
                 private_credit=read_private_credit(data, traffic, cell) if study == CREDIT_MODE else None,
                 pair_routes=read_pair_routes(data, group, cell) if study == PROGRESS_MODE else None)
 
@@ -273,7 +278,7 @@ def report(out, group, *, study=NATURAL_MODE):
                              cq_diagnostic_count_matches={b:r["clock_counts"] for b,r in rows.items()},
                              cq_diagnostic_ordered_matches={b:r["clock_exact"] for b,r in rows.items()})
         results[post]["vs_previous_fixed"] = report_fixed_delta(out, group, post, rows, study=study)
-        if study in (PROGRESS_MODE, CREDIT_MODE):
+        if study in (PROGRESS_MODE, CREDIT_MODE, PIPELINE_MODE):
             from dedicated_serial_target import report_targets
             results[post]["same_card_targets"] = report_targets(out, group, serial, rows, published)
         if study == CREDIT_MODE:
@@ -284,9 +289,13 @@ def report(out, group, *, study=NATURAL_MODE):
             for graph, r in routes.items():
                 print(f"{tag} P{post} {graph} row1_first/row2_first/both_zero_GET="
                       f"{r['first_row_first']}/{r['second_row_first']}/{r['both_zero_get']} teams=320")
-        if study in (ROW_MODE, PROGRESS_MODE, CREDIT_MODE):
+        if study in (ROW_MODE, PROGRESS_MODE, CREDIT_MODE, PIPELINE_MODE):
             results[post]["vs_previous_natural"] = report_previous_natural(out, group, post, rows, study)
             results[post]["row_prefetch_clock_graph"] = row_clock_report(tag, rows)
+        if study == PIPELINE_MODE:
+            results[post]["isolated_private_get"] = isolated_report(tag, rows[1]["isolated"])
+            results[post]["private_pipeline_calls"] = pipeline_report(tag, rows)
+            results[post]["private_get_bandwidth"] = bandwidth_report(tag, rows, results[post]["vs_previous_natural"])
     path = out / f"g{group}-bs32-{study}.json"
     atomic_json(path, dict(site=field(out,"site"), physical_npu=int(field(out,"physical_npu")), group=group,
                            batch=32, units="us", original_paths={b:str(c) for b,c in paths.items() if c},
