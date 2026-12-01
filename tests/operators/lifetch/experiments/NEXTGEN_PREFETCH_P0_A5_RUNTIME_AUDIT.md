@@ -355,3 +355,27 @@ The A5 runner's post-test marker checks were strengthened in:
 The runner now requires every one of the ten named Candidate scenarios to emit its PASS marker at both History endpoints (20 required markers), rather than checking only a sample of scenarios. It also rejects any remaining `PREFETCH_CANDIDATE_KERNEL_DEBUG` output after diagnostic cleanup.
 
 This changes only the test acceptance gate; it does not change the device algorithm or ABI. The cleaned source and hardened runner still require a fresh A5 execution.
+
+
+## 14. Clean-source rerun stopped during environment setup — 2026-12-01 16:16
+
+The first rerun of the post-diagnostic-cleanup source was invoked at 16:16:55 with commit `da5438ed213940bf77018f8e03c111f5b555c480` and physical NPU 6.
+
+Observed evidence:
+
+- Git checkout and clean-worktree checks passed.
+- All three preflight paths passed: CANN `set_env.sh`, AscendC CMake module, and KVAF device header.
+- The runner created its output directory and wrote only the four initial metadata files (`test_commit.txt`, `test_branch.txt`, `physical_npu.txt`, `build_jobs.txt`).
+- No `build.runner.log`, CMake log, runtime log, or `npu-smi.before.txt` was created.
+- No Prefetch runner/build/runtime process remained.
+- `npu-smi` showed no process on physical NPU 6; physical NPU 1 was occupied by vLLM. NPU 5 showed a health Warning, unrelated to the selected device 6.
+
+This narrows the exit boundary to the CANN environment sourcing block: it runs after the four metadata writes and before the runner's first `OUTPUT_DIR`/build messages. The exact underlying `set_env.sh` return code was not captured in this attempt, so do not claim a confirmed CANN package defect.
+
+Runner fix committed:
+
+- `80f59ed86c67c41aab92fd22e5a920f1f437d1a8`
+
+The runner now emits an explicit `CANN_ENV_SETUP_PASS` or `CANN_ENV_SETUP_FAILED rc=<n>` marker and captures a non-zero return from the sourced CANN environment script instead of silently exiting under the caller's `errexit` setting.
+
+**Next action:** fetch the updated branch head and rerun once on physical NPU 6 with a new, non-existing output directory. If CANN setup fails, preserve its return code and trace before any build or NPU runtime retry. The Candidate source cleanup itself remains unverified on A5 until the full 20-case matrix passes.
