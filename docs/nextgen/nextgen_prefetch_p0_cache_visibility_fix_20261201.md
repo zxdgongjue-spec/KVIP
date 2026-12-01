@@ -346,3 +346,22 @@ This invocation is a build gate only. It does not replace the subsequent A5 Cand
 | Real StageStatus Epoch N→N+1 / Graph Replay | NOT RUN |
 
 No new Host, CCE, or A5 Runtime PASS is inferred from source submission alone.
+
+
+### 10.6 P0-A source checkpoint
+
+The following blobs were re-fetched from the audit branch after the runner changes:
+
+| File | Git Blob SHA |
+|---|---|
+| `.github/workflows/nextgen-prefetch-p0-host.yml` | `6151f90160cd072bba39f00a74490588e9215864` |
+| `run_nextgen_prefetch_p0_host_tests.sh` | `9e6801fd8e4b6d36196bb080575e5469a183a378` |
+| `run_nextgen_prefetch_p0_device_build.sh` | `2f3f02ebefda899f67cb41190dc2e4bd95c60e63` |
+| `run_nextgen_prefetch_p0_a5_runtime.sh` | `695bced79e50a5b1cc84e7a6158dc9bdb016adf7` |
+| `nextgen_cache_visibility_contract_test.py` | `2be645b5254441ff0c6454e3847796c5e87d6b78` |
+
+The source checkpoint immediately before this report update was:
+
+`5a8a09b8d0956cf7443a9e15abffd14286d55b9c`
+
+These are Git Blob SHAs for file identity, not SHA256 checksums of the built binaries. The A5 runner produces a separate runtime `evidence-sha256.txt` for actual build artifacts and logs.
