@@ -18,6 +18,7 @@ constexpr uint32_t kPrefetchMaxCandidates = 2048;
 constexpr uint32_t kPrefetchWqeBankSize = 256;
 constexpr uint32_t kPrefetchQueryErrorStrideWords = 32;
 constexpr uint32_t kPrefetchQueryFinalizeEpochWord = 2;
+constexpr uint32_t kPrefetchFlagValidateGlobalStatus = 1U << 0;
 
 
 enum PrefetchPhase : uint32_t {
