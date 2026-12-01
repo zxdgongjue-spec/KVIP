@@ -27,7 +27,8 @@ __aicore__ inline void RunLiFinalize(GM_ADDR bindings, GM_ADDR prefetch_args_add
 #define P(i) reinterpret_cast<GM_ADDR>(a[i])
     if (!P(9) || !P(12) || !P(14) || !P(15)) return;
     auto stream_args=reinterpret_cast<__gm__ pipeline_ab::Args*>(a[15]);
-    if (prefetch && (!stream_args || !stream_args->queryErrors)) return;
+    if (prefetch && (!stream_args || !stream_args->queryErrors ||
+        (stream_args->queryErrors & (nextgen::kPrefetchAlignment - 1U)) != 0U)) return;
     auto shape=rotating::LoadRuntimeShape(
         reinterpret_cast<__gm__ rotating::Context*>(a[14]));
     const uint32_t query=GetBlockIdx();
