@@ -438,7 +438,11 @@ __aicore__ inline void RunPrefetchCandidateKernel(
     for (uint32_t query = 0; query < kPrefetchQueries; ++query) {
         // Continue scanning all four rows after the output budget is full:
         // later rows must still be checked for invalid non-padding token IDs.
-        const uint32_t output_base = state->candidate_count;
+        // SIMT VF publishes this field with asc_stcg (L2/GM path, bypassing
+        // DCache). A normal AICore scalar load may hit a stale DCache line.
+        // Read the cross-execution-space counter directly from GM.
+        const uint32_t output_base =
+            ReadGmByPassDCache<uint32_t>(&state->candidate_count);
         Simt::VF_CALL<CompactPrefetchQuery>(
             Simt::Dim3{kCandidateThreads, 1, 1},
             topk + uint64_t(query) * kPrefetchTopK,
@@ -447,15 +451,19 @@ __aicore__ inline void RunPrefetchCandidateKernel(
             query, output_base, budget);
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
-        if (state->error != 0U) break;
+        if (ReadGmByPassDCache<uint32_t>(&state->error) != 0U) break;
     }
 
     Simt::VF_CALL<FinishCandidateState>(
         Simt::Dim3{kCandidateThreads, 1, 1}, state);
     SetFlag<HardEvent::V_S>(EVENT_ID0);
     WaitFlag<HardEvent::V_S>(EVENT_ID0);
-    const uint32_t final_phase = state->phase;
-    const uint32_t final_count = state->candidate_count;
+    // These fields were last published by the SIMT VF task. Do not consume
+    // them through the AICore scalar DCache after the V_S completion event.
+    const uint32_t final_phase =
+        ReadGmByPassDCache<uint32_t>(&state->phase);
+    const uint32_t final_count =
+        ReadGmByPassDCache<uint32_t>(&state->candidate_count);
     if (final_phase == kPrefetchPhaseFiltered && final_count != 0U) {
         const uint64_t output_bytes =
             (uint64_t(final_count) * sizeof(uint32_t) +
