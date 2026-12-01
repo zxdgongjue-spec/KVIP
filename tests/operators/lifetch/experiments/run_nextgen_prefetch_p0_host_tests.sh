@@ -36,12 +36,18 @@ grep -F "KERNEL_COMPACTION_MODEL_PASS cross_query_dedup" "$OUT/candidate.stdout.
 grep -F "KERNEL_COMPACTION_MODEL_PASS q0_empty_later_queries" "$OUT/candidate.stdout.log"
 grep -F "KERNEL_COMPACTION_MODEL_PASS q0_budget_priority" "$OUT/candidate.stdout.log"
 
+python3 "$SCRIPT_DIR/nextgen_cache_visibility_contract_test.py" "$ROOT" \
+    | tee "$OUT/cache_visibility_contract.stdout.log"
+grep -Fx "NEXTGEN_CACHE_VISIBILITY_CONTRACT_PASS" "$OUT/cache_visibility_contract.stdout.log"
+
 sha256sum \
     "$INCLUDE/nextgen_prefetch_abi.h" \
     "$INCLUDE/api.h" \
     "$INCLUDE/context.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/pipeline_types.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h" \
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp" \
+    "$ROOT/python/kvip/operators/lifetch/workspace.py" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_finalize.cpp" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/indexer/indexer_vector.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/staged_topk_classify.h" \
@@ -51,11 +57,13 @@ sha256sum \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/CMakeLists.txt" \
     "$LAYOUT_SOURCE" \
     "$CANDIDATE_SOURCE" \
+    "$SCRIPT_DIR/nextgen_cache_visibility_contract_test.py" \
     "$SCRIPT_DIR/run_nextgen_prefetch_p0_host_tests.sh" \
     "$LAYOUT_BIN" \
     "$CANDIDATE_BIN" \
     "$OUT/layout.stdout.log" \
     "$OUT/candidate.stdout.log" \
+    "$OUT/cache_visibility_contract.stdout.log" \
     > "$OUT/evidence-sha256.txt"
 
 sha256sum -c "$OUT/evidence-sha256.txt"
