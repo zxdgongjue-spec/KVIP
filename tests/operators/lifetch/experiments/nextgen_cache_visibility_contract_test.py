@@ -39,7 +39,7 @@ require(producer_end > producer_start, "Producer() error-path boundary not found
 producer_body = streaming[producer_start:producer_end]
 
 error_match = re.search(
-    r"if\\s*\\(inputError\\)\\s*\\{(?P<body>.*?)return;\\s*\\}",
+    r"if\s*\(inputError\)\s*\{(?P<body>.*?)return;\s*\}",
     producer_body,
     flags=re.DOTALL,
 )
