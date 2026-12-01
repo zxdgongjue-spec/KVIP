@@ -177,6 +177,9 @@ __aicore__ inline bool ValidateCandidateArgs(
     if (!args || !ctx || !header || !stream_args || !expected_finalize_bindings ||
         !args->finalize_bindings ||
         (args->workspace & (kPrefetchAlignment - 1U)) != 0U ||
+        (args->global_topk_ids & (kPrefetchAlignment - 1U)) != 0U ||
+        (args->streaming_workspace & (kPrefetchAlignment - 1U)) != 0U ||
+        (args->finalize_bindings & (alignof(uint64_t) - 1U)) != 0U ||
         args->finalize_bindings != reinterpret_cast<uint64_t>(expected_finalize_bindings)) {
         return false;
     }
@@ -202,6 +205,8 @@ __aicore__ inline bool ValidateCandidateArgs(
         args->prefetch_limit > args->candidate_capacity ||
         args->wqe_bank_size != kPrefetchWqeBankSize ||
         args->expected_global_epoch == 0U ||
+        (args->flags & kPrefetchFlagValidateGlobalStatus) == 0U ||
+        (args->flags & ~kPrefetchFlagValidateGlobalStatus) != 0U ||
         args->workspace_bytes < sizeof(PrefetchWorkspaceHeader) ||
         !args->global_stage_status ||
         (args->global_stage_status & 63U) != 0U ||
@@ -217,6 +222,9 @@ __aicore__ inline bool ValidateCandidateArgs(
         stream_args->history != args->history ||
         stream_args->resident != args->resident ||
         !stream_args->queryErrors ||
+        (stream_args->queryErrors & (kPrefetchAlignment - 1U)) != 0U ||
+        (reinterpret_cast<uint64_t>(ctx->locations) &
+            (kPrefetchAlignment - 1U)) != 0U ||
         !ctx->locations || !args->global_topk_ids) {
         return false;
     }
@@ -253,6 +261,7 @@ __aicore__ inline bool ValidateCandidateArgs(
         bitmap_end <= candidate_begin &&
         candidate_end <= header->total_bytes &&
         header->total_bytes >= sizeof(PrefetchWorkspaceHeader) &&
+        (header->total_bytes % kPrefetchAlignment) == 0U &&
         header->total_bytes <= args->workspace_bytes;
 }
 
