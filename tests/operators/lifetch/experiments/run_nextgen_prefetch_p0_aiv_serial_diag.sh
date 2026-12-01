@@ -68,12 +68,16 @@ if [[ -f "$LOG" ]]; then
     COMPILE_COUNT="$(grep -cE \
         'Building CXX object CMakeFiles/aiv_obj.dir.*nextgen_finalize.cpp.o' \
         "$LOG" || true)"
-    MERGE_COUNT="$(grep -cE \
-        'ld\.lld.*nextgen_finalize.cpp.o' \
+    AIV_MERGE_COUNT="$(grep -cE \
+        'ld\.lld.*CMakeFiles/aiv_obj\.dir/.*nextgen_finalize\.cpp\.o.*-o' \
+        "$LOG" || true)"
+    AIC_MERGE_COUNT="$(grep -cE \
+        'ld\.lld.*CMakeFiles/aic_obj\.dir/.*nextgen_finalize\.cpp\.o.*-o' \
         "$LOG" || true)"
 
     echo "FINALIZE_AIV_COMPILE_LINE_COUNT=$COMPILE_COUNT"
-    echo "FINALIZE_AIV_LLD_LINE_COUNT=$MERGE_COUNT"
+    echo "FINALIZE_AIV_LLD_MERGE_LINE_COUNT=$AIV_MERGE_COUNT"
+    echo "FINALIZE_AIC_LLD_MERGE_LINE_COUNT=$AIC_MERGE_COUNT"
 
     grep -nE \
         'Building CXX object CMakeFiles/aiv_obj.dir.*nextgen_finalize.cpp.o|ld\.lld.*nextgen_finalize.cpp.o|extract_host_stub.py.*nextgen_finalize.cpp.o|unknown file type' \
