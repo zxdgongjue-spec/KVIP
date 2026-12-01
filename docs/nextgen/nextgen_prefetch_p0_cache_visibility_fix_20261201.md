@@ -427,3 +427,79 @@ Only after this marker and `CANN_ENV_SETUP_PASS` can we claim the runner has pas
 | Host ABI / Oracle / Cache Visibility tests | NOT RUN on new HEAD |
 | CANN 9.2.1 CCE build | NOT RUN |
 | A5 Candidate runtime / Epoch / Graph Replay | NOT RUN |
+
+
+## 12. A5 Build-Only execution result — 2026-12-01
+
+### 12.1 Run identity and observed markers
+
+User-provided output directory:
+
+`/tmp/nextgen-prefetch-p0-a5-buildonly-fix1-20261201-192642`
+
+The run produced both terminal markers:
+
+- `NEXTGEN_PREFETCH_P0_DEVICE_BUILD_PASS`
+- `NEXTGEN_PREFETCH_P0_A5_BUILD_ONLY_PASS`
+
+The output then printed the output directory and a trailing shell diagnostic:
+
+`bash: USER: unbound variable`
+
+The A5 runner source at this branch explicitly sets a child-process fallback:
+
+`export USER="${USER:-$(id -un)}"`
+
+and, in Build-Only mode, prints `NEXTGEN_PREFETCH_P0_A5_BUILD_ONLY_PASS`, prints `OUTPUT_DIR`, then executes `exit 0`. Therefore the trailing `USER` error occurs after the runner's Build-Only success path, in the invoking/wrapper shell or a subsequent command; it is not evidence of a CANN/CCE compile failure. The exact caller line cannot be identified from the uploaded output because the caller command itself was not included. In a wrapper using `set -u`, use `${USER:-$(id -un)}` or initialize/export `USER` in that parent shell before referencing it.
+
+### 12.2 What the Build-Only PASS proves
+
+The device-build script runs the Host ABI/Oracle/Cache Visibility test runner first, under `set -Eeuo pipefail`, then configures and builds the single root target `v9_bridge`. It only prints `NEXTGEN_PREFETCH_P0_DEVICE_BUILD_PASS` after:
+- Host runner success, including its explicit Workspace Layout, Candidate Oracle, Epoch Gate, kernel compaction model and Cache Visibility Contract marker checks;
+- CMake configure and `v9_bridge` build success;
+- Candidate and Finalize artifact inventory checks;
+- artifact SHA256 generation and `sha256sum -c` success;
+- source/log evidence manifest generation and verification.
+
+The outer A5 Build-Only runner additionally checks that `libv9_bridge.so` exists and that the exported symbol `kvip_nextgen_prefetch_candidates_only` is present before it prints `NEXTGEN_PREFETCH_P0_A5_BUILD_ONLY_PASS`.
+
+The uploaded output shows the artifact and source/log evidence checks returning `OK`, including Candidate and Finalize AIC/AIV/Host/Precompile/Preprocess build records, the two static libraries, and `libv9_bridge.so`.
+
+### 12.3 Correct interpretation of the trailing USER diagnostic
+
+| Layer | Result |
+|---|---|
+| SoC preflight / CANN environment setup | Passed sufficiently to enter the build path |
+| Host ABI / Oracle / Cache Visibility runner | Passed by control-flow implication: device-build runner proceeded past the Host runner and emitted its final PASS |
+| CMake single-root `v9_bridge` build | Passed |
+| Candidate exported-symbol check | Passed by control-flow implication: outer runner emitted Build-Only PASS |
+| Build-Only evidence SHA256 verification | Passed; uploaded output lists the checks as `OK` |
+| A5 Build-Only runner exit | Script explicitly executes `exit 0` after the success marker |
+| Trailing `USER: unbound variable` | Caller/wrapper shell issue after the runner's success path; exact caller line not present in the supplied excerpt |
+| NPU Candidate runtime | NOT RUN |
+
+The uploaded excerpt does not include the contents of `test_commit.txt`, the full Host log, or the full CMake logs; these should be inspected from the output directory if a detailed compiler/test audit is required. The checksum manifest confirms integrity of the listed files, not their semantic contents.
+
+### 12.4 Runtime validation boundary
+
+The next device test is specifically the isolated Candidate AIV runtime test. Its source-level contract states that it uses epoch-valid synthetic Global TopK status and Finalize query-error records. It validates Candidate AIV execution, workspace state, stable compaction, error isolation and repeated invocation. It does **not** execute Score/Local/Global, `FinalizeExternalTopK`, KVAF WQE submission, Resolver or CQ.
+
+The full A5 runtime runner checks two history sizes (32K and 512K) across ten Candidate scenarios each, plus the two device-input preflight markers, and requires the terminal marker `NEXTGEN_PREFETCH_P0_CANDIDATE_A5_RUNTIME_PASS`. The top-level success marker is `NEXTGEN_PREFETCH_P0_A5_RUNTIME_AUDIT_PASS`.
+
+### 12.5 Updated acceptance state
+
+| Gate | State |
+|---|---|
+| SOC_VERSION lowercase normalization | PASS — Build-Only run reached CANN/build |
+| CANN environment setup | PASS — build proceeded |
+| Host ABI / Oracle / Cache Visibility | PASS — required by device-build runner before its PASS |
+| CANN 9.2.1 CCE build, single `v9_bridge` root | PASS — device-build terminal marker |
+| Candidate/Finalize artifacts and shared library | PASS — inventory and checksum checks |
+| Candidate exported symbol | PASS — required before outer Build-Only PASS |
+| Build-Only evidence SHA256 | PASS — uploaded output shows `OK` |
+| Trailing caller `USER` expansion | FOLLOW-UP — wrapper hygiene only; runner Build-Only success marker already emitted |
+| Candidate A5 device runtime | NOT RUN |
+| Real Score/Local/Global StageStatus Epoch N→N+1 / Graph Replay | NOT RUN |
+| KVAF WQE/SQ/CQ transport integration | NOT RUN |
+
+No Candidate runtime correctness, real pipeline Epoch publication, Graph Replay correctness, KVAF transport correctness, or end-to-end Prefetch performance claim is inferred from this Build-Only result.
