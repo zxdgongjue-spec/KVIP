@@ -488,6 +488,45 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
         dev_status.copy_(host_status, non_blocking=True)
         dev_query_errors.copy_(host_query_errors, non_blocking=True)
 
+        # First isolate H2D/ABI fixture correctness before blaming Candidate.
+        # Read back the exact device inputs and pointer-bearing structs once.
+        if name == "cross_query_dedup":
+            stream.synchronize()
+            topk_probe = dev_topk[0, 0, :4].cpu().tolist()
+            locations_probe = dev_locations[0, 0, :4].cpu().tolist()
+            assert topk_probe == [7, 8, 9, -1], (
+                "device TopK fixture mismatch", topk_probe
+            )
+            assert locations_probe == [-1, -1, -1, -1], (
+                "device Locations fixture mismatch", locations_probe
+            )
+            context_image = dev_context.cpu().numpy().tobytes()
+            context_probe = RotatingContext.from_buffer_copy(context_image)
+            assert context_probe.locations == dev_locations.data_ptr(), (
+                "device Context.locations mismatch",
+                hex(context_probe.locations), hex(dev_locations.data_ptr())
+            )
+            assert context_probe.shape.history == history
+            assert context_probe.shape.tokenBytes == 656
+            bindings_probe = dev_bindings.cpu().numpy().tolist()
+            assert bindings_probe[9] == dev_topk.data_ptr()
+            assert bindings_probe[14] == dev_context.data_ptr()
+            assert bindings_probe[15] == dev_stream_args.data_ptr()
+            stream_args_image = dev_stream_args.cpu().numpy().tobytes()
+            stream_args_probe = StreamingArgs.from_buffer_copy(stream_args_image)
+            assert stream_args_probe.queryErrors == dev_query_errors.data_ptr()
+            print(
+                "PREFETCH_DEVICE_INPUT_PREFLIGHT_PASS",
+                json.dumps({
+                    "history": history,
+                    "topk0": topk_probe,
+                    "locations0": locations_probe,
+                    "context_locations": hex(context_probe.locations),
+                    "query_errors": hex(stream_args_probe.queryErrors),
+                }),
+                flush=True,
+            )
+
         prefetch = NextgenPrefetchArgs()
         prefetch.context = dev_context.data_ptr()
         prefetch.global_topk_ids = dev_topk.data_ptr()
