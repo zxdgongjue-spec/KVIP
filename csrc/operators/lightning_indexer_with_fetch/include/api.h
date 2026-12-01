@@ -31,8 +31,10 @@ uint32_t kvip_nextgen_prepare_shape(rotating::RuntimeShape* shape);
 // The host image must remain alive and unchanged until that stream consumes it.
 uint32_t kvip_nextgen_device_plan_bytes();
 uint32_t kvip_nextgen_stage_status_bytes();
-// P0-B caller-owned Prefetch ABI / Workspace preparation. All H2D helpers
-// enqueue on the supplied stream and perform no allocation or synchronization.
+// P0-B caller-owned Prefetch ABI / Workspace preparation. Host/device Args
+// require 64-B alignment; Workspace header/GM allocation require 128-B;
+// StageLaneStatus host/device buffers require 64-B. H2D helpers enqueue on the
+// supplied stream and perform no allocation or synchronization.
 uint32_t kvip_nextgen_prefetch_args_bytes();
 uint32_t kvip_nextgen_prefetch_workspace_header_bytes();
 int32_t kvip_nextgen_prefetch_workspace_layout(uint32_t batch,
