@@ -209,3 +209,25 @@ A diagnostic-only preflight was also added. Before the first Candidate launch at
 Next run must use the current branch HEAD, not the earlier pinned SHA. Do not mark Candidate runtime PASS until both history lengths and all ten cases pass.
 
 The runner now preserves the post-run `npu-smi` snapshot and a SHA256 manifest even when the Python runtime test fails. This prevents a failing Candidate case from discarding the evidence needed for diagnosis. The manifest includes the runner, runtime test, relevant ABI/kernel/Host sources, bridge library, build log, runtime log, exported symbols, and before/after device snapshots.
+
+## 9. Second A5 device execution — 2026-12-01 15:55
+
+The corrected cold-token fixture was rebuilt and rerun on physical NPU 6.
+
+- Device build: PASS; the build artifact and source/log SHA256 checks passed.
+- Python syntax: PASS.
+- Device input preflight for History=32768: PASS. The first device TopK row was `[16391, 16392, 16393, -1]`; the first Locations row was `[-1, -1, -1, -1]`; Context.locations, binding slots 9/14/15, and QueryErrors pointer checks passed.
+- Candidate runtime: FAIL, still at request 0 `candidate_count=0` versus expected 6.
+- Workspace validation status was accepted by the test and request state reached Filtered with no error; the failure is therefore downstream of descriptor/header validation and upstream epoch checks.
+
+This result falsifies the earlier hypothesis that the original zero count was explained solely by resident IDs being marked as cold. The second fixture is in the cold token range, and the same zero-count symptom remains. Do not change the production filter predicate or token classification based on the first failure.
+
+A temporary P0-B diagnostic was added to the isolated Candidate test branch, without changing the ABI layout: it uses the eight currently reserved 32-bit words in each request state to preserve, for each of the four query calls, (a) the `output_base` supplied by the AICore caller and the SIMT-computed prefix `total`, and (b) the first token/Location as observed by SIMT plus thread-0 selected mask/count. The Python verifier prints `PREFETCH_CANDIDATE_KERNEL_DEBUG` before failing the count assertion.
+
+Interpretation of the next diagnostic:
+- Valid/cold first token and nonzero thread-0 selected mask, but `scan_total=0`: inspect SIMT warp/prefix aggregation and synchronization.
+- Nonzero `scan_total` for Q0 but Q1/Q2/Q3 `output_base` repeatedly zero: inspect SIMT-to-AICore visibility of `state->candidate_count` between VF calls; avoid reading the value through an incoherent cache path.
+- First token/location flags show a different value than the preflight: inspect the Candidate-side L2/GM load path and pointer/stride consumption.
+- Correct totals and bases but final state count zero: inspect the state publication/overwrite path after the query loop.
+
+This is diagnostic instrumentation only. Remove it (and restore the reserved words to their intended transport-state ownership) after the failure mechanism is identified, before any production integration or performance measurement.
