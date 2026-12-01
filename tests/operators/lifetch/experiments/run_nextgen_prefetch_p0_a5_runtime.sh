@@ -32,6 +32,9 @@ test -z "$(git -C "$ROOT" status --porcelain)"
 test ! -e "$OUT"
 mkdir -p "$OUT"
 OUT="$(realpath "$OUT")"
+sha256sum "$CANN_ROOT/set_env.sh" \
+    "$KVAF_INCLUDE/kvaf_batch_get_device.h" \
+    > "$OUT/external-dependency-sha256.txt"
 
 COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
 BRANCH="$(git -C "$ROOT" branch --show-current)"
@@ -51,16 +54,35 @@ echo "===== 0. LOAD CANN ENVIRONMENT ====="
 # before any useful build log or failure marker is emitted. Use an if-condition
 # so errexit is suppressed for the source operation, then report its status.
 set +u
-if source "$CANN_ROOT/set_env.sh"; then
+if source "$CANN_ROOT/set_env.sh" > "$OUT/cann_env_source.log" 2>&1; then
     CANN_ENV_RC=0
 else
     CANN_ENV_RC=$?
 fi
+cat "$OUT/cann_env_source.log"
 set -Eeuo pipefail
 
 if [[ "$CANN_ENV_RC" != 0 ]]; then
-    printf 'CANN_ENV_SETUP_FAILED rc=%s\n' "$CANN_ENV_RC" \
-        | tee "$OUT/cann_env_setup.txt" >&2
+    printf 'CANN_ENV_SETUP_FAILED rc=%s\n' "$CANN_ENV_RC" | tee "$OUT/cann_env_setup.txt" >&2
+    FAILURE_EVIDENCE_FILES=(
+        "$SCRIPT_DIR/run_nextgen_prefetch_p0_a5_runtime.sh"
+        "$CANN_ROOT/set_env.sh"
+        "$KVAF_INCLUDE/kvaf_batch_get_device.h"
+        "$OUT/test_commit.txt"
+        "$OUT/test_branch.txt"
+        "$OUT/physical_npu.txt"
+        "$OUT/build_jobs.txt"
+        "$OUT/cann_root.txt"
+        "$OUT/kvaf_include.txt"
+        "$OUT/soc_version.txt"
+        "$OUT/cann_env_source.log"
+        "$OUT/cann_env_setup.txt"
+        "$OUT/external-dependency-sha256.txt"
+    )
+    sha256sum "${FAILURE_EVIDENCE_FILES[@]}" > "$OUT/environment-failure-sha256.txt"
+    sha256sum -c "$OUT/environment-failure-sha256.txt"
+    echo "NEXTGEN_PREFETCH_P0_CANN_ENV_SETUP_FAILED rc=$CANN_ENV_RC"
+    echo "OUTPUT_DIR=$OUT"
     exit "$CANN_ENV_RC"
 fi
 echo "CANN_ENV_SETUP_PASS"
@@ -76,9 +98,6 @@ export DEVICE_ID=0
 cmake --version > "$OUT/cmake_version.txt"
 "$CXX" --version > "$OUT/compiler_version.txt"
 "$PYTHON" --version > "$OUT/python_version.txt"
-sha256sum "$CANN_ROOT/set_env.sh" \
-    "$KVAF_INCLUDE/kvaf_batch_get_device.h" \
-    > "$OUT/external-dependency-sha256.txt"
 
 echo "OUTPUT_DIR=$OUT"
 echo "TEST_COMMIT=$COMMIT"
@@ -94,8 +113,55 @@ JOBS="$JOBS" OUT="$BUILD_OUT" \
 LIB="$BUILD_OUT/build/libv9_bridge.so"
 test -s "$LIB"
 nm -D --defined-only "$LIB" > "$OUT/exported-symbols.txt"
-grep -Eq '[[:space:]]kvip_nextgen_prefetch_candidates_onlyPYTHONPYCACHEPREFIX="$OUT/pycache" "$PYTHON" -m py_compile \
-    "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py"
+grep -Eq '[[:space:]]kvip_nextgen_prefetch_candidates_only$' \
+    "$OUT/exported-symbols.txt"
+
+if [[ "$PREFETCH_P0_BUILD_ONLY" == 1 ]]; then
+    echo "===== 2. BUILD-ONLY EVIDENCE ====="
+    BUILD_EVIDENCE_FILES=(
+        "$SCRIPT_DIR/run_nextgen_prefetch_p0_a5_runtime.sh"
+        "$SCRIPT_DIR/run_nextgen_prefetch_p0_device_build.sh"
+        "$SCRIPT_DIR/run_nextgen_prefetch_p0_host_tests.sh"
+        "$SCRIPT_DIR/nextgen_cache_visibility_contract_test.py"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/api.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/nextgen_prefetch_abi.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/context.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/pipeline_types.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/streaming.cpp"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_finalize.cpp"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/CMakeLists.txt"
+        "$ROOT/python/kvip/operators/lifetch/workspace.py"
+        "$LIB"
+        "$OUT/build.runner.log"
+        "$OUT/exported-symbols.txt"
+        "$OUT/cann_env_setup.txt"
+        "$OUT/cann_env_source.log"
+        "$OUT/cann_root.txt"
+        "$OUT/kvaf_include.txt"
+        "$OUT/soc_version.txt"
+        "$OUT/cmake_version.txt"
+        "$OUT/compiler_version.txt"
+        "$OUT/python_version.txt"
+        "$OUT/external-dependency-sha256.txt"
+        "$OUT/build/host-tests.runner.log"
+        "$OUT/build/host-tests/evidence-sha256.txt"
+        "$OUT/build/cmake-configure.log"
+        "$OUT/build/cmake-build.log"
+        "$OUT/build/artifacts.txt"
+        "$OUT/build/artifacts-sha256.txt"
+    )
+    sha256sum "${BUILD_EVIDENCE_FILES[@]}" > "$OUT/evidence-sha256.txt"
+    sha256sum -c "$OUT/evidence-sha256.txt"
+    echo "NEXTGEN_PREFETCH_P0_A5_BUILD_ONLY_PASS"
+    echo "OUTPUT_DIR=$OUT"
+    exit 0
+fi
+
+echo "===== 2. PYTHON SYNTAX CHECK ====="
+PYTHONPYCACHEPREFIX="$OUT/pycache" "$PYTHON" -m py_compile \
 
 : > "$OUT/npu-smi.before.txt"
 : > "$OUT/npu-smi.after.txt"
@@ -167,6 +233,8 @@ EVIDENCE_FILES=(
     "$OUT/build.runner.log"
     "$OUT/runtime.log"
     "$OUT/exported-symbols.txt"
+    "$OUT/cann_env_setup.txt"
+    "$OUT/cann_env_source.log"
     "$OUT/cann_root.txt"
     "$OUT/kvaf_include.txt"
     "$OUT/soc_version.txt"
