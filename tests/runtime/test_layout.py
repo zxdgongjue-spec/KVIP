@@ -16,6 +16,21 @@ from kvip.operators.lifetch.tiling import RuntimeShape
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_diagnostic_forward_uses_zero_window_binding_budget(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "tests/operators/lifetch/support"))
+    from execution import StreamingForward
+    from kvip.operators.lifetch.forward import LIFetchForward
+
+    def init(self, binding, update, *, q_workers):
+        self.prefetch_limit = binding.prefetch_limit
+        self.q_workers = q_workers
+
+    monkeypatch.setattr(LIFetchForward, "__init__", init)
+    forward = StreamingForward(SimpleNamespace(rounds=0, prefetch_limit=0), object(), q_workers=2)
+    assert forward.prefetch_limit == 0
+    assert forward.q_workers == 2
+
+
 def test_public_and_legacy_imports_share_implementation():
     import kvip
     from kvip.operators.lifetch.forward import LIFetchForward

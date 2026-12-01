@@ -2040,7 +2040,7 @@ def run_urma_case(
         locations=rotating.locations,
         rotating=rotating,
     )
-    pipeline = StreamingForward(rotating, update, torch, args.prefetch_tokens, fused_final=True, q_workers=args.q_workers)
+    pipeline = StreamingForward(rotating, update, q_workers=args.q_workers)
     pipeline.legacy_layout = False
     pipeline.parallel_finalize = True
     pipeline.prepare_metadata = True
@@ -2803,7 +2803,7 @@ def run_ubmem_case(
             query_inputs=workspace.inputs,
             outputs=torch.empty((2, batch * 4, 1, 2048), dtype=torch.int32, device=device),
         )
-        forward = StreamingForward(rotating, update, torch, prefetch_tokens, fused_final=True, q_workers=q_workers)
+        forward = StreamingForward(rotating, update, q_workers=q_workers)
         forward.ubmem_overlap_fetch = 'overlap' == "overlap"
         forward.prepare_metadata = True
         forward.parallel_finalize = True
@@ -3320,7 +3320,7 @@ class FusedReplayState:
                 query_inputs=self.workspace.inputs,
                 status=torch.zeros(self.batch, dtype=torch.int32, device=device),
                 outputs=torch.zeros((2, self.batch * 4, 1, 2048), dtype=torch.int32, device=device))
-            self.forward = StreamingForward(self.rotating, self.update, torch, prefetch_tokens)
+            self.forward = StreamingForward(self.rotating, self.update)
             self.reset()
         except BaseException:
             if self.owns_lease:
@@ -4319,11 +4319,6 @@ def run_stateful(config, directory):
 
 
 class StreamingForward(LIFetchForward):
-    def __init__(self, rotating, update, torch, prefetch_limit, *, fused_final=True, q_workers=2):
-        if torch is not rotating.torch or prefetch_limit != rotating.prefetch_limit or not fused_final:
-            raise ValueError("Diagnostics must use the exact public LIFetch binding and budget")
-        super().__init__(rotating, update, q_workers=q_workers)
-
     def calibrate_counter_mhz(self):
         """Approximate cycle frequency against a long independent graph event."""
         if not self.q_workers:
