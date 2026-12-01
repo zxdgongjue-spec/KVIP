@@ -155,6 +155,27 @@ def test_actual_operator_cmake_resolves_relocated_sources(tmp_path):
                 assert any((folder / include).is_file() for folder in [cpp.parent, *includes]), (cpp, include)
 
 
+def test_ubmem_does_not_export_urma_window_q_entries(tmp_path):
+    import shutil
+    import subprocess
+
+    import pytest
+
+    compiler = shutil.which("c++")
+    if not compiler:
+        pytest.skip("C++ preprocessor required for the LI entry-point check")
+    (tmp_path / "kernel_operator.h").touch()
+    indexer = ROOT / "csrc/operators/lightning_indexer_with_fetch/op_kernel/indexer.cpp"
+    commands = [compiler, "-E", "-P", f"-I{tmp_path}", "-DKVIP_STREAMING_LI=1", str(indexer)]
+    urma = subprocess.check_output([*commands, "-DV9_UBMEM=0"], text=True)
+    ubmem = subprocess.check_output([*commands, "-DV9_UBMEM=1"], text=True)
+    for name in ("v9_li_window_q1_threshold", "v9_li_window_q1_cold", "v9_li_window_q2_cold"):
+        assert name in urma and name not in ubmem
+    for suffix in ("", "_1", "_2", "_3"):
+        name = f"v9_li_kernel{suffix}("
+        assert name in urma and name in ubmem
+
+
 def test_ubmem_previous_import_paths_resolve_to_merged_modules():
     from kvip.adapters.ubmem import UbmemLease as old_lease
     from kvip.adapters.kvaf import UbmemLease
@@ -186,7 +207,7 @@ def test_terminal_queues_are_disjoint_and_rebind_output():
             entity_bytes=struct.pack("<48I", *words),
         )
 
-    for batch in (1, 2, 4, 8, 16):
+    for batch in (1, 2, 4, 8, 16, 20, 24, 28, 32):
         bindings = bind_queues(batch, [view(i) for i in range(batch * 5)], 656)
         used = {b.view for b in bindings}
         prefetch = set(range(0, 2 * batch, 2))
@@ -520,6 +541,25 @@ def test_diagnostic_legacy_tables_and_source_rounds_remain_separate():
     assert all("| -" in r for r in rows)  # One sample per source round; no fabricated quantiles.
 
 
+def test_lifetch_sequence_capacity_is_independent_of_resident_slots():
+    import pytest
+    from kvip.operators.lifetch.binding import LIFetchBinding
+    from kvip.operators.lifetch.geometry import trigger_tokens
+    from kvip.operators.lifetch_ubmem.build import UbmemGeometry
+
+    for history in (211200, 524288, 524544):
+        shape = UbmemGeometry(16, history, 131072, 32, 656, 32, 4, "Ascend950DT_9582")
+        assert trigger_tokens(shape.batch, history, shape.resident, intermediate_fetches=4)[-1] == history
+    with pytest.raises(ValueError, match="query_ends"):
+        LIFetchBinding(None, None, [], None, batch=16, history=524544, resident=16384)
+    for history, resident in ((524287, 16384), (524289, 16384), (524800, 16384), (524288, 131328)):
+        # Bad dimensions must fail before any library or NPU allocation is needed.
+        with pytest.raises(ValueError):
+            LIFetchBinding(None, None, [], None, batch=16, history=history, resident=resident)
+        with pytest.raises(ValueError):
+            UbmemGeometry(16, history, resident, 32, 656, 32, 4, "Ascend950DT_9582")
+
+
 def test_large_index_snapshot_workspace_is_sized_and_bound_per_request(monkeypatch):
     from types import SimpleNamespace
 
@@ -538,8 +578,8 @@ def test_large_index_snapshot_workspace_is_sized_and_bound_per_request(monkeypat
         kvip_lifetch_streaming_forward=lambda *args: 0,
     )
     # Short histories previously reserved too little space for a full snapshot;
-    # 128K must reuse the already larger allocation without growing it.
-    for history, resident in ((8192, 4096), (131328, 16384)):
+    # Long histories must reuse the already larger allocation without growing it.
+    for history, resident in ((8192, 4096), (131328, 16384), (524544, 16384)):
         device = torch.device("cpu")
         dummy = torch.zeros(1, dtype=torch.int64)
         rotating = SimpleNamespace(

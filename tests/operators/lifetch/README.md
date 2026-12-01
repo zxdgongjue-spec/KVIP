@@ -61,9 +61,33 @@ python tests/operators/lifetch/test_lifetch.py bench \
 默认合成器为内置标量参数的 `compact_builtin_v1`，无需 trace 或外部参数文件。
 目标 miss 调整 hot residency；实际逐 Q miss 写入报告。check 仍使用可精确控制分支的固定 fixture。
 
-一个 worker 共用最大 BS 的 DDR、runtime 和 HBM 参考 KV；DDR Put 一次，后续 case 不重复 Put。
+仅含 BS1–16 的合成运行共用最大 BS 的 DDR、runtime 和 HBM 参考 KV，DDR Put 一次。
+包含 BS20／24／28／32 的运行按 case 独立准备 KVAF 资源，宽批要求 URMA、32 AIC 和 32 Index heads。
 构建使用运行时 shape 缓存，不按 BS/miss 编译。每组独立恢复 Index/hot/LRU，恢复及校验在计时外。
 bench 不运行诊断打点或 check 的边界专项；资源准备、复用次数及墙钟成本保存在结果目录。
+
+### A5 九档合成用例
+
+在现有容器和共享仓库中使用原有 KVAF 服务。下面的命令需要已加载 CANN 环境。
+若复用另一目录的 LIDU 构建，先设置 `KVIP_LIDU_ROOT` 并导出扩展和自定义 OPP 路径。
+
+```bash
+lidu_dir=${KVIP_LIDU_ROOT:-csrc/operators/lidu}
+export PYTHONPATH="$lidu_dir/torch_extension${PYTHONPATH:+:$PYTHONPATH}"
+export ASCEND_CUSTOM_OPP_PATH="$lidu_dir/_custom_opp/vendors/customize${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+
+KVIP_LIFETCH_WINDOW_Q=1 python tests/operators/lifetch/test_lifetch.py bench \
+  --transport urma --device "${KVIP_A5_DEVICE:-0}" \
+  --kvaf-root "${KVIP_KVAF_ROOT:-third_party/KVAF}" --kvaf-server "$KVAF_SERVER" \
+  --batches 1,2,4,8,16,20,24,28,32 --queries 4 \
+  --history 131072 --resident 16384 --index-heads 32 --miss-percent 10 --seed 43 \
+  --intermediate-fetches 4 --prefetch-tokens 1024 --prefetch-rank-start 1024 \
+  --warmup 4 --iterations 10 --timeout-seconds 3600
+```
+
+`KVIP_A5_DEVICE` 为容器内可见的设备编号，`KVAF_SERVER` 为已运行服务的地址。
+`KVIP_LIFETCH_WINDOW_Q=1` 选择支持形状的 BS1／2／4／8 默认 Q1＋Cold 路径。
+改为 `=0` 可测同版原生窗口。BS16 和宽批在两种开关设置下均使用原生窗口。
 
 ## diagnose：算法与时间拆解
 
