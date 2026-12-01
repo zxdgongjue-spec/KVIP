@@ -230,6 +230,14 @@ int main() {
     result = BuildOracle(topk, locations, 32768, 2048);
     if (!Expect("invalid_token", result, {}, true)) return 7;
 
+    // 7. Invalid IDs in later Query rows must still fail after the budget fills.
+    Init(topk, locations);
+    Put(topk, locations, 0, 0, 30);
+    Put(topk, locations, 1, 0, 31);
+    Put(topk, locations, 3, 2047, 32768);
+    result = BuildOracle(topk, locations, 32768, 1);
+    if (!Expect("invalid_after_budget", result, {}, true)) return 8;
+
     std::puts("NEXTGEN_PREFETCH_CANDIDATE_ORACLE_PASS");
     return 0;
 }
