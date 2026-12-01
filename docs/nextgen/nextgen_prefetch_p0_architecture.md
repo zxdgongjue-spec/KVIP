@@ -21,6 +21,10 @@
 
 以下结论来自本分支基线的源码核对，不是对原 patch 的推测。
 
+### 2.0 分支基线说明
+
+本分支严格从 `b936d55cb57bcf34574ccfcbe03a82c8c5e77cb7` 创建，用于隔离 Prefetch P0 架构设计和 P0-A ABI / Workspace 工作。用户此前 C2.3 / C2.4 Host Planner 的工作位于另一条工作线，未包含在本分支提交历史中；本分支不声称已经集成 C2.3 / C2.4。待 Prefetch P0 设计审查通过后，再将实现移植 / rebase 到双方确认的 C2.4 Planner 基线，届时重新做完整差分与兼容性验证。
+
 ### 2.1 NextGen 当前执行链
 
 - \`nextgen_finalize.cpp\` 的 \`RunLiFinalize()\` 从 Finalize bindings 读取：
