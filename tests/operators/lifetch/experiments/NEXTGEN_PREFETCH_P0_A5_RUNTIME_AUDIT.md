@@ -1,0 +1,177 @@
+# NextGen Prefetch P0 — A5 Device Runtime Audit
+
+Date: 2026-12-01
+
+## 1. Baseline and scope
+
+Audit branch:
+
+\`experiment/nextgen-v4-prefetch-p0-a5-runtime-audit\`
+
+Base revision:
+
+\`5cae2572b23bfc3b5a83eed06622d3517dc9e4af\`
+
+The previous P0 build-lifecycle gate passed with both JOBS=1 and JOBS=8. This audit moves to A5 device execution.
+
+Important scope distinction: the current implementation is **P0-B Candidate generation**, not a complete KVAF Prefetch transport path. The current combined Host entry launches:
+
+1. \`nextgen_finalize_prefetch_kernel\`
+2. \`nextgen_prefetch_candidate_kernel\`
+
+on the caller-provided stream. It does not submit KVAF WQEs, launch the streaming Resolver, consume a CQ, or publish fetch completion. \`PrefetchRequestState.transport\` overlays the 64-byte region used by Candidate prefix scratch; the transport view must be initialized by a later P0-C stage after Candidate generation.
+
+Therefore this audit starts with a device-side Candidate AIV test using synthetic but epoch-valid upstream records. It isolates Candidate correctness and does not claim that Finalize, Global TopK, KVAF submission, Resolver, or CQ has passed.
+
+## 2. Source audit — execution and ownership
+
+### 2.1 Launch geometry
+
+The opt-in NextGen shape is fixed to B=16, resident=16384, indexHeads=32, AIC=32, splitQ=1, finalWorkers=4.
+
+- \`liCores = batch * (1 + splitQ) = 32\`.
+- The Finalize kernel is launched with \`shape.liCores\` and uses the mixed AIC_1_2 execution mode. Its AIV side has two vector lanes per AIC, so the 32-block mixed launch services 64 logical query rows.
+- Finalize indexes logical query rows by \`GetBlockIdx()\` and bounds them by \`batch * 4 = 64\`.
+- Candidate is an AIV-only kernel launched with \`shape.batch = 16\`; one AIV block owns one request and processes its four Q rows serially.
+
+The Candidate gate checks the four Global TopK status records belonging to its request, then the four Finalize query-error/epoch records belonging to the same request.
+
+### 2.2 Finalize publication contract
+
+For each logical query row, Finalize:
+
+1. Locates the request/query error record using a 32-word stride.
+2. Clears the Finalize epoch word before classifying the externally completed TopK row.
+3. Runs \`FinalizeExternalTopK\` and the existing final classification path.
+4. Publishes the requested epoch only if the query error word is zero.
+
+Candidate accepts a query only when:
+
+- \`queryErrors[query * 32 + 2] == expected_global_epoch\`;
+- \`queryErrors[query * 32] == 0\`.
+
+A missing/stale epoch or nonzero query error fails the owning request. Candidate does not infer successful Finalize from kernel launch return code alone.
+
+### 2.3 Global TopK stage status contract
+
+The status ABI contains 64 cache-line records. Each record includes expected epoch, published epoch, code, task/tile counters, error, and reserved words.
+
+Candidate accepts only:
+
+- \`expected_epoch == expected_global_epoch\`;
+- \`published_epoch == expected_global_epoch\`;
+- \`error == 0\`;
+- code is \`kStageComplete\` or \`kStageEmpty\`.
+
+It checks four consecutive records per request. A stale or failed lane fails only that request.
+
+The combined Host wrapper's \`upstream_validated\` argument is a caller assertion. The wrapper checks that it equals 1; it does not itself synchronize and read all 64 Score/Local/Global status records. The production caller must establish that precondition before setting it. Candidate rechecks Global TopK status on device, but it does not independently revalidate all Score and Local status records.
+
+### 2.4 Candidate state and output contract
+
+For each request, Candidate owns:
+
+- one \`PrefetchRequestState\`;
+- one request-local dedup bitmap;
+- one candidate-ID output row with capacity 2048.
+
+The request state records generation, phase, error, candidate count, accepted count, submitted WQE count, submitted batch count, and completed batch count.
+
+P0-B should finish in \`kPrefetchPhaseFiltered\` or \`kPrefetchPhaseFailed\`. The WQE and completion counters remain zero. Candidate IDs are valid only when generation matches the current invocation, phase is Filtered, error is zero, and candidate_count is within the configured limit.
+
+The Workspace header's \`validation_status == Success\` means the global ABI/layout validation passed. It is **not** a substitute for checking each request state: an individual request can fail its epoch/status checks while the header remains Success.
+
+### 2.5 Epoch discipline
+
+The ABI rejects epoch zero and records the epoch in each request state, but it does not enforce monotonicity or uniqueness across invocations.
+
+The caller must use a fresh, nonzero epoch for each invocation and must accept a request state only when \`state.generation == expected_global_epoch\`. This is especially important when a malformed descriptor causes a block to return before reinitializing its prior request state. Reusing an epoch could make stale state harder to distinguish from current state.
+
+## 3. Runtime test added
+
+New low-level diagnostic entry:
+
+\`kvip_nextgen_prefetch_candidates_only(device_prefetch_args, bindings, stream)\`
+
+It launches only the 16-block Candidate AIV kernel. It is intentionally lower-level than \`kvip_nextgen_finalize_and_build_prefetch_candidates\`, so the Candidate kernel can be tested independently with synthetic upstream status and Finalize records. It performs pointer/alignment checks but does not validate upstream Score/Local completion on behalf of the caller.
+
+New files:
+
+- \`nextgen_prefetch_p0_device_runtime_test.py\`: constructs the exact C ABI images, allocates A5 device buffers, stages descriptor/header and synthetic inputs on one stream, launches Candidate, synchronizes, and checks every request state and candidate row.
+- \`run_nextgen_prefetch_p0_a5_runtime.sh\`: sources the selected CANN environment, builds the current \`v9_bridge\` with the single-root target, checks the diagnostic symbol, and runs the A5 test.
+- This document: source audit, runtime scope, and acceptance criteria.
+
+No production Candidate algorithm, Finalize algorithm, Workspace ABI, or KVAF implementation is changed by the test. The only Host API addition is the explicit Candidate-only diagnostic launcher.
+
+## 4. A5 runtime matrix
+
+The runner builds with \`JOBS=8\` and then runs both history endpoints:
+
+- H=32768
+- H=524288
+
+For each history it reuses the same Workspace across distinct increasing epochs and runs:
+
+| Case | Expected behavior |
+|---|---|
+| \`cross_query_dedup\` | Stable first-seen IDs across Q0..Q3; one empty Global TopK lane is accepted |
+| \`resolved_and_padding\` | Resolved IDs and -1 padding are excluded; cross-Q duplicates removed |
+| \`all_resolved\` | Successful Filtered state with zero candidates |
+| \`budget_zero\` | Successful Filtered state with zero candidates |
+| \`q0_budget_priority\` | Q0 consumes the budget; later Q rows are still scanned |
+| \`capacity_2048\` | Exactly 2048 IDs/request, no output-boundary overwrite |
+| \`invalid_after_budget\` | Invalid token after the budget is full still fails only its request |
+| \`stale_global_epoch\` | Stale Global TopK lane fails only its request |
+| \`stale_finalize_epoch\` | Stale Finalize query epoch fails only its request |
+
+For every request, the test checks generation, phase, error, candidate_count, accepted_count, submitted_wqes, submitted_batches, completed_batches, and exact candidate-ID order.
+
+Expected terminal markers:
+
+\`\`\`text
+PREFETCH_CANDIDATE_DEVICE_CASE_PASS ...
+NEXTGEN_PREFETCH_P0_CANDIDATE_A5_RUNTIME_PASS
+NEXTGEN_PREFETCH_P0_A5_RUNTIME_AUDIT_PASS
+\`\`\`
+
+A PASS from this runner certifies only the isolated Candidate AIV runtime cases with synthetic upstream records.
+
+## 5. Next gates after Candidate A5 PASS
+
+### Gate B — real Finalize + Candidate integration
+
+Use actual outputs from the production Score/Local/Global chain and the real LI context/bindings. Before setting \`upstream_validated=1\`, synchronize and inspect all 64 upstream status records. Invoke \`kvip_nextgen_finalize_and_build_prefetch_candidates\` on the same stream. Check:
+
+1. all 64 Finalize query epochs are published for the current invocation;
+2. query error words are zero for successful rows;
+3. all 16 Candidate states have the current generation;
+4. candidate IDs match the independent host oracle over the real Global TopK IDs and Finalize locations;
+5. repeated invocation with a fresh epoch does not leak prior state;
+6. Eager and Graph Replay outputs match exactly.
+
+This gate is not covered by the synthetic Candidate-only test.
+
+### Gate C — KVAF transport integration
+
+The current P0-B code does not submit WQEs. Before implementing or validating transport, audit the exact KVAF producer/consumer APIs and ownership protocol. Required evidence includes WQE reservation, descriptor bounds, SQ head ownership, doorbell ordering, CQ completion ownership, request-state transitions, and error recovery. Do not mark KVAF Prefetch complete from Candidate PASS.
+
+### Gate D — performance
+
+Only after real Finalize + Candidate correctness and KVAF transport correctness pass, compare Prefetch disabled/enabled with identical workload and replay. Measure Candidate/Finalize overhead, KVAF transfer cost, HBM traffic, TPOT P50/P95, and end-to-end throughput. No performance benefit is inferred from this runtime smoke.
+
+## 6. Stop conditions
+
+Stop and preserve evidence if any of the following occurs:
+
+- device launch returns nonzero;
+- stream synchronization reports a device error;
+- workspace validation status is not Success;
+- any request generation differs from the current epoch;
+- a successful request is not in Filtered phase or has a nonzero error;
+- a failed request emits a nonzero candidate_count;
+- candidate output differs from the host oracle;
+- any submitted/completed WQE counter becomes nonzero in this P0-B Candidate-only test;
+- the process/device state changes unexpectedly.
+
+Record the exact output directory, physical NPU, CANN version, torch_npu version, bridge SHA256, test commit, stdout/stderr, and \`npu-smi info\` before cleanup.
+
