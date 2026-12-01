@@ -75,44 +75,73 @@ if command -v npu-smi >/dev/null 2>&1; then
 fi
 
 echo "===== 3. A5 CANDIDATE KERNEL RUNTIME TEST ====="
+set +e
 "$PYTHON" -u \
     "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py" \
     --library "$LIB" \
     --output "$OUT/runtime.json" \
     2>&1 | tee "$OUT/runtime.log"
+RUNTIME_PIPE_STATUS=("${PIPESTATUS[@]}")
+set -e
+RUNTIME_RC="${RUNTIME_PIPE_STATUS[0]:-1}"
+if [[ "$RUNTIME_RC" == 0 && "${RUNTIME_PIPE_STATUS[1]:-0}" != 0 ]]; then
+    RUNTIME_RC="${RUNTIME_PIPE_STATUS[1]}"
+fi
 
-test "$(grep -c "PREFETCH_DEVICE_INPUT_PREFLIGHT_PASS" "$OUT/runtime.log")" -eq 2
-grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 cross_query_dedup" \
-    "$OUT/runtime.log"
-grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 cross_request_isolation" \
-    "$OUT/runtime.log"
-grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 capacity_2048" \
-    "$OUT/runtime.log"
-grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 stale_global_epoch" \
-    "$OUT/runtime.log"
-grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 524288 invalid_after_budget" \
-    "$OUT/runtime.log"
-grep -Fq "NEXTGEN_PREFETCH_P0_CANDIDATE_A5_RUNTIME_PASS" \
-    "$OUT/runtime.log"
-
+# Always capture the post-run device state, including on a failed assertion.
 if command -v npu-smi >/dev/null 2>&1; then
     npu-smi info > "$OUT/npu-smi.after.txt" 2>&1 || true
 fi
 
-sha256sum \
-    "$SCRIPT_DIR/run_nextgen_prefetch_p0_a5_runtime.sh" \
-    "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py" \
-    "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/api.h" \
-    "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/nextgen_prefetch_abi.h" \
-    "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/context.h" \
-    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h" \
-    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp" \
-    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp" \
-    "$LIB" "$OUT/build.runner.log" "$OUT/runtime.log" "$OUT/runtime.json" \
-    "$OUT/exported-symbols.txt" \
-    "$OUT/npu-smi.before.txt" "$OUT/npu-smi.after.txt" \
-    > "$OUT/evidence-sha256.txt"
+CHECK_RC=0
+if [[ "$RUNTIME_RC" == 0 ]]; then
+    test "$(grep -c "PREFETCH_DEVICE_INPUT_PREFLIGHT_PASS" "$OUT/runtime.log" || true)" -eq 2 || CHECK_RC=1
+    grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 cross_query_dedup" \
+        "$OUT/runtime.log" || CHECK_RC=1
+    grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 cross_request_isolation" \
+        "$OUT/runtime.log" || CHECK_RC=1
+    grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 capacity_2048" \
+        "$OUT/runtime.log" || CHECK_RC=1
+    grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 32768 stale_global_epoch" \
+        "$OUT/runtime.log" || CHECK_RC=1
+    grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS 524288 invalid_after_budget" \
+        "$OUT/runtime.log" || CHECK_RC=1
+    grep -Fq "NEXTGEN_PREFETCH_P0_CANDIDATE_A5_RUNTIME_PASS" \
+        "$OUT/runtime.log" || CHECK_RC=1
+fi
+
+EVIDENCE_FILES=(
+    "$SCRIPT_DIR/run_nextgen_prefetch_p0_a5_runtime.sh"
+    "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/api.h"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/nextgen_prefetch_abi.h"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/context.h"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp"
+    "$LIB"
+    "$OUT/build.runner.log"
+    "$OUT/runtime.log"
+    "$OUT/exported-symbols.txt"
+    "$OUT/npu-smi.before.txt"
+    "$OUT/npu-smi.after.txt"
+)
+if [[ -f "$OUT/runtime.json" ]]; then
+    EVIDENCE_FILES+=("$OUT/runtime.json")
+fi
+sha256sum "${EVIDENCE_FILES[@]}" > "$OUT/evidence-sha256.txt"
 sha256sum -c "$OUT/evidence-sha256.txt"
+
+if [[ "$RUNTIME_RC" != 0 ]]; then
+    echo "NEXTGEN_PREFETCH_P0_A5_RUNTIME_FAILED rc=$RUNTIME_RC"
+    echo "OUTPUT_DIR=$OUT"
+    exit "$RUNTIME_RC"
+fi
+if [[ "$CHECK_RC" != 0 ]]; then
+    echo "NEXTGEN_PREFETCH_P0_A5_RUNTIME_CHECKS_FAILED"
+    echo "OUTPUT_DIR=$OUT"
+    exit "$CHECK_RC"
+fi
 
 echo "NEXTGEN_PREFETCH_P0_A5_RUNTIME_AUDIT_PASS"
 echo "OUTPUT_DIR=$OUT"
