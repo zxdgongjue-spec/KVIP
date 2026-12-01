@@ -3,6 +3,7 @@
 #include "nextgen/device_plan.h"
 #include "nextgen/mtp_planner.h"
 #include "../op_kernel/nextgen_stage_status.h"
+#include "nextgen_prefetch_abi.h"
 #include <acl/acl_rt.h>
 #include <cstdint>
 #include <cstring>
@@ -27,6 +28,124 @@ extern "C" uint32_t kvip_nextgen_device_plan_bytes() {
 }
 extern "C" uint32_t kvip_nextgen_stage_status_bytes() {
     return nextgen::kStageStatusBytes;
+}
+
+extern "C" uint32_t kvip_nextgen_prefetch_args_bytes() {
+    return static_cast<uint32_t>(sizeof(nextgen::NextgenPrefetchArgs));
+}
+extern "C" uint32_t kvip_nextgen_prefetch_workspace_header_bytes() {
+    return static_cast<uint32_t>(sizeof(nextgen::PrefetchWorkspaceHeader));
+}
+
+// Host-only layout calculation. The caller owns an aligned host header image
+// and a device Workspace allocation of at least the returned total_bytes.
+extern "C" int32_t kvip_nextgen_prefetch_workspace_layout(
+    uint32_t batch, uint32_t history, uint32_t candidate_capacity,
+    void* host_header, uint32_t header_capacity) {
+    if (!host_header || header_capacity < sizeof(nextgen::PrefetchWorkspaceHeader) ||
+        (reinterpret_cast<std::uintptr_t>(host_header) %
+            alignof(nextgen::PrefetchWorkspaceHeader)) != 0U) {
+        return nextgen::kPrefetchLayoutBadOutput;
+    }
+    return nextgen::ComputePrefetchWorkspaceLayout(
+        batch, history, candidate_capacity,
+        reinterpret_cast<nextgen::PrefetchWorkspaceHeader*>(host_header));
+}
+
+// Prepare all 64 Global TopK status lanes for a fresh invocation epoch.
+// The caller stages this host image to the device before launching Score/TopK.
+extern "C" int32_t kvip_nextgen_init_stage_status(
+    void* host_status, uint32_t status_capacity, uint32_t expected_epoch) {
+    if (!host_status || status_capacity < nextgen::kStageStatusBytes ||
+        expected_epoch == 0U) {
+        return -1;
+    }
+    if ((reinterpret_cast<std::uintptr_t>(host_status) %
+            alignof(nextgen::StageLaneStatus)) != 0U) {
+        return -2;
+    }
+    auto status = reinterpret_cast<nextgen::StageLaneStatus*>(host_status);
+    for (uint32_t lane = 0; lane < nextgen::kStageStatusLanes; ++lane) {
+        status[lane] = nextgen::StageLaneStatus{};
+        status[lane].expected_epoch = expected_epoch;
+        status[lane].code = nextgen::kStageNotRun;
+    }
+    return 0;
+}
+
+// These are explicit, caller-owned H2D staging operations. Enqueue them on
+// the same stream before the corresponding staged kernels; no allocation or
+// synchronization is hidden in these helpers.
+extern "C" uint32_t kvip_nextgen_stage_prefetch_args(
+    const void* host_args, void* device_args, uint32_t device_capacity,
+    void* stream) {
+    if (!host_args || !device_args || !stream ||
+        device_capacity < sizeof(nextgen::NextgenPrefetchArgs) ||
+        (reinterpret_cast<std::uintptr_t>(host_args) %
+            alignof(nextgen::NextgenPrefetchArgs)) != 0U ||
+        (reinterpret_cast<std::uintptr_t>(device_args) %
+            alignof(nextgen::NextgenPrefetchArgs)) != 0U) {
+        return 100000;
+    }
+    return static_cast<uint32_t>(aclrtMemcpyAsync(
+        device_args, sizeof(nextgen::NextgenPrefetchArgs),
+        host_args, sizeof(nextgen::NextgenPrefetchArgs),
+        ACL_MEMCPY_HOST_TO_DEVICE, reinterpret_cast<aclrtStream>(stream)));
+}
+
+extern "C" uint32_t kvip_nextgen_stage_prefetch_workspace_header(
+    const void* host_header, void* device_workspace,
+    uint32_t workspace_capacity, void* stream) {
+    if (!host_header || !device_workspace || !stream ||
+        workspace_capacity < sizeof(nextgen::PrefetchWorkspaceHeader) ||
+        (reinterpret_cast<std::uintptr_t>(host_header) %
+            alignof(nextgen::PrefetchWorkspaceHeader)) != 0U ||
+        (reinterpret_cast<std::uintptr_t>(device_workspace) %
+            nextgen::kPrefetchAlignment) != 0U) {
+        return 100000;
+    }
+    const auto header =
+        reinterpret_cast<const nextgen::PrefetchWorkspaceHeader*>(host_header);
+    if (header->magic != nextgen::kPrefetchMagic ||
+        header->abi_version != nextgen::kPrefetchAbiVersion ||
+        header->struct_bytes != sizeof(nextgen::PrefetchWorkspaceHeader) ||
+        header->total_bytes < sizeof(nextgen::PrefetchWorkspaceHeader) ||
+        header->total_bytes > workspace_capacity) {
+        return 100000;
+    }
+    return static_cast<uint32_t>(aclrtMemcpyAsync(
+        device_workspace, sizeof(nextgen::PrefetchWorkspaceHeader),
+        host_header, sizeof(nextgen::PrefetchWorkspaceHeader),
+        ACL_MEMCPY_HOST_TO_DEVICE, reinterpret_cast<aclrtStream>(stream)));
+}
+
+extern "C" uint32_t kvip_nextgen_stage_global_stage_status(
+    const void* host_status, void* device_status,
+    uint32_t device_capacity, void* stream) {
+    if (!host_status || !device_status || !stream ||
+        device_capacity < nextgen::kStageStatusBytes ||
+        (reinterpret_cast<std::uintptr_t>(host_status) %
+            alignof(nextgen::StageLaneStatus)) != 0U ||
+        (reinterpret_cast<std::uintptr_t>(device_status) %
+            alignof(nextgen::StageLaneStatus)) != 0U) {
+        return 100000;
+    }
+    const auto status =
+        reinterpret_cast<const nextgen::StageLaneStatus*>(host_status);
+    const uint32_t epoch = status[0].expected_epoch;
+    if (epoch == 0U) return 100000;
+    for (uint32_t lane = 0; lane < nextgen::kStageStatusLanes; ++lane) {
+        if (status[lane].expected_epoch != epoch ||
+            status[lane].published_epoch != 0U ||
+            status[lane].code != nextgen::kStageNotRun ||
+            status[lane].error != 0U) {
+            return 100000;
+        }
+    }
+    return static_cast<uint32_t>(aclrtMemcpyAsync(
+        device_status, nextgen::kStageStatusBytes,
+        host_status, nextgen::kStageStatusBytes,
+        ACL_MEMCPY_HOST_TO_DEVICE, reinterpret_cast<aclrtStream>(stream)));
 }
 extern "C" uint32_t kvip_nextgen_score_binding_count() { return 16; }
 extern "C" uint32_t kvip_nextgen_local_binding_count() { return 9; }
