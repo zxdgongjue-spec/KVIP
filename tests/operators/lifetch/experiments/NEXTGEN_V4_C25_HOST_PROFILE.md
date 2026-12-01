@@ -119,6 +119,7 @@ Run from the committed C2.5 worktree on the A5 host:
     set -Eeuo pipefail
 
     WT=/path/to/KVIP-c25
+    BASE_WT=/path/to/KVIP-c222-async
     OUT=/tmp/nextgen-c25-host-profile-YYYYMMDD
     PYTHON=/usr/local/python3.12.13/bin/python3
 
@@ -126,18 +127,22 @@ Run from the committed C2.5 worktree on the A5 host:
 
     PYTHON="$PYTHON" CXX=g++ \
     bash "$WT/tests/operators/lifetch/experiments/run_nextgen_v4_c25_host_profile.sh" \
-      "$WT" "$OUT" \
+      "$WT" "$BASE_WT" "$OUT" \
       2>&1 | tee "$OUT.runner.log"
 
     grep -Fxq C25_HOST_PROFILE_PASS "$OUT.runner.log"
     echo C25_HOST_PROFILE_ACCEPTED
 
-The runner uses set -Eeuo pipefail, validates the clean worktree and
-committed test-file hashes, checks source layout assertions, compiles the
-profiling library with -Wall -Wextra -Werror -fstack-usage, checks exported
-symbols, validates Python/Shell syntax, runs the test, and verifies SHA256
-evidence. Any failed stage terminates the runner without emitting the final
-PASS marker.
+The runner first verifies the C2.2 baseline worktree is clean and pinned to
+b936d55cb57bcf34574ccfcbe03a82c8c5e77cb7. It then executes the C2.3
+differential/stack runner against the C2.4 candidate and requires exact output
+equivalence plus the stack-frame budget before starting C2.5 profiling.
+
+It uses set -Eeuo pipefail, validates the candidate worktree and committed
+test-file hashes, checks source layout assertions, compiles the profiling
+library with -Wall -Wextra -Werror -fstack-usage, checks exported symbols,
+validates Python/Shell syntax, runs the test, and verifies SHA256 evidence.
+Any failed stage terminates the runner without emitting the final PASS marker.
 
 ## 6. Expected artifacts
 
@@ -145,6 +150,8 @@ The output directory contains:
 
 - source-commit.txt
 - compiler.txt, python.txt
+- c24-differential/ (baseline/candidate libraries, planner-diff.json, stack reports)
+- c24-differential.log
 - libc25_host_profile.so, profile.o, profile.su
 - profile.log, profile.json
 - input-sha256.txt, evidence-sha256.txt
