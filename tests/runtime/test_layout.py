@@ -667,6 +667,8 @@ extern "C" void prove_tiles() {
         lease.args, lease.templates = Tensor(), Tensor()
         lease.attach_workspace(SimpleNamespace(rotating=lease.rotating, workspace=Tensor()))
         fields = struct.unpack("<6Q2I9Q", bytes(lease.workspace.data))
+        assert lease.cold_trace.dims == ((expected or shape.liCores) * 3, 16)
+        assert fields[14] == lease.cold_trace.data_ptr()
         if expected:
             assert lease.fixed_score_ready.dims == (2 * expected, 32)
             assert fields[11] == lease.fixed_score_ready.data_ptr()

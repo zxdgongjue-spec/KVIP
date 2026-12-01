@@ -3888,8 +3888,23 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                                 continue
                             group[unit] = {key + '_max_us': round(max(core[key] for core in per_unit) / clock_mhz, 2)
                                            for key in ('scan', 'publish', 'tile16_credit', 'tile16_key')}
+                        if sample['streaming_cycles']:
+                            services = sample['streaming_cycles'][0].get('prefetch_services', [])
+                            windows = []
+                            for epoch in sorted({event['epoch'] for event in services}):
+                                events = [event for event in services if event['epoch'] == epoch]
+                                critical = max(events, key=lambda event: event['end_cycles'])
+                                stages = {key.removesuffix('_cycles') + '_us': round(critical[key] / clock_mhz, 2)
+                                          for key in ('predecessor_wait_cycles', 'incremental_cycles',
+                                                      'scan_cycles', 'candidate_cycles', 'post_cycles')
+                                          if critical[key] is not None}
+                                windows.append(dict(epoch=epoch, lane=critical['lane'], **stages,
+                                                    posted=sum(event['posted_count'] for event in events)))
+                            group['windows'] = windows
                         summary.append(group)
-                    print("COLD_SCORE " + json.dumps({'batch': states[0].batch, 'samples': summary}), flush=True)
+                    rotating = states[0].rotating
+                    print("COLD_SCORE " + json.dumps(dict(batch=states[0].batch, rounds=rotating.rounds,
+                        cold_window_tokens=rotating.runtime_shape.scanTokens, samples=summary)), flush=True)
         if (fused and config.mode == 'diagnose' and config.level == 3 and config.transport == 'urma'
                 and 'fetch' in config.stages and getattr(states[0].forward, 'terminal', None) is None):
             from performance import compare_fetch_only

@@ -75,7 +75,7 @@ __aicore__ inline void RunLi(GM_ADDR bindings
 #if KVIP_FIXED_SCORE_SHARDS
     op.fixedReady_ = ready;
     if constexpr (Phase == SequenceLiPhase::Cold) {
-        if (ready && args->reserved[6] &&
+        if (args && args->reserved[6] &&
             (reinterpret_cast<__gm__ pipeline_ab::Args*>(args->pipeline)->prefetchCount & 0x80000000U))
             op.coldTrace_ = reinterpret_cast<__gm__ uint64_t*>(args->reserved[6]);
     }
