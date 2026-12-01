@@ -257,3 +257,92 @@ Candidate Kernel 已有跨 SIMT VF 与 AICore 共享状态时使用 `ReadGmByPas
 - 下一阶段任务、风险和验收门槛。
 
 不得将源码推断、Host PASS、CCE Build PASS、A5 Runtime PASS 和端到端性能收益混为一谈。
+
+
+## 10. P0-A Host CI and A5 build-only gate — 2026-12-01
+
+### 10.1 Host CI workflow
+
+Added:
+
+`.github/workflows/nextgen-prefetch-p0-host.yml`
+
+The workflow is scoped to pushes on this audit branch and supports manual `workflow_dispatch`. It runs on Ubuntu 24.04 with Python 3.12 and the system G++ toolchain.
+
+Checks:
+- `bash -n` for the Host test runner, A5 device build runner, and A5 runtime runner;
+- Python syntax compilation of the Cache Visibility Contract test;
+- the full Host runner: Workspace ABI/Layout, Candidate Oracle, Epoch Gate, kernel compaction model, and Cache Visibility Contract;
+- immutable evidence artifact upload with 30-day retention.
+
+The Host runner now records exact commit, branch, UTC timestamp, host uname, compiler version, and Python version. Its SHA256 manifest includes the modified `streaming.cpp`, the StageStatus header, the Workspace source, tests, binaries, logs, and metadata.
+
+The workflow file and its syntax-gate update are committed. **At the time this report was written, the GitHub connector returned no commit status checks and no workflow-run records for the branch commits. Therefore the workflow is configured but its execution result is not yet confirmed; do not mark Host CI PASS until the run log/artifact is available.**
+
+### 10.2 Device-build evidence coverage
+
+The single-root device build runner now includes the modified `streaming.cpp` and Cache Visibility Contract test in its source evidence manifest. It still builds only the `v9_bridge` root target, avoiding duplicate sibling AscendC goals and the previously observed non-idempotent `merge_aiv_obj_text` object rewrite.
+
+### 10.3 A5 build-only mode
+
+The existing A5 runner now supports:
+
+```bash
+PREFETCH_P0_BUILD_ONLY=1
+```
+
+This mode:
+1. validates the selected CANN root, KVAF device header, and target SoC;
+2. sources CANN `set_env.sh` while capturing its output and return code;
+3. if CANN setup fails, preserves the source log, explicit failure marker, and `environment-failure-sha256.txt`;
+4. runs the Host ABI/Oracle/Cache Visibility tests;
+5. configures and builds the opt-in NextGen bridge using the single-root `v9_bridge` target;
+6. verifies the Candidate diagnostic symbol and all expected build artifacts;
+7. records source/dependency/toolchain/build metadata and verifies the complete evidence SHA256 manifest;
+8. exits before Python device runtime tests or NPU kernel launches.
+
+The build-only terminal marker is:
+
+`NEXTGEN_PREFETCH_P0_A5_BUILD_ONLY_PASS`
+
+The runner still accepts a physical-NPU argument for a consistent invocation record, but build-only mode does not launch a kernel or claim NPU runtime validation.
+
+### 10.4 A5 invocation for the current environment
+
+Use a clean checkout/worktree of this branch at its latest HEAD. Do not reset or overwrite an existing worktree with local modifications.
+
+```bash
+PREFETCH_P0_BUILD_ONLY=1 JOBS=8 \
+bash tests/operators/lifetch/experiments/run_nextgen_prefetch_p0_a5_runtime.sh \
+  /usr/local/Ascend/cann-9.2.1 \
+  /home/z00945955/Fuse/gitcode_proj/scripts/third_party/KVAF/access_operator/demo/aiv_batch_get/include \
+  6 \
+  /tmp/nextgen-prefetch-p0-a5-buildonly-20261201-1904
+```
+
+The output directory must not already exist. The script records the exact source Commit and branch. The expected successful evidence includes:
+
+- `CANN_ENV_SETUP_PASS`;
+- Host terminal marker `NEXTGEN_PREFETCH_P0_HOST_TESTS_PASS`;
+- CMake configure/build logs;
+- Candidate and Finalize build artifacts;
+- exported Candidate symbol;
+- `NEXTGEN_PREFETCH_P0_A5_BUILD_ONLY_PASS`;
+- `evidence-sha256.txt` with successful `sha256sum -c`.
+
+This invocation is a build gate only. It does not replace the subsequent A5 Candidate runtime suite, real Score/Local/Global StageStatus Epoch test, or Graph Replay validation.
+
+### 10.5 Current acceptance state
+
+| Gate | State |
+|---|---|
+| Code and audit changes committed | PASS — GitHub commit confirmed |
+| Host CI workflow definition | PASS — committed |
+| Host CI execution result | NOT CONFIRMED — no status/run record returned |
+| A5 CANN environment setup | NOT RUN on the new HEAD |
+| Host ABI/Oracle/Cache Visibility tests on the new HEAD | NOT RUN |
+| CANN 9.2.1 CCE build on the new HEAD | NOT RUN |
+| A5 Candidate runtime on the new HEAD | NOT RUN |
+| Real StageStatus Epoch N→N+1 / Graph Replay | NOT RUN |
+
+No new Host, CCE, or A5 Runtime PASS is inferred from source submission alone.
