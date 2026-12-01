@@ -223,8 +223,7 @@ __aicore__ inline bool ValidateCandidateArgs(
         stream_args->resident != args->resident ||
         !stream_args->queryErrors ||
         (stream_args->queryErrors & (kPrefetchAlignment - 1U)) != 0U ||
-        (reinterpret_cast<uint64_t>(ctx->locations) &
-            (kPrefetchAlignment - 1U)) != 0U ||
+        (ctx->locations & (kPrefetchAlignment - 1U)) != 0U ||
         !ctx->locations || !args->global_topk_ids) {
         return false;
     }
