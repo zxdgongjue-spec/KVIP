@@ -31,6 +31,9 @@ grep -Fx "EPOCH_GATE_ORACLE_PASS" "$OUT/candidate.stdout.log"
 
 sha256sum \
     "$INCLUDE/nextgen_prefetch_abi.h" \
+    "$INCLUDE/api.h" \
+    "$INCLUDE/context.h" \
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/pipeline_types.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_finalize.cpp" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp" \
