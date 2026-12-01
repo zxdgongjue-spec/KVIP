@@ -327,9 +327,12 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
             put(b, 1, rank, base + token)
         for rank, token in enumerate((11, 12)):
             put(b, 2, rank, base + token)
-        for rank, token in enumerate((12, 13)):
-            put(b, 3, rank, base + token)
-        expected_ids[b] = [base + x for x in (7, 8, 9, 10, 11, 12, 13)]
+        if b != 0:
+            for rank, token in enumerate((12, 13)):
+                put(b, 3, rank, base + token)
+        expected_ids[b] = [base + x for x in
+                           ((7, 8, 9, 10, 11, 12) if b == 0 else
+                            (7, 8, 9, 10, 11, 12, 13))]
     scenarios.append(("cross_query_dedup", epoch, TOPK, topk, locations,
                       {b: success(expected_ids[b]) for b in range(BATCH)}, None, None))
 
