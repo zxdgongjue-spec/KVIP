@@ -222,6 +222,11 @@ extern "C" __global__ __aicore__ void v9_parallel_terminal(GM_ADDR binding){
  indexError=total>rotating::kChangeCapacity?1U:local.GetValue(TAIL_CONTROL);
 
  bool residentUpdate=(indexError&0x80000000U)!=0;
+ // The parity words are published only on a resident-update round, but
+ // FinishTerminalRow copies them every round. Clear them first so a plain
+ // round reports zeros instead of the previous round's verdict.
+ {auto lane=flags+(28+q)*32;lane[17]=0;lane[18]=0;lane[19]=0;lane[20]=0;lane[21]=0;
+  kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(lane+16),24);}
  if(residentUpdate){
   // No old TopK buffer is read after this point. Reuse its UB allocation for
   // the production planner, which snapshots aliases before writing any row.

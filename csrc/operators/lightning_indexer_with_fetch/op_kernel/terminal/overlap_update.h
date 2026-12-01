@@ -29,14 +29,14 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ApplyParallelIndex(
  __gm__ uint64_t* logical,__gm__ uint32_t* valid,__gm__ uint32_t* flags,
  __gm__ int32_t* inverse,__ubuf__ uint32_t* work,__gm__ uint64_t* snapshot=nullptr){
  uint32_t t=threadIdx.x,words=128;
- if constexpr(Large){if(count>resident || count>10240){if(!t)work[0]=1U;return;}}
+ if constexpr(Large){if(count>resident || count>10240){if(!t){work[0]=1U;work[1]=0U;work[2]=0U;work[3]=UINT32_MAX;work[4]=UINT32_MAX;}return;}}
  while(words<count*2 && words<kParallelSet)words*=2;
  const bool bitmap=Large && count>kParallelSet;
  if(bitmap)words=(resident+31)/32;
  auto ctl=work;auto sourceBits=work+128;auto destBits=sourceBits+words;
  auto ps=destBits+words;auto pd=ps+2*count;
  auto payload=pd+2*count;
- if(!t){ctl[0]=0;ctl[1]=0;ctl[2]=0;ctl[3]=inverse?0U:UINT32_MAX;ctl[4]=inverse?0U:UINT32_MAX;}
+ if(!t){ctl[0]=0;ctl[1]=0;ctl[2]=0;ctl[3]=UINT32_MAX;ctl[4]=UINT32_MAX;}
  for(uint32_t i=t;i<(inverse?words:2*words);i+=512)sourceBits[i]=bitmap?0U:UINT32_MAX;
  asc_syncthreads();
  for(uint32_t i=t;i<count;i+=512){
