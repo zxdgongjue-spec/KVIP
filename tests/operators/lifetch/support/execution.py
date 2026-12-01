@@ -302,6 +302,11 @@ def run_config(path, shared_pool=None):
         code = run_real(config, path.parent)
         atomic_json(path.parent / 'worker-result.json', dict(exit_code=code))
         return code
+    if getattr(config, 'check_suite', None) == 'long-history':
+        from long_history import check_max_history
+        code = check_max_history(config, path.parent, run_path)
+        atomic_json(path.parent / 'worker-result.json', dict(exit_code=code))
+        return code
     if getattr(config, 'check_suite', None) == 'stateful':
         code = run_stateful(config, path.parent)
         atomic_json(path.parent / 'worker-result.json', dict(exit_code=code))
@@ -735,10 +740,14 @@ def native_payload(torch: Any, batch: int, tokens: int) -> Any:
     return torch.stack(rows)
 
 
-def create_kvaf_runtime(sdk, get_kernel, put_kernel, token_bytes, block_size, device_id, workers, transport):
+def create_kvaf_runtime(sdk, get_kernel, put_kernel, token_bytes, block_size, device_id, workers, transport,
+                        *, get_jettys=2):
     put = sdk.PutExecutionConfig(transport, "aiv")
     get = sdk.GetExecutionConfig(transport, "aiv", "direct")
-    jets = {"jettys": 2} if transport == "urma" else {}
+    # The URMA Put provider admits at most two jettys per worker. Only Get
+    # needs extra queues for the independent prefetch and per-query reads.
+    put_jets = {"jettys": 2} if transport == "urma" else {}
+    get_jets = {"jettys": get_jettys} if transport == "urma" else {}
     return sdk.NpuRuntime(
         batch_get_token_bytes=token_bytes,
         batch_get_tokens_per_block=block_size,
@@ -746,8 +755,8 @@ def create_kvaf_runtime(sdk, get_kernel, put_kernel, token_bytes, block_size, de
         transport_mode=transport,
         default_put=put,
         default_get=get,
-        put_resources=[(put, sdk.ExecutionResources(cores=workers, kernel_path=str(put_kernel), **jets))],
-        get_resources=[(get, sdk.ExecutionResources(cores=workers, kernel_path=str(get_kernel), **jets))],
+        put_resources=[(put, sdk.ExecutionResources(cores=workers, kernel_path=str(put_kernel), **put_jets))],
+        get_resources=[(get, sdk.ExecutionResources(cores=workers, kernel_path=str(get_kernel), **get_jets))],
     )
 
 
@@ -1438,13 +1447,21 @@ class NativeMtp:
         self.profiling = torch.empty((self.batch, 8, 32), dtype=torch.int64, device=device)
         self.initial_payload = (
             torch.stack(
-                [owner.session.cpu_payload[row, ids] for row, ids in enumerate(self.reverse_initial.cpu().long())]
+                [self.cpu_tokens(row, ids) for row, ids in enumerate(self.reverse_initial.cpu().long())]
             )
             .reshape(-1, self.token_bytes)
             .to(device)
         )
         self.output = self.initial_payload.clone()
         self.total = self.counts[self.batch :]
+
+    def cpu_tokens(self, row, ids):
+        """Reference bytes for exactly these logical IDs, outside every timed launch."""
+        session = self.owner.session
+        pages = getattr(session, 'replay_pages', None)
+        if pages is None:
+            return session.cpu_payload[row, ids]
+        return self.torch.from_numpy(pages.token_payload(row, ids.numpy()))
 
     def reset(self):
         self.forward.copy_(self.initial)
@@ -1530,7 +1547,7 @@ class NativeMtp:
                 expected = reference[row, ids[row].to(output.device)]
             else:
                 actual = output[row, slots]
-                expected = self.owner.session.cpu_payload[row, ids[row]]
+                expected = self.cpu_tokens(row, ids[row])
             if not self.torch.equal(actual, expected):
                 raise ValueError(f"native_mtp_payload_mismatch:row={row}")
         return counts
@@ -3594,11 +3611,16 @@ class NativeReplayState:
         for row in range(self.batch):
             hot = initial.captured_hot_valid[row] != 0
             mapping[row, initial.captured_layout[row, :self.resident][hot]] = np.flatnonzero(hot)
-        if not hasattr(pages, 'cpu_payload'):
-            pages.cpu_payload = torch.from_numpy(np.stack([
-                pages.token_payload(row, np.arange(self.history)) for row in range(self.batch)]))
-        session = SimpleNamespace(runtime=runtime, device_table=table, batch_get_attempted=False,
-                                  cpu_payload=pages.cpu_payload)
+        session = SimpleNamespace(runtime=runtime, device_table=table, batch_get_attempted=False)
+        if self.batch > 16 and not hasattr(pages, 'cpu_payload'):
+            # A BS32 all-history reference would materialize 2.57 GiB twice in
+            # list + stack, although only the initial hot and selected KV are read.
+            session.replay_pages = pages
+        else:
+            if not hasattr(pages, 'cpu_payload'):
+                pages.cpu_payload = torch.from_numpy(np.stack([
+                    pages.token_payload(row, np.arange(self.history)) for row in range(self.batch)]))
+            session.cpu_payload = pages.cpu_payload
         owner = SimpleNamespace(batch=self.batch, resident_budget=self.stride,
                                 cache_map=torch.from_numpy(mapping).to(device), lease=None, session=session)
         self.native = NativeMtp(torch, device, owner, self.fixture, source_tokens=self.history,
@@ -3694,10 +3716,18 @@ class NativeReplayState:
         pass  # No lease: caller owns the ordinary KVAF Runtime and table.
 
 
-def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
+def measure_replay_batch(torch, states, sequence, config, directory, *, fused, profile=None, frozen=None):
     """One graph contains iterations independent cache states, reused per round."""
     from diagnostics import algorithm_before, algorithm_after
     from performance import profile_graph_batch
+    profile = profile or profile_graph_batch
+    reset = (lambda state: state.reset()) if frozen is None else frozen.reset
+    def prepare(state, inputs):
+        if frozen is None:
+            state.prepare(inputs)
+        elif inputs is not frozen.inputs:
+            raise ValueError('Frozen batch received a different replay round')
+        # The frozen reset has already restored every mutable input to this round.
     directory = Path(directory)
     stream = torch.npu.current_stream(states[0].device)
     graph = torch.npu.NPUGraph()
@@ -3721,7 +3751,10 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
         nonlocal pending
         pending = True
         for i, state in enumerate(states):
-            if not compact or (label == 'measured' and i in (0, len(states) - 1)):
+            if frozen is not None and label == 'measured':
+                checks.check(f'measured/input{i}/round{inputs.source_round}',
+                             lambda: frozen.validate(state, inputs, i))
+            elif not compact or (label == 'measured' and i in (0, len(states) - 1)):
                 check = f'{label}/input{i}/round{inputs.source_round}'
                 try:
                     checks.check(check, lambda state=state: state.validate(inputs))
@@ -3733,7 +3766,7 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
     resources = None
     try:
         for state in states:
-            state.reset()
+            reset(state)
             if fused:
                 state.forward.set_diagnostics(False)
         # KVAF registers each distinct caller output lazily on its first Get.
@@ -3750,7 +3783,7 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
             elif fused:
                 state.check_completion()
             pending = False
-            state.reset()
+            reset(state)
         stream.synchronize()
         def forward_batch():
             for state in states:
@@ -3766,7 +3799,7 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                 resources = scopes.enter_context(capture_native_get(states[0].native.owner.session.runtime,
                                                                     capture, forward_batch))
                 for state in states:
-                    state.reset()
+                    reset(state)
             with torch.npu.graph(graph, stream=capture):
                 forward_batch()
             capture.synchronize()
@@ -3777,28 +3810,28 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                     lease.retain_graph(graph)
         for warmup in range(config.warmup):
             for state in states:
-                state.reset()
+                reset(state)
             for inputs in sequence:
                 for state in states:
-                    state.prepare(inputs)
+                    prepare(state, inputs)
                 stream.synchronize()
                 replay()
                 stream.synchronize()
                 validate_all(inputs, f'warmup{warmup}')
         for state in states:
-            state.reset()
+            reset(state)
         rounds = {}
         for inputs in sequence:
             before = []
             for state in states:
-                state.prepare(inputs)
+                prepare(state, inputs)
                 if fused and config.mode == 'diagnose':
                     initial = algorithm_before(state.rotating)
                     initial['logical_ids'] = state.input_layout.copy()
                     before.append(initial)
             stream.synchronize()
             folder = directory / 'diagnose' / f'round-{inputs.source_round}'
-            measured = profile_graph_batch(torch, TrackedGraph(), calls=len(states), folder=folder,
+            measured = profile(torch, TrackedGraph(), calls=len(states), folder=folder,
                                            serial=not fused, transport=config.transport, stream=stream)
             validate_all(inputs, 'measured')
             rounds[inputs.source_round] = measured['timing']
@@ -3821,13 +3854,13 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
         if fused and config.mode == 'diagnose' and config.level >= 2:
             clock_mhz = states[0].forward.calibrate_counter_mhz()
             for state in states:
-                state.reset()
+                reset(state)
                 state.forward.counter_clock_mhz = clock_mhz
                 state.forward.set_diagnostics(True)
             for inputs in sequence:
                 detail_before = []
                 for state in states:
-                    state.prepare(inputs)
+                    prepare(state, inputs)
                     initial = None
                     if getattr(state.forward, 'terminal', None) is not None:
                         initial = algorithm_before(state.rotating)
@@ -3917,7 +3950,8 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                 resources.close()
 
 
-def run_path(config, directory, sequence, pages, *, fused, round_check=None, shared_pool=None):
+def run_path(config, directory, sequence, pages, *, fused, round_check=None, shared_pool=None, measure=None,
+             preserve_initial_lru=False):
     import acl
     import kvaf
     import torch
@@ -3936,15 +3970,20 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
     cann, headers = kvaf_build_paths(build)
     soc = acl.get_soc_name()
     aics = query_device_resources(cann, config.device)['effective_aic']
-    _, registration, _ = _load_native_operators('c8_offload')
-    registration.require_a5_dsa_registration(('lidu_fused_batch_get_prepare_mtp_out',))
+    if not fused:
+        _, registration, _ = _load_native_operators('c8_offload')
+        registration.require_a5_dsa_registration(('lidu_fused_batch_get_prepare_mtp_out',))
     g = initial.geometry
     width = g['token_bytes']
     workers = 40 if fused and config.transport == 'urma' else 2
+    get_jettys = 2
+    if fused and config.transport == 'urma' and g['batch'] > 16:
+        workers = 32
+        get_jettys = (5 * g['batch'] + workers - 1) // workers
     borrowed = shared_pool.borrow(torch, device, g['batch'], g['history'], workers) if shared_pool else None
     runtime = borrowed.runtime if borrowed else create_kvaf_runtime(
         kvaf, build / 'bin/kvaf_execute_batch_get_kernels.o', build / 'bin/kvaf_execute_batch_put_kernels.o',
-        width, 128, config.device, workers, config.transport)
+        width, 128, config.device, workers, config.transport, get_jettys=get_jettys)
     state = graph = table = resources = None
     batch_states = []
     pending = False
@@ -3978,10 +4017,11 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
         expanded = SimpleNamespace(addresses=view.addresses[indices].contiguous(),
                                    valid=view.valid[indices].contiguous())
         page_addresses = expanded.addresses.cpu().numpy().view(np.uint64).reshape(g['batch'], -1)
-        logical_addresses = (page_addresses[:, :, None] + np.arange(128) * width).reshape(g['batch'], -1)
+        logical_addresses = (page_addresses[:, :, None] + np.arange(128, dtype=np.uint64) * np.uint64(width)).reshape(g['batch'], -1)
         if fused:
             if config.transport == 'urma':
-                (library,) = build_libraries(cache_dir=build / 'lifetch', cann=cann, headers=headers, soc=soc)
+                cache_dir = Path(os.environ.get("KVIP_A5_CROSS_BUILD_CACHE", build / "lifetch"))
+                (library,) = build_libraries(cache_dir=cache_dir, cann=cann, headers=headers, soc=soc)
             else:
                 shape = UbmemGeometry(g['batch'], g['history'], g['resident'], g['heads'], width,
                                       aics, config.intermediate_fetches, soc)
@@ -3993,7 +4033,11 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                 prefetch_rank_start=getattr(config, "prefetch_rank_start", 1024))
         else:
             state = NativeReplayState(torch, torch_npu, runtime, expanded, initial, pages, device=device)
-        if config.mode in ('bench', 'diagnose') and g.get('sparse_mode') == 0 and not fused:
+        # A packed comparison fingerprints its initial cache state and shares
+        # it across both arms. The generic synthetic benchmark still seeds the
+        # serial LRU from the native TopK it actually observes.
+        if (config.mode in ('bench', 'diagnose') and g.get('sparse_mode') == 0
+                and not fused and not preserve_initial_lru):
             from kvip.cache.lru import SlotLRU
             selected = state.native_li(torch_npu, state.fixture).cpu().numpy().reshape(g['batch'], -1)
             chains = []
@@ -4042,7 +4086,8 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                     replica = NativeReplayState(torch, torch_npu, runtime, expanded, initial, pages, device=device)
                 batch_states.append(replica)
             replay_stage(f'one graph with {len(batch_states)} independent inputs; event + profiler')
-            result = measure_replay_batch(torch, batch_states, sequence, config, directory, fused=fused)
+            benchmark = measure or measure_replay_batch
+            result = benchmark(torch, batch_states, sequence, config, directory, fused=fused)
             if checks.failures:
                 result['correctness'] = 'FAIL'
                 result['failures'] = checks.failures + result['failures']
@@ -4285,7 +4330,16 @@ class StreamingForward(LIFetchForward):
     def __init__(self, rotating, update, torch, prefetch_limit, *, fused_final=True, q_workers=2):
         if torch is not rotating.torch or prefetch_limit != rotating.prefetch_limit or not fused_final:
             raise ValueError("Diagnostics must use the exact public LIFetch binding and budget")
-        super().__init__(rotating, update, q_workers=q_workers)
+        options = {}
+        width = os.environ.get("KVIP_LARGE_WINDOW_QUERIES_PER_WORKER")
+        if width is not None:
+            options["large_window_queries_per_worker"] = int(width)
+        small_width = os.environ.get("KVIP_SMALL_WINDOW_QUERIES_PER_WORKER")
+        if small_width is not None:
+            options["small_window_queries_per_worker"] = int(small_width)
+        if os.environ.get("KVIP_BENCH_EXPLICIT_Q1") == "1":
+            options.update(window_q=True, score_reassign=False)
+        super().__init__(rotating, update, q_workers=q_workers, **options)
 
     def calibrate_counter_mhz(self):
         """Approximate cycle frequency against a long independent graph event."""
