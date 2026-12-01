@@ -53,3 +53,11 @@ extern "C" __global__ __aicore__ void v9_li_window_q1_cold(GM_ADDR bindings, GM_
     RunLi<SequenceLiPhase::Cold>(bindings, reinterpret_cast<GM_ADDR>(args->reserved[5]));
 #endif
 }
+
+extern "C" __global__ __aicore__ void v9_li_window_q2_cold(GM_ADDR bindings, GM_ADDR terminal) {
+#if defined(__CCE_AICORE__)
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    auto args = reinterpret_cast<__gm__ terminal_runtime::Binding*>(terminal);
+    RunLi<SequenceLiPhase::Cold>(bindings, reinterpret_cast<GM_ADDR>(args->reserved[5]), true);
+#endif
+}

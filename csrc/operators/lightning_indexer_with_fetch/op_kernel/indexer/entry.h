@@ -14,6 +14,9 @@ struct QLITilingData {
     uint32_t keyStride0=16384,keyDequantScaleStride0=128;
     uint32_t resident,splitQ,aicCount;
 };
+#if KVIP_FIXED_SCORE_SHARDS
+#include "score_reassign.h"
+#endif
 #include "indexer.h"
 namespace {
 using QLIKernel::SequenceLiPhase;
@@ -27,13 +30,13 @@ __aicore__ inline bool HasUniformLengths(const rotating::RuntimeShape& shape, GM
     return true;
 }
 
-template <SequenceLiPhase Phase>
+template <SequenceLiPhase Phase, bool Reassign = false>
 __aicore__ inline void RunLi(GM_ADDR bindings
 #if KVIP_FIXED_SCORE_SHARDS
-                             , GM_ADDR ready
+                             , GM_ADDR ready, GM_ADDR coldReceipts
 #endif
 #if KVIP_WINDOW_Q1
-                             , GM_ADDR windowQ1 = nullptr
+                             , GM_ADDR windowQ1 = nullptr, bool windowQ2 = false
 #endif
 ) {
     using namespace AscendC; using namespace QLICommon;
@@ -56,6 +59,7 @@ __aicore__ inline void RunLi(GM_ADDR bindings
     op.runtimeShape_ = shape;
 #if KVIP_FIXED_SCORE_SHARDS
     op.fixedReady_ = reinterpret_cast<__gm__ uint32_t*>(ready);
+    op.fixedColdReceipts_ = reinterpret_cast<__gm__ uint32_t*>(coldReceipts);
     op.vectorService.fixedHelper_ = splitSequence && physical >= shape.liCores;
 #endif
 #if !V9_UBMEM
@@ -73,13 +77,14 @@ __aicore__ inline void RunLi(GM_ADDR bindings
         op.vectorService.SetRotationContext(P(14));
 #if KVIP_WINDOW_Q1
         op.vectorService.windowQ1_ = splitSequence ? windowQ1 : nullptr;
+        op.vectorService.windowQ2_ = windowQ2;
 #endif
     }
     if constexpr (Phase == SequenceLiPhase::Hot) {
         if (splitSequence) op.template ProcessSequenceSplit<Phase>();
         else op.Process();
     } else {
-        op.template ProcessSequenceSplit<Phase>();
+        op.template ProcessSequenceSplit<Phase, Reassign>();
     }
     pipe.Destroy();
 #undef P

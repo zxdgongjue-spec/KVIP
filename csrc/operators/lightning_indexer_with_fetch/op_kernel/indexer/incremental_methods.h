@@ -660,6 +660,15 @@ __aicore__ inline void RunWindowQ1(uint32_t row, uint32_t query, uint32_t half, 
     exportWindowCold_ = false;
 }
 
+__aicore__ inline void PublishWindowQuery(uint32_t row, uint32_t query) {
+    auto done = fixed_window_q1::Signal(windowQ1_, row, query);
+    done->calls = incrementalCalls_;
+    done->scanned = incrementalScanned_;
+    done->candidates = incrementalCandidates_;
+    if (windowQ2_) done->queriesPerWorker = 2;
+    fixed_window_q1::Publish(windowQ1_, row, query, 1);
+}
+
 __aicore__ inline void AdvanceParallelLastWindow(uint32_t lane, uint32_t half, uint32_t epoch,
                                                 uint32_t requests0, uint32_t requests1) {
     for (uint32_t row = lane, local = 0; row < runtimeShape_.batch; row += runtimeShape_.serviceLanes, ++local) {
@@ -669,15 +678,22 @@ __aicore__ inline void AdvanceParallelLastWindow(uint32_t lane, uint32_t half, u
         }
         snapshot->coveredEmpty = (local == 0 ? requests0 : requests1) == 0;
         kvaf_device::CleanCacheLines(fixed_window_q1::Line(windowQ1_, row, 0), fixed_window_q1::kLineBytes);
+        if (windowQ2_) fixed_window_q1::Signal(windowQ1_, row, 0)->queriesPerWorker = 2;
         fixed_window_q1::Publish(windowQ1_, row, 0, 1);
     }
     uint32_t calls = 0, scanned = 0, candidates = 0;
     for (uint32_t row = lane; row < runtimeShape_.batch; row += runtimeShape_.serviceLanes) {
-        RunWindowQ1(row, 0, half, epoch);
-        calls += incrementalCalls_;
-        scanned += incrementalScanned_;
-        candidates += incrementalCandidates_;
-        for (uint32_t q = 1; q < fixed_window_q1::kQueryCount; ++q) {
+        const uint32_t ownedQueries = windowQ2_ ? 2 : 1;
+        for (uint32_t q = 0; q < ownedQueries; ++q) {
+            RunWindowQ1(row, q, half, epoch);
+            calls += incrementalCalls_;
+            scanned += incrementalScanned_;
+            candidates += incrementalCandidates_;
+            // Query 0's flag already published the frontier. Query 1 is
+            // computed locally in Q2 mode and still records a completion.
+            if (q) PublishWindowQuery(row, q);
+        }
+        for (uint32_t q = ownedQueries; q < fixed_window_q1::kQueryCount; ++q) {
             fixed_window_q1::Wait(windowQ1_, row, q);
             auto done = fixed_window_q1::Signal(windowQ1_, row, q);
             calls += done->calls;

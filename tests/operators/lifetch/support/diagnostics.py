@@ -903,7 +903,8 @@ def account(events, name, elapsed, *, full=False, fused_final=False):
         groups_by_name = {
             "li": (
                 "v9_li_kernel", "v9_li_fixed_hot", "v9_li_fixed_cold",
-                "v9_li_window_q1_threshold", "v9_li_window_q1_cold", "v9_li_large_hot",
+                "v9_li_fixed_reassign_hot", "v9_li_fixed_reassign_cold",
+                "v9_li_window_q1_threshold", "v9_li_window_q1_cold", "v9_li_window_q2_cold", "v9_li_large_hot",
                 "v9_li_large_threshold_cold", "v9_li_large_deferred_cold", "v9_li_large_deferred_cold_auto",
                 "v9_li_large_final_auto", "v9_li_large_final_q1", "v9_li_large_final_pair",
                 "v9_li_large_final_pair_dense", "v9_li_large_final_q4",

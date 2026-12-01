@@ -75,7 +75,7 @@ class TerminalLeaseBinding:
         self.entity_base = entity_base
         self.queue_views = tuple(binding.view for binding in self.bindings)
 
-    def attach_workspace(self, forward, *, fixed_score_groups=None):
+    def attach_workspace(self, forward, *, score_reassign=False):
         """Allocate private request-local publication state before capture.
 
         This method does not replace forward.function or change LI bindings.
@@ -103,16 +103,17 @@ class TerminalLeaseBinding:
         self.large_staged_misses = (
             torch.empty((shape.batch, 4, 2048), dtype=torch.int32, device=device) if shape.batch > 16 else None
         )
-        if fixed_score_groups is None:
-            groups_fn = getattr(self.rotating.library, "kvip_fixed_q4_score_groups", None)
-            if groups_fn is not None:
-                groups_fn.argtypes = [ctypes.POINTER(type(shape))]
-                groups_fn.restype = ctypes.c_uint32
-                fixed_score_groups = groups_fn(ctypes.byref(shape))
-        self.fixed_score_ready = (
-            torch.empty((2 * fixed_score_groups, 32), dtype=torch.int32, device=device)
-            if fixed_score_groups else None
-        )
+        groups_symbol = "kvip_fixed_q4_reassign_cold_groups" if score_reassign else "kvip_fixed_q4_score_groups"
+        groups_fn = getattr(self.rotating.library, groups_symbol, None)
+        self.fixed_score_ready = None
+        if groups_fn is not None:
+            groups_fn.argtypes = [ctypes.POINTER(type(shape))]
+            groups_fn.restype = ctypes.c_uint32
+            groups = groups_fn(ctypes.byref(shape))
+            if groups:
+                self.fixed_score_ready = torch.empty((2 * groups, 32), dtype=torch.int32, device=device)
+        if score_reassign and self.fixed_score_ready is None:
+            raise ValueError("Cold Score reassignment is unavailable for this shape or bridge")
         blob = struct.pack(
             "<6Q2I9Q",
             forward.workspace.data_ptr(),
@@ -150,3 +151,30 @@ class TerminalLeaseBinding:
         encoded = torch.tensor(list(struct.pack("<Q", address)), dtype=torch.uint8, device=device)
         self.workspace[offset : offset + encoded.numel()].copy_(encoded)
         self.window_q1_scratch = scratch
+
+    def attach_topk_snapshots(self):
+        """Bind opt-in GM snapshots before capturing the packed graph."""
+        shape = self.rotating.runtime_shape
+        if shape.batch != 32 or getattr(self, "large_window_queries_per_worker", None) != 1:
+            raise ValueError("TopK snapshots require BS32 with fixed large-window Q1")
+        if hasattr(self, "topk_snapshots"):
+            raise ValueError("Terminal TopK snapshots are already attached")
+        torch, device = self.rotating.torch, self.rotating.device
+        # Each phase contains one 128-byte header and 2048 physical IDs.
+        snapshots = torch.zeros((shape.batch, 4, 3, 32 + 2048), dtype=torch.int32, device=device)
+        offset = struct.calcsize("<6Q2I6Q")  # terminal_runtime::Binding::reserved[6]
+        encoded = torch.tensor(list(struct.pack("<Q", snapshots.data_ptr())), dtype=torch.uint8, device=device)
+        self.workspace[offset : offset + encoded.numel()].copy_(encoded)
+        self.topk_snapshots = snapshots
+
+    def attach_score_group_receipts(self):
+        """Record which Cold groups completed work in each window of a trace replay."""
+        if not getattr(self, "score_reassign", False) or hasattr(self, "score_group_receipts"):
+            raise ValueError("Expected an uninstrumented Cold Score candidate")
+        torch, device = self.rotating.torch, self.rotating.device
+        groups = self.fixed_score_ready.shape[0] // 2
+        receipts = torch.zeros((groups, 32), dtype=torch.int32, device=device)
+        offset = struct.calcsize("<6Q2I7Q")  # terminal_runtime::Binding::reserved[7]
+        encoded = torch.tensor(list(struct.pack("<Q", receipts.data_ptr())), dtype=torch.uint8, device=device)
+        self.workspace[offset : offset + encoded.numel()].copy_(encoded)
+        self.score_group_receipts = receipts

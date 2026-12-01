@@ -102,7 +102,7 @@ def check_contracts(transport):
         else:
             rows.append(dict(case=name, correctness='FAIL', detail='invalid input accepted'))
 
-    for batch in (0, 17, 32):
+    for batch in (0, 17, 33):
         if transport == 'urma':
             from kvip.operators.lifetch.binding import LIFetchBinding
             rejected(f'reject_bs{batch}', lambda b=batch: LIFetchBinding(

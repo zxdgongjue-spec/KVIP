@@ -3,6 +3,7 @@
 #include "window_types.h"
 #if defined(__CCE_AICORE__)
 #include "shadow_exchange_parallel.h"
+#include "indexer/topk_snapshots.h"
 using namespace pipeline_ab;
 // Reuse dead TopK scratch: the original hash checks and swap plans need 20.5 KiB.
 constexpr uint32_t TAIL_SRCSET=0, TAIL_DSTSET=2048, TAIL_PLAN_SRC=4096,
@@ -140,6 +141,11 @@ __aicore__ inline void RunTerminalRow(GM_ADDR binding, uint32_t b, uint32_t q){
   }
  }else{
   topkError=op.template TerminalQueryRuntime<false>(query,scanHistory);
+ }
+ if constexpr (LargeBatch) {
+  auto snapshots=reinterpret_cast<__gm__ uint32_t*>(runtime->reserved[6]);
+  if(snapshots)topk_snapshots::Capture<true>(ctx,snapshots,query,topk_snapshots::TerminalTopK,
+     reinterpret_cast<__ubuf__ uint32_t*>(op.TerminalIds().GetPhyAddr()));
  }
  uint32_t ownError=topkError;if(profile)ts[2]=GetSystemCycle();Signal(flags,q,generation);
  auto postWork=op.TerminalWork(),postIds=op.TerminalCompact(),postScratch=op.TerminalScratch();

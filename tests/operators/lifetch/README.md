@@ -139,22 +139,50 @@ bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed "$G2_TRACE"
 
 ## 末窗 Q 分工
 
-LIFetch 在图捕获前按 bridge 和 shape 选择路径。支持的小 batch 默认使用末窗四路 Q1，支持的原生大 batch 默认使用 AUTO（mode 0）。在创建绑定前设置 `KVIP_LIFETCH_WINDOW_Q=0` 可恢复原窗口路径。Python 绑定也支持 `window_q=False`。使用原 MR39 的形状支持检查，包括 131072 物理历史和 16384 resident。旧 bridge、UBmem 和其他形状沿用原路由。
+LIFetch 在图捕获前检查 bridge 和输入形状。同步自 MR46 `72c41919` 的默认路径如下。
 
-沿用原 A5 launcher 运行对照。小 batch 的 `on` 与原生大 batch 的 `deferred_auto` 走上述默认路由。脚本显式关闭 `off`／`native`，固定 Q1、Q2、Q4 保留独立的大 batch 路线。
+- **BS1／2** 在支持的 fixed-Q4 输入上使用末窗四路 Q1，Cold Score 的 MIX 组数分别由 8 增至 16、16 增至 32，缩短每个生产组扫描的 history。
+- **BS4／8** 使用末窗四路 Q1。Cold Score 在 W2／W3 重新分配部分分片，避开前一窗仍在执行轮值 Service 的生产组。末窗各 Q 独立排名，仍由同一个请求 owner 汇合、去重和提交预取。
+- **BS16 及以上** 默认使用原生融合。大 batch 的末窗 TopK 和预取仍按请求就绪推进。全局开关 `KVIP_LIFETCH_WINDOW_Q=1` 保持原生默认，独立末窗实验通过显式模式选择。
+
+Cold Score 重分配要求 bridge 支持对应形状，包括 131072 物理 history、16384 resident 和固定的 Service 分组。只支持普通 Q1 的旧 bridge 可回退到普通 Q1。设置 `KVIP_LIFETCH_WINDOW_Q=0` 或 `window_q=False` 可选原生窗口路径。Python 绑定的 `score_reassign=False` 可保留普通 Q1 对照。
+
+公共入口仍为 `test_lifetch.py`。原 A5 launcher 的 `packed-synthetic` 使用当前默认策略，`packed-q1-pair` 的 `on` 显式测试普通 Q1（含 BS16），`off` 和宽批的 `native` 显式测试原生窗口。更换此版本时需用同一提交重建 host bridge 和设备算子，再重新捕获 Graph。
 
 ```bash
+# 在现有 A5 容器内配对串行和默认融合，支持全部九档。
+bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-synthetic
+
+# 支持只选择目标 batch。
+bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-synthetic --batch 4 --batch 28
+
+# 保留普通 Q1 和显式宽批策略的实验入口。
 bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-q1-pair
 bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-large-q1-pair
 bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-large-q-policy
-# 只对照原生、一波 Q2 和默认 AUTO
-bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-large-q-policy --q-policy q2 auto
-# 只跑原五档，保留串行 oracle 和末窗 Q1 开关对照
-bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-q1-pair \
-  --batch 1 --batch 2 --batch 4 --batch 8 --batch 16
 ```
 
-在模式名后加 `--dry-run` 查看计划。大 batch 对照固定 BS20/24/28/32、Q4、W4、目标 miss 10% 和正常预取。固定宽度 Q1/Q2/Q4 表示每 AIV 分别处理 1/2/4 个 Q。AUTO 估计各 Q 的新增待扫 tile 数，在 64 AIV 内选择单波分工。每请求由一个 owner 汇合、去重并提交 WQE。正式脚本记录实际 kernel、检查逐 Q 完成回执和分工，把整图、阶段和 Get 对账写入 `RESULT_ROOT/summary.csv` 与 `packed_summary.json`。可选 `--keep-trace` 保留原始 profiler 文件。
+在模式名后加 `--dry-run` 查看计划。大 batch 对照固定 BS20／24／28／32、Q4、W4、目标 miss 10% 和正常预取。固定宽度 Q1／Q2／Q4 表示每 AIV 分别处理 1／2／4 个 Q。可用 `--q-policy q2` 只比较原生和固定 Q2，也可显式选择 `auto`。正式脚本记录实际 kernel、检查逐 Q 完成回执和分工，把整图、阶段和 Get 对账写入 `RESULT_ROOT/summary.csv` 与 `packed_summary.json`。可选 `--keep-trace` 保留原始 profiler 文件。
+
+### A5 实测结果
+
+两轮均为 Q4、128K history、16K resident、miss 10%、32 heads、请求 W4、预取预算与起始排名 1024、seed 43。正反序双 block，每图十次独立调用、预热四次。表内为 KV ready Graph Event 每调用均值（µs），已列出的实验臂均通过正确性校验。
+
+| BS | `be893ded` 串行 | `be893ded` 原生 | `be893ded` 分核候选一 | `be893ded` 分核候选二 | `af52a02b` 原生 | `bbe9cd60` 原生 | 宽批原生 Δ | 两臂 Get/调用 |
+|---:|---:|---:|---|---|---:|---:|---:|---:|
+| 1 | 268.11 | 188.35 | 末窗 Q1 145.78 | Q1＋Cold 135.03 | — | — | — | — |
+| 2 | 273.35 | 240.55 | 末窗 Q1 215.11 | Q1＋Cold 211.07 | — | — | — | — |
+| 4 | 288.74 | 254.09 | 末窗 Q1 230.55 | Q1＋Cold 226.36 | — | — | — | — |
+| 8 | 306.93 | 279.43 | 末窗 Q1 259.33 | Q1＋Cold 257.73 | — | — | — | — |
+| 16 | 357.07 | 328.56 | 末窗 Q1 339.95 | 末窗 Q2 354.63 | — | — | — | — |
+| 20 | 440.23 | 414.65 | 延后末窗 dense Q2 453.71 | 延后末窗 Q4 439.95 | 412.58 | 413.37 | +0.19% | 720 |
+| 24 | 456.13 | 458.18 | 延后末窗 dense Q2 488.32 | 延后末窗 Q4 491.99 | 453.09 | 453.35 | +0.06% | 864 |
+| 28 | 481.76 | 523.61 | 延后末窗 dense Q2 545.78 | 延后末窗 Q4 567.73 | 531.46 | 528.59 | −0.54% | 1008 |
+| 32 | 498.82 | 592.22 | 延后末窗 dense Q2 615.77 | 延后末窗 Q4 630.05 | 593.88 | 599.33 | +0.92% | 1152 |
+
+BS1／2／4／8 的 Q1＋Cold 较同轮原生分别降低 **28.31%／12.26%／10.91%／7.77%**。BS16 原生在该轮最快。宽批原生 Δ 以 `af52a02b` 为基线，负值表示更快。四档差异均小于 1%，逐档 Get 总数一致。在单独的 `be893ded` 九档试验中，BS28／32 的原生融合仍比同轮串行慢 41.85／93.40 µs。
+
+九档原始结果标识为 `mr46-paired-card0.zojqp4dh`，宽批复测为 `mr46-native-parallel._lesc37p`。小批数据来自显式实验臂，宽批来自原生两臂复测。MR41 同步提交的 A5 重建和实测仍待执行。
 
 ## 12 号机 Q1/W2 加倍复测
 

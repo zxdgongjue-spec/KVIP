@@ -56,7 +56,8 @@ def check_scores(inputs, selected, serial):
 KERNEL_SUFFIX = r"(?:(?:_[0-9]+)|(?:_mix_ai[cv])|(?:_ai[cv]))*"
 
 
-def fixed_stage_records(events, scope, *, fused, batch, strict_bounds=False, large_window_queries_per_worker=None):
+def fixed_stage_records(events, scope, *, fused, batch, strict_bounds=False, large_window_queries_per_worker=None,
+                        score_reassign=False):
     """Read raw, scope-relative CANN records, including both sides of MIX tasks."""
     from decimal import Decimal
 
@@ -84,8 +85,12 @@ def fixed_stage_records(events, scope, *, fused, batch, strict_bounds=False, lar
         names = {"pr30_li": ("v9_li_kernel", "v9_li_window_q1_threshold", "v9_li_window_q1_cold"),
                  "tail": ("v9_parallel_terminal",)}
     elif fused and batch < 16:
-        names = {"LI1": ("v9_li_fixed_hot",), "LI2": ("v9_li_kernel_1",),
-                 "LI3": ("v9_li_fixed_cold",), "tail": ("v9_parallel_terminal",)}
+        hot, cold = (
+            ("v9_li_fixed_reassign_hot", "v9_li_fixed_reassign_cold") if score_reassign
+            else ("v9_li_fixed_hot", "v9_li_fixed_cold")
+        )
+        names = {"LI1": (hot,), "LI2": ("v9_li_kernel_1",),
+                 "LI3": (cold,), "tail": ("v9_parallel_terminal",)}
     names_re = {key: re.compile("(?:" + "|".join(aliases) + ")" + KERNEL_SUFFIX, re.I) for key, aliases in names.items()}
     stages = {key: [] for key in names}
     hardware_pids = {
@@ -174,10 +179,12 @@ def fixed_invocation_intervals(stages, scope):
     return intervals
 
 
-def large_account(events, scope, elapsed, *, fused=True, batch=32, large_window_queries_per_worker=None):
+def large_account(events, scope, elapsed, *, fused=True, batch=32, large_window_queries_per_worker=None,
+                  score_reassign=False):
     """Recognize CANN device names and task types in one restored graph."""
     stages = fixed_stage_records(events, scope, fused=fused, batch=batch,
-                                 large_window_queries_per_worker=large_window_queries_per_worker)
+                                 large_window_queries_per_worker=large_window_queries_per_worker,
+                                 score_reassign=score_reassign)
     return dict(intervals_us=fixed_invocation_intervals(stages, scope), event_us=elapsed)
 
 
@@ -570,10 +577,12 @@ def measured_replays(ex, proofs, serial, torch, states, sequence, config, direct
         profiler.export_chrome_trace(str(trace.resolve()))
         data = json.loads(trace.read_text())
         events = data["traceEvents"] if isinstance(data, dict) else data
-        mode = getattr(state.forward.terminal, "large_window_queries_per_worker", None) if fused else None
+        terminal = state.forward.terminal if fused else None
+        mode = getattr(terminal, "large_window_queries_per_worker", None)
+        score_reassign = getattr(terminal, "score_reassign", False)
         for scope, event_us in zip(scopes, elapsed):
             account = large_account(events, scope, event_us, fused=fused, batch=state.batch,
-                                    large_window_queries_per_worker=mode)
+                                    large_window_queries_per_worker=mode, score_reassign=score_reassign)
             measurements.append(stage_sample(account, fused))
         if fused:
             mhz = state.forward.calibrate_counter_mhz()
@@ -685,6 +694,7 @@ def selected_device(device, physical_npu):
 
 def run(args):
     os.environ.pop("KVIP_LARGE_WINDOW_QUERIES_PER_WORKER", None)
+    os.environ["KVIP_BENCH_EXPLICIT_Q1"] = "1" if args.window_q1 else "0"
     if args.native_window:
         os.environ["KVIP_LIFETCH_WINDOW_Q"] = "0"
     elif args.window_q1 or args.large_window_queries_per_worker is not None:
@@ -829,15 +839,19 @@ def run(args):
         from fixed_q4_packed_worker import measure_packed, save_packed
         def benchmark(torch, states, sequence, config, directory, *, fused):
             mode = None
+            score_reassign = False
             if fused:
                 terminals = [state.forward.terminal for state in states]
                 active = [getattr(terminal, "window_q1_scratch", None) is not None for terminal in terminals]
                 modes = [getattr(terminal, "large_window_queries_per_worker", None) for terminal in terminals]
+                score_reassign = getattr(terminals[0], "score_reassign", False)
                 if any((on, width) != (active[0], modes[0]) for on, width in zip(active, modes, strict=True)):
                     raise ValueError("Packed invocations use inconsistent Q window routes")
+                if any(getattr(terminal, "score_reassign", False) != score_reassign for terminal in terminals):
+                    raise ValueError("Packed invocations use inconsistent Cold Score routes")
                 mode = modes[0]
                 if ((args.native_window and active[0])
-                        or (args.window_q1 and (not active[0] or mode is not None))
+                        or (args.window_q1 and (not active[0] or mode is not None or score_reassign))
                         or (args.large_window_queries_per_worker is not None
                             and (not active[0] or mode != args.large_window_queries_per_worker))):
                     raise ValueError("The packed fused graph did not bind the requested Q window route")
@@ -845,14 +859,15 @@ def run(args):
                     with Path(states[0].rotating.library._name).open("rb") as stream:
                         proofs["fused_bridge_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
                 proofs["window_q1_enabled"] = active[0] and mode is None
+                proofs["score_reassign"] = score_reassign
                 if args.batch in BATCHES:
                     proofs["large_window_queries_per_worker"] = mode
                 route = "native"
                 if active[0]:
                     route = "small-q1" if mode is None else f"large-policy-{mode}"
-                print(f"WINDOW_Q route={route}", flush=True)
+                print(f"WINDOW_Q route={route} score_reassign={int(score_reassign)}", flush=True)
             return measure_packed(ex, proofs, serial, torch, states, sequence, config, directory,
-                                  fused=fused, large_window_queries_per_worker=mode)
+                                  fused=fused, large_window_queries_per_worker=mode, score_reassign=score_reassign)
     else:
         benchmark = partial(measured_replays, ex, proofs, serial)
     result = ex.run_path(
@@ -1012,7 +1027,7 @@ def parse_args(argv=None):
     parser.add_argument("--q1-study", action="store_true", help="Use a fresh oracle from the fixed-Q4 Q1 revision")
     candidate = parser.add_mutually_exclusive_group()
     candidate.add_argument("--native-window", action="store_true", help="Disable Q window optimization for the native control")
-    candidate.add_argument("--window-q1", action="store_true", help="Check the default small-batch Q1 route")
+    candidate.add_argument("--window-q1", action="store_true", help="Force the plain Q1 route for comparison")
     candidate.add_argument("--large-window-queries-per-worker", type=int, choices=tuple(LARGE_WINDOW_FINAL_KERNELS),
                            help="Defer the last window of a native large fused arm")
     source = parser.add_mutually_exclusive_group(required=True)

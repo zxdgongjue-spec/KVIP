@@ -62,6 +62,15 @@ class PackedAttribution(unittest.TestCase):
         self.assertEqual(result["mean_us"]["tail"], 12.5)
         self.assertEqual(result["graph_mean_us"], 100)
 
+    def test_cold_score_reassign_requires_matching_kernel_symbols(self):
+        names = ["v9_li_fixed_reassign_hot", "v9_li_kernel_1",
+                 "v9_li_fixed_reassign_cold", "v9_parallel_terminal"]
+        events = fixture(names)
+        result = packed_account(events, "scope", 1000, fused=True, batch=4, score_reassign=True)
+        self.assertEqual(result["mean_us"]["LI"], 14)
+        with self.assertRaisesRegex(ValueError, "Unattributed device task"):
+            packed_account(events, "scope", 1000, fused=True, batch=4)
+
     def test_incomplete_and_invalid_traces_rejected(self):
         names = ["v9_li_kernel", "v9_li_kernel_1", "v9_li_kernel_2", "v9_parallel_terminal"]
         events = fixture(names)
