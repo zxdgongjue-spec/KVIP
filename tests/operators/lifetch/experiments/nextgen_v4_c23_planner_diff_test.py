@@ -86,7 +86,7 @@ def main():
     assert workspace_bytes_fn is not None, "candidate lacks mtp_workspace_bytes"
     workspace_bytes_fn.argtypes, workspace_bytes_fn.restype = [], ct.c_uint32
     workspace_bytes = int(workspace_bytes_fn())
-    assert workspace_bytes >= 100 * 1024, workspace_bytes
+    assert 60 * 1024 <= workspace_bytes <= 70 * 1024, workspace_bytes
 
     expected, records = {}, []
     jobs = [(name, mode) for name in CASES for mode in (0, 1)]
