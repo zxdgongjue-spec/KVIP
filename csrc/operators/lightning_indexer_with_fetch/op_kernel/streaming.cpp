@@ -255,7 +255,12 @@ __aicore__ inline void Producer(__gm__ Args* a, uint32_t b) {
    count[0]=kLruSlots;kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(count),4);
   }
   kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(status),128);
-  for(uint32_t q=0;q<kFlagCount;++q){if(q==6 || (q>=7 && q<12))continue;flags[q].count=0;flags[q].error=inputError;flags[q].ready=1;kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(flags+q),kBatchFlagPayloadBytes);}
+  for(uint32_t q=0;q<kFlagCount;++q){if(q>=6&&q<12)continue;flags[q].count=0;flags[q].error=inputError;flags[q].ready=1;kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(flags+q),kBatchFlagPayloadBytes);}
+  // FinalizeStreaming waits on 6..11 unconditionally. Returning here without
+  // publishing them turns a known cause into a full deadline burn: the row ends
+  // as kCqTimeout and the reason the producer already had is destroyed. Publish
+  // the same error on 6..11 so the finalize gate reports the real code.
+  for(uint32_t q=6;q<12;++q){flags[q].count=0;flags[q].error=inputError;flags[q].ready=1;kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(flags+q),kBatchFlagPayloadBytes);}
   return;}
  TPipe pipe;TBuf<TPosition::VECCALC> scratch;pipe.InitBuffer(scratch,kFinalScratchBytes);auto local=scratch.Get<uint32_t>();
  Simt::VF_CALL<PublishPrefetch>(Simt::Dim3{512,1,1},reinterpret_cast<__gm__ uint32_t*>(ctx->changes)+b*10240,
@@ -1065,10 +1070,11 @@ __aicore__ inline void FinalizeStreaming(__gm__ Args* a,uint32_t b){
  if(profile){ft[4]=GetSystemCycle();ft[5]=polls;ft[6]=drain;ft[7]=arrival;}error|=row->error;flags[7].error=error;flags[7].ready=1;
  kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(flags+7),kBatchFlagPayloadBytes);
  uint32_t deferredPrefix=0;
+ uint32_t timedOut=0;
  for(uint32_t f=6;f<12;++f){uint64_t start=GetSystemCycle();if(profile)ft[8+2*(f-6)]=start;while(true){
   kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(flags+f),kBatchFlagPayloadBytes);
   if(flags[f].ready){error|=flags[f].error;break;}
-  if(GetSystemCycle()-start>5000000000ULL){error|=kvaf_device::kCqTimeout;break;}}
+  if(GetSystemCycle()-start>5000000000ULL){error|=kvaf_device::kCqTimeout;timedOut|=1U<<(f-6);break;}}
   if(profile)ft[9+2*(f-6)]=GetSystemCycle();
   if(f==6 && (a->prefetchCount & 0x10000000U)){
    if(profile)ft[20]=GetSystemCycle();
@@ -1087,6 +1093,11 @@ __aicore__ inline void FinalizeStreaming(__gm__ Args* a,uint32_t b){
  // can finish concurrently; retain its error even if the updater exited early.
  error|=AwaitPublication(flags+4);
 #endif
+ // Bit k of ft[2] names the stage that never published (flags[6+k]); ft[3] is
+ // the accumulated error at that point. Six zero bits with a timeout error
+ // means the deadline came from a wait outside this loop.
+ if(profile){ft[2]=timedOut;ft[3]=error;}
+ kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(ft),4*8);
 #if !V9_UBMEM
  if(!profile && !error && (a->prefetchCount&0x10000000U) && shape.finalWorkers==4 && ctx->hotValid){
   TPipe pipe;TBuf<TPosition::VECCALC> storage;pipe.InitBuffer(storage,64);
