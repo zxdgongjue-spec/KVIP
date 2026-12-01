@@ -18,7 +18,8 @@ ARMS = {"row_order": 0, "stage_order": 1, "fine_order": 2}
 
 
 def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, clocks=False,
-          visibility=False, ready_prefix=False, final_batches=4, final_shape="original", post_cores=0):
+          visibility=False, ready_prefix=False, final_batches=4, final_shape="original", post_cores=0,
+          row_owned_prefetch=False):
     from kvip.runtime.build import build_failure, kvaf_build_paths
 
     cann, headers = kvaf_build_paths(sdk_build)
@@ -30,6 +31,8 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
                                    "retained_top.h", "window_gate.h")]
     sources += [support / "bs20_overlap_native" / n for n in ("near_row.h","ahead.h")]
     sources += [support / "terminal_two_row_native" / n for n in ("resume.h","device.h","binding_guard.h")]
+    if row_owned_prefetch and post_cores != 8:
+        raise ValueError("Row-owned prefetch requires eight private Post/CQ workers")
     if post_cores:
         if (post_cores not in (4, 8, 16) or batch != 32 or arm != "fine_order" or
                 flow or clocks or visibility or ready_prefix or final_batches != 4 or final_shape != "original"):
@@ -55,6 +58,8 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
     key = hashlib.sha256()
     if post_cores:
         key.update(f"dedicated-post-cores={post_cores}\0".encode())
+    if row_owned_prefetch:
+        key.update(b"row-owned-prefetch\0")
     if final_batches != 4:
         key.update(f"long-row-final-batches={final_batches}\0".encode())
     if final_shape != "original":
@@ -98,6 +103,7 @@ def build(timed_repo, normal, sdk_build, soc, arm, batch=20, *, flow=False, cloc
                      f"-DKVIP_STAGE_FLOW={int(flow)}", f"-DKVIP_STAGE_FINAL_BATCHES={final_batches}",
                      f"-DKVIP_STAGE_FINAL_SHAPE={final_shape}",
                      f"-DKVIP_FIXED_POST_CORES={post_cores}",
+                     *(["-DKVIP_FIXED_ROW_PREFETCH=1"] if row_owned_prefetch else []),
                      *(["-DKVIP_STAGE_CLOCKS=1"] if clocks else [])],
                     ["cmake", "--build", "build", "--target", "bs20_stages", "--parallel", "2"],
                 ):
@@ -119,7 +125,8 @@ def expected_table(values, batch=20):
     return table
 
 
-def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=None, ready_prefix=False, post_cores=0):
+def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=None, ready_prefix=False, post_cores=0,
+           row_owned_prefetch=False):
     batch=states[0].batch if states else 0
     if arm not in ARMS or batch not in BATCHES or any(s.batch!=batch or s.large_window_launch.window_policy!="four-ranks"
                          or s.large_window_launch.trace_only for s in states):
@@ -143,6 +150,10 @@ def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=
     final_batches = int(batches)
     final_shape = os.environ.get("KVIP_LARGE_MATRIX_FINAL_SHAPE", "original")
     options = {"ready_prefix": True} if ready_prefix else {}
+    if row_owned_prefetch:
+        if post_cores != 8:
+            raise ValueError("Row-owned prefetch requires eight private Post/CQ workers")
+        options["row_owned_prefetch"] = True
     if post_cores:
         if index_workers is not None or flow is not None or ready_prefix:
             raise ValueError("Dedicated Post has exclusive use of binding reserved[7]")
@@ -182,11 +193,14 @@ def attach(states,timed_repo,arm,final_counts=None, *, index_workers=None, flow=
         if arm == "fine_order" and int(target[14].item()) != (prior_policy.data_ptr() if prior_policy is not None else 0):
             raise ValueError("Terminal binding reserved[7] is occupied")
         if post_cores:
+            from dedicated_post_worker import SCRATCH_LINES
+            lines = SCRATCH_LINES + (batch if row_owned_prefetch else 0)
+            if fixed is not None and tuple(fixed.shape) != (lines, 16):
+                raise ValueError("Rebound dedicated tail requests a different row-clock workspace")
             if fixed is None:
                 if prior_policy is not None:
                     raise ValueError("Binding reserved[7] is already in use")
-                from dedicated_post_worker import SCRATCH_LINES
-                fixed = torch.zeros((SCRATCH_LINES, 16), dtype=torch.int64, device=state.device)
+                fixed = torch.zeros((lines, 16), dtype=torch.int64, device=state.device)
                 if fixed.data_ptr() % 128:
                     raise ValueError("Dedicated Post workspace requires 128-byte alignment")
                 state._dedicated_scratch = fixed

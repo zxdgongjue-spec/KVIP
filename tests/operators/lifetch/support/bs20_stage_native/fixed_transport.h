@@ -33,9 +33,57 @@ __aicore__ inline void Release(__gm__ uint64_t* line) {
     FlushLine(line);
 }
 
+#if KVIP_FIXED_ROW_PREFETCH
+// One writer per row. Words 0..3 describe the timed diagnostic, word 4 is
+// the release/acquire signal even when clocks are disabled.
+constexpr uint32_t kRowCompletionBase = 1 + 2*kQueries*kRows;
+__aicore__ inline uint32_t PrefetchCore(uint32_t team, uint32_t side) {
+    constexpr uint32_t postTeams = kAgents/4;
+    return team < postTeams ? 4*(team+postTeams) + 2 + side : 4*team + side;
+}
+__aicore__ inline __gm__ uint64_t* PrefetchCompletion(__gm__ Binding* r, uint32_t row) {
+    return reinterpret_cast<__gm__ uint64_t*>(r->reserved[7]) + kLineWords*(kRowCompletionBase+row);
+}
+__aicore__ inline void DrainIndexedRow(__gm__ Binding* r, __gm__ rotating::Context* ctx,
+                                       uint32_t row, uint32_t generation, uint32_t physicalCore) {
+    auto flags = reinterpret_cast<__gm__ uint32_t*>(r->flags) + terminal_runtime::RowFlagOffset(row);
+    // CompletePrefetch writes row metadata. Each Index slice must have published
+    // its same-generation completion before that shared row cache line is writable.
+    for (uint32_t q=0; q<kQueries; ++q) {
+        while (LoadScheduleWord(flags + (12+q)*32+30) != generation) {}
+    }
+    auto line = PrefetchCompletion(r,row);
+    FlushLine(line);
+    auto base = reinterpret_cast<__gm__ uint64_t*>(r->reserved[7]);
+    FlushLine(base);
+    const bool timed = base[1] != 0;
+    const uint64_t start = timed ? GetSystemCycle() : 0;
+    rotating::CompleteTerminalPrefetch(ctx,row);
+    if (timed) {
+        line[3] = GetSystemCycle();
+        line[2] = start;
+        line[1] = physicalCore+1;
+        line[0] = generation;
+    }
+    line[4] = generation;
+    FlushLine(line);
+}
+__aicore__ inline void AwaitRowPrefetch(__gm__ Binding* r, uint32_t row, uint32_t generation) {
+    auto line = PrefetchCompletion(r,row);
+    do { FlushLine(line); } while (reinterpret_cast<__gm__ volatile uint64_t*>(line)[4] != generation);
+}
+#endif
+
 __simt_vf__ __aicore__ LAUNCH_BOUND(128) inline void ClearFlags(__gm__ uint64_t* base, __gm__ uint32_t* flags) {
     uint32_t i = threadIdx.x;
     auto request = base + kLineWords * (1 + 2 * i);
+#if KVIP_FIXED_ROW_PREFETCH
+    if (i < kRows) {
+        auto completion = base + kLineWords*(kRowCompletionBase+i);
+        asc_stcg(completion+4, uint64_t(0));
+        if (asc_ldcg(base+1)) asc_stcg(completion, uint64_t(0));
+    }
+#endif
     asc_stcg(request, uint64_t(0));
     asc_stcg(request + kLineWords, uint64_t(0));
     asc_stcg(flags + uint64_t(i/4)*terminal_runtime::kFlagWordsPerRow
@@ -192,9 +240,13 @@ __aicore__ inline void Serve(__gm__ Binding* r, uint32_t agent, uint32_t physica
     }
     static_assert(nJobs <= 32, "one bit per assigned private Q");
     uint32_t active = UINT32_MAX >> (32 - nJobs);
+#if KVIP_FIXED_ROW_PREFETCH
+    while (active) {
+#else
     uint32_t prefetch = 0, idlePasses = 0, nextPrefetch = 0;
     while (active || prefetch) {
         bool progress = false;
+#endif
         for (uint32_t scan=active; scan; scan &= scan-1) {
             const uint32_t i = __builtin_ctz(scan), bit = 1U << i;
             auto& job = jobs[i];
@@ -206,19 +258,25 @@ __aicore__ inline void Serve(__gm__ Binding* r, uint32_t agent, uint32_t physica
                     // No private WQE was prepared. The original Q later checks its
                     // own SQ and records its empty status in parallel with the other Qs.
                     active &= ~bit;
+#if !KVIP_FIXED_ROW_PREFETCH
                     if (s.query == 1) {
                         s.phase = joint_tail::Phase::Prepared;
                         job.generation = ticket[8];
                         prefetch |= bit;
                     }
                     progress = true;
+#endif
                     continue;
                 }
                 Start(job,r,ctx,timed);
             }
+#if !KVIP_FIXED_ROW_PREFETCH
             auto seen = s.seen;
+#endif
             joint_tail::PollOne(s,job.port);
+#if !KVIP_FIXED_ROW_PREFETCH
             progress |= s.seen != seen;
+#endif
             if (joint_tail::PostOne(s,job.port) &&
                 job.port.Producer() != s.sqHead+s.ends[s.issued-1]) {
                 s.error = job.port.Invalid();
@@ -226,11 +284,16 @@ __aicore__ inline void Serve(__gm__ Binding* r, uint32_t agent, uint32_t physica
             }
             if (joint_tail::Settled(s)) {
                 active &= ~bit;
+#if KVIP_FIXED_ROW_PREFETCH
+                Finish(job,r,physicalCore);
+#else
                 if (s.query != 1) Finish(job,r,physicalCore);
                 else prefetch |= bit;
                 progress = true;
+#endif
             }
         }
+#if !KVIP_FIXED_ROW_PREFETCH
         uint32_t inspect = prefetch;
         if (active && !progress) {
             // A new prefetch completion can appear while every private CQ is
@@ -273,6 +336,7 @@ __aicore__ inline void Serve(__gm__ Binding* r, uint32_t agent, uint32_t physica
             FinishPrefetch(job,r,physicalCore);
             prefetch &= ~(1U << i);
         }
+#endif
     }
 }
 __aicore__ inline void LoadSettled(__gm__ Binding* r, uint32_t row, uint32_t q,
@@ -283,9 +347,13 @@ __aicore__ inline void LoadSettled(__gm__ Binding* r, uint32_t row, uint32_t q,
     auto line = Response(r,row,q);
     const bool empty = state.safe && !state.own;
     if (!empty) Await(r,row,q);
+#if KVIP_FIXED_ROW_PREFETCH
+    if (q == 1) AwaitRowPrefetch(r,row,state.generation);
+#else
     else if (q == 1) {
         do { FlushLine(line); } while (*reinterpret_cast<__gm__ volatile uint64_t*>(line) != 2);
     }
+#endif
     kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(p.queue),sizeof(*p.queue));
     kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(p.post),sizeof(*p.post));
     joint_tail::Begin(s,row,q);

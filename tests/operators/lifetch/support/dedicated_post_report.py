@@ -255,14 +255,19 @@ def recover_untimed_plan(out, group, dest):
     return False
 
 
-def reuse_plan(out, group):
+def reuse_plan(out, group, *, row_cq=False):
     """Ten independent calls require ten raw journals with reservation offsets. A hash or one diagnostic call cannot bind them."""
     dest = out / f"g{group}/frozen-plan.npz"
     if dest.is_file():
         print(f"PLAN G{group} source=current_run path={dest}")
         return
     pattern = f"large-q4-dedicated-post-{field(out,'site')}-NPU{field(out,'physical_npu')}-*"
-    for root in sorted(out.parent.glob(pattern), key=lambda r: r.stat().st_mtime_ns, reverse=True):
+    sources = [(r, candidate) for r in sorted(out.parent.glob(pattern), key=lambda r: r.stat().st_mtime_ns, reverse=True)]
+    if row_cq:
+        from dedicated_natural_report import candidate as natural_candidate
+        from dedicated_post_previous import roots
+        sources = [(r, natural_candidate) for r in roots(out, row_cq=True)] + sources
+    for root, reader in sources:
         if (root == out or not same_card(root,out) or not (root/f"g{group}/frozen-plan.npz").is_file()
                 or any(field(root,k) != field(out,k) for k in ("site", "kvaf", "kvaf_tree"))):
             continue
@@ -272,7 +277,7 @@ def reuse_plan(out, group):
                 if not (cell/"placement_verified").is_file():
                     continue
                 try:
-                    record = candidate(root, group, block, post)
+                    record = reader(root, group, block, post)
                 except (ValueError, KeyError, OSError, TypeError, IndexError):
                     continue
                 source = root/f"g{group}/frozen-plan.npz"
@@ -437,29 +442,31 @@ def report(out, group):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
-    for action in ("select", "original", "reuse-plan", "check", "report", "check-natural", "report-natural"):
+    for action in ("select", "original", "reuse-plan", "check", "report", "check-natural", "report-natural",
+                   "reuse-row-plan", "check-row-cq", "report-row-cq"):
         cmd = actions.add_parser(action)
         cmd.add_argument("out", type=Path)
         if action != "select":
             cmd.add_argument("group", type=int, choices=GROUPS)
-        if action in ("original", "check", "check-natural"):
+        if action in ("original", "check", "check-natural", "check-row-cq"):
             cmd.add_argument("block", type=int, choices=BLOCKS)
-        if action in ("check", "check-natural"):
+        if action in ("check", "check-natural", "check-row-cq"):
             cmd.add_argument("post", type=int, choices=CORES)
     args = parser.parse_args()
-    if args.action == "check-natural":
+    if args.action in ("check-natural", "check-row-cq"):
         import dedicated_natural_report as natural
-        natural.show_cell(natural.candidate(args.out, args.group, args.block, args.post),
+        natural.show_cell(natural.candidate(args.out, args.group, args.block, args.post,
+                                            row_cq=args.action == "check-row-cq"),
                           args.group, args.block, args.post)
-    elif args.action == "report-natural":
+    elif args.action in ("report-natural", "report-row-cq"):
         import dedicated_natural_report as natural
-        natural.report(args.out, args.group)
+        natural.report(args.out, args.group, row_cq=args.action == "report-row-cq")
     elif args.action == "select":
         select(args.out)
     elif args.action == "original":
         print(original(args.out, args.group, args.block) or "")
-    elif args.action == "reuse-plan":
-        reuse_plan(args.out, args.group)
+    elif args.action in ("reuse-plan", "reuse-row-plan"):
+        reuse_plan(args.out, args.group, row_cq=args.action == "reuse-row-plan")
     elif args.action == "check":
         r = candidate(args.out, args.group, args.block, args.post)
         print(f"G{args.group} BS32 P{args.post} block={args.block} CHECK TopK_score/KV/ordered_Index/"

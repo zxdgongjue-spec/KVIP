@@ -14,7 +14,7 @@ from reporting import atomic_json
 from window_tail_factorial_report import matching_serial
 
 
-def candidate(out, group, block, post):
+def candidate(out, group, block, post, *, row_cq=False):
     base = out / f"p{post}"
     times, version, identity = checked_block(out, group, 32, block,
         published=portable_summary(out, REFERENCE_FILE)[group, 32], results_root=base)
@@ -27,6 +27,8 @@ def candidate(out, group, block, post):
             and data.get("terminal_long_row_batches") == 4 and data.get("terminal_final_shape") == "original"
             and data.get("fixed_get_checked_calls") == data.get("four_batch_boundaries_checked_calls") == 10,
             f"Missing natural workload, dedicated roles, fixed-work audit or batch receipts at {cell}")
+    require(data.get("row_owned_prefetch", False) is row_cq and (not row_cq or post == 8),
+            f"Incorrect prefetch CQ ownership at {cell}")
     digest = data["fixed_plan_sha256"]
     require(DIGEST.fullmatch(digest) and sha(out/f"g{group}/frozen-plan.npz") == digest,
             f"Changed diagnostic plan at {cell}")
@@ -58,7 +60,7 @@ def candidate(out, group, block, post):
     require(event is not None, f"Missing ten-call event-only timing at {cell}")
     return dict(times=times, graph=event, cq=cq, clock_counts=clock_count, clock_exact=clock_exact,
                 workload=(work, traffic, cuts(traffic)), version=version, identity=identity,
-                digest=digest, fixed_work=fixed_work)
+                digest=digest, fixed_work=fixed_work, prefetch_clocks=data.get("row_prefetch_diagnostics"))
 
 
 @lru_cache(maxsize=48)
@@ -141,20 +143,42 @@ def paired(controls, candidates, key):
                 by_block_us=[controls[n][key] - candidates[n][key] for n in blocks])
 
 
+def row_clock_report(tag, rows):
+    checked = []
+    for block, data in rows.items():
+        calls = data["prefetch_clocks"]
+        require(calls and len(calls) == 10, f"Missing ten row-owned prefetch clock samples in block {block}")
+        for c in calls:
+            require(c["drained_rows"] == 32 and len(c["owners"]) == len(set(c["owners"])) == 32 and
+                    all(type(i) is int and 8 <= i < 64 for i in c["owners"]) and
+                    0 <= c["max_owner_drain_span_us"] <= c["last_prefetch_observed_from_entry_us"] and
+                    isfinite(c["last_prefetch_observed_from_entry_us"]),
+                    f"Invalid row-owned drain evidence in block {block}")
+        if data["clock_counts"] == 10:
+            checked.extend(calls)
+    keys = ("last_prefetch_observed_from_entry_us", "max_owner_drain_span_us")
+    means = {key: mean(c[key] for c in checked) if checked else None for key in keys}
+    print(f"{tag} P8 diagnostic_clock_graph last_prefetch_from_entry/max_row_drain_span_mean_us=" +
+          display(means.values()) + f" count_matched_calls={len(checked)}/20")
+    return dict(means_us=means, count_matched_calls=len(checked),
+                samples_by_block={b: d["prefetch_clocks"] for b, d in rows.items()})
+
+
 def show_cell(row, group, block, post):
     print(f"G{group} BS32 P{post} block={block} natural TopK_score/KV/ordered_Index/private_CQ=PASS "
           f"fixed_GET_separate_audit=10/10 event_graph/profiled_LI/profiled_tail_us=" +
           display((row["graph"], row["times"]["LI"], row["times"]["tail"])))
 
 
-def report(out, group):
-    from dedicated_post_previous import report_fixed_delta
+def report(out, group, *, row_cq=False):
+    from dedicated_post_previous import report_fixed_delta, report_previous_natural
 
     paths = {b: original(out, group, b) for b in BLOCKS}
     old = {b: reference(out, cell, group, b) for b, cell in paths.items() if cell}
     controls = {b: dict(r["times"], graph=r["event_graph"]) for b, r in old.items()}
-    cells = {p: {b: candidate(out, group, b, p) for b in BLOCKS} for p in CORES}
-    first = cells[16][1]
+    posts = (8,) if row_cq else CORES
+    cells = {p: {b: candidate(out, group, b, p, row_cq=row_cq) for b in BLOCKS} for p in posts}
+    first = cells[posts[0]][1]
     published = portable_summary(out, REFERENCE_FILE)[group, 32]
     serial = matching_serial(out, group, 32, published, first["identity"])
     tag = f"G{group} BS32"
@@ -212,8 +236,12 @@ def report(out, group):
                              paired=diffs, profiled_serial_gain_pct=graph_gain,
                              cq_diagnostic_count_matches={b:r["clock_counts"] for b,r in rows.items()},
                              cq_diagnostic_ordered_matches={b:r["clock_exact"] for b,r in rows.items()})
-        results[post]["vs_previous_fixed"] = report_fixed_delta(out, group, post, rows)
-    path = out / f"g{group}-bs32-dedicated-post-natural.json"
+        results[post]["vs_previous_fixed"] = report_fixed_delta(out, group, post, rows, row_cq=row_cq)
+        if row_cq:
+            results[post]["vs_previous_natural"] = report_previous_natural(out, group, post, rows)
+            results[post]["row_prefetch_clock_graph"] = row_clock_report(tag, rows)
+    study = "dedicated-post-row-cq" if row_cq else "dedicated-post-natural"
+    path = out / f"g{group}-bs32-{study}.json"
     atomic_json(path, dict(site=field(out,"site"), physical_npu=int(field(out,"physical_npu")), group=group,
                            batch=32, units="us", original_paths={b:str(c) for b,c in paths.items() if c},
                            same_card_serial=serial, fixed_diagnostic_plan_sha256=first["digest"],

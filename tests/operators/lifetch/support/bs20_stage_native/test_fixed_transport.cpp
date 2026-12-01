@@ -14,6 +14,7 @@
 struct { uint32_t x; } threadIdx;
 void asc_threadfence() {}
 template<typename T> void asc_stcg(T* p,T v) {*p=v;}
+template<typename T> T asc_ldcg(const T* p) {return *p;}
 enum class HardEvent { V_S };
 constexpr uint32_t EVENT_ID0=0;
 template<HardEvent> void SetFlag(uint32_t) {}
@@ -24,7 +25,17 @@ template<auto fn,typename... T> void VF_CALL(Dim3 dims,T... args) {
     for (uint32_t i=0; i<dims.x; ++i) {threadIdx.x=i; fn(args...);}
 }
 }
-namespace kvaf_device { void CleanCacheLines(uint8_t*,uint64_t) {} }
+namespace kvaf_device {
+uint64_t* delayedLine=nullptr;
+uint64_t generationToRelease=0;
+uint32_t pollsLeft=0;
+void CleanCacheLines(uint8_t* address,uint64_t){
+    if (delayedLine && address==reinterpret_cast<uint8_t*>(delayedLine) && --pollsLeft==0) {
+        delayedLine[4]=generationToRelease;
+        delayedLine=nullptr;
+    }
+}
+}
 uint64_t ticks=0;
 uint64_t GetSystemCycle(){return ++ticks;}
 namespace pipeline_ab {struct Args {uint64_t context;};}
@@ -34,10 +45,22 @@ struct Binding {uint64_t pipeline{},reserved[10]{},flags{},options{};};
 uint32_t RowFlagOffset(uint32_t row){return 1024*row;}
 }
 struct TerminalRowSchedule {uint32_t order[32];};
-uint32_t LoadScheduleWord(uint32_t* w){return *w;}
+// Delay the final Index worker across several polls in the row-owner case.
+uint32_t* delayedIndex = nullptr;
+uint32_t delayedReads = 0;
+uint32_t LoadScheduleWord(uint32_t* w){
+    if (w == delayedIndex && delayedReads) {
+        --delayedReads;
+        return *w - 1;
+    }
+    return *w;
+}
 namespace rotating {
 struct Context {uint64_t rowOwners; uint32_t drains[32];};
-void CompleteTerminalPrefetch(Context* c,uint32_t row){++c->drains[row];}
+void CompleteTerminalPrefetch(Context* c,uint32_t row){
+    assert(!delayedIndex || !delayedReads);
+    ++c->drains[row];
+}
 }
 struct RowState {
     uint32_t slotBase{}, generation{}, priorSlots{}, priorJournalCount{}, scan{}, total{}, topError{},
@@ -109,7 +132,7 @@ Port Bind(terminal_runtime::Binding*,rotating::Context*,uint32_t row,uint32_t q)
 #include "fixed_transport.h"
 
 int main() {
-    alignas(128) std::array<uint64_t,257*16> scratch{};
+    alignas(128) std::array<uint64_t,(257+32)*16> scratch{};
     // Use a nonidentity schedule and SQ/CQ cursors near wrap.
     TerminalRowSchedule schedule{};
     rotating::Context ctx{};
@@ -153,7 +176,33 @@ int main() {
             privateSeenByAgent=0;
             fixed_post::Serve(&r,agent,agent);
         }
+#if KVIP_FIXED_ROW_PREFETCH
+        assert(readyBeforePrivateCQ==0);
+        std::array<bool,64> owners{};
+        for (uint32_t team=0; team<16; ++team) {
+            for (uint32_t side=0; side<2; ++side) {
+                const uint32_t row=schedule.order[side ? 31-team : team];
+                const uint32_t core=fixed_post::PrefetchCore(team,side);
+                assert(core>=KVIP_FIXED_POST_CORES && core<owners.size() && !owners[core]);
+                owners[core]=true;
+                assert(ctx.drains[row]==oldDrains);
+                auto record=scratch.data()+(257+row)*16;
+                assert(record[4]==0);
+                delayedIndex=&flags[terminal_runtime::RowFlagOffset(row)+(12+3)*32+30];
+                delayedReads=3;
+                fixed_post::DrainIndexedRow(&r,&ctx,row,states[4*row].generation,core);
+                assert(delayedReads==0 && ctx.drains[row]==oldDrains+1);
+                delayedIndex=nullptr;
+                if (clocks) {
+                    assert(record[0]==states[4*row].generation && record[1]==core+1);
+                    assert(record[2] && record[2]<=record[3]);
+                }
+                assert(record[4]==states[4*row].generation);
+            }
+        }
+#else
         if (slowPrivate) assert(readyBeforePrivateCQ>0);
+#endif
         // Count only transport-core binds before the original Qs rejoin Index.
         assert(privateBinds==(run==4 ? 0U : slowPrivate ? 96U : 102U));
         for(uint32_t t=0;t<32;++t) {
@@ -163,7 +212,17 @@ int main() {
                 uint32_t i=row*4+q;auto& src=states[i];auto& queue=queues[i];
                 auto line=fixed_post::Response(&r,row,q);
                 joint_tail::Saved saved{};
+#if KVIP_FIXED_ROW_PREFETCH
+                if (q==1) {
+                    // The consumer must ignore a still-visible prior generation, even on an empty private Q.
+                    kvaf_device::delayedLine=fixed_post::PrefetchCompletion(&r,row);
+                    kvaf_device::delayedLine[4]=src.generation-1;
+                    kvaf_device::generationToRelease=src.generation;
+                    kvaf_device::pollsLeft=3;
+                }
+#endif
                 fixed_post::LoadSettled(&r,row,q,src,saved);
+                assert(!kvaf_device::delayedLine);
                 assert(joint_tail::Settled(saved) && line[0]==1 && line[10]==src.generation);
                 assert(saved.prefetched==(q==1));
                 assert(fixed_post::Request(&r,row,q)[15]==src.slotBase);

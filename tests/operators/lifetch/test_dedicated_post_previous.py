@@ -76,3 +76,89 @@ def test_refuses_unmatched_hardware_code_and_work(pair, fault):
     write(cell,rec)
     with pytest.raises(ValueError):
         previous.report_fixed_delta(out,7,8,rows)
+
+
+@pytest.fixture
+def row_pair(tmp_path):
+    out = natural_fixture(tmp_path)
+    root = tmp_path / f"large-q4-dedicated-post-natural-B20-NPU7-{previous.NATURAL}-boot"
+    shutil.copytree(out, root)
+    (root/"native.txt").write_text(previous.NATURAL)
+    rows, cells = {}, {}
+    for block in previous.BLOCKS:
+        relative = f"p8/g7/bs32/block{block}/fused"
+        oldfile = root / relative / "packed_result.json"
+        newfile = out / relative / "packed_result.json"
+        old = previous.load(oldfile)
+        old["identity"]["native"] = previous.NATURAL
+        # Make the natural timing deliberately different from the guarded one.
+        old["unprofiled_graph_us"] = [3000.] * 3
+        old["fixed_performance"] = dict(graph_protocol=old["graph_protocol"], unprofiled_graph_us=[5000.] * 3,
+            mean_us=dict(LI=200.,tail=250.), traffic=old["traffic"], li_binary_sha256="d"*64,
+            tail_binary_sha256=old["tail_binary_sha256"])
+        write(oldfile, old)
+        new = previous.load(newfile)
+        new["row_owned_prefetch"] = True
+        new["unprofiled_graph_us"] = [2900.] * 3
+        new["fixed_performance"] = dict(old["fixed_performance"], previous_cell=str(oldfile.parent),
+                                        unprofiled_graph_us=[4790.]*3, mean_us=dict(LI=199.,tail=230.),
+                                        row_owned_prefetch=True)
+        new["row_prefetch_diagnostics"] = [dict(drained_rows=32, owners=list(range(8,40)),
+            last_prefetch_observed_from_entry_us=300., max_owner_drain_span_us=7.)]*10
+        write(newfile, new)
+        rows[block] = natural.candidate(out,7,block,8,row_cq=True)
+        cells[block] = oldfile.parent
+    return out, root, rows, cells
+
+
+def test_new_report_pairs_natural_and_fixed_independently(row_pair):
+    out, _, _, cells = row_pair
+    assert previous.find_cell(out,7,1,8,cells[1]/"thp.json",row_cq=True) == cells[1]
+    natural.report(out,7,row_cq=True)
+    row = previous.load(out/"g7-bs32-dedicated-post-row-cq.json")["candidates"]["8"]
+    assert row["vs_previous_fixed"]["1"]["saved_us"] == dict(graph=21., LI=1., tail=20.)
+    assert row["vs_previous_natural"]["1"]["saved_us"]["graph"] == 10.
+    assert row["row_prefetch_clock_graph"]["means_us"]["max_owner_drain_span_us"] == 7.
+
+
+@pytest.mark.parametrize("fault", ["no_perf", "wrong_guard", "foreign_machine", "wrong_previous_tail", "ordered_tail"])
+def test_row_drain_refuses_to_substitute_another_measurement(row_pair, fault):
+    out, root, rows, cells = row_pair
+    path = cells[1]/"packed_result.json"
+    old = previous.load(path)
+    if fault == "no_perf":
+        del old["fixed_performance"]
+    elif fault == "wrong_guard":
+        old["fixed_performance"]["li_binary_sha256"] = "e"*64
+    elif fault == "foreign_machine":
+        (root/"machine_id.txt").write_text("foreign")
+    elif fault == "wrong_previous_tail":
+        old["fixed_performance"]["tail_binary_sha256"] = "e"*64
+    else:
+        old["fixed_work"][3]["tail_by_q"] = "e"*64
+    write(path,old)
+    if fault == "no_perf":
+        assert previous.find_cell(out,7,1,8,row_cq=True) is None
+        assert previous.find_cell(out,7,1,8,row_cq=True,need_fixed=False) == cells[1]
+    else:
+        with pytest.raises(ValueError):
+            previous.report_fixed_delta(out,7,8,rows,row_cq=True)
+
+
+def test_row_owned_plan_prefers_previous_natural_and_survives_relabeling(row_pair):
+    from dedicated_post_report import reuse_plan
+    out, _, _, _ = row_pair
+    path = out / "g7/frozen-plan.npz"
+    expected = path.read_bytes()
+    path.unlink()
+    reuse_plan(out,7,row_cq=True)
+    assert path.read_bytes() == expected
+
+
+def test_row_clocks_only_aggregate_count_matched_graphs(row_pair):
+    _, _, rows, _ = row_pair
+    rows[2]["clock_counts"] = 9
+    rows[2]["prefetch_clocks"][0]["last_prefetch_observed_from_entry_us"] = 9999.
+    isolated = natural.row_clock_report("G7 BS32", rows)
+    assert isolated["count_matched_calls"] == 10
+    assert isolated["means_us"]["last_prefetch_observed_from_entry_us"] == 300.

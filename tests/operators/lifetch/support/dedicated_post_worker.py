@@ -85,7 +85,10 @@ def seed_on_candidate(path, states, inputs, frozen, stream, quarantine):
 
 
 def read_cqs(scratch, tails, route, post_cores, mhz=None):
-    if scratch.shape != (SCRATCH_LINES, 16) or post_cores not in (4, 8, 16):
+    shapes = [(SCRATCH_LINES, 16)]
+    if post_cores == 8:
+        shapes.append((SCRATCH_LINES + BATCH, 16))
+    if scratch.shape not in shapes or post_cores not in (4, 8, 16):
         raise ValueError("Invalid dedicated Post/CQ geometry")
     entry = int(scratch[0, 0])
     if mhz is not None and (not np.isfinite(mhz) or mhz <= 0 or entry <= 0):
@@ -124,6 +127,31 @@ def read_cqs(scratch, tails, route, post_cores, mhz=None):
     return sample
 
 
+def read_row_prefetch(scratch, schedule, mhz):
+    """Decode the independent clock graph after the native four-Index completion fence."""
+    if (scratch.shape != (SCRATCH_LINES + BATCH, 16) or not np.isfinite(mhz)
+            or mhz <= 0 or int(scratch[0, 0]) <= 0):
+        raise ValueError("Invalid row-owned prefetch clock graph")
+    entry = int(scratch[0, 0])
+    rows = schedule["pairs"]
+    if len(rows) != 16 or any(len(pair) != 2 for pair in rows) or sorted(
+            r for pair in rows for r in pair) != list(range(BATCH)):
+        raise ValueError("Incomplete BS32 row schedule")
+    by_row = [None] * BATCH
+    for team, pair in enumerate(rows):
+        for side, row in enumerate(pair):
+            gen, owner, start, end, ready = map(int, scratch[SCRATCH_LINES + row, :5])
+            expected = 4*(team+2) + 2 + side if team < 2 else 4*team + side
+            qgen = int(scratch[1 + 2*(4*row + 1), 8])
+            if owner != expected + 1 or gen != qgen or ready != gen or not entry <= start <= end:
+                raise ValueError(f"R{row} incomplete, stale or foreign prefetch drain")
+            by_row[row] = dict(owner=owner - 1, start_us=(start - entry) / mhz,
+                               end_us=(end - entry) / mhz, span_us=(end - start) / mhz)
+    return dict(drained_rows=len(by_row), owners=sorted(r["owner"] for r in by_row), by_row=by_row,
+                last_prefetch_observed_from_entry_us=max(r["end_us"] for r in by_row),
+                max_owner_drain_span_us=max(r["span_us"] for r in by_row))
+
+
 class OrderedRound(FrozenPackedRound):
     def reset(self, state):
         super().reset(state)
@@ -156,6 +184,8 @@ def clock_replay(ex, torch, states, frozen, stream, *, clocks=True):
             states[0].lease.retain_graph(graph)
         for state in states:
             frozen.reset(state)
+            if clocks and state._dedicated_scratch.shape[0] > SCRATCH_LINES:
+                state._dedicated_scratch[SCRATCH_LINES:].zero_()
         stream.synchronize()
         pending = True
         graph.replay()
@@ -188,7 +218,7 @@ def verify_call(state, inputs, traffic, journal, cores, mhz=None):
     return route, work, clocks
 
 
-def bind_fixed(states, inputs, timed, journals, offsets, cores):
+def bind_fixed(states, inputs, timed, journals, offsets, cores, *, row_owned_prefetch=False):
     from large_two_cold import build
 
     launch = controlled_build(build)(*states[0].large_window_build_args)
@@ -204,7 +234,8 @@ def bind_fixed(states, inputs, timed, journals, offsets, cores):
         counts.append(final)
         state.large_window_launch = launch
         bind_ordered(state, journal)
-    symbol, key = attach(states, timed, "fine_order", final_counts=counts, post_cores=cores)
+    options = {"row_owned_prefetch": True} if row_owned_prefetch else {}
+    symbol, key = attach(states, timed, "fine_order", final_counts=counts, post_cores=cores, **options)
     if len({s._dedicated_scratch.data_ptr() for s in states}) != CALLS:
         raise ValueError("Two graph invocations alias the same Post/Index workspace")
     for state, offset in zip(states, offsets, strict=True):
@@ -216,10 +247,16 @@ def bind_fixed(states, inputs, timed, journals, offsets, cores):
 def natural_call(state, inputs, counts, schedule, cores, mhz=None):
     scratch = state._dedicated_scratch.cpu().numpy()
     sample = read_cqs(scratch, counts["row_query_final"], schedule, cores, mhz)
-    starts = scratch[1::2, 15].reshape(BATCH, 4)
+    starts = scratch[1:SCRATCH_LINES:2, 15].reshape(BATCH, 4)
     offsets = relative_offsets(counts, starts)
     journal = {}
     work = committed(state, inputs, counts, reservations=(starts, journal))
+    if mhz is not None and scratch.shape[0] > SCRATCH_LINES:
+        pre = read_row_prefetch(scratch, schedule, mhz)
+        last_private = sample["tail_entry_to_last_cq_us"]
+        pre["last_prefetch_minus_last_private_cq_us"] = (
+            None if last_private is None else pre["last_prefetch_observed_from_entry_us"] - last_private)
+        sample["row_prefetch"] = pre
     return sample, work, journal, offsets
 
 
@@ -272,11 +309,15 @@ def collect_natural(ex, proofs, torch, states, frozen, sequence, config, directo
     frozen.exact = 0
     mhz = clock_replay(ex, torch, states, frozen, stream)
     samples = []
+    row_clocks = []
+    row_owned = proofs.get("row_owned_prefetch", False)
     clock_match, clock_work_match = 0, 0
     for i, state in enumerate(states):
         frozen.validate(state, inputs, i)
         counts = frozen.traffic[i]
         sample, work, _, _ = natural_call(state, inputs, counts, read_schedule(state, "fine_order"), cores, mhz)
+        if row_owned:
+            row_clocks.append(sample.pop("row_prefetch"))
         samples.append(sample)
         same_counts = all(counts[k] == official[i][k] for k in ("row_window_prefetch", "row_query_final"))
         clock_match += int(same_counts)
@@ -287,12 +328,13 @@ def collect_natural(ex, proofs, torch, states, frozen, sequence, config, directo
         frozen.reset(state)
     stream.synchronize()
     journals, offsets = load_plan(path)
-    fixed_li, symbol, _ = bind_fixed(states, inputs, timed, journals, offsets, cores)
+    opts = {"row_owned_prefetch": True} if row_owned else {}
+    fixed_li, symbol, _ = bind_fixed(states, inputs, timed, journals, offsets, cores, **opts)
     frozen.traffic = []
     frozen.exact = 0
     previous = os.environ.get("PEER_DEDICATED_PREVIOUS_CELL")
     if previous:
-        perf = dict(previous_cell=previous, li_binary_sha256=sha256(fixed_li.matrix_library),
+        perf = dict(previous_cell=previous, row_owned_prefetch=row_owned, li_binary_sha256=sha256(fixed_li.matrix_library),
                     tail_binary_sha256=sha256(states[0]._bs20_stage_libraries[-1]._name))
         time_fixed(ex, torch, states, sequence, config, Path(directory).parent/"frozen-performance",
                    frozen, symbol, perf)
@@ -306,6 +348,8 @@ def collect_natural(ex, proofs, torch, states, frozen, sequence, config, directo
             frozen.validate(state, inputs, i)
         _, work, _ = verify_call(state, inputs, frozen.traffic[i], journal, cores)
         fixed_work.append(work)
+    if row_owned:
+        proofs["row_prefetch_diagnostics"] = row_clocks
     proofs.update(committed_work=measured, dedicated_post_cores=cores, dedicated_first_last=samples,
                   dedicated_clock_match_calls=clock_match, dedicated_clock_work_matches=clock_work_match,
                   dedicated_counter_mhz=mhz, four_batch_boundaries_checked_calls=len(measured),

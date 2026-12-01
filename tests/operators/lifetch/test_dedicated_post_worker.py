@@ -13,7 +13,8 @@ from four_rank_tail_clocks import expected_final_prefixes
 
 
 @pytest.mark.parametrize(("have_plan", "previous"), [(True, True), (True, False), (False, False)])
-def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path, monkeypatch, have_plan, previous):
+@pytest.mark.parametrize("by_row", [False, True])
+def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path, monkeypatch, have_plan, previous, by_row):
     import dedicated_post_worker as worker
 
     path = tmp_path / "journal.npz"
@@ -29,7 +30,8 @@ def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path,
                               _dedicated_scratch=Mock(data_ptr=lambda i=i: i), terminal_long_row_batches=4,
                               terminal_final_shape="original", pages=None) for i in range(10)]
     original = [dict(row_window_prefetch=[i], row_query_final=[i]) for i in range(10)]
-    proofs = dict(traffic=original, schedules=[None]*10)
+    width = 8 if by_row else 16
+    proofs = dict(traffic=original, schedules=[None]*10, row_owned_prefetch=by_row)
     events = []
     phase = "official"
     def validate(state, _, i):
@@ -47,18 +49,22 @@ def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path,
         return 1000 if clocks else None
 
     def read(state, inputs, counts, schedule, cores, mhz=None):
-        assert phase in ("official", "clock") and cores == 16
+        assert phase in ("official", "clock") and cores == width
         events.append(phase + "-read")
         i = state.index
         digest = "clock-other" if phase == "clock" and i == 2 else i
-        return {"us": i}, {"digest": digest}, {"index": i}, np.full((32,4), i)
+        stamps = dict(us=i)
+        if by_row and mhz:
+            stamps["row_prefetch"] = dict(drained_rows=32)
+        return stamps, {"digest": digest}, {"index": i}, np.full((32,4), i)
 
     def save(path, calls, offsets):
         assert not have_plan and [c["index"] for c in calls] == list(range(10))
         assert offsets.shape == (10,32,4)
         path.write_bytes(b"measured-plan")
 
-    def bind(states, inputs, timed, journals, offsets, cores):
+    def bind(states, inputs, timed, journals, offsets, cores, *, row_owned_prefetch=False):
+        assert row_owned_prefetch == by_row and cores == width
         assert events.count("restore") == 10 and stream.synchronize.called
         events.append("bind")
         return SimpleNamespace(matrix_library=path), "tail-symbol", None
@@ -79,13 +85,15 @@ def test_natural_evidence_precedes_fixed_audit_and_keeps_measured_work(tmp_path,
     monkeypatch.setattr(worker, "validate_physical_operands", lambda *_: None)
     monkeypatch.setattr(worker, "read_schedule", lambda *_: None)
     monkeypatch.setattr(worker, "verify_call", lambda state, *_: (None, state.index, None))
-    worker.collect_natural(None, proofs, torch, states, frozen, SimpleNamespace(inputs=None), None, tmp_path/"path", None, 16)
+    worker.collect_natural(None, proofs, torch, states, frozen, SimpleNamespace(inputs=None), None, tmp_path/"path", None, width)
     assert events == ["official-read"]*10 + ["clock"] + ["clock-read"]*10 + ["restore"]*10 + ["bind", "paired-time" if previous else "fixed"]
     assert proofs["committed_work"] == [{"digest":i} for i in range(10)]
     assert proofs["traffic"] == original and proofs["dedicated_clock_match_calls"] == 9
     assert proofs["dedicated_clock_work_matches"] == 8
     assert proofs["fixed_work"] == list(range(10)) and proofs["fixed_get_checked_calls"] == 10
+    assert len(proofs.get("row_prefetch_diagnostics", [])) == 10 * by_row
     if previous:
+        assert proofs["fixed_performance"]["row_owned_prefetch"] == by_row
         assert proofs["fixed_performance"]["previous_cell"] == str(tmp_path/"old-cell")
         assert proofs["fixed_performance"]["unprofiled_graph_us"] == [1000]*3
     else:
@@ -190,3 +198,38 @@ def test_receipts_require_actual_owners_and_same_prefixes(cores, has_get):
         data[pos+1,5] = 0
         with pytest.raises(ValueError,match="AIV"):
             read_cqs(data,tails,route,cores,1)
+
+
+@pytest.mark.parametrize("fault", [None, "old-generation", "wrong-owner", "clock", "unwritten", "stale-release"])
+def test_prefetch_clock_uses_actual_row_and_folds_only_after_all_index_chunks(fault):
+    from dedicated_post_worker import read_row_prefetch
+
+    rows = [[31-t, t] for t in range(16)]
+    data = np.zeros((SCRATCH_LINES + 32, 16), dtype=np.int64)
+    data[0, 0] = 100
+    for t, pair in enumerate(rows):
+        for side, row in enumerate(pair):
+            owner = 4 * (t+2) + 2 + side if t < 2 else 4*t + side
+            data[1 + 2*(4*row + 1), 8] = row + 5
+            data[SCRATCH_LINES + row, :5] = [row + 5, owner + 1, 117 + row, 120 + row, row + 5]
+    changed = data[SCRATCH_LINES + 31]
+    if fault is None:
+        stats = read_row_prefetch(data, {"pairs": rows}, 2)
+        assert stats["drained_rows"] == len(set(stats["owners"])) == 32
+        assert min(stats["owners"]) >= 8 and max(stats["owners"]) < 64
+        assert stats["last_prefetch_observed_from_entry_us"] == 25.5
+        assert stats["max_owner_drain_span_us"] == 1.5
+        assert stats["by_row"][31] == dict(owner=10, start_us=24., end_us=25.5, span_us=1.5)
+    else:
+        if fault == "old-generation":
+            changed[0] -= 1
+        elif fault == "wrong-owner":
+            changed[1] = 1
+        elif fault == "stale-release":
+            changed[4] = changed[0] - 1
+        elif fault == "clock":
+            changed[2] = changed[3] + 1
+        else:
+            changed[:] = 0
+        with pytest.raises(ValueError, match="R31"):
+            read_row_prefetch(data, {"pairs": rows}, 2)

@@ -80,6 +80,16 @@ __aicore__ inline void BorrowedIndex(GM_ADDR binding, uint32_t team, uint32_t q,
     FlushTracePair(r,rows,q);
     IndexBoth(binding,rows[0],rows[1],q,states,noTransport);
     PublishIndex(r,rows,q,states);
+#if KVIP_FIXED_ROW_PREFETCH
+    // Lanes 2 and 3 consume one borrowed row apiece. The donated Index has
+    // already been published for both rows before this lane can block.
+    const uint32_t side = q%2, block = GetBlockIdx();
+    if (block == fixed_post::PrefetchCore(team,side)) {
+        auto a = reinterpret_cast<__gm__ pipeline_ab::Args*>(r->pipeline);
+        auto c = reinterpret_cast<__gm__ rotating::Context*>(a->context);
+        fixed_post::DrainIndexedRow(r,c,rows[side],states[side].generation,block);
+    }
+#endif
 }
 
 __aicore__ inline void Run(GM_ADDR binding,const uint32_t* rows,uint32_t q,RowState* states) {
@@ -100,6 +110,13 @@ __aicore__ inline void Run(GM_ADDR binding,const uint32_t* rows,uint32_t q,RowSt
         IndexBoth(binding,rows[0],rows[1],q,states,noTransport);
         PublishIndex(r,rows,q,states);
         if (team < 2*kPostTeams) BorrowedIndex(binding,team-kPostTeams,q,noTransport);
+#if KVIP_FIXED_ROW_PREFETCH
+        // Lanes 0 and 1 each own one prefetch queue in their own row pair.
+        // All Index work of this lane, including both borrowed rows, is visible.
+        const uint32_t side = q%2;
+        if (block == fixed_post::PrefetchCore(team,side))
+            fixed_post::DrainIndexedRow(r,c,rows[side],states[side].generation,block);
+#endif
     }
 
     // Each original lane rejoins its original Q after both stages have
@@ -118,8 +135,8 @@ __aicore__ inline void Run(GM_ADDR binding,const uint32_t* rows,uint32_t q,RowSt
             trace[23] = response[4];
         }
         if (q == 1) {
-            // This lane may have cached the error word before its designated
-            // Post/CQ worker drained the final prefetch completion.
+            // The finishing lane must observe errors published by the worker
+            // that drained this row's prefetch queue.
             auto request = reinterpret_cast<__gm__ rotating::Row*>(c->rows) + row;
             kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(&request->error),
                                         sizeof(request->error));

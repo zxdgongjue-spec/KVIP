@@ -2,16 +2,21 @@
 run_dedicated_post() {
     local tool="$workers/dedicated_post_report.py"
     local group trace prepared_bank block post pair cell original basis placement backup
-    local check=check report=report
+    local check=check report=report seed=reuse-plan first=16
     if [[ ${PEER_MATRIX_STUDY:-} == dedicated-post-natural ]]; then
         check=check-natural
         report=report-natural
+    elif [[ ${PEER_MATRIX_STUDY:-} == dedicated-post-row-cq ]]; then
+        check=check-row-cq
+        report=report-row-cq
+        seed=reuse-row-plan
+        first=8
     fi
     local -a order
     "$PYTHON" -B "$tool" select "$out" >&3
     for group in 7 2; do
         matrix_prepare_group "$group"
-        "$PYTHON" -B "$tool" reuse-plan "$out" "$group" >&3
+        "$PYTHON" -B "$tool" "$seed" "$out" "$group" >&3
         export PEER_DEDICATED_JOURNAL="$out/g$group/frozen-plan.npz"
         for block in 1 2; do
             original=$("$PYTHON" -B "$tool" original "$out" "$group" "$block")
@@ -19,13 +24,17 @@ run_dedicated_post() {
             basis=
             if [[ -n $original ]]; then
                 basis="$original/thp.json"
-            elif [[ -f $out/p16/g$group/bs32/block1/fused/placement_verified ]]; then
-                basis="$out/p16/g$group/bs32/block1/fused/thp.json"
+            elif [[ -f $out/p$first/g$group/bs32/block1/fused/placement_verified ]]; then
+                basis="$out/p$first/g$group/bs32/block1/fused/thp.json"
             else
                 basis=$(matrix_local_placement "$group" 32 "$block")
             fi
             order=(16 8 4)
-            if [[ $block == 2 ]]; then order=(4 8 16); fi
+            if [[ $report == report-row-cq ]]; then
+                order=(8)
+            elif [[ $block == 2 ]]; then
+                order=(4 8 16)
+            fi
             for post in "${order[@]}"; do
                 pair="$out/p$post/g$group/bs32/block$block"
                 cell="$pair/fused"
@@ -34,7 +43,7 @@ run_dedicated_post() {
                     echo "REUSED G$group BS32 Post/CQ=$post block=$block" >&3
                     continue
                 fi
-                if [[ $check == check-natural ]]; then
+                if [[ $check != check ]]; then
                     PEER_DEDICATED_PREVIOUS_CELL=$("$PYTHON" -B "$workers/dedicated_post_previous.py" \
                         "$out" "$group" "$block" "$post" "$basis")
                     export PEER_DEDICATED_PREVIOUS_CELL

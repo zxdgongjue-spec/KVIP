@@ -24,6 +24,11 @@ if(NOT KVIP_FIXED_POST_CORES MATCHES "^(0|4|8|16)$" OR
    (KVIP_FIXED_POST_CORES AND (NOT KVIP_STAGE_BATCH EQUAL 32 OR NOT KVIP_STAGE_ORDER EQUAL 2)))
     message(FATAL_ERROR "Invalid dedicated Post/CQ geometry")
 endif()
+set(KVIP_FIXED_ROW_PREFETCH 0 CACHE STRING "Drain row prefetch CQs on independent Index workers")
+if(NOT KVIP_FIXED_ROW_PREFETCH MATCHES "^(0|1)$" OR
+   (KVIP_FIXED_ROW_PREFETCH AND NOT KVIP_FIXED_POST_CORES EQUAL 8))
+    message(FATAL_ERROR "Independent row prefetch requires eight private Post owners")
+endif()
 set(RUN_MODE npu)
 include(${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake)
 ascendc_library(staged_kernel STATIC kernel.cpp)
@@ -31,6 +36,7 @@ ascendc_include_directories(staged_kernel PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${
   ${OP}/include ${OP}/op_kernel ${OP}/op_kernel/indexer ${KVAF_INCLUDE}
   ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/asc/include)
 ascendc_compile_options(staged_kernel PRIVATE -DKVIP_PARALLEL_TERMINAL=1 -DKVIP_FIXED_POST_CORES=${KVIP_FIXED_POST_CORES}
+  -DKVIP_FIXED_ROW_PREFETCH=${KVIP_FIXED_ROW_PREFETCH}
   -DKVIP_STAGE_ORDER=${KVIP_STAGE_ORDER} -DKVIP_STAGE_BATCH=${KVIP_STAGE_BATCH} -DKVIP_STAGE_FLOW=${KVIP_STAGE_FLOW}
   -O2 -g --cce-auto-sync=off -mllvm -user-reserved-ub-size=223232
   -DV9_USER_UB_BYTES=223232 -DV9_BATCH_POST=2 -DSIM_Q=4 -DSIM_CAPTURE_HITS=1
