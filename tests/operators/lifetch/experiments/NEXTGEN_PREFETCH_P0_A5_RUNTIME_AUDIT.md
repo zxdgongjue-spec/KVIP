@@ -233,3 +233,32 @@ Interpretation of the next diagnostic:
 This is diagnostic instrumentation only. Remove it (and restore the reserved words to their intended transport-state ownership) after the failure mechanism is identified, before any production integration or performance measurement.
 
 The per-query SIMT diagnostic also records whether the first token's bitmap bit was already set when its `asc_atomic_or` executed. This distinguishes a failed bitmap clear / stale bitmap state from a token/Location filter or prefix-scan issue.
+
+## 10. Third A5 device execution — 2026-12-01 16:04:42
+
+The P0-B diagnostics isolated the failure to the cross-query Candidate counter handoff.
+
+Observed on request 0, History=32768:
+
+| Query | AICore-supplied output_base | SIMT scan_total | thread-0 selected_count | first bitmap prior bit |
+|---|---:|---:|---:|---:|
+| Q0 | 0 | 3 | 3 | 0 |
+| Q1 | 0 | 2 | 2 | 1 |
+| Q2 | 0 | 1 | 1 | 1 |
+| Q3 | 0 | 0 | 0 | 0 |
+
+The final request state still reported candidate_count=0. TopK/Locations preflight passed. The SIMT-side token filter, cross-query bitmap deduplication, and prefix aggregation produced the expected per-query totals 3/2/1/0. However, the AICore caller supplied output_base=0 to every VF invocation.
+
+Source audit found the exact producer/consumer mismatch:
+- SIMT publishes `state->candidate_count` using `asc_stcg`.
+- The AICore caller consumed the same field with an ordinary scalar GM load: `state->candidate_count`.
+- The AICore caller also consumed SIMT-mutated `state->error`, `state->phase`, and the final `candidate_count` through ordinary scalar loads.
+- On Ascend 950DT, SIMT `asc_stcg` uses the L2/GM path and does not populate DCache. AICore scalar GM loads can use DCache. The ordinary AICore load is therefore not a valid cross-execution-space acquire/read for this producer path; the observed repeated zero is consistent with a stale DCache line.
+
+P0-C fix committed in this branch:
+- Read `candidate_count` before each Query with `ReadGmByPassDCache<uint32_t>()`.
+- Read `error` after each VF completion with `ReadGmByPassDCache<uint32_t>()`.
+- Read final `phase` and `candidate_count` after `FinishCandidateState` with `ReadGmByPassDCache<uint32_t>()`.
+- Retain the existing `SetFlag<HardEvent::V_S>/WaitFlag<HardEvent::V_S>` VF completion protocol and SIMT `asc_threadfence()`; the change is specifically the AICore read path, not a replacement of execution synchronization.
+
+The expected output_base sequence for this fixture is now 0, 3, 5, 6, with final candidate_count=6. This is a source-level diagnosis and targeted fix, not yet an A5 runtime PASS. Rebuild and rerun the device runtime test before declaring the issue fixed. Keep P0-B diagnostics until the new run confirms the expected bases and final count; remove temporary reserved-word instrumentation after confirmation.
