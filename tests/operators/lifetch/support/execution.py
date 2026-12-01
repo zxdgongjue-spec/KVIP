@@ -3814,6 +3814,28 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                 validate_all(inputs, f'warmup{warmup}')
         for state in states:
             state.reset()
+        if getattr(config, 'external_msprof', False):
+            if len(states) != 1 or len(sequence.rounds) != 1:
+                raise ValueError('External msprof requires one graph call and one input round')
+            import torch_npu
+
+            (state,) = states
+            inputs = next(iter(sequence))
+            state.prepare(inputs)
+            stream.synchronize()
+            route = 'FUSED' if fused else 'SERIAL'
+            marker = f'LIFETCH_BS{state.batch}_{route}_REPLAY'
+            marker_id = torch_npu.npu.mstx.range_start(marker, stream)
+            if not marker_id:
+                raise RuntimeError(f'MSTX range start failed for {marker}')
+            try:
+                replay()
+            finally:
+                torch_npu.npu.mstx.range_end(marker_id)
+            stream.synchronize()
+            validate_all(inputs, 'measured')
+            return dict(correctness=checks.status, failures=checks.failures, replay_marker=marker,
+                        all_rounds=dict(graph_calls=1, timing_protocol='external_msprof'))
         rounds = {}
         for inputs in sequence:
             before = []

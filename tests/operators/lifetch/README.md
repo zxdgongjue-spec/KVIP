@@ -130,6 +130,23 @@ python tests/operators/lifetch/test_lifetch.py diagnose \
 URMA 合成负载支持 Fetch-only；UBmem 和真实回放仍使用完整图诊断。
 `all` 执行默认 check 后，用同一次配对测试生成 bench 和 level 1 诊断，不另跑 report。
 
+### A5 宽批串行和融合 msprof 轨迹
+
+在共享仓库的 MR50 checkout 内，沿用上述 CANN、KVAF 和 LIDU 环境。
+默认采集 BS20 和 BS32，固定 Q4、128K、resident 16K、miss 10%、seed 43、W4 和预取预算 1024。
+每档在同一份合成输入上各执行一次已校验的串行与融合图回放。
+
+```bash
+bash tests/operators/lifetch/run_mr50_msprof_a5.sh --dry-run
+bash tests/operators/lifetch/run_mr50_msprof_a5.sh
+```
+
+可用 `--batch 20` 或 `--batch 32` 单独采集。默认使用现有最终补取策略，设置
+`KVIP_LIFETCH_EXPERIMENT_FINAL_INFLIGHT=640` 可采实验路线，是否实际分段取决于各 Q 的补取请求数。
+打开对应 BS 目录中 `timelines.txt` 列出的 `msprof_*.json`，搜索 `LIFETCH_BS*_SERIAL_REPLAY`
+和 `LIFETCH_BS*_FUSED_REPLAY`。原始轨迹保留 DDR Put 等准备阶段，业务回放由这两个 MSTX 区间标识。
+采集包含 task-block 与 PipeUtilization 数据。正确性回执在 `miss10/case-b*/report.json`。
+
 ## 真实回放与旧 trace 转换
 
 已有 schema-4 `dp*/series.json` 可直接连续回放，必须包含真实 Q、Index keys/scales、weights、query scale：
