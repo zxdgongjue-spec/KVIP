@@ -80,7 +80,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void FinishTerminalRow(
     // The index planner's parity words are written every round, error or not,
     // and the error block above zeroes 17..31. Copy them last so a dump always
     // carries the two counts (both namespaces) that decide the plan.
-    if(t>=17 && t<=21)asc_stcg(queryError+t,asc_ldcg(flags+(28+q)*32+t));
+    if(t>=17 && t<=24)asc_stcg(queryError+t,asc_ldcg(flags+(28+q)*32+t));
 
     auto dst=reinterpret_cast<__gm__ uint32_t*>(ctx->changeSlots)+uint64_t(b)*rotating::kChangeCapacity;
     auto valid=reinterpret_cast<__gm__ uint32_t*>(ctx->hotValid)+uint64_t(owner)*resident;

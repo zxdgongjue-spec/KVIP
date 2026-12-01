@@ -222,11 +222,16 @@ extern "C" __global__ __aicore__ void v9_parallel_terminal(GM_ADDR binding){
  indexError=total>rotating::kChangeCapacity?1U:local.GetValue(TAIL_CONTROL);
 
  bool residentUpdate=(indexError&0x80000000U)!=0;
- // The parity words are published only on a resident-update round, but
- // FinishTerminalRow copies them every round. Clear them first so a plain
- // round reports zeros instead of the previous round's verdict.
+ // 17..21 are the parity the index planner writes on a resident-update round,
+ // but FinishTerminalRow copies them every round: clear them first so a plain
+ // round reports zeros instead of the previous round's verdict. 22..24 are
+ // republished every round because they describe the round itself - `total`
+ // already counts every earlier round, `own` is one worker's count, and
+ // `slotBase` is where this worker started, so only their combination says
+ // whether the plan validated an appended prefix or a fresh array.
  {auto lane=flags+(28+q)*32;lane[17]=0;lane[18]=0;lane[19]=0;lane[20]=0;lane[21]=0;
-  kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(lane+16),24);}
+  lane[22]=total;lane[23]=own;lane[24]=slotBase;
+  kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(lane+16),40);}
  if(residentUpdate){
   // No old TopK buffer is read after this point. Reuse its UB allocation for
   // the production planner, which snapshots aliases before writing any row.
@@ -284,7 +289,7 @@ extern "C" __global__ __aicore__ void v9_parallel_terminal(GM_ADDR binding){
   {auto lane=flags+(28+q)*32;lane[17]=parkRows;lane[18]=freeRows;lane[19]=indexBail;
    // Same two populations measured in the destination's own namespace.
    lane[20]=parallelLocal.GetValue(3);lane[21]=parallelLocal.GetValue(4);
-   kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(lane+16),24);}
+   kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(lane+16),40);}
  }
  ownError|=(indexError<<4);
  if(profile)ts[16]=GetSystemCycle();
