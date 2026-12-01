@@ -78,6 +78,81 @@ bool ValidateFinalizeRecords(
     return true;
 }
 
+// Host model of the device's 512-thread / 16-warp stable compaction.
+// Global TopK guarantees uniqueness within each Query row; this model preserves
+// the device's thread-major order and request-wide first-Query deduplication.
+OracleResult BuildKernelCompactionModel(
+    const std::vector<uint32_t>& topk,
+    const std::vector<uint32_t>& locations,
+    uint32_t history,
+    uint32_t budget) {
+    OracleResult result;
+    std::vector<uint8_t> seen(history, 0);
+    const uint32_t limit = std::min(budget, nextgen::kPrefetchMaxCandidates);
+
+    for (uint32_t q = 0; q < nextgen::kPrefetchQueries; ++q) {
+        std::array<uint32_t, 512> masks{};
+        std::array<uint32_t, 512> counts{};
+        std::array<uint32_t, 16> warp_prefix{};
+
+        for (uint32_t tid = 0; tid < 512U; ++tid) {
+            for (uint32_t j = 0; j < 4U; ++j) {
+                const uint32_t rank = tid * 4U + j;
+                const uint32_t index = q * nextgen::kPrefetchTopK + rank;
+                const uint32_t token = topk[index];
+                const uint32_t location = locations[index];
+                if (token == UINT32_MAX) continue;
+                if (token >= history) {
+                    result.invalid_token = true;
+                    continue;
+                }
+                if (location != UINT32_MAX || seen[token]) continue;
+                seen[token] = 1U;
+                masks[tid] |= 1U << j;
+            }
+            counts[tid] = static_cast<uint32_t>(__builtin_popcount(masks[tid]));
+        }
+
+        uint32_t total = 0U;
+        for (uint32_t warp = 0; warp < 16U; ++warp) {
+            warp_prefix[warp] = total;
+            for (uint32_t lane = 0; lane < 32U; ++lane) {
+                total += counts[warp * 32U + lane];
+            }
+        }
+
+        for (uint32_t tid = 0; tid < 512U; ++tid) {
+            const uint32_t warp = tid / 32U;
+            uint32_t output = warp_prefix[warp];
+            for (uint32_t prior = warp * 32U; prior < tid; ++prior) {
+                output += counts[prior];
+            }
+            for (uint32_t j = 0; j < 4U; ++j) {
+                if ((masks[tid] & (1U << j)) == 0U) continue;
+                const uint32_t rank = tid * 4U + j;
+                const uint32_t token =
+                    topk[q * nextgen::kPrefetchTopK + rank];
+                if (result.ids.size() < limit) result.ids.push_back(token);
+                ++output;
+            }
+        }
+    }
+
+    if (result.invalid_token) result.ids.clear();
+    return result;
+}
+
+bool ExpectKernelModel(const char* name, const OracleResult& model,
+                       const OracleResult& oracle) {
+    if (model.invalid_token != oracle.invalid_token || model.ids != oracle.ids) {
+        std::fprintf(stderr, "%s: kernel compaction model differs from oracle\n", name);
+        return false;
+    }
+    std::printf("KERNEL_COMPACTION_MODEL_PASS %s count=%zu\n",
+                name, model.ids.size());
+    return true;
+}
+
 void Init(std::vector<uint32_t>& topk, std::vector<uint32_t>& locations) {
     topk.assign(nextgen::kPrefetchQueries * nextgen::kPrefetchTopK, UINT32_MAX);
     locations.assign(nextgen::kPrefetchQueries * nextgen::kPrefetchTopK, UINT32_MAX);
@@ -172,6 +247,8 @@ int main() {
     }
     result = BuildOracle(topk, locations, 32768, 2048);
     if (!Expect("all_resolved", result, {})) return 1;
+    if (!ExpectKernelModel("all_resolved",
+            BuildKernelCompactionModel(topk, locations, 32768, 2048), result)) return 22;
 
     // 2. Cross-query duplicates retain the first Query/rank occurrence.
     Init(topk, locations);
@@ -188,6 +265,8 @@ int main() {
     Put(topk, locations, 3, 1, 13);
     result = BuildOracle(topk, locations, 32768, 2048);
     if (!Expect("cross_query_dedup", result, {7, 8, 9, 10, 11, 12, 13})) return 2;
+    if (!ExpectKernelModel("cross_query_dedup",
+            BuildKernelCompactionModel(topk, locations, 32768, 2048), result)) return 23;
 
     // 3. Existing slots are excluded; -1 padding is ignored.
     Init(topk, locations);
@@ -199,6 +278,8 @@ int main() {
     Put(topk, locations, 3, 0, 4);
     result = BuildOracle(topk, locations, 32768, 2048);
     if (!Expect("resolved_and_padding", result, {2, 4})) return 3;
+    if (!ExpectKernelModel("resolved_and_padding",
+            BuildKernelCompactionModel(topk, locations, 32768, 2048), result)) return 24;
 
     // 4. Budget truncation is stable and happens after deduplication.
     Init(topk, locations);
@@ -206,9 +287,11 @@ int main() {
     Put(topk, locations, 0, 1, 21);
     Put(topk, locations, 1, 0, 22);
     Put(topk, locations, 1, 1, 20);
-    result = BuildOracle(topk, locations, 16384, 1);
+    result = BuildOracle(topk, locations, 32768, 1);
     if (!Expect("budget_one", result, {20})) return 4;
-    result = BuildOracle(topk, locations, 16384, 0);
+    if (!ExpectKernelModel("budget_one",
+            BuildKernelCompactionModel(topk, locations, 32768, 1), result)) return 25;
+    result = BuildOracle(topk, locations, 32768, 0);
     if (!Expect("budget_zero", result, {})) return 5;
 
     // 5. More than the output capacity: only the first 2048 stable misses remain.
@@ -216,6 +299,8 @@ int main() {
     for (uint32_t r = 0; r < 2048; ++r) Put(topk, locations, 0, r, r);
     for (uint32_t r = 0; r < 2048; ++r) Put(topk, locations, 1, r, 4096 + r);
     result = BuildOracle(topk, locations, 32768, 2048);
+    if (!ExpectKernelModel("capacity_2048",
+            BuildKernelCompactionModel(topk, locations, 32768, 2048), result)) return 26;
     if (result.ids.size() != 2048 || result.ids.front() != 0 ||
         result.ids.back() != 2047) {
         std::fprintf(stderr, "capacity_2048: mismatch\n");
@@ -237,6 +322,8 @@ int main() {
     Put(topk, locations, 3, 2047, 32768);
     result = BuildOracle(topk, locations, 32768, 1);
     if (!Expect("invalid_after_budget", result, {}, true)) return 8;
+    if (!ExpectKernelModel("invalid_after_budget",
+            BuildKernelCompactionModel(topk, locations, 32768, 1), result)) return 27;
 
     std::puts("NEXTGEN_PREFETCH_CANDIDATE_ORACLE_PASS");
     return 0;
