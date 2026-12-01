@@ -70,7 +70,7 @@ struct alignas(64) NextgenPrefetchArgs {
 
     uint32_t service_blocks;      // P0: equals batch
     uint32_t wqe_bank_size;       // P0: 256
-    uint32_t flags;               // reserved for ABI-compatible future use
+    uint32_t flags;               // P0-B requires kPrefetchFlagValidateGlobalStatus
     uint32_t reserved0;
 
     uint64_t workspace_bytes;       // caller-provided allocation size in bytes
