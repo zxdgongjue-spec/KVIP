@@ -57,7 +57,7 @@ KERNEL_SUFFIX = r"(?:(?:_[0-9]+)|(?:_mix_ai[cv])|(?:_ai[cv]))*"
 
 
 def fixed_stage_records(events, scope, *, fused, batch, strict_bounds=False, large_window_queries_per_worker=None,
-                        score_reassign=False):
+                        score_reassign=False, main_baseline=False):
     """Read raw, scope-relative CANN records, including both sides of MIX tasks."""
     from decimal import Decimal
 
@@ -81,9 +81,11 @@ def fixed_stage_records(events, scope, *, fused, batch, strict_bounds=False, lar
             raise ValueError("Deferred last-window profiler requires a native large fused arm")
         names["LI23"] = ("v9_li_large_deferred_cold_auto" if mode == 0 else "v9_li_large_deferred_cold",)
         names["last_window"] = (LARGE_WINDOW_FINAL_KERNELS[mode],)
-    if batch == 16 and fused:
-        names = {"pr30_li": ("v9_li_kernel", "v9_li_window_q1_threshold", "v9_li_window_q1_cold",
-                             "v9_li_window_q2_cold"),
+    if fused and (batch == 16 or main_baseline):
+        li = ("v9_li_kernel",) if main_baseline else (
+            "v9_li_kernel", "v9_li_window_q1_threshold", "v9_li_window_q1_cold", "v9_li_window_q2_cold",
+        )
+        names = {"pr30_li": li,
                  "tail": ("v9_parallel_terminal",)}
     elif fused and batch < 16:
         hot, cold = (
@@ -181,11 +183,11 @@ def fixed_invocation_intervals(stages, scope):
 
 
 def large_account(events, scope, elapsed, *, fused=True, batch=32, large_window_queries_per_worker=None,
-                  score_reassign=False):
+                  score_reassign=False, main_baseline=False):
     """Recognize CANN device names and task types in one restored graph."""
     stages = fixed_stage_records(events, scope, fused=fused, batch=batch,
                                  large_window_queries_per_worker=large_window_queries_per_worker,
-                                 score_reassign=score_reassign)
+                                 score_reassign=score_reassign, main_baseline=main_baseline)
     return dict(intervals_us=fixed_invocation_intervals(stages, scope), event_us=elapsed)
 
 
@@ -471,7 +473,7 @@ def tail_team_intervals(stamps, mhz):
     )
 
 
-def measured_replays(ex, proofs, serial, torch, states, sequence, config, directory, *, fused):
+def measured_replays(ex, proofs, serial, torch, states, sequence, config, directory, *, fused, main_baseline=False):
     import torch_npu
     from torch.profiler import record_function
     from reporting import timing_summary
@@ -583,7 +585,8 @@ def measured_replays(ex, proofs, serial, torch, states, sequence, config, direct
         score_reassign = getattr(terminal, "score_reassign", False)
         for scope, event_us in zip(scopes, elapsed):
             account = large_account(events, scope, event_us, fused=fused, batch=state.batch,
-                                    large_window_queries_per_worker=mode, score_reassign=score_reassign)
+                                    large_window_queries_per_worker=mode, score_reassign=score_reassign,
+                                    main_baseline=main_baseline)
             measurements.append(stage_sample(account, fused))
         if fused:
             mhz = state.forward.calibrate_counter_mhz()
@@ -715,6 +718,8 @@ def run(args):
 
     repo = Path(__file__).resolve().parents[4]
     revision = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+    from fixed_q4_packed_archive import MAIN_KVAF_BASE
+    main_baseline = revision == MAIN_KVAF_BASE
     if subprocess.check_output(["git", "-C", repo, "status", "--porcelain", "-uno"], text=True).strip():
         raise ValueError("The checked-out measurement revision has tracked modifications")
     if args.q1_study:
@@ -875,9 +880,10 @@ def run(args):
                     route = f"small-q{small_mode}" if mode is None else f"large-policy-{mode}"
                 print(f"WINDOW_Q route={route} score_reassign={int(score_reassign)}", flush=True)
             return measure_packed(ex, proofs, serial, torch, states, sequence, config, directory,
-                                  fused=fused, large_window_queries_per_worker=mode, score_reassign=score_reassign)
+                                  fused=fused, large_window_queries_per_worker=mode, score_reassign=score_reassign,
+                                  main_baseline=main_baseline)
     else:
-        benchmark = partial(measured_replays, ex, proofs, serial)
+        benchmark = partial(measured_replays, ex, proofs, serial, main_baseline=main_baseline)
     result = ex.run_path(
         cfg, args.output / "path", sequence, pages, fused=fused, measure=benchmark,
         preserve_initial_lru=synthetic,

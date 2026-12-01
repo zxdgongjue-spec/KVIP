@@ -168,6 +168,19 @@ bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-large-q-policy
 
 在模式名后加 `--dry-run` 查看计划。大 batch 对照固定 BS20／24／28／32、Q4、W4、目标 miss 10% 和正常预取。固定宽度 Q1／Q2／Q4 表示每 AIV 分别处理 1／2／4 个 Q。可用 `--q-policy q2` 只比较原生和固定 Q2，也可显式选择 `auto`。正式脚本记录实际 kernel、检查逐 Q 完成回执和分工，把整图、阶段和 Get 对账写入 `RESULT_ROOT/summary.csv` 与 `packed_summary.json`。可选 `--keep-trace` 保留原始 profiler 文件。
 
+### A5 主仓阶段快测
+
+`packed-main-quick` 固定主仓基线 `17a37539`，从本地 Git 对象离线检出。默认测 BS1／8，同卡执行正反序，共 8 张计时图和 4 份串行正确性参考。两臂使用相同的 Q4、128K history、16K resident、miss 10% 和预取预算 1024。每图十次独立调用、预热四次。
+
+```bash
+bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-main-quick --dry-run
+bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-main-quick
+# BS8 加测同版原生和普通 Q1
+bash tests/operators/lifetch/run_fixed_q4_a5_12.sh packed-main-quick --batch 8 --isolate
+```
+
+`stages.csv` 和 `gains.md` 给出 Hot、Resident Threshold、Cold＋Service（含末窗 Top2048 与预取提交）、Terminal、图空档与 KV ready 的耗时对照。`summary.csv` 和 `rounds.csv` 保存正反序耗时和 Get 次数。追加 `--batch 16` 可测原生对照。宽批使用下方支持该形状的 `af52a02b` 基线。
+
 ### A5 九档全量复跑
 
 `packed-full` 使用同一卡、同一输入和正反序双 block 执行 64 张计时图及 13 份串行 oracle。BS1／2／4／8 测串行、候选原生、普通 Q1 和默认 Q1＋Cold。BS16 测串行、候选原生和显式 Q1／Q2。BS20／24／28／32 测串行、`af52a02b` 原生和候选原生。宽批使用 `af52a02b` 作为支持这些形状的基线，集成前的 `main` 仅支持 BS1–16。可重复传 `--batch` 筛选。追加 `--include-deferred` 一起复测宽批延后末窗 dense Q2 和 Q4，共 80 张计时图。各版本复用同一测试 harness，分别在结果目录的独立构建目录编译。基线从当前 Git 对象库离线检出。

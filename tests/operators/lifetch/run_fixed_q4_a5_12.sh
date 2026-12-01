@@ -20,15 +20,19 @@ case "$mode" in
     packed_input=(--synthetic)
     packed_name=synthetic
     ;;
-  packed-full)
+  packed-full|packed-main-quick)
     runner="$repo/tests/operators/lifetch/support/fixed_q4_full_a5.py"
-    for option in "$@"; do
-      case "$option" in
-        --dry-run|--help|-h) exec "${KVIP_PYTHON:-python3}" -B "$runner" "$@" ;;
-      esac
-    done
     packed_input=()
     packed_name=full
+    if [[ "$mode" == packed-main-quick ]]; then
+      packed_input=(--main-quick)
+      packed_name=main-quick
+    fi
+    for option in "$@"; do
+      case "$option" in
+        --dry-run|--help|-h) exec "${KVIP_PYTHON:-python3}" -B "$runner" "${packed_input[@]}" "$@" ;;
+      esac
+    done
     ;;
   packed-q1-pair|packed-large-q1-pair|packed-large-q-policy)
     trial=--window-q1-pair
@@ -54,6 +58,7 @@ case "$mode" in
     printf '%s\n' 'Usage:' '  run_fixed_q4_a5_12.sh packed G2_PREPARED_TRACE [runner options]' \
       '  run_fixed_q4_a5_12.sh packed-synthetic [runner options]' \
       '  run_fixed_q4_a5_12.sh packed-full [--include-deferred] [runner options]' \
+      '  run_fixed_q4_a5_12.sh packed-main-quick [--isolate] [runner options]' \
       '  run_fixed_q4_a5_12.sh packed-q1-pair [runner options]' \
       '  run_fixed_q4_a5_12.sh packed-large-q1-pair [runner options]' \
       '  run_fixed_q4_a5_12.sh packed-large-q-policy [runner options]' \

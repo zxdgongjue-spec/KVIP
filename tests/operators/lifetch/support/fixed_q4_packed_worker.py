@@ -107,7 +107,7 @@ def window_q_rows_by_width(widths, mode):
 
 
 def measure_packed(ex, proofs, serial, torch, states, sequence, config, directory, *, fused,
-                   large_window_queries_per_worker=None, score_reassign=False):
+                   large_window_queries_per_worker=None, score_reassign=False, main_baseline=False):
     from fixed_q4_packed_timing import profile_fixed_graph_batch
 
     if len(states) != CALLS or len(sequence.rounds) != 1 or config.warmup != WARMUP or config.mode != "bench":
@@ -117,7 +117,7 @@ def measure_packed(ex, proofs, serial, torch, states, sequence, config, director
     def profile(*args, **kwargs):
         result = profile_fixed_graph_batch(*args, batch=states[0].batch,
                                            large_window_queries_per_worker=large_window_queries_per_worker,
-                                           score_reassign=score_reassign, **kwargs)
+                                           score_reassign=score_reassign, main_baseline=main_baseline, **kwargs)
         proofs.update(result["packed"])
         return result
 

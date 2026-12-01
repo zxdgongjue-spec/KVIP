@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Nine-batch paired A5 benchmark using the existing Fixed-Q4 packed workers."""
+"""Paired A5 benchmarks for the nine-batch and direct-main matrices."""
 
 import argparse
 import csv
@@ -15,6 +15,7 @@ import tempfile
 from typing import NamedTuple
 
 import fixed_q4_a5_12 as bench
+from fixed_q4_packed_archive import MAIN_KVAF_BASE as MAIN_BASE
 from fixed_q4_packed_archive import NATIVE, verify_q1_production
 from fixed_q4_packed_report import packed_arm, read_large_q1_block
 from large_batch_pair import selected_device
@@ -33,14 +34,28 @@ class Arm(NamedTuple):
 SERIAL = Arm("serial", kind="serial")
 NATIVE_CANDIDATE = Arm("candidate_native")
 AF52 = Arm("af52_native", source="af52")
+MAIN = Arm("main_native", source="main")
 Q1 = Arm("last_q1", small_width=1)
 COLD = Arm("last_q1_cold", small_width=1, score_reassign=True)
 Q2 = Arm("last_q2", small_width=2)
 DEFERRED = (Arm("deferred_dense_q2", deferred_mode=3), Arm("deferred_q4", deferred_mode=4))
 SUPPORT = Path("tests/operators/lifetch/support")
+QUICK_BATCHES = (1, 8)
+PHASES = (
+    ("hot_score_us", "Hot Score"),
+    ("resident_threshold_us", "Resident Threshold"),
+    ("cold_service_us", "Cold Score + Service"),
+    ("terminal_us", "Terminal"),
+    ("graph_gaps_us", "Graph gaps and edges"),
+    ("kv_ready_us", "KV ready"),
+)
 
 
-def arms(batch, include_deferred):
+def arms(batch, include_deferred, *, main_quick=False, isolate=False):
+    if main_quick:
+        if batch == 16:
+            return (MAIN, NATIVE_CANDIDATE)
+        return (MAIN, NATIVE_CANDIDATE, Q1, COLD) if isolate else (MAIN, COLD)
     if batch < 16:
         return (SERIAL, NATIVE_CANDIDATE, Q1, COLD)
     if batch == 16:
@@ -52,32 +67,37 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
 
 
-def plan(repo, batches, include_deferred):
+def plan(repo, batches, include_deferred, *, main_quick=False, isolate=False):
     revision = git(repo, "rev-parse", "HEAD")
-    matrix = {batch: arms(batch, include_deferred) for batch in batches}
+    matrix = {batch: arms(batch, include_deferred, main_quick=main_quick, isolate=isolate) for batch in batches}
     revisions = {"candidate": revision}
-    if any(batch > 16 for batch in batches):
+    if main_quick:
+        revisions["main"] = MAIN_BASE
+    elif any(batch > 16 for batch in batches):
         revisions["af52"] = NATIVE
-        git(repo, "merge-base", "--is-ancestor", NATIVE, revision)
+    for ref in revisions.values():
+        if ref != revision:
+            git(repo, "merge-base", "--is-ancestor", ref, revision)
     return dict(
         revisions=revisions, harness_tree=git(repo, "rev-parse", f"{revision}:{SUPPORT}"),
         input_kind="synthetic", batches=batches, fixture=bench.SYNTHETIC_FIXTURE, queries=4,
         requested_windows=4, prefetch_tokens=1024, prefetch_rank_start=1024,
         calls_per_graph=bench.CALLS, warmup_graphs=bench.WARMUP,
-        serial_oracles=sum(1 + (batch > 16) for batch in batches),
+        serial_oracles=sum(len({arm.source for arm in route}) for route in matrix.values()),
         measured_graphs=2 * sum(map(len, matrix.values())),
-        arms={batch: [arm._asdict() for arm in route] for batch, route in matrix.items()},
+        arms={str(batch): [arm._asdict() for arm in route] for batch, route in matrix.items()},
+        main_quick=main_quick,
     )
 
 
-def prepare_af52(repo, result, revision):
-    """Run the same checked-in harness against the pinned local production source."""
-    checkout = result / "source" / "af52"
+def prepare_reference(repo, result, revision, label, reference):
+    """Run the checked-in harness against a pinned local production source."""
+    checkout = result / "source" / label
     subprocess.run(
         ["git", "clone", "--quiet", "--shared", "--no-checkout", str(repo), str(checkout)],
         check=True,
     )
-    git(checkout, "checkout", "--quiet", "--detach", NATIVE)
+    git(checkout, "checkout", "--quiet", "--detach", reference)
     archive = subprocess.check_output(["git", "-C", str(repo), "archive", revision, str(SUPPORT)])
     with tempfile.TemporaryDirectory(dir=result) as stage:
         with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
@@ -191,6 +211,51 @@ def write_gains(path, summary):
     temporary.replace(path)
 
 
+def main_comparisons(summary):
+    rows = {row["arm"]: row for row in summary}
+    selected = "last_q1_cold" if "last_q1_cold" in rows else "candidate_native"
+    pairs = [("main_native", selected)]
+    if "last_q1" in rows:
+        pairs.extend((("main_native", "candidate_native"), ("candidate_native", "last_q1"),
+                      ("last_q1", "last_q1_cold")))
+    return [(rows[reference], rows[arm]) for reference, arm in pairs]
+
+
+def main_stage_deltas(summary):
+    def stage_values(row):
+        hot, threshold, cold, tail = (row[key] for key in ("LI1_us", "LI2_us", "LI3_us", "tail_us"))
+        graph = row["kv_ready_us"]
+        return (hot, threshold, cold, tail, graph - hot - threshold - cold - tail, graph)
+
+    output = []
+    for before, after in main_comparisons(summary):
+        for (stage, _), base_us, candidate_us in zip(PHASES, stage_values(before), stage_values(after), strict=True):
+            saved = base_us - candidate_us
+            output.append(dict(batch=before["batch"], reference=before["arm"], arm=after["arm"],
+                               stage=stage, base_us=base_us, candidate_us=candidate_us, saved_us=saved,
+                               gain_pct=100 * saved / base_us if stage == "kv_ready_us" else ""))
+    return output
+
+
+def write_main_gains(path, stages):
+    lines = [
+        "# A5 LIFetch phase comparison",
+        "",
+        "Times are µs per call. Positive savings mean lower latency.",
+        "",
+        "| BS | Reference | Arm | Stage | Reference µs | Arm µs | Saved µs | KV ready gain |",
+        "|---:|---|---|---|---:|---:|---:|---:|",
+    ]
+    labels = dict(PHASES)
+    for row in stages:
+        gain = f"{row['gain_pct']:+.2f}%" if row["gain_pct"] != "" else "—"
+        lines.append(f"| {row['batch']} | {row['reference']} | {row['arm']} | {labels[row['stage']]} | "
+                     f"{row['base_us']:.2f} | {row['candidate_us']:.2f} | {row['saved_us']:+.2f} | {gain} |")
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text("\n".join(lines) + "\n")
+    temporary.replace(path)
+
+
 def run(args, repo, manifest):
     revision = manifest["revisions"]["candidate"]
     verify_q1_production(repo, revision)
@@ -221,8 +286,9 @@ def run(args, repo, manifest):
     atomic_json(result / "manifest.json", manifest)
     print(f"RESULT_ROOT={result}", flush=True)
 
-    if "af52" in revisions:
-        sources["af52"] = prepare_af52(repo, result, revision)
+    for label, reference in revisions.items():
+        if label != "candidate":
+            sources[label] = prepare_reference(repo, result, revision, label, reference)
     fixture = result / "fixture"
     bench.prepare_compact_fixture(fixture, **bench.SYNTHETIC_FIXTURE)
     source = ["--synthetic-fixture", str(fixture)]
@@ -244,7 +310,7 @@ def run(args, repo, manifest):
 
     all_summary, all_rounds, all_gains = [], [], []
     for batch in manifest["batches"]:
-        order = arms(batch, args.include_deferred)
+        order = tuple(Arm(**arm) for arm in manifest["arms"][str(batch)])
         cell = result / f"bs{batch}"
         active_sources = tuple(dict.fromkeys(arm.source for arm in order))
         oracles = {label: cell / "oracle" / label / "serial" for label in active_sources}
@@ -274,11 +340,16 @@ def run(args, repo, manifest):
             summary.append(row)
             all_rounds.extend(records)
         all_summary.extend(summary)
-        all_gains.extend(gains_rows(summary, order))
         write_csv(result / "summary.csv", all_summary)
         write_csv(result / "rounds.csv", all_rounds)
-        write_csv(result / "deltas.csv", all_gains)
-        write_gains(result / "gains.md", all_summary)
+        if manifest["main_quick"]:
+            all_gains.extend(main_stage_deltas(summary))
+            write_csv(result / "stages.csv", all_gains)
+            write_main_gains(result / "gains.md", all_gains)
+        else:
+            all_gains.extend(gains_rows(summary, order))
+            write_csv(result / "deltas.csv", all_gains)
+            write_gains(result / "gains.md", all_summary)
         manifest["batches_complete"].append(batch)
         manifest["cpu_ub_device"] = adapter
         atomic_json(result / "manifest.json", manifest)
@@ -294,6 +365,10 @@ def main():
     parser.add_argument("--batch", type=int, action="append", choices=bench.FIXED_BATCHES)
     parser.add_argument("--include-deferred", action="store_true",
                         help="include the two experimental wide deferred W3 routes")
+    parser.add_argument("--main-quick", action="store_true",
+                        help="pair the main baseline with the candidate on supported batches")
+    parser.add_argument("--isolate", action="store_true",
+                        help="add candidate native and plain Q1 controls for BS1/2/4/8")
     parser.add_argument("--keep-trace", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--timeout-seconds", type=int, default=7200)
@@ -303,14 +378,18 @@ def main():
     args = parser.parse_args()
     if args.timeout_seconds <= 0:
         parser.error("timeout must be positive")
-    batches = list(dict.fromkeys(args.batch or bench.FIXED_BATCHES))
+    batches = list(dict.fromkeys(args.batch or (QUICK_BATCHES if args.main_quick else bench.FIXED_BATCHES)))
+    if args.main_quick and (args.include_deferred or any(batch > 16 for batch in batches)):
+        parser.error("Direct main comparison supports only BS1/2/4/8/16 and has no deferred arms")
+    if args.isolate and not args.main_quick:
+        parser.error("--isolate requires the direct main comparison")
     repo = bench.REPO
-    manifest = plan(repo, batches, args.include_deferred)
+    manifest = plan(repo, batches, args.include_deferred, main_quick=args.main_quick, isolate=args.isolate)
     if args.dry_run:
         print(json.dumps(manifest, indent=2))
         return
     if any(value is None for value in (args.device, args.physical_npu, args.kvaf_root, args.output)):
-        parser.error("Run through run_fixed_q4_a5_12.sh packed-full to configure the A5 environment")
+        parser.error("Use run_fixed_q4_a5_12.sh to configure the A5 environment")
     try:
         run(args, repo, manifest)
     except (Exception, KeyboardInterrupt) as error:

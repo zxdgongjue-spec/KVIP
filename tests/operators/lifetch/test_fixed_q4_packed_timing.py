@@ -71,6 +71,14 @@ class PackedAttribution(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unattributed device task"):
             packed_account(events, "scope", 1000, fused=True, batch=4)
 
+    def test_main_baseline_small_batch_uses_original_li_stage_names(self):
+        names = ["v9_li_kernel", "v9_li_kernel_1", "v9_li_kernel_2", "v9_parallel_terminal"]
+        events = fixture(names)
+        result = packed_account(events, "scope", 1000, fused=True, batch=8, main_baseline=True)
+        self.assertEqual([result["mean_us"][key] for key in ("LI1", "LI2", "LI3", "tail")], [5, 4, 5, 6])
+        with self.assertRaisesRegex(ValueError, "Unattributed device task"):
+            packed_account(events, "scope", 1000, fused=True, batch=8)
+
     def test_incomplete_and_invalid_traces_rejected(self):
         names = ["v9_li_kernel", "v9_li_kernel_1", "v9_li_kernel_2", "v9_parallel_terminal"]
         events = fixture(names)
