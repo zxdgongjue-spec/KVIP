@@ -249,7 +249,7 @@ def device_run(a,h,ks,aq,vis,plans):
         assert np.all(raw[:,5]==0),("completion error",index,raw[:,5])
         assert np.all(raw[:,6:]==0),("completion reserved",index)
         expected=np.asarray(st["expected_status"][index],dtype=np.uint32)
-        assert expected.shape==(STAGE_LANES,3)
+        assert expected.shape==(B*Q,3)
         assert np.array_equal(raw[:,2:5],expected),(
             "completion payload",index,
             raw[:,2:5].tolist(),expected.tolist())
@@ -343,9 +343,9 @@ def device_run(a,h,ks,aq,vis,plans):
                 [(1 if active else 2,active,tiles)
                  for active,tiles in plan["active"] for _ in range(2)],
                 [],
-                [(2 if vis[row]==0 else 1,
+                [(2 if vis[row//Q][row%Q]==0 else 1,
                   ro[row+1]-ro[row],
-                  (vis[row]+TILE-1)//TILE)
+                  (vis[row//Q][row%Q]+TILE-1)//TILE)
                  for row in range(B*Q)]
             )
             local_expected=[]
@@ -353,7 +353,7 @@ def device_run(a,h,ks,aq,vis,plans):
                 for sub in range(2):
                     tiles=0
                     for b,g,lo,hi in queue:
-                        end=min(hi*TILE,vis[b*Q+2*g+sub])
+                        end=min(hi*TILE,vis[b][2*g+sub])
                         if end>lo*TILE:
                             tiles+=(end+TILE-1)//TILE-lo
                     local_expected.append((1 if tiles else 2,len(queue),tiles))
@@ -539,7 +539,7 @@ def device_run(a,h,ks,aq,vis,plans):
                 device_plan_sha256=states[label]["plan_sha256"],
                 device_plan_pack_once_us=states[label]["plan_pack_once_us"])
         a.output.parent.mkdir(parents=True,exist_ok=True)
-        a.output.write_text(json.dumps(result,indent=2)+"\\n")
+        a.output.write_text(json.dumps(result,indent=2)+"\n")
         print("V3B_P0C1_CORRECTNESS_PASS",a.case,
               json.dumps({"policies":list(plans),"order_exact":order_exact}),flush=True)
         return
