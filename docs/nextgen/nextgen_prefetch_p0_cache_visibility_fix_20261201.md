@@ -503,3 +503,120 @@ The full A5 runtime runner checks two history sizes (32K and 512K) across ten Ca
 | KVAF WQE/SQ/CQ transport integration | NOT RUN |
 
 No Candidate runtime correctness, real pipeline Epoch publication, Graph Replay correctness, KVAF transport correctness, or end-to-end Prefetch performance claim is inferred from this Build-Only result.
+
+
+## 13. A5 Candidate-only Runtime result — 2026-12-01
+
+### 13.1 Run identity
+
+| Field | Observed value |
+|---|---|
+| Test commit | `41b400164bd581c75a5909d129bfae50ac9a51af` |
+| Checkout mode | Detached HEAD at the test commit |
+| Recorded `TEST_BRANCH` | Empty, expected from `git branch --show-current` in detached-HEAD mode; commit SHA remains authoritative |
+| Physical NPU | 6 |
+| SoC | `Ascend950DT_9582` |
+| Input `SOC_VERSION` | `ascend950dt_9582`, normalized by runner to `Ascend950DT_9582` |
+| CANN | `/usr/local/Ascend/cann-9.2.1` |
+| KVAF include | `/home/z00945955/Fuse/gitcode_proj/scripts/third_party/KVAF/access_operator/demo/aiv_batch_get/include` |
+| Build parallelism | JOBS=8 |
+| Build-Only | 0; full Candidate runtime path executed |
+| Output | `/tmp/nextgen-prefetch-p0-a5-runtime-fix1-20261201-195804` |
+| Final runner exit | `RUNNER_RC=0` |
+
+### 13.2 Overall result
+
+The run emitted all required terminal markers:
+
+- `NEXTGEN_PREFETCH_P0_HOST_TESTS_PASS`
+- `NEXTGEN_PREFETCH_P0_DEVICE_BUILD_PASS`
+- `NEXTGEN_PREFETCH_P0_CANDIDATE_A5_RUNTIME_PASS`
+- `NEXTGEN_PREFETCH_P0_A5_RUNTIME_AUDIT_PASS`
+
+The runtime log contains both device-input preflight markers and all 20 required Candidate scenario markers. The runner then verified the evidence manifest, including `runtime.log`, `runtime.json`, the shared library, exported symbols, environment records and the pre/post `npu-smi` snapshots. The supplied terminal output shows all listed SHA256 checks returning `OK`.
+
+### 13.3 Runtime matrix and observed workspace sizes
+
+The runtime test uses Batch=16, four queries per request, TopK=2048, Resident=16384 and two History sizes:
+
+| History | Bitmap stride/request | Workspace total |
+|---:|---:|---:|
+| 32K (32768) | 4096 B | 198784 B |
+| 512K (524288) | 65536 B | 1181824 B |
+
+Each History executes ten Candidate scenarios. Each invocation launches 16 request blocks and verifies the state and candidate output for every request. Therefore the observed matrix is 20 scenario invocations and 320 request-state checks (20 × 16), not 320 distinct scenario definitions.
+
+| Scenario | Expected behavior verified by the test | 32K | 512K |
+|---|---|---|---|
+| `cross_query_dedup` | Request-local dedup across Q0–Q3; first Q/rank occurrence wins | PASS | PASS |
+| `cross_request_isolation` | Equal token IDs in different requests remain independent | PASS | PASS |
+| `resolved_and_padding` | Resolved locations and -1 padding are excluded; remaining IDs retain order | PASS | PASS |
+| `all_resolved` | Empty candidate set completes successfully | PASS | PASS |
+| `budget_zero` | Zero budget completes successfully with no candidates | PASS | PASS |
+| `q0_budget_priority` | Q0 consumes the two-entry budget before later queries | PASS | PASS |
+| `capacity_2048` | Exact per-request output-capacity boundary | PASS | PASS |
+| `invalid_after_budget` | Invalid token after the budget is full still fails only its owning request | PASS | PASS |
+| `stale_global_epoch` | Stale Global StageStatus fails only the owning request | PASS | PASS |
+| `stale_finalize_epoch` | Stale Finalize epoch fails only the owning request | PASS | PASS |
+
+### 13.4 What was actually verified
+
+The device-input preflight ran at both History sizes and checked:
+- Device TopK first row was `[16391, 16392, 16393, -1]`;
+- Device Locations first row was `[-1, -1, -1, -1]`;
+- `Context.locations` pointed to the expected device Locations buffer;
+- Finalize binding slots 9, 14 and 15 pointed to TopK, Context and StreamingArgs respectively;
+- `StreamingArgs.queryErrors` pointed to the expected device query-error buffer.
+
+After each Candidate launch and stream synchronization, the host-side verifier checked:
+- Workspace validation status and all workspace offsets/strides against the Host-computed layout;
+- per-request generation equals the scenario epoch;
+- accepted-count, submitted-WQE, submitted-batch and completed-batch counters remain zero;
+- reserved request-state tail remains zero;
+- exact phase, error bits and candidate count;
+- exact ordered Candidate IDs, with count bounded by the configured budget and TopK capacity.
+
+The test reuses the same device Workspace across the ten scenarios at each History size while incrementing the epoch. This exercises Candidate state reinitialization and repeated invocation on that Workspace.
+
+### 13.5 Resource-isolation and evidence qualifications
+
+The pre-test `npu-smi info` pasted with the run shows that NPU 6 was not exclusively reserved:
+- NPU 6 health was `OK`, instantaneous utilization was 0% in that snapshot, and HBM usage was 84488/98304 MB;
+- process PID 4080086 (`VLLM::Worker_DP`) held 79385 MB on NPU 6;
+- NPU 7 and the other devices also had resident VLLM worker processes.
+
+The Candidate runtime nevertheless completed successfully on physical NPU 6. This is a valid observed functional PASS for this run, but it is **not** a clean-device or exclusive-resource run. The snapshot does not prove that VLLM was actively issuing kernels during every Candidate invocation; it does prove that the device was shared and heavily occupied in HBM terms. Do not derive latency, throughput, contention-free scheduling, or performance claims from this run. Before performance profiling or a strict isolated-device acceptance, reserve an idle NPU and rerun.
+
+The runner recorded an empty `TEST_BRANCH` because the checkout was detached. This does not invalidate the run: the exact test commit SHA is present in `test_commit.txt` and the console output. For future evidence hygiene, record the checkout state explicitly (for example, `DETACHED@<commit>`) rather than leaving the branch field empty.
+
+### 13.6 Updated acceptance boundary
+
+| Gate | State |
+|---|---|
+| SOC_VERSION normalization / CANN environment | PASS |
+| Host ABI, Workspace Layout, Candidate Oracle and Cache Visibility contract | PASS |
+| A5 CCE build through single `v9_bridge` root | PASS |
+| Candidate/Finalize build artifacts, shared library and exported Candidate symbol | PASS |
+| Candidate AIV runtime at History 32K | PASS — 10/10 scenarios |
+| Candidate AIV runtime at History 512K | PASS — 10/10 scenarios |
+| Per-request compaction, ordering, budget, resolved/padding and dedup | PASS within the tested matrix |
+| Request-local stale Global/Finalize epoch isolation | PASS within the tested matrix |
+| Exclusive/idle-NPU rerun | NOT YET RUN |
+| Real Score/Local/Global producer and StageStatus publication | NOT RUN |
+| Real `FinalizeExternalTopK` producer / query-error publication | NOT RUN |
+| Real Producer→Candidate cache-visibility and ordering integration | NOT RUN |
+| KVAF WQE/SQ submission, Resolver and CQ completion | NOT RUN |
+| Graph Replay / repeated end-to-end LI Forward | NOT RUN |
+| Prefetch latency, throughput and end-to-end performance | NOT MEASURED |
+
+### 13.7 Next engineering gate
+
+Freeze the current Candidate-only implementation as the P0-B functional baseline; do not make speculative Candidate algorithm changes based solely on this successful run.
+
+The next gate should integrate real upstream producers:
+1. Run the actual Global TopK path and consume its real StageStatus publication for the same invocation epoch.
+2. Run the actual Finalize path and consume its real per-query error/epoch records.
+3. Launch Candidate with the production ordering and cache-visibility protocol; compare per-request Candidate IDs, order, errors and epochs against the CPU oracle.
+4. Reuse Workspace across consecutive epochs and Graph Replay to expose stale-state and publication-order defects.
+
+Only after this Producer→Candidate gate passes should the work move to the separate transport gate for KVAF WQE/SQ submission, Resolver and CQ completion. Candidate-only PASS does not certify those transport stages and must not be described as end-to-end Prefetch PASS.
