@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "\${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 SRC="$ROOT/csrc/operators/lightning_indexer_with_fetch"
 
-CANN_ROOT="\${ASCEND_CANN_PACKAGE_PATH:-/usr/local/Ascend/cann}"
-KVAF_INCLUDE="\${KVAF_INCLUDE:?Set KVAF_INCLUDE to the patched KVAF aiv_batch_get/include directory}"
-SOC_VERSION="\${SOC_VERSION:-Ascend950DT_9582}"
-JOBS="\${JOBS:-8}"
-OUT="\${OUT:-/tmp/nextgen-prefetch-p0-device-build-$(date +%Y%m%d-%H%M%S)}"
-BUILD_DIR="\${BUILD_DIR:-$OUT/build}"
+CANN_ROOT="${ASCEND_CANN_PACKAGE_PATH:-/usr/local/Ascend/cann}"
+KVAF_INCLUDE="${KVAF_INCLUDE:?Set KVAF_INCLUDE to the patched KVAF aiv_batch_get/include directory}"
+SOC_VERSION="${SOC_VERSION:-Ascend950DT_9582}"
+JOBS="${JOBS:-8}"
+OUT="${OUT:-/tmp/nextgen-prefetch-p0-device-build-$(date +%Y%m%d-%H%M%S)}"
+BUILD_DIR="${BUILD_DIR:-$OUT/build}"
 
 test ! -e "$OUT"
 test -f "$CANN_ROOT/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake"
@@ -21,7 +21,7 @@ command -v sha256sum >/dev/null
 mkdir -p "$OUT"
 
 echo "===== 1. HOST ABI / ORACLE TESTS ====="
-CXX="\${CXX:-g++}" bash \
+CXX="${CXX:-g++}" bash \
     "$SCRIPT_DIR/run_nextgen_prefetch_p0_host_tests.sh" \
     "$OUT/host-tests" \
     2>&1 | tee "$OUT/host-tests.runner.log"
