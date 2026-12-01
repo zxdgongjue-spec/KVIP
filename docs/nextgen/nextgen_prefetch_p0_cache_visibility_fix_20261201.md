@@ -1,0 +1,259 @@
+# NextGen Prefetch P0：Cache 可见性修复与阶段交接
+
+日期：2026-12-01
+
+## 1. 本阶段目标与边界
+
+本阶段针对 NextGen Prefetch P0-B 与原 Streaming 共用数据路径，修复两个 Cache 可见性协议不一致点：
+
+1. 原 Streaming `Producer()` 的 `inputError` 分支对 packed `changeCount` 使用普通 GM 标量写入，并对 4 B 子范围调用 `CleanCacheLines`；正常 Resolver 写者则使用 DCache-bypass 的 SIMT GM 写入。
+2. NextGen `StageStatus` 发布者从 Host 每轮准备的 `expected_epoch` 字段使用普通 AICore 标量读取；Graph Replay 重用设备地址时，应避免读取旧 DCache 副本。
+
+本阶段仅统一读写可见性协议，不改变 Candidate 算法、TopK 语义、KVAF WQE/CQ 传输协议、原 LI 默认 Forward 或 Workspace/Context ABI。
+
+**重要边界：** 这是基于源码读写路径的风险修复，不代表已经复现过生产数据覆盖，也不代表 A5 设备验证通过。
+
+## 2. 仓库基线与提交位置
+
+- 仓库：`zxdgongjue-spec/KVIP`
+- 分支：`experiment/nextgen-v4-prefetch-p0-a5-runtime-audit`
+- 本轮开始时 HEAD：`877636a587655a60cd564d052b2200c5cdbca378`
+- 本轮开始时与 `main` 的 merge-base：`df8ad2598e70e4b5e266b15028ab26c601a2bdf2`
+- 本轮代码/测试提交前 HEAD：`baeb65d45cbbf10a41e1b82e541f7b0566e3e312`
+
+所有修改均直接提交在上述现有分支，未 force-push，未改写既有提交。由于 GitHub Contents API 按文件提交，本轮保留了逐文件提交历史，具体 Commit 见第 8 节。
+
+## 3. 问题一：changeCount 的写入协议不一致
+
+### 3.1 数据布局与所有权
+
+`python/kvip/operators/lifetch/workspace.py` 中的 `rotation_spec()` 将：
+
+```python
+change_count=(batch,),
+```
+
+纳入 int32 scratch ABI。Batch=16 时，计数器数据区为 16 × 4 B = 64 B，按 Request 紧密排列。各 Request 的计数器可能落在同一 Cache Line；实际设备地址和对齐仍需在 A5 运行时记录确认。
+
+`streaming.cpp` 的正常 Resolver 路径在 `ResolveCompactBody()` 中使用 `asc_stcg()` 更新 `ctx->changeCount + b`，不会走普通 DCache 标量写入路径。
+
+### 3.2 原异常路径
+
+`Producer()` 检查输入指针、Shape、Resident、Worker 数和 Event 容量等条件。若 `inputError != 0`，会设置 Request 的 `rowStatus`、初始化计数器并发布错误 ready flags，然后提前返回。
+
+原 `changeCount` 写法：
+
+```cpp
+count[0] = kLruSlots;
+kvaf_device::CleanCacheLines(
+    reinterpret_cast<__gm__ uint8_t*>(count), 4);
+```
+
+问题不在于 4 B 字段本身，而在于同一 packed 数组的正常写者与异常写者采用不同的 Cache 路径。异常分支将 4 B 子范围交给 Cache-maintenance helper；如果该 helper 按 Cache Line 粒度执行维护，多个并发 Request 的相邻计数器就存在相互影响的风险。当前尚未取得 KVAF helper 的实现级证据，也没有 A5 故障注入结果，因此该风险应标记为**源码推断、待设备验证**，不能写成已复现的数据覆盖故障。
+
+### 3.3 本轮修复
+
+异常路径改为：
+
+```cpp
+WriteGmByPassDCache<uint32_t>(count, kLruSlots);
+```
+
+删除针对 `count` 的 `CleanCacheLines(..., 4)`，使正常 Resolver 与异常 Producer 都使用绕过 DCache 的 GM 写入语义。
+
+保留 `rowStatus` 原有 Cache clean，并在 ready flags 发布前增加：
+
+```cpp
+DataSyncBarrier<MemDsbT::DDR>();
+```
+
+顺序为：
+
+1. Bypass 写入 `changeCount`；
+2. 写入并 clean 当前 Request 的 `rowStatus`；
+3. DDR Barrier；
+4. 写入并 clean error-ready flags；
+5. Producer 提前返回。
+
+该 Barrier 的目的，是让前置计数器/状态写入先于 ready flags 对消费者可见。它只位于异常分支，不增加正常 Producer 热路径的同步开销。
+
+## 4. 问题二：StageStatus expected_epoch 的读取协议
+
+### 4.1 Host 初始化与 H2D 链路
+
+`op_host/nextgen_launch.cpp` 中：
+
+- `kvip_nextgen_init_stage_status()` 为 64 个 `StageLaneStatus` 写入相同的 `expected_epoch`，并清零其余字段；
+- `kvip_nextgen_stage_global_stage_status()` 检查 64 个 Lane 的 Epoch 和初始状态；
+- 随后通过 `aclrtMemcpyAsync(..., ACL_MEMCPY_HOST_TO_DEVICE, stream)` 将 Status Image 拷贝到设备端。
+
+Host 必须在同一执行 Stream 上先完成 Status staging，再启动相应 Score/TopK Kernel。
+
+### 4.2 ABI 与设备发布顺序
+
+`StageLaneStatus` 保持：
+
+- 64 个 Lane；
+- 每 Lane 16 个 uint32；
+- 每 Lane 64 B；
+- 64 B 对齐；
+- 字段顺序和总大小不变。
+
+原 `PublishStageStatus()` 通过普通标量读取 `p[0]`。本轮改为：
+
+```cpp
+const uint32_t epoch = ReadGmByPassDCache<uint32_t>(p);
+```
+
+其余发布协议不变：
+
+1. Bypass 写入 code/tasks/tiles/error；
+2. `DataSyncBarrier<MemDsbT::DDR>()`；
+3. Bypass 写入 `published_epoch`；
+4. DDR Barrier。
+
+这使 Host 为新 Invocation / Graph Replay 准备的 Epoch 不依赖 AICore 可能残留的 DCache 副本。
+
+Candidate Kernel 已有跨 SIMT VF 与 AICore 共享状态时使用 `ReadGmByPassDCache` 的实现模式；本轮将同类读取约束用于 StageStatus 的 Host→Device Epoch 输入。
+
+## 5. ABI、算法与兼容性影响
+
+| 项目 | 本轮是否修改 | 说明 |
+|---|---|---|
+| `change_count` Shape | 否 | 仍为 `(batch,)` int32 |
+| Workspace 总体布局 | 否 | 不增加 padding，不改变偏移 |
+| `Context` / `Args` | 否 | 指针和结构体 ABI 不变 |
+| `StageLaneStatus` | 否 | 仍为 64 B、64 B 对齐 |
+| Candidate Bitmap / Prefix Scan | 否 | 算法和输出顺序不变 |
+| TopK / Locations 输入协议 | 否 | 不改变 |
+| KVAF WQE / SQ / CQ | 否 | P0-C 尚未实现 |
+| 原 LI 默认 Forward | 否 | 不改生产默认路径 |
+
+本轮新增 Host 静态契约检查，覆盖 Producer 异常分支写入方式、StageStatus Epoch 读取方式、Host 初始化/H2D 入口以及 ABI 约束。该检查属于源码回归保护，不等价于 CCE 编译或设备运行。
+
+## 6. 测试与验证状态
+
+### 6.1 已纳入仓库的检查
+
+新增：
+
+`tests/operators/lifetch/experiments/nextgen_cache_visibility_contract_test.py`
+
+并将其接入：
+
+`tests/operators/lifetch/experiments/run_nextgen_prefetch_p0_host_tests.sh`
+
+静态检查包括：
+
+- Producer inputError 分支必须通过 `WriteGmByPassDCache` 写入 changeCount；
+- 不允许恢复普通 `count[0]` 写入和针对该字段的 DCCI；
+- count/status 必须先于 error-ready flags 发布；
+- 正常 Resolver 的 changeCount 写入仍使用 `asc_stcg`；
+- StageStatus expected_epoch 必须使用 `ReadGmByPassDCache`；
+- StageStatus payload / published_epoch 的写入顺序和两个 DDR Barrier 保持；
+- Host 仍初始化 Epoch 并执行 H2D staging；
+- Workspace change_count Shape 和 StageStatus 64 B ABI 不变。
+
+### 6.2 当前验证状态
+
+| 验证项 | 当前状态 |
+|---|---|
+| GitHub 源码提交 | 已完成 |
+| 源码/测试/报告纳入同一分支历史 | 已完成 |
+| 静态契约测试代码接入 Host Runner | 已完成，尚未在 A5 工作区执行 |
+| 原 Host ABI / Oracle 测试 | 本轮未执行 |
+| CANN 9.2.1 CCE 编译 | 本轮未执行 |
+| A5 changeCount 并发故障注入 | 待执行 |
+| A5 StageStatus Epoch N→N+1 | 待执行 |
+| A5 Graph Replay Epoch 更新 | 待执行 |
+| 清理版 Candidate 两个 History、20 个场景 | 当前源码版本尚未重新验收 |
+| Prefetch WQE / SQ / CQ 集成 | 未实现 |
+
+现有 P0-B Candidate Runtime Runner 使用 synthetic、epoch-valid Global StageStatus fixture；它验证 Candidate 消费端，不足以单独证明真实 Score/Local/Global 的 `PublishStageStatus()` 写入端正确。StageStatus Publisher 必须通过真实 Score/Local/Global 执行链验证。
+
+此前记录的 Candidate A5 PASS 属于诊断清理前的旧源码版本；清理版重跑曾在 CANN 环境初始化阶段停止。不能把旧 PASS 继承为本轮提交的设备 PASS。
+
+## 7. 下一步执行顺序与验收标准
+
+### P0-A：Host 与 CCE
+
+1. 在最新分支 HEAD 运行 `run_nextgen_prefetch_p0_host_tests.sh`；
+2. 要求 Workspace Layout、Candidate Oracle、Epoch Gate 和新增 Cache Visibility Contract 全部 PASS；
+3. 在 CANN 9.2.1 / Ascend950DT_9582 环境完成 CCE Build；
+4. 记录 Commit、编译命令、日志和产物 SHA256。
+
+### P0-B1：changeCount 并发故障注入
+
+构造 Batch=16：
+
+- 至少一个 Request 进入 Producer inputError 分支；
+- 其他 Request 同时走正常 Resolver 更新；
+- 另覆盖多个相邻 Request 同时进入 inputError 分支；
+- 重复执行并回读全部 16 个计数器；
+- 检查 rowStatus、ready flags 与计数器之间的可见性顺序；
+- 记录设备地址、对齐、Cache Line 分布和 KVAF CleanCacheLines 实际实现语义。
+
+验收：不得出现邻接 Request 计数器被覆盖、旧值或未发布状态。
+
+### P0-B2：StageStatus Epoch / Graph Replay
+
+使用同一设备 Status 地址：
+
+1. Host 初始化 Epoch=N；
+2. 同一 Stream H2D staging；
+3. 运行真实 Score / Local / Global；
+4. 检查 64 个 Lane 的 `expected_epoch`、`published_epoch`、code 和 error；
+5. 更新同一地址为 Epoch=N+1；
+6. 进行 Graph Replay；
+7. 再次检查所有 Lane 均发布新 Epoch，不接受旧 Epoch。
+
+验收：Epoch=N 与 N+1 均正确；无 stale DCache 读取、无跨轮次误接收。
+
+### P0-B3：Candidate 清理版回归
+
+在 CANN 环境问题修复后，重新执行 History=32K / 512K 两端点的完整 20 个场景。必须检查每个场景的显式 PASS Marker、输出 ID、Count、Phase、Error 和 SHA256。
+
+### P0-C：KVAF Transport
+
+在 SQ Credit、WQE reservation、descriptor bounds、doorbell ordering、CQ completion ownership、request state transition 和错误回滚协议完成审计前，不接入实际 WQE 提交。
+
+## 8. 本轮 Git 提交记录
+
+按实际提交顺序：
+
+| Commit | 内容 |
+|---|---|
+| `9854c0ccc42acc5b4303b0705f5053b4c230a22f` | Producer changeCount 异常写路径改为 DCache bypass |
+| `d664a243474836b60a47ce8746e49518394b390c` | StageStatus expected_epoch 改为 DCache bypass 读取 |
+| `763b573d1f9fa33d88e75991cee78e0f61f22c50` | 新增 Cache Visibility 静态契约测试 |
+| `8d98e40f1cfd27aa1f47285570405bf08b3ee1d7` | 修正 Producer 源码范围定位 |
+| `adbd2784dab6d546893fa254c9414ea6a38c7ad2` | 修正静态测试正则 |
+| `34a5ea32caccdbfa7a5772c828347b48eb55d701` | 将静态契约测试接入 Host Runner |
+| `396a2a6ae6dc7e0abd30bc1e6eb2bd4ae5230ac2` | 清理 Runner 重复 SHA 输入 |
+| `baeb65d45cbbf10a41e1b82e541f7b0566e3e312` | 收紧 packed counter Cache 风险注释 |
+
+### 关键文件 Blob SHA（Git Blob SHA，不是文件 SHA256）
+
+| 文件 | Blob SHA |
+|---|---|
+| `streaming.cpp` | `95a647e0ef1aff61da50257c8bf602447f2e0419` |
+| `nextgen_stage_status.h` | `6e09d487351628a5097efb1e1de6b8769dcb1b26` |
+| `nextgen_cache_visibility_contract_test.py` | `2be645b5254441ff0c6454e3847796c5e87d6b78` |
+| `run_nextgen_prefetch_p0_host_tests.sh` | `4e867ee3a4791a46806c6799265e62881ca5ecca` |
+| `workspace.py`（未修改） | `0c2eead24cd0e0d4d24ccff9ad91e13d3a7750b4` |
+| `nextgen_launch.cpp`（未修改） | `1c53b52c1ab16d489260687a323f5c366b262600` |
+
+## 9. 后续阶段交付规则
+
+每完成一个实质性审计阶段、P0 修复、接口/协议变更、设备验证里程碑或交接节点，都在仓库 `docs/nextgen/` 下新增或更新阶段文档。至少记录：
+
+- 背景、目标和方案边界；
+- 仓库、分支、Commit 和关键文件 Blob SHA；
+- 调用链、数据流、内存布局、读写所有权；
+- Cache、Event、Barrier、DMA、URMA/KVAF 同步协议；
+- 修改前后逻辑、ABI 影响和设计理由；
+- 已确认问题、源码推断、待验证假设；
+- 测试矩阵与明确的 PASS / FAIL / NOT RUN；
+- 下一阶段任务、风险和验收门槛。
+
+不得将源码推断、Host PASS、CCE Build PASS、A5 Runtime PASS 和端到端性能收益混为一谈。
