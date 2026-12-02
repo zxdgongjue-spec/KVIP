@@ -169,4 +169,13 @@ print("PASS Finalize gates on all 64 Score and Local lanes")
 print("PASS Candidate gates on all 64 Score and Local lanes")
 print("PASS A5 synthetic Candidate runtime covers stale Score and Local epochs")
 
+runtime_path = root / "tests/operators/lifetch/experiments/nextgen_prefetch_p0_device_runtime_test.py"
+runtime_source = runtime_path.read_text(encoding="utf-8")
+compile(runtime_source, str(runtime_path), "exec")
+require("ct.sizeof(NextgenPrefetchArgs) == 192" in runtime_source,
+        "A5 Candidate runtime fixture is not pinned to ABI v2 size")
+require("PREFETCH_FLAG_VALIDATE_GLOBAL_STATUS | PREFETCH_FLAG_VALIDATE_UPSTREAM_STATUS" in runtime_source,
+        "A5 Candidate runtime fixture does not set both validation flags")
+print("PASS A5 Candidate runtime Python syntax and ABI v2 fixture")
+
 print("NEXTGEN_PREFETCH_REUSE_P1_SOURCE_CONTRACT_PASS")

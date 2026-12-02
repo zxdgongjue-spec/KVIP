@@ -231,12 +231,6 @@ __aicore__ inline bool ValidateCandidateArgs(
         !args->local_stage_status ||
         (args->local_stage_status & 63U) != 0U ||
         args->local_stage_status_bytes != kStageStatusBytes ||
-        (args->flags & (kPrefetchFlagValidateGlobalStatus |
-                        kPrefetchFlagValidateUpstreamStatus)) !=
-            (kPrefetchFlagValidateGlobalStatus |
-             kPrefetchFlagValidateUpstreamStatus) ||
-        (args->flags & ~(kPrefetchFlagValidateGlobalStatus |
-                         kPrefetchFlagValidateUpstreamStatus)) != 0U ||
         args->token_bytes != ctx->shape.tokenBytes ||
         block >= args->batch) {
         return false;

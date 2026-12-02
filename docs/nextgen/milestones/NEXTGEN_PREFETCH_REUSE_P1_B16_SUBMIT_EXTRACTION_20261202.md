@@ -86,3 +86,5 @@ The A5 Candidate synthetic test now stages three independent status arrays and a
 Host callers must pass the exact Score/Local completion buffers used by the current invocation and retain them until Finalize/Candidate finish. The status arrays must not be reused or have expected epochs rewritten while downstream consumers are in flight.
 
 The Host workspace-layout test now pins the ABI v2 size and appended offsets; the Python device fixture pins the same 192-byte descriptor size. Candidate's descriptor gate requires both validation flags, not merely the legacy Global-only bit.
+
+The Host contract suite now compiles the A5 Candidate runtime test source in-memory and pins its 192-byte ABI v2 descriptor and both stage-validation flags. This catches Python fixture drift without pretending to execute the A5-only runtime test.
