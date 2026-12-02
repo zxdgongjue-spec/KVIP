@@ -1001,6 +1001,8 @@ void run_target_sweep_counterexample() {
               << " grid_feasible_candidates=" << grid_band.candidate_count
               << " full_feasible_candidates=" << sweep.candidate_count
               << " summary_parity_targets=" << summary_parity_targets
+              << " grid_cost=" << grid_band.predicted
+              << " grid_regret=" << (grid_band.predicted - sweep.predicted)
               << " delta=" << (coarse.predicted - sweep.predicted)
               << " current_label=" << current.label
               << " current_cost=" << current.predicted
