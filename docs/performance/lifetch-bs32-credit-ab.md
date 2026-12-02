@@ -84,3 +84,33 @@ bash "$runner" --trace
 - 各次运行打印 `AB_ROOT` 和 `SUMMARY`。KV／Index 校验必须通过。逐请求逐窗预取 WQE 与最终 Get 计数全部相同时才输出计时比值。
 
 优化由 `KVIP_BS32_EARLY_CREDIT` 控制，CMake 默认关闭。A/B 入口为两臂使用独立构建缓存。跨窗部分提交了诊断，表中的跨窗改动是后续对照设计。
+
+## W2 Post 换核与窗口扫描
+
+长用例的早还 credit 真机正反序 p50 从 655.31／658.07 µs 到 658.09／660.65 µs。LI23 业务范围从 560.15 到 562.12 µs。两臂逐窗 WQE 和最终 Get 一致，这一轮未观察到加速。
+
+新增默认关闭的 `KVIP_BS32_ROTATE_W2_POST`。BS32、W4 且启用双 bank 重叠的原生宽批路径，Post owner 从 W0–W3 的 `0/0/0/0` 变为 `0/0/1/0`。它与早还 credit 互斥。两路的 Q 分工、TopK、预取队列和上一窗 `Event.complete` 依赖一致。W2 由 lane0 发布自己的 TopK 就绪，lane1 等齐四份候选，再通过原 SQ 提交。Terminal 继续按请求汇合 CQ。
+
+```bash
+bash "$runner" --rotate-w2 --short
+bash "$runner" --rotate-w2
+bash "$runner" --rotate-w2 --trace
+bash "$runner" --rotate-w2 --pmu
+bash "$runner" --window-sweep --pmu
+bash "$runner" --window-sweep
+```
+
+- `--rotate-w2` 的计时按原版、换核、换核、原版执行，保留逐请求逐窗 WQE 与最终 Get 对账。
+- 换核 trace 校验 32 个请求每窗的实际 Post lane，并给出 W3 首次 VF 的 lane0−lane1 与双 lane 最晚时间。若 VF 滞后随 Post 换到 lane1，同时最晚首次 VF、LI23 和 KV ready 持平，可据此定位固定发单占核的影响。
+- `--pmu` 读取同一设备和流上可唯一识别的 Hot→LI23→Terminal 图任务。保留任务 ID、各段耗时、MAC、MTE、FIXP 与原 `cube_utilization(%)`。按整个任务周期预算折算的 MAC 占比是该任务的 `aic_mac_ratio × cube_utilization(%)`。数据缺失或有多组候选时保留原始 CSV、报告状态。
+- `--window-sweep` 固定原生分核和预取策略，两种实验开关均关闭。使用原规则按窗数计算单窗上限。扫窗数会改变预取时机和实际请求量，报告逐窗 WQE、最终 Get、任务时长及 MAC 占比。无打点模式补充各窗数的完整 KV ready p50。
+
+BS32、H128K／R16K 的原生尺寸如下。W0 为 resident 窗，也计入总窗数。
+
+| 总窗数 | Cold 窗数 | Cold token 数／窗 | 单窗预取上限 |
+| --- | ---: | --- | ---: |
+| W3 | 2 | 57,344／57,344 | 341 |
+| W4 | 3 | 38,144／38,272／38,272 | 256 |
+| W8 | 7 | 16,384 × 7 | 128 |
+
+W2 总窗数按原预算会计算出单窗上限 512，超过当前校验上限 480。扫窗使用 W3 起步，以沿用现有预算计算。

@@ -40,7 +40,8 @@ def build_failure(log, stage, returncode):
     )
 
 
-def build_libraries(*, cache_dir, cann, headers, soc, stage_trace=False, bs32_early_credit=False):
+def build_libraries(*, cache_dir, cann, headers, soc, stage_trace=False, bs32_early_credit=False,
+                    bs32_rotate_w2_post=False):
     """Build one shape-independent binary per source/toolchain/SoC."""
     root = Path(__file__).resolve().parents[3] / "csrc/operators"
     options = dict(
@@ -52,6 +53,8 @@ def build_libraries(*, cache_dir, cann, headers, soc, stage_trace=False, bs32_ea
     )
     if bs32_early_credit:
         options["KVIP_BS32_EARLY_CREDIT"] = "ON"
+    if bs32_rotate_w2_post:
+        options["KVIP_BS32_ROTATE_W2_POST"] = "ON"
     digest = hashlib.sha256(json.dumps(options, sort_keys=True).encode())
     for relative in (
         "version.info",

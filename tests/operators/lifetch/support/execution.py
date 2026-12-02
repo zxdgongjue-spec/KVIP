@@ -4082,12 +4082,14 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
         logical_addresses = (page_addresses[:, :, None] + np.arange(128, dtype=np.uint64) * np.uint64(width)).reshape(g['batch'], -1)
         if fused:
             if config.transport == 'urma':
+                credit_arm = getattr(config, 'credit_ab_arm', None)
                 (library,) = build_libraries(
                     cache_dir=build / 'lifetch', cann=cann, headers=headers, soc=soc,
                     stage_trace=bool(getattr(config, 'business_trace_output', None)),
-                    bs32_early_credit=getattr(config, 'credit_ab_arm', None) == 'early')
-                if getattr(config, 'credit_ab_arm', None):
-                    replay_stage(f"credit_ab_arm={config.credit_ab_arm} library={library}")
+                    bs32_early_credit=credit_arm == 'early',
+                    bs32_rotate_w2_post=credit_arm == 'rotate_w2')
+                if credit_arm:
+                    replay_stage(f"credit_ab_arm={credit_arm} library={library}")
             else:
                 shape = UbmemGeometry(g['batch'], g['history'], g['resident'], g['heads'], width,
                                       aics, config.intermediate_fetches, soc)
@@ -4299,8 +4301,11 @@ def run_synthetic_batch(config, directory, *, shared_pool=None):
         fused_trace_only = getattr(config, 'external_msprof', False) and getattr(
             config, 'external_msprof_fused_only', False)
         credit_ab = getattr(config, 'credit_ab_arm', None)
-        if credit_ab and (credit_ab not in ('native', 'early') or batch != 32 or config.transport != 'urma'):
-            raise ValueError('BS32 early credit experiment requires native URMA BS32 and a known arm')
+        if credit_ab and (credit_ab not in ('native', 'early', 'rotate_w2')
+                          or batch != 32 or config.transport != 'urma'):
+            raise ValueError('BS32 experiment requires native URMA BS32 and a known arm')
+        if credit_ab == 'rotate_w2' and config.intermediate_fetches != 4:
+            raise ValueError('W2 Post rotation requires W4')
         routes = ('fused',) if fused_trace_only or credit_ab else ('serial', 'fused')
         for name in routes:
             results[name] = run_path(config, folder / name, sequence, pages,

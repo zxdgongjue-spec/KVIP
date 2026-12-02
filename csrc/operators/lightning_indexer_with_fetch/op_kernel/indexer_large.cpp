@@ -392,12 +392,13 @@ __aicore__ inline void ColdHelper(const Inputs& input, const RowPlan& plan, uint
     }
 }
 
-__aicore__ inline void FinishPair(const Inputs& input, const RowPlan& plan, Indexer& op, uint32_t epoch) {
+__aicore__ inline void FinishPair(const Inputs& input, const RowPlan& plan, Indexer& op, uint32_t epoch,
+                                 bool postOwner) {
     // The posting core needs both winner lists and both metadata writes. The
-    // second vector may immediately start scoring its next range after this.
+    // peer may immediately start scoring its next range after publication.
     auto line = input.Line(plan.row, 5);
     auto& vec = op.vectorService;
-    if (input.vecLane) {
+    if (!postOwner) {
         if (input.Trace()) {
             line[1] = vec.incrementalCalls_;
             line[2] = vec.incrementalScanned_;
@@ -514,9 +515,17 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
                     break;
                 }
             }
+            bool postOwner = !input.vecLane;
+#if KVIP_BS32_ROTATE_W2_POST
+            if constexpr (!DeferLastWindow && !AutoPolicy) {
+                if (input.shape.batch == 32 && input.shape.rounds == 4 && overlap && epoch == 2) {
+                    postOwner = input.vecLane == 1;
+                }
+            }
+#endif
             op.vectorService.AllocEventID();
-            op.vectorService.AdvanceLargeWindowPair(plan.row, epoch, span.end * 128);
-            FinishPair(input, plan, op, epoch);
+            op.vectorService.AdvanceLargeWindowPair(plan.row, epoch, span.end * 128, postOwner);
+            FinishPair(input, plan, op, epoch, postOwner);
             op.vectorService.FreeEventID();
         }
     }
@@ -608,7 +617,7 @@ __aicore__ inline void FinishDeferredRow(const Inputs& input, uint32_t row, uint
     input.Init(op, pipe, row, false);
     auto& vec = op.vectorService;
     vec.AllocEventID();
-    vec.template AdvanceLargeWindowQueries<Queries>(row, epoch, ready, first);
+    vec.template AdvanceLargeWindowQueries<Queries>(row, epoch, ready, first, first == 0);
     if (trace) {
         auto result = fixed_window_q1::Signal(input.deferredReady, row, first);
         result->calls = vec.incrementalCalls_;

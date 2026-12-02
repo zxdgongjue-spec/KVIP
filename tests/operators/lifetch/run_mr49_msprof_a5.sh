@@ -51,11 +51,18 @@ history=131072
 resident=16384
 iterations=1
 warmup=0
+windows=4
 timing_only=false
 if [[ -n "$ab_arm" ]]; then
-  if [[ "$ab_arm" != native && "$ab_arm" != early ]] || ! "$fused_only" ||
+  if [[ "$ab_arm" != native && "$ab_arm" != early && "$ab_arm" != rotate_w2 ]] || ! "$fused_only" ||
       [[ "${batches[*]}" != 32 ]] || "$auto_devices"; then
-    echo 'BS32 credit comparison requires BS32 fused-only on a fixed device.' >&2
+    echo 'BS32 experiments require BS32 fused-only on a fixed device.' >&2
+    exit 2
+  fi
+  windows=${KVIP_CREDIT_AB_WINDOWS:-4}
+  if [[ "$windows" != 4 ]] &&
+      { [[ "$ab_arm" != native || ( "$windows" != 3 && "$windows" != 8 ) ]] || "$business_trace"; }; then
+    echo 'W3 and W8 require the native arm without business-trace instrumentation.' >&2
     exit 2
   fi
   if [[ ${KVIP_CREDIT_AB_SHORT:-0} == 1 ]]; then
@@ -71,7 +78,8 @@ fi
 
 if "$dry_run"; then
   for batch in "${batches[@]}"; do
-    printf 'BS%s Q4 H%s R%s miss=10 seed=43 windows=4 prefetch=1024 rank=1024\n' "$batch" "$history" "$resident"
+    printf 'BS%s Q4 H%s R%s miss=10 seed=43 windows=%s prefetch=1024 rank=1024\n' \
+      "$batch" "$history" "$resident" "$windows"
     if [[ -n "$ab_arm" ]]; then
       printf '  arm=%s timing_only=%s calls=%s warmup=%s\n' "$ab_arm" "$timing_only" "$iterations" "$warmup"
     fi
@@ -200,20 +208,20 @@ PYTHON
     fi
   fi
   "$python" -B - "$case_dir" "$batch" "$device" "$kvaf" "$server" "$fused_only" "$business_trace" \
-      "$ab_arm" "$history" "$resident" "$iterations" "$warmup" "$timing_only" <<'PY'
+      "$ab_arm" "$history" "$resident" "$windows" "$iterations" "$warmup" "$timing_only" <<'PY'
 import json
 from pathlib import Path
 import sys
 
 from workloads import configuration
 
-directory, batch, device, kvaf, server, fused_only, business_trace, arm, history, resident, iterations, warmup, timing_only = sys.argv[1:]
+directory, batch, device, kvaf, server, fused_only, business_trace, arm, history, resident, windows, iterations, warmup, timing_only = sys.argv[1:]
 config = configuration([
     'bench', '--input', 'synthetic', '--transport', 'urma', '--device', device,
     '--kvaf-root', kvaf, '--kvaf-server', server, '--output', directory,
     '--batches', batch, '--queries', '4', '--history', history, '--resident', resident,
     '--index-heads', '32', '--miss-percent', '10', '--seed', '43',
-    '--intermediate-fetches', '4', '--prefetch-tokens', '1024', '--prefetch-rank-start', '1024',
+    '--intermediate-fetches', windows, '--prefetch-tokens', '1024', '--prefetch-rank-start', '1024',
     '--warmup', warmup, '--iterations', iterations,
 ])
 job = vars(config) | dict(external_msprof=timing_only != 'true', external_msprof_fused_only=fused_only == 'true')
