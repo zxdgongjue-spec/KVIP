@@ -54,6 +54,147 @@ std::array<int, C> effective_order(const Geometry& g) {
     return order;
 }
 
+bool same_mfeatures(const MFeatures& a, const MFeatures& b) {
+    return a.n == b.n && a.active == b.active &&
+           a.max_tiles == b.max_tiles &&
+           a.total_tiles == b.total_tiles && a.cores == b.cores &&
+           a.candidates == b.candidates &&
+           a.max_trunks == b.max_trunks &&
+           a.max_shards == b.max_shards &&
+           a.merge_rows == b.merge_rows && a.loads == b.loads;
+}
+
+// Evaluate the same Effective Capacity greedy assignment without constructing
+// a full Plan. Only the state used by the greedy tie-break and MTP cost model
+// is retained. The final winning Target is rebuilt through production
+// effective_capacity() and checked against mf().
+bool effective_capacity_summary(const Geometry& g,
+                                const std::array<int, C>& order,
+                                int target, MFeatures& out) {
+    out = MFeatures{};
+    std::array<uint32_t, C> load{};
+    std::array<int, C> nt{};
+    std::array<uint32_t, C> row_shards{};
+    std::array<std::array<int, 2>, C> rounds{};
+
+    auto push_summary = [&](int c, uint32_t b, uint32_t group,
+                            uint32_t lo, uint32_t hi) {
+        if (out.n >= MAX || c < 0 || c >= C || b >= B ||
+            group >= 2 || lo >= hi) {
+            return false;
+        }
+        const int id = static_cast<int>(b * 2U + group);
+        ++out.n;
+        ++nt[c];
+        const uint32_t shard_count = ++row_shards[id];
+        out.max_shards = std::max(out.max_shards, shard_count);
+
+        const int clipped_end =
+            std::min(static_cast<int>(hi), g.ends[id]);
+        const int work = std::max(0, clipped_end - static_cast<int>(lo));
+        if (work > 0) {
+            ++out.active;
+            load[c] += static_cast<uint32_t>(work);
+        }
+        for (int lane = 0; lane < 2; ++lane) {
+            const int len = std::max(
+                0,
+                std::min(static_cast<int>(hi) * TILE,
+                         static_cast<int>(g.v[2 * id + lane])) -
+                    static_cast<int>(lo) * TILE);
+            out.candidates += static_cast<uint32_t>(std::min(K, len));
+            rounds[c][lane] += ceildiv(len, 8192);
+        }
+        return true;
+    };
+
+    for (int id : order) {
+        const int end = g.ends[id];
+        const int physical = g.l[id / 2];
+        const uint32_t b = static_cast<uint32_t>(id / 2);
+        const uint32_t group = static_cast<uint32_t>(id % 2);
+
+        if (end == 0) {
+            int c = 0;
+            for (int i = 1; i < C; ++i) {
+                if (std::make_tuple(load[i], nt[i], i) <
+                    std::make_tuple(load[c], nt[c], c)) {
+                    c = i;
+                }
+            }
+            if (!push_summary(c, b, group, 0,
+                              static_cast<uint32_t>(physical))) {
+                return false;
+            }
+            continue;
+        }
+
+        int lo = 0;
+        int n = 0;
+        uint32_t used = 0;
+        while (lo < end) {
+            if (n == 8) return false;
+            const int rem = end - lo;
+            int fit = -1;
+            int largest = -1;
+            for (int i = 0; i < C; ++i) {
+                if (!(used & (uint32_t(1) << i)) &&
+                    load[i] < static_cast<uint32_t>(target)) {
+                    const int free =
+                        target - static_cast<int>(load[i]);
+                    if (largest < 0 ||
+                        std::make_tuple(-free, nt[i], i) <
+                        std::make_tuple(
+                            static_cast<int>(load[largest]) - target,
+                            nt[largest], largest)) {
+                        largest = i;
+                    }
+                    if (free >= rem &&
+                        (fit < 0 ||
+                         std::make_tuple(free - rem, nt[i], i) <
+                         std::make_tuple(
+                             target - static_cast<int>(load[fit]) - rem,
+                             nt[fit], fit))) {
+                        fit = i;
+                    }
+                }
+            }
+            const int c = fit >= 0 ? fit : largest;
+            if (c < 0) return false;
+            const int take = std::min(
+                rem, target - static_cast<int>(load[c]));
+            const int next = lo + take;
+            const int task_hi = next == end ? physical : next;
+            if (take <= 0 ||
+                !push_summary(c, b, group,
+                              static_cast<uint32_t>(lo),
+                              static_cast<uint32_t>(task_hi))) {
+                return false;
+            }
+            lo = next;
+            used |= uint32_t(1) << c;
+            ++n;
+        }
+    }
+
+    for (int c = 0; c < C; ++c) {
+        out.loads[c] = load[c];
+        out.total_tiles += load[c];
+        out.cores += load[c] > 0;
+        out.max_tiles = std::max(out.max_tiles, load[c]);
+        out.max_trunks = std::max(
+            out.max_trunks,
+            static_cast<uint32_t>(std::max(rounds[c][0], rounds[c][1])));
+    }
+    for (int id = 0; id < C; ++id) {
+        if (row_shards[id] > 1) {
+            out.merge_rows += static_cast<uint32_t>(
+                (g.v[2 * id] != 0) + (g.v[2 * id + 1] != 0));
+        }
+    }
+    return true;
+}
+
 EffectiveResult choose_effective(const Geometry& g, bool exhaustive, bool lower_band = false) {
     std::vector<int> targets;
     if (exhaustive) {
