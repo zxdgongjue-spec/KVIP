@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the auto dispatcher without an Ascend runtime."""
 
+import errno
+import os
 import signal
 from types import SimpleNamespace
 
@@ -19,6 +21,34 @@ def test_idle_devices_requires_an_explicit_no_process_record(monkeypatch):
 
     monkeypatch.setattr(dispatcher.subprocess, "check_output", npu_smi)
     assert dispatcher.idle_devices() == {0, 4}
+
+
+def test_idle_devices_reads_fresh_host_snapshot_and_rejects_expired_file(tmp_path, monkeypatch):
+    path = tmp_path / "npu-smi.info"
+    path.write_text("| No running processes found in NPU 5 |\n")
+    monkeypatch.setenv("KVIP_A5_NPU_STATUS_FILE", str(path))
+
+    def unavailable(*_args, **_kwargs):
+        raise AssertionError("Snapshot mode must not execute container npu-smi")
+
+    monkeypatch.setattr(dispatcher.subprocess, "check_output", unavailable)
+    assert dispatcher.idle_devices() == {5}
+    assert not dispatcher.idle_devices(path.stat().st_mtime + 1)
+
+    expired = dispatcher.time.time() - dispatcher.STATUS_MAX_AGE - 5
+    os.utime(path, (expired, expired))
+    with pytest.raises(RuntimeError, match="Host NPU status is stale"):
+        dispatcher.idle_devices()
+
+
+def test_idle_devices_reports_container_exec_format_error(monkeypatch):
+    def bad_format(*_args, **_kwargs):
+        raise OSError(errno.ENOEXEC, "Exec format error", "npu-smi")
+
+    monkeypatch.delenv("KVIP_A5_NPU_STATUS_FILE", raising=False)
+    monkeypatch.setattr(dispatcher.subprocess, "check_output", bad_format)
+    with pytest.raises(RuntimeError, match="KVIP_A5_NPU_STATUS_FILE"):
+        dispatcher.idle_devices()
 
 
 def test_probe_preserves_physical_and_container_ids(monkeypatch):
@@ -76,7 +106,14 @@ def test_capture_schedule_records_each_batch_and_waits_for_other_cards(
         return Process(card, first_status if batch == 16 else 0), batch, device, logfile
 
     monkeypatch.setattr(dispatcher, "start_case", start_case)
-    monkeypatch.setattr(dispatcher, "idle_devices", lambda: set(devices) - active)
+    needs_refresh = iter((False, True)) if len(devices) == 1 else iter(())
+
+    def idle_devices(_updated_after=0):
+        if len(calls) == 1 and next(needs_refresh, True) is False:
+            return set()
+        return set(devices) - active
+
+    monkeypatch.setattr(dispatcher, "idle_devices", idle_devices)
     clock = [0.0]
 
     def sleep(duration):

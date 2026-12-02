@@ -17,10 +17,33 @@ from tempfile import mkdtemp
 import time
 
 
-def idle_devices():
-    snapshot = subprocess.check_output(
-        ["npu-smi", "info"], text=True, timeout=15, env=dict(os.environ, LC_ALL="C"),
-    )
+STATUS_MAX_AGE = 20
+
+
+def idle_devices(updated_after=0):
+    status_file = os.environ.get("KVIP_A5_NPU_STATUS_FILE")
+    if status_file:
+        try:
+            with Path(status_file).open() as source:
+                updated_at = os.fstat(source.fileno()).st_mtime
+                age = time.time() - updated_at
+                if not 0 <= age <= STATUS_MAX_AGE:
+                    raise RuntimeError(f"Host NPU status is stale ({age:.1f}s) at {status_file}.")
+                if updated_at < updated_after:
+                    return set()
+                snapshot = source.read()
+        except OSError as error:
+            raise RuntimeError(f"Cannot read host NPU status at {status_file}: {error}") from error
+    else:
+        try:
+            snapshot = subprocess.check_output(
+                ["npu-smi", "info"], text=True, timeout=15, env=dict(os.environ, LC_ALL="C"),
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RuntimeError(
+                f"Cannot run npu-smi info in this container: {error}. "
+                "Run it on the A5 host and set KVIP_A5_NPU_STATUS_FILE to a refreshed shared file."
+            ) from error
     return {
         int(card)
         for card in re.findall(r"No running processes found in NPU[ \t]+(\d+)\b", snapshot)
@@ -118,6 +141,8 @@ def schedule(args, out, devices):
     waiting = deque(args.batch)
     active = {}
     finished = {}
+    idle_deadline = None
+    last_finished = 0
     try:
         while waiting or active:
             for card, (process, batch, device, logfile, expires) in list(active.items()):
@@ -130,6 +155,7 @@ def schedule(args, out, devices):
                 if status:
                     stop(process)
                 del active[card]
+                last_finished = time.time()
                 roots = [line.removeprefix("TRACE_ROOT=") for line in logfile.read_text(errors="replace").splitlines()
                          if line.startswith("TRACE_ROOT=")]
                 trace = Path(roots[-1]) / f"bs{batch}" / "timelines.txt" if roots else None
@@ -141,7 +167,12 @@ def schedule(args, out, devices):
 
             free = sorted(set(devices) - active.keys())
             if waiting and free and len(active) < args.jobs:
-                idle_now = idle_devices()
+                idle_error = None
+                try:
+                    idle_now = idle_devices(last_finished)
+                except RuntimeError as error:
+                    idle_now = set()
+                    idle_error = str(error)
                 for card in free:
                     if not waiting or len(active) == args.jobs:
                         break
@@ -150,11 +181,17 @@ def schedule(args, out, devices):
                         case = start_case(args, out, batch, card, devices[card])
                         expires = time.monotonic() + args.timeout if args.timeout else math.inf
                         active[card] = (*case, expires)
-                if waiting and not active:
-                    print("Previously available cards now have NPU processes.", flush=True)
-                    break
-            if active:
-                time.sleep(0.25)
+                if active:
+                    idle_deadline = None
+                elif waiting:
+                    now = time.monotonic()
+                    if idle_deadline is None:
+                        idle_deadline = now + STATUS_MAX_AGE
+                    if now >= idle_deadline:
+                        print(idle_error or "Reserved cards did not become idle again.", flush=True)
+                        break
+            if waiting or active:
+                time.sleep(1 if idle_deadline is not None else 0.25)
     finally:
         for process, *_ in active.values():
             stop(process)
@@ -187,7 +224,10 @@ def main():
               flush=True)
         args.jobs = 1
 
-    idle = idle_devices()
+    try:
+        idle = idle_devices()
+    except RuntimeError as error:
+        raise SystemExit(str(error)) from error
     candidates = available_devices(idle) if idle else {}
     if not candidates:
         raise SystemExit("No confirmed idle and visible NPU with 32 AIC / 64 AIV. Check npu-smi info and the container mapping.")

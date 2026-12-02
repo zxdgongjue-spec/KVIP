@@ -124,6 +124,10 @@ bash tests/operators/lifetch/run_mr49_msprof_a5.sh --auto --jobs 2 --fused-only 
 可重复传 `--batch` 并按指定顺序采集，原 BS20 用例可用 `--batch 20`。
 自动模式使用容器内的 `npu-smi info` 确认无进程，再用 ACL 校验可见编号和至少 32 AIC／64 AIV。
 按物理卡配独立进程和临时 KVAF 服务。有两张空闲卡时并行采集，有一张时顺序执行。
+若容器无法执行 `npu-smi`，由宿主机定期运行 `LC_ALL=C npu-smi info`，成功后原子替换共享文件。
+向容器传入 `KVIP_A5_NPU_STATUS_FILE` 指定该文件。调度器在选卡和分配前检查快照时效，
+超过 20 秒的快照不可用于启动新用例，容器内仍由 ACL 校验可见性和核数。
+
 默认采集脚本在 `KVIP_A5_DEVICE` 未设置时自动选卡。显式 `--auto` 优先于该环境变量。
 使用同一个外部 `KVAF_SERVER` 时按单卡执行。自动模式的 `summary.tsv` 列出每档卡号、状态、日志和时间线路径。
 自动模式用 `KVIP_A5_TRACE_TIMEOUT` 限制每档的完整采集，默认 1800 秒。超时会清理该档进程组，并在汇总中记录状态码 124。
