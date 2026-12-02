@@ -369,7 +369,117 @@ EffectiveResult choose_effective_band_streaming(const Geometry& g) {
         feasible_count, cost(selected_features, g, Effective, 1)};
 }
 
-Choice select_plan_band(const Geometry& g, bool baseline) {
+struct CostOnlySummary {
+    bool valid = false;
+    int target = -1;
+    uint32_t n = 0;
+    uint32_t candidates = 0;
+    uint32_t max_tiles = 0;
+    uint32_t max_shards = 0;
+    uint32_t max_trunks = 0;
+    uint32_t merge_rows = 0;
+    double predicted = std::numeric_limits<double>::infinity();
+};
+
+// Same Reduced Band, but each Target is evaluated by the feature-only greedy
+// evaluator. A full Plan is materialized only once, for the winning Target.
+EffectiveResult choose_effective_band_summary(const Geometry& g) {
+    std::vector<int> targets;
+    const int band_upper = std::min(g.upper, ceildiv(g.lower * 105, 100));
+    for (int target = g.lower; target <= band_upper; ++target) {
+        targets.push_back(target);
+    }
+    constexpr int kPct[] = {100, 102, 105, 110, 115, 120, 130, 150, 200};
+    for (int pct : kPct) {
+        const int target = ceildiv(g.lower * pct, 100);
+        if (target >= g.lower && target <= g.upper) {
+            targets.push_back(target);
+        }
+    }
+    std::sort(targets.begin(), targets.end());
+    targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+
+    std::vector<CostOnlySummary> best_by_load(
+        static_cast<size_t>(g.upper) + 1U);
+    uint32_t best_max_tiles = std::numeric_limits<uint32_t>::max();
+    int feasible_count = 0;
+
+    for (int target : targets) {
+        MFeatures f;
+        if (!effective_capacity_summary(g, effective_order(g), target, f)) {
+            continue;
+        }
+        require(f.max_tiles < best_by_load.size(),
+                "Feature-only max_tiles exceeds summary table");
+        ++feasible_count;
+        best_max_tiles = std::min(best_max_tiles, f.max_tiles);
+
+        auto& slot = best_by_load[f.max_tiles];
+        const double predicted = cost(f, g, Effective, 1);
+        const auto key = std::make_tuple(
+            predicted, f.n, f.candidates, f.max_tiles, target);
+        const auto old_key = std::make_tuple(
+            slot.predicted, slot.n, slot.candidates,
+            slot.max_tiles, slot.target);
+        if (!slot.valid || key < old_key) {
+            slot.valid = true;
+            slot.target = target;
+            slot.n = f.n;
+            slot.candidates = f.candidates;
+            slot.max_tiles = f.max_tiles;
+            slot.max_shards = f.max_shards;
+            slot.max_trunks = f.max_trunks;
+            slot.merge_rows = f.merge_rows;
+            slot.predicted = predicted;
+        }
+    }
+
+    if (feasible_count == 0) {
+        Plan p = base_plan(g.l);
+        MFeatures f = mf(p, g, true);
+        return EffectiveResult{p, f, -1, 0,
+                               cost(f, g, Effective, 1)};
+    }
+
+    int selected = -1;
+    std::tuple<double, uint32_t, uint32_t, uint32_t, int> best_key{};
+    for (int load = 0; load < static_cast<int>(best_by_load.size()); ++load) {
+        const auto& slot = best_by_load[load];
+        if (!slot.valid ||
+            100U * slot.max_tiles > 105U * best_max_tiles) {
+            continue;
+        }
+        const auto key = std::make_tuple(
+            slot.predicted, slot.n, slot.candidates,
+            slot.max_tiles, slot.target);
+        if (selected < 0 || key < best_key) {
+            selected = load;
+            best_key = key;
+        }
+    }
+    require(selected >= 0,
+            "Feature-only Reduced Band selected no admissible candidate");
+
+    const auto& winner = best_by_load[selected];
+    const auto order = effective_order(g);
+    Plan selected_plan;
+    require(effective_capacity(g, order, winner.target, selected_plan),
+            "Feature-only winning Target could not be rebuilt");
+    MFeatures selected_features = mf(selected_plan, g, true);
+    require(selected_features.n == winner.n &&
+                selected_features.candidates == winner.candidates &&
+                selected_features.max_tiles == winner.max_tiles &&
+                selected_features.max_shards == winner.max_shards &&
+                selected_features.max_trunks == winner.max_trunks &&
+                selected_features.merge_rows == winner.merge_rows,
+            "Feature-only winner differs from rebuilt production Plan");
+    return EffectiveResult{
+        selected_plan, selected_features, winner.target,
+        feasible_count, cost(selected_features, g, Effective, 1)};
+}
+
+Choice select_plan_band(const Geometry& g, bool baseline,
+                        bool use_summary = false) {
     Choice out;
     out.p = base_plan(g.l);
     out.f = mf(out.p, g, false);
@@ -420,8 +530,9 @@ Choice select_plan_band(const Geometry& g, bool baseline) {
             consider(candidates.p[i], candidates.label[i], mode);
         }
     }
-    const EffectiveResult effective =
-        choose_effective_band_streaming(g);
+    const EffectiveResult effective = use_summary
+        ? choose_effective_band_summary(g)
+        : choose_effective_band_streaming(g);
     consider(effective.plan, Effective, 1);
     return out;
 }
@@ -435,6 +546,18 @@ __attribute__((noinline)) int mtp_plan_reduced(
         return -1;
     }
     const Choice choice = select_plan_band(g, mode == 0);
+    return pack_mtp(choice, g, *out) ? 0 : -2;
+}
+
+__attribute__((noinline)) int mtp_plan_summary(
+    const uint32_t* key_lengths, const uint32_t* visible,
+    int mode, MtpPacked* out) {
+    Geometry g;
+    if (!out || mode < 0 || mode > 1 ||
+        !geometry(key_lengths, visible, g)) {
+        return -1;
+    }
+    const Choice choice = select_plan_band(g, mode == 0, true);
     return pack_mtp(choice, g, *out) ? 0 : -2;
 }
 
