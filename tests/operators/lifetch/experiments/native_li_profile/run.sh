@@ -10,25 +10,44 @@ soc=${LIFETCH_SOC:-Ascend950PR_9599}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 work=$out/source
-mkdir -p "$work/fixture"
-if [[ ! -s "$work/fixture/weights16.bin" ]]; then
-    PYTHONPATH="$repo/tests/operators/lifetch/support:$repo/python${PYTHONPATH:+:$PYTHONPATH}" python3 - "$work/fixture" <<'PY'
+PYTHONPATH="$repo/tests/operators/lifetch/support:$repo/python${PYTHONPATH:+:$PYTHONPATH}" python3 - "$work/fixture" <<'PYGEN'
 from pathlib import Path
-from workloads import prepare_compact_fixture
+from tempfile import TemporaryDirectory
 import sys
+
 import numpy as np
 
 root = Path(sys.argv[1])
-prepare_compact_fixture(root, 131072, 16384, 5, 32, 43)
-raw = root / 'arg2.bin'
-if raw.stat().st_size == 4 * 32 * 2:
-    (root / 'weights16.bin').write_bytes(raw.read_bytes())
-else:
-    a = np.fromfile(raw, dtype=np.uint32)
-    assert a.size == 4 * 32
-    (a >> 16).astype(np.uint16).tofile(root/'weights16.bin')
-PY
-fi
+sizes = {
+    'arg0.bin': 4 * 32 * 128,
+    'arg1.bin': 131072 * 128,
+    'arg3.bin': 4 * 32 * 4,
+    'arg4.bin': 131072 * 4,
+    'weights16.bin': 4 * 32 * 2,
+}
+if all((root / name).is_file() and (root / name).stat().st_size == size
+       for name, size in sizes.items()):
+    sys.exit(0)
+
+from workloads import prepare_compact_fixture
+
+root.parent.mkdir(parents=True, exist_ok=True)
+with TemporaryDirectory(prefix='fixture-', dir=root.parent) as temp:
+    generated = Path(temp) / 'input'
+    prepare_compact_fixture(generated, 131072, 16384, 5, 32, 43)
+    # Use the same BF16 conversion as run_synthetic_batch.
+    weights = np.fromfile(generated / 'arg2.bin', dtype=np.uint32)
+    if weights.size != 4 * 32:
+        raise ValueError(f'Unexpected fixture weights size: {weights.size}')
+    (weights >> 16).astype(np.uint16).tofile(generated / 'weights16.bin')
+
+    for name, size in sizes.items():
+        if (generated / name).stat().st_size != size:
+            raise ValueError(f'Unexpected fixture file size: {name}')
+    root.mkdir(exist_ok=True)
+    for name in sizes:
+        (generated / name).replace(root / name)
+PYGEN
 # Some CANN environment scripts reference unset variables.
 set +u
 source "$cann/set_env.sh"
