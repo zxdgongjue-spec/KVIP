@@ -303,8 +303,14 @@ def run_config(path, shared_pool=None):
         atomic_json(path.parent / 'worker-result.json', dict(exit_code=code))
         return code
     if getattr(config, 'check_suite', None) == 'long-history':
-        from long_history import check_max_history
-        code = check_max_history(config, path.parent, run_path)
+        from workloads import max_history_sequence
+        sequence = max_history_sequence(path.parent, config.history)
+        result = run_path(config, path.parent / 'fused', sequence,
+                          ReplayPagePlan(sequence), fused=True)
+        atomic_json(path.parent / 'checks.json', [
+            dict(case=config.check_case, correctness=result['correctness'], detail=str(result['failures']))
+        ])
+        code = int(result['correctness'] != 'PASS')
         atomic_json(path.parent / 'worker-result.json', dict(exit_code=code))
         return code
     if getattr(config, 'check_suite', None) == 'stateful':

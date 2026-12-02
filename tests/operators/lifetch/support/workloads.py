@@ -923,6 +923,80 @@ class ReplaySequence:
             previous = current
 
 
+def max_history_sequence(directory, history):
+    from types import SimpleNamespace
+    from reporting import atomic_json
+
+    batch, resident, heads = 16, 16384, 32
+    last_end = {524288: 524288, 524544: 524291}[history]
+    ends = np.arange(last_end - 3, last_end + 1, dtype=np.int32)
+    positions = np.arange(history, dtype=np.int32)
+    keys = np.zeros((history, 128), dtype=np.uint8)
+    queries = np.zeros((4, heads, 128), dtype=np.uint8)
+    scores = np.full((4, history), 0x8000, dtype=np.uint16)  # sortable BF16 zero
+    for q, end in enumerate(ends):
+        queries[q, :, q] = 0x38  # All 32 heads read just this column, with unit weights and scales.
+        hot = np.arange(q * 1536, (q + 1) * 1536)
+        # Exercise both sides of each address boundary and the final physical page.
+        cold = [np.arange(bound - 64 + q, bound + 64 + q) for bound in (65536, 131072, 262144)]
+        last_block = np.arange(end - (q + 1) * 128, end - q * 128 - 1)
+        wanted = np.concatenate([hot, *cold, last_block, [end - 1]])
+        keys[wanted, q] = 0x38
+        scores[q, wanted] = 0xC200  # sortable BF16(+32)
+        # Promote the upper half of the 2^18 boundary band into the
+        # prefetch rank as soon as these scores are visible.
+        high = cold[-1][cold[-1] >= 262144]
+        keys[high, q] = 0x40
+        scores[q, high] = 0xC280  # sortable BF16(+64)
+        # Higher-scoring keys beyond each Q's causal end must still be excluded.
+        keys[end:, q] = 0x48
+        scores[q, end:] = 0xC300  # sortable BF16(+128)
+
+    def rows(value):
+        return np.broadcast_to(value, (batch, *value.shape))
+
+    geometry = dict(
+        batch=batch, history=history, resident=resident, heads=heads, token_bytes=656, output_stride=resident + 384
+    )
+    manifest = directory / "max_history_input.json"
+    atomic_json(
+        manifest,
+        dict(geometry=geometry, causal_ends=ends.tolist(), cold_winners_per_q=512, required_maximum_id=last_end - 1),
+    )
+    page_count = history // 128
+    # The last page is private to detect cross-row output errors. Shared prefix pages bound DDR size.
+    last_page = (last_end - 1) // 128
+    pages = tuple(tuple(None if page == last_page else (0, page) for page in range(page_count)) for _ in range(batch))
+    round_input = ReplayRound(
+        1,
+        1,
+        tuple((0, str(i), i) for i in range(batch)),
+        geometry,
+        rows(keys),
+        rows(np.ones(history, np.float32)),
+        rows(queries),
+        rows(np.full((4, heads), 0x3F80, np.uint16)),
+        rows(np.ones((4, heads), np.float32)),
+        rows(ends),
+        np.zeros((batch, 2), np.int64),
+        rows(np.ones(history, np.uint8)),
+        pages,
+        rows(positions),
+        rows(np.ones(resident, np.int32)),
+        rows(np.arange(resident - 2048, resident, dtype=np.int32)),
+        (str(manifest),),
+        rows(scores),
+        rows(positions[None, :] < ends[:, None]),
+    )
+
+    class Sequence:
+        rounds = ((SimpleNamespace(source_round=1, manifest_path=manifest),),)
+
+        def __iter__(self):
+            yield round_input
+
+    return Sequence()
+
 class ReplayPagePlan:
     """Stable synthetic KV identities for real captured page sharing.
 

@@ -491,7 +491,7 @@ ABC 种子范围读取正式绑定的 `tail_bounds`，按 query 有效长度及�
 去重，并只为实际发出的预取设置标记。最终 TopK 仍在尾部按各 Q 的有效范围确定。
 
 从 KVIP 根目录连接已运行的 URMA 服务，可验证 524,288 和 524,544 两种物理行长。
-测试使用 BS16、Q4，核对 TopK、KV 内容、Index 顺序和每个 Q 的完成回执。
+测试使用 BS16、Q4，核对 TopK、KV 内容、持久 Index 一致性和每个 Q 的完成回执。
 
 ```bash
 python tests/operators/lifetch/test_lifetch.py check --suite long-history \
