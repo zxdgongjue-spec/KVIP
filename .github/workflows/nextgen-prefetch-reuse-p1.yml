@@ -1,0 +1,54 @@
+name: NextGen Prefetch Reuse P1 Host Contract
+
+on:
+  push:
+    branches:
+      - experiment/nextgen-v4-prefetch-reuse-p1
+  pull_request:
+    branches:
+      - experiment/nextgen-v4-prefetch-p0c-c1-global-integration
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nextgen-prefetch-reuse-p1-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  host-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate source contract and runner syntax
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 tests/operators/lifetch/experiments/nextgen_prefetch_reuse_contract_test.py "$GITHUB_WORKSPACE"
+          bash -n tests/operators/lifetch/experiments/run_nextgen_prefetch_p0_host_tests.sh
+
+      - name: Run existing Prefetch host ABI and oracle suite
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          OUT="${RUNNER_TEMP}/nextgen-prefetch-reuse-p1-host-${GITHUB_RUN_ID}"
+          bash tests/operators/lifetch/experiments/run_nextgen_prefetch_p0_host_tests.sh "$OUT"
+
+      - name: Upload immutable host evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextgen-prefetch-reuse-p1-host-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nextgen-prefetch-reuse-p1-host-${{ github.run_id }}/
+          if-no-files-found: warn
+          retention-days: 30

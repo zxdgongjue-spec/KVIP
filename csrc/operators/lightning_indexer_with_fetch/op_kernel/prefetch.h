@@ -407,11 +407,12 @@ __aicore__ inline void SubmitFinal(uint32_t rt_tokenBytes,__gm__ Row* row,LocalT
 
 namespace rotating {
 // One SIMT task covers every batch assigned to this AIV. Per-batch queues
-// remain independent. locations is dead until final resolve and stages IDs.
+// remain independent. Jobs are caller-owned: legacy FastService stages them
+// in ctx->locations; NextGen can pass CandidateIds without clobbering locations.
 
 template<bool BuildSimt>
 __simt_vf__ __aicore__ LAUNCH_BOUND(512)
-inline void BatchBuild(uint32_t rt_batch,uint32_t rt_history,uint32_t rt_resident,uint32_t rt_serviceLanes,uint32_t rt_tokenBytes,uint32_t rt_postThreads,uint32_t rt_postBank,__gm__ Context* ctx,uint32_t epoch,uint32_t lane,uint32_t begin,
+inline void BatchBuild(uint32_t rt_batch,uint32_t rt_history,uint32_t rt_resident,uint32_t rt_serviceLanes,uint32_t rt_tokenBytes,uint32_t rt_postThreads,uint32_t rt_postBank,__gm__ Context* ctx,__gm__ uint32_t* jobsBase,uint32_t jobsStride,uint32_t epoch,uint32_t lane,uint32_t begin,
     __ubuf__ uint64_t* remote,__ubuf__ uint32_t* meta,__ubuf__ uint32_t* inputs,__ubuf__ uint32_t* wqes) {
     const uint32_t g=threadIdx.x/rt_postThreads,t=threadIdx.x%rt_postThreads,b=lane+rt_serviceLanes*g;
     const bool active=b<rt_batch;
@@ -426,7 +427,7 @@ inline void BatchBuild(uint32_t rt_batch,uint32_t rt_history,uint32_t rt_residen
             output=input64[35];
             head=input64[25];depth=entity[19];
             auto addresses=reinterpret_cast<__gm__ uint64_t*>(input64[34]);
-            auto jobs=reinterpret_cast<__gm__ uint32_t*>(ctx->locations)+b*8192;
+            auto jobs=jobsBase+uint64_t(b)*jobsStride;
             auto map=reinterpret_cast<__gm__ uint32_t*>(ctx->mapping)+b*rt_history;
             slotBase=input[65];
             n=count>begin?count-begin:0;if(n>rt_postBank)n=rt_postBank;
@@ -492,6 +493,91 @@ inline void BatchBuild(uint32_t rt_batch,uint32_t rt_history,uint32_t rt_residen
 #define V9_BATCH_POST 2
 #endif
 namespace rotating {
+// Shared B16 batched submit tail. The caller owns candidate selection,
+// Row preparation and the jobs buffer; this helper owns only WQE construction,
+// SQ publication, queue-producer update and Doorbell ordering.
+template<bool BuildSimt, bool captureIo>
+__aicore__ inline void SubmitBatchedJobs(
+    uint32_t rt_batch,uint32_t rt_history,uint32_t rt_resident,
+    uint32_t rt_serviceLanes,uint32_t rt_tokenBytes,
+    uint32_t rt_postThreads,uint32_t rt_postBank,
+    __gm__ Context* ctx,uint32_t epoch,uint32_t lane,
+    __gm__ uint32_t* jobsBase,uint32_t jobsStride,
+    LocalTensor<uint32_t> cfg,LocalTensor<uint32_t> work,
+    LocalTensor<uint32_t> scratch,uint64_t& postTicks,
+    uint64_t& firstDoorbell,uint64_t& lastDoorbell) {
+    uint64_t begin=0;
+    V9_FETCH_PROFILE(begin=GetSystemCycle();)
+    uint32_t maxCount=0;
+    for(uint32_t b=lane;b<rt_batch;b+=rt_serviceLanes) {
+        uint32_t n=cfg.GetValue(256+(b/rt_serviceLanes)*80+64);
+        if(n>maxCount)maxCount=n;
+    }
+    for(uint32_t start=0;start<maxCount;start+=rt_postBank) {
+        Simt::VF_CALL<BatchBuild<BuildSimt>>(Simt::Dim3{512,1,1},
+            rt_batch,rt_history,rt_resident,rt_serviceLanes,rt_tokenBytes,
+            rt_postThreads,rt_postBank,ctx,jobsBase,jobsStride,epoch,lane,start,
+            reinterpret_cast<__ubuf__ uint64_t*>(work[512].GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint32_t*>(work.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint32_t*>(cfg[256].GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint32_t*>(scratch.GetPhyAddr()));
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        for(uint32_t b=lane;b<rt_batch;b+=rt_serviceLanes) {
+            uint32_t g=b/rt_serviceLanes;
+            auto input=cfg[256+g*80];auto in64=input.ReinterpretCast<uint64_t>();
+            uint32_t count=input.GetValue(64);if(count<=start)continue;
+            uint32_t n=count-start;if(n>rt_postBank)n=rt_postBank;
+            uint32_t depth=input.GetValue(19),offset=uint32_t(in64.GetValue(25)+start)&(depth-1);
+            uint32_t first=n<depth-offset?n:depth-offset;
+#if V9_BATCH_POST == 2
+            FinalBuild(rt_tokenBytes,
+                reinterpret_cast<__ubuf__ uint32_t*>(work[512+g*rt_postBank].GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t*>(work[1024+g*rt_postBank].GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t*>(work[1536+g*rt_postBank].GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t*>(scratch[g*rt_postBank*16].GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t*>(work[g*32].GetPhyAddr()),
+                0,n,count-start);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+#endif
+            GlobalTensor<uint32_t> sq;
+            sq.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(in64.GetValue(7)));
+            DataCopy(sq[offset*16],scratch[g*rt_postBank*16],first*16);
+            if(first<n)DataCopy(sq,scratch[(g*rt_postBank+first)*16],(n-first)*16);
+        }
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    }
+    for(uint32_t b=lane;b<rt_batch;b+=rt_serviceLanes) {
+        auto input=cfg[256+(b/rt_serviceLanes)*80];
+        auto in64=input.ReinterpretCast<uint64_t>();
+        uint32_t count=input.GetValue(64);if(!count)continue;
+#if !V9_SIMULATION
+        in64.SetValue(24,(uint64_t(1)<<32)|kvaf_device::kQueueMagic);
+#endif
+        in64.SetValue(25,in64.GetValue(25)+count);
+        GlobalTensor<uint32_t> queue;
+        queue.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(in64.GetValue(36)));
+        SetFlag<HardEvent::S_MTE3>(EVENT_ID0);WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        DataCopy(queue,input[48],16);
+    }
+    SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+    for(uint32_t b=lane;b<rt_batch;b+=rt_serviceLanes) {
+        auto input=cfg[256+(b/rt_serviceLanes)*80];
+        if(!input.GetValue(64))continue;
+        auto in64=input.ReinterpretCast<uint64_t>();
+        uint64_t db=in64.GetValue(8),head=in64.GetValue(25);
+        if(captureIo && !firstDoorbell)firstDoorbell=GetSystemCycle();
+#if V9_SIMULATION
+        *reinterpret_cast<__gm__ uint64_t*>(db)=head;
+        kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(db),64);
+#else
+        st_dev(uint32_t(head),reinterpret_cast<__gm__ uint32_t*>(db),0);
+#endif
+        if(captureIo)lastDoorbell=GetSystemCycle();
+    }
+    V9_FETCH_PROFILE(postTicks+=GetSystemCycle()-begin;)
+}
+
 // The native predicate has 256 bits for 128 BF16 lanes. No per-token address
 // or map DMA is performed while scanning these masks.
 // Reserve the last 8KiB of the 32000-byte Q4 scratch for candidate IDs
@@ -567,7 +653,7 @@ __aicore__ inline void FastService(uint32_t rt_batch,uint32_t rt_history,uint32_
     LocalTensor<uint32_t> scratch,LocalTensor<uint16_t> flags,LocalTensor<uint32_t> ids,
     uint32_t sequenceHalfWindow) {
     uint64_t scanTicks=0,candidateTicks=0,postTicks=0,bitmapBytes=0,totalCandidates=0;
-    uint64_t scanBegin=0,candidateBegin=0,postBegin=0,begin=0;
+    uint64_t scanBegin=0,candidateBegin=0,postBegin=0;
     uint64_t firstDoorbell=0,lastDoorbell=0;
     auto ctx=reinterpret_cast<__gm__ Context*>(pointer);auto events=reinterpret_cast<__gm__ Event*>(ctx->events);
     auto event=events+epoch*rt_serviceLanes+lane;event->core=core;event->epoch=epoch;V9_FETCH_PROFILE(if constexpr (!predecessorChecked) event->waitBegin=GetSystemCycle();)
@@ -723,68 +809,13 @@ if (rt_batchedRows) {
             SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
         }
     }
-if (rt_batchedRows) {
-    if(postedCount) {
-        V9_FETCH_PROFILE(begin=GetSystemCycle();)
-        uint32_t maxCount=0;
-        for(uint32_t b=lane;b<rt_batch;b+=rt_serviceLanes) {
-            uint32_t n=cfg.GetValue(256+(b/rt_serviceLanes)*80+64);if(n>maxCount)maxCount=n;
-        }
-        for(uint32_t start=0;start<maxCount;start+=rt_postBank) {
-            Simt::VF_CALL<BatchBuild<V9_BATCH_POST==1>>(Simt::Dim3{512,1,1},rt_batch,rt_history,rt_resident,rt_serviceLanes,rt_tokenBytes,rt_postThreads,rt_postBank,ctx,epoch,lane,start,
-                reinterpret_cast<__ubuf__ uint64_t*>(work[512].GetPhyAddr()),
-                reinterpret_cast<__ubuf__ uint32_t*>(work.GetPhyAddr()),
-                reinterpret_cast<__ubuf__ uint32_t*>(cfg[256].GetPhyAddr()),
-                reinterpret_cast<__ubuf__ uint32_t*>(scratch.GetPhyAddr()));
-            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
-            for(uint32_t b=lane;b<rt_batch;b+=rt_serviceLanes) {
-                uint32_t g=b/rt_serviceLanes;auto input=cfg[256+g*80];auto in64=input.ReinterpretCast<uint64_t>();
-                uint32_t count=input.GetValue(64);if(count<=start)continue;
-                uint32_t n=count-start;if(n>rt_postBank)n=rt_postBank;
-                uint32_t depth=input.GetValue(19),offset=uint32_t(in64.GetValue(25)+start)&(depth-1);
-                uint32_t first=n<depth-offset?n:depth-offset;
-#if V9_BATCH_POST == 2
-                FinalBuild(rt_tokenBytes,reinterpret_cast<__ubuf__ uint32_t*>(work[512+g*rt_postBank].GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ uint32_t*>(work[1024+g*rt_postBank].GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ uint32_t*>(work[1536+g*rt_postBank].GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ uint32_t*>(scratch[g*rt_postBank*16].GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ uint32_t*>(work[g*32].GetPhyAddr()),0,n,count-start);
-                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-#endif
-                GlobalTensor<uint32_t> sq;sq.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(in64.GetValue(7)));
-                DataCopy(sq[offset*16],scratch[g*rt_postBank*16],first*16);
-                if(first<n)DataCopy(sq,scratch[(g*rt_postBank+first)*16],(n-first)*16);
-            }
-            SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-        }
-        for(uint32_t b=lane;b<rt_batch;b+=rt_serviceLanes) {
-            auto input=cfg[256+(b/rt_serviceLanes)*80];auto in64=input.ReinterpretCast<uint64_t>();
-            uint32_t count=input.GetValue(64);if(!count)continue;
-#if !V9_SIMULATION
-            in64.SetValue(24,(uint64_t(1)<<32)|kvaf_device::kQueueMagic);
-#endif
-            in64.SetValue(25,in64.GetValue(25)+count);
-            GlobalTensor<uint32_t> queue;queue.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(in64.GetValue(36)));
-            SetFlag<HardEvent::S_MTE3>(EVENT_ID0);WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-            DataCopy(queue,input[48],16);
-        }
-        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
-        for(uint32_t b=lane;b<rt_batch;b+=rt_serviceLanes) {
-            auto input=cfg[256+(b/rt_serviceLanes)*80];if(!input.GetValue(64))continue;
-            auto in64=input.ReinterpretCast<uint64_t>();uint64_t db=in64.GetValue(8),head=in64.GetValue(25);
-            if(captureIo && !firstDoorbell)firstDoorbell=GetSystemCycle();
-#if V9_SIMULATION
-            *reinterpret_cast<__gm__ uint64_t*>(db)=head;
-            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(db),64);
-#else
-            st_dev(uint32_t(head),reinterpret_cast<__gm__ uint32_t*>(db),0);
-#endif
-            if(captureIo)lastDoorbell=GetSystemCycle();
-        }
-        V9_FETCH_PROFILE(postTicks+=GetSystemCycle()-begin;)
+if (rt_batchedRows && postedCount) {
+        SubmitBatchedJobs<V9_BATCH_POST==1,captureIo>(
+            rt_batch,rt_history,rt_resident,rt_serviceLanes,rt_tokenBytes,
+            rt_postThreads,rt_postBank,ctx,epoch,lane,
+            reinterpret_cast<__gm__ uint32_t*>(ctx->locations),8192U,
+            cfg,work,scratch,postTicks,firstDoorbell,lastDoorbell);
     }
-}
     V9_FETCH_PROFILE(event->scanTicks=scanTicks;event->candidateTicks=candidateTicks;event->postTicks=postTicks;)
     V9_FETCH_PROFILE(event->bitmapBytes=bitmapBytes;event->candidateCount=totalCandidates;event->postedCount=postedCount;)
     if(captureIo){auto stamp=reinterpret_cast<__gm__ uint64_t*>(event->pad);stamp[0]=firstDoorbell;stamp[1]=lastDoorbell;}
