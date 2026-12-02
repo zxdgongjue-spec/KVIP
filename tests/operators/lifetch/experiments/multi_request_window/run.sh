@@ -42,28 +42,17 @@ if ! {
     tail -100 "$output/build.log" >&2
     exit 1
 fi
-printf 'cold_tokens,requests,ticks\n' >"$output/samples.csv"
-for cold in ${LIFETCH_COLD_KIB:-4 8 12 16 20 24 28 32}; do
-    for requests in ${LIFETCH_REQUESTS:-1 2 4}; do
-        case_dir="$output/cold${cold}k-requests$requests"
-        mkdir -p "$case_dir"
-        for ((repeat=1; repeat<=${LIFETCH_REPEATS:-3}; ++repeat)); do
-            log="$case_dir/run-$repeat.log"
-            if ! (cd "$case_dir" && "$output/build/real_topk_sim" "$device" "$((cold * 1024))" "$requests") >"$log" 2>&1; then
-                tail -80 "$log" >&2
-                exit 1
-            fi
-            sample=$(sed -n 's/^CSV,//p' "$log")
-            if [[ -z $sample ]]; then
-                echo "No verified sample in $log" >&2
-                tail -80 "$log" >&2
-                exit 1
-            fi
-            printf '%s\n' "$sample" >>"$output/samples.csv"
-        done
-        echo "PASS Cold ${cold}K, ${requests} requests" >&2
-    done
-done
+log="$output/runner.log"
+if ! (cd "$output" && "$output/build/real_topk_sim" "$device" "${LIFETCH_REPEATS:-3}" \
+    "${LIFETCH_COLD_KIB:-4 8 12 16 20 24 28 32}" "${LIFETCH_REQUESTS:-1 2 4}") \
+    2> >(tee "$output/runner.stderr.log" >&2) >"$log"; then
+    tail -80 "$log" >&2
+    exit 1
+fi
+{
+    printf 'cold_tokens,requests,ticks\n'
+    sed -n 's/^CSV,//p' "$log"
+} >"$output/samples.csv"
 python3 - "$output/samples.csv" <<'PY'
 import csv
 import sys
