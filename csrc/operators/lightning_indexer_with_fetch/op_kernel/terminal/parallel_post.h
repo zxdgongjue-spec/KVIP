@@ -14,8 +14,60 @@ __simt_callee__ inline void PrepareDirect(
  asc_threadfence();
 }
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
- __ubuf__ uint32_t* input,uint32_t width,uint32_t n0,uint32_t n1,uint32_t n2,uint32_t n3,uint32_t q,
+__simt_callee__ inline void PrepareTerminalRoutes(
+ __gm__ uint64_t* update,uint32_t batch,uint32_t query,uint32_t f,__ubuf__ uint32_t* counter){
+   auto unpack=reinterpret_cast<__gm__ int64_t*>(asc_ldcg(update+20));
+   auto valid=reinterpret_cast<__gm__ int64_t*>(asc_ldcg(update+21));
+   const bool wide=batch*4>terminal_runtime::kSmallRouteWords*32;
+   const uint32_t words=wide?terminal_runtime::kWideRouteWords:terminal_runtime::kSmallRouteWords;
+   const uint32_t base=wide?terminal_runtime::kWideRouteBase:terminal_runtime::kSmallRouteBase;
+   for(uint32_t w=0;w<words;++w){
+    uint32_t row=w*32+f;
+    bool active=row<batch*4 && asc_ldcg(valid+row)!=0;
+    uint64_t source=active?uint64_t(asc_ldcg(unpack+row)):UINT64_MAX;
+    uint32_t mask=asc_ballot(active && source==query);
+    uint32_t pad=asc_ballot(row<batch*4 && !active && query%4==0 && row/4==query/4);
+    if(!f){counter[base+w]=mask;counter[base+words+w]=pad;}
+   }
+}
+
+__simt_callee__ inline void PrepareTerminalOutputIds(
+ __ubuf__ uint32_t* fullIds,__ubuf__ uint32_t* outputSlots,__ubuf__ uint32_t* error,
+ __gm__ uint64_t* logical,__gm__ uint32_t* selected,uint32_t history,uint32_t resident,
+ uint32_t tailBegin,uint32_t tailEnd,uint32_t tailCapacity,uint32_t first,uint32_t stride){
+ for(uint32_t i=first;i<2048;i+=stride){
+  uint32_t tagged=fullIds[i],token=tagged&0x3fffffffU,slot=UINT32_MAX;
+   outputSlots[i]=UINT32_MAX;
+   asc_stcg(selected+i,tagged==UINT32_MAX?UINT32_MAX:token);
+   if(tagged==UINT32_MAX)continue;
+   if(token>=history){asc_atomic_or(error,1U);fullIds[i]=UINT32_MAX;continue;}
+   if((tagged&0x80000000U)&&token<resident)slot=token;
+   else slot=rotating::DirectTailSlot(token,resident,tailBegin,tailEnd,tailCapacity);
+   if(slot!=UINT32_MAX){outputSlots[i]=slot;fullIds[i]=asc_ldcg(reinterpret_cast<__gm__ uint32_t*>(logical)+2*token);}
+ }
+}
+
+// Slot publication must precede this join. Keep it at the end of the
+// existing four-AIV task so that task retains its original launch and fences.
+__simt_callee__ inline void JoinTerminalSlots(
+ __ubuf__ uint32_t* fullIds,__ubuf__ uint32_t* outputSlots,__ubuf__ uint32_t* error,
+ __gm__ uint32_t* mapping,__gm__ uint32_t* lru,__gm__ uint64_t* logical,
+ uint32_t history,uint32_t resident,__gm__ uint32_t* flags,uint32_t generation,
+ uint32_t q,__gm__ rotating::Row* row,__ubuf__ uint32_t* counter){
+ uint32_t tid=threadIdx.x,lane=tid%32;
+ asc_syncthreads();
+ // Emit begins with the producer-warp wait and its own block rendezvous.
+ Emit(fullIds,outputSlots,error,mapping,lru,logical,history,resident,history-512,256,512,nullptr,nullptr,flags,generation,q+1);
+ if(tid<32){uint32_t ready;
+  do{ready=asc_ballot(lane>=4 || asc_ldcg(flags+24*32+lane)>=generation);}while(ready!=UINT32_MAX);
+  if(!lane)counter[13]=asc_ldcg(&row->slots);
+ }
+
+
+
+}
+__simt_callee__ inline bool PublishTerminalSlots(
+ __ubuf__ uint32_t* input,bool joinSlots,uint32_t n0,uint32_t n1,uint32_t n2,uint32_t n3,uint32_t q,
  __gm__ uint32_t* mapping,__ubuf__ uint32_t* ids,__ubuf__ uint32_t* counter,__gm__ rotating::Row* row,__gm__ uint64_t* addresses,__ubuf__ uint32_t* lo,__ubuf__ uint32_t* hi,uint32_t resident,__ubuf__ uint32_t* slots,__gm__ uint32_t* lru,uint32_t slotCapacity,bool preclaimed,bool capacityProbe,__gm__ uint32_t* headers,uint32_t priorSlots,__gm__ uint32_t* changes,__gm__ uint32_t* changeSlots,uint64_t tailRange,uint32_t tailCapacity,__gm__ uint32_t* boundTemplate,__gm__ KvafExecuteBatchGetKernelArgs* qArgs,__ubuf__ uint32_t* fullIds,__ubuf__ uint32_t* outputSlots,__ubuf__ uint32_t* error,__gm__ uint64_t* logical,__gm__ uint32_t* flags,uint32_t generation,uint32_t history,__gm__ uint32_t* selected,uint32_t outputBase,__gm__ uint64_t* update,uint32_t batch,uint32_t query){
  uint32_t tailBegin=uint32_t(tailRange),tailEnd=uint32_t(tailRange>>32);
  uint32_t counts[4]={n0,n1,n2,n3},tid=threadIdx.x,lane=tid%32;
@@ -31,7 +83,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
  }
 
  asc_syncthreads();
- if(counter[14])return;
+ if(counter[14])return false;
  // High-bit owner tags sort above existing prior-window mappings.
  const uint32_t claim=0x80000000U+q;
  if(tid<96 && !preclaimed){
@@ -94,42 +146,45 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
  }else{
   if(tid>=96 && tid<128){
    uint32_t f=tid-96;auto cfg=lo+6144;
-   auto unpack=reinterpret_cast<__gm__ int64_t*>(asc_ldcg(update+20));
-   auto valid=reinterpret_cast<__gm__ int64_t*>(asc_ldcg(update+21));
-   const bool wide=batch*4>terminal_runtime::kSmallRouteWords*32;
-   const uint32_t words=wide?terminal_runtime::kWideRouteWords:terminal_runtime::kSmallRouteWords;
-   const uint32_t base=wide?terminal_runtime::kWideRouteBase:terminal_runtime::kSmallRouteBase;
-   for(uint32_t w=0;w<words;++w){
-    uint32_t row=w*32+f;
-    bool active=row<batch*4 && asc_ldcg(valid+row)!=0;
-    uint64_t source=active?uint64_t(asc_ldcg(unpack+row)):UINT64_MAX;
-    uint32_t mask=asc_ballot(active && source==query);
-    uint32_t pad=asc_ballot(row<batch*4 && !active && query%4==0 && row/4==query/4);
-    if(!f){counter[base+w]=mask;counter[base+words+w]=pad;}
-   }
+   if(joinSlots) PrepareTerminalRoutes(update,batch,query,f,counter);
    if(f!=16 && f!=18 && f!=19)cfg[f]=asc_ldcg(boundTemplate+f);
    if(f==0){auto queue=reinterpret_cast<__gm__ KvafBatchGetQueueState*>(asc_ldcg(&qArgs->queue_state));uint64_t head=asc_ldcg(&queue->sq_producer_index);cfg[16]=uint32_t(head);cfg[18]=uint32_t(head);cfg[19]=uint32_t(head>>32);}
   }
-  if(tid>=128)for(uint32_t i=tid-128;i<2048;i+=384){uint32_t tagged=fullIds[i],token=tagged&0x3fffffffU,slot=UINT32_MAX;
-   outputSlots[i]=UINT32_MAX;
-   asc_stcg(selected+i,tagged==UINT32_MAX?UINT32_MAX:token);
-   if(tagged==UINT32_MAX)continue;
-   if(token>=history){asc_atomic_or(error,1U);fullIds[i]=UINT32_MAX;continue;}
-   if((tagged&0x80000000U)&&token<resident)slot=token;
-   else slot=rotating::DirectTailSlot(token,resident,tailBegin,tailEnd,tailCapacity);
-   if(slot!=UINT32_MAX){outputSlots[i]=slot;fullIds[i]=asc_ldcg(reinterpret_cast<__gm__ uint32_t*>(logical)+2*token);}
-  }
+  if(joinSlots && tid>=128)
+   PrepareTerminalOutputIds(fullIds,outputSlots,error,logical,selected,history,resident,
+                            tailBegin,tailEnd,tailCapacity,tid-128,384);
  }
+ return true;
+}
+
+__simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
+ __ubuf__ uint32_t* input,bool joinSlots,uint32_t n0,uint32_t n1,uint32_t n2,uint32_t n3,uint32_t q,
+ __gm__ uint32_t* mapping,__ubuf__ uint32_t* ids,__ubuf__ uint32_t* counter,__gm__ rotating::Row* row,__gm__ uint64_t* addresses,__ubuf__ uint32_t* lo,__ubuf__ uint32_t* hi,uint32_t resident,__ubuf__ uint32_t* slots,__gm__ uint32_t* lru,uint32_t slotCapacity,bool preclaimed,bool capacityProbe,__gm__ uint32_t* headers,uint32_t priorSlots,__gm__ uint32_t* changes,__gm__ uint32_t* changeSlots,uint64_t tailRange,uint32_t tailCapacity,__gm__ uint32_t* boundTemplate,__gm__ KvafExecuteBatchGetKernelArgs* qArgs,__ubuf__ uint32_t* fullIds,__ubuf__ uint32_t* outputSlots,__ubuf__ uint32_t* error,__gm__ uint64_t* logical,__gm__ uint32_t* flags,uint32_t generation,uint32_t history,__gm__ uint32_t* selected,uint32_t outputBase,__gm__ uint64_t* update,uint32_t batch,uint32_t query){
+ if(!PublishTerminalSlots(input,joinSlots,n0,n1,n2,n3,q,mapping,ids,counter,row,addresses,lo,hi,
+  resident,slots,lru,slotCapacity,preclaimed,capacityProbe,headers,priorSlots,changes,changeSlots,
+  tailRange,tailCapacity,boundTemplate,qArgs,fullIds,outputSlots,error,logical,flags,generation,
+  history,selected,outputBase,update,batch,query))return;
+ if(joinSlots) JoinTerminalSlots(fullIds,outputSlots,error,mapping,lru,logical,history,resident,
+                   flags,generation,q,row,counter);
+}
+// The paired path reaches this phase only after both local queues have posted.
+__simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ResolvePairedOutputs(
+ __ubuf__ uint32_t* ids,__ubuf__ uint32_t* scratch,__gm__ rotating::Context* ctx,
+ __gm__ uint64_t* logical,__gm__ uint32_t* lru,__gm__ uint64_t* update,
+ __gm__ uint32_t* flags,uint32_t query,uint32_t generation){
+ const uint32_t t=threadIdx.x,b=query/4,resident=ctx->shape.resident,history=ctx->shape.history;
+ auto control=scratch+2048;
+ if(!t)control[8]=0;
  asc_syncthreads();
- // Emit begins with the producer-warp wait and its own block rendezvous.
- Emit(fullIds,outputSlots,error,mapping,lru,logical,history,resident,history-512,256,512,nullptr,nullptr,flags,generation,q+1);
- if(tid<32){uint32_t ready;
-  do{ready=asc_ballot(lane>=4 || asc_ldcg(flags+24*32+lane)>=generation);}while(ready!=UINT32_MAX);
-  if(!lane)counter[13]=asc_ldcg(&row->slots);
- }
-
-
-
+ if(t<32)PrepareTerminalRoutes(update,ctx->shape.batch,query,t,control);
+ auto tail=reinterpret_cast<__gm__ uint32_t*>(ctx->tailBounds);
+ const uint32_t tailBegin=tail?asc_ldcg(tail+b*2):0,tailEnd=tail?asc_ldcg(tail+b*2+1):0;
+ auto selected=reinterpret_cast<__gm__ uint32_t*>(ctx->selected)+query*2048;
+ PrepareTerminalOutputIds(ids,scratch,control+8,logical,selected,history,resident,
+                          tailBegin,tailEnd,ctx->outputStride?uint32_t(ctx->outputStride)-resident:0,t,512);
+ auto mapping=reinterpret_cast<__gm__ uint32_t*>(ctx->mapping)+uint64_t(b)*history;
+ JoinTerminalSlots(ids,scratch,control+8,mapping,lru,logical,history,resident,flags,generation,3,
+                   reinterpret_cast<__gm__ rotating::Row*>(ctx->rows)+b,control);
 }
 // Payload precedes release publication; readers bypass scalar cache.
 // One full warp; no inter-warp state or payload reads. Callers publish separately.

@@ -3,8 +3,16 @@
 #include <stdint.h>
 
 namespace terminal_runtime {
+// Encode the staged TopK operation in the existing row argument.
+constexpr uint32_t kPairedTerminal = 1U << 31;
+
 constexpr uint32_t kVersion=1;
 constexpr uint32_t kQueries=4;
+constexpr uint32_t kPairedBatchThreshold=16;
+constexpr uint32_t WorkersPerRequest(uint32_t batch){
+    return batch>kPairedBatchThreshold ? 2 : kQueries;
+}
+
 constexpr uint32_t kTop=2048;
 constexpr uint32_t kFlagWordsPerRow=32*32;
 constexpr uint32_t kTraceWordsPerQuery=32;

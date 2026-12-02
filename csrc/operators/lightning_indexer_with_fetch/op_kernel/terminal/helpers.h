@@ -4,7 +4,7 @@ __simt_callee__ inline bool InsertTerminalRecord(__ubuf__ uint32_t* table,uint32
   if(old==EMPTY)return true;if(old==key)return false;h=(h+1)&(size-1);}
  return false;
 }
-template<bool Restore=false>
+template<bool Restore=false, uint32_t Workers=4>
 __simt_callee__ inline void SwapColdIndexRows(
  __gm__ uint32_t* sources,__gm__ uint32_t* dest,uint32_t begin,uint32_t count,
  uint32_t resident,uint32_t history,__gm__ uint64_t* keys,__gm__ uint32_t* scales,
@@ -28,7 +28,7 @@ __simt_callee__ inline void SwapColdIndexRows(
  if(!t){asc_threadfence();asc_atomic_add(flags+5*32,m[TAIL_CONTROL+1]?257U:1U);asc_threadfence();}
  if(t<32){
   uint32_t value=0,ready;
-  do{if(!t)value=asc_ldcg(flags+5*32);ready=asc_ballot(t!=0 || (value&255U)==4U);}while(ready!=UINT32_MAX);
+  do{if(!t)value=asc_ldcg(flags+5*32);ready=asc_ballot(t!=0 || (value&255U)==Workers);}while(ready!=UINT32_MAX);
   if(!t && (value>>8))m[TAIL_CONTROL]|=0x80000000U;
  }
  asc_syncthreads();

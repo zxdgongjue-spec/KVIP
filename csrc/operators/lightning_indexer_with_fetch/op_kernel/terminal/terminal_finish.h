@@ -2,19 +2,20 @@
 // Join is request-local. One warp gathers completion metadata once; other
 // warps clear dead per-round state concurrently instead of reloading the same
 // four GM flag lines from every warp.
+template<uint32_t Workers=4>
 __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void FinishTerminalRow(
     __gm__ pipeline_ab::Args* a, __gm__ rotating::Context* ctx,
     __gm__ terminal_runtime::Binding* runtime, uint32_t b,uint32_t q,
     uint32_t owner,uint32_t total,uint32_t first,uint32_t count,
     __gm__ uint32_t* flags,uint32_t generation,__ubuf__ uint32_t* control) {
     uint32_t t=threadIdx.x,history=ctx->shape.history,resident=ctx->shape.resident;
-    if(!t)control[4]=total>2048?asc_ldcg(flags+9*32):0U;
+    if(!t)control[4]=Workers==2 || total>2048?asc_ldcg(flags+9*32):0U;
     if(t<32){
         // Keep the request-local completion join; overlap only dead-state
         // retirement in the other warps. All warps rendezvous below.
         if(!t){asc_threadfence();asc_atomic_add(flags+6*32,1U);asc_threadfence();}
         uint32_t readyMask;
-        do{bool ready=t!=0 || asc_ldcg(flags+6*32)==generation*4;
+        do{bool ready=t!=0 || asc_ldcg(flags+6*32)==generation*Workers;
            readyMask=asc_ballot(ready);}while(readyMask!=UINT32_MAX);
         uint32_t error=t<4?asc_ldcg(flags+(28+t)*32):0;
         uint32_t reads=0,pending=0,completed=0;
@@ -40,12 +41,12 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void FinishTerminalRow(
         uint32_t words=(history+255)/256*8;
         auto covered=reinterpret_cast<__gm__ uint32_t*>(
             kvip_prefetch_rank::CoveredAddress(ctx->incremental,ctx->shape.batch,history,b));
-        for(uint32_t i=q*clearThreads+t-32;i<words;i+=4*clearThreads)asc_stcg(covered+i,0U);
+        for(uint32_t i=q*clearThreads+t-32;i<words;i+=Workers*clearThreads)asc_stcg(covered+i,0U);
         if(a->completedEvents){
             uint32_t eventWords=ctx->shape.rounds*ctx->shape.serviceLanes*(sizeof(rotating::Event)/4);
             auto live=reinterpret_cast<__gm__ uint32_t*>(ctx->events);
             auto saved=reinterpret_cast<__gm__ uint32_t*>(a->completedEvents);
-            for(uint32_t i=(b*4+q)*clearThreads+t-32;i<eventWords;i+=ctx->shape.batch*4*clearThreads){
+            for(uint32_t i=(b*Workers+q)*clearThreads+t-32;i<eventWords;i+=ctx->shape.batch*Workers*clearThreads){
                 asc_stcg(saved+i,asc_ldcg(live+i));asc_stcg(live+i,0U);
             }
         }
@@ -57,7 +58,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void FinishTerminalRow(
     if(extendedCount>2048){
         auto extended=reinterpret_cast<__gm__ uint32_t*>(runtime->reserved[0])+uint64_t(b)*(rotating::kChangeCapacity+4*((resident+31)/32));
         auto inverse=reinterpret_cast<__gm__ int32_t*>(ctx->reservedHot)+uint64_t(b)*resident;
-        for(uint32_t i=2048+q*512+t;i<extendedCount;i+=2048)asc_stcg(inverse+asc_ldcg(extended+i),int32_t(-1));
+        for(uint32_t i=2048+q*512+t;i<extendedCount;i+=Workers*512)asc_stcg(inverse+asc_ldcg(extended+i),int32_t(-1));
     }
     // Snapshot the count on all workers before resetting its shared word.
     // The monotonic per-Q generation is published only after this retirement.
@@ -65,18 +66,20 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void FinishTerminalRow(
     uint32_t error=control[0];
     // Publish through the same SIMT store path as the authoritative summary.
     // Detailed per-Q records are copied only on a failed request.
-    auto queryError=reinterpret_cast<__gm__ uint32_t*>(a->queryErrors)+(b*4+q)*32;
-    if(error && t<32){
-        uint32_t value=0;
-        bool failed=asc_ldcg(flags+(28+q)*32)!=0;
-        if(t<12)value=failed?asc_ldcg(flags+(28+q)*32+t):0;
-        else if(t<=16){
-            bool indexFailure=failed && asc_ldcg(flags+(28+q)*32+3)!=0 && asc_ldcg(flags+(28+q)*32+8)!=0;
-            value=indexFailure?asc_ldcg(flags+(12+q)*32+t):UINT32_MAX;
+    for(uint32_t query=q;query<4;query+=Workers){
+        auto queryError=reinterpret_cast<__gm__ uint32_t*>(a->queryErrors)+(b*4+query)*32;
+        if(error && t<32){
+            uint32_t value=0;
+            bool failed=asc_ldcg(flags+(28+query)*32)!=0;
+            if(t<12)value=failed?asc_ldcg(flags+(28+query)*32+t):0;
+            else if(t<=16){
+                bool indexFailure=failed && asc_ldcg(flags+(28+query)*32+3)!=0 && asc_ldcg(flags+(28+query)*32+8)!=0;
+                value=indexFailure?asc_ldcg(flags+(12+q)*32+t):UINT32_MAX;
+            }
+            asc_stcg(queryError+t,value);
         }
-        asc_stcg(queryError+t,value);
+        else if(!t)asc_stcg(queryError,0U);
     }
-    else if(!t)asc_stcg(queryError,0U);
 
     auto dst=reinterpret_cast<__gm__ uint32_t*>(ctx->changeSlots)+uint64_t(b)*rotating::kChangeCapacity;
     auto valid=reinterpret_cast<__gm__ uint32_t*>(ctx->hotValid)+uint64_t(owner)*resident;
@@ -130,6 +133,6 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void FinishTerminalRow(
             }
         }
     }
-    if(!t)asc_stcg(flags+q*32+1,generation);
+    if(!t)for(uint32_t query=q;query<4;query+=Workers)asc_stcg(flags+query*32+1,generation);
     asc_threadfence();
 }

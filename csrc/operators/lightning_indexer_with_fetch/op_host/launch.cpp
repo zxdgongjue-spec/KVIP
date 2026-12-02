@@ -1,6 +1,7 @@
 #include "../op_kernel/pipeline_types.h"
 #include "api.h"
 #include "context.h"
+#include "../op_kernel/terminal/terminal_runtime_abi.h"
 extern "C" uint32_t kvip_prepare_shape(rotating::RuntimeShape* shape) { return rotating::PrepareShape(shape); }
 extern "C" uint32_t aclrtlaunch_v9_init_kernel(uint32_t,void*,void*,uint32_t,void*,
     uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
@@ -152,11 +153,13 @@ extern "C" uint32_t kvip_parallel_tail_forward(void* bindings,void* terminal,
                                                    balanced ? terminal : nullptr);
     if (!result) result = aclrtlaunch_v9_li_kernel_2(coldBlocks, stream, bindings,
                                                    (balanced || coldGroups) ? terminal : nullptr);
-    const uint32_t rowsPerWave = shape->aicCount / 2;
+    const uint32_t workers = terminal_runtime::WorkersPerRequest(shape->batch);
+    const uint32_t rowsPerWave = 2 * shape->aicCount / workers;
+    const uint32_t mode = workers == 2 ? terminal_runtime::kPairedTerminal : 0;
     for (uint32_t row = 0; !result && row < shape->batch; row += rowsPerWave) {
         const uint32_t left = shape->batch - row;
-        result = aclrtlaunch_v9_parallel_terminal(4 * (left < rowsPerWave ? left : rowsPerWave),
-                                                  stream, terminal, row);
+        result = aclrtlaunch_v9_parallel_terminal(workers * (left < rowsPerWave ? left : rowsPerWave),
+                                                  stream, terminal, row | mode);
     }
     return result;
 }

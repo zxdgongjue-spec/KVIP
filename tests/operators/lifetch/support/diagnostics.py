@@ -2146,11 +2146,16 @@ def decode_terminal_timeline(rows, clock_mhz):
               ('WQE_and_publish', 7, 4), ('release_scratch', 4, 5),
               ('diagnostic_snapshot', 8, 26), ('index_update_and_join', 26, 16),
               ('final_CQ_join', 16, 24), ('prefetch_CQ_join', 24, 17), ('retire', 17, 10))
+    paired_phases = (('initialize_or_wait_for_previous_Q', 0, 1), ('TopK', 1, 2),
+                     ('publish.TopK', 2, 3), ('deduplicate_and_slots', 6, 11),
+                     ('WQE_and_publish', 11, 4), ('output', 12, 7),
+                     ('index_update_and_join', 26, 16), ('final_CQ_join', 8, 24),
+                     ('prefetch_CQ_join', 24, 17), ('retire', 17, 10))
     cores = []
     for b, q, t in active:
         stages = []
         cursor = t[0]
-        for name, a, z in phases:
+        for name, a, z in (paired_phases if t[31] else phases):
             begin, end = t[a], t[z]
             if begin < cursor or end < begin:
                 raise ValueError(f'Invalid terminal stamp: request={b} Q={q+1} phase={name}')

@@ -1,6 +1,6 @@
 #pragma once
 // Replicate the small immutable assignment plan; distribute the payload work.
-// All four workers snapshot their old rows before any worker writes Index.
+// All workers snapshot their old rows before any worker writes Index.
 // The closure retains input-order pairing used by the original planner.
 constexpr uint32_t kParallelIndexWords=223232/4;
 constexpr uint32_t kIndexRowWords=38;
@@ -21,7 +21,7 @@ __simt_callee__ inline bool ParallelContains(__ubuf__ uint32_t* set,uint32_t key
   if(old==key)return true;if(old==UINT32_MAX)return false;slot=(slot+1)&(size-1);}
  return false;
 }
-template<bool Large=false>
+template<bool Large=false, uint32_t Workers=4>
 __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ApplyParallelIndex(
  __gm__ uint32_t* sources,__gm__ uint32_t* destinations,uint32_t count,
  uint32_t resident,uint32_t history,uint32_t q,uint32_t generation,
@@ -64,7 +64,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ApplyParallelIndex(
   if(!t){ctl[1]+=ctl[47]&65535U;ctl[2]+=ctl[47]>>16;}
   asc_syncthreads();
  }
- uint32_t moves=count+ctl[1],begin=moves*q/4,end=moves*(q+1)/4;
+ uint32_t moves=count+ctl[1],begin=moves*q/Workers,end=moves*(q+1)/Workers;
  if(ctl[1]!=ctl[2]){if(!t)ctl[0]=2U;return;}
  if constexpr(Large){
   // All source rows must be captured before ANY destination is overwritten.
@@ -84,7 +84,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ApplyParallelIndex(
   }
   asc_threadfence();asc_syncthreads();
   if(!t){asc_atomic_add(flags+7*32,1U);asc_threadfence();}
-  if(t<32){uint32_t done;do{done=asc_ballot(t!=0 || asc_ldcg(flags+7*32)==generation*4);}while(done!=UINT32_MAX);}
+  if(t<32){uint32_t done;do{done=asc_ballot(t!=0 || asc_ldcg(flags+7*32)==generation*Workers);}while(done!=UINT32_MAX);}
   asc_syncthreads();
   if(t<448){
    for(uint32_t x=t;x<(end-begin)*16;x+=448){uint32_t i=begin+x/16;
@@ -98,7 +98,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ApplyParallelIndex(
   for(uint32_t i=begin+t;i<end;i+=512)if(i>=count && pd[i]<resident)asc_stcg(valid+pd[i],0U);
   asc_threadfence();asc_syncthreads();return;
  }
- if(uint32_t(payload-work)+((moves+3)/4)*kIndexRowWords>kParallelIndexWords){if(!t)ctl[0]=4U;return;}
+ if(uint32_t(payload-work)+((moves+Workers-1)/Workers)*kIndexRowWords>kParallelIndexWords){if(!t)ctl[0]=4U;return;}
  auto keyData=reinterpret_cast<__ubuf__ uint64_t*>(payload);
  auto scaleData=payload+(end-begin)*32;
  auto addressData=reinterpret_cast<__ubuf__ uint64_t*>(scaleData+((end-begin+1)/2)*2);
@@ -111,7 +111,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ApplyParallelIndex(
  }
  asc_syncthreads();
  if(!t){asc_threadfence();asc_atomic_add(flags+7*32,1U);asc_threadfence();}
- if(t<32){uint32_t done;do{done=asc_ballot(t!=0 || asc_ldcg(flags+7*32)==generation*4);}while(done!=UINT32_MAX);}
+ if(t<32){uint32_t done;do{done=asc_ballot(t!=0 || asc_ldcg(flags+7*32)==generation*Workers);}while(done!=UINT32_MAX);}
  asc_syncthreads();
  if(t<448){
   for(uint32_t x=t;x<(end-begin)*16;x+=448){uint32_t dst=pd[begin+x/16];asc_stcg(keys+uint64_t(dst)*16+x%16,keyData[x]);}

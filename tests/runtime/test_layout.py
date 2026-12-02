@@ -626,6 +626,11 @@ def test_fixed_score_geometry_and_binding(tmp_path):
     source.write_text(
         """
 #include "runtime_shape.h"
+#include "../op_kernel/terminal/terminal_runtime_abi.h"
+static_assert(terminal_runtime::WorkersPerRequest(1) == 4);
+static_assert(terminal_runtime::WorkersPerRequest(16) == 4);
+static_assert(terminal_runtime::WorkersPerRequest(17) == 2);
+static_assert(terminal_runtime::WorkersPerRequest(32) == 2);
 #include <cassert>
 #include <initializer_list>
 extern "C" uint32_t kvip_fixed_q4_reassign_cold_groups(const rotating::RuntimeShape* s) {
