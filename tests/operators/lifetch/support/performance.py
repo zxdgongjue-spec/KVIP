@@ -81,7 +81,7 @@ def split_graph_invocations(accounting, calls, *, serial=False):
     if serial or 'init' in groups:
         starts = sorted(start for start, _ in groups['li' if serial else 'init'])
     else:
-        # All LI phases precede one resolver kernel for each invocation.
+        # All LI phases precede the resolver. A large batch can have two terminal waves.
         starts = []
         last_end = float('-inf')
         pending = sorted(groups['li'], reverse=True)
@@ -92,15 +92,17 @@ def split_graph_invocations(accounting, calls, *, serial=False):
                 if start < last_end or end > resolve_start:
                     raise ValueError('LI phase crosses a resolver boundary')
                 phases.append(start)
-            if not phases:
+            if phases:
+                starts.append(min(phases))
+            elif resolver != 'topk_resolve_update' or not starts or resolve_start < last_end:
                 raise ValueError('Missing LI before resolver in measured graph')
-            starts.append(min(phases))
             last_end = resolve_end
         if pending:
             raise ValueError('LI phase missing its resolver')
     if len(starts) != calls:
         raise ValueError(f'Expected {calls} invocation boundaries, found {len(starts)}')
     samples = []
+    terminal_waves = None
     for index, start in enumerate(starts):
         stop = starts[index + 1] if index + 1 < calls else float('inf')
         intervals = {stage: sorted((a, b) for a, b in values if start <= a < stop)
@@ -110,6 +112,12 @@ def split_graph_invocations(accounting, calls, *, serial=False):
             required.add('init')
         if any(not intervals.get(stage) for stage in required):
             raise ValueError(f'Incomplete invocation {index}: {intervals}')
+        if resolver == 'topk_resolve_update':
+            waves = len(intervals[resolver])
+            if terminal_waves is None:
+                terminal_waves = waves
+            if waves != terminal_waves:
+                raise ValueError(f'Invocation {index} has inconsistent terminal wave count: {waves}')
         flat = sorted(pair for values in intervals.values() for pair in values)
         finish = max(b for _, b in flat)
         if finish > stop:

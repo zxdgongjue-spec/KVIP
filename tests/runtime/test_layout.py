@@ -233,7 +233,8 @@ def test_terminal_queues_are_disjoint_and_rebind_output():
             bind_queues(1, views, 656)
 
 
-def test_parallel_terminal_same_graph_accounting():
+@pytest.mark.parametrize("waves", [1, 2])
+def test_parallel_terminal_same_graph_accounting(waves):
     from diagnostics import account, decode_terminal_timeline
     from performance import split_graph_invocations
 
@@ -243,10 +244,16 @@ def test_parallel_terminal_same_graph_accounting():
             (("v9_li_kernel_0", 5), ("v9_li_kernel_1_1", 5), ("v9_li_kernel_2_2", 5), ("v9_parallel_terminal_0", 15))
         ):
             events.append(dict(name=name, ph="X", cat="kernel", ts=origin + index * 5, dur=duration))
+        if waves == 2:
+            events.append(dict(name="v9_parallel_terminal_0", ph="X", cat="kernel", ts=origin + 32, dur=5))
+    terminal_us = 15 + (5 if waves == 2 else 0)
     accounting = account(events, "replay", 100, full=True, fused_final=True)
-    assert accounting["stages_us"] == {"li": 30, "topk_resolve_update": 30}
+    assert accounting["stages_us"] == {"li": 30, "topk_resolve_update": 2 * terminal_us}
     result = split_graph_invocations(accounting, 2)
     assert len(result["samples"]) == 2
+    for sample in result["samples"]:
+        assert sample["stages_us"]["topk_resolve_update"] == terminal_us
+        assert sample["inter_kernel_gap_us"] == (2 if waves == 2 else 0)
     t = [0] * 32
     for index, slot in enumerate((0, 1, 2, 3, 11, 7, 4, 5, 8, 26, 16, 24, 17, 10), 1):
         t[slot] = index * 1000
