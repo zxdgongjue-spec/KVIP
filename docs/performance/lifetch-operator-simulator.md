@@ -24,7 +24,7 @@ O1–O6变体、服务variant接口或大型trace归档。
 
 ## CMake 配置与真机验证
 
-每组须使用独立构建目录和独立进程，避免同名共享库符号混用。Scale=0表示历史16。
+每组须使用独立构建目录和独立进程，避免同名共享库符号混用。下表记录历史实验配置（当时 Scale=0 表示 16）。当前 LI 固定按 32 个 tile 搬运 Key scale。
 
 | 配置 | REGISTER_PREDICATE | OUTPUT_BULK | LI_SCALE_TILES | OUTPUT_PINGPONG |
 | --- | ---: | ---: | ---: | ---: |
@@ -48,7 +48,7 @@ cmake -S csrc/operators/lightning_indexer_with_fetch -B /tmp/lifetch-li-f1 \
   -DASCEND_CANN_PACKAGE_PATH=/usr/local/Ascend/cann \
   -DKVAF_INCLUDE=/path/to/KVAF/access_operator/demo/aiv_batch_get/include \
   -DKVIP_OPT_LI_REGISTER_PREDICATE=1 -DKVIP_OPT_OUTPUT_BULK=1 \
-  -DKVIP_LI_SCALE_TILES=0 -DKVIP_OPT_OUTPUT_PINGPONG=0
+  -DKVIP_OPT_OUTPUT_PINGPONG=0
 cmake --build /tmp/lifetch-li-f1 --parallel 2
 ```
 

@@ -159,10 +159,10 @@ protected:
 #endif
     __aicore__ inline void ProcessBaseBlock(uint32_t loop, uint64_t s2LoopIdx,
 #if !V9_UBMEM
-                                            QLICommon::RunInfo runInfo, uint32_t qScaleLoop, uint32_t kScaleLoop,
+                                            QLICommon::RunInfo &runInfo, uint32_t qScaleLoop, uint32_t kScaleLoop,
                                             bool reuseQuery = false);
 #else
-                                            QLICommon::RunInfo runInfo, uint32_t qScaleLoop, uint32_t kScaleLoop);
+                                            QLICommon::RunInfo &runInfo, uint32_t qScaleLoop, uint32_t kScaleLoop);
 #endif
     __aicore__ inline void ProcessInvalid();
     // ================================Params Calc=====================================
@@ -578,11 +578,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::CalcRunInfo(uint32_t l
                                                      uint32_t kScaleLoop)
 {
     runInfo.loop = loop;
-    runInfo.bIdx = tempLoopInfo.bIdx;
-    runInfo.gS1Idx = tempLoopInfo.gS1Idx;
     runInfo.s2Idx = s2LoopIdx;
     runInfo.s2Start = splitCoreInfo.s2Start;
-    runInfo.bN2Idx = tempLoopInfo.bN2Idx;
     runInfo.isValid = s2LoopIdx <= tempLoopInfo.s2LoopEnd;
     runInfo.validS2Len = tempLoopInfo.validS2Len;
     runInfo.qScaleLoop = qScaleLoop;
@@ -591,12 +588,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::CalcRunInfo(uint32_t l
         return;
     }
 
-    runInfo.actS1Size = tempLoopInfo.actS1Size;
-    runInfo.actS2Size = tempLoopInfo.actS2Size;
-    runInfo.actS2SizeOrig = tempLoopInfo.actS2SizeOrig;
     // 计算实际基本块size
     runInfo.actualSingleProcessSInnerSize = constInfo.s2BaseSize;
-    runInfo.actMBaseSize = tempLoopInfo.actMBaseSize;
     uint32_t s2SplitNum = (tempLoopInfo.actS2Size + constInfo.s2BaseSize - 1) / constInfo.s2BaseSize;
     if (runInfo.s2Idx == s2SplitNum - 1) {
         runInfo.actualSingleProcessSInnerSize = tempLoopInfo.s2BasicSizeTail;
@@ -606,41 +599,52 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::CalcRunInfo(uint32_t l
 
     runInfo.isLastS2InnerLoop = s2LoopIdx == tempLoopInfo.s2LoopEnd;
     runInfo.isFirstS2InnerLoop = s2LoopIdx == splitCoreInfo.s2Start;
+    if (runInfo.isFirstS2InnerLoop || s2LoopIdx == 0) {
+        runInfo.bIdx = tempLoopInfo.bIdx;
+        runInfo.gS1Idx = tempLoopInfo.gS1Idx;
+        runInfo.bN2Idx = tempLoopInfo.bN2Idx;
+        runInfo.actS1Size = tempLoopInfo.actS1Size;
+        runInfo.actS2Size = tempLoopInfo.actS2Size;
+        runInfo.actS2SizeOrig = tempLoopInfo.actS2SizeOrig;
+        if (runInfo.isFirstS2InnerLoop) {
+            uint64_t actualSeqQPrefixSum;
+            if constexpr (Q_LAYOUT_T == LI_LAYOUT::TND) {
+                actualSeqQPrefixSum = (runInfo.bIdx <= 0) ?
+                    0 : actualSeqLengthsGmQ.GetValue(runInfo.bIdx - 1);
+            } else {  // BSND
+                actualSeqQPrefixSum = (runInfo.bIdx <= 0) ? 0 : runInfo.bIdx * constInfo.qSeqSize;
+            }
+            uint64_t tndBIdxOffset = actualSeqQPrefixSum * constInfo.qHeadNum * constInfo.headDim;
+            // B,S1,N1(N2,G),D
+            queryCoreOffset = tndBIdxOffset + runInfo.gS1Idx * constInfo.mBaseSize * constInfo.headDim;
+            // B,S1,N1(N2,G)/T,N1(N2,G)
+            weightsCoreOffset = actualSeqQPrefixSum * constInfo.qHeadNum + runInfo.n2Idx * constInfo.gSize;
+            // B,S1,N2,k/T,N2,k
+            indiceOutCoreOffset = actualSeqQPrefixSum * constInfo.kHeadNum *
+                constInfo.sparseCount + runInfo.n2Idx * constInfo.sparseCount;
+        }
+        uint64_t actualSeqKPrefixSum;
+        if constexpr (K_LAYOUT_T == LI_LAYOUT::TND) { // T N2 D
+            actualSeqKPrefixSum = (runInfo.bIdx <= 0) ? 0 : actualSeqLengthsGm.GetValue(runInfo.bIdx - 1);
+        } else {
+            actualSeqKPrefixSum = (runInfo.bIdx <= 0) ? 0 : runInfo.bIdx * constInfo.kSeqSize;
+        }
+        uint64_t tndBIdxOffsetForK = actualSeqKPrefixSum * constInfo.kHeadNum * constInfo.headDim;
+        keyCoreOffset = tndBIdxOffsetForK + runInfo.s2Idx * constInfo.s2BaseSize *
+            constInfo.kHeadNum * constInfo.headDim;
+        keyScaleCoreOffset = (actualSeqKPrefixSum + runInfo.s2Idx * constInfo.s2BaseSize) * constInfo.kHeadNum;
+        runInfo.tensorQueryOffset = queryCoreOffset;
+        runInfo.tensorKeyOffset = keyCoreOffset;
+        runInfo.tensorKeyScaleOffset = keyScaleCoreOffset;
+        runInfo.tensorWeightsOffset = weightsCoreOffset;
+        runInfo.indiceOutOffset = indiceOutCoreOffset;
+        runInfo.actMBaseSize = tempLoopInfo.actMBaseSize;
+    } else {
+        runInfo.tensorKeyScaleOffset += constInfo.s2BaseSize * constInfo.kHeadNum;
+        runInfo.tensorKeyOffset += uint64_t(constInfo.s2BaseSize) * constInfo.kHeadNum * constInfo.headDim;
+    }
     runInfo.isAllLoopEnd = (runInfo.bN2Idx == splitCoreInfo.bN2End) && (runInfo.gS1Idx == splitCoreInfo.gS1End) &&
                            (runInfo.s2Idx == splitCoreInfo.s2End);
-
-    if (runInfo.isFirstS2InnerLoop) {
-        uint64_t actualSeqQPrefixSum;
-        if constexpr (Q_LAYOUT_T == LI_LAYOUT::TND) {
-            actualSeqQPrefixSum = (runInfo.bIdx <= 0) ?
-                0 : actualSeqLengthsGmQ.GetValue(runInfo.bIdx - 1);
-        } else {  // BSND
-            actualSeqQPrefixSum = (runInfo.bIdx <= 0) ? 0 : runInfo.bIdx * constInfo.qSeqSize;
-        }
-        uint64_t tndBIdxOffset = actualSeqQPrefixSum * constInfo.qHeadNum * constInfo.headDim;
-        // B,S1,N1(N2,G),D
-        queryCoreOffset = tndBIdxOffset + runInfo.gS1Idx * constInfo.mBaseSize * constInfo.headDim;
-        // B,S1,N1(N2,G)/T,N1(N2,G)
-        weightsCoreOffset = actualSeqQPrefixSum * constInfo.qHeadNum + runInfo.n2Idx * constInfo.gSize;
-        // B,S1,N2,k/T,N2,k
-        indiceOutCoreOffset = actualSeqQPrefixSum * constInfo.kHeadNum *
-            constInfo.sparseCount + runInfo.n2Idx * constInfo.sparseCount;
-    }
-    uint64_t actualSeqKPrefixSum;
-    if constexpr (K_LAYOUT_T == LI_LAYOUT::TND) { // T N2 D
-        actualSeqKPrefixSum = (runInfo.bIdx <= 0) ? 0 : actualSeqLengthsGm.GetValue(runInfo.bIdx - 1);
-    } else {
-        actualSeqKPrefixSum = (runInfo.bIdx <= 0) ? 0 : runInfo.bIdx * constInfo.kSeqSize;
-    }
-    uint64_t tndBIdxOffsetForK = actualSeqKPrefixSum * constInfo.kHeadNum * constInfo.headDim;
-    keyCoreOffset = tndBIdxOffsetForK + runInfo.s2Idx * constInfo.s2BaseSize *
-        constInfo.kHeadNum * constInfo.headDim;
-    keyScaleCoreOffset = (actualSeqKPrefixSum + runInfo.s2Idx * constInfo.s2BaseSize) * constInfo.kHeadNum;
-    runInfo.tensorQueryOffset = queryCoreOffset;
-    runInfo.tensorKeyOffset = keyCoreOffset;
-    runInfo.tensorKeyScaleOffset = keyScaleCoreOffset;
-    runInfo.tensorWeightsOffset = weightsCoreOffset;
-    runInfo.indiceOutOffset = indiceOutCoreOffset;
 }
 
 template <typename QLIT>
@@ -690,9 +694,9 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
     splitCoreInfo.s2Start = begin;
     tempLoopInfo.s2LoopEnd = end - 1;
     tempLoopInfo.validS2Len = end * S2_BASE_SIZE;
+    QLICommon::RunInfo info;
     for (uint32_t tile = begin; tile < end; ++tile, ++loop) {
         if ((tile - begin) % QLICommon::KScaleTiles == 0) ++scaleLoop;
-        QLICommon::RunInfo info;
         CalcRunInfo(loop, tile, info, 0, scaleLoop);
 #if !V9_UBMEM
         info.isFirstS2InnerLoop = loop == 0 || (newQuery && tile == begin);
@@ -744,9 +748,9 @@ __aicore__ inline bool QuantLightningIndexerKernel<QLIT>::ScoreRecent(
     tempLoopInfo.s2LoopEnd = tiles.end - 1;
     tempLoopInfo.validS2Len = tiles.end * S2_BASE_SIZE;
     uint32_t scaleLoop = 0;
+    QLICommon::RunInfo info;
     for (uint32_t tile = tiles.begin; tile < tiles.end; ++tile, ++loop) {
         if ((tile - tiles.begin) % QLICommon::KScaleTiles == 0) ++scaleLoop;
-        QLICommon::RunInfo info;
         CalcRunInfo(loop, tile, info, qScaleLoop, scaleLoop);
         if (reuseRetained) {
             info.isFirstS2InnerLoop = false;
@@ -983,7 +987,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessMain()
 
 template <typename QLIT>
 __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessBaseBlock(uint32_t loop, uint64_t s2LoopIdx,
-                                                          QLICommon::RunInfo runInfo, uint32_t qScaleLoop,
+                                                          QLICommon::RunInfo &runInfo, uint32_t qScaleLoop,
 #if !V9_UBMEM
                                                           uint32_t kScaleLoop, bool reuseQuery)
 #else

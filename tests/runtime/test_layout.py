@@ -686,6 +686,8 @@ def test_disjoint_windows_return_key_bank_and_keep_query(tmp_path):
     native = indexer.read_text()
     start = native.index("template <typename QLIT>\n__aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(")
     end = native.index("\n#if !V9_UBMEM\n}\n\n// Score the recent range", start)
+    calc_start = native.index("template <typename QLIT>\n__aicore__ inline void QuantLightningIndexerKernel<QLIT>::CalcRunInfo(")
+    calc_end = native.index("\ntemplate <typename QLIT>", calc_start + 1)
     source = tmp_path / "bank.cpp"
     source.write_text(
         r"""
@@ -702,9 +704,16 @@ namespace rotating {
 #define KVIP_FIXED_SCORE_SHARDS 1
 #define ASCEND_IS_AIC (true)
 namespace QLICommon {
-constexpr unsigned KScaleTiles=4;
+constexpr unsigned KScaleTiles=32;
+struct ConstInfo { static constexpr unsigned BUFFER_SIZE_BYTE_32B=32; };
+constexpr unsigned Align(unsigned value,unsigned unit) { return (value+unit-1)/unit*unit; }
+enum class LI_LAYOUT { BSND, TND };
 struct RunInfo {
-    unsigned tile;
+    unsigned loop, bIdx, n2Idx=0, gS1Idx, s2Idx, s2Start, bN2Idx, validS2Len;
+    unsigned qScaleLoop, kScaleLoop, actS1Size, actS2Size, actS2SizeOrig, actMBaseSize;
+    unsigned actualSingleProcessSInnerSize, actualSingleProcessSInnerSizeAlign;
+    unsigned long long tensorQueryOffset, tensorKeyOffset, tensorKeyScaleOffset, tensorWeightsOffset, indiceOutOffset;
+    bool isValid, isAllLoopEnd;
     bool isFirstS2InnerLoop, isLastS2InnerLoop, reuseQuery=false, retainQuery=false;
 };
 }
@@ -712,30 +721,39 @@ struct Cube {
     unsigned history, begin=0, end=0, loads=0, releases=0;
     bool occupied=false;
     void ComputeMm1(const QLICommon::RunInfo& i) {
-        if (!occupied || i.tile < begin || i.tile >= end) {
+        assert(i.tensorKeyScaleOffset == 4096 + i.s2Idx*128);
+        assert(i.tensorKeyOffset == i.tensorKeyScaleOffset*128);
+        if (!occupied || i.s2Idx < begin || i.s2Idx >= end) {
             // A cache miss needs the current KEY_MTE1_MTE2 credit.
             assert(!occupied);
-            begin=i.tile;
+            begin=i.s2Idx;
             end=std::min(history, begin+2);
             occupied=true;
         }
-        if (i.tile+1 == end || i.isLastS2InnerLoop) occupied=false;
+        if (i.s2Idx+1 == end || i.isLastS2InnerLoop) occupied=false;
         if (i.isFirstS2InnerLoop && !i.reuseQuery) ++loads;
         if (i.isLastS2InnerLoop && !i.retainQuery) ++releases;
     }
 };
 template<class T> struct QuantLightningIndexerKernel {
-    struct { unsigned s2Start; } splitCoreInfo;
-    struct { unsigned s2LoopEnd, validS2Len; } tempLoopInfo;
+    using LI_LAYOUT=QLICommon::LI_LAYOUT;
+    static constexpr auto Q_LAYOUT_T=LI_LAYOUT::BSND, K_LAYOUT_T=LI_LAYOUT::BSND;
+    struct { unsigned s2Start, bN2End=1, gS1End=0, s2End=31; } splitCoreInfo;
+    struct { unsigned s2BaseSize=128,kSeqSize=4096,kHeadNum=1,headDim=128,qSeqSize=4,
+        qHeadNum=32,mBaseSize=64,gSize=32,sparseCount=2048; } constInfo;
+    struct { unsigned GetValue(unsigned); } actualSeqLengthsGmQ,actualSeqLengthsGm;
+    uint64_t queryCoreOffset=0,weightsCoreOffset=0,indiceOutCoreOffset=0,keyCoreOffset=0,keyScaleCoreOffset=0;
+    struct { unsigned s2LoopEnd, validS2Len,bIdx=1,gS1Idx=0,bN2Idx=1,
+        actS1Size=4,actS2Size=4096,actS2SizeOrig=4096,actMBaseSize=64,s2BasicSizeTail=128; } tempLoopInfo;
     Cube matmulService{};
     bool fixedReady_ = true;
     struct { void ProcessVec1(QLICommon::RunInfo, unsigned, bool) {} } vectorService;
     static constexpr unsigned S2_BASE_SIZE=128;
-    void CalcRunInfo(unsigned, unsigned tile, QLICommon::RunInfo& out, unsigned, unsigned) { out.tile=tile; }
+    void CalcRunInfo(unsigned, unsigned, QLICommon::RunInfo&, unsigned, unsigned);
     void ScanSequenceHalf(unsigned,unsigned,unsigned,unsigned&,unsigned&,bool,bool=false);
 };
 """
-        + native[start:end] + "\n}\n"
+        + native[calc_start:calc_end] + native[start:end] + "\n}\n"
         + r"""
 int main() {
     // A disjoint recent range can reuse the same Q after the hot range.

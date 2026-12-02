@@ -307,6 +307,8 @@ private:
     bool prefixActive_ = false;
     TBuf<TPosition::VECCALC> classifyBuf_;
     LocalTensor<uint16_t> classifyUB_;
+    uint32_t maskTilesPending_ = 0;
+    uint32_t maskBank_ = 0;
     TBuf<TPosition::VECCALC> prefixThresholdBuf_;
     LocalTensor<uint16_t> prefixThreshold_;
 #if !V9_UBMEM
@@ -818,11 +820,18 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
     auto qkBase = resMm1UB_[pingpong * (UB_BANK_STRIDE / sizeof(float))];
     auto qkVLstride = (UB_BANK_DEPTH_STRIDE / sizeof(float)) / 2 * constInfo_.mBaseSize;
 
+    const bool coldMask = curS2Idx >= runtimeShape_.resident
 #if !V9_UBMEM
-    if (!scoreOnly && curS2Idx >= runtimeShape_.resident) {
-#else
-    if (curS2Idx >= runtimeShape_.resident) {
+        && !scoreOnly
 #endif
+        ;
+    const bool publishProgress = coldMask
+#if KVIP_FIXED_SCORE_SHARDS
+        && !fixedHelper_ && runtimeShape_.rounds
+#endif
+        && (publishShardEnd || (info.s2Idx + 1) % ROTATION_PUBLISH_TILES == 0 ||
+            info.isLastS2InnerLoop || rotating::IsTrigger(runtimeShape_, info.s2Idx + 1));
+    if (coldMask) {
     vector1::BatchClassifyScore(outBase, UB_BANK_DEPTH_STRIDE / sizeof(SCORE_T),
                                         qkBase, qkVLstride, (uint32_t)(gSize_ * UB_BANK_DEPTH_STRIDE / sizeof(float)),
                                         weightBase, UB_BANK_DEPTH_STRIDE / sizeof(W_T), weightFloatBase,
@@ -830,7 +839,7 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
                                         qScaleBase, UB_BANK_DEPTH_STRIDE / sizeof(SCALE_T),
                                         gSize_, curAivS1ProcNum,
         (__ubuf__ uint16_t *)prefixThreshold_.GetPhyAddr() + (curAivS1Idx % 2) * 128,
-        (__ubuf__ uint16_t *)classifyUB_.GetPhyAddr() + pingpong * 256);
+        (__ubuf__ uint16_t *)classifyUB_.GetPhyAddr() + maskBank_ * 256 + maskTilesPending_ * 16);
     } else {
     vector1::BatchMulWeightAndReduceSum(outBase, UB_BANK_DEPTH_STRIDE / sizeof(SCORE_T),
                                         qkBase, qkVLstride, (uint32_t)(gSize_ * UB_BANK_DEPTH_STRIDE / sizeof(float)),
@@ -866,33 +875,25 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
     copyOutParams.dstStride = (QLICommon::Align((uint64_t)constInfo_.kSeqSize, (uint64_t)s2BaseSize_) - s2BaseSize_) * sizeof(SCORE_T);
     DataCopyPad(scoreGm[vec1OutGmOffset], outBase, copyOutParams);
 #if SIM_CAPTURE_HITS
-#if !V9_UBMEM
-    if (!scoreOnly && curS2Idx >= runtimeShape_.resident) {
-#else
-    if (curS2Idx >= runtimeShape_.resident) {
-#endif
+    constexpr uint32_t maskTilesPerWrite = 4;
+    if (coldMask && (++maskTilesPending_ == maskTilesPerWrite || publishProgress ||
+                     publishShardEnd || info.isLastS2InnerLoop)) {
         constexpr uint32_t prefixBytes = SIM_Q * 2048 * 6 + SIM_Q * 256;
         GlobalTensor<uint8_t> outputHits;
         outputHits.SetGlobalBuffer((__gm__ uint8_t *)(prefixOutput_ + runtimeShape_.batch * prefixBytes));
         DataCopyExtParams hitCopy;
         hitCopy.blockCount = curAivS1ProcNum;
-        hitCopy.blockLen = 32;
-        hitCopy.srcStride = 7; // classifyUB query stride is 256 bytes.
-        hitCopy.dstStride = runtimeShape_.history / 4 - 32;
-        DataCopyPad(outputHits[(info.bIdx * SIM_Q + curAivS1Idx) * (runtimeShape_.history / 4) + curS2Idx / 4],
-                    classifyUB_[pingpong * 256].template ReinterpretCast<uint8_t>(), hitCopy);
+        hitCopy.blockLen = maskTilesPending_ * 32;
+        hitCopy.srcStride = 8 - maskTilesPending_; // classifyUB query stride is 256 bytes.
+        hitCopy.dstStride = runtimeShape_.history / 4 - hitCopy.blockLen;
+        DataCopyPad(outputHits[(info.bIdx * SIM_Q + curAivS1Idx) * (runtimeShape_.history / 4) + curS2Idx / 4 - (maskTilesPending_ - 1) * 32],
+                    classifyUB_[maskBank_ * 256].template ReinterpretCast<uint8_t>(), hitCopy);
+        maskTilesPending_ = 0;
+        maskBank_ ^= 1;
     }
 #endif
 
-#if KVIP_FIXED_SCORE_SHARDS
-    if (!fixedHelper_ && runtimeShape_.rounds)
-#endif
-#if !V9_UBMEM
-    if (!scoreOnly && curS2Idx >= runtimeShape_.resident && (publishShardEnd || (info.s2Idx + 1) % ROTATION_PUBLISH_TILES == 0 || info.isLastS2InnerLoop ||
-#else
-    if (curS2Idx >= runtimeShape_.resident && (publishShardEnd || (info.s2Idx + 1) % ROTATION_PUBLISH_TILES == 0 || info.isLastS2InnerLoop ||
-#endif
-        rotating::IsTrigger(runtimeShape_,info.s2Idx + 1))) {
+    if (publishProgress) {
         const uint32_t tableBase = (info.s2Idx / 64) * 64;
         if (tableBase != rotationProgressBase_) {
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
