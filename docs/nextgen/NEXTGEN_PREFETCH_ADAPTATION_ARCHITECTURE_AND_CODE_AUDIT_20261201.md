@@ -2306,3 +2306,59 @@ C1 Device 与 Candidate Runtime 仍是两个不同 Gate：
 | WQE / SQ / CQ / Resolver | 暂不进入 |
 
 **本轮提交完成的是验证门槛修复，不是 Prefetch Runtime PASS。**
+
+## 18.6 Finalize 前置 Global Device Gate：代码已提交，待编译与设备验证
+
+在本轮静态审计中，确认原有 Prefetch Finalize Kernel 会在 Candidate 检查 Global StageStatus 之前调用 \`FinalizeExternalTopK\`。这意味着调用方即使错误地声明 \`upstream_validated=1\`，Finalize 仍可能提前消费无效或过期的 Global TopK。
+
+现已在 \`nextgen_finalize.cpp\` 增加设备端前置 Gate，提交如下：
+
+| 提交 | 修改 |
+|---|---|
+| \`d509305a186ba5f6284113fc57a830a8ad8b41ee\` | 增加 Global StageStatus 检查、QueryErrors Invocation 清理和失败状态发布 |
+| \`7e988f1ded98d8cc5d7fdd529c89ea2773175927\` | 将 Prefetch Descriptor Helper 参数修正为 \`__gm__ const\` 地址空间限定 |
+
+### Gate 的实际检查
+
+对当前 AIV Block 对应的 Query Lane：
+
+1. Global StageStatus 指针必须非空、64-byte 对齐。
+2. \`global_stage_status_bytes\` 必须等于 \`kStageStatusBytes\`。
+3. Prefetch Flags 必须启用 Global Status Validation，且不能包含未知 Flag。
+4. \`expected_epoch\` 必须等于本次 \`expected_global_epoch\`。
+5. \`published_epoch\` 必须等于本次 \`expected_global_epoch\`。
+6. \`error\` 必须为 0。
+7. \`code\` 必须为 \`kStageComplete\` 或 \`kStageEmpty\`。
+
+状态字段通过 \`ReadGmByPassDCache<uint32_t>\` 读取，与 StageStatus Publisher 的 GM DCache Bypass 写入路径保持一致。
+
+### 失败行为
+
+- 不调用 \`FinalizeExternalTopK\`。
+- QueryErrors 第 0 Word 写入 \`1U << 18\`。
+- Finalize Epoch 保持为 0。
+- Candidate 后续仍执行自己的 Global StageStatus 和 Finalize Epoch 检查，因此保留消费侧第二道 Gate。
+
+每次 Prefetch Finalize Invocation 会先清空当前 Query 的 32-Word QueryErrors Record，防止 Graph Replay 复用旧错误或旧成功 Epoch。
+
+### 对旧路径的影响
+
+原有 \`v9_nextgen_finalize_kernel(bindings)\` 仍以 \`prefetch_args=nullptr\` 调用 \`RunLiFinalize\`。新增 Gate 和 QueryErrors Invocation 清理仅在 Prefetch Descriptor 非空时生效；旧 no-prefetch Finalize 路径不进入该分支。
+
+### 验证状态
+
+**当前仅为源码提交，尚未通过 CCE 编译或 A5 Runtime。**
+
+必须在本次重新执行 C2.1 Unified Build 后，继续验证：
+
+- 正常 Complete Lane 能进入 Finalize。
+- 正常 Empty Lane 能进入 Finalize。
+- Stale Expected Epoch 被拒绝。
+- Stale Published Epoch 被拒绝。
+- NotRun / Error Code 被拒绝。
+- 非零 Stage Error 被拒绝。
+- 单 Query Gate 失败不污染其他 Query。
+- 失败 Query 的 Finalize Epoch 保持 0。
+- Candidate 对失败 Request 正确发布 Failed 状态。
+
+在这些场景通过之前，不把 Device Gate 标记为已验证。
