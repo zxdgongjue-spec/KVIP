@@ -10,16 +10,35 @@ soc=${LIFETCH_SOC:-Ascend950PR_9599}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 source_dir=${LIFETCH_NATIVE_SRC:-$cann/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/quant_lightning_indexer}
-test -f "$source_dir/arch35/quant_lightning_indexer_kernel.h" || { echo "Missing native LI source: $source_dir" >&2; exit 1; }
+find_source() {
+    local directory=$1 pattern=$2 description=$3
+    local -a matches=()
+    if [[ -d "$directory" ]]; then
+        while IFS= read -r path; do matches+=("$path"); done < <(
+            find -L "$directory" -type f -path "$pattern" -print | sort
+        )
+    fi
+    if [[ ${#matches[@]} != 1 ]]; then
+        printf 'Expected one %s under %s, found %s\n' "$description" "$directory" "${#matches[@]}" >&2
+        if [[ ${#matches[@]} != 0 ]]; then
+            printf '  %s\n' "${matches[@]}" >&2
+        elif [[ -d "$directory" ]]; then
+            find -L "$directory" -maxdepth 4 -type f -print | head -40 >&2 || true
+        fi
+        return 1
+    fi
+    printf '%s\n' "${matches[0]}"
+}
+native_header=$(find_source "$source_dir" '*/arch35/quant_lightning_indexer_kernel.h' 'arch35 native LI kernel header')
+native_root=$(dirname "$(dirname "$native_header")")
+common_source=${LIFETCH_NATIVE_COMMON_SRC:-$(dirname "$source_dir")/lightning_indexer}
+common_header=$(find_source "$common_source" '*/lightning_indexer_common.h' 'native LI common header')
+common_dir=$(dirname "$common_header")
+printf 'Native LI kernel: %s\nNative LI common: %s\n' "$native_header" "$common_header"
 mkdir -p "$out/source/fixture"
 work=$out/source
 cp "$assets"/{main.cpp,native_li_profile.cpp,CMakeLists.txt} "$work/"
-cp -R "$source_dir"/. "$work/native/"
-common_dir=$(dirname "$source_dir")/lightning_indexer
-if [[ -f "$common_dir/op_kernel/lightning_indexer_common.h" ]]; then
-    common_dir=$common_dir/op_kernel
-fi
-test -f "$common_dir/lightning_indexer_common.h" || { echo "Missing native LI common headers: $common_dir" >&2; exit 1; }
+cp -R "$native_root"/. "$work/native/"
 cp -R "$common_dir"/. "$work/lightning_indexer/"
 
 python3 - "$work/native/arch35" <<'PY'
