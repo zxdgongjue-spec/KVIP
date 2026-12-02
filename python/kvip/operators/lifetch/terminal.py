@@ -97,6 +97,14 @@ class TerminalLeaseBinding:
         self.capacity = torch.zeros(
             (shape.batch, 10240 + 4 * ((shape.resident + 31) // 32)), dtype=torch.int32, device=device
         )
+        groups_fn = self.rotating.library.kvip_fixed_q4_reassign_cold_groups
+        groups_fn.argtypes = [ctypes.POINTER(type(shape))]
+        groups_fn.restype = ctypes.c_uint32
+        groups = groups_fn(ctypes.byref(shape))
+        self.fixed_score_ready = torch.empty((2 * groups, 32), dtype=torch.int32, device=device) if groups else None
+        self.window_q1_scratch = (
+            torch.empty((shape.batch, 5, 32), dtype=torch.int32, device=device) if groups else None
+        )
         blob = struct.pack(
             "<6Q2I9Q",
             forward.workspace.data_ptr(),
@@ -108,7 +116,11 @@ class TerminalLeaseBinding:
             1,
             0,
             self.capacity.data_ptr(),
-            *([0] * 8),
+            0, 0,
+            0 if self.fixed_score_ready is None else self.fixed_score_ready.data_ptr(),
+            0,
+            0 if self.window_q1_scratch is None else self.window_q1_scratch.data_ptr(),
+            0, 0, 0,
         )
         if len(blob) != 128:
             raise AssertionError("Terminal runtime ABI packing changed")

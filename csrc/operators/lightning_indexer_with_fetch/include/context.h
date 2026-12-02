@@ -94,8 +94,9 @@ V9_DEVICE inline uint32_t Trigger(uint32_t rt_history,uint32_t rt_resident,uint3
     return rt_resident / 128 +
         ((rt_history - rt_resident) / 128) * epoch / (rt_rounds > 1 ? rt_rounds - 1 : 1);
 }
-V9_DEVICE inline bool IsTrigger(uint32_t rt_history,uint32_t rt_resident,uint32_t rt_rounds,uint32_t tileEnd) {
-    for (uint32_t e = 0; e < rt_rounds; ++e) if (Trigger(rt_history,rt_resident,rt_rounds,e) == tileEnd) return true;
+V9_DEVICE inline bool IsTrigger(const RuntimeShape& s,uint32_t tileEnd) {
+    for (uint32_t e = 0; e < s.rounds; ++e)
+        if (Trigger(s.history,s.resident,s.rounds,e) == tileEnd) return true;
     return false;
 }
 // Prefer one split-query AIC from each batch before borrowing its sibling.
@@ -109,9 +110,10 @@ V9_DEVICE inline uint32_t ServiceCore(uint32_t rt_batch,uint32_t rt_splitQ,uint3
 V9_DEVICE inline uint32_t ServiceLane(uint32_t rt_batch,uint32_t rt_splitQ,uint32_t rt_serviceAics,uint32_t core,uint32_t sub) {
     return (ServiceRank(rt_batch,rt_splitQ,core)%rt_serviceAics)*2+sub;
 }
-V9_DEVICE inline int32_t EpochAt(uint32_t rt_batch,uint32_t rt_history,uint32_t rt_resident,uint32_t rt_splitQ,uint32_t rt_rounds,uint32_t rt_serviceAics,uint32_t tileEnd, uint32_t core) {
-    uint32_t rank=ServiceRank(rt_batch,rt_splitQ,core),epoch=rank/rt_serviceAics;
-    return epoch<rt_rounds && Trigger(rt_history,rt_resident,rt_rounds,epoch)==tileEnd ? int32_t(epoch) : -1;
+V9_DEVICE inline int32_t EpochAt(const RuntimeShape& s,uint32_t tileEnd,uint32_t core) {
+    const uint32_t epoch = ServiceRank(s.batch,s.splitQ,core) / s.serviceAics;
+    return epoch < s.rounds &&
+        Trigger(s.history,s.resident,s.rounds,epoch) == tileEnd ? int32_t(epoch) : -1;
 }
 
 #include "../../common/lifetch/sequence_schedule.h"

@@ -4,23 +4,32 @@
 #else
 #define LIFETCH_SCHEDULE_DEVICE
 #endif
+LIFETCH_SCHEDULE_DEVICE inline uint32_t SequenceSegments(const RuntimeShape& s) {
+#ifdef LIFETCH_HOT_FIRST_WINDOWS
+    return s.rounds > 1 ? s.rounds - 1 : 0;
+#else
+    return s.rounds > 1 ? s.rounds - 1 : 1;
+#endif
+}
 // Each shard owns half of the resident range and half of every cold window.
 // Align halves to two tiles so neither shard loads its sibling's Key page.
 LIFETCH_SCHEDULE_DEVICE inline bool UseSequenceSplit(const RuntimeShape& s) {
-    if (s.rounds <= 1 || s.history <= s.resident) return false;
+    const uint32_t segments = SequenceSegments(s);
+    if (!segments || s.history <= s.resident) return false;
     uint32_t halfPages=(s.history-s.resident)/256;
     uint32_t blocks=(halfPages+1)/2;
-    uint32_t halfBlocks=(blocks+s.rounds-2)/(s.rounds-1);
+    uint32_t halfBlocks=(blocks+segments-1)/segments;
     // Both shards must have a final tile to drain their persistent pipelines.
-    return halfBlocks*(2*s.rounds-3)<halfPages && s.splitQ && s.indexHeads == 32 && s.rounds > 1 && s.resident % 512 == 0 &&
+    return halfBlocks*(2*segments-1)<halfPages && s.splitQ && s.indexHeads == 32 && s.resident % 512 == 0 &&
         s.history > s.resident && (s.history - s.resident) % 256 == 0 &&
-        (s.history - s.resident) >= 512 * (s.rounds - 1);
+        (s.history - s.resident) >= 512 * segments;
 }
 
 LIFETCH_SCHEDULE_DEVICE inline uint32_t SequenceHalfWindow(const RuntimeShape& s) {
     // Keep all shard starts tile-aligned; the last shard is clipped to history.
     const uint32_t blocks = (s.history - s.resident + 511) / 512;
-    return ((blocks + s.rounds - 2) / (s.rounds - 1)) * 256;
+    const uint32_t segments = SequenceSegments(s);
+    return segments ? ((blocks + segments - 1) / segments) * 256 : 0;
 }
 
 LIFETCH_SCHEDULE_DEVICE inline uint32_t SequenceWindowEnd(uint32_t history,uint32_t resident,uint32_t half,uint32_t epoch) {

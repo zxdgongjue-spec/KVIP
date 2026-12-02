@@ -1,6 +1,8 @@
 #if !V9_UBMEM && KVIP_STREAMING_LI
 // Only the URMA LI kernel uses the shared window rank selection.
 #define KVIP_URMA_WINDOW_LI 1
+#define KVIP_FIXED_SCORE_SHARDS 1
+#define KVIP_WINDOW_Q1 1
 #endif
 #include "kernel_operator.h"
 #if defined(__CCE_AICORE__)
@@ -13,7 +15,10 @@ struct QLITilingData {
     uint32_t keyStride0=16384,keyDequantScaleStride0=128;
     uint32_t resident,splitQ,aicCount;
 };
-#include "../../lightning_indexer_with_fetch/op_kernel/indexer/indexer.h"
+#if KVIP_FIXED_SCORE_SHARDS
+#include "terminal/terminal_runtime_abi.h"
+#endif
+#include "indexer.h"
 namespace {
 using QLIKernel::SequenceLiPhase;
 
@@ -27,7 +32,11 @@ __aicore__ inline bool HasUniformLengths(const rotating::RuntimeShape& shape, GM
 }
 
 template <SequenceLiPhase Phase>
-__aicore__ inline void RunLi(GM_ADDR bindings) {
+__aicore__ inline void RunLi(GM_ADDR bindings
+#if KVIP_FIXED_SCORE_SHARDS
+                             , GM_ADDR terminal = nullptr
+#endif
+) {
     using namespace AscendC; using namespace QLICommon;
     auto a=reinterpret_cast<__gm__ uint64_t*>(bindings);
 #define P(i) reinterpret_cast<GM_ADDR>(a[i])
@@ -36,11 +45,36 @@ __aicore__ inline void RunLi(GM_ADDR bindings) {
     if constexpr (Phase != SequenceLiPhase::Hot) {
         if (!splitSequence) return;
     }
+#if KVIP_FIXED_SCORE_SHARDS
+    uint32_t physical = GetBlockIdx();
+    if ASCEND_IS_AIV { physical /= 2; }
+    auto args = reinterpret_cast<__gm__ terminal_runtime::Binding*>(terminal);
+    auto ready = args && splitSequence ? reinterpret_cast<__gm__ uint32_t*>(args->reserved[3]) : nullptr;
+    if (!ready && physical >= shape.liCores) return;
+    auto windowQ1 = ready && shape.rounds > 1 ? reinterpret_cast<GM_ADDR>(args->reserved[5]) : nullptr;
+    if constexpr (Phase == SequenceLiPhase::Hot) {
+        if ASCEND_IS_AIV {
+            if (ready) {
+                const uint32_t block = GetBlockIdx();
+                const uint32_t lanes = 2 * fixed_score_reassign::ColdGroups(shape);
+                for (uint32_t lane = block; lane < lanes; lane += 2 * GetBlockNum()) {
+                    auto line = ready + lane * 32;
+                    *line = 0;
+                    kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+                }
+                fixed_window_q1::Reset(windowQ1, shape.batch, block);
+            }
+        }
+    }
+#endif
     TPipe pipe;
     using Type=QLIType<fp8_e4m3fn_t,fp8_e4m3fn_t,int32_t,true,LI_LAYOUT::BSND,LI_LAYOUT::PA_BSND,
         bfloat16_t,float,float,uint16_t>;
     QLIKernel::QuantLightningIndexerKernel<Type> op;
     op.runtimeShape_ = shape;
+#if KVIP_FIXED_SCORE_SHARDS
+    op.fixedReady_ = ready;
+#endif
 #if !V9_UBMEM
     op.rotationContext_ = P(14);
 #endif
@@ -54,6 +88,9 @@ __aicore__ inline void RunLi(GM_ADDR bindings) {
     if ASCEND_IS_AIV {
         op.vectorService.SetPrefixStorage(P(13));
         op.vectorService.SetRotationContext(P(14));
+#if KVIP_WINDOW_Q1
+        op.vectorService.windowQ1_ = splitSequence ? windowQ1 : nullptr;
+#endif
     }
     if constexpr (Phase == SequenceLiPhase::Hot) {
         if (splitSequence) op.template ProcessSequenceSplit<Phase>();
@@ -67,10 +104,18 @@ __aicore__ inline void RunLi(GM_ADDR bindings) {
 }
 #endif
 
-extern "C" __global__ __aicore__ void v9_li_kernel(GM_ADDR bindings) {
+extern "C" __global__ __aicore__ void v9_li_kernel(GM_ADDR bindings
+#if KVIP_FIXED_SCORE_SHARDS
+    , GM_ADDR terminal
+#endif
+) {
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    RunLi<SequenceLiPhase::Hot>(bindings);
+    RunLi<SequenceLiPhase::Hot>(bindings
+#if KVIP_FIXED_SCORE_SHARDS
+        , terminal
+#endif
+    );
 #endif
 }
 
@@ -81,10 +126,18 @@ extern "C" __global__ __aicore__ void v9_li_kernel_1(GM_ADDR bindings) {
 #endif
 }
 
-extern "C" __global__ __aicore__ void v9_li_kernel_2(GM_ADDR bindings) {
+extern "C" __global__ __aicore__ void v9_li_kernel_2(GM_ADDR bindings
+#if KVIP_FIXED_SCORE_SHARDS
+    , GM_ADDR terminal
+#endif
+) {
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    RunLi<SequenceLiPhase::Cold>(bindings);
+    RunLi<SequenceLiPhase::Cold>(bindings
+#if KVIP_FIXED_SCORE_SHARDS
+        , terminal
+#endif
+    );
 #endif
 }
 

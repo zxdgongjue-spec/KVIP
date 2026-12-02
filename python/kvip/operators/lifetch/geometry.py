@@ -1,6 +1,9 @@
 """Native Q4/Q2 geometry scaled to the active logical device's AIC budget."""
 
 
+AUTO_WINDOWS = 33
+
+
 def prefetch_budget(prefetch_limit=512, window_limit=None, intermediate_fetches=8):
     """Limit speculative fetches only; final TopK repair has its own capacity."""
     if not isinstance(intermediate_fetches, int) or intermediate_fetches < 1:

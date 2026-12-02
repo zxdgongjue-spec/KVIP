@@ -88,6 +88,9 @@ public:
 public:
     rotating::RuntimeShape runtimeShape_;
     bool sequenceSplit_ = false;
+#if KVIP_FIXED_SCORE_SHARDS
+    __gm__ uint32_t* fixedReady_ = nullptr;
+#endif
     bool sequenceTopKOnly_ = false;
 #if !V9_UBMEM
     GM_ADDR rotationContext_ = nullptr;
@@ -460,7 +463,11 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::Init(__gm__ uint8_t *q
 
     // 获取分核信息
     if (sequenceSplit_) {
+#if KVIP_FIXED_SCORE_SHARDS
+        splitCoreInfo.bN2Start = (aiCoreIdx % runtimeShape_.liCores) / 2;
+#else
         splitCoreInfo.bN2Start = aiCoreIdx / 2;
+#endif
         splitCoreInfo.bN2End = splitCoreInfo.bN2Start;
         splitCoreInfo.s2End = constInfo.kSeqSize / constInfo.s2BaseSize - 1;
     } else {
@@ -474,7 +481,11 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::Init(__gm__ uint8_t *q
     GlobalTensor<SCORE_T> scoreGm; // 存放vec核写出的score
     uint64_t singleCoreScoreSize = constInfo.s1BaseSize * QLICommon::Align((uint64_t)constInfo.kSeqSize,
                                     (uint64_t)constInfo.s2BaseSize)  * sizeof(SCORE_T);
+#if KVIP_FIXED_SCORE_SHARDS
+    uint32_t scoreRow = sequenceSplit_ ? splitCoreInfo.bN2Start : aiCoreIdx;
+#else
     uint32_t scoreRow = sequenceSplit_ ? aiCoreIdx / 2 : aiCoreIdx;
+#endif
     scoreGm.SetGlobalBuffer((__gm__ SCORE_T *)(workspace + scoreRow * singleCoreScoreSize));
     offset += GetBlockNum() * singleCoreScoreSize;
 
@@ -688,7 +699,15 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
 #else
         info.isFirstS2InnerLoop = loop == 0;
 #endif
+#if KVIP_FIXED_SCORE_SHARDS
+        // A split can stop after the first 128 tokens of a 256-token K bank.
+        // Retire that bank before jumping to a different span. Q remains
+        // resident across both window boundaries and the hot-to-ABC jump.
+        info.isLastS2InnerLoop = (fixedReady_ || last) && tile + 1 == end;
+        if (fixedReady_) info.retainQuery = !last;
+#else
         info.isLastS2InnerLoop = last && tile + 1 == end;
+#endif
 #if !V9_UBMEM
         info.reuseQuery = newQuery && tile == begin;
 #endif
@@ -753,6 +772,13 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
 {
     uint32_t batch = splitCoreInfo.bN2Start;
     uint32_t shard = aiCoreIdx % 2;
+#if KVIP_FIXED_SCORE_SHARDS
+    const uint32_t parts = GetBlockNum() / runtimeShape_.liCores;
+    const uint32_t part = aiCoreIdx / runtimeShape_.liCores;
+    const uint32_t recentPart = shard * parts + part, recentParts = 2 * parts;
+#else
+    const uint32_t recentPart = shard, recentParts = 2;
+#endif
     CalcGS1LoopParams(batch);
     CalcS2LoopParams(batch, 0);
 
@@ -795,7 +821,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
             bool hasRecent = false;
             if (potentiallyRecent) {
                 auto recentRange = kvip_recent_index::RecentRange(ctxRecent, tempLoopInfo.bIdx, recentEnd);
-                auto recentTiles = kvip_recent_index::Tiles(recentRange, shard, 2);
+                auto recentTiles = kvip_recent_index::Tiles(recentRange, recentPart, recentParts);
                 hasRecent = recentTiles.begin != recentTiles.end;
             }
 #endif
@@ -803,28 +829,84 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
 #if !V9_UBMEM
             // Keep Q and its scale until the shard's recent tail finishes. Key
             // and key-scale banks still drain at each discontinuous range.
+#if KVIP_FIXED_SCORE_SHARDS
+            auto hot = fixed_score::Split(shard * half, (shard + 1) * half, part, parts);
+            ScanSequenceHalf(hot.begin, hot.end, shard, loop, scaleLoop, !hasRecent, false);
+#else
             ScanSequenceHalf(shard * half, (shard + 1) * half, shard, loop, scaleLoop, !hasRecent, false);
-            if (hasRecent) ScoreRecent(loop, 0, shard, 2, true);
+#endif
+            if (hasRecent) ScoreRecent(loop, 0, recentPart, recentParts, true);
 #else
             ScanSequenceHalf(shard * half, (shard + 1) * half, shard, loop, scaleLoop, true);
 #endif
         } else {
+            uint32_t scanEnd = runtimeShape_.history;
             uint32_t halfTokens = rotating::SequenceHalfWindow(runtimeShape_);
-            uint32_t half = halfTokens / S2_BASE_SIZE;
-            uint32_t serviceEpoch = rotating::ServiceRank(runtimeShape_.batch, runtimeShape_.splitQ,
-                                                          aiCoreIdx) / runtimeShape_.serviceAics;
+            const uint32_t half = halfTokens / S2_BASE_SIZE;
+
+#if KVIP_FIXED_SCORE_SHARDS
+            const uint32_t logicalCore = aiCoreIdx - part * runtimeShape_.liCores;
+            const uint32_t ownerEpoch = rotating::ServiceRank(runtimeShape_.batch, runtimeShape_.splitQ,
+                                                             logicalCore) / runtimeShape_.serviceAics;
+            const uint32_t serviceEpoch = part == 0 ? ownerEpoch : runtimeShape_.rounds;
+#else
+            const uint32_t serviceEpoch = rotating::ServiceRank(runtimeShape_.batch, runtimeShape_.splitQ,
+                                                               aiCoreIdx) / runtimeShape_.serviceAics;
+#endif
+            uint32_t serviceHalf = halfTokens;
             if ASCEND_IS_AIV {
                 vectorService.LoadSequenceSplitThresholds(batch);
-                vectorService.PrepareRotationProgress();
-                if (serviceEpoch == 0) vectorService.RotateFetch(0, halfTokens);
+#if KVIP_FIXED_SCORE_SHARDS
+                // Only window service reads the in-kernel score frontier.
+                // The final TopK starts after all Cold producers finish.
+                if (!part && runtimeShape_.rounds)
+#endif
+                    vectorService.PrepareRotationProgress();
+                if (runtimeShape_.rounds && serviceEpoch == 0) vectorService.RotateFetch(0, serviceHalf);
             }
-            uint32_t begin = resident_ / S2_BASE_SIZE + shard * half;
-            for (uint32_t epoch = 1; epoch < runtimeShape_.rounds; ++epoch, begin += 2 * half) {
+            const uint32_t segments = rotating::SequenceSegments(runtimeShape_);
+            for (uint32_t span = 0; span < segments; ++span) {
+                const uint32_t begin = resident_ / S2_BASE_SIZE + (2 * span + shard) * half;
+
+                const uint32_t epoch = span + 1;
+                const bool lastScore = epoch == segments;
                 uint32_t end = begin + half;
-                if (end > runtimeShape_.history / S2_BASE_SIZE) end = runtimeShape_.history / S2_BASE_SIZE;
-                ScanSequenceHalf(begin, end, shard, loop, scaleLoop, epoch + 1 == runtimeShape_.rounds);
+                if (end > scanEnd / S2_BASE_SIZE) end = scanEnd / S2_BASE_SIZE;
+#if KVIP_FIXED_SCORE_SHARDS
+                const auto slice = fixed_score::Split(begin, end, part, parts);
+                ScanSequenceHalf(slice.begin, slice.end, shard, loop, scaleLoop, lastScore);
                 if ASCEND_IS_AIV {
-                    if (serviceEpoch == epoch) vectorService.RotateFetch(epoch, halfTokens);
+                    if (runtimeShape_.rounds && parts > 1) {
+                        // Publish the contiguous half after every producer has
+                        // written this lane's scores and hit bits.
+                        SetFlag<HardEvent::MTE3_S>(EVENT_ID5);
+                        WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
+                        const uint32_t lane = tmpBlockIdx % 2;
+                        if (part == 0) {
+                            for (uint32_t other = 1; other < parts; ++other) {
+                                auto line = fixedReady_ + ((logicalCore + other * runtimeShape_.liCores) * 2 + lane) * 32;
+                                do {
+                                    kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+                                } while (*reinterpret_cast<__gm__ volatile uint32_t*>(line) < epoch);
+                            }
+                            vectorService.PublishFixedHalf(batch, lane, shard, end * S2_BASE_SIZE);
+                        } else {
+                            auto line = fixedReady_ + tmpBlockIdx * 32;
+                            *line = epoch;
+                            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+                        }
+                    }
+                }
+#else
+                ScanSequenceHalf(begin, end, shard, loop, scaleLoop, lastScore);
+#endif
+                if ASCEND_IS_AIV {
+                    if (epoch < runtimeShape_.rounds && serviceEpoch == epoch)
+                        vectorService.RotateFetch(epoch, serviceHalf);
+#if KVIP_WINDOW_Q1
+                    if (epoch + 1 == runtimeShape_.rounds)
+                        vectorService.HelpLastWindowQ1(halfTokens);
+#endif
                 }
             }
         }
@@ -927,7 +1009,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::FinishBaseBlock(const 
     uint32_t s2LoopIdx = runInfo.s2Idx;
     if ASCEND_IS_AIC {
 #endif
-        if (!rotationServed_ && rotating::EpochAt(runtimeShape_.batch,runtimeShape_.history,runtimeShape_.resident,runtimeShape_.splitQ,runtimeShape_.rounds,runtimeShape_.serviceAics,s2LoopIdx + 1, aiCoreIdx) >= 0) {
+        if (!rotationServed_ && rotating::EpochAt(runtimeShape_,s2LoopIdx + 1, aiCoreIdx) >= 0) {
             CrossCoreWaitFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_FIX>(8);
             rotationServed_ = true;
         }
@@ -940,8 +1022,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::FinishBaseBlock(const 
             vectorService.ProcessResidentTopK(runInfo);
             vectorService.PrepareRotationProgress();
         }
-        if (!rotationServed_ && rotating::EpochAt(runtimeShape_.batch,runtimeShape_.history,runtimeShape_.resident,runtimeShape_.splitQ,runtimeShape_.rounds,runtimeShape_.serviceAics,s2LoopIdx + 1, aiCoreIdx) >= 0) {
-            vectorService.RotateFetch(rotating::EpochAt(runtimeShape_.batch,runtimeShape_.history,runtimeShape_.resident,runtimeShape_.splitQ,runtimeShape_.rounds,runtimeShape_.serviceAics,s2LoopIdx + 1, aiCoreIdx));
+        if (!rotationServed_ && rotating::EpochAt(runtimeShape_,s2LoopIdx + 1, aiCoreIdx) >= 0) {
+            vectorService.RotateFetch(rotating::EpochAt(runtimeShape_,s2LoopIdx + 1, aiCoreIdx));
             CrossCoreSetFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_V>(8);
             rotationServed_ = true;
         }

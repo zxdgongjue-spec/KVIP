@@ -14,14 +14,14 @@ extern "C" uint32_t v9_init(void* bindings,void* stream,const rotating::RuntimeS
     return LaunchInit(bindings,stream,shape,nullptr,1);
 }
 
-extern "C" uint32_t aclrtlaunch_v9_li_kernel(uint32_t,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_li_kernel(uint32_t,void*,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_li_kernel_1(uint32_t,void*,void*);
-extern "C" uint32_t aclrtlaunch_v9_li_kernel_2(uint32_t,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_li_kernel_2(uint32_t,void*,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_li_kernel_3(uint32_t,void*,void*);
 static uint32_t LaunchLi(void* bindings, void* stream, const rotating::RuntimeShape* shape) {
-#define LI_LAUNCH_0(blocks,stream,bindings) aclrtlaunch_v9_li_kernel(blocks,stream,bindings)
+#define LI_LAUNCH_0(blocks,stream,bindings) aclrtlaunch_v9_li_kernel(blocks,stream,bindings,nullptr)
 #define LI_LAUNCH_1 aclrtlaunch_v9_li_kernel_1
-#define LI_LAUNCH_2 aclrtlaunch_v9_li_kernel_2
+#define LI_LAUNCH_2(blocks,stream,bindings) aclrtlaunch_v9_li_kernel_2(blocks,stream,bindings,nullptr)
 #define LI_LAUNCH_3 aclrtlaunch_v9_li_kernel_3
 #include "../../common/lifetch/li_launch.h"
 #undef LI_LAUNCH_0
@@ -120,6 +120,9 @@ extern "C" uint32_t kvip_streaming_resolver_cores(){return pipeline_ab::kResolve
 extern "C" uint32_t kvip_streaming_flag_count(){return pipeline_ab::kFlagCount;}
 
 extern "C" uint32_t aclrtlaunch_v9_parallel_terminal(uint32_t,void*,void*);
+extern "C" uint32_t kvip_fixed_q4_reassign_cold_groups(const rotating::RuntimeShape* shape) {
+    return shape ? fixed_score_reassign::ColdGroups(*shape) : 0;
+}
 extern "C" uint32_t kvip_parallel_tail_supported(const rotating::RuntimeShape* shape) {
     return shape && shape->batch && shape->batch<=16 && shape->finalWorkers==4 &&
         shape->batch*4<=shape->aicCount*2 && rotating::UseSequenceSplit(*shape);
@@ -127,9 +130,12 @@ extern "C" uint32_t kvip_parallel_tail_supported(const rotating::RuntimeShape* s
 extern "C" uint32_t kvip_parallel_tail_forward(void* bindings,void* terminal,
     void* stream,const rotating::RuntimeShape* shape) {
     if(!bindings || !terminal || !stream || !kvip_parallel_tail_supported(shape))return 100000;
-    uint32_t result=aclrtlaunch_v9_li_kernel(shape->liCores,stream,bindings);
-    if(!result)result=aclrtlaunch_v9_li_kernel_1(shape->liCores,stream,bindings);
-    if(!result)result=aclrtlaunch_v9_li_kernel_2(shape->liCores,stream,bindings);
+    const uint32_t coldGroups = fixed_score_reassign::ColdGroups(*shape);
+    const uint32_t hotGroups = coldGroups ? fixed_score::LaunchGroups(*shape) : shape->liCores;
+    uint32_t result = aclrtlaunch_v9_li_kernel(hotGroups, stream, bindings, coldGroups ? terminal : nullptr);
+    if (!result) result = aclrtlaunch_v9_li_kernel_1(shape->liCores, stream, bindings);
+    if (!result) result = aclrtlaunch_v9_li_kernel_2(coldGroups ? coldGroups : shape->liCores,
+                                                    stream, bindings, coldGroups ? terminal : nullptr);
     if(!result)result=aclrtlaunch_v9_parallel_terminal(shape->batch*4,stream,terminal);
     return result;
 }

@@ -5,7 +5,7 @@ from kvip.runtime.loader import load_lifetch_library
 
 import numpy as np
 
-from kvip.operators.lifetch.geometry import final_aivs, li_geometry, prefetch_budget
+from kvip.operators.lifetch.geometry import AUTO_WINDOWS, final_aivs, li_geometry, prefetch_budget
 from kvip.operators.lifetch.tiling import RuntimeShape
 from kvip.operators.lifetch.workspace import rotation_spec
 
@@ -24,7 +24,7 @@ class LIFetchBinding:
         prefetch_rank_start=1024,
         window_limit=None,
         li_tiling="auto",
-        intermediate_fetches=32,
+        intermediate_fetches=None,
         aic_count=32,
         service_aics=0,
         final_workers=0,
@@ -63,12 +63,15 @@ class LIFetchBinding:
             resident=resident,
             index_heads=arguments[0].numel() // (batch * 4 * 128),
             aic_count=aic_count,
-            windows=intermediate_fetches,
+            windows=AUTO_WINDOWS if intermediate_fetches is None else intermediate_fetches,
             split=li_tiling == "auto",
             service_aics=service_aics,
             final_workers=final_workers,
             token_bytes=token_bytes,
         )
+        self.rounds = self.runtime_shape.rounds
+        geometry = li_geometry(batch, li_tiling, self.rounds, aic_count, self.runtime_shape.serviceAics)
+        self.service_lanes = geometry["service_aivs_per_window"]
         self.shape_pointer = ctypes.byref(self.runtime_shape)
         for name, expected in (
             ("token_bytes", token_bytes),
@@ -76,15 +79,9 @@ class LIFetchBinding:
             ("final_workers", final_aivs(batch, li_tiling, aic_count, final_workers)),
             ("aic_count", aic_count),
             ("abi_version", 12),
-            (
-                "service_lanes",
-                li_geometry(batch, li_tiling, intermediate_fetches, aic_count, service_aics)["service_aivs_per_window"],
-            ),
-            (
-                "rounds",
-                li_geometry(batch, li_tiling, intermediate_fetches, aic_count, service_aics)["intermediate_fetches"],
-            ),
-            ("li_cores", li_geometry(batch, li_tiling, intermediate_fetches, aic_count, service_aics)["rotating_aic"]),
+            ("service_lanes", self.service_lanes),
+            ("rounds", self.rounds),
+            ("li_cores", geometry["rotating_aic"]),
             ("batch", batch),
             ("history", history),
             ("resident", resident),
@@ -96,22 +93,19 @@ class LIFetchBinding:
             fn.argtypes, fn.restype = [ctypes.c_void_p], ctypes.c_uint32
             if fn(self.shape_pointer) != expected:
                 raise ValueError(f"V9 binary contract mismatch: {name}")
-        prefetch_limit, window_limit = prefetch_budget(prefetch_limit, window_limit, intermediate_fetches)
+        budget_windows = max(1, self.rounds)
+        if window_limit is None:
+            window_limit = min(480, max(1, prefetch_limit // budget_windows))
+        prefetch_limit, window_limit = prefetch_budget(prefetch_limit, window_limit, budget_windows)
+        if not self.rounds:
+            prefetch_limit = window_limit = 0
         self.prefetch_limit = prefetch_limit
-        geometry = li_geometry(batch, li_tiling, intermediate_fetches, aic_count, service_aics)
-        if geometry["logical_aic_tasks"] > aic_count or not geometry["intermediate_fetches"]:
-            raise ValueError("Direct hot-first mode requires a window and concurrently resident LI tasks")
+        if geometry["logical_aic_tasks"] > aic_count:
+            raise ValueError("Direct LIFetch requires concurrently resident LI tasks")
         contexts = owner.build_device_args(library)
         required_queues = max(batch * (final_aivs(batch, li_tiling, aic_count, final_workers) + 1), 2 * batch + 16)
         if contexts.shape[0] < required_queues:
             raise ValueError("V9 requires exclusive prefetch and per-final-AIV queues")
-        self.rounds = li_geometry(batch, li_tiling, intermediate_fetches, aic_count, service_aics)[
-            "intermediate_fetches"
-        ]
-        self.service_lanes = li_geometry(batch, li_tiling, intermediate_fetches, aic_count, service_aics)[
-            "service_aivs_per_window"
-        ]
-
         self.final_workers = final_aivs(batch, li_tiling, aic_count, final_workers)
         spec = rotation_spec(
             batch, history, resident, self.final_workers, self.rounds, self.service_lanes, owner.abi_sizes["status"]
@@ -122,6 +116,9 @@ class LIFetchBinding:
                 # Keep the sparse snapshot journal paired with its shared mapping.
                 scratch[name] = torch.zeros(shape, dtype=dtype, device=self.device)
             value = torch.zeros(shape, dtype=dtype, device=self.device) if scratch is None else scratch[name]
+            if name == "events" and scratch is not None and tuple(value.shape) != shape:
+                frames = shape[0] * shape[1]
+                value = value.view(-1, 128)[:frames].view(shape)
             if (
                 value.device != self.device
                 or value.dtype != dtype

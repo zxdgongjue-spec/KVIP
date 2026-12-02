@@ -37,6 +37,8 @@ __simd_vf__ inline void CompactSparseTiles(__ubuf__ uint16_t* raw,__ubuf__ uint1
   StoreAlign(bitmap+i/8,selected);
  }
  StoreUnAlignPost(packed,scoreStore);ReduceSum(total,sum,all);StoreAlign(counts,total,one);
+ // Both streams must consume the same refined cutoff mask.
+ LocalMemBar<MemType::VEC_STORE,MemType::VEC_LOAD>();
  ClearSpr<SpecialPurposeReg::AR>();
  for(uint16_t k=0;k<blocks;++k){uint16_t i=tiles[k]*128;LoadAlign(selected,bitmap+i/8);Arange(ids,int16_t(base+i));
   Squeeze<uint16_t,MicroAPI::GatherMaskMode::STORE_REG>(si,reinterpret_cast<RegTensor<uint16_t>&>(ids),selected);StoreUnAlign<uint16_t,PostLiteral::POST_MODE_UPDATE>(mapping,si,idStore);}
