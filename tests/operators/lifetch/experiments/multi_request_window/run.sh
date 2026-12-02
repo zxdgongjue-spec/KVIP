@@ -42,15 +42,10 @@ if ! {
     tail -100 "$output/build.log" >&2
     exit 1
 fi
-fixture=${LIFETCH_WINDOW_FIXTURE:-current}
-default_cold="4 8 12 16 20 24 28 32"
-if [[ $fixture == legacy16 ]]; then
-    default_cold=16
-fi
-echo "Window fixture: $fixture"
+echo "Window fixture: legacy16"
 log="$output/runner.log"
 if ! (cd "$output" && "$output/build/real_topk_sim" "$device" "${LIFETCH_REPEATS:-3}" \
-    "${LIFETCH_COLD_KIB:-$default_cold}" "${LIFETCH_REQUESTS:-1 2 4}" "$fixture") \
+    "${LIFETCH_COLD_KIB:-4 8 12 16 20 24 28 32}" "${LIFETCH_REQUESTS:-1 2 4}") \
     2> >(tee "$output/runner.stderr.log" >&2) >"$log"; then
     tail -80 "$log" >&2
     exit 1

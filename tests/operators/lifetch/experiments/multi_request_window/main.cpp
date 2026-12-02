@@ -57,9 +57,8 @@ template <class T> std::vector<T> download(void *p, size_t n) {
     return v;
 }
 static void runCase(aclrtStream stream, uint32_t cold, uint32_t rowsPerLane, uint32_t repeats,
-                    aclrtEvent start, aclrtEvent stop, bool legacy) {
-    constexpr uint32_t h = 131072, k = 2048, r = 16384, epoch = 1;
-    const uint32_t batch = legacy ? 16 : 32;
+                    aclrtEvent start, aclrtEvent stop) {
+    constexpr uint32_t h = 131072, k = 2048, r = 16384, epoch = 1, batch = 16;
     const uint32_t queries = batch * 4;
     if (cold < 4096 || cold > 32768 || cold % 4096 ||
         (rowsPerLane != 1 && rowsPerLane != 2 && rowsPerLane != 4))
@@ -69,13 +68,13 @@ static void runCase(aclrtStream stream, uint32_t cold, uint32_t rowsPerLane, uin
     c.shape.history = h;
     c.shape.resident = r;
     c.shape.indexHeads = 32;
-    c.shape.rounds = legacy ? 3 : 2;
+    c.shape.rounds = 3;
     c.shape.aicCount = 32;
-    c.shape.splitQ = legacy;
+    c.shape.splitQ = 1;
     c.shape.tokenBytes = 656;
-    c.shape.serviceAics = legacy && rowsPerLane == 1 ? 10 : batch / (2 * rowsPerLane);
+    c.shape.serviceAics = rowsPerLane == 1 ? 10 : batch / (2 * rowsPerLane);
     check(rotating::PrepareShape(&c.shape));
-    const uint32_t lanes = c.shape.serviceLanes, cap = legacy ? r + 57344 : h, prior = cap - cold;
+    const uint32_t lanes = c.shape.serviceLanes, cap = r + 57344, prior = cap - cold;
     std::vector<uint16_t> score(queries * h, 1), bitmap(queries * h / 8, 0);
     std::vector<uint32_t> ends(queries, h), out(queries * k), progress(queries * 32, cap);
     constexpr uint32_t prefix = 4 * k * 6 + 1024;
@@ -89,19 +88,14 @@ static void runCase(aclrtStream stream, uint32_t cold, uint32_t rowsPerLane, uin
             memcpy(state.data() + batch * 512 + (q / 4) * prefix + 4 * k * 2 + (q % 4) * k * 4 + i * 4, &id,
                    4);
         }
-        if (legacy) {
-            for (uint32_t i = prior; i < cap; ++i) {
-                if ((i + q % 4) % 128)
-                    continue;
-                score[q * h + i] = 30000 + (i - prior) % 1000;
-                bitmap[q * h / 8 + i / 8] |= uint16_t(1u << ((i % 8) * 2));
-            }
-        } else {
-            for (uint32_t candidate = 0; candidate < 64; ++candidate) {
-                const uint32_t i = prior + candidate * (cold / 64) + q % 4;
-                score[q * h + i] = 30000 + candidate;
-                bitmap[q * h / 8 + i / 8] |= uint16_t(1u << ((i % 8) * 2));
-            }
+        // Preserve the legacy density whenever it supplies at least 64
+        // candidates per Q, so every case can post 256 distinct WQEs per row.
+        const uint32_t spacing = std::min(128u, cold / 64);
+        for (uint32_t i = prior; i < cap; ++i) {
+            if ((i + q % 4) % spacing)
+                continue;
+            score[q * h + i] = 30000 + (i - prior) % 1000;
+            bitmap[q * h / 8 + i / 8] |= uint16_t(1u << ((i % 8) * 2));
         }
     }
     CaseBuffers buffers;
@@ -260,20 +254,14 @@ static std::vector<uint32_t> parseList(const char *value) {
 
 int main(int argc, char **argv) {
     try {
-        if (argc != 6)
-            throw std::runtime_error("expected DEVICE REPEATS COLD_KIB_LIST REQUESTS_LIST FIXTURE");
+        if (argc != 5)
+            throw std::runtime_error("expected DEVICE REPEATS COLD_KIB_LIST REQUESTS_LIST");
         const auto device = std::stoi(argv[1]);
         const auto repeats = std::stoi(argv[2]);
         if (repeats < 1)
             throw std::runtime_error("repeats must be positive");
         const auto coldSizes = parseList(argv[3]);
         const auto requestCounts = parseList(argv[4]);
-        const std::string fixture = argv[5];
-        if (fixture != "current" && fixture != "legacy16")
-            throw std::runtime_error("fixture must be current or legacy16");
-        const bool legacy = fixture == "legacy16";
-        if (legacy && coldSizes != std::vector<uint32_t>{16})
-            throw std::runtime_error("legacy16 reproduces only the 16K fixture");
         check(aclInit(nullptr));
         check(aclrtSetDevice(device));
         aclrtStream stream{};
@@ -283,7 +271,7 @@ int main(int argc, char **argv) {
         check(aclrtCreateEvent(&stop));
         for (const auto cold : coldSizes) {
             for (const auto requests : requestCounts) {
-                runCase(stream, cold * 1024, requests, repeats, start, stop, legacy);
+                runCase(stream, cold * 1024, requests, repeats, start, stop);
                 fprintf(stderr, "PASS Cold %uK, %u requests\n", cold, requests);
             }
         }
