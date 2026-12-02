@@ -502,7 +502,7 @@ EffectiveResult choose_effective_grid_summary(const Geometry& g) {
 }
 
 Choice select_plan_band(const Geometry& g, bool baseline,
-                        bool use_summary = false) {
+                        int search_mode = 0) {
     Choice out;
     out.p = base_plan(g.l);
     out.f = mf(out.p, g, false);
@@ -553,9 +553,14 @@ Choice select_plan_band(const Geometry& g, bool baseline,
             consider(candidates.p[i], candidates.label[i], mode);
         }
     }
-    const EffectiveResult effective = use_summary
-        ? choose_effective_band_summary(g)
-        : choose_effective_band_streaming(g);
+    EffectiveResult effective;
+    if (search_mode == 2) {
+        effective = choose_effective_grid_summary(g);
+    } else if (search_mode == 1) {
+        effective = choose_effective_band_summary(g);
+    } else {
+        effective = choose_effective_band_streaming(g);
+    }
     consider(effective.plan, Effective, 1);
     return out;
 }
@@ -580,7 +585,19 @@ __attribute__((noinline)) int mtp_plan_summary(
         !geometry(key_lengths, visible, g)) {
         return -1;
     }
-    const Choice choice = select_plan_band(g, mode == 0, true);
+    const Choice choice = select_plan_band(g, mode == 0, 1);
+    return pack_mtp(choice, g, *out) ? 0 : -2;
+}
+
+__attribute__((noinline)) int mtp_plan_grid(
+    const uint32_t* key_lengths, const uint32_t* visible,
+    int mode, MtpPacked* out) {
+    Geometry g;
+    if (!out || mode < 0 || mode > 1 ||
+        !geometry(key_lengths, visible, g)) {
+        return -1;
+    }
+    const Choice choice = select_plan_band(g, mode == 0, 2);
     return pack_mtp(choice, g, *out) ? 0 : -2;
 }
 
