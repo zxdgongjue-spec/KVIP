@@ -50,7 +50,7 @@ class LIFetchBinding:
         if history > MAX_SEQUENCE_TOKENS and query_ends is None:
             raise ValueError("The padded 512K Q4 workspace requires explicit exclusive query_ends")
         windows = 0 if intermediate_fetches is None else intermediate_fetches
-        if not 1 <= batch <= (16 if windows else 32):
+        if not 1 <= batch <= 32:
             raise ValueError(f"Unsupported URMA batch={batch} with windows={windows}")
         self.torch, self.owner = torch, owner
         self.library = load_lifetch_library(library)
@@ -79,7 +79,7 @@ class LIFetchBinding:
         self.service_lanes = geometry["service_aivs_per_window"]
         workers = self.runtime_shape.finalWorkers
         if batch > 16 and (self.runtime_shape.indexHeads != 32 or workers != 4):
-            raise ValueError("BS17..32 requires the zero-window four-query URMA path")
+            raise ValueError("BS17..32 requires the four-query URMA terminal")
         self.shape_pointer = ctypes.byref(self.runtime_shape)
         for name, expected in (
             ("token_bytes", token_bytes),

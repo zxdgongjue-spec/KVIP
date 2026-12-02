@@ -19,6 +19,14 @@ extern "C" uint32_t aclrtlaunch_v9_li_kernel_1(uint32_t,void*,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_li_kernel_2(uint32_t,void*,void*,void*);
 extern "C" uint32_t aclrtlaunch_v9_li_kernel_3(uint32_t,void*,void*);
 static uint32_t LaunchLi(void* bindings, void* stream, const rotating::RuntimeShape* shape) {
+    if (shape && rotating::UseSingleShardStages(*shape)) {
+        if (!bindings || !stream) return 100000;
+        uint32_t result = aclrtlaunch_v9_li_kernel(shape->batch, stream, bindings, nullptr);
+        if (!result) result = aclrtlaunch_v9_li_kernel_1(shape->batch, stream, bindings, nullptr);
+        if (!result) result = aclrtlaunch_v9_li_kernel_2(shape->batch, stream, bindings, nullptr);
+        if (!result) result = aclrtlaunch_v9_li_kernel_3(shape->batch, stream, bindings);
+        return result;
+    }
 #define LI_LAUNCH_0(blocks,stream,bindings) aclrtlaunch_v9_li_kernel(blocks,stream,bindings,nullptr)
 #define LI_LAUNCH_1(blocks,stream,bindings) aclrtlaunch_v9_li_kernel_1(blocks,stream,bindings,nullptr)
 #define LI_LAUNCH_2(blocks,stream,bindings) aclrtlaunch_v9_li_kernel_2(blocks,stream,bindings,nullptr)
@@ -124,31 +132,31 @@ extern "C" uint32_t kvip_fixed_q4_reassign_cold_groups(const rotating::RuntimeSh
     return shape ? fixed_score_reassign::ColdGroups(*shape) : 0;
 }
 extern "C" uint32_t kvip_parallel_tail_supported(const rotating::RuntimeShape* shape) {
-    if (shape && rotating::UseBalancedScore(*shape)) return true;
+    if (shape && (rotating::UseBalancedScore(*shape) ||
+        (rotating::UseSingleShardStages(*shape) && shape->aicCount >= 2 && shape->finalWorkers == 4))) return true;
     return shape && shape->batch && shape->batch<=16 && shape->finalWorkers==4 &&
         shape->batch*4<=shape->aicCount*2 && rotating::UseSequenceSplit(*shape);
 }
 extern "C" uint32_t kvip_parallel_tail_forward(void* bindings,void* terminal,
     void* stream,const rotating::RuntimeShape* shape) {
     if(!bindings || !terminal || !stream || !kvip_parallel_tail_supported(shape))return 100000;
-    if (rotating::UseBalancedScore(*shape)) {
-        uint32_t result = aclrtlaunch_v9_li_kernel(shape->aicCount, stream, bindings, terminal);
-        if (!result) result = aclrtlaunch_v9_li_kernel_1(shape->batch, stream, bindings, terminal);
-        if (!result) result = aclrtlaunch_v9_li_kernel_2(shape->aicCount, stream, bindings, terminal);
-        const uint32_t rowsPerWave = shape->aicCount / 2;
-        for (uint32_t row = 0; !result && row < shape->batch; row += rowsPerWave) {
-            const uint32_t left = shape->batch - row;
-            result = aclrtlaunch_v9_parallel_terminal(4 * (left < rowsPerWave ? left : rowsPerWave),
-                                                      stream, terminal, row);
-        }
-        return result;
-    }
+    const bool balanced = rotating::UseBalancedScore(*shape);
     const uint32_t coldGroups = fixed_score_reassign::ColdGroups(*shape);
-    const uint32_t hotGroups = coldGroups ? fixed_score::LaunchGroups(*shape) : shape->liCores;
-    uint32_t result = aclrtlaunch_v9_li_kernel(hotGroups, stream, bindings, coldGroups ? terminal : nullptr);
-    if (!result) result = aclrtlaunch_v9_li_kernel_1(shape->liCores, stream, bindings, nullptr);
-    if (!result) result = aclrtlaunch_v9_li_kernel_2(coldGroups ? coldGroups : shape->liCores,
-                                                    stream, bindings, coldGroups ? terminal : nullptr);
-    if(!result)result=aclrtlaunch_v9_parallel_terminal(shape->batch*4,stream,terminal,0);
+    const uint32_t hotGroups = balanced ? shape->aicCount :
+        (coldGroups ? fixed_score::LaunchGroups(*shape) : shape->liCores);
+    const uint32_t coldBlocks = balanced ? shape->aicCount : (coldGroups ? coldGroups : shape->liCores);
+    const uint32_t thresholdBlocks = balanced ? shape->batch : shape->liCores;
+    uint32_t result = aclrtlaunch_v9_li_kernel(hotGroups, stream, bindings,
+                                              (balanced || coldGroups) ? terminal : nullptr);
+    if (!result) result = aclrtlaunch_v9_li_kernel_1(thresholdBlocks, stream, bindings,
+                                                   balanced ? terminal : nullptr);
+    if (!result) result = aclrtlaunch_v9_li_kernel_2(coldBlocks, stream, bindings,
+                                                   (balanced || coldGroups) ? terminal : nullptr);
+    const uint32_t rowsPerWave = shape->aicCount / 2;
+    for (uint32_t row = 0; !result && row < shape->batch; row += rowsPerWave) {
+        const uint32_t left = shape->batch - row;
+        result = aclrtlaunch_v9_parallel_terminal(4 * (left < rowsPerWave ? left : rowsPerWave),
+                                                  stream, terminal, row);
+    }
     return result;
 }

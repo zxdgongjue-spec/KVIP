@@ -144,8 +144,12 @@ __aicore__ inline void RunLi(GM_ADDR bindings
     }
 #endif
     bool splitSequence = rotating::UseSequenceSplit(shape) && HasUniformLengths(shape, P(5), P(6));
+    bool staged = splitSequence;
+#if KVIP_FIXED_SCORE_SHARDS
+    staged |= rotating::UseSingleShardStages(shape);
+#endif
     if constexpr (Phase != SequenceLiPhase::Hot) {
-        if (!splitSequence) return;
+        if (!staged) return;
     }
 #if KVIP_FIXED_SCORE_SHARDS
     uint32_t physical = GetBlockIdx();
@@ -176,15 +180,24 @@ __aicore__ inline void RunLi(GM_ADDR bindings
     op.runtimeShape_ = shape;
 #if KVIP_FIXED_SCORE_SHARDS
     op.fixedReady_ = ready;
+    if constexpr (Phase == SequenceLiPhase::Hot) {
+        op.tuneHotScore_ = staged;
+        if ASCEND_IS_AIV { op.vectorService.tuneHotScore_ = op.tuneHotScore_; }
+    }
+    if constexpr (Phase == SequenceLiPhase::Cold) {
+        if ASCEND_IS_AIV {
+            op.vectorService.batchWindowMasks_ = staged;
+        }
+    }
 #endif
 #if !V9_UBMEM
     op.rotationContext_ = P(14);
 #endif
-    op.sequenceSplit_ = splitSequence;
+    op.sequenceSplit_ = staged;
     op.sequenceTopKOnly_ = Phase == SequenceLiPhase::Threshold || Phase == SequenceLiPhase::Final;
     QLITilingData tiling{shape.batch,shape.batch*4,shape.indexHeads,4,shape.history,
         2048,shape.liCores,128,shape.history/128,0,16384,128,shape.resident,
-        splitSequence ? 0U : shape.splitQ,shape.aicCount};
+        staged ? 0U : shape.splitQ,shape.aicCount};
     if ASCEND_IS_AIV { op.vectorService.SetStreamingWorkspace(P(15)); }
     op.Init(P(0),P(1),P(2),P(3),P(4),P(5),P(6),P(7),P(9),P(12),&tiling,&pipe);
     if ASCEND_IS_AIV {
@@ -195,7 +208,7 @@ __aicore__ inline void RunLi(GM_ADDR bindings
 #endif
     }
     if constexpr (Phase == SequenceLiPhase::Hot) {
-        if (splitSequence) op.template ProcessSequenceSplit<Phase>();
+        if (staged) op.template ProcessSequenceSplit<Phase>();
         else op.Process();
     } else {
         op.template ProcessSequenceSplit<Phase>();

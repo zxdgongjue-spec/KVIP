@@ -40,6 +40,13 @@ inline bool UseBalancedScore(const RuntimeShape& s) {
     return s.batch && s.aicCount >= 2 && !s.rounds && s.indexHeads == 32 && s.finalWorkers == 4;
 }
 
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+inline bool UseSingleShardStages(const RuntimeShape& s) {
+    return !s.splitQ && s.indexHeads == 32 && s.aicCount >= 2;
+}
+
 // Same geometry formulas formerly evaluated by CMake. Called on the host once.
 inline uint32_t PrepareShape(RuntimeShape* s) {
     if (!s || !s->batch || s->batch>32 || !s->aicCount || s->aicCount>32 ||
@@ -57,9 +64,9 @@ inline uint32_t PrepareShape(RuntimeShape* s) {
     if(!s->serviceAics)s->serviceAics=maxService;
     if(s->serviceAics>maxService)return 100000;
     s->serviceLanes=2*s->serviceAics;
-    if(!s->finalWorkers)s->finalWorkers=(s->splitQ || (!s->rounds && s->indexHeads==32))?4:2;
+    if(!s->finalWorkers)s->finalWorkers=(s->splitQ || (s->indexHeads==32 && s->aicCount >= 2))?4:2;
     if((s->finalWorkers!=1 && s->finalWorkers!=2 && s->finalWorkers!=4) ||
-        (!UseBalancedScore(*s) && s->finalWorkers*s->batch>2*s->liCores))return 100000;
+        (!UseBalancedScore(*s) && !UseSingleShardStages(*s) && s->finalWorkers*s->batch>2*s->liCores))return 100000;
     s->finalCores=s->batch*s->finalWorkers;
     s->finalPostOffset=s->batch*128+s->finalCores*288*4;
     s->finalOwnerBytes=s->finalPostOffset+s->finalCores*128;

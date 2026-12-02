@@ -86,8 +86,6 @@ class TerminalLeaseBinding:
         if hasattr(self, "workspace"):
             raise ValueError("Terminal workspace is already attached")
         shape = self.rotating.runtime_shape
-        if shape.rounds and shape.batch * 4 > shape.aicCount * 2:
-            raise ValueError("Four concurrent AIVs per request are required")
         torch, device = self.rotating.torch, self.rotating.device
         self.flags = torch.zeros((shape.batch, 32, 32), dtype=torch.int32, device=device)
         self.times = torch.zeros((shape.batch, 4, 32), dtype=torch.int64, device=device)

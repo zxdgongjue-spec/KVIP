@@ -91,6 +91,7 @@ public:
     uint32_t balancedRow_ = UINT32_MAX;
     __aicore__ inline void ScoreBalancedRange(uint32_t row, uint32_t begin, uint32_t end, bool classify);
     __aicore__ inline void SeedBalancedTopK(uint32_t row, uint32_t query);
+    bool tuneHotScore_ = false;
 #endif
     bool sequenceSplit_ = false;
 #if KVIP_FIXED_SCORE_SHARDS
@@ -221,7 +222,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::InitTilingData(const Q
     bool sequenceSharesCache = sequenceSplit_;
 #if KVIP_FIXED_SCORE_SHARDS
     // Balanced scoring assigns each key tile to exactly one AIC for this phase.
-    sequenceSharesCache = sequenceSplit_ && balancedRow_ == UINT32_MAX;
+    sequenceSharesCache = sequenceSplit_ && balancedRow_ == UINT32_MAX && !tuneHotScore_;
 #endif
     constInfo.setL2DisableFlag = !sequenceSharesCache &&
         constInfo.tSize / constInfo.batchSize <= constInfo.s1BaseSize;
@@ -476,7 +477,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::Init(__gm__ uint8_t *q
     if (sequenceSplit_) {
 #if KVIP_FIXED_SCORE_SHARDS
         splitCoreInfo.bN2Start = balancedRow_ != UINT32_MAX ? balancedRow_ :
-            (aiCoreIdx % runtimeShape_.liCores) / 2;
+            (aiCoreIdx % runtimeShape_.liCores) / (1 + runtimeShape_.splitQ);
 #else
         splitCoreInfo.bN2Start = aiCoreIdx / 2;
 #endif
@@ -699,6 +700,10 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
     uint32_t begin, uint32_t end, uint32_t shard, uint32_t& loop, uint32_t& scaleLoop, bool last)
 #endif
 {
+    uint32_t scaleTiles = QLIT::kScaleTiles;
+#if KVIP_FIXED_SCORE_SHARDS
+    if (tuneHotScore_) scaleTiles = BalancedKScaleTiles;
+#endif
     splitCoreInfo.s2Start = begin;
     tempLoopInfo.s2LoopEnd = end - 1;
     tempLoopInfo.validS2Len = end * S2_BASE_SIZE;
@@ -712,7 +717,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
     const uint64_t keyTileStride = uint64_t(S2_BASE_SIZE) * constInfo.kHeadNum * constInfo.headDim;
     const uint64_t scaleTileStride = uint64_t(S2_BASE_SIZE) * constInfo.kHeadNum;
     for (uint32_t tile = begin; tile < end; ++tile, ++loop) {
-        if ((tile - begin) % QLIT::kScaleTiles == 0) ++scaleLoop;
+        if ((tile - begin) % scaleTiles == 0) ++scaleLoop;
         QLICommon::RunInfo info = fixedInfo;
         info.loop = loop;
         info.s2Idx = tile;
@@ -733,8 +738,9 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
         // A split can stop after the first 128 tokens of a 256-token K bank.
         // Retire that bank before jumping to a different span. Q remains
         // resident across both window boundaries and the hot-to-ABC jump.
-        info.isLastS2InnerLoop = (fixedReady_ || last) && tile + 1 == end;
-        if (fixedReady_) info.retainQuery = !last;
+        const bool drainRange = fixedReady_ || rotating::UseSingleShardStages(runtimeShape_);
+        info.isLastS2InnerLoop = (drainRange || last) && tile + 1 == end;
+        if (drainRange) info.retainQuery = !last;
 #else
         info.isLastS2InnerLoop = last && tile + 1 == end;
 #endif
@@ -778,8 +784,12 @@ __aicore__ inline bool QuantLightningIndexerKernel<QLIT>::ScoreRecent(
     tempLoopInfo.s2LoopEnd = tiles.end - 1;
     tempLoopInfo.validS2Len = tiles.end * S2_BASE_SIZE;
     uint32_t scaleLoop = 0;
+    uint32_t scaleTiles = QLIT::kScaleTiles;
+#if KVIP_FIXED_SCORE_SHARDS
+    if (tuneHotScore_) scaleTiles = BalancedKScaleTiles;
+#endif
     for (uint32_t tile = tiles.begin; tile < tiles.end; ++tile, ++loop) {
-        if ((tile - tiles.begin) % QLIT::kScaleTiles == 0) ++scaleLoop;
+        if ((tile - tiles.begin) % scaleTiles == 0) ++scaleLoop;
         QLICommon::RunInfo info;
         CalcRunInfo(loop, tile, info, qScaleLoop, scaleLoop);
         if (reuseRetained) {
@@ -850,11 +860,12 @@ template <SequenceLiPhase Phase>
 __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
 {
     uint32_t batch = splitCoreInfo.bN2Start;
-    uint32_t shard = aiCoreIdx % 2;
+    uint32_t shards = 1 + runtimeShape_.splitQ;
+    uint32_t shard = aiCoreIdx % shards;
 #if KVIP_FIXED_SCORE_SHARDS
     const uint32_t parts = GetBlockNum() / runtimeShape_.liCores;
     const uint32_t part = aiCoreIdx / runtimeShape_.liCores;
-    const uint32_t recentPart = shard * parts + part, recentParts = 2 * parts;
+    const uint32_t recentPart = shard * parts + part, recentParts = shards * parts;
 #else
     const uint32_t recentPart = shard, recentParts = 2;
 #endif
@@ -866,10 +877,11 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
             vectorService.AllocEventID();
             QLICommon::RunInfo info;
             CalcRunInfo(0, 0, info, 0, 0);
+            const uint32_t query = shards == 1 ? SIM_Q : tmpBlockIdx % SIM_Q;
             if constexpr (Phase == SequenceLiPhase::Threshold) {
-                vectorService.ProcessResidentTopK(info, tmpBlockIdx % SIM_Q);
+                vectorService.ProcessResidentTopK(info, query);
             } else {
-                vectorService.ProcessTopK(info, tmpBlockIdx % SIM_Q);
+                vectorService.ProcessTopK(info, query);
             }
             vectorService.FreeEventID();
         }
@@ -904,23 +916,27 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
                 hasRecent = recentTiles.begin != recentTiles.end;
             }
 #endif
-            uint32_t half = resident_ / (2 * S2_BASE_SIZE);
+            uint32_t half = resident_ / (shards * S2_BASE_SIZE);
+            const uint32_t hotEnd = Min((tempLoopInfo.actS2Size + S2_BASE_SIZE - 1) / S2_BASE_SIZE,
+                                        resident_ / S2_BASE_SIZE);
+            const uint32_t hotBegin = Min(shard * half, hotEnd);
+            const uint32_t hotLimit = Min((shard + 1) * half, hotEnd);
 #if !V9_UBMEM
             // Keep Q and its scale until the shard's recent tail finishes. Key
             // and key-scale banks still drain at each discontinuous range.
 #if KVIP_FIXED_SCORE_SHARDS
-            auto hot = fixed_score::Split(shard * half, (shard + 1) * half, part, parts);
+            auto hot = fixed_score::Split(hotBegin, hotLimit, part, parts);
             ScanSequenceHalf(hot.begin, hot.end, shard, loop, scaleLoop, !hasRecent, false);
 #else
-            ScanSequenceHalf(shard * half, (shard + 1) * half, shard, loop, scaleLoop, !hasRecent, false);
+            ScanSequenceHalf(hotBegin, hotLimit, shard, loop, scaleLoop, !hasRecent, false);
 #endif
             if (hasRecent) ScoreRecent(loop, 0, recentPart, recentParts, true);
 #else
-            ScanSequenceHalf(shard * half, (shard + 1) * half, shard, loop, scaleLoop, true);
+            ScanSequenceHalf(hotBegin, hotLimit, shard, loop, scaleLoop, true);
 #endif
         } else {
-            uint32_t scanEnd = runtimeShape_.history;
-            uint32_t halfTokens = rotating::SequenceHalfWindow(runtimeShape_);
+            const uint32_t scanEnd = (tempLoopInfo.actS2Size + S2_BASE_SIZE - 1) / S2_BASE_SIZE;
+            uint32_t halfTokens = shards == 2 ? rotating::SequenceHalfWindow(runtimeShape_) : 0;
             const uint32_t half = halfTokens / S2_BASE_SIZE;
 
 #if KVIP_FIXED_SCORE_SHARDS
@@ -934,6 +950,9 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
 #endif
             uint32_t serviceHalf = halfTokens;
             if ASCEND_IS_AIV {
+#if KVIP_FIXED_SCORE_SHARDS
+                vectorService.fixedHelper_ = part != 0;
+#endif
                 vectorService.LoadSequenceSplitThresholds(batch);
 #if KVIP_FIXED_SCORE_SHARDS
                 // Only window service reads the in-kernel score frontier.
@@ -944,16 +963,19 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
                 if (runtimeShape_.rounds && serviceEpoch == 0) vectorService.RotateFetch(0, serviceHalf);
             }
             const uint32_t segments = rotating::SequenceSegments(runtimeShape_);
+            uint32_t begin = resident_ / S2_BASE_SIZE;
             for (uint32_t span = 0; span < segments; ++span) {
-                const uint32_t begin = resident_ / S2_BASE_SIZE + (2 * span + shard) * half;
+                if (shards == 2) begin = resident_ / S2_BASE_SIZE + (2 * span + shard) * half;
 
                 const uint32_t epoch = span + 1;
                 const bool lastScore = epoch == segments;
-                uint32_t end = begin + half;
-                if (end > scanEnd / S2_BASE_SIZE) end = scanEnd / S2_BASE_SIZE;
+                uint32_t end = shards == 2 ? begin + half : rotating::SingleShardColdEnd(runtimeShape_, epoch);
+                end = Min(end, scanEnd);
+                const uint32_t first = Min(begin, end);
+                const bool lastRange = lastScore || end == scanEnd;
 #if KVIP_FIXED_SCORE_SHARDS
-                const auto slice = fixed_score::Split(begin, end, part, parts);
-                ScanSequenceHalf(slice.begin, slice.end, shard, loop, scaleLoop, lastScore);
+                const auto slice = fixed_score::Split(first, end, part, parts);
+                ScanSequenceHalf(slice.begin, slice.end, shard, loop, scaleLoop, lastRange);
                 if ASCEND_IS_AIV {
                     if (runtimeShape_.rounds && parts > 1) {
                         // Publish the contiguous half after every producer has
@@ -977,8 +999,9 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
                     }
                 }
 #else
-                ScanSequenceHalf(begin, end, shard, loop, scaleLoop, lastScore);
+                ScanSequenceHalf(first, end, shard, loop, scaleLoop, lastRange);
 #endif
+                begin = end;
                 if ASCEND_IS_AIV {
                     if (epoch < runtimeShape_.rounds && serviceEpoch == epoch)
                         vectorService.RotateFetch(epoch, serviceHalf);

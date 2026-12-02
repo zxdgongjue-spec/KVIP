@@ -18,7 +18,8 @@ class StreamingLIFetchForward:
         shape = rotating.runtime_shape
         self.batch, self.history, self.resident = shape.batch, shape.history, shape.resident
         self.shape_pointer = ctypes.byref(shape)
-        wave_terminal = not hasattr(rotating, "lease") and not shape.rounds and shape.indexHeads == 32
+        wave_terminal = not hasattr(rotating, "lease") and shape.indexHeads == 32 and shape.finalWorkers == 4
+        wave_terminal = wave_terminal and (not shape.splitQ or not shape.rounds)
         if not 1 <= self.batch <= (32 if wave_terminal else 16):
             raise ValueError(f"Unsupported LIFetch batch={self.batch}")
         validate_history(self.history, self.resident)

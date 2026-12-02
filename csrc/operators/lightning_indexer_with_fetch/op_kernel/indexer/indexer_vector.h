@@ -130,6 +130,8 @@ public:
     }
 #endif
 #if KVIP_FIXED_SCORE_SHARDS
+    bool tuneHotScore_ = false;
+    bool batchWindowMasks_ = false;
     bool fixedHelper_ = false;
     __aicore__ inline void PublishFixedHalf(uint32_t row, uint32_t lane, uint32_t half, uint32_t end) {
         auto values = scoreOutLocal_.template ReinterpretCast<uint32_t>();
@@ -163,7 +165,8 @@ public:
         exportWindowCold_=true;rankTrace_=false;rankedEpoch_=runtimeShape_.rounds;
         incrementalMetadataActive_=false;incrementalHasNext_=false;
         windowCoveredEmpty_=false;
-        uint32_t half=runtimeShape_.rounds ? rotating::SequenceHalfWindow(runtimeShape_) : 0;
+        uint32_t half=runtimeShape_.rounds && rotating::UseSequenceSplit(runtimeShape_)
+            ? rotating::SequenceHalfWindow(runtimeShape_) : 0;
         rankHalf_=half;rankReady_=uint64_t(runtimeShape_.history)|(uint64_t(runtimeShape_.history)<<32);
         AdvanceIncremental(query,runtimeShape_.history,half?runtimeShape_.history:0,half);
         JoinColdOutput();
@@ -248,7 +251,7 @@ __aicore__ inline uint32_t TerminalQueryRuntime(uint32_t query) {
     __aicore__ inline void BeginFinalMetadata(uint32_t query);
 #endif
     __aicore__ inline void ProcessResidentTopK(QLICommon::RunInfo info, uint32_t queryRow = SIM_Q) {
-        info.actS2Size = runtimeShape_.resident;
+        info.actS2Size = Min(info.actS2Size, runtimeShape_.resident);
         prefixActive_ = true;
         ProcessTopK(info, queryRow);
         prefixActive_ = false;
@@ -506,6 +509,12 @@ private:
     int32_t maxBlockNumPerBatch_ = 0;
     uint32_t topkCount_ = 0;
     uint32_t topkCountAlign256_ = 0; // topkCount对齐到256(直方图需要)，支持topk泛化
+    __aicore__ inline uint32_t ScaleTiles() const {
+#if KVIP_FIXED_SCORE_SHARDS
+        if (tuneHotScore_) return QLICommon::BalancedKScaleTiles;
+#endif
+        return QLIT::kScaleTiles;
+    }
     uint32_t trunkLen_ = 0;
     struct QLICommon::ConstInfo constInfo_;
     topk::LITopk<SCORE_T> topkOp_;
@@ -531,7 +540,7 @@ __aicore__ inline void QLIVector<QLIT>::InitBuffers(TPipe *pipe, bool topkOnly)
         weightUB_ = weightBuf_.Get<W_T>();
         pipe->InitBuffer(weightFloatBuf_, 2 * CeilDiv(s1BaseSize_, 2) * UB_BANK_DEPTH_STRIDE);
         weightFloatUB_ = weightFloatBuf_.Get<float>();
-        pipe->InitBuffer(kScaleBuf_, 2 * s2BaseSize_ * QLIT::kScaleTiles * sizeof(SCALE_T));
+        pipe->InitBuffer(kScaleBuf_, 2 * s2BaseSize_ * ScaleTiles() * sizeof(SCALE_T));
         kScaleUB_ = kScaleBuf_.Get<SCALE_T>();
         pipe->InitBuffer(qScaleBuf_, 2 * CeilDiv(s1BaseSize_, 2) * UB_BANK_DEPTH_STRIDE);
         qScaleUB_ = qScaleBuf_.Get<SCALE_T>();
@@ -576,12 +585,12 @@ __aicore__ inline void QLIVector<QLIT>::InitBuffers(TPipe *pipe, bool topkOnly)
     incrementalOld_ = (topkOnly && streamingWorkspace_) ? streamingOutput_ : incrementalNew_[trunkLen_].template ReinterpretCast<uint32_t>();
     incrementalMetadata_ = incrementalNew_[trunkLen_ + ((topkOnly && streamingWorkspace_) ? 0 : 4096)].template ReinterpretCast<uint64_t>();
     if (!topkOnly) {
-        uint32_t used=2*CeilDiv(constInfo_.mBaseSize,2)*s2BaseSize_*sizeof(QK_T)+1536+6*CeilDiv(s1BaseSize_,2)*UB_BANK_DEPTH_STRIDE+2*s2BaseSize_*QLIT::kScaleTiles*sizeof(SCALE_T)+2*CeilDiv(s1BaseSize_,2)*s2BaseSize_*sizeof(SCORE_T)+(topkCountAlign256_+trunkLen_)*sizeof(SCORE_T)+(topkCountAlign256_+64)*4+topkCountAlign256_*sizeof(SCORE_T)+topkSharedTmpSize+trunkLen_*2+8192+1024;
+        uint32_t used=2*CeilDiv(constInfo_.mBaseSize,2)*s2BaseSize_*sizeof(QK_T)+1536+6*CeilDiv(s1BaseSize_,2)*UB_BANK_DEPTH_STRIDE+2*s2BaseSize_*ScaleTiles()*sizeof(SCALE_T)+2*CeilDiv(s1BaseSize_,2)*s2BaseSize_*sizeof(SCORE_T)+(topkCountAlign256_+trunkLen_)*sizeof(SCORE_T)+(topkCountAlign256_+64)*4+topkCountAlign256_*sizeof(SCORE_T)+topkSharedTmpSize+trunkLen_*2+8192+1024;
         incrementalPipeline_=used+kIncrementalInputBytes<=223232;
         if(incrementalPipeline_){pipe->InitBuffer(incrementalInputBuf_,kIncrementalInputBytes);incrementalInput_=incrementalInputBuf_.Get<uint16_t>();}
     }
 #endif
-    if (!topkOnly) Duplicate(kScaleUB_, static_cast<SCALE_T>(0), 2 * s2BaseSize_ * QLIT::kScaleTiles);
+    if (!topkOnly) Duplicate(kScaleUB_, static_cast<SCALE_T>(0), 2 * s2BaseSize_ * ScaleTiles());
 }
 
 template <typename QLIT>
@@ -700,7 +709,7 @@ __aicore__ inline void QLIVector<QLIT>::GetKeyScale(const QLICommon::RunInfo &ru
             int32_t blockId = blockTableGm.GetValue(blockTableBatchOffset + startBlockTableIdx);
             SetFlag<HardEvent::S_MTE2>(KSCALE_S_MTE2_EVENT);
             WaitFlag<HardEvent::S_MTE2>(KSCALE_S_MTE2_EVENT);
-            AscendC::DataCopyPad(kScaleUB[QLIT::kScaleTiles * (runInfo.kScaleLoop % 2) * s2BaseSize_], kScaleGm[blockId *
+            AscendC::DataCopyPad(kScaleUB[ScaleTiles() * (runInfo.kScaleLoop % 2) * s2BaseSize_], kScaleGm[blockId *
                                 constInfo_.keyDequantScaleStride0 + startBlockTableOffset], copyInParams, padParams);
             startBlockTableIdx++;
             getLen = getLen - firstPartLen;
@@ -720,7 +729,7 @@ __aicore__ inline void QLIVector<QLIT>::GetKeyScale(const QLICommon::RunInfo &ru
             copyInParams.blockLen = (stop - i * kCacheBlockSize_) * sizeof(SCALE_T);
             SetFlag<HardEvent::S_MTE2>(KSCALE_S_MTE2_EVENT);
             WaitFlag<HardEvent::S_MTE2>(KSCALE_S_MTE2_EVENT);
-            AscendC::DataCopyPad(kScaleUB[QLIT::kScaleTiles * (runInfo.kScaleLoop % 2) * s2BaseSize_ +
+            AscendC::DataCopyPad(kScaleUB[ScaleTiles() * (runInfo.kScaleLoop % 2) * s2BaseSize_ +
                                                resUbBaseOffset + i * kCacheBlockSize_],
                                  kScaleGm[blockId * constInfo_.keyDequantScaleStride0],
                                  copyInParams, padParams);
@@ -732,7 +741,7 @@ __aicore__ inline void QLIVector<QLIT>::GetKeyScale(const QLICommon::RunInfo &ru
         copyInParams.srcStride = 0;
         copyInParams.dstStride = 0;
         copyInParams.rsv = 0;
-        AscendC::DataCopyPad(kScaleUB[QLIT::kScaleTiles * (runInfo.kScaleLoop % 2) * s2BaseSize_],
+        AscendC::DataCopyPad(kScaleUB[ScaleTiles() * (runInfo.kScaleLoop % 2) * s2BaseSize_],
                                             kScaleGm[runInfo.tensorKeyScaleOffset],
                                             copyInParams, padParams);
     }
@@ -748,11 +757,10 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
 {
     auto pingpong = (info.loop % 2);
 #if KVIP_FIXED_SCORE_SHARDS
-    // With no in-kernel window consumer, flush four consecutive masks as
-    // one write. Alternate two banks so a previous bank's MTE3 write drains
-    // before the first tile that can reuse it.
+    // Flush consecutive masks together. A window may read only through the
+    // last flushed group. Every shard boundary flushes a partial group too.
     constexpr uint32_t maskTiles = 4;
-    const bool batchMask = QLIT::balancedScore && !runtimeShape_.rounds;
+    const bool batchMask = QLIT::balancedScore || batchWindowMasks_;
     const uint32_t maskTile = batchMask ? (info.s2Idx - info.s2Start) % maskTiles : 0;
     const uint32_t maskBank = batchMask ? (info.s2Idx - info.s2Start) / maskTiles % 2 : pingpong;
 #else
@@ -761,6 +769,7 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
     constexpr uint32_t maskTile = 0;
     const uint32_t maskBank = pingpong;
 #endif
+    const bool flushMasks = !batchMask || maskTile + 1 == maskTiles || publishShardEnd;
     auto qScalepingpong = (info.qScaleLoop % 2);
     auto kScalepingpong = (info.kScaleLoop % 2);
     auto s1BaseSizePerAIV = CeilDiv(s1BaseSize_, 2);
@@ -805,11 +814,11 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
         WaitFlag<HardEvent::MTE2_V>(VEC1_MTE2_V_EVENT_QSCALE + qScalepingpong);
     }
 
-    if ((info.s2Idx - info.s2Start) % QLIT::kScaleTiles == 0) {
+    if ((info.s2Idx - info.s2Start) % ScaleTiles() == 0) {
         WaitFlag<HardEvent::V_MTE2>(VEC1_V_MTE2_EVENT_KSCALE + kScalepingpong);
-        uint32_t getLen = QLIT::kScaleTiles * s2BaseSize_ > (info.validS2Len - info.s2Idx * s2BaseSize_)
+        uint32_t getLen = ScaleTiles() * s2BaseSize_ > (info.validS2Len - info.s2Idx * s2BaseSize_)
                                            ? info.validS2Len - info.s2Idx * s2BaseSize_
-                                           : QLIT::kScaleTiles * s2BaseSize_;
+                                           : ScaleTiles() * s2BaseSize_;
         //kScaleGm  -->  kScaleUB_
         GetKeyScale(info, kScaleUB_, info.bIdx, curS2Idx, getLen);
         SetFlag<HardEvent::MTE2_V>(VEC1_MTE2_V_EVENT_KSCALE + kScalepingpong);
@@ -828,7 +837,7 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
     auto weightBase = weightUB_[qScalepingpong * (UB_BANK_STRIDE / sizeof(W_T))];
     auto weightFloatBase = weightFloatUB_[qScalepingpong * (UB_BANK_STRIDE / sizeof(float))];
     auto qScaleBase = qScaleUB_[qScalepingpong * (UB_BANK_STRIDE / sizeof(SCALE_T))];
-    auto kScaleBase = kScaleUB_[kScalepingpong * QLIT::kScaleTiles * s2BaseSize_ + ((info.s2Idx - info.s2Start) % QLIT::kScaleTiles) * s2BaseSize_];
+    auto kScaleBase = kScaleUB_[kScalepingpong * ScaleTiles() * s2BaseSize_ + ((info.s2Idx - info.s2Start) % ScaleTiles()) * s2BaseSize_];
     auto qkBase = resMm1UB_[pingpong * (UB_BANK_STRIDE / sizeof(float))];
     auto qkVLstride = (UB_BANK_DEPTH_STRIDE / sizeof(float)) / 2 * constInfo_.mBaseSize;
 
@@ -864,7 +873,7 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
     // Return the bank only after its last consumer, including a partial tail.
     // A sequence shard can end before the whole cold phase. Return its
     // partial bank too, before the next aligned shard reuses that bank.
-    if ((info.s2Idx - info.s2Start + 1) % QLIT::kScaleTiles == 0 ||
+    if ((info.s2Idx - info.s2Start + 1) % ScaleTiles() == 0 ||
         (info.s2Idx + 1) * s2BaseSize_ >= info.validS2Len || info.isLastS2InnerLoop) {
         SetFlag<HardEvent::V_MTE2>(VEC1_V_MTE2_EVENT_KSCALE + kScalepingpong);
     }
@@ -882,7 +891,7 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
 #if SIM_CAPTURE_HITS
 #if !V9_UBMEM
     if (!scoreOnly && curS2Idx >= runtimeShape_.resident &&
-        (!batchMask || maskTile + 1 == maskTiles || publishShardEnd)) {
+        flushMasks) {
 #else
     if (curS2Idx >= runtimeShape_.resident) {
 #endif
@@ -900,7 +909,7 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
 #endif
 
 #if KVIP_FIXED_SCORE_SHARDS
-    if (!fixedHelper_ && runtimeShape_.rounds)
+    if (!fixedHelper_ && runtimeShape_.rounds && flushMasks)
 #endif
 #if !V9_UBMEM
     if (!scoreOnly && curS2Idx >= runtimeShape_.resident && (publishShardEnd || (info.s2Idx + 1) % ROTATION_PUBLISH_TILES == 0 || info.isLastS2InnerLoop ||

@@ -171,9 +171,8 @@ def configuration(argv=None):
                 parser.error('group must be nonnegative')
         else:
             if args.batches and max(args.batches) > 16 and (
-                    args.transport != 'urma' or args.intermediate_fetches not in (None, 0)
-                    or args.index_heads not in (None, 32)):
-                parser.error('BS17..32 requires URMA, zero windows and 32 Index heads')
+                    args.transport != 'urma' or args.index_heads not in (None, 32)):
+                parser.error('BS17..32 requires URMA and 32 Index heads')
             if any(getattr(args, key) is not None for key in real):
                 parser.error('trace options require --input real')
             for key, default in synthetic.items():

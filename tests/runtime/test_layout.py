@@ -761,6 +761,7 @@ struct Cube {
         if (i.isLastS2InnerLoop && !i.retainQuery) ++releases;
     }
 };
+constexpr unsigned BalancedKScaleTiles = 32;
 struct ScoreConfig { static constexpr unsigned kScaleTiles=4; };
 template<class QLIT> struct QuantLightningIndexerKernel {
     struct { unsigned s2Start, bN2End=0, gS1End=0, s2End=0; } splitCoreInfo;
@@ -768,6 +769,8 @@ template<class QLIT> struct QuantLightningIndexerKernel {
     struct { unsigned kHeadNum=1, headDim=64; } constInfo;
     Cube matmulService{};
     bool fixedReady_ = true;
+    bool tuneHotScore_ = false;
+    rotating::RuntimeShape runtimeShape_{};
     struct { void ProcessVec1(QLICommon::RunInfo, unsigned, bool, bool) {} } vectorService;
     static constexpr unsigned S2_BASE_SIZE=128;
     void CalcRunInfo(unsigned, unsigned tile, QLICommon::RunInfo& out, unsigned, unsigned) {
@@ -793,6 +796,14 @@ int main() {
     recent.matmulService.partialSize = 37;
     recent.ScanSequenceHalf(20, 21, 0, loop, scale, true);
     assert(!recent.matmulService.occupied && recent.matmulService.loads == 1 && recent.matmulService.releases == 1);
+    QuantLightningIndexerKernel<ScoreConfig> tunedHot;
+    tunedHot.tuneHotScore_ = true;
+    tunedHot.matmulService.history = 64;
+    loop = scale = 0;
+    tunedHot.ScanSequenceHalf(3, 36, 0, loop, scale, false);
+    assert(loop == 33 && scale == 2 && !tunedHot.matmulService.occupied);
+    tunedHot.ScanSequenceHalf(45, 48, 0, loop, scale, true);
+    assert(scale == 3 && tunedHot.matmulService.loads == 1 && tunedHot.matmulService.releases == 1);
     for (unsigned batch : {1u,4u,8u,14u,15u,16u,23u,26u,32u}) {
         rotating::RuntimeShape shape{};
         shape.batch=batch; shape.history=131072; shape.resident=16384;
@@ -819,6 +830,25 @@ int main() {
                 start += previous;
             }
             for (auto work : load) assert(work <= (total + 31) / 32 + 16);
+        }
+    }
+    for (unsigned batch : {17u,18u,24u,32u}) {
+        for (unsigned windows : {0u,1u,2u,4u,7u}) {
+            rotating::RuntimeShape shape{};
+            shape.batch=batch; shape.history=131072; shape.resident=16384;
+            shape.indexHeads=32; shape.aicCount=32; shape.splitQ=1; shape.tokenBytes=656;
+            shape.rounds=windows;
+            assert(!rotating::PrepareShape(&shape) && rotating::UseSingleShardStages(shape));
+            assert(!shape.splitQ && shape.liCores == batch && shape.finalWorkers == 4);
+            unsigned begin = shape.resident / 128;
+            for (unsigned epoch = 1; epoch <= rotating::SequenceSegments(shape); ++epoch) {
+                const unsigned end = rotating::SingleShardColdEnd(shape, epoch);
+                assert(end > begin && end <= shape.history / 128);
+                if (epoch < windows)
+                    assert(end == shape.resident/128 + 896 * epoch / (windows - 1));
+                begin = end;
+            }
+            assert(begin == shape.history/128);
         }
     }
     const unsigned expectedRounds[] = {0, 0, 0, 1, 3};

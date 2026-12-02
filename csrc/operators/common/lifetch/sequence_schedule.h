@@ -37,6 +37,14 @@ LIFETCH_SCHEDULE_DEVICE inline uint32_t SequenceWindowEnd(uint32_t history,uint3
     return end<history?end:history;
 }
 
+// A single scorer keeps the same Hot-first triggers as the monolithic LI.
+LIFETCH_SCHEDULE_DEVICE inline uint32_t SingleShardColdEnd(const RuntimeShape& s, uint32_t epoch) {
+    const uint32_t history = s.history / 128;
+    const uint32_t resident = s.resident / 128;
+    if (s.rounds <= 1 || epoch >= s.rounds - 1) return history;
+    return resident + (history - resident) * epoch / (s.rounds - 1);
+}
+
 // Cut the concatenated, length-sorted rows at cumulative targets. Align
 // inside a row so a cut never introduces padding or splits a scoring tile.
 LIFETCH_SCHEDULE_DEVICE inline uint32_t ScoreBoundary(uint32_t total, uint32_t cores, uint32_t cut,
