@@ -907,12 +907,16 @@ void run_target_sweep_counterexample() {
               << " sweep_cost=" << sweep.predicted
               << " reduced_target=" << band.target
               << " streaming_target=" << streaming_band.target
+              << " summary_target=" << summary_band.target
               << " reduced_feasible_candidates=" << streaming_band.candidate_count
+              << " summary_feasible_candidates=" << summary_band.candidate_count
               << " full_feasible_candidates=" << sweep.candidate_count
+              << " summary_parity_targets=" << summary_parity_targets
               << " delta=" << (coarse.predicted - sweep.predicted)
               << " current_label=" << current.label
               << " current_cost=" << current.predicted
               << " reduced_label=" << reduced_choice.label
+              << " summary_label=" << summary_choice.label
               << " sweep_changes_selection=" << (changes_selection ? 1 : 0)
               << " tasks=" << sweep.plan.n
               << " max_tiles=" << sweep.features.max_tiles
