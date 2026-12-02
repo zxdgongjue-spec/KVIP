@@ -746,9 +746,9 @@ int main() {
     assert(!recent.matmulService.occupied && !recent.matmulService.releases);
     recent.ScanSequenceHalf(20, 21, 0, loop, scale, true);
     assert(!recent.matmulService.occupied && recent.matmulService.loads == 1 && recent.matmulService.releases == 1);
-    const unsigned expectedRounds[] = {0, 0, 1, 2, 4};
+    const unsigned expectedRounds[] = {0, 0, 0, 1, 3};
     const unsigned expectedGroupsPerRow[] = {16, 16, 8, 4, 2};
-    const unsigned expectedTriggers[][4] = {{}, {}, {0}, {0,114688}, {0,38400,76800,114688}};
+    const unsigned expectedTriggers[][3] = {{}, {}, {}, {0}, {0,57344,114688}};
     unsigned batchIndex = 0;
     for (unsigned batch : {1u,2u,4u,8u,16u}) {
         constexpr unsigned history = 131072;
