@@ -178,4 +178,14 @@ require("PREFETCH_FLAG_VALIDATE_GLOBAL_STATUS | PREFETCH_FLAG_VALIDATE_UPSTREAM_
         "A5 Candidate runtime fixture does not set both validation flags")
 print("PASS A5 Candidate runtime Python syntax and ABI v2 fixture")
 
+runtime_path = root / "tests/operators/lifetch/experiments/nextgen_prefetch_p0_device_runtime_test.py"
+runtime_source = runtime_path.read_text(encoding="utf-8")
+compile(runtime_source, str(runtime_path), "exec")
+require('"finalize_candidates": bind(' in runtime_source,
+        "A5 runtime test does not bind Finalize+Candidate wrapper")
+require('name in ("stale_score_epoch", "stale_local_epoch")' in runtime_source,
+        "A5 runtime test does not execute Finalize for stale Score/Local cases")
+require("PREFETCH_FINALIZE_UPSTREAM_GATE_DEVICE_CASE_PASS" in runtime_source,
+        "A5 runtime test has no Finalize upstream-gate terminal marker")
+
 print("NEXTGEN_PREFETCH_REUSE_P1_SOURCE_CONTRACT_PASS")

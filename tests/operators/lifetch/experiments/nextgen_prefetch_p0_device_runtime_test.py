@@ -167,6 +167,11 @@ def bind_library(lib):
                              [p, p, u32, p], u32),
         "candidate_only": bind("kvip_nextgen_prefetch_candidates_only",
                                [p, p, p], u32),
+        "prepare_shape": bind("kvip_nextgen_prepare_shape",
+                              [ct.POINTER(RuntimeShape)], u32),
+        "finalize_candidates": bind(
+            "kvip_nextgen_finalize_and_build_prefetch_candidates",
+            [p, p, p, ct.POINTER(RuntimeShape), u32], u32),
     }
 
 
@@ -265,6 +270,19 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     assert int(api["args_bytes"]()) == 192
     assert int(api["header_bytes"]()) == 128
 
+    shape = RuntimeShape()
+    shape.batch = BATCH
+    shape.history = history
+    shape.resident = RESIDENT
+    shape.indexHeads = 32
+    shape.aicCount = 32
+    shape.splitQ = 1
+    shape.rounds = 1
+    shape.tokenBytes = 656
+    shape_rc = api["prepare_shape"](ct.byref(shape))
+    assert shape_rc == 0, ("NextGen shape preparation", history, shape_rc)
+    assert shape.liCores == 32 and shape.finalCores == 64
+
     # Allocate all device-visible objects with the ABI-required alignment.
     host_header = aligned_buffer(torch, 128, 128, pin=True)
     rc = api["layout"](BATCH, history, TOPK,
@@ -322,10 +340,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     ctx.rows = dev_context_metadata.data_ptr()
     ctx.mapping = dev_context_metadata.data_ptr()
     ctx.lruSlots = dev_context_metadata.data_ptr()
-    ctx.shape.batch = BATCH
-    ctx.shape.history = history
-    ctx.shape.resident = RESIDENT
-    ctx.shape.tokenBytes = 656
+    ct.memmove(ct.addressof(ctx.shape), ct.byref(shape), ct.sizeof(shape))
     ct.memmove(host_context.data_ptr(), ct.byref(ctx), ct.sizeof(ctx))
 
     stream_args = StreamingArgs()
@@ -532,6 +547,9 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
             request, query, finalize_epoch = query_mutation
             errors_np[request * QUERIES + query, FINALIZE_EPOCH_WORD] = finalize_epoch
 
+        finalize_canary = np.int32(0x5A5A5A5A)
+        if name in ("stale_score_epoch", "stale_local_epoch"):
+            locations_np[:] = finalize_canary
         host_topk.view(torch.int32).numpy()[:] = topk_np
         host_locations.view(torch.int32).numpy()[:] = locations_np
         host_status.view(torch.int32).numpy().view(np.uint32).reshape(STAGE_LANES, 16)[:] = stage_np
@@ -626,13 +644,38 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
             ct.c_void_p(stream.npu_stream),
         )
         assert stage_rc == 0, (name, "stage args", stage_rc)
-        launch_rc = api["candidate_only"](
-            ct.c_void_p(dev_args.data_ptr()),
-            ct.c_void_p(dev_bindings.data_ptr()),
-            ct.c_void_p(stream.npu_stream),
-        )
-        assert launch_rc == 0, (name, "candidate launch", launch_rc)
+        if name in ("stale_score_epoch", "stale_local_epoch"):
+            launch_rc = api["finalize_candidates"](
+                ct.c_void_p(dev_bindings.data_ptr()),
+                ct.c_void_p(dev_args.data_ptr()),
+                ct.c_void_p(stream.npu_stream),
+                ct.byref(shape),
+                1,
+            )
+            assert launch_rc == 0, (name, "Finalize + Candidate launch", launch_rc)
+        else:
+            launch_rc = api["candidate_only"](
+                ct.c_void_p(dev_args.data_ptr()),
+                ct.c_void_p(dev_bindings.data_ptr()),
+                ct.c_void_p(stream.npu_stream),
+            )
+            assert launch_rc == 0, (name, "candidate launch", launch_rc)
         stream.synchronize()
+
+        if name in ("stale_score_epoch", "stale_local_epoch"):
+            observed_locations = dev_locations.cpu().numpy()
+            assert np.all(observed_locations == finalize_canary), (
+                name, "Finalize must not modify Locations after failed upstream gate"
+            )
+            observed_errors = dev_query_errors.cpu().numpy().view(np.uint32)
+            assert np.all(observed_errors[:, 0] == ERR_UPSTREAM_STAGE_INCOMPLETE), (
+                name, "Finalize upstream error", observed_errors[:, 0].tolist()
+            )
+            assert np.all(observed_errors[:, FINALIZE_EPOCH_WORD] == 0), (
+                name, "Finalize must not publish success epoch on failed upstream gate"
+            )
+            print("PREFETCH_FINALIZE_UPSTREAM_GATE_DEVICE_CASE_PASS",
+                  history, name, flush=True)
 
         workspace_image = dev_workspace.cpu().numpy().tobytes()
         observed = verify_workspace(
@@ -703,9 +746,10 @@ def main():
         "history_workspace_bytes": sizes,
         "cases": results,
         "scope": (
-            "A5 Candidate AIV runtime only with synthetic epoch-valid Global TopK "
-            "status and Finalize query-error records; no Score/Local/Global, "
-            "FinalizeExternalTopK, WQE submission, Resolver, CQ, or performance claim"
+            "A5 Candidate AIV runtime with synthetic Score/Local/Global StageStatus; "
+            "stale Score/Local cases additionally execute the real Finalize+Candidate "
+            "host wrapper and verify Locations canaries; no real Score/Local/Global "
+            "producer kernels, WQE submission, Resolver, CQ, or performance claim"
         ),
         "library_sha256": hashlib.sha256(args.library.read_bytes()).hexdigest(),
     }

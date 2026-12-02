@@ -88,3 +88,15 @@ Host callers must pass the exact Score/Local completion buffers used by the curr
 The Host workspace-layout test now pins the ABI v2 size and appended offsets; the Python device fixture pins the same 192-byte descriptor size. Candidate's descriptor gate requires both validation flags, not merely the legacy Global-only bit.
 
 The Host contract suite now compiles the A5 Candidate runtime test source in-memory and pins its 192-byte ABI v2 descriptor and both stage-validation flags. This catches Python fixture drift without pretending to execute the A5-only runtime test.
+
+
+## P0-2 A5 runtime fault-injection extension
+
+The A5 runtime harness now prepares a valid NextGen RuntimeShape and, for stale-Score and stale-Local cases, invokes the actual `kvip_nextgen_finalize_and_build_prefetch_candidates` host wrapper rather than the Candidate-only entry. It uses synthetic StageStatus records (one producer lane has a stale published epoch), pre-fills `Context.locations` with a canary, and checks:
+
+- Finalize writes `kFinalizeUpstreamStageIncomplete` into every affected QueryError row.
+- Finalize does not publish the Finalize success epoch.
+- Locations canaries remain unchanged, proving the classifier was skipped.
+- Candidate request states fail with the upstream-stage error rather than emitting IDs.
+
+This is a real A5 Finalize → Candidate execution with synthetic upstream status, not a real Score → Local → Global producer chain. The true Eager integration gate remains outstanding.

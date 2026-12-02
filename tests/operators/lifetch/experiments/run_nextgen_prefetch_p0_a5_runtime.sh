@@ -152,7 +152,493 @@ JOBS="$JOBS" OUT="$BUILD_OUT" \
 LIB="$BUILD_OUT/build/libv9_bridge.so"
 test -s "$LIB"
 nm -D --defined-only "$LIB" > "$OUT/exported-symbols.txt"
-grep -Eq '[[:space:]]kvip_nextgen_prefetch_candidates_only$' \
+grep -Eq '[[:space:]]kvip_nextgen_prefetch_candidates_only
+
+if [[ "$PREFETCH_P0_BUILD_ONLY" == 1 ]]; then
+    echo "===== 2. BUILD-ONLY EVIDENCE ====="
+    BUILD_EVIDENCE_FILES=(
+        "$SCRIPT_DIR/run_nextgen_prefetch_p0_a5_runtime.sh"
+        "$SCRIPT_DIR/run_nextgen_prefetch_p0_device_build.sh"
+        "$SCRIPT_DIR/run_nextgen_prefetch_p0_host_tests.sh"
+        "$SCRIPT_DIR/nextgen_cache_visibility_contract_test.py"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/api.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/nextgen_prefetch_abi.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/context.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/pipeline_types.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/streaming.cpp"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_finalize.cpp"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/CMakeLists.txt"
+        "$ROOT/python/kvip/operators/lifetch/workspace.py"
+        "$LIB"
+        "$OUT/test_commit.txt"
+        "$OUT/test_branch.txt"
+        "$OUT/physical_npu.txt"
+        "$OUT/build_jobs.txt"
+        "$OUT/build.runner.log"
+        "$OUT/exported-symbols.txt"
+        "$OUT/cann_env_setup.txt"
+        "$OUT/cann_env_source.log"
+        "$OUT/cann_root.txt"
+        "$OUT/kvaf_include.txt"
+        "$OUT/soc_version.txt"
+        "$OUT/soc_version_input.txt"
+        "$OUT/cmake_version.txt"
+        "$OUT/compiler_version.txt"
+        "$OUT/python_version.txt"
+        "$OUT/external-dependency-sha256.txt"
+        "$OUT/build/host-tests.runner.log"
+        "$OUT/build/host-tests/evidence-sha256.txt"
+        "$OUT/build/cmake-configure.log"
+        "$OUT/build/cmake-build.log"
+        "$OUT/build/artifacts.txt"
+        "$OUT/build/artifacts-sha256.txt"
+    )
+    sha256sum "${BUILD_EVIDENCE_FILES[@]}" > "$OUT/evidence-sha256.txt"
+    sha256sum -c "$OUT/evidence-sha256.txt"
+    echo "NEXTGEN_PREFETCH_P0_A5_BUILD_ONLY_PASS"
+    echo "OUTPUT_DIR=$OUT"
+    exit 0
+fi
+
+echo "===== 2. PYTHON SYNTAX CHECK ====="
+PYTHONPYCACHEPREFIX="$OUT/pycache" "$PYTHON" -m py_compile \
+    "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py"
+
+: > "$OUT/npu-smi.before.txt"
+: > "$OUT/npu-smi.after.txt"
+if command -v npu-smi >/dev/null 2>&1; then
+    npu-smi info > "$OUT/npu-smi.before.txt" 2>&1 || true
+fi
+
+echo "===== 3. A5 CANDIDATE KERNEL RUNTIME TEST ====="
+set +e
+"$PYTHON" -u \
+    "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py" \
+    --library "$LIB" \
+    --output "$OUT/runtime.json" \
+    2>&1 | tee "$OUT/runtime.log"
+RUNTIME_PIPE_STATUS=("${PIPESTATUS[@]}")
+set -e
+RUNTIME_RC="${RUNTIME_PIPE_STATUS[0]:-1}"
+if [[ "$RUNTIME_RC" == 0 && "${RUNTIME_PIPE_STATUS[1]:-0}" != 0 ]]; then
+    RUNTIME_RC="${RUNTIME_PIPE_STATUS[1]}"
+fi
+
+# Always capture the post-run device state, including on a failed assertion.
+if command -v npu-smi >/dev/null 2>&1; then
+    npu-smi info > "$OUT/npu-smi.after.txt" 2>&1 || true
+fi
+
+CHECK_RC=0
+if [[ "$RUNTIME_RC" == 0 ]]; then
+    test "$(grep -c "PREFETCH_DEVICE_INPUT_PREFLIGHT_PASS" "$OUT/runtime.log" || true)" -eq 2 || CHECK_RC=1
+    for history in 32768 524288; do
+        for scenario in \
+            cross_query_dedup \
+            cross_request_isolation \
+            resolved_and_padding \
+            all_resolved \
+            budget_zero \
+            q0_budget_priority \
+            capacity_2048 \
+            invalid_after_budget \
+            stale_global_epoch \
+            stale_finalize_epoch; do
+            grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS $history $scenario" \
+                "$OUT/runtime.log" || CHECK_RC=1
+        done
+    done
+    grep -Fq "NEXTGEN_PREFETCH_P0_CANDIDATE_A5_RUNTIME_PASS" \
+        "$OUT/runtime.log" || CHECK_RC=1
+    if grep -Fq "PREFETCH_CANDIDATE_KERNEL_DEBUG" "$OUT/runtime.log"; then
+        echo "Unexpected temporary Candidate diagnostic output remains" >&2
+        CHECK_RC=1
+    fi
+fi
+
+EVIDENCE_FILES=(
+    "$SCRIPT_DIR/run_nextgen_prefetch_p0_a5_runtime.sh"
+    "$SCRIPT_DIR/run_nextgen_prefetch_p0_device_build.sh"
+    "$SCRIPT_DIR/run_nextgen_prefetch_p0_host_tests.sh"
+    "$SCRIPT_DIR/nextgen_cache_visibility_contract_test.py"
+    "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/api.h"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/nextgen_prefetch_abi.h"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/context.h"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/streaming.cpp"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp"
+    "$ROOT/python/kvip/operators/lifetch/workspace.py"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp"
+    "$OUT/test_commit.txt"
+    "$OUT/test_branch.txt"
+    "$OUT/physical_npu.txt"
+    "$OUT/build_jobs.txt"
+    "$LIB"
+    "$OUT/build.runner.log"
+    "$OUT/runtime.log"
+    "$OUT/exported-symbols.txt"
+    "$OUT/cann_env_setup.txt"
+    "$OUT/cann_env_source.log"
+    "$OUT/cann_root.txt"
+    "$OUT/kvaf_include.txt"
+    "$OUT/soc_version.txt"
+    "$OUT/soc_version_input.txt"
+    "$OUT/cmake_version.txt"
+    "$OUT/compiler_version.txt"
+    "$OUT/python_version.txt"
+    "$OUT/external-dependency-sha256.txt"
+    "$OUT/npu-smi.before.txt"
+    "$OUT/npu-smi.after.txt"
+)
+if [[ -f "$OUT/runtime.json" ]]; then
+    EVIDENCE_FILES+=("$OUT/runtime.json")
+fi
+sha256sum "${EVIDENCE_FILES[@]}" > "$OUT/evidence-sha256.txt"
+sha256sum -c "$OUT/evidence-sha256.txt"
+
+if [[ "$RUNTIME_RC" != 0 ]]; then
+    echo "NEXTGEN_PREFETCH_P0_A5_RUNTIME_FAILED rc=$RUNTIME_RC"
+    echo "OUTPUT_DIR=$OUT"
+    exit "$RUNTIME_RC"
+fi
+if [[ "$CHECK_RC" != 0 ]]; then
+    echo "NEXTGEN_PREFETCH_P0_A5_RUNTIME_CHECKS_FAILED"
+    echo "OUTPUT_DIR=$OUT"
+    exit "$CHECK_RC"
+fi
+
+echo "NEXTGEN_PREFETCH_P0_A5_RUNTIME_AUDIT_PASS"
+echo "OUTPUT_DIR=$OUT"
+ \
+    "$OUT/exported-symbols.txt"
+grep -Eq '[[:space:]]kvip_nextgen_prepare_shape
+
+if [[ "$PREFETCH_P0_BUILD_ONLY" == 1 ]]; then
+    echo "===== 2. BUILD-ONLY EVIDENCE ====="
+    BUILD_EVIDENCE_FILES=(
+        "$SCRIPT_DIR/run_nextgen_prefetch_p0_a5_runtime.sh"
+        "$SCRIPT_DIR/run_nextgen_prefetch_p0_device_build.sh"
+        "$SCRIPT_DIR/run_nextgen_prefetch_p0_host_tests.sh"
+        "$SCRIPT_DIR/nextgen_cache_visibility_contract_test.py"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/api.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/nextgen_prefetch_abi.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/context.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/pipeline_types.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/streaming.cpp"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_finalize.cpp"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/CMakeLists.txt"
+        "$ROOT/python/kvip/operators/lifetch/workspace.py"
+        "$LIB"
+        "$OUT/test_commit.txt"
+        "$OUT/test_branch.txt"
+        "$OUT/physical_npu.txt"
+        "$OUT/build_jobs.txt"
+        "$OUT/build.runner.log"
+        "$OUT/exported-symbols.txt"
+        "$OUT/cann_env_setup.txt"
+        "$OUT/cann_env_source.log"
+        "$OUT/cann_root.txt"
+        "$OUT/kvaf_include.txt"
+        "$OUT/soc_version.txt"
+        "$OUT/soc_version_input.txt"
+        "$OUT/cmake_version.txt"
+        "$OUT/compiler_version.txt"
+        "$OUT/python_version.txt"
+        "$OUT/external-dependency-sha256.txt"
+        "$OUT/build/host-tests.runner.log"
+        "$OUT/build/host-tests/evidence-sha256.txt"
+        "$OUT/build/cmake-configure.log"
+        "$OUT/build/cmake-build.log"
+        "$OUT/build/artifacts.txt"
+        "$OUT/build/artifacts-sha256.txt"
+    )
+    sha256sum "${BUILD_EVIDENCE_FILES[@]}" > "$OUT/evidence-sha256.txt"
+    sha256sum -c "$OUT/evidence-sha256.txt"
+    echo "NEXTGEN_PREFETCH_P0_A5_BUILD_ONLY_PASS"
+    echo "OUTPUT_DIR=$OUT"
+    exit 0
+fi
+
+echo "===== 2. PYTHON SYNTAX CHECK ====="
+PYTHONPYCACHEPREFIX="$OUT/pycache" "$PYTHON" -m py_compile \
+    "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py"
+
+: > "$OUT/npu-smi.before.txt"
+: > "$OUT/npu-smi.after.txt"
+if command -v npu-smi >/dev/null 2>&1; then
+    npu-smi info > "$OUT/npu-smi.before.txt" 2>&1 || true
+fi
+
+echo "===== 3. A5 CANDIDATE KERNEL RUNTIME TEST ====="
+set +e
+"$PYTHON" -u \
+    "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py" \
+    --library "$LIB" \
+    --output "$OUT/runtime.json" \
+    2>&1 | tee "$OUT/runtime.log"
+RUNTIME_PIPE_STATUS=("${PIPESTATUS[@]}")
+set -e
+RUNTIME_RC="${RUNTIME_PIPE_STATUS[0]:-1}"
+if [[ "$RUNTIME_RC" == 0 && "${RUNTIME_PIPE_STATUS[1]:-0}" != 0 ]]; then
+    RUNTIME_RC="${RUNTIME_PIPE_STATUS[1]}"
+fi
+
+# Always capture the post-run device state, including on a failed assertion.
+if command -v npu-smi >/dev/null 2>&1; then
+    npu-smi info > "$OUT/npu-smi.after.txt" 2>&1 || true
+fi
+
+CHECK_RC=0
+if [[ "$RUNTIME_RC" == 0 ]]; then
+    test "$(grep -c "PREFETCH_DEVICE_INPUT_PREFLIGHT_PASS" "$OUT/runtime.log" || true)" -eq 2 || CHECK_RC=1
+    for history in 32768 524288; do
+        for scenario in \
+            cross_query_dedup \
+            cross_request_isolation \
+            resolved_and_padding \
+            all_resolved \
+            budget_zero \
+            q0_budget_priority \
+            capacity_2048 \
+            invalid_after_budget \
+            stale_global_epoch \
+            stale_finalize_epoch; do
+            grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS $history $scenario" \
+                "$OUT/runtime.log" || CHECK_RC=1
+        done
+    done
+    grep -Fq "NEXTGEN_PREFETCH_P0_CANDIDATE_A5_RUNTIME_PASS" \
+        "$OUT/runtime.log" || CHECK_RC=1
+    if grep -Fq "PREFETCH_CANDIDATE_KERNEL_DEBUG" "$OUT/runtime.log"; then
+        echo "Unexpected temporary Candidate diagnostic output remains" >&2
+        CHECK_RC=1
+    fi
+fi
+
+EVIDENCE_FILES=(
+    "$SCRIPT_DIR/run_nextgen_prefetch_p0_a5_runtime.sh"
+    "$SCRIPT_DIR/run_nextgen_prefetch_p0_device_build.sh"
+    "$SCRIPT_DIR/run_nextgen_prefetch_p0_host_tests.sh"
+    "$SCRIPT_DIR/nextgen_cache_visibility_contract_test.py"
+    "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/api.h"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/nextgen_prefetch_abi.h"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/context.h"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/streaming.cpp"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp"
+    "$ROOT/python/kvip/operators/lifetch/workspace.py"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp"
+    "$OUT/test_commit.txt"
+    "$OUT/test_branch.txt"
+    "$OUT/physical_npu.txt"
+    "$OUT/build_jobs.txt"
+    "$LIB"
+    "$OUT/build.runner.log"
+    "$OUT/runtime.log"
+    "$OUT/exported-symbols.txt"
+    "$OUT/cann_env_setup.txt"
+    "$OUT/cann_env_source.log"
+    "$OUT/cann_root.txt"
+    "$OUT/kvaf_include.txt"
+    "$OUT/soc_version.txt"
+    "$OUT/soc_version_input.txt"
+    "$OUT/cmake_version.txt"
+    "$OUT/compiler_version.txt"
+    "$OUT/python_version.txt"
+    "$OUT/external-dependency-sha256.txt"
+    "$OUT/npu-smi.before.txt"
+    "$OUT/npu-smi.after.txt"
+)
+if [[ -f "$OUT/runtime.json" ]]; then
+    EVIDENCE_FILES+=("$OUT/runtime.json")
+fi
+sha256sum "${EVIDENCE_FILES[@]}" > "$OUT/evidence-sha256.txt"
+sha256sum -c "$OUT/evidence-sha256.txt"
+
+if [[ "$RUNTIME_RC" != 0 ]]; then
+    echo "NEXTGEN_PREFETCH_P0_A5_RUNTIME_FAILED rc=$RUNTIME_RC"
+    echo "OUTPUT_DIR=$OUT"
+    exit "$RUNTIME_RC"
+fi
+if [[ "$CHECK_RC" != 0 ]]; then
+    echo "NEXTGEN_PREFETCH_P0_A5_RUNTIME_CHECKS_FAILED"
+    echo "OUTPUT_DIR=$OUT"
+    exit "$CHECK_RC"
+fi
+
+echo "NEXTGEN_PREFETCH_P0_A5_RUNTIME_AUDIT_PASS"
+echo "OUTPUT_DIR=$OUT"
+ "$OUT/exported-symbols.txt"
+grep -Eq '[[:space:]]kvip_nextgen_finalize_and_build_prefetch_candidates
+
+if [[ "$PREFETCH_P0_BUILD_ONLY" == 1 ]]; then
+    echo "===== 2. BUILD-ONLY EVIDENCE ====="
+    BUILD_EVIDENCE_FILES=(
+        "$SCRIPT_DIR/run_nextgen_prefetch_p0_a5_runtime.sh"
+        "$SCRIPT_DIR/run_nextgen_prefetch_p0_device_build.sh"
+        "$SCRIPT_DIR/run_nextgen_prefetch_p0_host_tests.sh"
+        "$SCRIPT_DIR/nextgen_cache_visibility_contract_test.py"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/api.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/nextgen_prefetch_abi.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/context.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/pipeline_types.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/streaming.cpp"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_finalize.cpp"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/CMakeLists.txt"
+        "$ROOT/python/kvip/operators/lifetch/workspace.py"
+        "$LIB"
+        "$OUT/test_commit.txt"
+        "$OUT/test_branch.txt"
+        "$OUT/physical_npu.txt"
+        "$OUT/build_jobs.txt"
+        "$OUT/build.runner.log"
+        "$OUT/exported-symbols.txt"
+        "$OUT/cann_env_setup.txt"
+        "$OUT/cann_env_source.log"
+        "$OUT/cann_root.txt"
+        "$OUT/kvaf_include.txt"
+        "$OUT/soc_version.txt"
+        "$OUT/soc_version_input.txt"
+        "$OUT/cmake_version.txt"
+        "$OUT/compiler_version.txt"
+        "$OUT/python_version.txt"
+        "$OUT/external-dependency-sha256.txt"
+        "$OUT/build/host-tests.runner.log"
+        "$OUT/build/host-tests/evidence-sha256.txt"
+        "$OUT/build/cmake-configure.log"
+        "$OUT/build/cmake-build.log"
+        "$OUT/build/artifacts.txt"
+        "$OUT/build/artifacts-sha256.txt"
+    )
+    sha256sum "${BUILD_EVIDENCE_FILES[@]}" > "$OUT/evidence-sha256.txt"
+    sha256sum -c "$OUT/evidence-sha256.txt"
+    echo "NEXTGEN_PREFETCH_P0_A5_BUILD_ONLY_PASS"
+    echo "OUTPUT_DIR=$OUT"
+    exit 0
+fi
+
+echo "===== 2. PYTHON SYNTAX CHECK ====="
+PYTHONPYCACHEPREFIX="$OUT/pycache" "$PYTHON" -m py_compile \
+    "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py"
+
+: > "$OUT/npu-smi.before.txt"
+: > "$OUT/npu-smi.after.txt"
+if command -v npu-smi >/dev/null 2>&1; then
+    npu-smi info > "$OUT/npu-smi.before.txt" 2>&1 || true
+fi
+
+echo "===== 3. A5 CANDIDATE KERNEL RUNTIME TEST ====="
+set +e
+"$PYTHON" -u \
+    "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py" \
+    --library "$LIB" \
+    --output "$OUT/runtime.json" \
+    2>&1 | tee "$OUT/runtime.log"
+RUNTIME_PIPE_STATUS=("${PIPESTATUS[@]}")
+set -e
+RUNTIME_RC="${RUNTIME_PIPE_STATUS[0]:-1}"
+if [[ "$RUNTIME_RC" == 0 && "${RUNTIME_PIPE_STATUS[1]:-0}" != 0 ]]; then
+    RUNTIME_RC="${RUNTIME_PIPE_STATUS[1]}"
+fi
+
+# Always capture the post-run device state, including on a failed assertion.
+if command -v npu-smi >/dev/null 2>&1; then
+    npu-smi info > "$OUT/npu-smi.after.txt" 2>&1 || true
+fi
+
+CHECK_RC=0
+if [[ "$RUNTIME_RC" == 0 ]]; then
+    test "$(grep -c "PREFETCH_DEVICE_INPUT_PREFLIGHT_PASS" "$OUT/runtime.log" || true)" -eq 2 || CHECK_RC=1
+    for history in 32768 524288; do
+        for scenario in \
+            cross_query_dedup \
+            cross_request_isolation \
+            resolved_and_padding \
+            all_resolved \
+            budget_zero \
+            q0_budget_priority \
+            capacity_2048 \
+            invalid_after_budget \
+            stale_global_epoch \
+            stale_finalize_epoch; do
+            grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS $history $scenario" \
+                "$OUT/runtime.log" || CHECK_RC=1
+        done
+    done
+    grep -Fq "NEXTGEN_PREFETCH_P0_CANDIDATE_A5_RUNTIME_PASS" \
+        "$OUT/runtime.log" || CHECK_RC=1
+    if grep -Fq "PREFETCH_CANDIDATE_KERNEL_DEBUG" "$OUT/runtime.log"; then
+        echo "Unexpected temporary Candidate diagnostic output remains" >&2
+        CHECK_RC=1
+    fi
+fi
+
+EVIDENCE_FILES=(
+    "$SCRIPT_DIR/run_nextgen_prefetch_p0_a5_runtime.sh"
+    "$SCRIPT_DIR/run_nextgen_prefetch_p0_device_build.sh"
+    "$SCRIPT_DIR/run_nextgen_prefetch_p0_host_tests.sh"
+    "$SCRIPT_DIR/nextgen_cache_visibility_contract_test.py"
+    "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/api.h"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/nextgen_prefetch_abi.h"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/context.h"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/streaming.cpp"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp"
+    "$ROOT/python/kvip/operators/lifetch/workspace.py"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp"
+    "$OUT/test_commit.txt"
+    "$OUT/test_branch.txt"
+    "$OUT/physical_npu.txt"
+    "$OUT/build_jobs.txt"
+    "$LIB"
+    "$OUT/build.runner.log"
+    "$OUT/runtime.log"
+    "$OUT/exported-symbols.txt"
+    "$OUT/cann_env_setup.txt"
+    "$OUT/cann_env_source.log"
+    "$OUT/cann_root.txt"
+    "$OUT/kvaf_include.txt"
+    "$OUT/soc_version.txt"
+    "$OUT/soc_version_input.txt"
+    "$OUT/cmake_version.txt"
+    "$OUT/compiler_version.txt"
+    "$OUT/python_version.txt"
+    "$OUT/external-dependency-sha256.txt"
+    "$OUT/npu-smi.before.txt"
+    "$OUT/npu-smi.after.txt"
+)
+if [[ -f "$OUT/runtime.json" ]]; then
+    EVIDENCE_FILES+=("$OUT/runtime.json")
+fi
+sha256sum "${EVIDENCE_FILES[@]}" > "$OUT/evidence-sha256.txt"
+sha256sum -c "$OUT/evidence-sha256.txt"
+
+if [[ "$RUNTIME_RC" != 0 ]]; then
+    echo "NEXTGEN_PREFETCH_P0_A5_RUNTIME_FAILED rc=$RUNTIME_RC"
+    echo "OUTPUT_DIR=$OUT"
+    exit "$RUNTIME_RC"
+fi
+if [[ "$CHECK_RC" != 0 ]]; then
+    echo "NEXTGEN_PREFETCH_P0_A5_RUNTIME_CHECKS_FAILED"
+    echo "OUTPUT_DIR=$OUT"
+    exit "$CHECK_RC"
+fi
+
+echo "NEXTGEN_PREFETCH_P0_A5_RUNTIME_AUDIT_PASS"
+echo "OUTPUT_DIR=$OUT"
+ \
     "$OUT/exported-symbols.txt"
 
 if [[ "$PREFETCH_P0_BUILD_ONLY" == 1 ]]; then

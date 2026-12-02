@@ -52,8 +52,9 @@ extern "C" int32_t kvip_nextgen_prefetch_workspace_layout(
         reinterpret_cast<nextgen::PrefetchWorkspaceHeader*>(host_header));
 }
 
-// Prepare all 64 Global TopK status lanes for a fresh invocation epoch.
-// The caller stages this host image to the device before launching Score/TopK.
+// Prepare one 64-lane StageStatus array for a fresh invocation epoch.
+// Call independently for Score, Local and Global; all three arrays must use
+// the same invocation epoch before the Prefetch Finalize gate is launched.
 extern "C" int32_t kvip_nextgen_init_stage_status(
     void* host_status, uint32_t status_capacity, uint32_t expected_epoch) {
     if (!host_status || status_capacity < nextgen::kStageStatusBytes ||
@@ -120,6 +121,8 @@ extern "C" uint32_t kvip_nextgen_stage_prefetch_workspace_header(
         ACL_MEMCPY_HOST_TO_DEVICE, reinterpret_cast<aclrtStream>(stream)));
 }
 
+// Generic StageStatus H2D staging helper retained under its historical symbol.
+// It may stage Score, Local or Global status arrays; the caller owns the buffers.
 extern "C" uint32_t kvip_nextgen_stage_global_stage_status(
     const void* host_status, void* device_status,
     uint32_t device_capacity, void* stream) {
@@ -196,7 +199,8 @@ extern "C" uint32_t kvip_nextgen_global_topk(void* stage_bindings,void* stream) 
 // P0-B device diagnostic: launch only the AIV Candidate Kernel. This is
 // intentionally lower-level than finalize_and_build_prefetch_candidates so
 // the Candidate stage can be isolated with synthetic, epoch-valid upstream
-// records. The caller owns and validates Finalize/Global TopK prerequisites.
+// records. Candidate independently validates Score/Local/Global status epochs
+// and Finalize query records; the caller owns the status buffers and their lifetime.
 extern "C" uint32_t kvip_nextgen_prefetch_candidates_only(
     void* device_prefetch_args, void* bindings, void* stream) {
     if (!device_prefetch_args || !bindings || !stream ||
@@ -213,8 +217,10 @@ extern "C" uint32_t kvip_nextgen_prefetch_candidates_only(
 // are launched by the staged caller before this function on the same stream.
 // This entry never launches legacy LI or waits on native Rotation event 8.
 // P0-B validation entry: run the existing Finalize classifier, then build
-// stable Cold Candidate IDs. It deliberately does not launch WQE submission,
-// Resolver, or CQ work; callers can copy back the Workspace for oracle checks.
+// stable Cold Candidate IDs. The host boolean is an additional admission
+// assertion only: Finalize independently validates all 64 Score and Local
+// completion records plus the query's Global record on device. This entry
+// deliberately does not launch WQE submission, Resolver, or CQ work.
 extern "C" uint32_t kvip_nextgen_finalize_and_build_prefetch_candidates(
     void* bindings, void* device_prefetch_args, void* stream,
     const rotating::RuntimeShape* shape, uint32_t upstream_validated) {
