@@ -1,0 +1,228 @@
+# NextGen Dynamic Planner P1：Oracle 阶段审计与候选搜索结论
+
+日期：2026-12-02
+
+## 1. 研发边界
+
+- Repository: zxdgongjue-spec/KVIP
+- Baseline branch: experiment/nextgen-v4-prefetch-reuse-p1
+- Baseline HEAD at P1 start: cfd177e97e19369e01394d7d143db1a4755cd6cb
+- Independent branch: experiment/nextgen-dynamic-planner-opt-p1
+- Draft PR: https://github.com/zxdgongjue-spec/KVIP/pull/2
+- Hardware target: Ascend A5 / Ascend950DT_9582
+- Target software: CANN 9.2.1 / torch_npu 2.10.0.post7
+
+P1 branch is based on the current Prefetch P1 branch so the two workstreams share the same integration baseline. The Dynamic Planner P1 branch changes only test / workflow / documentation files. It does not modify production Planner, DevicePlan, Prefetch, Kernel, or runtime code.
+
+The following production files have identical Git blob SHAs at the P1 baseline and the preceding Prefetch integration snapshot:
+
+- op_host/nextgen/planner_core.hpp
+- op_host/nextgen/mtp_planner.cpp
+- op_host/nextgen/mtp_planner.h
+- op_host/nextgen/device_plan.cpp
+- tests/operators/lifetch/experiments/nextgen_v3b_topk_test.py
+
+This confirms that the current Planner audit is not silently mixing a different MTP implementation from the Prefetch branch.
+
+## 2. Current Planner structure
+
+The current MTP planner has three relevant layers:
+
+1. Generic candidate generation in planner_core.hpp: Count, Split2, Split4, Split8, Fill, Equal, General.
+2. MTP-specific planning in mtp_planner.cpp: Geometry, Effective Capacity, nine Target ratios, MTP Cost, and final Gate / Plan selection.
+3. Host descriptor construction in device_plan.cpp: QueueOffsets, Tasks, RowOffsets, RowIds and fixed DevicePlan ABI.
+
+Important distinction:
+
+- Generic General candidate generation uses estimate(features(plan), lengths) to retain one General candidate.
+- Final MTP admission uses cost(MFeatures, Geometry, label, mode).
+- Effective uses a different capacity builder and a nine-point Target set.
+- These are separate search mechanisms and must be measured independently.
+
+## 3. Oracle methodology
+
+The P1 Oracle is deliberately an offline Host tool. It is not a production planner and does not change runtime behavior.
+
+### 3.1 Frozen baseline replay
+
+Reconstruct the exact B16/Q4 Geometry and call the existing production select_plan() implementation for V07, V08, V09 and V10. Compare:
+
+- selected label;
+- task count;
+- predicted MTP cost;
+- Host MtpPacked packing;
+- production PackDevicePlan validation.
+
+### 3.2 Effective Target Sweep
+
+Keep the existing effective_capacity() algorithm unchanged. Evaluate every integer Target in:
+
+[Geometry.lower, Geometry.upper]
+
+For each feasible plan:
+
+- calculate mf(plan, geometry, true);
+- calculate the existing cost(..., Effective, 1);
+- find the minimum max_tiles;
+- retain candidates inside the same 105% load-quality envelope used by production;
+- apply the exact production tie-break tuple: cost, task count, candidate count, max tiles, Target.
+
+This is an offline oracle for the current Greedy capacity constructor. It is not a proof of globally optimal AIC assignment.
+
+### 3.3 General candidate enumeration
+
+Replicate the existing cap / percentage loops and retain every distinct feasible General plan that survives the production deduplication rules. Compare:
+
+- the plan selected by estimate(features(plan), lengths);
+- every retained General plan under the actual MTP cost() function and both cost modes.
+
+This identifies ranking mismatches without changing the production generate() implementation.
+
+## 4. Frozen V07–V10 baseline reproduction
+
+A separate Python source-replica independently reproduced the current C++ MTP cost calculation for the four historical cases:
+
+| Case | Expected selected label | Expected tasks | Historical model | Independent replay |
+|---|---|---:|---:|---:|
+| V07 | Split4 | 44 | 341.351974 | 341.351974 |
+| V08 | Split8 | 46 | 239.018451 | 239.018451 |
+| V09 | Fill | 48 | 667.948867 | 667.948867 |
+| V10 | Split4 | 44 | 341.158228 | 341.158228 |
+
+The source-replica matches the historical Planner model values to the displayed precision. This is a useful parity check, but it is not yet a compiled C++ test result.
+
+The new source-coupled C++ harness is intended to repeat these checks directly against the included production implementation and validate each plan through pack_mtp() and PackDevicePlan(). Its CI execution is still pending; do not mark the C++ harness PASS until a run result is available.
+
+## 5. Effective Target Sweep findings
+
+### 5.1 Historical V07–V10
+
+The exhaustive integer sweep found no lower-cost Effective Target than the current nine-point set for V07–V10.
+
+This only establishes that the current nine points are sufficient for these four known cases. It does not establish general sufficiency.
+
+### 5.2 Synthetic B16/Q56–64 with small causal gaps
+
+A deterministic 100-case stress sample used:
+
+- B=16;
+- actual Query count 3 or 4 per request, total 56–64;
+- K lengths 32K–128K;
+- visible-length gaps sampled from 0, 128, 129 and 255 tokens;
+- Target Sweep over every integer in the feasible interval.
+
+Results:
+
+| Metric | Result |
+|---|---:|
+| Cases | 100 |
+| Sweep found a lower cost() than the nine-point set | 86 |
+| Median model-cost improvement | 2.2865 |
+| Minimum improvement among positive cases | 0.1068 |
+| Maximum improvement | 18.1168 |
+| Cases where final selected strategy changed | 0 |
+
+These are synthetic Host cost-model results, not measured device microseconds. In this length range, the improvements did not cross the existing 5% / 5-us final admission Gate in the tested sample.
+
+### 5.3 Synthetic B16/Q56–64, 64K–512K
+
+A second 10-case stress sample used the same small causal-gap values but longer K lengths from 64K to 512K.
+
+| Metric | Result |
+|---|---:|
+| Cases | 10 |
+| Sweep found a lower cost() than the nine-point set | 10 |
+| Median model-cost improvement | 3.4166 |
+| Minimum improvement | 1.5467 |
+| Maximum improvement | 14.4677 |
+| Cases where the final selected strategy changed | 6 |
+
+One reproducible counterexample is encoded in the C++ Oracle:
+
+- K lengths in 128-token Tiles: [768,1536,3072,768,4096,768,1024,512,1024,1024,1024,3072,3072,4096,2048,3072]
+- actual_q: [4,4,4,3,3,3,3,4,3,3,3,4,4,4,4,4], total 57
+- per-request visible gaps: [128,255,0,0,255,255,0,255,129,129,128,128,255,128,129,255] tokens
+- Geometry.lower=1935, Geometry.upper=4095
+- current nine-point Effective Target: 1974; model cost 572.426538; 55 tasks; max visible load 1974
+- exhaustive sweep Target: 1952; model cost 557.958821; 55 tasks; max visible load 1952
+- current full Planner choice: General, model cost 562.126721
+- swept Effective plan is lower than the current full Planner choice by about 4.1679 model units and passes the existing admission Gate.
+
+The swept plan's physical row ranges were checked in the source-replica for contiguous full-row coverage and no row exceeded the eight-shard limit. The C++ harness additionally sends the candidate through production pack_mtp() and PackDevicePlan().
+
+### 5.4 Interpretation
+
+The nine ratios are not mathematically sufficient to find the minimum of the current cost function. The target cost surface is discrete and non-monotonic because Target changes:
+
+- task count;
+- per-core load;
+- per-row shard count;
+- merge-row count;
+- critical-path scan proxy.
+
+The issue is not that a percentage ratio is inherently wrong. The issue is that the current coarse set can skip local integer minima that change the final Gate decision.
+
+Do not put the full integer sweep into production. For long sequences, the sweep can evaluate thousands of Target values per invocation and is an offline oracle only.
+
+## 6. General estimate / MTP cost ranking
+
+The code-level mismatch is real:
+
+- generate() retains one General plan by estimate(features(plan), lengths);
+- select_plan() later evaluates that one plan using MTP cost().
+
+A 10,000-case synthetic small-gap source-replica found 834 cases where the retained General plan had a higher MTP cost than another feasible General candidate; the largest observed gap was 4.511 model units.
+
+However, this does not yet justify changing General candidate generation:
+
+- In a 2,500-case shorter-sequence full-selection sample, General was never selected because the existing admission Gate retained Count.
+- In a 1,500-case longer-sequence sample, General was selected in 1,039 cases; 21 cases had a General ranking mismatch, but none of the tested cases showed that another General candidate would change the final selected strategy.
+
+Decision: keep General ranking mismatch as a verified algorithmic inconsistency, but prioritize Effective Target refinement first because its impact on final strategy selection was more directly observed.
+
+## 7. Correct interpretation of mode
+
+A previous discussion described mode too strongly as an invalid execution mode. The precise interpretation is:
+
+- mode is a Host cost-accounting choice, not a device execution mode.
+- mode=0 calls mf(..., clip=false) and accounts for the physical Task extent in per-core load.
+- mode=1 calls mf(..., clip=true) and accounts for the visible-clipped work.
+- Score Kernel always applies VisibleEnd() when executing a Task.
+- The selected mode is not written into DevicePlan and does not change Kernel behavior.
+
+Therefore, the existence of mode is not itself an ABI or execution bug. It represents two cost-model hypotheses. The remaining question is whether both hypotheses are calibrated and whether the conservative un-clipped estimate should remain a candidate. Do not remove the mode until this is measured.
+
+## 8. Host cost and production implications
+
+The full Target Sweep is an oracle, not a proposed production implementation.
+
+For the largest current geometry, the integer range can span roughly four thousand Targets. Evaluating every Target can be much more expensive than the current nine-point search. The next optimization must reduce the candidate set while retaining most of the oracle's decision quality.
+
+Candidate directions to test:
+
+1. Add exact quotient breakpoints derived from each visible row length divided by shard counts 1..8.
+2. Add a small neighborhood around the best coarse Target.
+3. Deduplicate Target values before running effective_capacity().
+4. Record the number of attempted / feasible targets and Host wall time.
+5. Compare the reduced search against the full integer oracle on a fixed train/holdout matrix.
+
+The reduced search is accepted only if it preserves the full-sweep selected plan or stays within a declared cost-model tolerance, while keeping Host Planner P50/P95 within budget.
+
+## 9. Current repository artifacts
+
+- tests/operators/lifetch/experiments/nextgen_planner_p1_oracle.cpp
+- tests/operators/lifetch/experiments/run_nextgen_planner_p1_oracle.sh
+- .github/workflows/nextgen-dynamic-planner-p1.yml
+
+These files are test / workflow artifacts only. No production source file has been changed.
+
+## 10. Next steps
+
+1. Obtain a successful run of the source-coupled C++ Host Oracle. Fix compile or parity failures before using its output.
+2. Add 10–20 fixed MTP shapes to the Oracle matrix, including the historical V07–V10 and the Target Sweep counterexample.
+3. Derive and evaluate a reduced Target candidate set against the exhaustive oracle.
+4. Benchmark current nine-point, reduced-breakpoint and exhaustive-sweep Host P50/P95/P99.
+5. Only after the Host search quality / overhead trade-off is clear, implement one production change in mtp_planner.cpp.
+6. Re-run V07–V10 Host parity, full DevicePlan pack validation, then coordinate A5 Eager / Graph Replay with the Prefetch workstream.
+
+No A5 NPU test has been run in this P1 stage. No production behavior change is approved by this report.
