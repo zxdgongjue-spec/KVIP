@@ -23,7 +23,7 @@ jobs:
       - name: Checkout exact commit
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 2
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -35,7 +35,9 @@ jobs:
         run: |
           set -Eeuo pipefail
           python3 tests/operators/lifetch/experiments/nextgen_prefetch_reuse_contract_test.py "$GITHUB_WORKSPACE"
+          git diff --check HEAD^ HEAD
           bash -n tests/operators/lifetch/experiments/run_nextgen_prefetch_p0_host_tests.sh
+          bash -n tests/operators/lifetch/experiments/run_nextgen_v4_c2_unified_build.sh
 
       - name: Run existing Prefetch host ABI and oracle suite
         shell: bash

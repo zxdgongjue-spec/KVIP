@@ -38,3 +38,17 @@
 ## 下一阶段门槛
 
 只有本次 helper 在 A5 编译通过，且旧 LI B16 的 Row、SQ Producer、Doorbell、CQ completion trace 与基线一致，才进入 NextGen Submit Adapter。随后再单独处理 Finalize 归属校验、上游成功门控、Candidate visible 边界和 Resolve 消费语义。
+
+
+## 实际 Host CI 结果（2026-12-02）
+
+- Commit: `052e87b97a4cd2426306e60985821fae85c20299`
+- Workflow run: [46802202107](https://github.com/zxdgongjue-spec/KVIP/actions/runs/46802202107)
+- Result: `success`
+- P1 source-contract checks: 9/9 PASS
+- Existing Workspace Layout / Candidate Oracle / Epoch Gate / Cache Visibility Host suite: PASS
+- This is Host/static evidence only. The modified `prefetch.h` has not yet been CANN-compiled or A5-executed.
+
+## C2.1 build provenance hardening
+
+The unified C2.1 build runner now executes the P1 source-contract test and includes both `op_kernel/prefetch.h` and the contract test in `source-sha256.txt`. This closes the previous evidence gap where the modified Prefetch core header was compiled through the include graph but omitted from the source hash manifest. The CI also runs `git diff --check` and `bash -n` on the C2.1 runner.

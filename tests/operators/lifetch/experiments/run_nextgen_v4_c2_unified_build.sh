@@ -44,7 +44,11 @@ if [[ -z "${ASCEND_HOME_PATH:-}" || ! -d "$ASCEND_HOME_PATH" ]]; then
   exit 6
 fi
 export ASCEND_HOME_PATH="$CANN" ASCEND_CANN_PACKAGE_PATH="$CANN" SOC_VERSION="$SOC"
+PYTHON="${PYTHON:-$(command -v python3)}"
 echo "CANN_ENV_SOURCE_PASS ASCEND_HOME_PATH=$ASCEND_HOME_PATH"
+
+echo "===== 0. PREFETCH REUSE SOURCE CONTRACT ====="
+"$PYTHON" "$ROOT/tests/operators/lifetch/experiments/nextgen_prefetch_reuse_contract_test.py" "$ROOT"
 
 args=(-DRUN_MODE=npu "-DSOC_VERSION=$SOC" "-DASCEND_CANN_PACKAGE_PATH=$CANN"
       "-DKVAF_INCLUDE=$KVAF_INCLUDE" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
@@ -63,6 +67,7 @@ sha256sum "$SRC/CMakeLists.txt" "$SRC/op_host/launch.cpp" \
   "$SRC/include/context.h" \
   "$SRC/include/nextgen_prefetch_abi.h" \
   "$SRC/op_kernel/pipeline_types.h" \
+  "$SRC/op_kernel/prefetch.h" \
   "$SRC/op_kernel/nextgen_prefetch_candidate.cpp" \
   "$SRC/op_kernel/staged_topk_classify.h" \
   "$SRC/op_kernel/indexer/indexer_vector.h" \
@@ -76,6 +81,7 @@ sha256sum "$SRC/CMakeLists.txt" "$SRC/op_host/launch.cpp" \
   "$ROOT/tests/operators/lifetch/experiments/nextgen_v3b_topk_test.py" \
   "$ROOT/tests/operators/lifetch/experiments/b16_score_queue_test.py" \
   "$ROOT/tests/operators/lifetch/experiments/nextgen_prefetch_p0_device_runtime_test.py" \
+  "$ROOT/tests/operators/lifetch/experiments/nextgen_prefetch_reuse_contract_test.py" \
   "$ROOT/tests/operators/lifetch/experiments/run_nextgen_prefetch_p0c_c1.sh" \
   "$ROOT/tests/operators/lifetch/experiments/run_nextgen_v4_c2_unified_build.sh" \
   > "$OUT/source-sha256.txt"
