@@ -251,6 +251,11 @@ if [[ "$RUNTIME_RC" == 0 ]]; then
             stale_global_epoch \
             stale_score_epoch \
             stale_local_epoch \
+            empty_global_stale_topk \
+            global_empty_visible_mismatch \
+            global_complete_zero_visible_mismatch \
+            token_beyond_visible \
+            short_visible_valid \
             stale_finalize_epoch; do
             grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS $history $scenario" \
                 "$OUT/runtime.log" || CHECK_RC=1

@@ -102,3 +102,16 @@ The A5 runtime harness now prepares a valid NextGen RuntimeShape and, for stale-
 This is a real A5 Finalize → Candidate execution with synthetic upstream status, not a real Score → Local → Global producer chain. The true Eager integration gate remains outstanding.
 
 The A5 runner now syntax-checks its own shell script in Host CI. Its scope header explicitly distinguishes the synthetic upstream-gate fault-injection from a full real Score/Local/Global producer integration.
+
+
+## P1-1 audit repair: visible-length ownership and Empty-row semantics
+
+Prefetch ABI is now version 3 (descriptor remains 192 bytes). It carries the same per-query exclusive `visible_lengths[B][4]` buffer consumed by Global TopK. Finalize and Candidate require its pointer, exact byte size (256 bytes for B16/Q4), alignment and validation flag.
+
+- Global `Empty` is accepted only when the corresponding visible end is zero.
+- Global `Complete` is accepted only when visible is non-zero and within the request history.
+- Finalize does not run `FinalizeExternalTopK` for a verified zero-visible row. It clears that query's Locations to -1 and its QueryBitmap to zero, then publishes the Finalize epoch.
+- Candidate skips a verified Empty row even if stale non-padding TopK data remains in its buffer.
+- For non-empty rows, every non-padding TopK token must be strictly less than the exclusive visible end. A token at the visible end fails that request.
+
+The A5 Candidate runtime matrix now includes stale TopK in Empty row, Empty/Complete-visible mismatches, token-at-visible-end rejection and a valid short visible prefix. These tests are synthetic StageStatus/Candidate fixtures; the full real Score → Local → Global → Finalize chain remains the next integration gate.

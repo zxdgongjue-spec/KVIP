@@ -147,7 +147,7 @@ abi_source = abi_path.read_text(encoding="utf-8")
 finalize_source = (root / "csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_finalize.cpp").read_text(encoding="utf-8")
 candidate_source = (root / "csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp").read_text(encoding="utf-8")
 
-require("kPrefetchAbiVersion = 2" in abi_source, "Prefetch ABI version is not 2")
+require("kPrefetchAbiVersion = 3" in abi_source, "Prefetch ABI version is not 3")
 require("sizeof(NextgenPrefetchArgs) == 192" in abi_source, "Prefetch ABI size is not 192")
 for field in ("score_stage_status", "score_stage_status_bytes",
               "local_stage_status", "local_stage_status_bytes"):
@@ -164,7 +164,7 @@ require("stale_score_epoch" in (root / "tests/operators/lifetch/experiments/next
         "missing stale Score runtime scenario")
 require("stale_local_epoch" in (root / "tests/operators/lifetch/experiments/nextgen_prefetch_p0_device_runtime_test.py").read_text(encoding="utf-8"),
         "missing stale Local runtime scenario")
-print("PASS Prefetch ABI v2 carries independent Score/Local status buffers")
+print("PASS Prefetch ABI v3 carries Score/Local status and Visible buffers")
 print("PASS Finalize gates on all 64 Score and Local lanes")
 print("PASS Candidate gates on all 64 Score and Local lanes")
 print("PASS A5 synthetic Candidate runtime covers stale Score and Local epochs")
@@ -187,5 +187,21 @@ require('name in ("stale_score_epoch", "stale_local_epoch")' in runtime_source,
         "A5 runtime test does not execute Finalize for stale Score/Local cases")
 require("PREFETCH_FINALIZE_UPSTREAM_GATE_DEVICE_CASE_PASS" in runtime_source,
         "A5 runtime test has no Finalize upstream-gate terminal marker")
+
+candidate_compact = function_body(candidate_source, "inline void CompactPrefetchQuery(")
+candidate_run = function_body(candidate_source, "inline void RunPrefetchCandidateKernel(")
+finalize_run = function_body(finalize_source, "RunLiFinalize(")
+require("token >= visible" in candidate_compact,
+        "Candidate does not reject tokens beyond exclusive visible end")
+require("if (visible == 0U) continue;" in candidate_run,
+        "Candidate does not skip verified Empty Global rows")
+require("((status.code == kStageEmpty) != (visible == 0U))" in candidate_run,
+        "Candidate does not tie Global Empty to zero visible")
+require("ClearEmptyQueryOutputs" in finalize_source,
+        "Finalize does not clear outputs for verified Empty rows")
+require("visible == 0U" in finalize_run,
+        "Finalize does not skip classifier for zero-visible rows")
+print("PASS Candidate enforces visible upper bound and skips Empty rows")
+print("PASS Finalize skips classifier and clears Locations/Bitmap for Empty rows")
 
 print("NEXTGEN_PREFETCH_REUSE_P1_SOURCE_CONTRACT_PASS")

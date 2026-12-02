@@ -22,6 +22,8 @@ constexpr uint32_t kCandidateFinalizeError = 1U << 16;
 constexpr uint32_t kCandidateFinalizeIncomplete = 1U << 17;
 constexpr uint32_t kCandidateGlobalStageIncomplete = 1U << 18;
 constexpr uint32_t kCandidateUpstreamStageIncomplete = 1U << 19;
+constexpr uint32_t kCandidateVisibleLengthInvalid = 1U << 20;
+constexpr uint32_t kCandidateTokenBeyondVisible = 1U << 1;
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(kCandidateThreads)
 inline void ClearCandidateBitmap(__gm__ uint32_t* bitmap, uint32_t words) {
@@ -63,6 +65,7 @@ inline void CompactPrefetchQuery(
     __gm__ uint32_t* candidate_ids,
     __gm__ PrefetchRequestState* state,
     uint32_t history,
+    uint32_t visible,
     uint32_t output_base,
     uint32_t budget) {
     const uint32_t tid = threadIdx.x;
@@ -84,6 +87,10 @@ inline void CompactPrefetchQuery(
         }
         if (token >= history) {
             asc_atomic_or(&state->error, kCandidateInvalidToken);
+            continue;
+        }
+        if (token >= visible) {
+            asc_atomic_or(&state->error, kCandidateTokenBeyondVisible);
             continue;
         }
         if (location != UINT32_MAX) {
@@ -216,11 +223,14 @@ __aicore__ inline bool ValidateCandidateArgs(
         args->wqe_bank_size != kPrefetchWqeBankSize ||
         args->expected_global_epoch == 0U ||
         (args->flags & (kPrefetchFlagValidateGlobalStatus |
-                        kPrefetchFlagValidateUpstreamStatus)) !=
+                        kPrefetchFlagValidateUpstreamStatus |
+                        kPrefetchFlagValidateVisibleLengths)) !=
             (kPrefetchFlagValidateGlobalStatus |
-             kPrefetchFlagValidateUpstreamStatus) ||
+             kPrefetchFlagValidateUpstreamStatus |
+             kPrefetchFlagValidateVisibleLengths) ||
         (args->flags & ~(kPrefetchFlagValidateGlobalStatus |
-                         kPrefetchFlagValidateUpstreamStatus)) != 0U ||
+                         kPrefetchFlagValidateUpstreamStatus |
+                         kPrefetchFlagValidateVisibleLengths)) != 0U ||
         args->workspace_bytes < sizeof(PrefetchWorkspaceHeader) ||
         !args->global_stage_status ||
         (args->global_stage_status & 63U) != 0U ||
@@ -231,6 +241,9 @@ __aicore__ inline bool ValidateCandidateArgs(
         !args->local_stage_status ||
         (args->local_stage_status & 63U) != 0U ||
         args->local_stage_status_bytes != kStageStatusBytes ||
+        !args->visible_lengths ||
+        (args->visible_lengths & (kPrefetchAlignment - 1U)) != 0U ||
+        args->visible_lengths_bytes != 16U * kPrefetchQueries * sizeof(uint32_t) ||
         args->token_bytes != ctx->shape.tokenBytes ||
         block >= args->batch) {
         return false;
@@ -399,13 +412,21 @@ __aicore__ inline void RunPrefetchCandidateKernel(
             args->expected_global_epoch)) {
         stage_error |= kCandidateUpstreamStageIncomplete;
     }
+    auto visible_lengths = reinterpret_cast<__gm__ const uint32_t*>(
+        args->visible_lengths) + uint64_t(block) * kPrefetchQueries;
     for (uint32_t q = 0; q < kPrefetchQueries; ++q) {
         const auto& status = request_status[q];
+        const uint32_t visible = ReadGmByPassDCache<uint32_t>(visible_lengths + q);
         if (status.expected_epoch != args->expected_global_epoch ||
             status.published_epoch != args->expected_global_epoch ||
             status.error != 0U ||
             (status.code != kStageComplete && status.code != kStageEmpty)) {
             stage_error |= kCandidateGlobalStageIncomplete;
+        }
+        if (visible > args->history ||
+            (visible != 0U && visible < kPrefetchTopK) ||
+            ((status.code == kStageEmpty) != (visible == 0U))) {
+            stage_error |= kCandidateVisibleLengthInvalid;
         }
     }
     if (stage_error != 0U) {
@@ -458,18 +479,20 @@ __aicore__ inline void RunPrefetchCandidateKernel(
     WaitFlag<HardEvent::V_S>(EVENT_ID0);
 
     for (uint32_t query = 0; query < kPrefetchQueries; ++query) {
-        // Continue scanning all four rows after the output budget is full:
-        // later rows must still be checked for invalid non-padding token IDs.
-        // SIMT VF publishes this field with asc_stcg (L2/GM path, bypassing
-        // DCache). A normal AICore scalar load may hit a stale DCache line.
-        // Read the cross-execution-space counter directly from GM.
+        const uint32_t visible = ReadGmByPassDCache<uint32_t>(
+            visible_lengths + query);
+        // A verified Empty Global row has no visible tokens. Skip it even if
+        // stale non-padding TopK data remains from an older invocation.
+        if (visible == 0U) continue;
+        // Continue scanning non-empty rows after budget exhaustion so invalid
+        // or non-visible token IDs in later rows still fail this request.
         const uint32_t output_base =
             ReadGmByPassDCache<uint32_t>(&state->candidate_count);
         Simt::VF_CALL<CompactPrefetchQuery>(
             Simt::Dim3{kCandidateThreads, 1, 1},
             topk + uint64_t(query) * kPrefetchTopK,
             locations + uint64_t(query) * kPrefetchTopK,
-            bitmap, candidates, state, args->history,
+            bitmap, candidates, state, args->history, visible,
             output_base, budget);
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);

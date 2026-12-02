@@ -24,9 +24,10 @@ STAGE_STATUS_BYTES = 4096
 QUERY_ERROR_STRIDE = 32
 FINALIZE_EPOCH_WORD = 2
 PREFETCH_MAGIC = 0x50524631
-PREFETCH_ABI_VERSION = 2
+PREFETCH_ABI_VERSION = 3
 PREFETCH_FLAG_VALIDATE_GLOBAL_STATUS = 1
 PREFETCH_FLAG_VALIDATE_UPSTREAM_STATUS = 2
+PREFETCH_FLAG_VALIDATE_VISIBLE_LENGTHS = 4
 PHASE_FILTERED = 1
 PHASE_FAILED = 3
 STATUS_COMPLETE = 1
@@ -36,6 +37,8 @@ ERR_FINALIZE = 1 << 16
 ERR_FINALIZE_INCOMPLETE = 1 << 17
 ERR_GLOBAL_STAGE_INCOMPLETE = 1 << 18
 ERR_UPSTREAM_STAGE_INCOMPLETE = 1 << 19
+ERR_VISIBLE_LENGTH_INVALID = 1 << 20
+ERR_TOKEN_BEYOND_VISIBLE = 1 << 1
 
 
 class RuntimeShape(ct.Structure):
@@ -118,7 +121,9 @@ class NextgenPrefetchArgs(ct.Structure):
         ("score_stage_status_bytes", ct.c_uint64),
         ("local_stage_status", ct.c_uint64),
         ("local_stage_status_bytes", ct.c_uint64),
-        ("reserved", ct.c_uint64 * 4),
+        ("visible_lengths", ct.c_uint64),
+        ("visible_lengths_bytes", ct.c_uint64),
+        ("reserved", ct.c_uint64 * 2),
     ]
 
 
@@ -209,6 +214,7 @@ def verify_workspace(np, workspace_bytes, header, epoch, expected,
                     expected_errors=None, limit=TOPK):
     raw = workspace_bytes
     words = np.frombuffer(raw[:128], dtype=np.uint32)
+    assert int(words[1]) == PREFETCH_ABI_VERSION, ("workspace ABI version", int(words[1]))
     assert int(words[16]) == 2, ("workspace validation status", int(words[16]))
     state_offset = int(words[8])
     state_stride = int(words[9])
@@ -308,6 +314,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     dev_status = aligned_buffer(torch, STAGE_STATUS_BYTES, 64, device=device).view(torch.int32)
     dev_score_status = aligned_buffer(torch, STAGE_STATUS_BYTES, 64, device=device).view(torch.int32)
     dev_local_status = aligned_buffer(torch, STAGE_STATUS_BYTES, 64, device=device).view(torch.int32)
+    dev_visible_lengths = aligned_buffer(torch, BATCH * QUERIES * 4, 128, device=device).view(torch.uint32)
     dev_query_errors = aligned_buffer(
         torch, BATCH * QUERIES * QUERY_ERROR_STRIDE * 4, 128,
         device=device).view(torch.int32).reshape(BATCH * QUERIES, QUERY_ERROR_STRIDE)
@@ -324,6 +331,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     host_status = aligned_buffer(torch, STAGE_STATUS_BYTES, 64, pin=True).view(torch.int32)
     host_score_status = aligned_buffer(torch, STAGE_STATUS_BYTES, 64, pin=True).view(torch.int32)
     host_local_status = aligned_buffer(torch, STAGE_STATUS_BYTES, 64, pin=True).view(torch.int32)
+    host_visible_lengths = aligned_buffer(torch, BATCH * QUERIES * 4, 128, pin=True).view(torch.uint32)
     host_query_errors = aligned_buffer(
         torch, BATCH * QUERIES * QUERY_ERROR_STRIDE * 4, 128, pin=True
     ).view(torch.int32).reshape(BATCH * QUERIES, QUERY_ERROR_STRIDE)
@@ -511,7 +519,49 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     scenarios.append(("stale_local_epoch", epoch, TOPK, topk, locations,
                       {b: failure(ERR_UPSTREAM_STAGE_INCOMPLETE) for b in range(BATCH)}, None, None))
 
-    # 12. A stale Finalize epoch fails only its owning request.
+    # 12. An Empty Global row with stale TopK contents must be skipped.
+    epoch += 1
+    topk, locations, put = make_fixture(np, history)
+    for rank, token in enumerate((RESIDENT + 41, RESIDENT + 42)):
+        put(0, 3, rank, token)
+    scenarios.append(("empty_global_stale_topk", epoch, TOPK, topk, locations,
+                      {b: success([]) for b in range(BATCH)}, None, None))
+
+    # 13. Empty status with non-zero visible length is an invalid contract.
+    epoch += 1
+    topk, locations, put = make_fixture(np, history)
+    put(0, 0, 0, RESIDENT + 43)
+    stage_mutation = (0, 0, epoch, STATUS_EMPTY)
+    scenarios.append(("global_empty_visible_mismatch", epoch, TOPK, topk, locations,
+                      {0: failure(ERR_VISIBLE_LENGTH_INVALID),
+                       **{b: success([]) for b in range(1, BATCH)}}, stage_mutation, None))
+
+    # 14. Complete status with zero visible length is also invalid.
+    epoch += 1
+    topk, locations, put = make_fixture(np, history)
+    put(0, 0, 0, RESIDENT + 44)
+    scenarios.append(("global_complete_zero_visible_mismatch", epoch, TOPK, topk, locations,
+                      {0: failure(ERR_VISIBLE_LENGTH_INVALID),
+                       **{b: success([]) for b in range(1, BATCH)}}, None, None))
+
+    # 15. Non-padding TopK token at the exclusive visible end is rejected.
+    epoch += 1
+    topk, locations, put = make_fixture(np, history)
+    put(0, 0, 0, RESIDENT + 5)
+    scenarios.append(("token_beyond_visible", epoch, TOPK, topk, locations,
+                      {0: failure(ERR_TOKEN_BEYOND_VISIBLE),
+                       **{b: success([]) for b in range(1, BATCH)}}, None, None))
+
+    # 16. A short but valid visible prefix retains in-range cold candidates.
+    epoch += 1
+    topk, locations, put = make_fixture(np, history)
+    put(0, 0, 0, RESIDENT + 1)
+    put(0, 0, 1, RESIDENT + 4)
+    scenarios.append(("short_visible_valid", epoch, TOPK, topk, locations,
+                      {0: success([RESIDENT + 1, RESIDENT + 4]),
+                       **{b: success([]) for b in range(1, BATCH)}}, None, None))
+
+    # 17. A stale Finalize epoch fails only its owning request.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     expected = {}
@@ -534,9 +584,19 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
             score_stage_np[7, 1] = epoch - 1
         if name == "stale_local_epoch":
             local_stage_np[11, 1] = epoch - 1
-        if name == "cross_query_dedup":
-            # Empty Global TopK lane is valid and must not poison the request.
+        visible_np = np.full((BATCH, QUERIES), history, dtype=np.uint32)
+        if name in ("cross_query_dedup", "empty_global_stale_topk"):
+            # Global Empty is valid only when the corresponding visible end is zero.
             stage_np[3, 2] = STATUS_EMPTY
+            visible_np[0, 3] = 0
+        if name == "global_empty_visible_mismatch":
+            stage_np[0, 2] = STATUS_EMPTY
+        if name == "global_complete_zero_visible_mismatch":
+            visible_np[0, 0] = 0
+        if name == "token_beyond_visible":
+            visible_np[0, 0] = RESIDENT + 5
+        if name == "short_visible_valid":
+            visible_np[0, 0] = RESIDENT + 5
         if stage_mutation:
             request, query, published, code = stage_mutation
             lane = request * QUERIES + query
@@ -557,6 +617,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
         host_status.view(torch.int32).numpy().view(np.uint32).reshape(STAGE_LANES, 16)[:] = stage_np
         host_score_status.view(torch.int32).numpy().view(np.uint32).reshape(STAGE_LANES, 16)[:] = score_stage_np
         host_local_status.view(torch.int32).numpy().view(np.uint32).reshape(STAGE_LANES, 16)[:] = local_stage_np
+        host_visible_lengths.view(torch.uint32).numpy().reshape(BATCH, QUERIES)[:] = visible_np
         host_query_errors.view(torch.int32).numpy().view(np.uint32).reshape(
             BATCH * QUERIES, QUERY_ERROR_STRIDE)[:] = errors_np
 
@@ -567,6 +628,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
         dev_status.copy_(host_status, non_blocking=True)
         dev_score_status.copy_(host_score_status, non_blocking=True)
         dev_local_status.copy_(host_local_status, non_blocking=True)
+        dev_visible_lengths.copy_(host_visible_lengths, non_blocking=True)
         dev_query_errors.copy_(host_query_errors, non_blocking=True)
 
         # First isolate H2D/ABI fixture correctness before blaming Candidate.
@@ -636,7 +698,11 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
         prefetch.score_stage_status_bytes = STAGE_STATUS_BYTES
         prefetch.local_stage_status = dev_local_status.data_ptr()
         prefetch.local_stage_status_bytes = STAGE_STATUS_BYTES
-        prefetch.flags = PREFETCH_FLAG_VALIDATE_GLOBAL_STATUS | PREFETCH_FLAG_VALIDATE_UPSTREAM_STATUS
+        prefetch.visible_lengths = dev_visible_lengths.data_ptr()
+        prefetch.visible_lengths_bytes = BATCH * QUERIES * 4
+        prefetch.flags = (PREFETCH_FLAG_VALIDATE_GLOBAL_STATUS |
+                          PREFETCH_FLAG_VALIDATE_UPSTREAM_STATUS |
+                          PREFETCH_FLAG_VALIDATE_VISIBLE_LENGTHS)
         ct.memmove(host_args.data_ptr(), ct.byref(prefetch), ct.sizeof(prefetch))
 
         stage_rc = api["stage_args"](

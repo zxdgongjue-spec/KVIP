@@ -89,6 +89,8 @@ int main() {
     static_assert(offsetof(nextgen::NextgenPrefetchArgs, score_stage_status_bytes) == 136);
     static_assert(offsetof(nextgen::NextgenPrefetchArgs, local_stage_status) == 144);
     static_assert(offsetof(nextgen::NextgenPrefetchArgs, local_stage_status_bytes) == 152);
+    static_assert(offsetof(nextgen::NextgenPrefetchArgs, visible_lengths) == 160);
+    static_assert(offsetof(nextgen::NextgenPrefetchArgs, visible_lengths_bytes) == 168);
     static_assert(offsetof(nextgen::NextgenPrefetchArgs, workspace_bytes) == 104);
     static_assert(offsetof(nextgen::NextgenPrefetchArgs, global_stage_status) == 112);
     static_assert(offsetof(nextgen::NextgenPrefetchArgs, global_stage_status_bytes) == 120);

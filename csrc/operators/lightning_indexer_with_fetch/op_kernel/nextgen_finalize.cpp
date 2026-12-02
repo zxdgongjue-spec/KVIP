@@ -23,6 +23,8 @@ using Type=QLIType<fp8_e4m3fn_t,fp8_e4m3fn_t,int32_t,true,
 
 constexpr uint32_t kFinalizeGlobalStageIncomplete = 1U << 18;
 constexpr uint32_t kFinalizeUpstreamStageIncomplete = 1U << 19;
+constexpr uint32_t kFinalizeVisibleLengthInvalid = 1U << 20;
+constexpr uint32_t kFinalizeBitmapWordsPerQuery = 512U;
 
 __aicore__ inline bool IsStageArrayReadyForFinalize(
     uint64_t address, uint64_t bytes, uint32_t expected_epoch) {
@@ -46,8 +48,22 @@ __aicore__ inline bool IsStageArrayReadyForFinalize(
     return true;
 }
 
+__simt_vf__ __aicore__ LAUNCH_BOUND(512)
+inline void ClearEmptyQueryOutputs(
+    __gm__ uint32_t* locations, __gm__ uint32_t* query_bitmap) {
+    for (uint32_t i = threadIdx.x; i < nextgen::kPrefetchTopK; i += 512U) {
+        asc_stcg(locations + i, UINT32_MAX);
+    }
+    for (uint32_t i = threadIdx.x; i < kFinalizeBitmapWordsPerQuery; i += 512U) {
+        asc_stcg(query_bitmap + i, 0U);
+    }
+    asc_threadfence();
+    asc_syncthreads();
+}
+
 __aicore__ inline bool IsGlobalStageReadyForFinalize(
-    __gm__ const nextgen::NextgenPrefetchArgs* prefetch, uint32_t query) {
+    __gm__ const nextgen::NextgenPrefetchArgs* prefetch, uint32_t query,
+    uint32_t visible) {
     if (!prefetch || query >= nextgen::kStageStatusLanes ||
         !prefetch->global_stage_status ||
         (prefetch->global_stage_status & 63U) != 0U ||
@@ -65,7 +81,8 @@ __aicore__ inline bool IsGlobalStageReadyForFinalize(
     return expected == prefetch->expected_global_epoch &&
         published == prefetch->expected_global_epoch &&
         error == 0U &&
-        (code == nextgen::kStageComplete || code == nextgen::kStageEmpty);
+        ((code == nextgen::kStageEmpty && visible == 0U) ||
+         (code == nextgen::kStageComplete && visible != 0U));
 }
 
 __aicore__ inline void RunLiFinalize(GM_ADDR bindings, GM_ADDR prefetch_args_addr) {
@@ -134,12 +151,18 @@ __aicore__ inline void RunLiFinalize(GM_ADDR bindings, GM_ADDR prefetch_args_add
             !prefetch->local_stage_status ||
             (prefetch->local_stage_status & 63U) != 0U ||
             prefetch->local_stage_status_bytes != nextgen::kStageStatusBytes ||
+            !prefetch->visible_lengths ||
+            (prefetch->visible_lengths & (nextgen::kPrefetchAlignment - 1U)) != 0U ||
+            prefetch->visible_lengths_bytes != 16U * 4U * sizeof(uint32_t) ||
             (prefetch->flags & (nextgen::kPrefetchFlagValidateGlobalStatus |
-                                nextgen::kPrefetchFlagValidateUpstreamStatus)) !=
+                                nextgen::kPrefetchFlagValidateUpstreamStatus |
+                                nextgen::kPrefetchFlagValidateVisibleLengths)) !=
                 (nextgen::kPrefetchFlagValidateGlobalStatus |
-                 nextgen::kPrefetchFlagValidateUpstreamStatus) ||
+                 nextgen::kPrefetchFlagValidateUpstreamStatus |
+                 nextgen::kPrefetchFlagValidateVisibleLengths) ||
             (prefetch->flags & ~(nextgen::kPrefetchFlagValidateGlobalStatus |
-                                 nextgen::kPrefetchFlagValidateUpstreamStatus)) != 0U) {
+                                 nextgen::kPrefetchFlagValidateUpstreamStatus |
+                                 nextgen::kPrefetchFlagValidateVisibleLengths)) != 0U) {
             return;
         }
         for (uint32_t i = 0; i < 8; ++i) {
@@ -207,10 +230,39 @@ __aicore__ inline void RunLiFinalize(GM_ADDR bindings, GM_ADDR prefetch_args_add
             return;
         }
 
-        // Device-side pre-consumption Gate: never call FinalizeExternalTopK
-        // with a stale, incomplete, empty-invalid, or failed Global TopK row.
-        if (!IsGlobalStageReadyForFinalize(prefetch, query)) {
+        const uint32_t visible = ReadGmByPassDCache<uint32_t>(
+            reinterpret_cast<__gm__ uint32_t*>(prefetch->visible_lengths) + query);
+        if (visible > shape.history ||
+            (visible != 0U && visible < nextgen::kPrefetchTopK)) {
+            error_word[0] = kFinalizeVisibleLengthInvalid;
+            kvaf_device::CleanCacheLines(
+                reinterpret_cast<__gm__ uint8_t*>(error_word), 128);
+            return;
+        }
+
+        // Global Empty is valid only for a zero-visible query; Global Complete
+        // is valid only for a non-empty query. Never classify stale TopK data
+        // from an Empty row.
+        if (!IsGlobalStageReadyForFinalize(prefetch, query, visible)) {
             error_word[0] = kFinalizeGlobalStageIncomplete;
+            kvaf_device::CleanCacheLines(
+                reinterpret_cast<__gm__ uint8_t*>(error_word), 128);
+            return;
+        }
+
+        if (visible == 0U) {
+            auto ctx = reinterpret_cast<__gm__ rotating::Context*>(a[14]);
+            auto locations = reinterpret_cast<__gm__ uint32_t*>(ctx->locations) +
+                uint64_t(query) * nextgen::kPrefetchTopK;
+            auto query_bitmap = reinterpret_cast<__gm__ uint32_t*>(
+                stream_args->queryBitmaps) +
+                uint64_t(query) * kFinalizeBitmapWordsPerQuery;
+            Simt::VF_CALL<ClearEmptyQueryOutputs>(
+                Simt::Dim3{512, 1, 1}, locations, query_bitmap);
+            SetFlag<HardEvent::V_S>(EVENT_ID0);
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+            error_word[nextgen::kPrefetchQueryFinalizeEpochWord] =
+                prefetch->expected_global_epoch;
             kvaf_device::CleanCacheLines(
                 reinterpret_cast<__gm__ uint8_t*>(error_word), 128);
             return;
