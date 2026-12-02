@@ -9,40 +9,24 @@ cann=${ASCEND_HOME_PATH:-/usr/local/Ascend/cann}
 soc=${LIFETCH_SOC:-Ascend950PR_9599}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
-source_dir=${LIFETCH_NATIVE_SRC:-$cann/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/quant_lightning_indexer}
-find_source() {
-    local directory=$1 pattern=$2 description=$3 alternate=${4:-$2}
-    local -a matches=()
-    if [[ -d "$directory" ]]; then
-        while IFS= read -r path; do matches+=("$path"); done < <(
-            find -L "$directory" -type f \( -path "$pattern" -o -path "$alternate" \) -print | sort
-        )
-    fi
-    if [[ ${#matches[@]} != 1 ]]; then
-        printf 'Expected one %s under %s, found %s\n' "$description" "$directory" "${#matches[@]}" >&2
-        if [[ ${#matches[@]} != 0 ]]; then
-            printf '  %s\n' "${matches[@]}" >&2
-        elif [[ -d "$directory" ]]; then
-            find -L "$directory" -maxdepth 4 -type f -print | head -40 >&2 || true
-        fi
-        return 1
-    fi
-    printf '%s\n' "${matches[0]}"
-}
-native_header=$(find_source "$source_dir" '*/arch35/quant_lightning_indexer_kernel.h' 'arch35 native LI kernel header' '*/arch35/quant_lightning_indexer_kernel_arch35.h')
-native_root=$(dirname "$(dirname "$native_header")")
-vector_header=$(find_source "$(dirname "$native_header")" '*/quant_lightning_indexer_service_vector.h' 'arch35 native LI vector header' '*/quant_lightning_indexer_service_vector_arch35.h')
-common_source=${LIFETCH_NATIVE_COMMON_SRC:-$(dirname "$source_dir")/lightning_indexer}
-common_header=$(find_source "$common_source" '*/lightning_indexer_common.h' 'native LI common header')
-common_dir=$(dirname "$common_header")
-printf 'Native LI kernel: %s\nNative LI common: %s\n' "$native_header" "$common_header"
-mkdir -p "$out/source/fixture"
+upstream=${LIFETCH_OPS_TRANSFORMER:-$(dirname "$out")/ops-transformer-v9.2.0}
+revision=dff221330eecd2132233b1e73ed1072cd8925140
+if [[ ! -d "$upstream" ]]; then
+    git clone --depth 1 --branch v9.2.0 https://gitcode.com/cann/ops-transformer.git "$upstream"
+fi
+actual_revision=$(git -C "$upstream" rev-parse HEAD)
+if [[ "$actual_revision" != "$revision" ]]; then
+    echo "Expected ops-transformer v9.2.0 ($revision), got $actual_revision in $upstream" >&2
+    exit 1
+fi
+git -C "$upstream" diff --quiet HEAD || { echo "Source checkout has tracked changes: $upstream" >&2; exit 1; }
+echo "Native LI source: $upstream at $actual_revision"
 work=$out/source
+mkdir -p "$work/fixture"
+git -C "$upstream" archive "$revision" | tar -xf - -C "$work"
 cp "$assets"/{main.cpp,native_li_profile.cpp,CMakeLists.txt} "$work/"
-cp -R "$native_root"/. "$work/native/"
-cp -R "$common_dir"/. "$work/lightning_indexer/"
-
-python3 - "$work/native/arch35/$(basename "$native_header")" "$work/native/arch35/$(basename "$vector_header")" "$work/native_li_profile.cpp" <<'PY'
+native_arch=$work/attention/quant_lightning_indexer/op_kernel/arch35
+python3 - "$native_arch/quant_lightning_indexer_kernel_arch35.h" "$native_arch/quant_lightning_indexer_service_vector_arch35.h" "$work/native_li_profile.cpp" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -59,9 +43,16 @@ s = s.replace(needle, needle + '''
     GM_ADDR profileOutput = nullptr;
     uint64_t scoreBegin = 0;
 ''')
-a = s.index('        vectorService.ProcessVec1(runInfo);')
-b = s.index('\n        }', a) + len('\n        }')
-assert 'vectorService.ProcessTopK(runInfo);' in s[a:b]
+kernel_start = s.index('::ProcessBaseBlock(')
+calls = re.search(
+    r'(?m)^        vectorService\.ProcessVec1\((\w+)\);[^\n]*\n'
+    r'        if \(\1\.isLastS2InnerLoop\) \{[^\n]*\n'
+    r'            vectorService\.ProcessTopK\(\1\);[^\n]*\n        }',
+    s[kernel_start:],
+)
+if not calls:
+    raise SystemExit(f'Cannot locate score-to-TopK transition in {p}')
+a, b = (kernel_start + offset for offset in calls.span())
 s = s[:a] + '''        if (profileOutput && runInfo.isFirstS2InnerLoop) scoreBegin = GetSystemCycle();
         vectorService.ProcessVec1(runInfo);
         if (runInfo.isLastS2InnerLoop) {
@@ -84,7 +75,7 @@ s = s[:a] + '''        if (profileOutput && runInfo.isFirstS2InnerLoop) scoreBeg
                 output.SetValue(slot + 4, done);
                 DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(output[slot]);
             }
-        }''' + s[b:]
+        }'''.replace('runInfo', calls[1]) + s[b:]
 p.write_text(s)
 p = vector
 s = p.read_text()
