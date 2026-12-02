@@ -891,6 +891,14 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
                                         gSize_, curAivS1ProcNum);
     }
     KVIP_TRACE_END(scoreScope);
+#if KVIP_LARGE_BATCH_LI && !V9_UBMEM && KVIP_BS32_EARLY_CREDIT
+    // QK input and MTE3 output occupy separate UB banks. PIPE_V orders
+    // this credit after the final VF read. Score publication stays below.
+    const bool earlyQkCredit = !scoreOnly && runtimeShape_.batch == 32;
+    if (earlyQkCredit) {
+        CrossCoreSetFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_V>(QLICommon::ConstInfo::CROSS_VC_EVENT + pingpong);
+    }
+#endif
 #if !V9_UBMEM
     if (info.LoadQuery()) {
 #else
@@ -967,6 +975,9 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
 #endif
     KVIP_TRACE_END(outputScope);
     SetFlag<HardEvent::MTE3_V>(VEC1_MTE3_V_EVENT + pingpong);
+#if KVIP_LARGE_BATCH_LI && !V9_UBMEM && KVIP_BS32_EARLY_CREDIT
+    if (earlyQkCredit) return;
+#endif
     CrossCoreSetFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_V>(QLICommon::ConstInfo::CROSS_VC_EVENT + pingpong);   //V核处理完，通知C核可以把mm1Res搬运到UB
 }
 

@@ -733,7 +733,11 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
 #if KVIP_STAGE_TRACE
         // Capture the boundary tiles of each scan, retaining full-scan enclosing spans.
         kvip_trace::ScanSample pipeSample;
-        if (stageTrace_ && (tile == begin || tile + 1 == end)) {
+        bool firstReuse = false;
+#if KVIP_LARGE_BATCH_LI
+        firstReuse = runtimeShape_.batch == 32 && shard == 0 && tile == begin + 2;
+#endif
+        if (stageTrace_ && (tile == begin || tile + 1 == end || firstReuse)) {
             uint32_t firstQuery = kvip_trace::kAllQueries;
             if ASCEND_IS_AIV { firstQuery = (tmpBlockIdx % 2) * 2; }
             pipeSample = {stageTrace_, traceKernel_, traceWindow_,

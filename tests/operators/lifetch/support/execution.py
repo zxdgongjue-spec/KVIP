@@ -3741,7 +3741,8 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
             nonlocal pending
             pending = False
     # Multi-round validation also advances the host LRU for the next input.
-    compact = config.mode == "bench" and len(sequence.rounds) == 1
+    credit_ab = getattr(config, 'credit_ab_arm', None)
+    compact = config.mode == "bench" and len(sequence.rounds) == 1 and not credit_ab
 
     def validate_all(inputs, label):
         nonlocal pending
@@ -3756,6 +3757,10 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
             elif fused:
                 state.check_completion()
         pending = False
+    def credit_traffic():
+        from credit_ab import replay_traffic
+        return [replay_traffic(state.rotating) for state in states]
+
     resources = None
     try:
         for state in states:
@@ -3849,8 +3854,33 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
             finally:
                 if business is not None and not pending:
                     business.detach(stream)
+            timing = dict(graph_calls=1, timing_protocol='external_msprof')
+            if credit_ab and checks.status == 'PASS':
+                timing.update(credit_ab_arm=credit_ab, traffic=credit_traffic())
             return dict(correctness=checks.status, failures=checks.failures, replay_marker=marker,
-                        all_rounds=dict(graph_calls=1, timing_protocol='external_msprof'))
+                        all_rounds=timing)
+        if credit_ab:
+            inputs = next(iter(sequence))
+            begin = torch.npu.Event(enable_timing=True)
+            end = torch.npu.Event(enable_timing=True)
+            values, traffic = [], []
+            for _ in range(5):
+                for state in states:
+                    state.reset()
+                stream.synchronize()
+                begin.record(stream)
+                replay()
+                end.record(stream)
+                end.synchronize()
+                pending = False
+                values.append(begin.elapsed_time(end) * 1000 / len(states))
+                validate_all(inputs, 'measured')
+                if checks.status == 'PASS':
+                    traffic.append(credit_traffic())
+            return dict(correctness=checks.status, failures=checks.failures,
+                        all_rounds=dict(**timing_summary(values), graph_calls=len(states),
+                                        measured_graphs=len(values), timing_protocol='event_only',
+                                        credit_ab_arm=credit_ab, traffic=traffic))
         rounds = {}
         for inputs in sequence:
             before = []
@@ -4054,7 +4084,10 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
             if config.transport == 'urma':
                 (library,) = build_libraries(
                     cache_dir=build / 'lifetch', cann=cann, headers=headers, soc=soc,
-                    stage_trace=bool(getattr(config, 'business_trace_output', None)))
+                    stage_trace=bool(getattr(config, 'business_trace_output', None)),
+                    bs32_early_credit=getattr(config, 'credit_ab_arm', None) == 'early')
+                if getattr(config, 'credit_ab_arm', None):
+                    replay_stage(f"credit_ab_arm={config.credit_ab_arm} library={library}")
             else:
                 shape = UbmemGeometry(g['batch'], g['history'], g['resident'], g['heads'], width,
                                       aics, config.intermediate_fetches, soc)
@@ -4114,7 +4147,9 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                 else:
                     replica = NativeReplayState(torch, torch_npu, runtime, expanded, initial, pages, device=device)
                 batch_states.append(replica)
-            replay_stage(f'one graph with {len(batch_states)} independent inputs; event + profiler')
+            mode = ('event only' if getattr(config, 'credit_ab_arm', None)
+                    and not getattr(config, 'external_msprof', False) else 'event + profiler')
+            replay_stage(f'one graph with {len(batch_states)} independent inputs; {mode}')
             result = measure_replay_batch(torch, batch_states, sequence, config, directory, fused=fused)
             if checks.failures:
                 result['correctness'] = 'FAIL'
@@ -4263,7 +4298,10 @@ def run_synthetic_batch(config, directory, *, shared_pool=None):
         results = {}
         fused_trace_only = getattr(config, 'external_msprof', False) and getattr(
             config, 'external_msprof_fused_only', False)
-        routes = ('fused',) if fused_trace_only else ('serial', 'fused')
+        credit_ab = getattr(config, 'credit_ab_arm', None)
+        if credit_ab and (credit_ab not in ('native', 'early') or batch != 32 or config.transport != 'urma'):
+            raise ValueError('BS32 early credit experiment requires native URMA BS32 and a known arm')
+        routes = ('fused',) if fused_trace_only or credit_ab else ('serial', 'fused')
         for name in routes:
             results[name] = run_path(config, folder / name, sequence, pages,
                                      fused=name == 'fused', shared_pool=shared_pool)
