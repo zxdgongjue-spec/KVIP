@@ -339,7 +339,50 @@ The new feature-only Effective Capacity evaluator avoids constructing a full Pla
 
 The C++ Oracle compares all MFeatures fields against production mf() for 104 candidate Targets in the fixed counterexample, including the integer band and coarse points outside it. All comparisons pass. The final candidate is also rebuilt and validated through production pack_mtp() and PackDevicePlan().
 
-No production source has been changed. No A5 NPU testing has been performed.
+### Half-percent Grid：C++ source-coupled Host Oracle（2026-12-02）
+
+The C++ Oracle now includes a test-only half-percent Target Grid:
+
+- Evaluate 100.0% through 105.0% of Geometry.lower in 0.5-percentage-point increments.
+- Retain the legacy coarse Target ratios outside the refined band.
+- Deduplicate integer Targets and use the same feature-only evaluator, 105% load envelope and production Cost tie-break.
+- Rebuild the selected Plan through the production effective_capacity() path, then validate MtpPacked and DevicePlan.
+
+PR-triggered CI evidence:
+
+- Commit: `75b1f19cf609962ef33ca3779e102fcc6e9d02f7`
+- Workflow run: `46831376918` (run #52)
+- GCC 13.3.0 / Ubuntu 24.04
+- C++17 build with `-Wall -Wextra -Werror`: PASS
+- V07–V10 baseline parity: PASS
+- Half-grid feature-evaluator parity is included in the 104-target MFeatures comparison: PASS
+- Half-grid MtpPacked / DevicePlan validation: PASS
+- Full Host Oracle: PASS
+
+For the fixed long-sequence Target Sweep counterexample:
+
+| Metric | Full Sweep | Quarter-percent Grid | Half-percent Grid |
+|---|---:|---:|---:|
+| Selected Target | 1952 | 1955 | 1955 |
+| Model Cost | 557.958821 | 558.474382 | 558.474382 |
+| Model-cost regret | 0 | 0.515560 | 0.515560 |
+| Feasible candidates | 2159 | 26 | 16 |
+
+Both grids select Effective and produce the same selected Target / model cost for this counterexample. This is one fixed case only; it does not replace the 220-case source-replica result or establish holdout-wide equivalence.
+
+The same CI run reported the following 100-sample Host timings (10 warmups; generic Ubuntu runner):
+
+| Strategy | P50 (us) | P95 (us) | P99 (us) |
+|---|---:|---:|---:|
+| Current nine-point Planner | 62.813 | 69.433 | 75.141 |
+| Half-percent Grid | 82.412 | 90.474 | 95.121 |
+| Quarter-percent Grid | 106.318 | 114.430 | 132.927 |
+| Feature-only Full Band | 292.823 | 305.643 | 320.595 |
+| Plan-per-Target Full Band | 355.126 | 364.910 | 370.339 |
+
+On this runner, Half-percent Grid is about 1.31x the current Planner P50, compared with 1.69x for Quarter-percent Grid. These timings are diagnostic only: they are from a generic CI CPU, use a fixed sequential benchmark order, and are not A5 Host measurements. A paired/interleaved benchmark on the A5 server CPU is still required.
+
+No production Planner source has been changed. No A5 NPU testing has been performed.
 
 ## 11. Next steps
 
