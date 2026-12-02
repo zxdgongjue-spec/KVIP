@@ -9,6 +9,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -578,7 +579,9 @@ Choice select_plan_band(const Geometry& g, bool baseline,
         }
     }
     EffectiveResult effective;
-    if (search_mode == 3) {
+    if (search_mode == 4) {
+        effective = choose_effective(g, true);
+    } else if (search_mode == 3) {
         effective = choose_effective_half_grid_summary(g);
     } else if (search_mode == 2) {
         effective = choose_effective_grid_summary(g);
@@ -1087,6 +1090,203 @@ void run_target_sweep_counterexample() {
               << '\n';
 }
 
+
+void run_target_grid_holdout_matrix() {
+    constexpr int kCases = 12;
+    constexpr int kGapValues[] = {0, 1, 127, 128, 129, 255, 256};
+    constexpr int kRandomTileValues[] = {
+        19, 32, 64, 128, 256, 512, 1024, 2048, 4096};
+    std::mt19937 rng(0x20261202U);
+
+    int grid_strategy_matches = 0;
+    int half_grid_strategy_matches = 0;
+    int summary_parity_total = 0;
+    double max_abs_grid_cost_delta = 0.0;
+    double max_abs_half_grid_cost_delta = 0.0;
+
+    for (int case_id = 0; case_id < kCases; ++case_id) {
+        std::array<uint32_t, B> key_lengths{};
+        std::array<uint32_t, B> gaps{};
+        std::array<uint32_t, B> actual_q{};
+        std::array<uint32_t, B * Q> visible{};
+
+        // Q2 empty-group cases are included while keeping the production
+        // Geometry contract: every request has >=2 valid queries and the
+        // batch has 56..64 valid queries in total.
+        const int q2_count = case_id % 5;
+        const int q3_count =
+            (case_id * 3 + 1) % (9 - 2 * q2_count);
+        for (int b = 0; b < B; ++b) {
+            const int qn = b < q2_count ? 2 :
+                (b < q2_count + q3_count ? 3 : 4);
+            actual_q[b] = static_cast<uint32_t>(qn);
+
+            int tiles = 0;
+            switch (case_id) {
+                case 0: tiles = 17; break;                         // short boundary
+                case 1: tiles = 19; break;                         // first gap-safe length
+                case 2: tiles = b < 2 ? 4096 : 512; break;         // 2 long + 14 short
+                case 3: tiles = b < 8 ? 4096 : 1024; break;        // 8 long + 8 short
+                case 4: tiles = b == 0 ? 4096 : 256; break;        // 1 long + 15 short
+                case 5: tiles = b < 4 ? 2048 : 512; break;         // 4 long + 12 short
+                case 6: tiles = b < 8 ? 1024 : 256; break;         // medium / short
+                case 7: tiles = b % 4 == 0 ? 4096 :
+                                (b % 4 == 1 ? 2048 :
+                                 (b % 4 == 2 ? 512 : 128)); break;
+                case 8: tiles = kRandomTileValues[rng() %
+                                      (sizeof(kRandomTileValues) /
+                                       sizeof(kRandomTileValues[0]))]; break;
+                case 9: tiles = b < 2 ? 3072 : (b < 8 ? 1024 : 256); break;
+                case 10: tiles = b % 3 == 0 ? 4096 :
+                                 (b % 3 == 1 ? 256 : 1024); break;
+                default: tiles = b < 4 ? 4096 : (b < 12 ? 512 : 64); break;
+            }
+            key_lengths[b] = static_cast<uint32_t>(tiles * TILE);
+
+            uint32_t gap = case_id == 0 ? 0U :
+                static_cast<uint32_t>(
+                    kGapValues[(b + case_id * 2) %
+                               (sizeof(kGapValues) / sizeof(kGapValues[0]))]);
+            const uint32_t min_visible =
+                static_cast<uint32_t>(K) + actual_q[b] - 1U;
+            if (key_lengths[b] < min_visible + gap) gap = 0;
+            gaps[b] = gap;
+        }
+
+        build_visible(key_lengths, gaps, actual_q, visible);
+        Geometry g;
+        require(geometry(key_lengths.data(), visible.data(), g),
+                "Holdout matrix: generated invalid Geometry");
+
+        const Choice full_choice = select_plan_band(g, false, 4);
+        const Choice grid_choice = select_plan_band(g, false, 2);
+        const Choice half_grid_choice = select_plan_band(g, false, 3);
+        const EffectiveResult grid_effective =
+            choose_effective_grid_summary(g);
+        const EffectiveResult half_grid_effective =
+            choose_effective_half_grid_summary(g);
+
+        const auto order = effective_order(g);
+        std::vector<int> targets;
+        for (int pct_quarters = 400; pct_quarters <= 420; ++pct_quarters) {
+            targets.push_back(ceildiv(g.lower * pct_quarters, 400));
+        }
+        for (int pct_halves = 200; pct_halves <= 210; ++pct_halves) {
+            targets.push_back(ceildiv(g.lower * pct_halves, 200));
+        }
+        constexpr int kCoarsePct[] = {100, 102, 105, 110, 115, 120, 130, 150, 200};
+        for (int pct : kCoarsePct) {
+            targets.push_back(ceildiv(g.lower * pct, 100));
+        }
+        std::sort(targets.begin(), targets.end());
+        targets.erase(
+            std::remove_if(targets.begin(), targets.end(),
+                [&](int target) {
+                    return target < g.lower || target > g.upper;
+                }),
+            targets.end());
+        targets.erase(std::unique(targets.begin(), targets.end()),
+                      targets.end());
+
+        int case_parity = 0;
+        for (int target : targets) {
+            Plan reference_plan;
+            const bool reference_ok =
+                effective_capacity(g, order, target, reference_plan);
+            MFeatures reference_features;
+            if (reference_ok) {
+                reference_features = mf(reference_plan, g, true);
+            }
+            MFeatures summary_features;
+            const bool summary_ok =
+                effective_capacity_summary(g, order, target,
+                                           summary_features);
+            require(reference_ok == summary_ok,
+                    "Holdout matrix: feature-only feasibility mismatch");
+            if (reference_ok) {
+                require(same_mfeatures(reference_features, summary_features),
+                        "Holdout matrix: feature-only MFeatures mismatch");
+            }
+            ++case_parity;
+        }
+        summary_parity_total += case_parity;
+
+        require(pack_and_validate(
+                    full_choice.p, full_choice.f, full_choice.label,
+                    full_choice.mode, full_choice.predicted, full_choice.base,
+                    g, 524288, key_lengths.data(), visible.data()),
+                "Holdout matrix: Full Sweep selected Plan failed DevicePlan pack");
+        require(pack_and_validate(
+                    grid_effective.plan, grid_effective.features, Effective, 1,
+                    grid_effective.predicted, full_choice.base, g, 524288,
+                    key_lengths.data(), visible.data()),
+                "Holdout matrix: quarter-grid Effective Plan failed DevicePlan pack");
+        require(pack_and_validate(
+                    half_grid_effective.plan, half_grid_effective.features,
+                    Effective, 1, half_grid_effective.predicted,
+                    full_choice.base, g, 524288,
+                    key_lengths.data(), visible.data()),
+                "Holdout matrix: half-grid Effective Plan failed DevicePlan pack");
+        require(pack_and_validate(
+                    grid_choice.p, grid_choice.f, grid_choice.label,
+                    grid_choice.mode, grid_choice.predicted, grid_choice.base,
+                    g, 524288, key_lengths.data(), visible.data()),
+                "Holdout matrix: quarter-grid full Planner Plan failed DevicePlan pack");
+        require(pack_and_validate(
+                    half_grid_choice.p, half_grid_choice.f,
+                    half_grid_choice.label, half_grid_choice.mode,
+                    half_grid_choice.predicted, half_grid_choice.base,
+                    g, 524288, key_lengths.data(), visible.data()),
+                "Holdout matrix: half-grid full Planner Plan failed DevicePlan pack");
+
+        const bool grid_match = grid_choice.label == full_choice.label;
+        const bool half_grid_match =
+            half_grid_choice.label == full_choice.label;
+        grid_strategy_matches += grid_match ? 1 : 0;
+        half_grid_strategy_matches += half_grid_match ? 1 : 0;
+        const double grid_delta =
+            grid_choice.predicted - full_choice.predicted;
+        const double half_grid_delta =
+            half_grid_choice.predicted - full_choice.predicted;
+        max_abs_grid_cost_delta =
+            std::max(max_abs_grid_cost_delta, std::abs(grid_delta));
+        max_abs_half_grid_cost_delta =
+            std::max(max_abs_half_grid_cost_delta, std::abs(half_grid_delta));
+
+        std::cout << "P1_HOLDOUT_CASE_PASS"
+                  << " case=" << case_id
+                  << " q2_requests=" << q2_count
+                  << " q3_requests=" << q3_count
+                  << " valid_queries=" << std::accumulate(
+                         actual_q.begin(), actual_q.end(), 0U)
+                  << " lower=" << g.lower
+                  << " upper=" << g.upper
+                  << " full_label=" << full_choice.label
+                  << " grid_label=" << grid_choice.label
+                  << " half_grid_label=" << half_grid_choice.label
+                  << " grid_cost_delta=" << std::fixed
+                  << std::setprecision(6) << grid_delta
+                  << " half_grid_cost_delta=" << half_grid_delta
+                  << " grid_target=" << grid_effective.target
+                  << " half_grid_target=" << half_grid_effective.target
+                  << " parity_targets=" << case_parity
+                  << '\\n';
+    }
+
+    require(summary_parity_total > 0,
+            "Holdout matrix: no summary parity targets were tested");
+    std::cout << "P1_HOLDOUT_MATRIX_PASS"
+              << " cases=" << kCases
+              << " grid_strategy_matches=" << grid_strategy_matches
+              << " half_grid_strategy_matches=" << half_grid_strategy_matches
+              << " summary_parity_targets=" << summary_parity_total
+              << " grid_max_abs_cost_delta=" << std::fixed
+              << std::setprecision(6) << max_abs_grid_cost_delta
+              << " half_grid_max_abs_cost_delta="
+              << max_abs_half_grid_cost_delta
+              << '\\n';
+}
+
 void run_general_ranking_counterexample() {
     // This valid MTP shape demonstrates that the General candidate selected
     // by estimate(features(plan), lengths) need not minimize the production
@@ -1213,6 +1413,7 @@ int main() {
                        Split4, 44, 341.15822845424657);
 
         run_target_sweep_counterexample();
+        run_target_grid_holdout_matrix();
         run_general_ranking_counterexample();
         std::cout << "NEXTGEN_PLANNER_P1_ORACLE_PASS\n";
         return 0;
