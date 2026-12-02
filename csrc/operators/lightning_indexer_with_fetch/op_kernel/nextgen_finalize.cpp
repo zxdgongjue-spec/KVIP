@@ -24,7 +24,7 @@ using Type=QLIType<fp8_e4m3fn_t,fp8_e4m3fn_t,int32_t,true,
 constexpr uint32_t kFinalizeGlobalStageIncomplete = 1U << 18;
 
 __aicore__ inline bool IsGlobalStageReadyForFinalize(
-    const nextgen::NextgenPrefetchArgs* prefetch, uint32_t query) {
+    __gm__ const nextgen::NextgenPrefetchArgs* prefetch, uint32_t query) {
     if (!prefetch || query >= nextgen::kStageStatusLanes ||
         !prefetch->global_stage_status ||
         (prefetch->global_stage_status & 63U) != 0U ||
