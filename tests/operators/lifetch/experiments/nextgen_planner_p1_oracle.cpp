@@ -767,7 +767,10 @@ void run_target_sweep_counterexample() {
     const EffectiveResult band = choose_effective(g, false, true);
     const EffectiveResult streaming_band =
         choose_effective_band_streaming(g);
+    const EffectiveResult summary_band =
+        choose_effective_band_summary(g);
     const Choice reduced_choice = select_plan_band(g, false);
+    const Choice summary_choice = select_plan_band(g, false, true);
     const double required = std::max(5.0, 0.05 * current.base);
     const bool sweep_passes_gate =
         current.base - sweep.predicted + 1e-8 >= required;
@@ -790,10 +793,42 @@ void run_target_sweep_counterexample() {
                 same(streaming_band.plan, sweep.plan) &&
                 std::abs(streaming_band.predicted - sweep.predicted) < 1e-8,
             "Streaming Reduced Band differs from exhaustive Target Sweep");
+    require(summary_band.target == sweep.target &&
+                same(summary_band.plan, sweep.plan) &&
+                std::abs(summary_band.predicted - sweep.predicted) < 1e-8,
+            "Feature-only Reduced Band differs from exhaustive Target Sweep");
     require(reduced_choice.label == Effective &&
                 same(reduced_choice.p, sweep.plan) &&
                 std::abs(reduced_choice.predicted - sweep.predicted) < 1e-8,
             "Reduced-band full Planner did not select the sweep winner");
+    require(summary_choice.label == Effective &&
+                same(summary_choice.p, sweep.plan) &&
+                std::abs(summary_choice.predicted - sweep.predicted) < 1e-8,
+            "Feature-only full Planner did not select the sweep winner");
+
+    const auto row_order = effective_order(g);
+    const int band_upper = std::min(g.upper, ceildiv(g.lower * 105, 100));
+    int summary_parity_targets = 0;
+    for (int target = g.lower; target <= band_upper; ++target) {
+        Plan reference_plan;
+        const bool reference_ok =
+            effective_capacity(g, row_order, target, reference_plan);
+        MFeatures reference_features;
+        if (reference_ok) reference_features = mf(reference_plan, g, true);
+        MFeatures summary_features;
+        const bool summary_ok =
+            effective_capacity_summary(g, row_order, target,
+                                       summary_features);
+        require(reference_ok == summary_ok,
+                "Feature-only evaluator feasibility mismatch");
+        if (reference_ok) {
+            require(same_mfeatures(reference_features, summary_features),
+                    "Feature-only evaluator MFeatures mismatch");
+        }
+        ++summary_parity_targets;
+    }
+    require(summary_parity_targets == band_upper - g.lower + 1,
+            "Feature-only parity did not cover the full Reduced Band");
     require(changes_selection,
             "Target Sweep did not change final strategy in counterexample");
     require(pack_and_validate(
@@ -806,21 +841,34 @@ void run_target_sweep_counterexample() {
                 band.predicted, current.base, g, 524288,
                 key_lengths.data(), visible.data()),
             "Reduced-band candidate failed DevicePlan pack");
+    require(pack_and_validate(
+                summary_band.plan, summary_band.features, Effective, 1,
+                summary_band.predicted, current.base, g, 524288,
+                key_lengths.data(), visible.data()),
+            "Feature-only candidate failed DevicePlan pack");
 
     MtpPacked current_packed{};
     MtpPacked reduced_packed{};
+    MtpPacked summary_packed{};
     require(mtp_plan(key_lengths.data(), visible.data(), 1,
                      &current_packed) == 0,
             "Production mtp_plan failed on target-sweep case");
     require(mtp_plan_reduced(key_lengths.data(), visible.data(), 1,
                              &reduced_packed) == 0,
             "Reduced-band mtp_plan failed on target-sweep case");
+    require(mtp_plan_summary(key_lengths.data(), visible.data(), 1,
+                             &summary_packed) == 0,
+            "Feature-only mtp_plan failed on target-sweep case");
     require(current_packed.label == static_cast<uint32_t>(current.label),
             "Production mtp_plan output label mismatch");
     require(reduced_packed.label == Effective &&
                 reduced_packed.n == static_cast<uint32_t>(sweep.plan.n) &&
                 std::abs(reduced_packed.predicted - sweep.predicted) < 1e-8,
             "Reduced-band mtp_plan output mismatch");
+    require(summary_packed.label == Effective &&
+                summary_packed.n == static_cast<uint32_t>(sweep.plan.n) &&
+                std::abs(summary_packed.predicted - sweep.predicted) < 1e-8,
+            "Feature-only mtp_plan output mismatch");
 
     const TimingSummary current_timing = benchmark_host([&]() {
         return mtp_plan(key_lengths.data(), visible.data(), 1,
@@ -829,6 +877,10 @@ void run_target_sweep_counterexample() {
     const TimingSummary reduced_timing = benchmark_host([&]() {
         return mtp_plan_reduced(key_lengths.data(), visible.data(), 1,
                                 &reduced_packed);
+    }, 10, 100);
+    const TimingSummary summary_timing = benchmark_host([&]() {
+        return mtp_plan_summary(key_lengths.data(), visible.data(), 1,
+                                &summary_packed);
     }, 10, 100);
     std::cout << "P1_HOST_BENCHMARK_PASS"
               << " samples=100 warmup=10"
@@ -839,6 +891,9 @@ void run_target_sweep_counterexample() {
               << " reduced_p50_us=" << reduced_timing.p50
               << " reduced_p95_us=" << reduced_timing.p95
               << " reduced_p99_us=" << reduced_timing.p99
+              << " summary_p50_us=" << summary_timing.p50
+              << " summary_p95_us=" << summary_timing.p95
+              << " summary_p99_us=" << summary_timing.p99
               << " host=execution_environment"
               << '\n';
 
