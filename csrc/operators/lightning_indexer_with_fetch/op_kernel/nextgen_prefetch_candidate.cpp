@@ -232,8 +232,14 @@ __aicore__ inline bool ValidateCandidateArgs(
         stream_args->resident != args->resident ||
         !stream_args->queryErrors ||
         (stream_args->queryErrors & (kPrefetchAlignment - 1U)) != 0U ||
+        !stream_args->queryBitmaps ||
+        (stream_args->queryBitmaps & (kPrefetchAlignment - 1U)) != 0U ||
+        ((stream_args->prefetchCount & 0x80000000U) &&
+         (!stream_args->times ||
+          (stream_args->times & (kPrefetchAlignment - 1U)) != 0U)) ||
         (ctx->locations & (kPrefetchAlignment - 1U)) != 0U ||
-        !ctx->locations || !args->global_topk_ids) {
+        !ctx->locations || !ctx->rows || !ctx->mapping || !ctx->lruSlots ||
+        !args->global_topk_ids) {
         return false;
     }
 

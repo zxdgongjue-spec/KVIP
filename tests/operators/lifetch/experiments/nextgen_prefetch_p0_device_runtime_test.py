@@ -298,8 +298,19 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     ).view(torch.int32).reshape(BATCH * QUERIES, QUERY_ERROR_STRIDE)
     host_args = aligned_buffer(torch, 128, 64, pin=True)
 
+    dev_context_metadata = aligned_buffer(torch, 4096, 128, device=device)
+    dev_query_bitmaps = aligned_buffer(
+        torch, BATCH * QUERIES * ((RESIDENT + 31) // 32) * 4,
+        128, device=device
+    )
+
     ctx = RotatingContext()
     ctx.locations = dev_locations.data_ptr()
+    # Candidate does not dereference these metadata arrays; the real Finalize
+    # path does. Supply valid aligned non-null owners in the synthetic fixture.
+    ctx.rows = dev_context_metadata.data_ptr()
+    ctx.mapping = dev_context_metadata.data_ptr()
+    ctx.lruSlots = dev_context_metadata.data_ptr()
     ctx.shape.batch = BATCH
     ctx.shape.history = history
     ctx.shape.resident = RESIDENT
@@ -311,6 +322,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     stream_args.history = history
     stream_args.resident = RESIDENT
     stream_args.queryErrors = dev_query_errors.data_ptr()
+    stream_args.queryBitmaps = dev_query_bitmaps.data_ptr()
     ct.memmove(host_stream_args.data_ptr(), ct.byref(stream_args),
                ct.sizeof(stream_args))
 
@@ -527,6 +539,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
             stream_args_image = dev_stream_args.cpu().numpy().tobytes()
             stream_args_probe = StreamingArgs.from_buffer_copy(stream_args_image)
             assert stream_args_probe.queryErrors == dev_query_errors.data_ptr()
+            assert stream_args_probe.queryBitmaps == dev_query_bitmaps.data_ptr()
             print(
                 "PREFETCH_DEVICE_INPUT_PREFLIGHT_PASS",
                 json.dumps({

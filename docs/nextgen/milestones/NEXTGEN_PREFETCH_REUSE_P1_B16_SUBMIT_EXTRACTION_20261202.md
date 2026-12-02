@@ -52,3 +52,24 @@
 ## C2.1 build provenance hardening
 
 The unified C2.1 build runner now executes the P1 source-contract test and includes both `op_kernel/prefetch.h` and the contract test in `source-sha256.txt`. This closes the previous evidence gap where the modified Prefetch core header was compiled through the include graph but omitted from the source hash manifest. The CI also runs `git diff --check` and `bash -n` on the C2.1 runner.
+
+
+## P0-1 audit repair: Finalize ownership-before-write
+
+The Prefetch Finalize path now validates the descriptor, binding-array identity, Context ↔ StreamingWorkspace ownership, shape geometry, required QueryErrors/QueryBitmaps outputs, optional profiling output, and required Context metadata before clearing the per-query QueryError record. This closes the A/B cross-binding write window identified by the 2026-12-02 independent audit.
+
+Candidate independently checks the same Finalize prerequisites. This is important because the Host wrapper queues Candidate after Finalize: if Finalize rejects an invocation before it can safely write an error record, Candidate must not accept a stale Finalize epoch left by an earlier invocation.
+
+The Candidate A5 synthetic fixture now supplies aligned QueryBitmap and Context metadata owners so it continues to exercise the valid descriptor path.
+
+Host source-contract tests verify that all ownership/output checks precede the first QueryError write and that the Global gate remains before `FinalizeExternalTopK`. Device A/B canary fault-injection remains required on A5; static CI is not evidence of device memory non-mutation.
+
+### Required A5 canary case
+
+- Context A and StreamingWorkspace B are individually valid and same-shape.
+- Finalize bindings[14] and PrefetchArgs.context point to A.
+- Finalize bindings[15] and PrefetchArgs.streaming_workspace point to B.
+- StreamingWorkspace B.context points to B, not A.
+- Fill A.locations and B.queryErrors / B.queryBitmaps with distinct canaries.
+- Launch the Prefetch Finalize + Candidate wrapper.
+- Expected: no change to A.locations, B.queryErrors, or B.queryBitmaps; Candidate must not report a Filtered request from an old Finalize epoch.

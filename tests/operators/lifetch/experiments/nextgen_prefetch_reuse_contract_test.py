@@ -91,4 +91,52 @@ for name, passed in checks.items():
     require(passed, name)
     print(f"PASS {name}")
 
+finalize_path = root / "csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_finalize.cpp"
+finalize_source = finalize_path.read_text(encoding="utf-8")
+finalize_body = function_body(finalize_source, "RunLiFinalize(")
+
+finalize_checks = {
+    "Finalize validates Context/StreamingWorkspace ownership before mutation":
+        finalize_body.index("stream_args->context != prefetch->context")
+        < finalize_body.index("error_word[i] = 0U"),
+    "Finalize validates binding-array ownership before mutation":
+        finalize_body.index("prefetch->finalize_bindings != reinterpret_cast<uint64_t>(bindings)")
+        < finalize_body.index("error_word[i] = 0U"),
+    "Finalize validates QueryErrors and QueryBitmaps before mutation":
+        finalize_body.index("!stream_args->queryErrors")
+        < finalize_body.index("error_word[i] = 0U")
+        and finalize_body.index("!stream_args->queryBitmaps")
+        < finalize_body.index("error_word[i] = 0U"),
+    "Finalize validates Context Locations/Rows/Mapping/LRU before mutation":
+        all(finalize_body.index(x) < finalize_body.index("error_word[i] = 0U")
+            for x in ("!ctx->locations", "!ctx->rows", "!ctx->mapping", "!ctx->lruSlots")),
+    "Finalize Global gate remains before FinalizeExternalTopK":
+        finalize_body.index("error_word[i] = 0U")
+        < finalize_body.index("IsGlobalStageReadyForFinalize(prefetch, query)")
+        < finalize_body.index("FinalizeExternalTopK(query)"),
+}
+for name, passed in finalize_checks.items():
+    require(passed, name)
+    print(f"PASS {name}")
+
+candidate_path = root / "csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp"
+candidate_source = candidate_path.read_text(encoding="utf-8")
+candidate_validation = function_body(candidate_source, "ValidateCandidateArgs(")
+
+candidate_checks = {
+    "Candidate rejects a StreamingWorkspace owned by another Context":
+        "stream_args->context != args->context" in candidate_validation,
+    "Candidate rejects missing QueryBitmap output":
+        "!stream_args->queryBitmaps" in candidate_validation,
+    "Candidate rejects missing profiling output when profiling is enabled":
+        "stream_args->prefetchCount & 0x80000000U" in candidate_validation
+        and "!stream_args->times" in candidate_validation,
+    "Candidate rejects missing Context metadata used by Finalize":
+        all(x in candidate_validation for x in
+            ("!ctx->locations", "!ctx->rows", "!ctx->mapping", "!ctx->lruSlots")),
+}
+for name, passed in candidate_checks.items():
+    require(passed, name)
+    print(f"PASS {name}")
+
 print("NEXTGEN_PREFETCH_REUSE_P1_SOURCE_CONTRACT_PASS")

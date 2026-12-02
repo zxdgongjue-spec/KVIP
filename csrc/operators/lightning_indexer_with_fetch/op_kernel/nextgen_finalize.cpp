@@ -46,83 +46,145 @@ __aicore__ inline bool IsGlobalStageReadyForFinalize(
 }
 
 __aicore__ inline void RunLiFinalize(GM_ADDR bindings, GM_ADDR prefetch_args_addr) {
-    auto a=reinterpret_cast<__gm__ uint64_t*>(bindings);
-    auto prefetch=reinterpret_cast<__gm__ const nextgen::NextgenPrefetchArgs*>(
+    // Do not dereference a caller-provided descriptor or binding table until
+    // their basic address contracts have been checked.
+    if (!bindings ||
+        (reinterpret_cast<uint64_t>(bindings) & (alignof(uint64_t) - 1U)) != 0U ||
+        (prefetch_args_addr &&
+         (reinterpret_cast<uint64_t>(prefetch_args_addr) &
+          (alignof(nextgen::NextgenPrefetchArgs) - 1U)) != 0U)) {
+        return;
+    }
+    auto a = reinterpret_cast<__gm__ uint64_t*>(bindings);
+    auto prefetch = reinterpret_cast<__gm__ const nextgen::NextgenPrefetchArgs*>(
         prefetch_args_addr);
 #define P(i) reinterpret_cast<GM_ADDR>(a[i])
+
     if (!P(9) || !P(12) || !P(14) || !P(15)) return;
-    auto stream_args=reinterpret_cast<__gm__ pipeline_ab::Args*>(a[15]);
-    if (prefetch && (!stream_args || !stream_args->queryErrors ||
-        (stream_args->queryErrors & (nextgen::kPrefetchAlignment - 1U)) != 0U)) return;
-    auto shape=rotating::LoadRuntimeShape(
+    auto stream_args = reinterpret_cast<__gm__ pipeline_ab::Args*>(a[15]);
+
+    if (prefetch) {
+        // Validate the complete cross-object ownership contract before the
+        // first write to queryErrors, Locations, Bitmaps, or any workspace.
+        // Matching args->streaming_workspace to bindings[15] is not enough:
+        // that workspace must itself belong to Context A.
+        if (!stream_args ||
+            (a[15] & (nextgen::kPrefetchAlignment - 1U)) != 0U ||
+            prefetch->magic != nextgen::kPrefetchMagic ||
+            prefetch->abi_version != nextgen::kPrefetchAbiVersion ||
+            prefetch->struct_bytes != sizeof(nextgen::NextgenPrefetchArgs) ||
+            prefetch->expected_global_epoch == 0U ||
+            prefetch->finalize_bindings != reinterpret_cast<uint64_t>(bindings) ||
+            prefetch->global_topk_ids != a[9] ||
+            prefetch->context != a[14] ||
+            prefetch->streaming_workspace != a[15] ||
+            stream_args->context != prefetch->context ||
+            stream_args->history != prefetch->history ||
+            stream_args->resident != prefetch->resident ||
+            !stream_args->queryErrors ||
+            (stream_args->queryErrors & (nextgen::kPrefetchAlignment - 1U)) != 0U ||
+            !stream_args->queryBitmaps ||
+            (stream_args->queryBitmaps & (nextgen::kPrefetchAlignment - 1U)) != 0U ||
+            ((stream_args->prefetchCount & 0x80000000U) &&
+             (!stream_args->times ||
+              (stream_args->times & (nextgen::kPrefetchAlignment - 1U)) != 0U)) ||
+            prefetch->batch != 16U ||
+            prefetch->history < 32768U || prefetch->history > 524288U ||
+            (prefetch->history & 255U) != 0U ||
+            prefetch->resident != 16384U ||
+            prefetch->token_bytes == 0U ||
+            prefetch->topk_row_stride != nextgen::kPrefetchTopK ||
+            prefetch->topk_k != nextgen::kPrefetchTopK ||
+            prefetch->prefetch_limit > nextgen::kPrefetchMaxCandidates ||
+            prefetch->candidate_capacity != nextgen::kPrefetchMaxCandidates ||
+            prefetch->service_blocks != prefetch->batch ||
+            prefetch->wqe_bank_size != nextgen::kPrefetchWqeBankSize ||
+            prefetch->workspace == 0U ||
+            (prefetch->workspace & (nextgen::kPrefetchAlignment - 1U)) != 0U ||
+            prefetch->workspace_bytes < sizeof(nextgen::PrefetchWorkspaceHeader) ||
+            !prefetch->global_stage_status ||
+            (prefetch->global_stage_status & 63U) != 0U ||
+            prefetch->global_stage_status_bytes != nextgen::kStageStatusBytes ||
+            (prefetch->flags & nextgen::kPrefetchFlagValidateGlobalStatus) == 0U ||
+            (prefetch->flags & ~nextgen::kPrefetchFlagValidateGlobalStatus) != 0U) {
+            return;
+        }
+        for (uint32_t i = 0; i < 8; ++i) {
+            if (!a[i]) return;
+        }
+    }
+
+    auto shape = rotating::LoadRuntimeShape(
         reinterpret_cast<__gm__ rotating::Context*>(a[14]));
-    const uint32_t query=GetBlockIdx();
-    if (query>=shape.batch*4) return;
-    if (prefetch && prefetch->streaming_workspace == a[15] &&
-        prefetch->context == a[14]) {
-        auto query_errors=reinterpret_cast<__gm__ uint32_t*>(stream_args->queryErrors);
-        auto error_word=query_errors+
-            uint64_t(query)*nextgen::kPrefetchQueryErrorStrideWords;
-        // Reset the complete per-query record for this Invocation. In
-        // particular, a failed Global gate must not inherit an old success
-        // epoch or an old classification error from Graph Replay.
+    if (prefetch &&
+        (prefetch->batch != shape.batch ||
+         prefetch->history != shape.history ||
+         prefetch->resident != shape.resident ||
+         prefetch->token_bytes != shape.tokenBytes ||
+         shape.batch != 16U ||
+         shape.resident != 16384U ||
+         shape.history < 32768U || shape.history > 524288U ||
+         (shape.history & 255U) != 0U ||
+         !shape.tokenBytes)) {
+        return;
+    }
+
+    if (prefetch) {
+        auto ctx = reinterpret_cast<__gm__ rotating::Context*>(a[14]);
+        // FinalizeExternalTopK reads these Context-owned metadata arrays and
+        // writes the following two StreamingWorkspace outputs.
+        if (!ctx->locations ||
+            (ctx->locations & (nextgen::kPrefetchAlignment - 1U)) != 0U ||
+            !ctx->rows || !ctx->mapping || !ctx->lruSlots) {
+            return;
+        }
+    }
+
+    const uint32_t query = GetBlockIdx();
+    if (query >= shape.batch * 4U) return;
+
+    if (prefetch) {
+        auto query_errors = reinterpret_cast<__gm__ uint32_t*>(stream_args->queryErrors);
+        auto error_word = query_errors +
+            uint64_t(query) * nextgen::kPrefetchQueryErrorStrideWords;
+
+        // This is the first mutation in the Prefetch path. All descriptor,
+        // Context/StreamingWorkspace ownership, geometry, and required output
+        // checks above have succeeded.
         for (uint32_t i = 0; i < nextgen::kPrefetchQueryErrorStrideWords; ++i) {
             error_word[i] = 0U;
         }
         kvaf_device::CleanCacheLines(
-            reinterpret_cast<__gm__ uint8_t*>(error_word),128);
-    }
-    if (prefetch &&
-        (prefetch->magic != nextgen::kPrefetchMagic ||
-         prefetch->abi_version != nextgen::kPrefetchAbiVersion ||
-         prefetch->struct_bytes != sizeof(nextgen::NextgenPrefetchArgs) ||
-         prefetch->expected_global_epoch == 0U ||
-         prefetch->finalize_bindings != reinterpret_cast<uint64_t>(bindings) ||
-         prefetch->global_topk_ids != a[9] ||
-         prefetch->context != a[14] ||
-         prefetch->streaming_workspace != a[15] ||
-         prefetch->batch != shape.batch ||
-         prefetch->history != shape.history ||
-         prefetch->resident != shape.resident ||
-         prefetch->token_bytes != shape.tokenBytes ||
-         !prefetch->global_stage_status ||
-         (prefetch->global_stage_status & 63U) != 0U ||
-         prefetch->global_stage_status_bytes != nextgen::kStageStatusBytes ||
-         (prefetch->flags & nextgen::kPrefetchFlagValidateGlobalStatus) == 0U ||
-         (prefetch->flags & ~nextgen::kPrefetchFlagValidateGlobalStatus) != 0U)) return;
-    if (prefetch) {
-        for (uint32_t i = 0; i < 8; ++i) {
-            if (!a[i]) return;
-        }
+            reinterpret_cast<__gm__ uint8_t*>(error_word), 128);
+
         // Device-side pre-consumption Gate: never call FinalizeExternalTopK
         // with a stale, incomplete, empty-invalid, or failed Global TopK row.
         if (!IsGlobalStageReadyForFinalize(prefetch, query)) {
-            auto query_errors=reinterpret_cast<__gm__ uint32_t*>(stream_args->queryErrors);
-            auto error_word=query_errors+
-                uint64_t(query)*nextgen::kPrefetchQueryErrorStrideWords;
             error_word[0] = kFinalizeGlobalStageIncomplete;
             kvaf_device::CleanCacheLines(
-                reinterpret_cast<__gm__ uint8_t*>(error_word),128);
+                reinterpret_cast<__gm__ uint8_t*>(error_word), 128);
             return;
         }
     }
+
     TPipe pipe;
     QLIKernel::QuantLightningIndexerKernel<Type> op;
-    op.runtimeShape_=shape;
-    op.rotationContext_=P(14);
-    op.sequenceSplit_=false;
-    op.sequenceTopKOnly_=true;
+    op.runtimeShape_ = shape;
+    op.rotationContext_ = P(14);
+    op.sequenceSplit_ = false;
+    op.sequenceTopKOnly_ = true;
 
     QLITilingData tiling{
-        shape.batch,shape.batch*4,shape.indexHeads,4,shape.history,
-        2048,shape.liCores,128,shape.history/128,0,
-        16384,128,shape.resident,shape.splitQ,shape.aicCount
+        shape.batch, shape.batch * 4, shape.indexHeads, 4, shape.history,
+        2048, shape.liCores, 128, shape.history / 128, 0,
+        16384, 128, shape.resident, shape.splitQ, shape.aicCount
     };
 
     // Set before Init: topkOnly InitBuffers allocates streaming metadata
     // scratch and does not initialize the Cube/Score execution path.
     op.vectorService.SetStreamingWorkspace(P(15));
-    op.Init(P(0),P(1),P(2),P(3),P(4),P(5),P(6),P(7),P(9),P(12),&tiling,&pipe);
+    op.Init(P(0), P(1), P(2), P(3), P(4), P(5), P(6), P(7), P(9), P(12),
+            &tiling, &pipe);
     op.vectorService.SetPrefixStorage(P(13));
     op.vectorService.SetRotationContext(P(14));
 
@@ -133,9 +195,9 @@ __aicore__ inline void RunLiFinalize(GM_ADDR bindings, GM_ADDR prefetch_args_add
     // Publish a per-query Finalize completion epoch only after the existing
     // classifier, locations DMA, and event retirement have all completed.
     if (prefetch) {
-        auto query_errors=reinterpret_cast<__gm__ uint32_t*>(stream_args->queryErrors);
-        auto error_word=query_errors+
-            uint64_t(query)*nextgen::kPrefetchQueryErrorStrideWords;
+        auto query_errors = reinterpret_cast<__gm__ uint32_t*>(stream_args->queryErrors);
+        auto error_word = query_errors +
+            uint64_t(query) * nextgen::kPrefetchQueryErrorStrideWords;
         if (error_word[0] == 0U) {
             error_word[nextgen::kPrefetchQueryFinalizeEpochWord] =
                 prefetch->expected_global_epoch;
