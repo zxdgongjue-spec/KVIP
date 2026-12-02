@@ -1,0 +1,49 @@
+name: NextGen Dynamic Planner P1 Host Oracle
+
+on:
+  push:
+    branches:
+      - experiment/nextgen-dynamic-planner-opt-p1
+  pull_request:
+    branches:
+      - experiment/nextgen-v4-prefetch-reuse-p1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nextgen-dynamic-planner-p1-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  host-oracle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Validate diff and runner syntax
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git diff --check HEAD^ HEAD
+          bash -n tests/operators/lifetch/experiments/run_nextgen_planner_p1_oracle.sh
+
+      - name: Run source-coupled Planner Oracle
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          OUT="${{RUNNER_TEMP}}/nextgen-dynamic-planner-p1-${{GITHUB_RUN_ID}}"
+          bash tests/operators/lifetch/experiments/run_nextgen_planner_p1_oracle.sh "$OUT"
+
+      - name: Upload immutable Host Oracle evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextgen-dynamic-planner-p1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nextgen-dynamic-planner-p1-${{ github.run_id }}/
+          if-no-files-found: warn
+          retention-days: 30
