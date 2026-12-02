@@ -177,7 +177,9 @@ extern "C" __global__ __aicore__ void v9_parallel_terminal(GM_ADDR binding, uint
  output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(runtime->logical)+query*2048);slots.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->locations)+query*2048);
  SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
  DataCopy(slots,postScratch,2048);
- PublishTerminalOutputs(update,s.batch,query,ids,postScratch,postControl[9],ctx->locations+uint64_t(query)*2048*4);
+ const uint32_t routeBase=s.batch*4>terminal_runtime::kSmallRouteWords*32
+    ?terminal_runtime::kWideRouteBase:terminal_runtime::kSmallRouteBase;
+ PublishTerminalOutputs(update,s.batch,query,ids,postScratch,postControl[routeBase],ctx->locations+uint64_t(query)*2048*4);
  uint32_t packError=postControl.GetValue(8);ownError|=packError;
  if(profile)ts[7]=GetSystemCycle();
  auto queue=reinterpret_cast<__gm__ KvafBatchGetQueueState*>(args->queue_state);

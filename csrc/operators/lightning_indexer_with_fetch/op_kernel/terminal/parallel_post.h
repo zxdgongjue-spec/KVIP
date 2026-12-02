@@ -96,13 +96,16 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
    uint32_t f=tid-96;auto cfg=lo+6144;
    auto unpack=reinterpret_cast<__gm__ int64_t*>(asc_ldcg(update+20));
    auto valid=reinterpret_cast<__gm__ int64_t*>(asc_ldcg(update+21));
-   for(uint32_t w=0;w<2;++w){
+   const bool wide=batch*4>terminal_runtime::kSmallRouteWords*32;
+   const uint32_t words=wide?terminal_runtime::kWideRouteWords:terminal_runtime::kSmallRouteWords;
+   const uint32_t base=wide?terminal_runtime::kWideRouteBase:terminal_runtime::kSmallRouteBase;
+   for(uint32_t w=0;w<words;++w){
     uint32_t row=w*32+f;
     bool active=row<batch*4 && asc_ldcg(valid+row)!=0;
     uint64_t source=active?uint64_t(asc_ldcg(unpack+row)):UINT64_MAX;
     uint32_t mask=asc_ballot(active && source==query);
     uint32_t pad=asc_ballot(row<batch*4 && !active && query%4==0 && row/4==query/4);
-    if(!f){counter[9+w]=mask;counter[11+w]=pad;}
+    if(!f){counter[base+w]=mask;counter[base+words+w]=pad;}
    }
    if(f!=16 && f!=18 && f!=19)cfg[f]=asc_ldcg(boundTemplate+f);
    if(f==0){auto queue=reinterpret_cast<__gm__ KvafBatchGetQueueState*>(asc_ldcg(&qArgs->queue_state));uint64_t head=asc_ldcg(&queue->sq_producer_index);cfg[16]=uint32_t(head);cfg[18]=uint32_t(head);cfg[19]=uint32_t(head>>32);}

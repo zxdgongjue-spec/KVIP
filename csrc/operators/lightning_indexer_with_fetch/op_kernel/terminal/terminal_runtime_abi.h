@@ -8,6 +8,10 @@ constexpr uint32_t kQueries=4;
 constexpr uint32_t kTop=2048;
 constexpr uint32_t kFlagWordsPerRow=32*32;
 constexpr uint32_t kTraceWordsPerQuery=32;
+// Small batches keep their existing layout. The wide masks sit after the
+// admission and capacity scratch in control words 0..18.
+constexpr uint32_t kSmallRouteBase=9, kSmallRouteWords=2;
+constexpr uint32_t kWideRouteBase=20, kWideRouteWords=4;
 
 // Keep the production Args and Context ABIs intact. This allocation belongs to
 // a single forward binding, survives graph replay and is never host-refreshed
