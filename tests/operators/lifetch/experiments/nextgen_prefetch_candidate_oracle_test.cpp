@@ -181,7 +181,9 @@ bool Expect(const char* name, const OracleResult& got,
 }  // namespace
 
 int main() {
-    static_assert(sizeof(nextgen::NextgenPrefetchArgs) == 128);
+    static_assert(sizeof(nextgen::NextgenPrefetchArgs) == 192);
+    static_assert(offsetof(nextgen::NextgenPrefetchArgs, score_stage_status) == 128);
+    static_assert(offsetof(nextgen::NextgenPrefetchArgs, local_stage_status) == 144);
     static_assert(sizeof(nextgen::PrefetchWorkspaceHeader) == 128);
     static_assert(sizeof(nextgen::PrefetchRequestState) == 128);
     static_assert(sizeof(nextgen::StageLaneStatus) == 64);
