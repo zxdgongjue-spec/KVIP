@@ -129,7 +129,8 @@ extern "C" uint32_t kvip_streaming_flag_count(){return pipeline_ab::kFlagCount;}
 
 extern "C" uint32_t aclrtlaunch_v9_parallel_terminal(uint32_t,void*,void*,uint32_t);
 extern "C" uint32_t kvip_fixed_q4_reassign_cold_groups(const rotating::RuntimeShape* shape) {
-    return shape ? fixed_score_reassign::ColdGroups(*shape) : 0;
+    if (!shape) return 0;
+    return rotating::UsePlannedCold(*shape) ? shape->aicCount : fixed_score_reassign::ColdGroups(*shape);
 }
 extern "C" uint32_t kvip_parallel_tail_supported(const rotating::RuntimeShape* shape) {
     if (shape && (rotating::UseBalancedScore(*shape) ||
@@ -151,7 +152,7 @@ extern "C" uint32_t kvip_parallel_tail_forward(void* bindings,void* terminal,
     if (!result) result = aclrtlaunch_v9_li_kernel_1(thresholdBlocks, stream, bindings,
                                                    balanced ? terminal : nullptr);
     if (!result) result = aclrtlaunch_v9_li_kernel_2(coldBlocks, stream, bindings,
-                                                   (balanced || coldGroups) ? terminal : nullptr);
+                                                   (balanced || coldGroups || rotating::UsePlannedCold(*shape)) ? terminal : nullptr);
     const uint32_t rowsPerWave = shape->aicCount / 2;
     for (uint32_t row = 0; !result && row < shape->batch; row += rowsPerWave) {
         const uint32_t left = shape->batch - row;

@@ -54,6 +54,10 @@ __aicore__ inline void RunBalancedRow(__gm__ uint64_t* bindings, const rotating:
     if ASCEND_IS_AIV {
         op.vectorService.SetPrefixStorage(BALANCED_PTR(13));
         op.vectorService.SetRotationContext(BALANCED_PTR(14));
+        if constexpr (Phase == SequenceLiPhase::Cold) {
+            // The prefetch lanes publish the joined score frontier.
+            op.vectorService.fixedHelper_ = rotating::UsePlannedCold(shape);
+        }
     }
     if constexpr (Phase == SequenceLiPhase::Threshold) {
         if ASCEND_IS_AIV {
@@ -123,6 +127,124 @@ __aicore__ inline void RunBalancedScore(__gm__ uint64_t* bindings, const rotatin
         }
     }
 }
+
+__aicore__ inline uint32_t PlannedKeyEnd(__gm__ uint64_t* bindings, const rotating::RuntimeShape& shape,
+                                        uint32_t row) {
+    const auto lengths = reinterpret_cast<__gm__ const uint32_t*>(bindings[6]);
+    const uint32_t length = lengths ? lengths[row] : shape.history;
+    return length < shape.history ? length : shape.history;
+}
+
+__aicore__ inline void RunPlannedScoreRange(__gm__ uint64_t* bindings, const rotating::RuntimeShape& shape,
+    uint32_t worker, uint32_t workers, uint32_t start, uint32_t stop) {
+    const uint32_t resident = shape.resident / 128;
+    const uint32_t width = (stop - start) / 128;
+    const uint32_t total = width * shape.batch;
+    for (uint32_t row = 0; row < shape.batch; ++row) {
+        const uint32_t offset = row * width;
+        const uint32_t first = rotating::ScoreBoundary(total, workers, worker, offset, width);
+        const uint32_t last = rotating::ScoreBoundary(total, workers, worker + 1, offset, width);
+        if (first == last) continue;
+        const uint32_t begin = start / 128 + first;
+        const uint32_t keyEnd = (PlannedKeyEnd(bindings, shape, row) + 127) / 128;
+        const uint32_t limit = start / 128 + last;
+        const uint32_t end = limit < keyEnd ? limit : keyEnd;
+        if (begin < end) RunBalancedRow<SequenceLiPhase::Cold>(bindings, shape, row, begin - resident, end - resident);
+    }
+}
+
+__aicore__ inline void PublishPlannedPhase(__gm__ uint32_t* line, uint32_t phase) {
+    *reinterpret_cast<__gm__ volatile uint32_t*>(line) = phase;
+    kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+}
+
+__aicore__ inline void RunPlannedWindows(__gm__ uint64_t* bindings, const rotating::RuntimeShape& shape,
+    __gm__ uint32_t* ready, uint32_t lane, uint32_t generation) {
+    using namespace AscendC;
+    using namespace QLICommon;
+    using Type = QLIType<fp8_e4m3fn_t, fp8_e4m3fn_t, int32_t, true, LI_LAYOUT::BSND,
+                         LI_LAYOUT::PA_BSND, bfloat16_t, float, float, uint16_t>;
+    QLIKernel::QLIVector<Type> op;
+    auto context = reinterpret_cast<__gm__ rotating::Context*>(bindings[14]);
+    op.SetRotationContext(reinterpret_cast<GM_ADDR>(context));
+    op.SetStreamingWorkspace(reinterpret_cast<GM_ADDR>(bindings[15]));
+    op.ConfigureWindowRows(shape.batch, shape.serviceLanes);
+    op.plannedColdWindow_ = true;
+    // These AIVs only run windows after the first score phase has drained.
+    ConstInfo info{};
+    info.gSize = info.qHeadNum = 32;
+    info.kHeadNum = 1;
+    info.headDim = 128;
+    info.s1BaseSize = 2;
+    info.mBaseSize = 64;
+    info.s2BaseSize = info.kCacheBlockSize = 128;
+    info.sparseCount = 2048;
+    info.kSeqSize = shape.history;
+    info.maxBlockNumPerBatch = shape.history / 128;
+    QLITilingData tiling{};
+    TPipe pipe;
+    op.InitParams(info, &tiling, false);
+    op.InitBuffers(&pipe, false);
+    op.AllocEventID();
+
+    auto progress = reinterpret_cast<__gm__ uint32_t*>(context->progress);
+    for (uint32_t phase = 0; phase < rotating::kPlannedColdWindows; ++phase) {
+        const uint32_t reserved = phase ? shape.serviceAics : 0;
+        const uint32_t workers = shape.aicCount - reserved;
+        const uint32_t cap = rotating::PlannedColdEnd(shape, phase);
+        for (uint32_t row = lane; row < shape.batch; row += shape.serviceLanes) {
+            const uint32_t first = reserved + row * workers / shape.batch;
+            const uint32_t last = reserved + ((row + 1) * workers + shape.batch - 1) / shape.batch;
+            // Wait only for the scorers of this request, including both Q lanes.
+            for (uint32_t producer = 2 * first; producer < 2 * last; ++producer) {
+                auto line = ready + producer * 32;
+                do {
+                    kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+                } while (int32_t(*reinterpret_cast<__gm__ volatile uint32_t*>(line) -
+                                 (generation + phase + 1)) < 0);
+            }
+            const uint32_t length = (PlannedKeyEnd(bindings, shape, row) + 127) / 128 * 128;
+            const uint32_t end = cap < length ? cap : length;
+            for (uint32_t q = 0; q < SIM_Q; ++q) {
+                auto line = progress + (row * SIM_Q + q) * 32;
+                PublishPlannedPhase(line, end);
+            }
+        }
+        op.RotateFetch(phase, 0);
+    }
+    op.FreeEventID();
+    pipe.Destroy();
+}
+
+__aicore__ inline void RunPlannedCold(__gm__ uint64_t* bindings, const rotating::RuntimeShape& shape,
+                                     __gm__ uint32_t* ready) {
+    uint32_t core = GetBlockIdx();
+    uint32_t generation = 0;
+    __gm__ uint32_t* line = nullptr;
+    if ASCEND_IS_AIV {
+        line = ready + core * 32;
+        kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+        generation = *reinterpret_cast<__gm__ volatile uint32_t*>(line);
+        core /= 2;
+    }
+    uint32_t start = shape.resident;
+    for (uint32_t phase = 0; phase <= rotating::kPlannedColdWindows; ++phase) {
+        if (phase && core < shape.serviceAics) {
+            if ASCEND_IS_AIV {
+                RunPlannedWindows(bindings, shape, ready, GetBlockIdx(), generation);
+                PublishPlannedPhase(line, generation + rotating::kPlannedColdWindows + 1);
+            }
+            return;
+        }
+        const uint32_t stop = rotating::PlannedColdEnd(shape, phase);
+        const uint32_t reserved = phase ? shape.serviceAics : 0;
+        RunPlannedScoreRange(bindings, shape, core - reserved, shape.aicCount - reserved, start, stop);
+        if ASCEND_IS_AIV {
+            PublishPlannedPhase(line, generation + phase + 1);
+        }
+        start = stop;
+    }
+}
 #endif
 
 template <SequenceLiPhase Phase>
@@ -136,6 +258,13 @@ __aicore__ inline void RunLi(GM_ADDR bindings
 #define P(i) reinterpret_cast<GM_ADDR>(a[i])
     auto shape = rotating::LoadRuntimeShape(reinterpret_cast<__gm__ rotating::Context*>(a[14]));
 #if KVIP_FIXED_SCORE_SHARDS
+    if constexpr (Phase == SequenceLiPhase::Cold) {
+        if (terminal && rotating::UsePlannedCold(shape)) {
+            auto args = reinterpret_cast<__gm__ terminal_runtime::Binding*>(terminal);
+            RunPlannedCold(a, shape, reinterpret_cast<__gm__ uint32_t*>(args->reserved[3]));
+            return;
+        }
+    }
     if constexpr (Phase != SequenceLiPhase::Final) {
         if (terminal && rotating::UseBalancedScore(shape)) {
             RunBalancedScore<Phase>(a, shape);

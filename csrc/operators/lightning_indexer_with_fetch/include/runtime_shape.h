@@ -48,6 +48,34 @@ inline bool UseSingleShardStages(const RuntimeShape& s) {
     return !s.splitQ && s.indexHeads == 32 && s.aicCount >= 2;
 }
 
+constexpr uint32_t kPlannedColdWindows = 3;
+constexpr uint32_t kPlannedServiceAics = 8;
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+inline bool PlannedColdGeometry(const RuntimeShape& s) {
+    return s.batch == 32 && s.aicCount == 32 && s.indexHeads == 32 &&
+        s.history == 128 * 1024 && s.resident == 16 * 1024 && s.tokenBytes == 656;
+}
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+inline bool UsePlannedCold(const RuntimeShape& s) {
+    return PlannedColdGeometry(s) && s.rounds == kPlannedColdWindows &&
+        s.serviceAics == kPlannedServiceAics;
+}
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+inline uint32_t PlannedColdEnd(const RuntimeShape& s, uint32_t phase) {
+    // First three boundaries feed the windows. The last range remains for final TopK.
+    const uint32_t coldKiB = phase == 0 ? 24 : (phase == 1 ? 48 : (phase == 2 ? 80 : 112));
+    return s.resident + coldKiB * 1024;
+}
+
 // Same geometry formulas formerly evaluated by CMake. Called on the host once.
 inline uint32_t PrepareShape(RuntimeShape* s) {
     if (!s || !s->batch || s->batch>32 || !s->aicCount || s->aicCount>32 ||
@@ -62,7 +90,10 @@ inline uint32_t PrepareShape(RuntimeShape* s) {
     if((s->history-s->resident)/128<=s->rounds)return 100000;
     const uint32_t maxService = s->rounds ? s->liCores / s->rounds : 1;
     if(!s->rounds)s->serviceAics=1;
-    if(!s->serviceAics)s->serviceAics=maxService;
+    if (!s->serviceAics) {
+        s->serviceAics = PlannedColdGeometry(*s) && s->rounds == kPlannedColdWindows
+            ? kPlannedServiceAics : maxService;
+    }
     if(s->serviceAics>maxService)return 100000;
     s->serviceLanes=2*s->serviceAics;
     if(!s->finalWorkers)s->finalWorkers=(s->splitQ || (s->indexHeads==32 && s->aicCount >= 2))?4:2;
@@ -129,6 +160,7 @@ KVIP_REASSIGN_DEVICE inline uint32_t ColdGroups(const rotating::RuntimeShape& sh
 
 namespace rotating {
 inline uint32_t AutoWindows(const RuntimeShape& shape) {
+    if (PlannedColdGeometry(shape)) return kPlannedColdWindows;
     const uint32_t cold = shape.history - shape.resident;
     const uint32_t fixedGroups = fixed_score_reassign::ColdGroups(shape);
     // The generic Q-split path makes each group scan the full history.

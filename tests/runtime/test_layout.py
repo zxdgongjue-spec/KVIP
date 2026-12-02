@@ -838,10 +838,41 @@ int main() {
         shape.indexHeads=32; shape.aicCount=32; shape.splitQ=1; shape.tokenBytes=656;
         shape.rounds=rotating::kAutoWindows;
         assert(!rotating::PrepareShape(&shape));
-        assert(shape.rounds == (batch == 16 ? 3 : 7));
-        assert(shape.serviceLanes == (batch == 16 ? 20 : 8));
+        assert(shape.rounds == 3);
+        assert(shape.serviceLanes == (batch == 16 ? 20 : 16));
         assert(shape.batchedRows == 1 && shape.scanTokens == 23808);
-        assert(shape.postGroups == (batch == 16 ? 1 : 4));
+        assert(shape.postGroups == (batch == 16 ? 1 : 2));
+        assert(rotating::UsePlannedCold(shape) == (batch == 32));
+        if (batch == 32) {
+            unsigned start = shape.resident;
+            const unsigned widths[] = {24, 24, 32, 32};
+            for (unsigned phase = 0; phase < 4; ++phase) {
+                const unsigned stop = rotating::PlannedColdEnd(shape, phase);
+                const unsigned width = (stop - start) / 128;
+                assert(width * 128 == widths[phase] * 1024);
+                const unsigned workers = phase ? 24 : 32;
+                unsigned load[32]{};
+                for (unsigned row = 0; row < 32; ++row) {
+                    unsigned previous = 0;
+                    for (unsigned worker = 0; worker < workers; ++worker) {
+                        const auto begin = rotating::ScoreBoundary(32 * width, workers, worker, row * width, width);
+                        const auto end = rotating::ScoreBoundary(32 * width, workers, worker + 1, row * width, width);
+                        assert(begin == previous && end >= begin);
+                        if (end != begin) {
+                            assert(worker >= row * workers / 32);
+                            assert(worker < ((row + 1) * workers + 31) / 32);
+                        }
+                        load[worker] += end - begin;
+                        previous = end;
+                    }
+                    assert(previous == width);
+                }
+                for (unsigned worker = 0; worker < workers; ++worker)
+                    assert(load[worker] <= (32 * width + workers - 1) / workers + 16);
+                start = stop;
+            }
+            assert(start == shape.history);
+        }
         shape.rounds = 16;
         shape.serviceAics = 0;
         assert(!rotating::PrepareShape(&shape));

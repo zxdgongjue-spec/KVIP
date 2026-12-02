@@ -99,9 +99,13 @@ class TerminalLeaseBinding:
         groups_fn.argtypes = [ctypes.POINTER(type(shape))]
         groups_fn.restype = ctypes.c_uint32
         groups = groups_fn(ctypes.byref(shape))
-        self.fixed_score_ready = torch.empty((2 * groups, 32), dtype=torch.int32, device=device) if groups else None
+        if groups:
+            allocate = torch.zeros if shape.batch > 16 else torch.empty
+            self.fixed_score_ready = allocate((2 * groups, 32), dtype=torch.int32, device=device)
+        else:
+            self.fixed_score_ready = None
         self.window_q1_scratch = (
-            torch.empty((shape.batch, 5, 32), dtype=torch.int32, device=device) if groups else None
+            torch.empty((shape.batch, 5, 32), dtype=torch.int32, device=device) if groups and shape.batch <= 16 else None
         )
         blob = struct.pack(
             "<6Q2I9Q",

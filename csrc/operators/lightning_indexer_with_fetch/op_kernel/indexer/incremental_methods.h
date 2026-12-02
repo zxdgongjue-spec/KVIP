@@ -59,6 +59,10 @@ bool mappedExport_=false;uint32_t mappedValid_=0;
 // QLIVector member: called after ID recovery while the complete Q is in UB.
 bool exportWindowCold_=false;bool rankTrace_=false;
 uint32_t rankedEpoch_=0;bool windowCoveredEmpty_=false;
+bool plannedColdWindow_ = false;
+__aicore__ inline bool IsColdWindow() const {
+    return rankedEpoch_ != 0 || plannedColdWindow_;
+}
 TBuf<TPosition::VECCALC> multiCoveredBuf_, singletonBuf_;
 LocalTensor<uint32_t> multiCovered_, singletonPairs_;
 uint32_t multiRequestRows_ = 0;
@@ -84,10 +88,10 @@ __aicore__ inline void ExportWindowCold(uint32_t query) {
     uint32_t rank = ctx->prefetchRankStart ? uint32_t(ctx->prefetchRankStart) : 1024;
     bool reuseRank = false;
 #if KVIP_URMA_WINDOW_LI
-    reuseRank = multiRequestRows_ > 2 && windowRank_ && !rankTrace_ && rankedEpoch_;
+    reuseRank = multiRequestRows_ > 2 && windowRank_ && !rankTrace_ && IsColdWindow();
     if (reuseRank) rank = windowRank_;
 #endif
-    if ((rankedEpoch_ && !reuseRank) || !runtimeShape_.rounds || rankTrace_) {
+    if ((IsColdWindow() && !reuseRank) || !runtimeShape_.rounds || rankTrace_) {
         auto recent=kvip_recent_index::RecentRange(ctx,query/4,valid);
         uint32_t coveredCount;
         rank=WindowRank(ctx, valid, rankEnd0_, rankEnd1_, rankHalf_, recent, coveredCount);
@@ -121,7 +125,7 @@ __aicore__ inline void ExportWindowCold(uint32_t query) {
     uint32_t count;
     bool cached = false;
     if (multiRequestRows_ > 2)
-        cached = multiCoveredEnabled_ && rankedEpoch_ && runtimeShape_.history <= 131072 && !windowCoveredEmpty_;
+        cached = multiCoveredEnabled_ && IsColdWindow() && runtimeShape_.history <= 131072 && !windowCoveredEmpty_;
     if (cached && multiCoveredRow_ != b) {
         GlobalTensor<uint32_t> bits;
         bits.SetGlobalBuffer(covered);
@@ -226,7 +230,7 @@ __aicore__ inline bool MergeWindowRanks(uint32_t added, uint32_t base) {
     uint32_t count = 2048 + added;
     PipeBarrier<PIPE_V>();
     uint32_t cut, rankCut;
-    if (multiRequestRows_ && rankedEpoch_) {
+    if (multiRequestRows_ && IsColdWindow()) {
         const uint16_t loops = (count + 255) / 256;
         auto thresholds = reinterpret_cast<__ubuf__ uint16_t *>(cuts.GetPhyAddr());
         kvip_prefetch_rank::RegisterThresholdPair(keys, thresholds, loops,
@@ -479,7 +483,7 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
             PipeBarrier<PIPE_V>();
         }
         bool compacted = false;
-        if (multiCoveredEnabled_ && rankedEpoch_ && exportWindowCold_ && !packed && n % 1024 == 0) {
+        if (multiCoveredEnabled_ && IsColdWindow() && exportWindowCold_ && !packed && n % 1024 == 0) {
             lifetch_incremental::PackSingletonWords(
                 reinterpret_cast<__ubuf__ uint32_t*>(rawLocal.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ uint32_t*>(maskLocal.GetPhyAddr()),
@@ -500,7 +504,7 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
                 compacted = true;
             }
         }
-        if (multiRequestRows_ && rankedEpoch_ && !compacted && exportWindowCold_ &&
+        if (multiRequestRows_ && IsColdWindow() && !compacted && exportWindowCold_ &&
             (!packed || base + n - packBase <= 65536)) {
             lifetch_incremental::CountWindowMask(
                 reinterpret_cast<__ubuf__ uint32_t*>(maskLocal.GetPhyAddr()),
@@ -807,7 +811,8 @@ __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
 #endif
     {
     uint32_t cap=half?rotating::SequenceWindowEnd(runtimeShape_.history, runtimeShape_.resident, half, epoch):
-        rotating::Trigger(runtimeShape_.history,runtimeShape_.resident,runtimeShape_.rounds,epoch)*128;
+        (plannedColdWindow_ ? rotating::PlannedColdEnd(runtimeShape_, epoch) :
+         rotating::Trigger(runtimeShape_.history, runtimeShape_.resident, runtimeShape_.rounds, epoch) * 128);
     for(uint32_t b=lane;b<runtimeShape_.batch;b+=runtimeShape_.serviceLanes) for(uint32_t q=0;q<4;++q) {
         // Init clears covered; the posting path records every admission in
         // requests. The predecessor fence makes the row and bitmap visible.
