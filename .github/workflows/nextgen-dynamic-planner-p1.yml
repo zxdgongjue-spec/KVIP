@@ -36,7 +36,7 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          OUT="${{RUNNER_TEMP}}/nextgen-dynamic-planner-p1-${{GITHUB_RUN_ID}}"
+          OUT="$RUNNER_TEMP/nextgen-dynamic-planner-p1-$GITHUB_RUN_ID"
           bash tests/operators/lifetch/experiments/run_nextgen_planner_p1_oracle.sh "$OUT"
 
       - name: Upload immutable Host Oracle evidence
