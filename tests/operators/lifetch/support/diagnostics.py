@@ -2155,7 +2155,12 @@ def decode_terminal_timeline(rows, clock_mhz):
     for b, q, t in active:
         stages = []
         cursor = t[0]
-        for name, a, z in (paired_phases if t[31] else phases):
+        ordered = paired_phases if t[31] else phases
+        if t[25]:
+            cq_begin = 8 if t[31] else 16
+            ordered = ordered[:-3] + (
+                ('prefetch_CQ_join', cq_begin, 25), ('final_CQ_join', 25, 24), ('retire', 24, 10))
+        for name, a, z in ordered:
             begin, end = t[a], t[z]
             if begin < cursor or end < begin:
                 raise ValueError(f'Invalid terminal stamp: request={b} Q={q+1} phase={name}')
@@ -2238,7 +2243,7 @@ def terminal_diagnostics(stamps, rows, posts, events, destinations, service_lane
     if fallback:
         starts = [int(e[0]) for e in events if e[0]]
     head['prefetch_bandwidth'] = scope(prior_count, min(starts, default=0),
-        max((stamps[b][1][17] for b in range(len(stamps)) if rows[b, 9]), default=0),
+        max((stamps[b][0][25] or stamps[b][1][17] for b in range(len(stamps)) if rows[b, 9]), default=0),
         'Prefetch service entry to CQ join return' if fallback else 'Prefetch first doorbell to CQ join return')
     nonempty = [head[k] for k in ('prefetch_bandwidth', 'final_get_bandwidth') if head[k]['entries']]
     head['combined_observed_bandwidth'] = scope(prior_count+final_count,

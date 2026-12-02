@@ -601,14 +601,13 @@ class BenchPool:
         if self.runtime is None:
             self.torch = torch
             max_batch = max(self.config.batches)
-            self.workers = (32 if max_batch > 16 else 40) if self.config.transport == 'urma' else 2
-            get_jettys = (5 * max_batch + self.workers - 1) // self.workers if max_batch > 16 else 2
+            self.workers = 32 if self.config.transport == 'urma' else 2
             build = self.config.kvaf_root / 'build-npu'
             with self.phase('transport_create_link'):
                 self.runtime = create_kvaf_runtime(
                     kvaf, build / 'bin/kvaf_execute_batch_get_kernels.o',
                     build / 'bin/kvaf_execute_batch_put_kernels.o', 656, 128,
-                    int(device.index or 0), self.workers, self.config.transport, get_jettys=get_jettys)
+                    int(device.index or 0), self.workers, self.config.transport)
                 self.runtime.link_to(self.config.kvaf_server)
             capacity = max(self.config.batches) * history // 128
             block_bytes = 128 * 656
@@ -748,12 +747,11 @@ def native_payload(torch: Any, batch: int, tokens: int) -> Any:
     return torch.stack(rows)
 
 
-def create_kvaf_runtime(sdk, get_kernel, put_kernel, token_bytes, block_size, device_id, workers, transport, *,
-                        get_jettys=2):
+def create_kvaf_runtime(sdk, get_kernel, put_kernel, token_bytes, block_size, device_id, workers, transport):
     put = sdk.PutExecutionConfig(transport, "aiv")
     get = sdk.GetExecutionConfig(transport, "aiv", "direct")
     put_jets = {"jettys": 2} if transport == "urma" else {}
-    get_jets = {"jettys": get_jettys} if transport == "urma" else {}
+    get_jets = {"jettys": 2} if transport == "urma" else {}
     return sdk.NpuRuntime(
         batch_get_token_bytes=token_bytes,
         batch_get_tokens_per_block=block_size,
@@ -3491,8 +3489,8 @@ class FusedReplayState:
         terminal = self.forward.terminal
         if terminal is not None:
             counts = self.rotating.final_posts[:, :, 0].cpu().numpy()
-            statuses = terminal.owner.core_status.cpu().numpy().view(np.uint64)
-            validate_terminal_receipts(counts, statuses, terminal.queue_views)
+            statuses = terminal.query_status.cpu().numpy().view(np.uint64)
+            validate_terminal_receipts(counts, statuses)
         ids = self.update.logical_output.cpu().numpy().reshape(self.batch, 4, 2048)
         slots = self.update.slot_output.cpu().numpy().reshape(self.batch, 4, 2048)
         invalid = (ids < 0) | (ids >= self.history) | (slots < 0) | (slots >= self.stride)
@@ -3969,13 +3967,11 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
     g = initial.geometry
     width = g['token_bytes']
     fused_urma = fused and config.transport == 'urma'
-    max_batch = max(config.batches) if shared_pool else g['batch']
-    workers = (32 if max_batch > 16 else 40) if fused_urma else 2
-    get_jettys = (5 * g['batch'] + workers - 1) // workers if fused_urma and g['batch'] > 16 else 2
+    workers = 32 if fused_urma else 2
     borrowed = shared_pool.borrow(torch, device, g['batch'], g['history'], workers) if shared_pool else None
     runtime = borrowed.runtime if borrowed else create_kvaf_runtime(
         kvaf, build / 'bin/kvaf_execute_batch_get_kernels.o', build / 'bin/kvaf_execute_batch_put_kernels.o',
-        width, 128, config.device, workers, config.transport, get_jettys=get_jettys)
+        width, 128, config.device, workers, config.transport)
     state = graph = table = resources = None
     batch_states = []
     pending = False

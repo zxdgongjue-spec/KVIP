@@ -11,6 +11,7 @@ from kvip.operators.lifetch.geometry import (
     prefetch_budget,
     validate_history,
 )
+from kvip.operators.lifetch.terminal_queues import terminal_queue_count
 from kvip.operators.lifetch.tiling import RuntimeShape
 from kvip.operators.lifetch.workspace import rotation_spec
 
@@ -111,9 +112,14 @@ class LIFetchBinding:
         if geometry["logical_aic_tasks"] > aic_count:
             raise ValueError("Direct LIFetch requires concurrently resident LI tasks")
         contexts = owner.build_device_args(library)
-        required_queues = max(batch * (workers + 1), 2 * batch + 16)
+        supported = self.library.kvip_parallel_tail_supported
+        supported.argtypes, supported.restype = [ctypes.c_void_p], ctypes.c_uint32
+        required_queues = (
+            terminal_queue_count(batch) if supported(self.shape_pointer)
+            else max(batch * (workers + 1), 2 * batch + 16)
+        )
         if contexts.shape[0] < required_queues:
-            raise ValueError("V9 requires exclusive prefetch and per-final-AIV queues")
+            raise ValueError("Insufficient Jettys for the LIFetch geometry")
         self.final_workers = workers
         spec = rotation_spec(
             batch, history, resident, self.final_workers, self.rounds, self.service_lanes, owner.abi_sizes["status"]

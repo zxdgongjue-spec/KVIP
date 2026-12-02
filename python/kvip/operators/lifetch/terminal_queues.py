@@ -16,11 +16,17 @@ UINT32_MAX = (1 << 32) - 1
 UINT64_MAX = (1 << 64) - 1
 
 
+def terminal_queue_count(batch: int) -> int:
+    return batch * (4 if batch <= 16 else 2)
+
+
 def final_queue(batch: int, row: int, query: int) -> int:
-    """Match rotating::FinalQueue(batch, 4, row, query)."""
     if not 1 <= batch <= 32 or not 0 <= row < batch or not 0 <= query < QUERIES:
         raise ValueError("Invalid terminal queue geometry")
-    return row * 2 + 1 if query == 0 else batch * 2 + row * 3 + query - 1
+    # Keep the prefetch view at 2*row. The first terminal lane takes it over.
+    if batch > 16 or query < 2:
+        return row * 2 + query % 2
+    return batch * 2 + row * 2 + query - 2
 
 
 @dataclass(frozen=True)
@@ -62,23 +68,28 @@ def bind_queues(batch: int, views: list[dict], token_bytes: int) -> list[QueueBi
     """Resolve real lease views once; reject aliases before graph capture.
 
     Each view contains entity_address, queue_address, output_address and the
-    corresponding entity_bytes. All prefetch and terminal queues must be unique.
+    corresponding entity_bytes. The physical queues must be distinct.
     No index, owner, active-row or progress value is snapshotted here.
     """
-    if not 1 <= batch <= 32 or len(views) < batch * 5:
-        raise ValueError("Four final queues plus one prefetch queue per row required")
+    count = terminal_queue_count(batch)
+    if not 1 <= batch <= 32 or len(views) < count:
+        raise ValueError("Insufficient independent terminal AIV queues")
     queues = set()
     sqs = set()
     doorbells = set()
     cqs = set()
     cq_doorbells = set()
-    for view in views[: batch * 5]:
+    for view in views[:count]:
         queue = view["queue_address"]
         entity = view["entity_bytes"]
         if not 0 < queue <= UINT64_MAX or len(entity) != ENTITY_BYTES:
             raise ValueError("Invalid live queue binding")
         fields = struct.unpack("<24Q", entity)
         sq, doorbell = fields[7:9]
+        # At most 2048 speculative reads and two Qs of 2048 each can
+        # coexist on the first lane. The transport queue size is a power of two.
+        if fields[9] >> 32 < 8192:
+            raise ValueError("Shared terminal SQ must contain at least 8192 entries")
         cq, cq_doorbell = fields[13:15]
         if not all((sq, doorbell, cq, cq_doorbell)):
             raise ValueError("Live SQ/CQ and doorbell addresses are required")

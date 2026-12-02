@@ -317,24 +317,20 @@ __aicore__ inline void RunPairedTerminal(
         if(profile){ts[11]=GetSystemCycle();ts[20]=own;ts[21]=own;ts[22]=control.GetValue(1);}
         auto cfg = work[6144];
         const uint64_t head = uint64_t(cfg.GetValue(18)) | uint64_t(cfg.GetValue(19)) << 32;
-        const auto batches = rotating::PlanTerminalBatches(own, upper, prior);
         if (own) {
             rotating::WriteReservedWqes(s.tokenBytes,args->channel_entity,args->queue_state,args->output,
                 work[4096],scratch,work,work[2048],cfg,own,256,false,nullptr,0,own,templates,head);
-            if (batches.count > 1) {
-                auto sq = reinterpret_cast<__gm__ uint32_t*>(cfg.ReinterpretCast<uint64_t>().GetValue(12));
-                Simt::VF_CALL<rotating::MarkTerminalPrefixes>(Simt::Dim3{32,1,1},sq,cfg.GetValue(17),head,
-                    batches.ends[0],batches.ends[1],batches.ends[2],batches.count-1);
-                SetFlag<HardEvent::V_S>(EVENT_ID0); WaitFlag<HardEvent::V_S>(EVENT_ID0);
-            }
         }
         if(profile)ts[15]=GetSystemCycle();
-        rotating::CommitTerminalPost(args,head,batches.ends[0],post);
+        // Both Qs share this lane's SQ. Publish the entire Q before reserving
+        // the next one so its head immediately follows these descriptors.
+        rotating::CommitTerminalPost(args,head,own,post);
+        if (own && q < 2)
+            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(args->queue_state),
+                                         sizeof(KvafBatchGetQueueState));
         if(profile)ts[4]=GetSystemCycle();
         auto state = flags + (28 + q) * 32;
         state[17] = own;
-        state[18] = upper;
-        state[19] = prior;
         state[20] = packError;
         kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state),128);
     }
@@ -398,6 +394,7 @@ __aicore__ inline void RunPairedTerminal(
         const uint64_t indexEnd=GetSystemCycle();
         for(uint32_t q=lane;q<4;q+=2)times[terminal_runtime::QueryTraceOffset(row,q)+16]=indexEnd;
     }
+    uint32_t queueError = 0;
     for(uint32_t q=lane;q<4;q+=2){
         const uint32_t query=row*4+q;
         auto args=reinterpret_cast<__gm__ KvafExecuteBatchGetKernelArgs*>(runtime->queueArgs)+query;
@@ -406,12 +403,14 @@ __aicore__ inline void RunPairedTerminal(
         kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(d),128);
         auto ts=times+terminal_runtime::QueryTraceOffset(row,q);
         if(profile)ts[8]=GetSystemCycle();
-        auto batches=rotating::PlanTerminalBatches(d[17],d[18],d[19]);
-        const uint32_t cqError=rotating::CompleteTerminalPost(args,post,batches,post->head);
+        const uint32_t prefetchError = q == 0 ? rotating::CompleteTerminalPrefetch(ctx,row) : 0;
+        if(profile)ts[25]=GetSystemCycle();
+        const rotating::TerminalBatches batches{{d[17]},1};
+        const uint32_t cqError = rotating::CompleteTerminalPost(args,post,batches,post->head,
+                                                               queueError | prefetchError);
+        queueError = cqError;
         if(profile)ts[24]=GetSystemCycle();
-        if(q==1)rotating::CompleteTerminalPrefetch(ctx,row);
         if(profile)ts[17]=GetSystemCycle();
-        const uint32_t prefetchError=q==1?(reinterpret_cast<__gm__ rotating::Row*>(ctx->rows)+row)->error:0;
         const uint32_t topkError=errors[q/2], packError=d[20];
         d[0]=topkError|packError|(indexError<<4)|cqError|prefetchError;
         if(d[0]){
@@ -568,13 +567,13 @@ extern "C" __global__ __aicore__ void v9_parallel_terminal(GM_ADDR binding, uint
  const uint32_t indexError=RunTerminalIndex<4>(pipe,local,a,ctx,s,b,q,owner,total,first,n,priorJournalCount,flags,work);
  ownError|=(indexError<<4);
  if(profile)ts[16]=GetSystemCycle();
- uint64_t cqError=rotating::CompleteTerminalPost(args,post,batches,originalHead);
+ uint32_t prefetchError=q==0?rotating::CompleteTerminalPrefetch(ctx,b):0;
+ if(profile)ts[25]=GetSystemCycle();
+ uint64_t cqError=rotating::CompleteTerminalPost(args,post,batches,originalHead,prefetchError);
  if(profile)ts[24]=GetSystemCycle();
- if(q==1)rotating::CompleteTerminalPrefetch(ctx,b);
  ownError|=uint32_t(cqError);
  if(profile)ts[17]=GetSystemCycle();
  if(profile)ts[9]=GetSystemCycle();
- uint32_t prefetchError=q==1?(reinterpret_cast<__gm__ rotating::Row*>(ctx->rows)+b)->error:0;
  cqError|=prefetchError;
  if(ownError || cqError){
    auto d=flags+(28+q)*32;

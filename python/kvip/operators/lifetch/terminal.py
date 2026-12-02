@@ -3,7 +3,7 @@
 import ctypes
 import struct
 
-from kvip.operators.lifetch.terminal_queues import ENTITY_BYTES, TEMPLATE_WORDS, bind_queues
+from kvip.operators.lifetch.terminal_queues import ENTITY_BYTES, TEMPLATE_WORDS, bind_queues, terminal_queue_count
 
 
 class TerminalLeaseBinding:
@@ -28,14 +28,14 @@ class TerminalLeaseBinding:
         size = owner.abi_sizes
         if size["args"] != 112 or size["entity"] != ENTITY_BYTES or size["queue"] != 64:
             raise ValueError("Unsupported KVAF argument/entity/queue ABI")
-        count = batch * 5
+        count = terminal_queue_count(batch)
         args = owner.device_args[:count].cpu().contiguous()
         raw = args.numpy().tobytes()
         if len(raw) != count * size["args"]:
             raise ValueError("Insufficient independent terminal queue views")
-        fields = [struct.unpack_from("<10Q8I", raw, i * size["args"]) for i in range(count)]
-        entity_base = fields[0][8]
-        if any(f[8] != entity_base + i * ENTITY_BYTES for i, f in enumerate(fields)):
+        fields_by_view = [struct.unpack_from("<10Q8I", raw, i * size["args"]) for i in range(count)]
+        entity_base = fields_by_view[0][8]
+        if any(f[8] != entity_base + i * ENTITY_BYTES for i, f in enumerate(fields_by_view)):
             raise ValueError("Expected contiguous live entity table")
         snapshot = lease.library.kvip_transport_snapshot
         snapshot.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
@@ -52,16 +52,19 @@ class TerminalLeaseBinding:
                 output_address=f[6],
                 entity_bytes=entity_bytes[i * ENTITY_BYTES : (i + 1) * ENTITY_BYTES],
             )
-            for i, f in enumerate(fields)
+            for i, f in enumerate(fields_by_view)
         ]
         token_bytes = rotating.runtime_shape.tokenBytes
-        if any(f[13] != token_bytes for f in fields):
+        if any(f[13] != token_bytes for f in fields_by_view):
             raise ValueError("Queue token size differs from LIFetch geometry")
         self.bindings = bind_queues(batch, views, token_bytes)
         templates = b"".join(struct.pack("<32I", *binding.template) for binding in self.bindings)
-        selected_args = b"".join(
-            raw[binding.view * size["args"] : (binding.view + 1) * size["args"]] for binding in self.bindings
-        )
+        self.query_status = torch.zeros((batch * 4, size["status"]), dtype=torch.uint8, device=owner.device)
+        selected_args = bytearray()
+        for query, binding in enumerate(self.bindings):
+            fields = list(fields_by_view[binding.view])
+            fields[7] = self.query_status.data_ptr() + query * size["status"]
+            selected_args.extend(struct.pack("<10Q8I", *fields))
         # Allocation, host transfer and snapshot happen once, outside measured
         # graphs. SQ/CQ consumer/producer indices are never copied into templates.
         self.templates = (
@@ -73,7 +76,6 @@ class TerminalLeaseBinding:
             batch, 4, size["args"]
         )
         self.entity_base = entity_base
-        self.queue_views = tuple(binding.view for binding in self.bindings)
 
     def attach_workspace(self, forward):
         """Allocate private request-local publication state before capture.

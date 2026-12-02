@@ -3,10 +3,11 @@
 // KVAF post and CQ routines remain authoritative for the real transport ABI.
 // This adapter is terminal-only; no intermediate service source is modified.
 #if defined(__CCE_AICORE__)
-__aicore__ inline void CompleteTerminalPrefetch(__gm__ Context* ctx,uint32_t row) {
-    // The legacy initializeSpare=true clears the odd view's status, but that
-    // view now belongs to Q1 and may already have published its CQ result.
+__aicore__ inline uint32_t CompleteTerminalPrefetch(__gm__ Context* ctx,uint32_t row) {
+    // The first terminal lane owns the prefetch queue after the LI kernel.
+    // Drain these older CQEs before attributing any final completion to a Q.
     CompletePrefetch(ctx,row,false);
+    return (reinterpret_cast<__gm__ Row*>(ctx->rows)+row)->error;
 }
 
 struct TerminalBatches {
@@ -69,10 +70,10 @@ __aicore__ inline void CommitTerminalPost(
 
 __aicore__ inline uint64_t CompleteTerminalPost(
     const __gm__ KvafExecuteBatchGetKernelArgs* args, __gm__ FinalPost* post,
-    const TerminalBatches& batches, uint64_t head) {
+    const TerminalBatches& batches, uint64_t head, uint32_t priorError = 0) {
     auto entity = reinterpret_cast<const __gm__ KvafBatchGetDirectUrmaEntity*>(args->channel_entity);
     auto queue = reinterpret_cast<__gm__ KvafBatchGetQueueState*>(args->queue_state);
-    auto result = DrainQueue(entity, queue, post->pending);
+    auto result = priorError ? CqDrainResult{priorError,0,0} : DrainQueue(entity, queue, post->pending);
     uint32_t completed = result.completed;
     for (uint32_t batch = 1; batch < batches.count && !result.error; ++batch) {
         const uint32_t end = batches.ends[batch];

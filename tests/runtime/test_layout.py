@@ -192,10 +192,10 @@ def test_ubmem_previous_import_paths_resolve_to_merged_modules():
     assert old_prepare is prepare_workspace
 
 
-def test_terminal_queues_are_disjoint_and_rebind_output():
+def test_terminal_aivs_own_queues_and_rebind_output():
     import struct
     import pytest
-    from kvip.operators.lifetch.terminal_queues import bind_queues, wqe_template
+    from kvip.operators.lifetch.terminal_queues import bind_queues, terminal_queue_count, wqe_template
 
     def view(i):
         words = [0] * 48
@@ -212,12 +212,18 @@ def test_terminal_queues_are_disjoint_and_rebind_output():
             entity_bytes=struct.pack("<48I", *words),
         )
 
-    for batch in (1, 2, 4, 8, 16):
-        bindings = bind_queues(batch, [view(i) for i in range(batch * 5)], 656)
-        used = {b.view for b in bindings}
-        prefetch = set(range(0, 2 * batch, 2))
-        assert len(used) == batch * 4 and not used & prefetch
-        assert used | prefetch == set(range(batch * 5))
+    for batch in range(1, 33):
+        count = terminal_queue_count(batch)
+        bindings = bind_queues(batch, [view(i) for i in range(count)], 656)
+        assert {b.view for b in bindings} == set(range(count))
+        assert count <= 64
+        for row in range(batch):
+            q1, q2, q3, q4 = (item.view for item in bindings[row * 4 : row * 4 + 4])
+            assert q1 == row * 2
+            if batch > 16:
+                assert q1 == q3 and q2 == q4 and q1 != q2
+            else:
+                assert len({q1, q2, q3, q4}) == 4
     v = view(0)
     a = wqe_template(v["entity_bytes"], v["output_address"], 656)
     assert a[12:18] == (656, 0xDEADBEEF, 0x56789ABC, 0x1234, 0, 8192)
@@ -262,6 +268,10 @@ def test_parallel_terminal_same_graph_accounting(waves):
     assert timeline["observed_span_us"] == 13
     for core in timeline["cores"]:
         assert sum(s["duration_us"] for s in core["stages"]) == core["duration_us"]
+    t[25] = (t[16] + t[24]) // 2
+    stages = decode_terminal_timeline([[t, t, t, t]], 1000)["cores"][0]["stages"]
+    joins = [(s["name"], s["duration_us"]) for s in stages if s["name"].endswith("CQ_join")]
+    assert joins == [("prefetch_CQ_join", 0.5), ("final_CQ_join", 0.5)]
 
 
 def test_parallel_forward_uses_live_stream_without_rebinding(monkeypatch):
