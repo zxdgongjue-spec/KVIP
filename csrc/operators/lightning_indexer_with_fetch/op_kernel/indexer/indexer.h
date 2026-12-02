@@ -87,6 +87,11 @@ public:
     uint32_t resident_=0;
 public:
     rotating::RuntimeShape runtimeShape_;
+#if KVIP_FIXED_SCORE_SHARDS
+    uint32_t balancedRow_ = UINT32_MAX;
+    __aicore__ inline void ScoreBalancedRange(uint32_t row, uint32_t begin, uint32_t end, bool classify);
+    __aicore__ inline void SeedBalancedTopK(uint32_t row, uint32_t query);
+#endif
     bool sequenceSplit_ = false;
 #if KVIP_FIXED_SCORE_SHARDS
     __gm__ uint32_t* fixedReady_ = nullptr;
@@ -150,7 +155,7 @@ protected:
     __aicore__ inline void ProcessMain();
     __aicore__ inline void ScanSequenceHalf(uint32_t begin, uint32_t end, uint32_t shard,
 #if !V9_UBMEM
-                                           uint32_t& loop, uint32_t& scaleLoop, bool last, bool newQuery = false);
+                                           uint32_t& loop, uint32_t& scaleLoop, bool last, bool newQuery = false, bool scoreOnly = false);
     __aicore__ inline bool ScoreRecent(uint32_t& loop, uint32_t qScaleLoop,
                                       uint32_t shard = 0, uint32_t shards = 1, bool reuseRetained = false);
     __aicore__ inline void FinishBaseBlock(const QLICommon::RunInfo& runInfo);
@@ -464,7 +469,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::Init(__gm__ uint8_t *q
     // 获取分核信息
     if (sequenceSplit_) {
 #if KVIP_FIXED_SCORE_SHARDS
-        splitCoreInfo.bN2Start = (aiCoreIdx % runtimeShape_.liCores) / 2;
+        splitCoreInfo.bN2Start = balancedRow_ != UINT32_MAX ? balancedRow_ :
+            (aiCoreIdx % runtimeShape_.liCores) / 2;
 #else
         splitCoreInfo.bN2Start = aiCoreIdx / 2;
 #endif
@@ -682,7 +688,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessInvalid()
 template <typename QLIT>
 __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
 #if !V9_UBMEM
-    uint32_t begin, uint32_t end, uint32_t shard, uint32_t& loop, uint32_t& scaleLoop, bool last, bool newQuery)
+    uint32_t begin, uint32_t end, uint32_t shard, uint32_t& loop, uint32_t& scaleLoop, bool last, bool newQuery, bool scoreOnly)
 #else
     uint32_t begin, uint32_t end, uint32_t shard, uint32_t& loop, uint32_t& scaleLoop, bool last)
 #endif
@@ -714,7 +720,11 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
         if ASCEND_IS_AIC {
             matmulService.ComputeMm1(info);
         } else {
+#if !V9_UBMEM
+            vectorService.ProcessVec1(info, shard, tile + 1 == end, scoreOnly);
+#else
             vectorService.ProcessVec1(info, shard, tile + 1 == end);
+#endif
         }
     }
 #if !V9_UBMEM
@@ -765,6 +775,51 @@ __aicore__ inline bool QuantLightningIndexerKernel<QLIT>::ScoreRecent(
     return true;
 #endif
 }
+
+#if KVIP_FIXED_SCORE_SHARDS
+template <typename QLIT>
+__aicore__ inline void QuantLightningIndexerKernel<QLIT>::SeedBalancedTopK(uint32_t row, uint32_t query) {
+    CalcGS1LoopParams(row);
+    CalcS2LoopParams(row, 0);
+    vectorService.AllocEventID();
+    QLICommon::RunInfo info;
+    CalcRunInfo(0, 0, info, 0, 0);
+    vectorService.ProcessResidentTopK(info, query);
+    vectorService.FreeEventID();
+}
+
+template <typename QLIT>
+__aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScoreBalancedRange(
+    uint32_t row, uint32_t begin, uint32_t end, bool classify) {
+    using Flags = QLICommon::ConstInfo;
+    constexpr uint32_t creditsReturned = 4;
+    CalcGS1LoopParams(row);
+    CalcS2LoopParams(row, 0);
+    if ASCEND_IS_AIV {
+        vectorService.AllocEventID();
+        if (classify) vectorService.LoadSequenceSplitThresholds(row);
+        CrossCoreSetFlag<Flags::QLI_SYNC_MODE4, PIPE_V>(Flags::CROSS_VC_EVENT);
+        CrossCoreSetFlag<Flags::QLI_SYNC_MODE4, PIPE_V>(Flags::CROSS_VC_EVENT + 1);
+    } else {
+        matmulService.AllocEventID();
+    }
+    uint32_t loop = 0, scaleLoop = 0;
+    ScanSequenceHalf(begin, end, 0, loop, scaleLoop, true, false, !classify);
+    if ASCEND_IS_AIV {
+        vectorService.FreeEventID();
+        CrossCoreWaitFlag<Flags::QLI_SYNC_MODE4, PIPE_V>(creditsReturned);
+    } else {
+        matmulService.FreeEventID();
+        for (uint32_t lane = 0; lane < 2; ++lane) {
+            CrossCoreWaitFlag<Flags::QLI_SYNC_MODE4, PIPE_FIX>(Flags::CROSS_VC_EVENT + lane * Flags::AIV0_AIV1_OFFSET);
+            CrossCoreWaitFlag<Flags::QLI_SYNC_MODE4, PIPE_FIX>(Flags::CROSS_VC_EVENT + lane * Flags::AIV0_AIV1_OFFSET + 1);
+        }
+        CrossCoreSetFlag<Flags::QLI_SYNC_MODE4, PIPE_FIX>(creditsReturned);
+        CrossCoreSetFlag<Flags::QLI_SYNC_MODE4, PIPE_FIX>(creditsReturned + Flags::AIV0_AIV1_OFFSET);
+    }
+    PipeBarrier<PIPE_ALL>();
+}
+#endif
 
 template <typename QLIT>
 template <SequenceLiPhase Phase>

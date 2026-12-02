@@ -31,6 +31,100 @@ __aicore__ inline bool HasUniformLengths(const rotating::RuntimeShape& shape, GM
     return true;
 }
 
+#if KVIP_FIXED_SCORE_SHARDS
+template <SequenceLiPhase Phase>
+__aicore__ inline void RunBalancedRow(__gm__ uint64_t* bindings, const rotating::RuntimeShape& shape,
+    uint32_t row, uint32_t begin, uint32_t end, uint32_t mainTiles = 0, uint32_t recentTile = 0) {
+    using namespace AscendC;
+    using namespace QLICommon;
+    using Type = QLIType<fp8_e4m3fn_t, fp8_e4m3fn_t, int32_t, true, LI_LAYOUT::BSND,
+        LI_LAYOUT::PA_BSND, bfloat16_t, float, float, uint16_t>;
+    QLITilingData tiling{shape.batch,shape.batch*4,shape.indexHeads,4,shape.history,
+        2048,shape.liCores,128,shape.history/128,0,16384,128,shape.resident,0,shape.aicCount};
+    TPipe pipe;
+    QLIKernel::QuantLightningIndexerKernel<Type> op;
+    op.runtimeShape_ = shape;
+    op.rotationContext_ = reinterpret_cast<GM_ADDR>(bindings[14]);
+    op.balancedRow_ = row;
+    op.sequenceSplit_ = true;
+    op.sequenceTopKOnly_ = Phase == SequenceLiPhase::Threshold;
+#define BALANCED_PTR(i) reinterpret_cast<GM_ADDR>(bindings[i])
+    if ASCEND_IS_AIV { op.vectorService.SetStreamingWorkspace(BALANCED_PTR(15)); }
+    op.Init(BALANCED_PTR(0),BALANCED_PTR(1),BALANCED_PTR(2),BALANCED_PTR(3),BALANCED_PTR(4),BALANCED_PTR(5),BALANCED_PTR(6),BALANCED_PTR(7),BALANCED_PTR(9),BALANCED_PTR(12),&tiling,&pipe);
+    if ASCEND_IS_AIV {
+        op.vectorService.SetPrefixStorage(BALANCED_PTR(13));
+        op.vectorService.SetRotationContext(BALANCED_PTR(14));
+    }
+    if constexpr (Phase == SequenceLiPhase::Threshold) {
+        if ASCEND_IS_AIV {
+            const uint32_t query = (GetBlockIdx() % 2) * 2;
+            op.SeedBalancedTopK(row, query);
+            op.SeedBalancedTopK(row, query + 1);
+        }
+    } else if constexpr (Phase == SequenceLiPhase::Hot) {
+        if (begin < mainTiles) op.ScoreBalancedRange(row, begin, Min(end, mainTiles), false);
+        if (end > mainTiles) {
+            op.ScoreBalancedRange(row, recentTile + Max(begin, mainTiles) - mainTiles,
+                                  recentTile + end - mainTiles, false);
+        }
+    } else {
+        op.ScoreBalancedRange(row, begin + shape.resident / 128, end + shape.resident / 128, true);
+    }
+    pipe.Destroy();
+#undef BALANCED_PTR
+}
+
+template <SequenceLiPhase Phase>
+__aicore__ inline void RunBalancedScore(__gm__ uint64_t* bindings, const rotating::RuntimeShape& shape) {
+    using namespace AscendC;
+    using namespace QLICommon;
+    const auto context = reinterpret_cast<__gm__ rotating::Context*>(bindings[14]);
+    uint32_t core = GetBlockIdx();
+    if ASCEND_IS_AIV { core /= 2; }
+    if constexpr (Phase == SequenceLiPhase::Threshold) {
+        if (core < shape.batch) RunBalancedRow<Phase>(bindings, shape, core, 0, 0);
+    } else {
+        const auto ends = reinterpret_cast<__gm__ const uint32_t*>(context->queryEnds);
+        const auto lengths = reinterpret_cast<__gm__ const uint32_t*>(bindings[6]);
+        uint32_t order[32], tiles[32], hotTiles[32], recent[32], total = 0;
+        for (uint32_t row = 0; row < shape.batch; ++row) {
+            uint32_t end = shape.history;
+            if (ends) {
+                uint32_t maximum = 0;
+                for (uint32_t q = 0; q < 4; ++q) maximum = Max(maximum, ends[row * 4 + q]);
+                end = Min(end, maximum);
+            }
+            if (lengths) end = Min(end, lengths[row]);
+            if constexpr (Phase == SequenceLiPhase::Hot) {
+                hotTiles[row] = (Min(end, shape.resident) + 127) / 128;
+                auto range = kvip_recent_index::Tiles(kvip_recent_index::RecentRange(context, row, end), 0, 1);
+                recent[row] = range.begin;
+                tiles[row] = hotTiles[row] + range.end - range.begin;
+            } else {
+                tiles[row] = end > shape.resident ? (end - shape.resident + 127) / 128 : 0;
+                hotTiles[row] = recent[row] = 0;
+            }
+            total += tiles[row];
+            uint32_t rank = row;
+            while (rank && tiles[order[rank - 1]] > tiles[row]) {
+                order[rank] = order[rank - 1];
+                --rank;
+            }
+            order[rank] = row;
+        }
+        uint32_t start = 0;
+        for (uint32_t i = 0; i < shape.batch; ++i) {
+            const uint32_t row = order[i];
+            const uint32_t count = tiles[row];
+            const auto begin = rotating::ScoreBoundary(total, shape.aicCount, core, start, count);
+            const auto end = rotating::ScoreBoundary(total, shape.aicCount, core + 1, start, count);
+            if (begin < end) RunBalancedRow<Phase>(bindings, shape, row, begin, end, hotTiles[row], recent[row]);
+            start += count;
+        }
+    }
+}
+#endif
+
 template <SequenceLiPhase Phase>
 __aicore__ inline void RunLi(GM_ADDR bindings
 #if KVIP_FIXED_SCORE_SHARDS
@@ -41,6 +135,14 @@ __aicore__ inline void RunLi(GM_ADDR bindings
     auto a=reinterpret_cast<__gm__ uint64_t*>(bindings);
 #define P(i) reinterpret_cast<GM_ADDR>(a[i])
     auto shape = rotating::LoadRuntimeShape(reinterpret_cast<__gm__ rotating::Context*>(a[14]));
+#if KVIP_FIXED_SCORE_SHARDS
+    if constexpr (Phase != SequenceLiPhase::Final) {
+        if (terminal && rotating::UseBalancedScore(shape)) {
+            RunBalancedScore<Phase>(a, shape);
+            return;
+        }
+    }
+#endif
     bool splitSequence = rotating::UseSequenceSplit(shape) && HasUniformLengths(shape, P(5), P(6));
     if constexpr (Phase != SequenceLiPhase::Hot) {
         if (!splitSequence) return;
@@ -119,10 +221,20 @@ extern "C" __global__ __aicore__ void v9_li_kernel(GM_ADDR bindings
 #endif
 }
 
-extern "C" __global__ __aicore__ void v9_li_kernel_1(GM_ADDR bindings) {
+extern "C" __global__ __aicore__ void v9_li_kernel_1(GM_ADDR bindings
+#if KVIP_FIXED_SCORE_SHARDS
+    , GM_ADDR terminal
+#endif
+) {
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    if ASCEND_IS_AIV { RunLi<SequenceLiPhase::Threshold>(bindings); }
+    if ASCEND_IS_AIV {
+        RunLi<SequenceLiPhase::Threshold>(bindings
+#if KVIP_FIXED_SCORE_SHARDS
+            , terminal
+#endif
+        );
+    }
 #endif
 }
 

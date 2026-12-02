@@ -18,8 +18,9 @@ class StreamingLIFetchForward:
         shape = rotating.runtime_shape
         self.batch, self.history, self.resident = shape.batch, shape.history, shape.resident
         self.shape_pointer = ctypes.byref(shape)
-        if not 1 <= self.batch <= 16:
-            raise ValueError(f"LIFetch supports BS1..16; received BS={self.batch}; no legacy fallback")
+        wave_terminal = not hasattr(rotating, "lease") and not shape.rounds and shape.indexHeads == 32
+        if not 1 <= self.batch <= (32 if wave_terminal else 16):
+            raise ValueError(f"Unsupported LIFetch batch={self.batch}")
         validate_history(self.history, self.resident)
         if shape.indexHeads not in (32, 64):
             raise ValueError("LIFetch requires 32 or 64 Index heads")
@@ -43,7 +44,7 @@ class StreamingLIFetchForward:
         if self.resolver_cores != 3 or flag_count != 16:
             raise ValueError("Rebuild KVIP: the public LIFetch pipeline requires the shared three-role ABI")
         self.function = rotating.library.kvip_lifetch_streaming_forward
-        if b * self.resolver_cores + 4 * q_workers > shape.aicCount * 2:
+        if not wave_terminal and b * self.resolver_cores + 4 * q_workers > shape.aicCount * 2:
             raise ValueError("LIFetch resolver and Fetch workers exceed the concurrently resident AIV budget")
         if shape.finalWorkers != 4:
             raise ValueError("Streaming LIFetch requires four query publication records per request")

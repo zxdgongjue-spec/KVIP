@@ -37,6 +37,18 @@ LIFETCH_SCHEDULE_DEVICE inline uint32_t SequenceWindowEnd(uint32_t history,uint3
     return end<history?end:history;
 }
 
+// Cut the concatenated, length-sorted rows at cumulative targets. Align
+// inside a row so a cut never introduces padding or splits a scoring tile.
+LIFETCH_SCHEDULE_DEVICE inline uint32_t ScoreBoundary(uint32_t total, uint32_t cores, uint32_t cut,
+    uint32_t rowStart, uint32_t rowTiles) {
+    constexpr uint32_t alignment = 16;  // 2K tokens / 128 tokens per tile.
+    const uint32_t target = total * cut / cores;
+    if (target <= rowStart) return 0;
+    if (target >= rowStart + rowTiles) return rowTiles;
+    const uint32_t snapped = (target - rowStart + alignment / 2) / alignment * alignment;
+    return snapped < rowTiles ? snapped : rowTiles;
+}
+
 struct SequenceSlice { uint32_t shard, end; };
 
 // Hot predicates belong to the shared prefix; cold halves alternate in S2.

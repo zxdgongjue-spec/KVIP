@@ -68,7 +68,7 @@ class LIFetchWorkspace:
             raise RuntimeError("Rotation workspace already allocated")
         geometry = tiling_geometry
         shape = geometry.li_geometry(batch, "auto", windows, aics)
-        final = geometry.final_aivs(batch, "auto", aics)
+        final = 4 if batch > 16 else geometry.final_aivs(batch, "auto", aics)
         spec = rotation_spec(
             batch,
             history,

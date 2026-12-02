@@ -6,9 +6,7 @@ from kvip.runtime.loader import load_lifetch_library
 import numpy as np
 
 from kvip.operators.lifetch.geometry import (
-    AUTO_WINDOWS,
     MAX_SEQUENCE_TOKENS,
-    final_aivs,
     li_geometry,
     prefetch_budget,
     validate_history,
@@ -51,8 +49,9 @@ class LIFetchBinding:
         validate_history(history, resident)
         if history > MAX_SEQUENCE_TOKENS and query_ends is None:
             raise ValueError("The padded 512K Q4 workspace requires explicit exclusive query_ends")
-        if not 1 <= batch <= 16:
-            raise ValueError(f"LIFetch supports BS1..16; received BS={batch}; no legacy fallback")
+        windows = 0 if intermediate_fetches is None else intermediate_fetches
+        if not 1 <= batch <= (16 if windows else 32):
+            raise ValueError(f"Unsupported URMA batch={batch} with windows={windows}")
         self.torch, self.owner = torch, owner
         self.library = load_lifetch_library(library)
         self.device = arguments[0].device
@@ -69,7 +68,7 @@ class LIFetchBinding:
             resident=resident,
             index_heads=arguments[0].numel() // (batch * 4 * 128),
             aic_count=aic_count,
-            windows=AUTO_WINDOWS if intermediate_fetches is None else intermediate_fetches,
+            windows=windows,
             split=li_tiling == "auto",
             service_aics=service_aics,
             final_workers=final_workers,
@@ -78,11 +77,14 @@ class LIFetchBinding:
         self.rounds = self.runtime_shape.rounds
         geometry = li_geometry(batch, li_tiling, self.rounds, aic_count, self.runtime_shape.serviceAics)
         self.service_lanes = geometry["service_aivs_per_window"]
+        workers = self.runtime_shape.finalWorkers
+        if batch > 16 and (self.runtime_shape.indexHeads != 32 or workers != 4):
+            raise ValueError("BS17..32 requires the zero-window four-query URMA path")
         self.shape_pointer = ctypes.byref(self.runtime_shape)
         for name, expected in (
             ("token_bytes", token_bytes),
             ("final_replicated", int(final_strategy == "replicated")),
-            ("final_workers", final_aivs(batch, li_tiling, aic_count, final_workers)),
+            ("final_workers", workers),
             ("aic_count", aic_count),
             ("abi_version", 12),
             ("service_lanes", self.service_lanes),
@@ -109,10 +111,10 @@ class LIFetchBinding:
         if geometry["logical_aic_tasks"] > aic_count:
             raise ValueError("Direct LIFetch requires concurrently resident LI tasks")
         contexts = owner.build_device_args(library)
-        required_queues = max(batch * (final_aivs(batch, li_tiling, aic_count, final_workers) + 1), 2 * batch + 16)
+        required_queues = max(batch * (workers + 1), 2 * batch + 16)
         if contexts.shape[0] < required_queues:
             raise ValueError("V9 requires exclusive prefetch and per-final-AIV queues")
-        self.final_workers = final_aivs(batch, li_tiling, aic_count, final_workers)
+        self.final_workers = workers
         spec = rotation_spec(
             batch, history, resident, self.final_workers, self.rounds, self.service_lanes, owner.abi_sizes["status"]
         )

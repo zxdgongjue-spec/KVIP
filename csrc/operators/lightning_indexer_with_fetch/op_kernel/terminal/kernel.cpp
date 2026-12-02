@@ -90,7 +90,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(THREADS) inline void UpdateIndex(
 }
 
 #endif
-extern "C" __global__ __aicore__ void v9_parallel_terminal(GM_ADDR binding){
+extern "C" __global__ __aicore__ void v9_parallel_terminal(GM_ADDR binding, uint32_t firstRow){
 #if defined(__CCE_AICORE__)
  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
  if ASCEND_IS_AIV {
@@ -98,7 +98,7 @@ extern "C" __global__ __aicore__ void v9_parallel_terminal(GM_ADDR binding){
  GM_ADDR arg=reinterpret_cast<GM_ADDR>(runtime->pipeline);
  auto a=reinterpret_cast<__gm__ pipeline_ab::Args*>(arg);auto ctx=reinterpret_cast<__gm__ rotating::Context*>(a->context);auto s=rotating::LoadRuntimeShape(ctx);
  bool profile=(runtime->options&1U)!=0;
- uint32_t b=GetBlockIdx()/4,q=GetBlockIdx()%4,query=b*4+q;
+ uint32_t b=firstRow+GetBlockIdx()/4,q=GetBlockIdx()%4,query=b*4+q;
  auto flags=reinterpret_cast<__gm__ uint32_t*>(runtime->flags)+terminal_runtime::RowFlagOffset(b);
  auto ts=reinterpret_cast<__gm__ uint64_t*>(runtime->times)+terminal_runtime::QueryTraceOffset(b,q);
  const uint32_t owner=ctx->rowOwners?reinterpret_cast<__gm__ uint32_t*>(ctx->rowOwners)[b]:b;

@@ -88,8 +88,8 @@ def batch_values(value):
         batches = tuple(int(item) for item in csv_values(value))
     except ValueError as error:
         raise argparse.ArgumentTypeError('BS must be comma-separated integers') from error
-    if any(not 1 <= batch <= 16 for batch in batches):
-        raise argparse.ArgumentTypeError('LIFetch supports BS1..16')
+    if any(not 1 <= batch <= 32 for batch in batches):
+        raise argparse.ArgumentTypeError('LIFetch supports BS1..32')
     return batches
 
 
@@ -135,7 +135,7 @@ def configuration(argv=None):
             command.add_argument('--prefetch-rank-start', type=int, default=1024,
                                  help='URMA initial admission rank (1..2048); progresses to 2048 by per-Q coverage')
             command.add_argument('--intermediate-fetches', type=int,
-                                 help='Override the automatic window count for real URMA replay')
+                                 help='Override the default zero-window URMA replay')
             command.add_argument('--warmup', type=int, default=4, help='whole-graph warmup repetitions')
             command.add_argument('--iterations', type=int, default=20, help='independent complete invocations captured in one measured graph')
         if mode == 'diagnose':
@@ -170,6 +170,10 @@ def configuration(argv=None):
             if args.group < 0:
                 parser.error('group must be nonnegative')
         else:
+            if args.batches and max(args.batches) > 16 and (
+                    args.transport != 'urma' or args.intermediate_fetches not in (None, 0)
+                    or args.index_heads not in (None, 32)):
+                parser.error('BS17..32 requires URMA, zero windows and 32 Index heads')
             if any(getattr(args, key) is not None for key in real):
                 parser.error('trace options require --input real')
             for key, default in synthetic.items():
@@ -182,16 +186,16 @@ def configuration(argv=None):
                     or args.history <= args.resident + 4 or args.index_heads not in (32, 64)
                     or args.seed < 0):
                 parser.error('invalid synthetic geometry or seed')
-        args.replay_windows = args.intermediate_fetches if args.input == 'real' and args.transport == 'urma' else None
+        args.replay_windows = args.intermediate_fetches if args.transport == 'urma' else None
         if args.intermediate_fetches is None:
             args.intermediate_fetches = 8
         if not 1 <= args.prefetch_rank_start <= 2048:
             parser.error('prefetch-rank-start must be in 1..2048')
         if args.transport != 'urma' and args.prefetch_rank_start != 1024:
             parser.error('prefetch-rank-start requires the URMA ranked prefetch path')
-        if (args.warmup < 0 or args.iterations <= 0 or not 1 <= args.intermediate_fetches <= 32
+        if (args.warmup < 0 or args.iterations <= 0 or not int(args.transport != "urma") <= args.intermediate_fetches <= 32
                 or not 0 <= args.prefetch_tokens <= 2048
-                or args.prefetch_tokens % args.intermediate_fetches):
+                or (args.intermediate_fetches and args.prefetch_tokens % args.intermediate_fetches)):
             parser.error('invalid timing or prefetch configuration')
     if args.mode == 'diagnose':
         if 'all' in args.stages and len(args.stages) != 1:
@@ -870,7 +874,7 @@ def assemble_round(references):
         lru.append(arrays['pre.lru_slots'])
         sources.append(str(ref.manifest_path))
     if len(identities) > 16 or len(set(identities)) != len(identities):
-        raise ValueError('Replay requires distinct requests and batch <= 16')
+        raise ValueError('Replay requires distinct requests and batch <= 32')
     return ReplayRound(
         source_round, scheduler_round, tuple(identities), dict(geometry, batch=len(identities)),
         np.stack(keys), np.stack(scales), np.concatenate(queries), np.concatenate(weights),

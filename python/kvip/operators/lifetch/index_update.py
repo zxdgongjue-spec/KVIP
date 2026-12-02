@@ -41,8 +41,8 @@ class DirectIndexUpdate:
     ):
         self.torch, self.device = torch, keys.device
         self.batch = row_owners.numel()
-        if not 1 <= self.batch <= 16:
-            raise ValueError("LIFetch update requires 1..16 active rows")
+        if not 1 <= self.batch <= 32:
+            raise ValueError("LIFetch update requires 1..32 active rows")
         self.storage = keys, scales, addresses, logical_ids, row_owners, rotating
         if any(t.device != self.device for t in self.storage[:-1]) or any(
             not t.is_contiguous() for t in (keys, scales, logical_ids, row_owners)

@@ -163,7 +163,7 @@ public:
         exportWindowCold_=true;rankTrace_=false;rankedEpoch_=runtimeShape_.rounds;
         incrementalMetadataActive_=false;incrementalHasNext_=false;
         windowCoveredEmpty_=false;
-        uint32_t half=rotating::SequenceHalfWindow(runtimeShape_);
+        uint32_t half=runtimeShape_.rounds ? rotating::SequenceHalfWindow(runtimeShape_) : 0;
         rankHalf_=half;rankReady_=uint64_t(runtimeShape_.history)|(uint64_t(runtimeShape_.history)<<32);
         AdvanceIncremental(query,runtimeShape_.history,half?runtimeShape_.history:0,half);
         JoinColdOutput();

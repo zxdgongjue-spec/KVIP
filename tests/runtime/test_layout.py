@@ -748,10 +748,10 @@ template<class T> struct QuantLightningIndexerKernel {
     struct { unsigned s2LoopEnd, validS2Len; } tempLoopInfo;
     Cube matmulService{};
     bool fixedReady_ = true;
-    struct { void ProcessVec1(QLICommon::RunInfo, unsigned, bool) {} } vectorService;
+    struct { void ProcessVec1(QLICommon::RunInfo, unsigned, bool, bool) {} } vectorService;
     static constexpr unsigned S2_BASE_SIZE=128;
     void CalcRunInfo(unsigned, unsigned tile, QLICommon::RunInfo& out, unsigned, unsigned) { out.tile=tile; }
-    void ScanSequenceHalf(unsigned,unsigned,unsigned,unsigned&,unsigned&,bool,bool=false);
+    void ScanSequenceHalf(unsigned,unsigned,unsigned,unsigned&,unsigned&,bool,bool=false,bool=false);
 };
 """
         + native[start:end] + "\n}\n"
@@ -765,6 +765,34 @@ int main() {
     assert(!recent.matmulService.occupied && !recent.matmulService.releases);
     recent.ScanSequenceHalf(20, 21, 0, loop, scale, true);
     assert(!recent.matmulService.occupied && recent.matmulService.loads == 1 && recent.matmulService.releases == 1);
+    for (unsigned batch : {1u,4u,8u,14u,15u,16u,23u,26u,32u}) {
+        rotating::RuntimeShape shape{};
+        shape.batch=batch; shape.history=131072; shape.resident=16384;
+        shape.indexHeads=32; shape.aicCount=32; shape.splitQ=1; shape.tokenBytes=656;
+        assert(!rotating::PrepareShape(&shape) && rotating::UseBalancedScore(shape));
+        for (bool varied : {false,true}) {
+            unsigned total = 0, tiles[32]{}, load[32]{};
+            for (unsigned row = 0; row < batch; ++row) {
+                tiles[row] = varied ? 7 + row * 29 : 896;
+                total += tiles[row];
+            }
+            unsigned start = 0;
+            for (unsigned row = 0; row < batch; ++row) {
+                unsigned previous = 0;
+                for (unsigned core = 0; core < 32; ++core) {
+                    const auto begin = rotating::ScoreBoundary(total, 32, core, start, tiles[row]);
+                    const auto end = rotating::ScoreBoundary(total, 32, core + 1, start, tiles[row]);
+                    assert(begin == previous && end >= begin && end <= tiles[row]);
+                    assert(end == tiles[row] || end % 16 == 0);
+                    load[core] += end - begin;
+                    previous = end;
+                }
+                assert(previous == tiles[row]);
+                start += previous;
+            }
+            for (auto work : load) assert(work <= (total + 31) / 32 + 16);
+        }
+    }
     const unsigned expectedRounds[] = {0, 0, 0, 1, 3};
     const unsigned expectedGroupsPerRow[] = {16, 16, 8, 4, 2};
     const unsigned expectedTriggers[][3] = {{}, {}, {}, {0}, {0,57344,114688}};
