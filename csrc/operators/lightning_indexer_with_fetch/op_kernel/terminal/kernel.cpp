@@ -311,6 +311,8 @@ __aicore__ inline void RunPairedTerminal(
             selected,outputBase,reinterpret_cast<__gm__ uint64_t*>(pipeline->updateBindings),s.batch,query);
         SetFlag<HardEvent::V_S>(EVENT_ID0); WaitFlag<HardEvent::V_S>(EVENT_ID0);
         const uint32_t own = control.GetValue(0);
+        // WQE words reuse scratch, including the pack control at word 2048.
+        const uint32_t packError = control.GetValue(8);
         if(profile){ts[11]=GetSystemCycle();ts[20]=own;ts[21]=own;ts[22]=control.GetValue(1);}
         auto cfg = work[6144];
         const uint64_t head = uint64_t(cfg.GetValue(18)) | uint64_t(cfg.GetValue(19)) << 32;
@@ -332,7 +334,7 @@ __aicore__ inline void RunPairedTerminal(
         state[17] = own;
         state[18] = upper;
         state[19] = prior;
-        state[20] = control.GetValue(8);
+        state[20] = packError;
         kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state),128);
     }
     auto pipeline = reinterpret_cast<__gm__ pipeline_ab::Args*>(runtime->pipeline);
