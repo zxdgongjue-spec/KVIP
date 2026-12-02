@@ -11,7 +11,7 @@ using namespace AscendC;
 using namespace QLICommon;
 #endif
 
-extern "C" __global__ __aicore__ void lifetch_single_aiv_window(GM_ADDR context, GM_ADDR stamps) {
+extern "C" __global__ __aicore__ void lifetch_single_aiv_window(GM_ADDR context) {
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     if ASCEND_IS_AIV {
@@ -38,16 +38,8 @@ extern "C" __global__ __aicore__ void lifetch_single_aiv_window(GM_ADDR context,
         op.InitParams(info, &tiling, false);
         op.InitBuffers(&pipe, false);
         op.AllocEventID();
-        PipeBarrier<PIPE_ALL>();
-        const uint64_t start = GetSystemCycle();
         op.RotateFetch(1, 0);
         PipeBarrier<PIPE_ALL>();
-        const uint64_t end = GetSystemCycle();
-        GlobalTensor<uint64_t> timer;
-        timer.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(stamps));
-        timer.SetValue(0, start);
-        timer.SetValue(1, end);
-        DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(timer);
         op.FreeEventID();
         pipe.Destroy();
     }

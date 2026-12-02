@@ -9,7 +9,7 @@
 #include <sstream>
 #include <string>
 #include "context.h"
-extern "C" uint32_t aclrtlaunch_lifetch_single_aiv_window(uint32_t, void *, void *, void *);
+extern "C" uint32_t aclrtlaunch_lifetch_single_aiv_window(uint32_t, void *, void *);
 static void check(int v) {
     if (v)
         throw std::runtime_error("ACL " + std::to_string(v));
@@ -56,7 +56,7 @@ template <class T> std::vector<T> download(void *p, size_t n) {
     check(aclrtMemcpy(v.data(), n * sizeof(T), p, n * sizeof(T), ACL_MEMCPY_DEVICE_TO_HOST));
     return v;
 }
-static void runCase(aclrtStream stream, uint32_t cold, uint32_t rowsPerLane, uint32_t repeats) {
+static void runCase(aclrtStream stream, uint32_t cold, uint32_t rowsPerLane, uint32_t repeats, aclrtEvent start, aclrtEvent stop) {
     constexpr uint32_t h = 131072, k = 2048, r = 16384, batch = 32, queries = batch * 4, epoch = 1;
     if (cold < 4096 || cold > 32768 || cold % 4096 ||
         (rowsPerLane != 1 && rowsPerLane != 2 && rowsPerLane != 4))
@@ -160,15 +160,15 @@ static void runCase(aclrtStream stream, uint32_t cold, uint32_t rowsPerLane, uin
     c.rows = (uint64_t)buffers.upload(rows, true);
     c.locations = (uint64_t)buffers.upload(out, true);
     void *ctx = buffers.upload(std::vector<rotating::Context>{c});
-    auto stamp = buffers.upload(std::vector<uint64_t>(2), true);
     for (uint32_t sample = 0; sample < repeats; ++sample) {
         if (sample)
             buffers.restore();
-        check(aclrtlaunch_lifetch_single_aiv_window(1, stream, ctx, stamp));
+        check(aclrtRecordEvent(start, stream));
+        check(aclrtlaunch_lifetch_single_aiv_window(1, stream, ctx));
+        check(aclrtRecordEvent(stop, stream));
         check(aclrtSynchronizeStream(stream));
-        const auto ticks = download<uint64_t>(stamp, 2);
-        if (!ticks[0] || ticks[1] <= ticks[0])
-            throw std::runtime_error("invalid device timestamps");
+        float milliseconds = 0;
+        check(aclrtEventElapsedTime(&milliseconds, start, stop));
         auto got = download<uint8_t>(ip, state.size());
         size_t bad = 0, wrong = 0;
         for (uint32_t b = 0; b < batch; b += lanes)
@@ -228,7 +228,7 @@ static void runCase(aclrtStream stream, uint32_t cold, uint32_t rowsPerLane, uin
         }
         printf(" wqe_and_topk_errors=%zu\n", bad + wrong);
         if (!bad && !wrong)
-            printf("CSV,%u,%u,%llu\n", cold, rowsPerLane, (unsigned long long)(ticks[1] - ticks[0]));
+            printf("CSV,%u,%u,%.3f\n", cold, rowsPerLane, milliseconds * 1000.0);
         fflush(stdout);
         if (bad || wrong)
             throw std::runtime_error("TopK or WQE verification failed");
@@ -260,12 +260,17 @@ int main(int argc, char **argv) {
         check(aclrtSetDevice(device));
         aclrtStream stream{};
         check(aclrtCreateStream(&stream));
+        aclrtEvent start{}, stop{};
+        check(aclrtCreateEvent(&start));
+        check(aclrtCreateEvent(&stop));
         for (const auto cold : coldSizes) {
             for (const auto requests : requestCounts) {
-                runCase(stream, cold * 1024, requests, repeats);
+                runCase(stream, cold * 1024, requests, repeats, start, stop);
                 fprintf(stderr, "PASS Cold %uK, %u requests\n", cold, requests);
             }
         }
+        check(aclrtDestroyEvent(start));
+        check(aclrtDestroyEvent(stop));
         check(aclrtDestroyStream(stream));
         check(aclrtResetDevice(device));
         check(aclFinalize());

@@ -50,7 +50,7 @@ if ! (cd "$output" && "$output/build/real_topk_sim" "$device" "${LIFETCH_REPEATS
     exit 1
 fi
 {
-    printf 'cold_tokens,requests,ticks\n'
+    printf 'cold_tokens,requests,latency_us\n'
     sed -n 's/^CSV,//p' "$log"
 } >"$output/samples.csv"
 python3 - "$output/samples.csv" <<'PY'
@@ -62,11 +62,11 @@ from statistics import median
 samples = defaultdict(list)
 with open(sys.argv[1], newline="") as source:
     for row in csv.DictReader(source):
-        samples[int(row["cold_tokens"]), int(row["requests"])].append(int(row["ticks"]))
+        samples[int(row["cold_tokens"]), int(row["requests"])].append(float(row["latency_us"]))
 print("Cold tokens | 1 request | 2 requests | 4 requests")
-print("            |     p50 ticks per window")
+print("            |     p50 latency (us)")
 for tokens in sorted({key[0] for key in samples}):
-    columns = [f"{median(samples[tokens, rows]):.0f}" if (tokens, rows) in samples else "-"
+    columns = [f"{median(samples[tokens, rows]):.2f}" if (tokens, rows) in samples else "-"
                for rows in (1, 2, 4)]
     print(f"{tokens // 1024:>9}K | " + " | ".join(f"{value:>10}" for value in columns))
 PY
