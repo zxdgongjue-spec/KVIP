@@ -47,6 +47,10 @@ python3 "$SCRIPT_DIR/nextgen_cache_visibility_contract_test.py" "$ROOT" \
     | tee "$OUT/cache_visibility_contract.stdout.log"
 grep -Fx "NEXTGEN_CACHE_VISIBILITY_CONTRACT_PASS" "$OUT/cache_visibility_contract.stdout.log"
 
+python3 "$SCRIPT_DIR/nextgen_prefetch_service_contract_test.py" "$ROOT" \
+    | tee "$OUT/prefetch_service_contract.stdout.log"
+grep -Fx "NEXTGEN_PREFETCH_SERVICE_CONTRACT_PASS" "$OUT/prefetch_service_contract.stdout.log"
+
 sha256sum \
     "$INCLUDE/nextgen_prefetch_abi.h" \
     "$INCLUDE/api.h" \
@@ -60,11 +64,13 @@ sha256sum \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/staged_topk_classify.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/compact_misses.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp" \
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_service.cpp" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/CMakeLists.txt" \
     "$LAYOUT_SOURCE" \
     "$CANDIDATE_SOURCE" \
     "$SCRIPT_DIR/nextgen_cache_visibility_contract_test.py" \
+    "$SCRIPT_DIR/nextgen_prefetch_service_contract_test.py" \
     "$SCRIPT_DIR/run_nextgen_prefetch_p0_host_tests.sh" \
     "$LAYOUT_BIN" \
     "$CANDIDATE_BIN" \

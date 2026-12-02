@@ -15,6 +15,9 @@ namespace nextgen {
 using namespace AscendC;
 
 constexpr uint32_t kServiceThreads = 512;
+constexpr uint32_t kServiceEntityMagic = 0x4b564155U;  // KVAF Direct-URMA Entity: KVAU
+constexpr uint32_t kServiceSqDepthWqebbs = 1U << 15;
+constexpr uint32_t kServiceCqeProbeBytes = 32U;
 constexpr uint32_t kSubmitCfgWords = 256U + 80U;
 constexpr uint32_t kSubmitWorkWords = 1792U;
 constexpr uint32_t kSubmitWqeWords =
@@ -239,9 +242,10 @@ __aicore__ inline void RunPrefetchServiceKernel(
     auto state = reinterpret_cast<__gm__ PrefetchRequestState*>(
         workspace + header->request_state_offset +
         uint64_t(block) * header->request_state_stride_bytes);
-    auto candidates = reinterpret_cast<__gm__ uint32_t*>(
-        workspace + header->candidate_ids_offset +
-        uint64_t(block) * header->candidate_ids_stride_bytes);
+    // SubmitBatchedJobs -> BatchBuild indexes jobsBase by request * jobsStride.
+    // Pass the complete B16 matrix here; a per-request slice would be offset twice.
+    auto candidate_ids_base = reinterpret_cast<__gm__ uint32_t*>(
+        workspace + header->candidate_ids_offset);
     auto row = reinterpret_cast<__gm__ rotating::Row*>(ctx->rows) + block;
 
     kvaf_device::CleanCacheLines(
@@ -353,15 +357,32 @@ __aicore__ inline void RunPrefetchServiceKernel(
         ReadGmByPassDCache<uint64_t>(&entity->local_hbm_address);
     const uint64_t local_hbm_size =
         ReadGmByPassDCache<uint64_t>(&entity->local_hbm_size);
+    const uint64_t remote_host_ddr_address =
+        ReadGmByPassDCache<uint64_t>(&entity->remote_host_ddr_address);
+    const uint64_t remote_host_ddr_size =
+        ReadGmByPassDCache<uint64_t>(&entity->remote_host_ddr_size);
+    const uint32_t remote_token_id =
+        ReadGmByPassDCache<uint32_t>(&entity->remote_token_id);
+    const uint32_t remote_token_value =
+        ReadGmByPassDCache<uint32_t>(&entity->remote_token_value);
+    const uint32_t local_token_id =
+        ReadGmByPassDCache<uint32_t>(&entity->local_token_id);
+    const uint64_t registered_base =
+        ReadGmByPassDCache<uint64_t>(&entity->registered_base);
 
-    if (entity_magic == 0U ||
+    if (entity_magic != kServiceEntityMagic ||
         entity_version != KVAF_AIV_DIRECT_URMA_ENTITY_VERSION ||
+        !remote_host_ddr_address || remote_host_ddr_size < args->token_bytes ||
+        !remote_token_id || !remote_token_value || !local_token_id ||
+        !registered_base ||
+        remote_host_ddr_size > UINT64_MAX - registered_base ||
         wqe_size != 64U ||
-        sq_depth < 2U || (sq_depth & (sq_depth - 1U)) != 0U ||
+        sq_depth != kServiceSqDepthWqebbs ||
         !sq_va || !sq_db_va || !cq_va || !cq_db_va ||
-        cq_depth < 2U || cqe_size < sizeof(uint32_t) ||
+        cq_depth < 2U || cqe_size < kServiceCqeProbeBytes ||
         kvaf_args->token_bytes != args->token_bytes ||
-        local_hbm != kvaf_args->output) {
+        local_hbm != kvaf_args->output ||
+        local_hbm_size < args->token_bytes) {
         FailRequest(state, row, kServiceErrorEntity, true);
         return;
     }
@@ -542,7 +563,7 @@ __aicore__ inline void RunPrefetchServiceKernel(
         reinterpret_cast<__gm__ rotating::Context*>(ctx),
         args->expected_global_epoch,
         block,
-        candidates,
+        candidate_ids_base,
         jobs_stride,
         cfg,
         work,

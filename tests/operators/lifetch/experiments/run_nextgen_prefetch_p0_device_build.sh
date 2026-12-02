@@ -52,16 +52,19 @@ echo
 echo "===== 4. ARTIFACT INVENTORY ====="
 find "$BUILD_DIR" -type f \
     \( -name '*nextgen_prefetch_candidate*' \
+       -o -name '*nextgen_prefetch_service*' \
        -o -name '*nextgen_finalize*' \
        -o -name 'libv9_bridge.so' \) \
     -print | sort | tee "$OUT/artifacts.txt"
 
 test -s "$OUT/artifacts.txt"
 grep -F "nextgen_prefetch_candidate" "$OUT/artifacts.txt"
+grep -F "nextgen_prefetch_service" "$OUT/artifacts.txt"
 grep -F "nextgen_finalize" "$OUT/artifacts.txt"
 grep -F "libv9_bridge.so" "$OUT/artifacts.txt"
 find "$BUILD_DIR" -type f \
     \( -name '*nextgen_prefetch_candidate*' \
+       -o -name '*nextgen_prefetch_service*' \
        -o -name '*nextgen_finalize*' \
        -o -name 'libv9_bridge.so' \) \
     -print0 | sort -z | xargs -0 -r sha256sum > "$OUT/artifacts-sha256.txt"
@@ -83,6 +86,7 @@ sha256sum \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/staged_topk_classify.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/compact_misses.h" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp" \
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_service.cpp" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp" \
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/CMakeLists.txt" \
     "$SCRIPT_DIR/nextgen_prefetch_workspace_layout_test.cpp" \
