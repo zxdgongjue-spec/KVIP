@@ -60,6 +60,13 @@ sha256sum "$SRC/CMakeLists.txt" "$SRC/op_host/launch.cpp" \
   "$SRC/experiments/nextgen_v3_global_topk/b16_global_topk.cpp" \
   "$SRC/experiments/nextgen_v3_global_topk/CMakeLists.txt" \
   "$SRC/op_kernel/nextgen_stage_status.h" \
+  "$SRC/include/context.h" \
+  "$SRC/include/nextgen_prefetch_abi.h" \
+  "$SRC/op_kernel/pipeline_types.h" \
+  "$SRC/op_kernel/nextgen_prefetch_candidate.cpp" \
+  "$SRC/op_kernel/staged_topk_classify.h" \
+  "$SRC/op_kernel/indexer/indexer_vector.h" \
+  "$KVAF_INCLUDE/kvaf_batch_get_device.h" \
   "$SRC/op_host/nextgen/mtp_planner.h" \
   "$SRC/op_host/nextgen/mtp_planner.cpp" \
   "$SRC/op_host/nextgen/planner_core.hpp" \
@@ -67,7 +74,11 @@ sha256sum "$SRC/CMakeLists.txt" "$SRC/op_host/launch.cpp" \
   "$SRC/op_host/nextgen/device_plan.cpp" \
   "$SRC/op_kernel/nextgen_finalize.cpp" \
   "$ROOT/tests/operators/lifetch/experiments/nextgen_v3b_topk_test.py" \
-  "$ROOT/tests/operators/lifetch/experiments/b16_score_queue_test.py" > "$OUT/source-sha256.txt"
+  "$ROOT/tests/operators/lifetch/experiments/b16_score_queue_test.py" \
+  "$ROOT/tests/operators/lifetch/experiments/nextgen_prefetch_p0_device_runtime_test.py" \
+  "$ROOT/tests/operators/lifetch/experiments/run_nextgen_prefetch_p0c_c1.sh" \
+  "$ROOT/tests/operators/lifetch/experiments/run_nextgen_v4_c2_unified_build.sh" \
+  > "$OUT/source-sha256.txt"
 
 echo "===== 1. DEFAULT-OFF CONFIGURE / TARGET GATE ====="
 cmake -S "$SRC" -B "$OUT/off" "${args[@]}" -DKVIP_ENABLE_NEXTGEN_DYNAMIC=OFF
@@ -89,7 +100,16 @@ for symbol in mtp_plan kvip_nextgen_prepare_shape kvip_nextgen_device_plan_bytes
               kvip_nextgen_stage_device_plan kvip_nextgen_score_binding_count \
               kvip_nextgen_local_binding_count kvip_nextgen_global_binding_count \
               kvip_nextgen_score_queue kvip_nextgen_local_topk \
-              kvip_nextgen_global_topk kvip_nextgen_finalize_and_resolve; do
+              kvip_nextgen_global_topk kvip_nextgen_finalize_and_resolve \
+              kvip_nextgen_prefetch_args_bytes \
+              kvip_nextgen_prefetch_workspace_header_bytes \
+              kvip_nextgen_prefetch_workspace_layout \
+              kvip_nextgen_init_stage_status \
+              kvip_nextgen_stage_prefetch_args \
+              kvip_nextgen_stage_prefetch_workspace_header \
+              kvip_nextgen_stage_global_stage_status \
+              kvip_nextgen_prefetch_candidates_only \
+              kvip_nextgen_finalize_and_build_prefetch_candidates; do
   grep -Eq "[[:space:]]${symbol}$" "$OUT/exported-symbols.txt" || {
     echo "MISSING_UNIFIED_SYMBOL $symbol" >&2
     exit 4
@@ -110,7 +130,9 @@ if grep -q 'not found' "$OUT/ldd.txt"; then exit 5; fi
 
 sha256sum "$LIB" "$OUT/exported-symbols.txt" "$OUT/ldd.txt" \
   "$OUT/on/compile_commands.json" "$OUT/off-targets.txt" \
-  "$OUT/on/nextgen_score_include/indexer_vector.h" > "$OUT/evidence-sha256.txt"
+  "$OUT/on/nextgen_score_include/indexer_vector.h" \
+  "$OUT/source-sha256.txt" "$OUT/test_commit.txt" "$CANN_SOURCE_LOG" \
+  > "$OUT/evidence-sha256.txt"
 test -z "$(git -C "$ROOT" status --porcelain)"
 echo "C2_1_UNIFIED_BUILD_PASS"
 echo "OUTPUT_DIR=$OUT"
