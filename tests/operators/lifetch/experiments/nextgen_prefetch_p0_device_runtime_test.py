@@ -6,7 +6,7 @@ Finalize query-error records to isolate Candidate AIV behavior. Two fault
 cases invoke the real Finalize+Candidate host wrapper with a stale Score or
 Local lane and verify that Finalize leaves Locations canaries untouched.
 This does NOT run the real Score/Local/Global producer kernels,
-FinalizeExternalTopK classification, KVAF WQE submission, Resolver, or CQ.
+non-empty FinalizeExternalTopK classification, KVAF WQE submission, Resolver, or CQ.
 """
 import argparse
 import ctypes as ct
@@ -561,7 +561,16 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
                       {0: success([RESIDENT + 1, RESIDENT + 4]),
                        **{b: success([]) for b in range(1, BATCH)}}, None, None))
 
-    # 17. A stale Finalize epoch fails only its owning request.
+    # 17. Real Finalize must clear Locations/Bitmap for a batch of Empty rows.
+    epoch += 1
+    topk, locations, put = make_fixture(np, history)
+    for b in range(BATCH):
+        for q in range(QUERIES):
+            put(b, q, 0, RESIDENT + b * 4 + q)
+    scenarios.append(("finalize_all_empty_rows", epoch, TOPK, topk, locations,
+                      {b: success([]) for b in range(BATCH)}, None, None))
+
+    # 18. A stale Finalize epoch fails only its owning request.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     expected = {}
@@ -597,6 +606,9 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
             visible_np[0, 0] = RESIDENT + 5
         if name == "short_visible_valid":
             visible_np[0, 0] = RESIDENT + 5
+        if name == "finalize_all_empty_rows":
+            stage_np[:, 2] = STATUS_EMPTY
+            visible_np[:, :] = 0
         if stage_mutation:
             request, query, published, code = stage_mutation
             lane = request * QUERIES + query
@@ -610,7 +622,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
             errors_np[request * QUERIES + query, FINALIZE_EPOCH_WORD] = finalize_epoch
 
         finalize_canary = np.int32(0x5A5A5A5A)
-        if name in ("stale_score_epoch", "stale_local_epoch"):
+        if name in ("stale_score_epoch", "stale_local_epoch", "finalize_all_empty_rows"):
             locations_np[:] = finalize_canary
         host_topk.view(torch.int32).numpy()[:] = topk_np
         host_locations.view(torch.int32).numpy()[:] = locations_np
@@ -712,7 +724,10 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
             ct.c_void_p(stream.npu_stream),
         )
         assert stage_rc == 0, (name, "stage args", stage_rc)
-        if name in ("stale_score_epoch", "stale_local_epoch"):
+        if name in ("stale_score_epoch", "stale_local_epoch", "finalize_all_empty_rows"):
+            if name == "finalize_all_empty_rows":
+                dev_query_bitmaps.view(torch.int32).fill_(0x5A5A5A5A)
+                stream.synchronize()
             launch_rc = api["finalize_candidates"](
                 ct.c_void_p(dev_bindings.data_ptr()),
                 ct.c_void_p(dev_args.data_ptr()),
@@ -743,6 +758,25 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
                 name, "Finalize must not publish success epoch on failed upstream gate"
             )
             print("PREFETCH_FINALIZE_UPSTREAM_GATE_DEVICE_CASE_PASS",
+                  history, name, flush=True)
+
+        if name == "finalize_all_empty_rows":
+            observed_locations = dev_locations.cpu().numpy().view(np.uint32)
+            assert np.all(observed_locations == 0xFFFFFFFF), (
+                name, "Empty Finalize must clear Locations to UINT32_MAX"
+            )
+            observed_bitmap = dev_query_bitmaps.view(torch.int32).cpu().numpy()
+            assert np.all(observed_bitmap == 0), (
+                name, "Empty Finalize must clear QueryBitmap"
+            )
+            observed_errors = dev_query_errors.cpu().numpy().view(np.uint32)
+            assert np.all(observed_errors[:, 0] == 0), (
+                name, "Empty Finalize query error", observed_errors[:, 0].tolist()
+            )
+            assert np.all(observed_errors[:, FINALIZE_EPOCH_WORD] == epoch), (
+                name, "Empty Finalize completion epoch", observed_errors[:, FINALIZE_EPOCH_WORD].tolist()
+            )
+            print("PREFETCH_FINALIZE_EMPTY_ROW_DEVICE_CASE_PASS",
                   history, name, flush=True)
 
         workspace_image = dev_workspace.cpu().numpy().tobytes()

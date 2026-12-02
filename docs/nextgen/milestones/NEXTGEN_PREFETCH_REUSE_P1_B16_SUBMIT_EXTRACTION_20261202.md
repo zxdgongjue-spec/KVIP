@@ -115,3 +115,5 @@ Prefetch ABI is now version 3 (descriptor remains 192 bytes). It carries the sam
 - For non-empty rows, every non-padding TopK token must be strictly less than the exclusive visible end. A token at the visible end fails that request.
 
 The A5 Candidate runtime matrix now includes stale TopK in Empty row, Empty/Complete-visible mismatches, token-at-visible-end rejection and a valid short visible prefix. These tests are synthetic StageStatus/Candidate fixtures; the full real Score → Local → Global → Finalize chain remains the next integration gate.
+
+The A5 runtime matrix additionally includes a real Finalize+Candidate all-Empty batch: stale TopK and Locations/QueryBitmap canaries are prefilled, all Global statuses are Empty with visible=0, and the test requires Finalize to clear Locations to `UINT32_MAX`, clear QueryBitmap to zero, publish the Finalize epoch, and let Candidate return zero IDs for every request.

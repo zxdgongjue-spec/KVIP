@@ -258,12 +258,14 @@ if [[ "$RUNTIME_RC" == 0 ]]; then
             global_complete_zero_visible_mismatch \
             token_beyond_visible \
             short_visible_valid \
+            finalize_all_empty_rows \
             stale_finalize_epoch; do
             grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS $history $scenario" \
                 "$OUT/runtime.log" || CHECK_RC=1
         done
     done
     test "$(grep -c "PREFETCH_FINALIZE_UPSTREAM_GATE_DEVICE_CASE_PASS" "$OUT/runtime.log" || true)" -eq 4 || CHECK_RC=1
+    test "$(grep -c "PREFETCH_FINALIZE_EMPTY_ROW_DEVICE_CASE_PASS" "$OUT/runtime.log" || true)" -eq 2 || CHECK_RC=1
     grep -Fq "NEXTGEN_PREFETCH_P0_CANDIDATE_A5_RUNTIME_PASS" \
         "$OUT/runtime.log" || CHECK_RC=1
     if grep -Fq "PREFETCH_CANDIDATE_KERNEL_DEBUG" "$OUT/runtime.log"; then

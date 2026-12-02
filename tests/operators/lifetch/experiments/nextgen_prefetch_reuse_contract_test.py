@@ -206,4 +206,9 @@ require("visible == 0U" in finalize_run,
 print("PASS Candidate enforces visible upper bound and skips Empty rows")
 print("PASS Finalize skips classifier and clears Locations/Bitmap for Empty rows")
 
+require("finalize_all_empty_rows" in runtime_source,
+        "A5 runtime does not execute the real Finalize Empty-row branch")
+require("PREFETCH_FINALIZE_EMPTY_ROW_DEVICE_CASE_PASS" in runtime_source,
+        "A5 runtime has no Empty-row Locations/Bitmap canary assertion")
+
 print("NEXTGEN_PREFETCH_REUSE_P1_SOURCE_CONTRACT_PASS")
