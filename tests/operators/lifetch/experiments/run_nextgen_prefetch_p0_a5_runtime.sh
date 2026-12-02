@@ -164,6 +164,8 @@ if [[ "$PREFETCH_P0_BUILD_ONLY" == 1 ]]; then
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/api.h"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/nextgen_prefetch_abi.h"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/context.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/runtime_shape.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/launch.cpp"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/pipeline_types.h"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/streaming.cpp"
@@ -213,7 +215,7 @@ if command -v npu-smi >/dev/null 2>&1; then
     npu-smi info > "$OUT/npu-smi.before.txt" 2>&1 || true
 fi
 
-echo "===== 3. A5 CANDIDATE KERNEL RUNTIME TEST ====="
+echo "===== 3. A5 CANDIDATE + FINALIZE UPSTREAM-GATE RUNTIME TEST ====="
 set +e
 "$PYTHON" -u \
     "$SCRIPT_DIR/nextgen_prefetch_p0_device_runtime_test.py" \
@@ -246,11 +248,14 @@ if [[ "$RUNTIME_RC" == 0 ]]; then
             capacity_2048 \
             invalid_after_budget \
             stale_global_epoch \
+            stale_score_epoch \
+            stale_local_epoch \
             stale_finalize_epoch; do
             grep -Fq "PREFETCH_CANDIDATE_DEVICE_CASE_PASS $history $scenario" \
                 "$OUT/runtime.log" || CHECK_RC=1
         done
     done
+    test "$(grep -c "PREFETCH_FINALIZE_UPSTREAM_GATE_DEVICE_CASE_PASS" "$OUT/runtime.log" || true)" -eq 4 || CHECK_RC=1
     grep -Fq "NEXTGEN_PREFETCH_P0_CANDIDATE_A5_RUNTIME_PASS" \
         "$OUT/runtime.log" || CHECK_RC=1
     if grep -Fq "PREFETCH_CANDIDATE_KERNEL_DEBUG" "$OUT/runtime.log"; then
@@ -270,6 +275,7 @@ EVIDENCE_FILES=(
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/context.h"
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h"
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/streaming.cpp"
+    "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_finalize.cpp"
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp"
     "$ROOT/python/kvip/operators/lifetch/workspace.py"
     "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp"
@@ -327,6 +333,8 @@ if [[ "$PREFETCH_P0_BUILD_ONLY" == 1 ]]; then
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/api.h"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/nextgen_prefetch_abi.h"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/context.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/runtime_shape.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/launch.cpp"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/pipeline_types.h"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/streaming.cpp"
@@ -489,6 +497,8 @@ if [[ "$PREFETCH_P0_BUILD_ONLY" == 1 ]]; then
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/api.h"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/nextgen_prefetch_abi.h"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/context.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/runtime_shape.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/launch.cpp"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/pipeline_types.h"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/streaming.cpp"
@@ -651,6 +661,8 @@ if [[ "$PREFETCH_P0_BUILD_ONLY" == 1 ]]; then
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/api.h"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/nextgen_prefetch_abi.h"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/context.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/include/runtime_shape.h"
+        "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/launch.cpp"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/pipeline_types.h"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_stage_status.h"
         "$ROOT/csrc/operators/lightning_indexer_with_fetch/op_kernel/streaming.cpp"
