@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""A5 P0-B runtime test for the isolated NextGen Prefetch Candidate Kernel.
+"""A5 runtime test for NextGen Prefetch Candidate and Finalize upstream gates.
 
-This test deliberately injects epoch-valid Global TopK status and Finalize
-query-error records. It validates Candidate AIV execution, workspace state,
-stable compaction, error isolation, and repeated invocation. It does NOT run
-Score/Local/Global, FinalizeExternalTopK, KVAF WQE submission, Resolver, or CQ.
+Most cases inject synthetic, epoch-valid Score/Local/Global status and
+Finalize query-error records to isolate Candidate AIV behavior. Two fault
+cases invoke the real Finalize+Candidate host wrapper with a stale Score or
+Local lane and verify that Finalize leaves Locations canaries untouched.
+This does NOT run the real Score/Local/Global producer kernels,
+FinalizeExternalTopK classification, KVAF WQE submission, Resolver, or CQ.
 """
 import argparse
 import ctypes as ct

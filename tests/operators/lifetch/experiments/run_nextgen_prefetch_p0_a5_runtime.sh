@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # P0-B A5 build/runtime audit. Set PREFETCH_P0_BUILD_ONLY=1 to stop after Host + CCE build.
-# This does not certify Finalize integration, KVAF WQE submission, Resolver, CQ, or performance.
+# Runtime covers Candidate plus Finalize upstream-gate fault injection, not the full
+# real Score/Local/Global -> Finalize data path, KVAF WQE submission, Resolver, CQ, or performance.
 set -Eeuo pipefail
 umask 077
 

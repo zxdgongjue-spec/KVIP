@@ -100,3 +100,5 @@ The A5 runtime harness now prepares a valid NextGen RuntimeShape and, for stale-
 - Candidate request states fail with the upstream-stage error rather than emitting IDs.
 
 This is a real A5 Finalize → Candidate execution with synthetic upstream status, not a real Score → Local → Global producer chain. The true Eager integration gate remains outstanding.
+
+The A5 runner now syntax-checks its own shell script in Host CI. Its scope header explicitly distinguishes the synthetic upstream-gate fault-injection from a full real Score/Local/Global producer integration.
