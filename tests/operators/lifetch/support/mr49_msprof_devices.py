@@ -1,0 +1,207 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Assign independent msprof cases to idle physical NPUs visible to ACL."""
+
+import argparse
+import csv
+import ctypes
+from collections import deque
+from contextlib import ExitStack
+import fcntl
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+from tempfile import mkdtemp
+import time
+
+
+def idle_devices():
+    snapshot = subprocess.check_output(
+        ["npu-smi", "info"], text=True, timeout=15, env=dict(os.environ, LC_ALL="C"),
+    )
+    return {
+        int(card)
+        for card in re.findall(r"No running processes found in NPU[ \t]+(\d+)\b", snapshot)
+    }
+
+
+def available_devices(idle):
+    """Find the container ordinal and check the MIX capacity for each idle card."""
+    acl = ctypes.CDLL("libascendcl.so")
+
+    def check(status, label):
+        if status:
+            raise RuntimeError(f"{label} failed (ACL {status})")
+
+    check(acl.aclInit(None), "aclInit")
+    result = {}
+    try:
+        count = ctypes.c_uint32()
+        check(acl.aclrtGetDeviceCount(ctypes.byref(count)), "aclrtGetDeviceCount")
+        for device in range(count.value):
+            logical, physical = ctypes.c_int32(), ctypes.c_int32()
+            if (acl.aclrtGetLogicDevIdByUserDevId(device, ctypes.byref(logical))
+                    or acl.aclrtGetPhyDevIdByLogicDevId(logical.value, ctypes.byref(physical))):
+                continue
+            if physical.value not in idle or acl.aclrtSetDevice(device):
+                continue
+            aic, aiv = ctypes.c_int64(), ctypes.c_int64()
+            try:
+                # ACL CUBE_CORE_NUM and VECTOR_CORE_NUM.
+                cube_status = acl.aclrtGetDeviceInfo(device, 102, ctypes.byref(aic))
+                vector_status = acl.aclrtGetDeviceInfo(device, 201, ctypes.byref(aiv))
+            finally:
+                check(acl.aclrtResetDevice(device), "Release ACL probe device")
+            if cube_status == vector_status == 0 and aic.value >= 32 and aiv.value >= 64:
+                result.setdefault(physical.value, device)
+    finally:
+        acl.aclFinalize()
+    return result
+
+
+def stop(process):
+    if process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+
+
+def terminate_failed_group(process):
+    """Clean up workers left by a profiler that exited before its application."""
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+
+def start_case(args, out, batch, card, device):
+    folder = out / f"card{card}" / f"bs{batch}"
+    folder.mkdir(parents=True)
+    logfile = folder / "launcher.log"
+    command = ["bash", str(args.runner), "--batch", str(batch)]
+    if args.fused_only:
+        command.append("--fused-only")
+    if args.local_kvaf:
+        command.append("--local-kvaf")
+    env = dict(os.environ, KVIP_A5_DEVICE=str(device), KVIP_A5_RESULTS=str(folder),
+               KVIP_A5_TRACE_DISPATCHED="1")
+    print(f"START BS{batch} physical={card} device={device} log={logfile}", flush=True)
+    with logfile.open("w") as log:
+        process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                   stdin=subprocess.DEVNULL, start_new_session=True)
+    return process, batch, device, logfile
+
+
+def schedule(args, out, devices):
+    waiting = deque(args.batch)
+    active = {}
+    finished = {}
+    try:
+        while waiting or active:
+            for card, (process, batch, device, logfile) in list(active.items()):
+                status = process.poll()
+                if status is None:
+                    continue
+                del active[card]
+                if status:
+                    terminate_failed_group(process)
+                roots = [line.removeprefix("TRACE_ROOT=") for line in logfile.read_text(errors="replace").splitlines()
+                         if line.startswith("TRACE_ROOT=")]
+                trace = Path(roots[-1]) / f"bs{batch}" / "timelines.txt" if roots else None
+                passed = status == 0 and trace is not None and trace.is_file() and trace.stat().st_size > 0
+                finished[batch] = (card, device, "PASS" if passed else "FAIL", status,
+                                   str(trace) if trace is not None else "", str(logfile))
+                print(f"{finished[batch][2]} BS{batch} physical={card} rc={status} "
+                      f"{trace if passed else logfile}", flush=True)
+
+            free = sorted(set(devices) - active.keys())
+            if waiting and free and len(active) < args.jobs:
+                idle_now = idle_devices()
+                for card in free:
+                    if not waiting or len(active) == args.jobs:
+                        break
+                    if card in idle_now:
+                        batch = waiting.popleft()
+                        active[card] = start_case(args, out, batch, card, devices[card])
+                if waiting and not active:
+                    print("Previously available cards now have NPU processes.", flush=True)
+                    break
+            if active:
+                time.sleep(0.25)
+    finally:
+        for process, *_ in active.values():
+            stop(process)
+        for batch in args.batch:
+            finished.setdefault(batch, ("", "", "NOT_RUN", "", "", ""))
+        path = out / "summary.tsv"
+        with path.open("w", newline="") as output:
+            writer = csv.writer(output, delimiter="\t")
+            writer.writerow(("batch", "physical_npu", "device", "status", "exit_code", "timelines", "log"))
+            writer.writerows((batch, *finished[batch]) for batch in args.batch)
+        print(f"TRACE_SUMMARY={path}", flush=True)
+    return int(any(row[2] != "PASS" for row in finished.values()))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runner", type=Path, required=True)
+    parser.add_argument("--results", type=Path, required=True)
+    parser.add_argument("--jobs", type=int, required=True)
+    parser.add_argument("--batch", nargs="+", type=int, required=True)
+    parser.add_argument("--fused-only", action="store_true")
+    parser.add_argument("--local-kvaf", action="store_true")
+    args = parser.parse_args()
+    if args.jobs < 1 or len(set(args.batch)) != len(args.batch):
+        parser.error("Specify a positive concurrency limit and distinct batches")
+    args.jobs = min(args.jobs, len(args.batch))
+    if not args.local_kvaf and args.jobs > 1:
+        print("Using one card for the shared KVAF_SERVER. Pass --local-kvaf for independent parallel services.",
+              flush=True)
+        args.jobs = 1
+
+    idle = idle_devices()
+    candidates = available_devices(idle) if idle else {}
+    if not candidates:
+        raise SystemExit("No confirmed idle and visible NPU with 32 AIC / 64 AIV. Check npu-smi info and the container mapping.")
+    args.results.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as locks:
+        devices = {}
+        for card, device in sorted(candidates.items()):
+            lock = (args.results / f".lifetch-a5-12-physical{card}.lock").open("a")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock.close()
+                continue
+            locks.enter_context(lock)
+            devices[card] = device
+            if len(devices) == args.jobs:
+                break
+        if not devices:
+            raise SystemExit("Idle cards are locked by other benchmark jobs.")
+        out = Path(mkdtemp(prefix="mr49-msprof-auto.", dir=args.results.resolve()))
+        print(f"TRACE_ROOT={out}", flush=True)
+        print("CARDS " + " ".join(f"{card}→{device}" for card, device in devices.items()), flush=True)
+        if len(devices) == 1 and len(args.batch) > 1:
+            print("Running batches sequentially on one card.", flush=True)
+
+        def interrupted(signum, _frame):
+            raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, interrupted)
+        signal.signal(signal.SIGINT, interrupted)
+        return schedule(args, out, devices)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -118,11 +118,15 @@ URMA 合成负载支持 Fetch-only；UBmem 和真实回放仍使用完整图诊�
 
 ```bash
 bash tests/operators/lifetch/run_mr49_msprof_a5.sh --fused-only --dry-run
-bash tests/operators/lifetch/run_mr49_msprof_a5.sh --batch 16 --fused-only --local-kvaf
-bash tests/operators/lifetch/run_mr49_msprof_a5.sh --batch 32 --fused-only --local-kvaf
+bash tests/operators/lifetch/run_mr49_msprof_a5.sh --auto --jobs 2 --fused-only --local-kvaf
 ```
 
 可重复传 `--batch` 并按指定顺序采集，原 BS20 用例可用 `--batch 20`。
+自动模式使用容器内的 `npu-smi info` 确认无进程，再用 ACL 校验可见编号和至少 32 AIC／64 AIV。
+按物理卡配独立进程和临时 KVAF 服务。有两张空闲卡时并行采集，有一张时顺序执行。
+默认采集脚本在 `KVIP_A5_DEVICE` 未设置时自动选卡。显式 `--auto` 优先于该环境变量。
+使用同一个外部 `KVAF_SERVER` 时按单卡执行。自动模式的 `summary.tsv` 列出每档卡号、状态、日志和时间线路径。
+并行采集用于分析各自的执行链路，跨卡耗时可受共享 CPU 和网络带宽影响。
 BS16 的融合阶段依次为 Hot、Resident Threshold、Cold＋Service 和 Terminal。
 BS32 合并 Threshold、Cold Score 和窗口 Service，轨迹包含 Hot、LI23 和宽批 Terminal。
 如容器中没有 KVAF 服务，追加 `--local-kvaf`。脚本使用所选 KVAF 构建的

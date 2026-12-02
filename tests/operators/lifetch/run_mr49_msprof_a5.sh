@@ -10,8 +10,10 @@ selected_batches=
 fused_only=false
 dry_run=false
 local_kvaf=false
+auto_devices=false
+jobs=
 usage() {
-  echo "Usage: $0 [--batch 16|20|32 ...] [--fused-only] [--local-kvaf] [--dry-run]" >&2
+  echo "Usage: $0 [--batch 16|20|32 ...] [--auto] [--jobs N] [--fused-only] [--local-kvaf] [--dry-run]" >&2
 }
 while (( $# )); do
   case "$1" in
@@ -26,6 +28,10 @@ while (( $# )); do
       ;;
     --fused-only) fused_only=true ;;
     --local-kvaf) local_kvaf=true ;;
+    --auto) auto_devices=true ;;
+    --jobs)
+      [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || { usage; exit 2; }
+      jobs=$2; shift ;;
     --help|-h) usage; exit 0 ;;
     --dry-run) dry_run=true ;;
     *) usage; exit 2 ;;
@@ -49,10 +55,19 @@ if "$dry_run"; then
 fi
 
 python=${KVIP_PYTHON:-python3}
-device=${KVIP_A5_DEVICE:-0}
-kvaf=$(cd -- "${KVIP_KVAF_ROOT:-$repo/third_party/KVAF}" && pwd -P)
 results=${KVIP_A5_RESULTS:-$repo/tests/results/lifetch}
+if "$auto_devices" || [[ -z ${KVIP_A5_DEVICE:-} ]]; then
+  options=(--runner "$repo/tests/operators/lifetch/run_mr49_msprof_a5.sh"
+           --results "$results" --jobs "${jobs:-${#batches[@]}}")
+  if "$fused_only"; then options+=(--fused-only); fi
+  if "$local_kvaf" || [[ -z ${KVAF_SERVER:-} ]]; then options+=(--local-kvaf); fi
+  exec "$python" -B "$support/mr49_msprof_devices.py" "${options[@]}" --batch "${batches[@]}"
+fi
+device=$KVIP_A5_DEVICE
+kvaf=$(cd -- "${KVIP_KVAF_ROOT:-$repo/third_party/KVAF}" && pwd -P)
 deadline=${KVIP_A5_TRACE_TIMEOUT:-1800}
+timeout_options=(--kill-after=30s)
+if [[ ${KVIP_A5_TRACE_DISPATCHED:-} == 1 ]]; then timeout_options+=(--foreground); fi
 test -f "$kvaf/build-npu/python/kvaf/__init__.py"
 export PYTHONPATH="$repo/python:$support:$kvaf/build-npu/python${PYTHONPATH:+:$PYTHONPATH}"
 if ! "$fused_only"; then
@@ -167,7 +182,7 @@ job = vars(config) | dict(external_msprof=True, external_msprof_fused_only=fused
 (Path(directory) / 'config.json').write_text(json.dumps(job, default=str, indent=2) + '\n')
 PY
   printf 'PROFILE BS%s fused_only=%s | KVAF %s\n' "$batch" "$fused_only" "$server"
-  if ! timeout "$deadline" "$msprof" --output="$case_dir/msprof" \
+  if ! timeout "${timeout_options[@]}" "$deadline" "$msprof" --output="$case_dir/msprof" \
     --task-time=l1 --ai-core=on --aic-mode=task-based --aic-metrics=PipeUtilization \
     --task-block=on "$mstx" "$python" -B -u "$support/execution.py" "$case_dir/config.json" \
     2>&1 | tee "$case_dir/worker.log"; then
