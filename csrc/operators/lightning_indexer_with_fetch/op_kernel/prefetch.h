@@ -417,10 +417,10 @@ static_assert(kWindowSetWords <= kDirectWindowWords);
 
 template<bool BuildSimt>
 __simt_vf__ __aicore__ LAUNCH_BOUND(512)
-inline void BatchBuild(uint32_t rt_batch,uint32_t rt_history,uint32_t rt_resident,uint32_t rt_serviceLanes,uint32_t rt_tokenBytes,uint32_t rt_postThreads,uint32_t rt_postBank,__gm__ Context* ctx,uint32_t epoch,uint32_t lane,uint32_t begin,
+inline void BatchBuild(uint32_t rowEnd,uint32_t rt_history,uint32_t rt_resident,uint32_t rt_serviceLanes,uint32_t rt_tokenBytes,uint32_t rt_postThreads,uint32_t rt_postBank,__gm__ Context* ctx,uint32_t epoch,uint32_t lane,uint32_t begin,
     __ubuf__ uint64_t* remote,__ubuf__ uint32_t* meta,__ubuf__ uint32_t* inputs,__ubuf__ uint32_t* wqes) {
     const uint32_t g=threadIdx.x/rt_postThreads,t=threadIdx.x%rt_postThreads,b=lane+rt_serviceLanes*g;
-    const bool active=b<rt_batch;
+    const bool active=b<rowEnd;
     uint32_t count=0,n=0,slotBase=0,depth=0;uint64_t head=0,output=0;
     __gm__ Row* row=reinterpret_cast<__gm__ Row*>(ctx->rows)+b;
     __gm__ uint32_t* rowWords=reinterpret_cast<__gm__ uint32_t*>(row);
@@ -507,34 +507,6 @@ namespace rotating {
 // Reserve the last 8KiB of the 32000-byte Q4 scratch for candidate IDs
 // when indicesOut holds the complete lane's batch rows.
 constexpr uint32_t kCandidateCapacity=2048;
-// V7's direct transport pattern: address lookup/slot assignment only for the
-// compact miss list. FinalBuild/SubmitWqes are shared with final completion.
-__simt_vf__ __aicore__ LAUNCH_BOUND(256)
-inline void PrepareCandidateWqes(uint32_t rt_resident,__ubuf__ uint32_t* ids,__ubuf__ uint32_t* lo,
-    __ubuf__ uint32_t* hi,__ubuf__ uint32_t* slots,__gm__ uint32_t* map,
-    __gm__ uint64_t* addresses,uint32_t count,uint32_t slotBase,__gm__ Context* ctx,uint32_t batch,__gm__ uint32_t* admitted) {
-    for(uint32_t i=threadIdx.x;i<count;i+=256) {
-#if KVIP_PARALLEL_TERMINAL
-        uint32_t token=ids[i],slot=slotBase+i;/* Addresses prefetched with compact IDs. */
-#else
-        uint32_t token=ids[i],slot=slotBase+i;uint64_t remote=asc_ldcg(addresses+token);
-#endif
-        uint32_t physical=PhysicalSlot(rt_resident,ctx,batch,slot);
-#if KVIP_PARALLEL_TERMINAL
-        slots[i]=physical;asc_stcg(map+token,physical);
-#else
-        lo[i]=uint32_t(remote);hi[i]=uint32_t(remote>>32);slots[i]=physical;asc_stcg(map+token,slot);
-#endif
-        TrackMapping(ctx,batch,slot-rt_resident,token,i+1==count);
-#if KVIP_PARALLEL_TERMINAL
-        // Final window: no later window reads the covered bitmap.
-#else
-        asc_atomic_or(admitted+token/32,1U<<(token%32));
-#endif
-        RecordPrefetchSlot(rt_resident,ctx,batch,slot,token,physical);
-    }
-    asc_threadfence();
-}
 // Hash collisions probe the next slot and compare the full token ID. If the
 // table is full, at least kCandidateCapacity distinct IDs were already saved.
 static_assert(kWindowSetWords >= kCandidateCapacity && (kWindowSetWords & (kWindowSetWords - 1)) == 0);
@@ -588,7 +560,7 @@ inline void UnionColdTopk(__ubuf__ uint32_t* input,__ubuf__ uint32_t* bits,
 }
 
 template<bool captureIo, bool predecessorChecked=false>
-__aicore__ inline void FastService(uint32_t rt_batch,uint32_t rt_history,uint32_t rt_resident,uint32_t rt_rounds,uint32_t rt_serviceLanes,uint32_t rt_tokenBytes,uint32_t rt_postThreads,uint32_t rt_postBank,uint32_t rt_batchedRows,uint32_t rt_scanTokens,GM_ADDR pointer,uint32_t epoch,uint32_t core,uint32_t lane,
+__aicore__ inline void FastService(uint32_t rt_batch,uint32_t rt_history,uint32_t rt_resident,uint32_t rt_rounds,uint32_t rt_serviceLanes,uint32_t rt_tokenBytes,uint32_t rt_postThreads,uint32_t rt_postBank,GM_ADDR pointer,uint32_t epoch,uint32_t core,uint32_t lane,
     LocalTensor<uint32_t> scratch,LocalTensor<uint16_t> flags,LocalTensor<uint32_t> ids,
     uint32_t sequenceHalfWindow) {
     uint64_t scanTicks=0,candidateTicks=0,postTicks=0,bitmapBytes=0,totalCandidates=0;
@@ -603,175 +575,153 @@ __aicore__ inline void FastService(uint32_t rt_batch,uint32_t rt_history,uint32_
     }
     auto work=flags.ReinterpretCast<uint32_t>();
     V9_FETCH_PROFILE(event->begin=GetSystemCycle();)
-    uint64_t postedCount=0; // Business state: controls batched WQE submission.
+    uint64_t postedCount = 0;
+    auto cfg = work[4096];
+    auto rowStorage = ids;
+    ids = scratch[kWindowOutputOffset];
+    GlobalTensor<uint32_t> allRows;
+    allRows.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->rows));
+    // Reuse the same four-row UB storage for every group assigned to this lane.
+    const uint32_t rowStep = kWindowPostRows * rt_serviceLanes;
+    for (uint32_t rowStart = lane; rowStart < rt_batch; rowStart += rowStep) {
+        const uint32_t nextRow = rowStart + rowStep;
+        const uint32_t rowEnd = nextRow < rt_batch ? nextRow : rt_batch;
+        DataCopyExtParams rowCopy;
+        rowCopy.blockCount = (rowEnd - rowStart + rt_serviceLanes - 1) / rt_serviceLanes;
+        rowCopy.blockLen = sizeof(Row);
+        rowCopy.srcStride = (rt_serviceLanes - 1) * sizeof(Row);
+        rowCopy.dstStride = 0;
+        DataCopyPadExtParams<uint32_t> pad{false,0,0,0};
+        DataCopyPad(rowStorage, allRows[rowStart * 256], rowCopy, pad);
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
 
-    auto cfg=work[4096];
-    auto rowStorage=ids;
-    if(rt_batchedRows)ids=scratch[kWindowOutputOffset];
-    GlobalTensor<uint32_t> allRows;allRows.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->rows));
-    if(rt_batchedRows) {
-        if(lane<rt_batch) {
-            DataCopyExtParams copy;copy.blockCount=(rt_batch-lane+rt_serviceLanes-1)/rt_serviceLanes;
-            copy.blockLen=sizeof(Row);copy.srcStride=(rt_serviceLanes-1)*sizeof(Row);copy.dstStride=0;
-            DataCopyPadExtParams<uint32_t> pad{false,0,0,0};
-            DataCopyPad(rowStorage,allRows[lane*256],copy,pad);
+        for (uint32_t b = rowStart; b < rowEnd; b += rt_serviceLanes) {
+            const uint32_t group = (b - rowStart) / rt_serviceLanes;
+            auto state = rowStorage[group * 256];
+            auto state64 = state.ReinterpretCast<uint64_t>();
+            auto postInput = cfg[256 + group * 80];
+            postInput.SetValue(64, 0);
+            uint32_t slots=state.GetValue(8),requests=state.GetValue(9),pending=state.GetValue(211);
+            uint32_t sequence=state.GetValue(246)+1;
+            state.SetValue(246,sequence);state.SetValue(214+epoch,sequence);
+
+            const uint32_t lower=ctx->lruSlots?0:rt_resident;
+            uint32_t candidateCount=0;
+            uint32_t available=requests<ctx->prefetchLimit?ctx->prefetchLimit-requests:0;
+            if(available>ctx->windowLimit)available=ctx->windowLimit;
+            V9_FETCH_PROFILE(scanBegin=GetSystemCycle();)
+            // Counts occupy spare incremental metadata, exported alongside TopK.
+            GlobalTensor<uint32_t> metadata,compact;
+            metadata.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(rotating::TopKHeader(ctx))+b*128);
+            compact.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->locations)+b*8192);
+            DataCopy(cfg[128],metadata,128);
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        }
-    }
-    for(uint32_t b=lane;b<rt_batch;b+=rt_serviceLanes) {
-        // Transfer state as a block. Avoid scalar GM read/modify/write and
-        // repeated cache maintenance for every counter/cache line.
-        auto state=rt_batchedRows?rowStorage[(b/rt_serviceLanes)*256]:work[2048];auto state64=state.ReinterpretCast<uint64_t>();
-        GlobalTensor<uint32_t> rowGm;
-        rowGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->rows)+b*256);
-        if(!rt_batchedRows) {
-            DataCopy(state,rowGm,256);
-            SetFlag<HardEvent::MTE2_S>(EVENT_ID0);WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        }
-auto postInput=cfg[256+(b/rt_serviceLanes)*80];
-        if (rt_batchedRows) postInput.SetValue(64,0);
-        uint32_t slots=state.GetValue(8),requests=state.GetValue(9),pending=state.GetValue(211);
-        uint32_t sequence=state.GetValue(246)+1;
-        state.SetValue(246,sequence);state.SetValue(214+epoch,sequence);
-
-        const uint32_t lower=ctx->lruSlots?0:rt_resident;
-        uint32_t candidateCount=0;
-        uint32_t available=requests<ctx->prefetchLimit?ctx->prefetchLimit-requests:0;
-        if(available>ctx->windowLimit)available=ctx->windowLimit;
-        V9_FETCH_PROFILE(scanBegin=GetSystemCycle();)
-        // Counts occupy spare incremental metadata, exported alongside TopK.
-        GlobalTensor<uint32_t> metadata,compact;
-        metadata.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(rotating::TopKHeader(ctx))+b*128);
-        compact.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->locations)+b*8192);
-        DataCopy(cfg[128],metadata,128);
-        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        uint32_t counts[4],maxCount=0;
-        for(uint32_t q=0;q<4;++q){counts[q]=cfg.GetValue(128+q*32+6);if(counts[q]>maxCount)maxCount=counts[q];}
-        cfg.SetValue(40,0);
-        const uint32_t historyWords = rt_history / 32;
-        const bool sparseWindow = historyWords > kDirectWindowWords;
-        const uint32_t setWords = sparseWindow ? kWindowSetWords : historyWords;
-        Duplicate(scratch, sparseWindow ? UINT32_MAX : 0U, setWords);
-        auto input=scratch[setWords];
-        // Four 256-ID rows fit before the unchanged service output at 23808.
-        // Dense tails use the same bounded loop; all reads finish before jobs
-        // overwrite ctx->locations in the original downstream submission path.
-        for(uint32_t start=0;start<maxCount;start+=256) {
-            uint32_t width=maxCount-start;if(width>256)width=256;width=(width+7)/8*8;
-            SetFlag<HardEvent::V_MTE2>(EVENT_ID5);WaitFlag<HardEvent::V_MTE2>(EVENT_ID5);
-            DataCopyExtParams copy;copy.blockCount=4;copy.blockLen=width*4;copy.srcStride=(2048-width)*4;copy.dstStride=0;
-            DataCopyPadExtParams<uint32_t> pad{false,0,0,0};
-            DataCopyPad(input,compact[start],copy,pad);
-            SetFlag<HardEvent::MTE2_V>(EVENT_ID5);WaitFlag<HardEvent::MTE2_V>(EVENT_ID5);
-            SetFlag<HardEvent::S_V>(EVENT_ID0);WaitFlag<HardEvent::S_V>(EVENT_ID0);
-            uint32_t n[4];for(uint32_t q=0;q<4;++q)n[q]=counts[q]>start?((counts[q]-start)<width?counts[q]-start:width):0;
-            Simt::VF_CALL<UnionColdTopk>(Simt::Dim3{256,1,1},
-                reinterpret_cast<__ubuf__ uint32_t*>(input.GetPhyAddr()),
-                reinterpret_cast<__ubuf__ uint32_t*>(scratch.GetPhyAddr()),
-                reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()),
-                reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()),width,n[0],n[1],n[2],n[3],available<kCandidateCapacity?available:kCandidateCapacity,historyWords,start+256>=maxCount,
-                reinterpret_cast<__gm__ uint32_t*>(ctx->mapping)+uint64_t(b)*rt_history,ctx,b,rt_resident);
-        }
-        SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
-        candidateCount=cfg.GetValue(40);if(candidateCount>kCandidateCapacity)candidateCount=kCandidateCapacity;
-
-
-        V9_FETCH_PROFILE(scanTicks+=GetSystemCycle()-scanBegin;totalCandidates+=candidateCount;)
-        V9_FETCH_PROFILE(candidateBegin=GetSystemCycle();postBegin=0;)
-        uint32_t count=0,missing=0;
-        if(candidateCount) {
-            auto map=reinterpret_cast<__gm__ uint32_t*>(ctx->mapping)+b*rt_history;
-            // ExportWindowCold already removed local hits and prior admissions.
-            // AdvanceWindow joined the predecessor; this request has no other writer.
-            missing=candidateCount;count=missing<available?missing:available;
-            V9_FETCH_PROFILE(candidateTicks+=GetSystemCycle()-candidateBegin;)
-            if(count) {
-                const auto& args=reinterpret_cast<__gm__ KvafExecuteBatchGetKernelArgs*>(ctx->args)[b*2];
-                const uint64_t entityAddress=args.channel_entity,queueAddress=args.queue_state;
-                uint32_t owner=ctx->rowOwners?reinterpret_cast<__gm__ uint32_t*>(ctx->rowOwners)[b]:b;
-                uint64_t stride=ctx->outputStride?ctx->outputStride:rt_resident;
-                uint64_t addresses=ctx->rowAddressBase?RequestAddressTable(ctx,b,owner,rt_history):state64.GetValue(2);
-                uint64_t output=args.output+uint64_t(owner)*stride*rt_tokenBytes;
-                V9_FETCH_PROFILE(postBegin=GetSystemCycle();)
-if (rt_batchedRows) {
-                auto post64=postInput.ReinterpretCast<uint64_t>();
-                postInput.SetValue(64,count);postInput.SetValue(65,rt_resident+slots);
-                postInput.SetValue(66,pending);post64.SetValue(34,addresses);
-                post64.SetValue(35,output);post64.SetValue(36,queueAddress);
-                post64.SetValue(37,kvip_prefetch_rank::CoveredAddress(ctx->incremental,rt_batch,rt_history,b));
-                GlobalTensor<uint32_t> entityGm,queueGm;
-                entityGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(entityAddress));
-                queueGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(queueAddress));
-                DataCopy(postInput,entityGm,48);DataCopy(postInput[48],queueGm,16);
-                SetFlag<HardEvent::MTE2_S>(EVENT_ID0);WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-                // Long windows publish from the capped job list in BatchBuild.
-                // Dropped nominations must remain eligible in the next window.
-                if (!sparseWindow) {
-                    GlobalTensor<int32_t> admitted;
-                    admitted.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(post64.GetValue(37)));
-                    SetFlag<HardEvent::V_MTE3>(EVENT_ID5);WaitFlag<HardEvent::V_MTE3>(EVENT_ID5);
-                    SetAtomicAdd<int32_t>();DataCopy(admitted,scratch.ReinterpretCast<int32_t>(),historyWords);SetAtomicNone();
-                    SetFlag<HardEvent::MTE3_S>(EVENT_ID5);WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
-                }
-                GlobalTensor<uint32_t> jobs;
-                jobs.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->locations)+b*8192);
-                SetFlag<HardEvent::S_MTE3>(EVENT_ID0);WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-                DataCopy(jobs,ids,((count+7)/8)*8);
-                SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
-                slots+=count;requests+=count;
-} else {
-                {
-                    Simt::VF_CALL<PrepareCandidateWqes>(Simt::Dim3{256,1,1},rt_resident,
-                        reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()),reinterpret_cast<__ubuf__ uint32_t*>(work.GetPhyAddr()),
-                        reinterpret_cast<__ubuf__ uint32_t*>(work[512].GetPhyAddr()),reinterpret_cast<__ubuf__ uint32_t*>(work[1024].GetPhyAddr()),
-                        map,reinterpret_cast<__gm__ uint64_t*>(addresses),count,rt_resident+slots,ctx,b,reinterpret_cast<__gm__ uint32_t*>(kvip_prefetch_rank::CoveredAddress(ctx->incremental,rt_batch,rt_history,b)));
-                    SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
-                    if(captureIo && !firstDoorbell)firstDoorbell=GetSystemCycle();
-                    SubmitWqesAt(rt_tokenBytes,entityAddress,queueAddress,output,work[1024],scratch,work,work[512],cfg,count,256,false,nullptr);
-                    ++pending;
-                    if(captureIo)lastDoorbell=GetSystemCycle();
-                    slots+=count;requests+=count;
-                }
-}
+            uint32_t counts[4],maxCount=0;
+            for(uint32_t q=0;q<4;++q){counts[q]=cfg.GetValue(128+q*32+6);if(counts[q]>maxCount)maxCount=counts[q];}
+            cfg.SetValue(40,0);
+            const uint32_t historyWords = rt_history / 32;
+            const bool sparseWindow = historyWords > kDirectWindowWords;
+            const uint32_t setWords = sparseWindow ? kWindowSetWords : historyWords;
+            Duplicate(scratch, sparseWindow ? UINT32_MAX : 0U, setWords);
+            auto input=scratch[setWords];
+            // Four 256-ID rows fit before the unchanged service output at 23808.
+            // Dense tails use the same bounded loop; all reads finish before jobs
+            // overwrite ctx->locations in the original downstream submission path.
+            for(uint32_t start=0;start<maxCount;start+=256) {
+                uint32_t width=maxCount-start;if(width>256)width=256;width=(width+7)/8*8;
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID5);WaitFlag<HardEvent::V_MTE2>(EVENT_ID5);
+                DataCopyExtParams copy;copy.blockCount=4;copy.blockLen=width*4;copy.srcStride=(2048-width)*4;copy.dstStride=0;
+                DataCopyPadExtParams<uint32_t> pad{false,0,0,0};
+                DataCopyPad(input,compact[start],copy,pad);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID5);WaitFlag<HardEvent::MTE2_V>(EVENT_ID5);
+                SetFlag<HardEvent::S_V>(EVENT_ID0);WaitFlag<HardEvent::S_V>(EVENT_ID0);
+                uint32_t n[4];for(uint32_t q=0;q<4;++q)n[q]=counts[q]>start?((counts[q]-start)<width?counts[q]-start:width):0;
+                Simt::VF_CALL<UnionColdTopk>(Simt::Dim3{256,1,1},
+                    reinterpret_cast<__ubuf__ uint32_t*>(input.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint32_t*>(scratch.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()),width,n[0],n[1],n[2],n[3],available<kCandidateCapacity?available:kCandidateCapacity,historyWords,start+256>=maxCount,
+                    reinterpret_cast<__gm__ uint32_t*>(ctx->mapping)+uint64_t(b)*rt_history,ctx,b,rt_resident);
             }
+            SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
+            candidateCount=cfg.GetValue(40);if(candidateCount>kCandidateCapacity)candidateCount=kCandidateCapacity;
+
+
+            V9_FETCH_PROFILE(scanTicks+=GetSystemCycle()-scanBegin;totalCandidates+=candidateCount;)
+            V9_FETCH_PROFILE(candidateBegin=GetSystemCycle();postBegin=0;)
+            uint32_t count=0,missing=0;
+            if(candidateCount) {
+                // ExportWindowCold already removed local hits and prior admissions.
+                // AdvanceWindow joined the predecessor; this request has no other writer.
+                missing=candidateCount;count=missing<available?missing:available;
+                V9_FETCH_PROFILE(candidateTicks+=GetSystemCycle()-candidateBegin;)
+                if(count) {
+                    const auto& args=reinterpret_cast<__gm__ KvafExecuteBatchGetKernelArgs*>(ctx->args)[b*2];
+                    const uint64_t entityAddress=args.channel_entity,queueAddress=args.queue_state;
+                    uint32_t owner=ctx->rowOwners?reinterpret_cast<__gm__ uint32_t*>(ctx->rowOwners)[b]:b;
+                    uint64_t stride=ctx->outputStride?ctx->outputStride:rt_resident;
+                    uint64_t addresses=ctx->rowAddressBase?RequestAddressTable(ctx,b,owner,rt_history):state64.GetValue(2);
+                    uint64_t output=args.output+uint64_t(owner)*stride*rt_tokenBytes;
+                    V9_FETCH_PROFILE(postBegin=GetSystemCycle();)
+                    auto post64=postInput.ReinterpretCast<uint64_t>();
+                    postInput.SetValue(64,count);postInput.SetValue(65,rt_resident+slots);
+                    postInput.SetValue(66,pending);post64.SetValue(34,addresses);
+                    post64.SetValue(35,output);post64.SetValue(36,queueAddress);
+                    post64.SetValue(37,kvip_prefetch_rank::CoveredAddress(ctx->incremental,rt_batch,rt_history,b));
+                    GlobalTensor<uint32_t> entityGm,queueGm;
+                    entityGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(entityAddress));
+                    queueGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(queueAddress));
+                    DataCopy(postInput,entityGm,48);DataCopy(postInput[48],queueGm,16);
+                    SetFlag<HardEvent::MTE2_S>(EVENT_ID0);WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+                    // Long windows publish from the capped job list in BatchBuild.
+                    // Dropped nominations must remain eligible in the next window.
+                    if (!sparseWindow) {
+                        GlobalTensor<int32_t> admitted;
+                        admitted.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(post64.GetValue(37)));
+                        SetFlag<HardEvent::V_MTE3>(EVENT_ID5);WaitFlag<HardEvent::V_MTE3>(EVENT_ID5);
+                        SetAtomicAdd<int32_t>();DataCopy(admitted,scratch.ReinterpretCast<int32_t>(),historyWords);SetAtomicNone();
+                        SetFlag<HardEvent::MTE3_S>(EVENT_ID5);WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
+                    }
+                    GlobalTensor<uint32_t> jobs;
+                    jobs.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->locations)+b*8192);
+                    SetFlag<HardEvent::S_MTE3>(EVENT_ID0);WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+                    DataCopy(jobs,ids,((count+7)/8)*8);
+                    SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+                    slots+=count;requests+=count;
+
+                }
+            }
+            V9_FETCH_PROFILE(if(postBegin)postTicks+=GetSystemCycle()-postBegin;)
+            postedCount+=count;
+            state.SetValue(16+epoch,count);state.SetValue(48+epoch,missing-count);
+            state.SetValue(10,state.GetValue(10)+missing-count);
+            state.SetValue(8,slots);state.SetValue(9,requests);state.SetValue(211,pending);
         }
-        V9_FETCH_PROFILE(if(postBegin)postTicks+=GetSystemCycle()-postBegin;)
-        postedCount+=count;
-        state.SetValue(16+epoch,count);state.SetValue(48+epoch,missing-count);
-        state.SetValue(10,state.GetValue(10)+missing-count);
-        state.SetValue(8,slots);state.SetValue(9,requests);state.SetValue(211,pending);
-        if(!rt_batchedRows) {
-            SetFlag<HardEvent::S_MTE3>(EVENT_ID0);WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-            DataCopy(rowGm,state,256);
-            SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
-        }
-    }
-    if(rt_batchedRows) {
-        if(lane<rt_batch) {
-            DataCopyExtParams copy;copy.blockCount=(rt_batch-lane+rt_serviceLanes-1)/rt_serviceLanes;
-            copy.blockLen=sizeof(Row);copy.srcStride=0;copy.dstStride=(rt_serviceLanes-1)*sizeof(Row);
-            SetFlag<HardEvent::S_MTE3>(EVENT_ID0);WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-            DataCopyPad(allRows[lane*256],rowStorage,copy);
-            SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
-        }
-    }
-if (rt_batchedRows) {
-    if(postedCount) {
+        rowCopy.dstStride = rowCopy.srcStride;
+        rowCopy.srcStride = 0;
+        SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        DataCopyPad(allRows[rowStart * 256], rowStorage, rowCopy);
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+
         V9_FETCH_PROFILE(begin=GetSystemCycle();)
         uint32_t maxCount=0;
-        for(uint32_t b=lane;b<rt_batch;b+=rt_serviceLanes) {
-            uint32_t n=cfg.GetValue(256+(b/rt_serviceLanes)*80+64);if(n>maxCount)maxCount=n;
+        for(uint32_t b=rowStart;b<rowEnd;b+=rt_serviceLanes) {
+            uint32_t n=cfg.GetValue(256+((b-rowStart)/rt_serviceLanes)*80+64);if(n>maxCount)maxCount=n;
         }
+        if (!maxCount) continue;
         for(uint32_t start=0;start<maxCount;start+=rt_postBank) {
-            Simt::VF_CALL<BatchBuild<V9_BATCH_POST==1>>(Simt::Dim3{512,1,1},rt_batch,rt_history,rt_resident,rt_serviceLanes,rt_tokenBytes,rt_postThreads,rt_postBank,ctx,epoch,lane,start,
+            Simt::VF_CALL<BatchBuild<V9_BATCH_POST==1>>(Simt::Dim3{512,1,1},rowEnd,rt_history,rt_resident,rt_serviceLanes,rt_tokenBytes,rt_postThreads,rt_postBank,ctx,epoch,rowStart,start,
                 reinterpret_cast<__ubuf__ uint64_t*>(work[512].GetPhyAddr()),
                 reinterpret_cast<__ubuf__ uint32_t*>(work.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ uint32_t*>(cfg[256].GetPhyAddr()),
                 reinterpret_cast<__ubuf__ uint32_t*>(scratch.GetPhyAddr()));
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
             SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
-            for(uint32_t b=lane;b<rt_batch;b+=rt_serviceLanes) {
-                uint32_t g=b/rt_serviceLanes;auto input=cfg[256+g*80];auto in64=input.ReinterpretCast<uint64_t>();
+            for(uint32_t b=rowStart;b<rowEnd;b+=rt_serviceLanes) {
+                uint32_t g=(b-rowStart)/rt_serviceLanes;auto input=cfg[256+g*80];auto in64=input.ReinterpretCast<uint64_t>();
                 uint32_t count=input.GetValue(64);if(count<=start)continue;
                 uint32_t n=count-start;if(n>rt_postBank)n=rt_postBank;
                 uint32_t depth=input.GetValue(19),offset=uint32_t(in64.GetValue(25)+start)&(depth-1);
@@ -790,8 +740,8 @@ if (rt_batchedRows) {
             }
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
         }
-        for(uint32_t b=lane;b<rt_batch;b+=rt_serviceLanes) {
-            auto input=cfg[256+(b/rt_serviceLanes)*80];auto in64=input.ReinterpretCast<uint64_t>();
+        for(uint32_t b=rowStart;b<rowEnd;b+=rt_serviceLanes) {
+            auto input=cfg[256+((b-rowStart)/rt_serviceLanes)*80];auto in64=input.ReinterpretCast<uint64_t>();
             uint32_t count=input.GetValue(64);if(!count)continue;
 #if !V9_SIMULATION
             in64.SetValue(24,(uint64_t(1)<<32)|kvaf_device::kQueueMagic);
@@ -802,8 +752,8 @@ if (rt_batchedRows) {
             DataCopy(queue,input[48],16);
         }
         SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
-        for(uint32_t b=lane;b<rt_batch;b+=rt_serviceLanes) {
-            auto input=cfg[256+(b/rt_serviceLanes)*80];if(!input.GetValue(64))continue;
+        for(uint32_t b=rowStart;b<rowEnd;b+=rt_serviceLanes) {
+            auto input=cfg[256+((b-rowStart)/rt_serviceLanes)*80];if(!input.GetValue(64))continue;
             auto in64=input.ReinterpretCast<uint64_t>();uint64_t db=in64.GetValue(8),head=in64.GetValue(25);
             if(captureIo && !firstDoorbell)firstDoorbell=GetSystemCycle();
 #if V9_SIMULATION
@@ -816,7 +766,6 @@ if (rt_batchedRows) {
         }
         V9_FETCH_PROFILE(postTicks+=GetSystemCycle()-begin;)
     }
-}
     V9_FETCH_PROFILE(event->scanTicks=scanTicks;event->candidateTicks=candidateTicks;event->postTicks=postTicks;)
     V9_FETCH_PROFILE(event->bitmapBytes=bitmapBytes;event->candidateCount=totalCandidates;event->postedCount=postedCount;)
     if(captureIo){auto stamp=reinterpret_cast<__gm__ uint64_t*>(event->pad);stamp[0]=firstDoorbell;stamp[1]=lastDoorbell;}
@@ -826,14 +775,14 @@ if (rt_batchedRows) {
 }
 
 namespace rotating {
-__aicore__ inline void Service(uint32_t rt_batch,uint32_t rt_history,uint32_t rt_resident,uint32_t rt_splitQ,uint32_t rt_rounds,uint32_t rt_serviceAics,uint32_t rt_serviceLanes,uint32_t rt_tokenBytes,uint32_t rt_postThreads,uint32_t rt_postBank,uint32_t rt_batchedRows,uint32_t rt_scanTokens,GM_ADDR pointer, uint32_t epoch, uint32_t core,
+__aicore__ inline void Service(uint32_t rt_batch,uint32_t rt_history,uint32_t rt_resident,uint32_t rt_splitQ,uint32_t rt_rounds,uint32_t rt_serviceAics,uint32_t rt_serviceLanes,uint32_t rt_tokenBytes,uint32_t rt_postThreads,uint32_t rt_postBank,GM_ADDR pointer, uint32_t epoch, uint32_t core,
     uint32_t lane, LocalTensor<uint32_t> scratch, LocalTensor<uint16_t> flags,
     LocalTensor<uint32_t> indices, uint32_t sequenceHalfWindow = 0,bool captureIo = false) {
     // RotateFetch calls AdvanceWindow first, which joins the same lane's
     // predecessor before touching incremental state. A second CQ-independent
     // poll here adds no ordering and delays the resumed score producer.
-    if(captureIo) FastService<true,true>(rt_batch,rt_history,rt_resident,rt_rounds,rt_serviceLanes,rt_tokenBytes,rt_postThreads,rt_postBank,rt_batchedRows,rt_scanTokens,pointer, epoch, core, ServiceLane(rt_batch,rt_splitQ,rt_serviceAics,core,lane), scratch, flags, indices, sequenceHalfWindow);
-    else FastService<false,true>(rt_batch,rt_history,rt_resident,rt_rounds,rt_serviceLanes,rt_tokenBytes,rt_postThreads,rt_postBank,rt_batchedRows,rt_scanTokens,pointer, epoch, core, ServiceLane(rt_batch,rt_splitQ,rt_serviceAics,core,lane), scratch, flags, indices, sequenceHalfWindow);
+    if(captureIo) FastService<true,true>(rt_batch,rt_history,rt_resident,rt_rounds,rt_serviceLanes,rt_tokenBytes,rt_postThreads,rt_postBank,pointer, epoch, core, ServiceLane(rt_batch,rt_splitQ,rt_serviceAics,core,lane), scratch, flags, indices, sequenceHalfWindow);
+    else FastService<false,true>(rt_batch,rt_history,rt_resident,rt_rounds,rt_serviceLanes,rt_tokenBytes,rt_postThreads,rt_postBank,pointer, epoch, core, ServiceLane(rt_batch,rt_splitQ,rt_serviceAics,core,lane), scratch, flags, indices, sequenceHalfWindow);
 }
 }
 

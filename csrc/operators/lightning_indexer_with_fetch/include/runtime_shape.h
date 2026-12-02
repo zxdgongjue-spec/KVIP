@@ -30,6 +30,7 @@ struct RuntimeShape {
 };
 static_assert(sizeof(RuntimeShape)==80,"Runtime shape ABI");
 constexpr uint32_t kAutoWindows = 33;
+constexpr uint32_t kWindowPostRows = 4;
 constexpr uint32_t kColdTokensPerWindow = 16 * 1024;
 inline uint32_t AutoWindows(const RuntimeShape& shape);
 
@@ -70,13 +71,13 @@ inline uint32_t PrepareShape(RuntimeShape* s) {
     s->finalCores=s->batch*s->finalWorkers;
     s->finalPostOffset=s->batch*128+s->finalCores*288*4;
     s->finalOwnerBytes=s->finalPostOffset+s->finalCores*128;
-    s->postGroups=(s->batch+s->serviceLanes-1)/s->serviceLanes;
-    s->postThreads=s->postGroups<=1?512:(s->postGroups<=2?256:(s->postGroups<=4?128:64));
-    s->postBank=s->postGroups<=1?448:(s->postGroups<=2?240:(s->postGroups<=4?120:56));
-    s->batchedRows=s->batch<=16;
-    s->scanTokens=s->batchedRows?23808:28672;
-    if(s->batchedRows && (s->postGroups*1024>8448 ||
-        ((s->postGroups-1)*s->postBank+((s->postBank+63)/64)*64)*64>32000))return 100000;
+    const uint32_t rowsPerLane = (s->batch + s->serviceLanes - 1) / s->serviceLanes;
+    s->postGroups = rowsPerLane < kWindowPostRows ? rowsPerLane : kWindowPostRows;
+    s->postThreads=s->postGroups<=1?512:(s->postGroups<=2?256:128);
+    s->postBank=s->postGroups<=1?448:(s->postGroups<=2?240:120);
+    // Keep these fields in the runtime ABI for existing bindings.
+    s->batchedRows = 1;
+    s->scanTokens = 23808;
     return 0;
 }
 }

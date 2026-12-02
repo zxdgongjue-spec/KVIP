@@ -840,6 +840,13 @@ int main() {
         assert(!rotating::PrepareShape(&shape));
         assert(shape.rounds == (batch == 16 ? 3 : 7));
         assert(shape.serviceLanes == (batch == 16 ? 20 : 8));
+        assert(shape.batchedRows == 1 && shape.scanTokens == 23808);
+        assert(shape.postGroups == (batch == 16 ? 1 : 4));
+        shape.rounds = 16;
+        shape.serviceAics = 0;
+        assert(!rotating::PrepareShape(&shape));
+        assert(shape.serviceLanes == 4 && shape.postGroups == 4);
+        assert(shape.postThreads == 128 && shape.postBank == 120);
     }
     for (unsigned batch : {17u,18u,24u,32u}) {
         for (unsigned windows : {0u,1u,2u,4u,7u}) {
