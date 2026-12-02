@@ -838,10 +838,10 @@ int main() {
         shape.indexHeads=32; shape.aicCount=32; shape.splitQ=1; shape.tokenBytes=656;
         shape.rounds=rotating::kAutoWindows;
         assert(!rotating::PrepareShape(&shape));
-        assert(shape.rounds == (batch == 16 ? 3 : 7));
-        assert(shape.serviceLanes == (batch == 16 ? 20 : 8));
+        assert(shape.rounds == (batch == 16 ? 3 : 4));
+        assert(shape.serviceLanes == (batch == 16 ? 20 : 16));
         assert(shape.batchedRows == 1 && shape.scanTokens == 23808);
-        assert(shape.postGroups == (batch == 16 ? 1 : 4));
+        assert(shape.postGroups == (batch == 16 ? 1 : 2));
         shape.rounds = 16;
         shape.serviceAics = 0;
         assert(!rotating::PrepareShape(&shape));

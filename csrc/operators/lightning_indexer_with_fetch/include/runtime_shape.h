@@ -32,6 +32,7 @@ static_assert(sizeof(RuntimeShape)==80,"Runtime shape ABI");
 constexpr uint32_t kAutoWindows = 33;
 constexpr uint32_t kWindowPostRows = 4;
 constexpr uint32_t kColdTokensPerWindow = 16 * 1024;
+constexpr uint32_t kMaxDefaultWindows = 4;
 inline uint32_t AutoWindows(const RuntimeShape& shape);
 
 #if defined(__CCE_AICORE__)
@@ -137,6 +138,7 @@ inline uint32_t AutoWindows(const RuntimeShape& shape) {
     const uint32_t groups = fixedGroups ? fixedGroups / shape.batch : (sequenceSplit ? 2 : 1);
     const uint32_t tiles = (cold + 127) / 128;
     const uint32_t longest = ((tiles + groups - 1) / groups) * 128;
-    return longest / kColdTokensPerWindow;
+    const uint32_t windows = longest / kColdTokensPerWindow;
+    return windows < kMaxDefaultWindows ? windows : kMaxDefaultWindows;
 }
 } // namespace rotating
