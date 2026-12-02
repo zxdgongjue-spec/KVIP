@@ -69,16 +69,24 @@ __aicore__ inline void CommitTerminalPost(
 
 __aicore__ inline uint64_t CompleteTerminalPost(
     const __gm__ KvafExecuteBatchGetKernelArgs* args, __gm__ FinalPost* post,
-    const TerminalBatches& batches, uint64_t head) {
+    const TerminalBatches& batches, uint64_t head KVIP_PIPE_PARAM_DEFAULT) {
     auto entity = reinterpret_cast<const __gm__ KvafBatchGetDirectUrmaEntity*>(args->channel_entity);
     auto queue = reinterpret_cast<__gm__ KvafBatchGetQueueState*>(args->queue_state);
+    KVIP_PIPE_SAMPLE(firstCqScope, pipeSample, TerminalGetCq);
     auto result = DrainQueue(entity, queue, post->pending);
+    KVIP_TRACE_END(firstCqScope);
     uint32_t completed = result.completed;
     for (uint32_t batch = 1; batch < batches.count && !result.error; ++batch) {
         const uint32_t end = batches.ends[batch];
+        KVIP_TRACE_RECORD(doorbellScope, pipeSample.base, pipeSample.kernel,
+                          kvip_trace::TerminalDoorbell, batch, pipeSample.detail);
         PublishTerminalPrefix(args, entity, head + end);
+        KVIP_TRACE_END(doorbellScope);
         post->count = end;
+        KVIP_TRACE_RECORD(cqScope, pipeSample.base, pipeSample.kernel,
+                          kvip_trace::TerminalGetCq, batch, pipeSample.detail);
         result = DrainQueue(entity, queue, 1);
+        KVIP_TRACE_END(cqScope);
         completed += result.completed;
     }
     post->error=uint32_t(result.error);

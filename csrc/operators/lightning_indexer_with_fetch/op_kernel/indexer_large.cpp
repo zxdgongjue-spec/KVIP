@@ -5,6 +5,7 @@
 #include "large_batch_li.h"
 #include "terminal/window_types.h"
 #include "terminal/terminal_runtime_abi.h"
+#include "stage_trace.h"
 
 #if defined(__CCE_AICORE__)
 #include "indexer/large_window_policy.h"
@@ -43,6 +44,8 @@ __aicore__ inline void QuantLightningIndexerKernel<T>::ProcessLargeScore(uint32_
     if ASCEND_IS_AIV {
         vectorService.AllocEventID();
         if (cold && loadThreshold) {
+            KVIP_TRACE_BEGIN(thresholdReadScope, stageTrace_, Cold, ColdThresholdRead, traceWindow_,
+                             kvip_trace::PipeDetail(assignedRow_));
             vectorService.LoadSequenceSplitThresholds(assignedRow_);
         }
         if (!banksPrimed) PrimeLargeBanks();
@@ -53,17 +56,22 @@ __aicore__ inline void QuantLightningIndexerKernel<T>::ProcessLargeScore(uint32_
     ScanSequenceHalf(begin, end, cold ? 0 : 2, loop, scaleLoop, true);
     if ASCEND_IS_AIV {
         vectorService.FreeEventID();
+        KVIP_TRACE_RECORD(returnScope, stageTrace_, traceKernel_, kvip_trace::AivBankWait, traceWindow_,
+                          kvip_trace::PipeDetail(assignedRow_));
         CrossCoreWaitFlag<Flags::QLI_SYNC_MODE4, PIPE_V>(acknowledged);
     } else {
         matmulService.FreeEventID();
         // Balance both return credits of both vector lanes, including an
         // untouched ping/pong bank on a one-tile job, before the next job.
+        KVIP_TRACE_RECORD(returnScope, stageTrace_, traceKernel_, kvip_trace::AicCreditWait, traceWindow_,
+                          kvip_trace::PipeDetail(assignedRow_));
         for (uint32_t v = 0; v < 2; ++v) {
             CrossCoreWaitFlag<Flags::QLI_SYNC_MODE4, PIPE_FIX>(Flags::CROSS_VC_EVENT +
                                                                v * Flags::AIV0_AIV1_OFFSET);
             CrossCoreWaitFlag<Flags::QLI_SYNC_MODE4, PIPE_FIX>(Flags::CROSS_VC_EVENT +
                                                                v * Flags::AIV0_AIV1_OFFSET + 1);
         }
+        KVIP_TRACE_END(returnScope);
         // These flags, separate from both score buffers, acknowledge both
         // credits. A fast V cannot prime a still-set credit for the next job.
         CrossCoreSetFlag<Flags::QLI_SYNC_MODE4, PIPE_FIX>(acknowledged);
@@ -89,12 +97,18 @@ struct Inputs {
     GM_ADDR deferredReady;
     rotating::RuntimeShape shape;
     uint32_t core, vecLane, helpers;
+#if KVIP_STAGE_TRACE
+    uint64_t stageTrace;
+#endif
 
     __aicore__ inline Inputs(GM_ADDR bindings, GM_ADDR terminal) {
         ptrs = reinterpret_cast<__gm__ uint64_t*>(bindings);
         ctx = reinterpret_cast<__gm__ rotating::Context*>(ptrs[14]);
         auto binding = reinterpret_cast<__gm__ terminal_runtime::Binding*>(terminal);
         stream = reinterpret_cast<__gm__ pipeline_ab::Args*>(binding->pipeline);
+#if KVIP_STAGE_TRACE
+        stageTrace = KVIP_TRACE_WORKSPACE(P(15));
+#endif
         flags = reinterpret_cast<__gm__ uint32_t*>(binding->reserved[2]);
         stagedMisses = reinterpret_cast<__gm__ uint32_t*>(binding->reserved[4]);
         deferredReady = reinterpret_cast<GM_ADDR>(binding->reserved[5]);
@@ -188,14 +202,29 @@ struct Inputs {
     }
 };
 
-__aicore__ inline void Score(const Inputs& input, uint32_t row, large_li::Slice slice, bool cold) {
+__aicore__ inline void RunScore(const Inputs& input, Indexer& op, uint32_t row,
+                                 large_li::Slice slice, uint32_t epoch, bool cold,
+                                 bool loadThreshold = true, bool banksPrimed = false) {
+#if KVIP_STAGE_TRACE
+    op.stageTrace_ = input.stageTrace;
+    op.traceKernel_ = cold ? kvip_trace::Cold : kvip_trace::Hot;
+    op.traceWindow_ = epoch;
+#endif
+    KVIP_TRACE_RECORD(scoreScope, slice.begin < slice.end ? input.stageTrace : 0, op.traceKernel_,
+                      kvip_trace::ScanPhase(), epoch,
+                      kvip_trace::PipeDetail(row, kvip_trace::kAllQueries, slice.begin));
+    op.ProcessLargeScore(slice.begin, slice.end, cold, loadThreshold, banksPrimed);
+}
+
+__aicore__ inline void Score(const Inputs& input, uint32_t row, large_li::Slice slice,
+                             uint32_t epoch, bool cold) {
     if (slice.begin == slice.end) {
         return;
     }
     TPipe pipe;
     Indexer op;
     input.Init(op, pipe, row, false);
-    op.ProcessLargeScore(slice.begin, slice.end, cold);
+    RunScore(input, op, row, slice, epoch, cold);
     pipe.Destroy();
 }
 
@@ -302,12 +331,12 @@ __aicore__ inline void Hot(const Inputs& input, const RowPlan& plan, bool helper
             TPipe pipe;
             Indexer op;
             input.Init(op, pipe, plan.row, false);
-            op.ProcessLargeScore(0, cut, false);
-            op.ProcessLargeScore(plan.recent.begin, plan.recent.end, false);
+            RunScore(input, op, plan.row, {0, cut}, 0, false);
+            RunScore(input, op, plan.row, plan.recent, 0, false);
             pipe.Destroy();
         }
     } else {
-        Score(input, plan.row, {cut, plan.end}, false);
+        Score(input, plan.row, {cut, plan.end}, 0, false);
     }
 }
 
@@ -315,10 +344,12 @@ __aicore__ inline void Threshold(const Inputs& input, uint32_t row, bool helper)
     if ASCEND_IS_AIV {
         const uint32_t first = input.vecLane * 2 + uint32_t(helper);
         const uint32_t count = !helper && row >= input.helpers ? 2 : 1;
+        KVIP_TRACE_BEGIN(thresholdScope, input.stageTrace, Threshold, KernelBody, 0, row);
         TPipe pipe;
         Indexer op;
         input.Init(op, pipe, row, true);
         for (uint32_t q = first; q < first + count; ++q) {
+            KVIP_TRACE_BEGIN(topkScope, input.stageTrace, Threshold, LiHotTopK, 0, row * 4 + q);
             if (input.Trace()) {
                 input.Stamp(row, q, 0, GetSystemCycle());
             }
@@ -333,7 +364,9 @@ __aicore__ inline void Threshold(const Inputs& input, uint32_t row, bool helper)
 }
 
 __aicore__ inline void PublishProgress(const Inputs& input, uint32_t row, uint32_t first, uint32_t count,
-                                       uint32_t end) {
+                                       uint32_t end, uint32_t epoch) {
+    KVIP_TRACE_BEGIN(progressScope, input.stageTrace, Cold, WideProgressPublish, epoch,
+                     kvip_trace::PipeDetail(row, first, end));
     auto progress = reinterpret_cast<__gm__ uint32_t*>(input.ctx->progress) + row * 4 * 32;
     for (uint32_t q = first; q < first + count; ++q) {
         progress[q * 32] = end * 128;
@@ -341,7 +374,8 @@ __aicore__ inline void PublishProgress(const Inputs& input, uint32_t row, uint32
     }
 }
 
-__aicore__ inline void JoinThreshold(const Inputs& input, uint32_t row) {
+__aicore__ inline void JoinThreshold(const Inputs& input, uint32_t row, uint32_t epoch) {
+    KVIP_TRACE_BEGIN(waitScope, input.stageTrace, Cold, WideThresholdWait, epoch, kvip_trace::PipeDetail(row));
     for (uint32_t q = 0; q < 4; ++q) {
         input.Wait(row, q, 1);
     }
@@ -351,7 +385,7 @@ __aicore__ inline void ColdHelper(const Inputs& input, const RowPlan& plan, uint
     const auto span = large_li::Window(plan.start, plan.end, input.shape.rounds, epoch);
     const uint32_t suffix = large_li::LaterSuffix(span, plan.start, plan.tiles, plan.quota, planCount, epoch);
     if (suffix) {
-        Score(input, plan.row, {span.end - suffix, span.end}, true);
+        Score(input, plan.row, {span.end - suffix, span.end}, epoch, true);
         if ASCEND_IS_AIV {
             input.Signal(plan.row, 6 + input.vecLane, epoch);
         }
@@ -372,7 +406,11 @@ __aicore__ inline void FinishPair(const Inputs& input, const RowPlan& plan, Inde
         input.Signal(plan.row, 5, epoch);
         return;
     }
-    input.Wait(plan.row, 5, epoch);
+    {
+        KVIP_TRACE_BEGIN(waitScope, input.stageTrace, Cold, WidePairWait, epoch,
+                         kvip_trace::PipeDetail(plan.row));
+        input.Wait(plan.row, 5, epoch);
+    }
     if (input.Trace()) {
         auto event = reinterpret_cast<__gm__ rotating::Event*>(input.ctx->events) +
                      epoch * input.shape.serviceLanes + plan.row;
@@ -383,6 +421,7 @@ __aicore__ inline void FinishPair(const Inputs& input, const RowPlan& plan, Inde
                    (uint64_t(vec.incrementalCandidates_ + line[3]) << 40);
         kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(event), 128);
     }
+    KVIP_TRACE_BEGIN(postScope, input.stageTrace, Cold, ServiceBody, epoch, plan.row);
     vec.PostWindow(epoch, 0);
 }
 
@@ -413,7 +452,7 @@ __aicore__ inline void CaptureLastWindowCost(const Inputs& input, uint32_t row, 
 
 template<bool DeferLastWindow, bool AutoPolicy>
 __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint32_t planCount) {
-    JoinThreshold(input, plan.row);
+    JoinThreshold(input, plan.row, 0);
     TPipe pipe;
     Indexer op;
     input.Init(op, pipe, plan.row, false);
@@ -435,9 +474,11 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
                     input.Stamp(plan.row, q, 2, start);
                 }
             }
-            PublishProgress(input, plan.row, 0, 4, plan.start);
+            PublishProgress(input, plan.row, 0, 4, plan.start, 0);
             op.vectorService.AllocEventID();
+            KVIP_TRACE_BEGIN(w0ServiceScope, input.stageTrace, Cold, ServiceBody, 0, plan.row);
             op.vectorService.RotateFetch(0, 0);
+            KVIP_TRACE_END(w0ServiceScope);
             op.vectorService.FreeEventID();
         }
     }
@@ -447,7 +488,7 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
         const uint32_t suffix = large_li::LaterSuffix(span, plan.start, plan.tiles, plan.quota, planCount, epoch);
         const uint32_t cut = span.end - suffix;
         if (span.begin < cut) {
-            op.ProcessLargeScore(span.begin, cut, true, !thresholdLoaded, overlap);
+            RunScore(input, op, plan.row, {span.begin, cut}, epoch, true, !thresholdLoaded, overlap);
             thresholdLoaded = true;
         }
         if ASCEND_IS_AIV {
@@ -458,9 +499,11 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
             // One scorer always produces Q0/Q1; its sibling produces Q2/Q3.
             // Only the matching helper's suffix contributes to this pair.
             if (suffix) {
+                KVIP_TRACE_BEGIN(waitScope, input.stageTrace, Cold, WideSuffixWait, epoch,
+                                 kvip_trace::PipeDetail(plan.row, input.vecLane * 2));
                 input.Wait(plan.row, 6 + input.vecLane, epoch);
             }
-            PublishProgress(input, plan.row, input.vecLane * 2, 2, span.end);
+            PublishProgress(input, plan.row, input.vecLane * 2, 2, span.end, epoch);
             if constexpr (DeferLastWindow) {
                 if (epoch + 1 == input.shape.rounds) {
                     if constexpr (AutoPolicy) {
@@ -494,6 +537,8 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
                 for (uint32_t q = 2 * input.vecLane; q < 2 * input.vecLane + 2; ++q) {
                     const uint32_t query = plan.row * 4 + q;
                     const uint32_t valid = ends ? Min(ends[query], input.shape.history) : input.shape.history;
+                    KVIP_TRACE_BEGIN(stageScope, input.stageTrace, Cold, WideStagedMissClassify,
+                                     input.shape.rounds - 1, kvip_trace::PipeDetail(plan.row, q));
                     const uint32_t staged = op.vectorService.StagePublishedLargeMisses(
                         query, scan, valid, input.stagedMisses);
                     if (staged) input.Signal(plan.row, q, staged);
@@ -522,6 +567,8 @@ __aicore__ inline void ThresholdCold(GM_ADDR bindings, GM_ADDR terminal) {
     bool helper = input.core >= input.shape.batch;
     uint32_t first = helper ? input.core - input.shape.batch : input.core;
     Threshold(input, first, helper);
+    // The preceding Threshold and this Cold/Service scope are in the same LI23 launch.
+    KVIP_TRACE_BEGIN(coldScope, input.stageTrace, Cold, KernelBody, 0, input.core);
     RowPlan plans[7];
     uint32_t own;
     uint32_t planCount = Plan<true>(input, helper, plans, own);
@@ -537,7 +584,7 @@ __aicore__ inline void ThresholdCold(GM_ADDR bindings, GM_ADDR terminal) {
                     continue;
                 }
                 if (!ready[i]) {
-                    JoinThreshold(input, plans[i].row);
+                    JoinThreshold(input, plans[i].row, epoch);
                     ready[i] = true;
                 }
                 ColdHelper(input, plans[i], epoch, planCount);
@@ -663,6 +710,7 @@ extern "C" __global__ __aicore__ void v9_li_large_hot(GM_ADDR bindings, GM_ADDR 
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     Inputs input(bindings, terminal);
+    KVIP_TRACE_BEGIN(hotScope, input.stageTrace, Hot, KernelBody, 0, input.core);
     bool helper = input.core >= input.shape.batch;
     RowPlan plans[7];
     uint32_t own;

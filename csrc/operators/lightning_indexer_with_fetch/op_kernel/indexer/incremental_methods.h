@@ -247,10 +247,11 @@ __aicore__ inline bool MergeWindowRanks(uint32_t added, uint32_t base) {
     return true;
 }
 #endif
-__aicore__ inline void FlushIncremental(uint32_t count,uint32_t base,bool clearCandidates=true) {
+__aicore__ inline void FlushIncremental(uint32_t count,uint32_t base,bool clearCandidates=true KVIP_PIPE_PARAM_DEFAULT) {
     if(incrementalIdsPending_){WaitFlag<HardEvent::MTE2_V>(EVENT_ID7);incrementalIdsPending_=false;}
     mappedExport_=false;
     if(!count)return;
+    KVIP_RANK_SAMPLE(topkScope, pipeSample, WindowTopKVf, TerminalTopKVf);
     ++incrementalCalls_;
     if(incrementalOutputPending_) {
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID6);incrementalOutputPending_=false;
@@ -390,6 +391,12 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
         return;
     }
     const uint32_t batch=query/4,q=query%4;
+#if KVIP_STAGE_TRACE
+    const kvip_trace::ScanSample pipeSample{
+        exportWindowCold_ ? KVIP_TRACE_WORKSPACE(streamingWorkspace_) : 0,
+        rankedEpoch_ >= runtimeShape_.rounds ? kvip_trace::Terminal : kvip_trace::Cold,
+        rankedEpoch_, kvip_trace::PipeDetail(batch, q)};
+#endif
     mappedValid_=incrementalFinalValid_ ? Min(runtimeShape_.history,incrementalFinalValid_) : runtimeShape_.history;
     auto ctx=reinterpret_cast<__gm__ rotating::Context*>(rotationContext_);
     if(ctx->queryEnds)mappedValid_=Min(mappedValid_,reinterpret_cast<__gm__ uint32_t*>(ctx->queryEnds)[query]);
@@ -461,6 +468,7 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
             rawLocal=incrementalInput_[2048];maskLocal=incrementalInput_[2048+kIncrementalInputTokens];
             staged=false;
         } else {
+            KVIP_RANK_SAMPLE(rawScope, pipeSample, WindowInputMte2, TerminalInputMte2);
             rawLocal=scratchRaw;maskLocal=scratchMask;
         SetFlag<HardEvent::V_MTE2>(EVENT_ID5);WaitFlag<HardEvent::V_MTE2>(EVENT_ID5);
         DataCopy(rawLocal,raw[base],n);DataCopy(maskLocal,bitmap[base/8],n/8);
@@ -530,7 +538,7 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
             // Capacity is measured in compact candidates, not raw score tiles.
             // Reuse the demo's uint16 relative IDs across both sequence halves.
             if(packed && (packed+count>trunkLen_ || base+n-packBase>65536)) {
-                FlushIncremental(packed,packBase);packed=0;
+                FlushIncremental(packed,packBase,true KVIP_PIPE_ARG);packed=0;
                 // TopK reuses raw/mask scratch; reload only on a capacity flush.
                 SetFlag<HardEvent::V_MTE2>(EVENT_ID5);WaitFlag<HardEvent::V_MTE2>(EVENT_ID5);
                 DataCopy(rawLocal,raw[base],n);DataCopy(maskLocal,bitmap[base/8],n/8);
@@ -575,7 +583,7 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
         windowFloor_=cutoff;
     }
 #endif
-    FlushIncremental(packed,packBase,false);
+    FlushIncremental(packed,packBase,false KVIP_PIPE_ARG);
     PipeBarrier<PIPE_V>();
     // A nonzero cutoff already describes the unchanged TopK when this
     // window did not flush any candidates. Final TopK keeps its old path.
@@ -588,6 +596,7 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
     }
     rankEnd0_=prior[0];rankEnd1_=prior[1];
     if(exportWindowCold_)ExportWindowCold<LargeFinal>(query,threshold);
+    KVIP_RANK_SAMPLE(windowOutput, pipeSample, WindowOutputMte3, TerminalTopKMte3);
     SetFlag<HardEvent::V_MTE3>(EVENT_ID5);WaitFlag<HardEvent::V_MTE3>(EVENT_ID5);
     if(incrementalPipeline_ && incrementalMetadataActive_) {
         if(incrementalOutputPending_) {
@@ -722,9 +731,13 @@ __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
     // Same predecessor dependency as original FastService, moved before the
     // added calculation so private per-lane state cannot have two writers.
     if(epoch) {
+        KVIP_TRACE_BEGIN(predecessorScope, KVIP_TRACE_WORKSPACE(streamingWorkspace_),
+            Cold, ServicePredecessor, epoch, lane);
         auto previous=reinterpret_cast<__gm__ volatile rotating::Event*>(ctx->events)+(epoch-1)*runtimeShape_.serviceLanes+lane;
         do {kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ rotating::Event*>(previous)),64);}while(!previous->complete);
     }
+    KVIP_TRACE_BEGIN(windowScope, KVIP_TRACE_WORKSPACE(streamingWorkspace_), Cold, LiWindow, epoch, lane);
+    KVIP_TRACE_BEGIN(readyScope, KVIP_TRACE_WORKSPACE(streamingWorkspace_), Cold, WindowReadyLoad, epoch, lane);
     uint64_t begin=trace?GetSystemCycle():0;
     exportWindowCold_=true;rankedEpoch_=epoch;rankTrace_=trace;
     incrementalCalls_=0;incrementalScanned_=0;incrementalCandidates_=0;
@@ -754,6 +767,7 @@ __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
         for(uint32_t i=0;i<ownedQueries;++i)
             incrementalMetadata_.SetValue(i*16+4,uint64_t(incrementalOld_.GetValue(i*32))|(uint64_t(incrementalOld_.GetValue(i*32+16))<<32));
     }
+    KVIP_TRACE_END(readyScope);
 #if KVIP_WINDOW_Q1
     if (windowQ1_ && half && epoch + 1 == runtimeShape_.rounds && lane < runtimeShape_.batch) {
         AdvanceParallelLastWindow(lane, half, epoch, requests0, requests1);
@@ -786,8 +800,11 @@ __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
             incrementalNextEnd0_=Min(uint32_t(nextReady),cap);
             incrementalNextEnd1_=half?Min(uint32_t(nextReady>>32),cap):0;
         }
+        KVIP_TRACE_BEGIN(queryScope, KVIP_TRACE_WORKSPACE(streamingWorkspace_),
+            Cold, WindowQueryTopK, epoch, b * 4 + q);
         AdvanceIncremental(b*4+q,end0,end1,half);
     }
+    KVIP_TRACE_BEGIN(flushScope, KVIP_TRACE_WORKSPACE(streamingWorkspace_), Cold, WindowStateFlush, epoch, lane);
     DrainWindowCopies();
     if(incrementalMetadataActive_) {
         SetFlag<HardEvent::S_MTE3>(EVENT_ID5);WaitFlag<HardEvent::S_MTE3>(EVENT_ID5);
@@ -796,6 +813,7 @@ __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
         SetFlag<HardEvent::MTE3_S>(EVENT_ID5);WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
         incrementalMetadataActive_=false;
     }
+    KVIP_TRACE_END(flushScope);
     }
     exportWindowCold_=false;
     // The producer's progress lookup table shares the TopK score buffer.

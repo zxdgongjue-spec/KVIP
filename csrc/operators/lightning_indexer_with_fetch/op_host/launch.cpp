@@ -257,3 +257,8 @@ extern "C" uint32_t kvip_parallel_tail_forward(void* bindings,void* terminal,
     if(!result)result=aclrtlaunch_v9_parallel_terminal(shape->batch*4,stream,terminal);
     return result;
 }
+
+#if KVIP_STAGE_TRACE
+#include "../op_kernel/stage_trace.h"
+extern "C" uint32_t kvip_stage_trace_supported() { return kvip_trace::kVersion; }
+#endif

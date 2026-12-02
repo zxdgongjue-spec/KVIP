@@ -132,6 +132,7 @@ def test_disjoint_windows_return_key_bank_and_keep_query(tmp_path):
 #include <cassert>
 #include <initializer_list>
 #include "fixed_score_groups.h"
+#include "stage_trace.h"
 namespace rotating {
 #include "sequence_schedule.h"
 }
@@ -208,5 +209,6 @@ int main() {
     )
     exe = tmp_path / "bank"
     subprocess.run([compiler, "-std=c++17", "-O2", "-I", str(operators / "lightning_indexer_with_fetch/include"),
+                    "-I", str(operators / "lightning_indexer_with_fetch/op_kernel"),
                     "-I", str(operators / "common/lifetch"), str(source), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=5)

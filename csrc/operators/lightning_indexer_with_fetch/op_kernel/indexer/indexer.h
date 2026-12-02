@@ -88,6 +88,11 @@ public:
 public:
     rotating::RuntimeShape runtimeShape_;
     bool sequenceSplit_ = false;
+#if KVIP_STAGE_TRACE
+    uint64_t stageTrace_ = 0;
+    uint32_t traceKernel_ = 0;
+    uint32_t traceWindow_ = 0;
+#endif
 #if KVIP_FIXED_SCORE_SHARDS
     __gm__ uint32_t* fixedReady_ = nullptr;
     __gm__ uint32_t* fixedColdReceipts_ = nullptr;
@@ -524,6 +529,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::Init(__gm__ uint8_t *q
         }
         matmulService.InitMm1GlobalTensor(blockTableGm, keyGm, queryGm);
     }
+    KVIP_TRACE_RECORD(bufferScope, stageTrace_, traceKernel_, kvip_trace::LiBufferSetup, 0, 0);
     InitBuffers();
 }
 
@@ -698,6 +704,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
     uint32_t begin, uint32_t end, uint32_t shard, uint32_t& loop, uint32_t& scaleLoop, bool last)
 #endif
 {
+    KVIP_TRACE_RECORD(scanScope, begin < end ? stageTrace_ : 0, traceKernel_,
+        kvip_trace::ScanPhase(), traceWindow_, tempLoopInfo.bIdx);
     splitCoreInfo.s2Start = begin;
     tempLoopInfo.s2LoopEnd = end - 1;
     tempLoopInfo.validS2Len = end * S2_BASE_SIZE;
@@ -722,13 +730,27 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
 #if !V9_UBMEM
         info.reuseQuery = newQuery && tile == begin;
 #endif
+#if KVIP_STAGE_TRACE
+        // Capture the boundary tiles of each scan, retaining full-scan enclosing spans.
+        kvip_trace::ScanSample pipeSample;
+        if (stageTrace_ && (tile == begin || tile + 1 == end)) {
+            uint32_t firstQuery = kvip_trace::kAllQueries;
+            if ASCEND_IS_AIV { firstQuery = (tmpBlockIdx % 2) * 2; }
+            pipeSample = {stageTrace_, traceKernel_, traceWindow_,
+                kvip_trace::PipeDetail(info.bIdx, firstQuery, tile)};
+        }
+#endif
         if ASCEND_IS_AIC {
-            matmulService.ComputeMm1(info);
+            matmulService.ComputeMm1(info KVIP_PIPE_ARG);
         } else {
 #if KVIP_LARGE_BATCH_LI
-            vectorService.ProcessVec1(info, 0, false, shard == 2);
+            vectorService.ProcessVec1(info, 0, false, shard == 2 KVIP_PIPE_ARG);
 #else
-            vectorService.ProcessVec1(info, shard, tile + 1 == end);
+#if !V9_UBMEM && KVIP_STAGE_TRACE
+            vectorService.ProcessVec1(info, shard, tile + 1 == end, false KVIP_PIPE_ARG);
+#else
+            vectorService.ProcessVec1(info, shard, tile + 1 == end KVIP_PIPE_ARG);
+#endif
 #endif
         }
     }
@@ -801,17 +823,23 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
 
     if constexpr (Phase == SequenceLiPhase::Threshold || Phase == SequenceLiPhase::Final) {
         if ASCEND_IS_AIV {
+            KVIP_TRACE_RECORD(eventInit, stageTrace_, traceKernel_, kvip_trace::LiEventsAcquire, 0, 0);
             vectorService.AllocEventID();
+            KVIP_TRACE_END(eventInit);
             QLICommon::RunInfo info;
             CalcRunInfo(0, 0, info, 0, 0);
             if constexpr (Phase == SequenceLiPhase::Threshold) {
+                KVIP_TRACE_BEGIN(thresholdScope, stageTrace_, Threshold, LiHotTopK, 0,
+                    batch * SIM_Q + tmpBlockIdx % SIM_Q);
                 vectorService.ProcessResidentTopK(info, tmpBlockIdx % SIM_Q);
             } else {
                 vectorService.ProcessTopK(info, tmpBlockIdx % SIM_Q);
             }
+            KVIP_TRACE_RECORD(eventDrain, stageTrace_, traceKernel_, kvip_trace::LiEventsDrain, 0, 0);
             vectorService.FreeEventID();
         }
     } else {
+        KVIP_TRACE_RECORD(eventInit, stageTrace_, traceKernel_, kvip_trace::LiEventsAcquire, 0, 0);
         if ASCEND_IS_AIV {
             vectorService.AllocEventID();
             CrossCoreSetFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_V>(QLICommon::ConstInfo::CROSS_VC_EVENT);
@@ -820,6 +848,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
             matmulService.AllocEventID();
         }
 
+        KVIP_TRACE_END(eventInit);
         uint32_t loop = 0, scaleLoop = 0;
         if constexpr (Phase == SequenceLiPhase::Hot) {
 #if !V9_UBMEM
@@ -886,17 +915,24 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
                         rotating::ActiveScanHistory(runtimeShape_, ends, lane));
                 }
 #endif
+                KVIP_TRACE_BEGIN(thresholdScope, stageTrace_, Cold, ColdThresholdRead, 0, batch);
                 vectorService.LoadSequenceSplitThresholds(batch);
+                KVIP_TRACE_END(thresholdScope);
+                KVIP_TRACE_BEGIN(progressScope, stageTrace_, Cold, ColdProgressPrepare, 0, batch);
 #if KVIP_FIXED_SCORE_SHARDS
                 // The original half-owner can publish its own contiguous
                 // prefix tile by tile. Helpers never expose a hole.
                 if (!part)
 #endif
                     vectorService.PrepareRotationProgress();
+                KVIP_TRACE_END(progressScope);
                 if (serviceEpoch == 0) vectorService.RotateFetch(0, serviceHalf);
             }
             uint32_t begin = resident_ / S2_BASE_SIZE + shard * half;
             for (uint32_t epoch = 1; epoch < runtimeShape_.rounds; ++epoch, begin += 2 * half) {
+#if KVIP_STAGE_TRACE
+                traceWindow_ = epoch;
+#endif
                 uint32_t end = begin + half;
                 if (end > scanEnd / S2_BASE_SIZE) end = scanEnd / S2_BASE_SIZE;
 #if KVIP_FIXED_SCORE_SHARDS
@@ -969,10 +1005,14 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessSequenceSplit()
 #endif
         }
 
+        KVIP_TRACE_RECORD(eventDrain, stageTrace_, traceKernel_, kvip_trace::LiEventsDrain, 0, 0);
         if ASCEND_IS_AIV {
             vectorService.FreeEventID();
         } else {
             matmulService.FreeEventID();
+            KVIP_TRACE_END(eventDrain);
+            KVIP_TRACE_RECORD(cubeWait, stageTrace_, traceKernel_, kvip_trace::LiCubeWait,
+                traceWindow_, batch);
             CrossCoreWaitFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_FIX>(QLICommon::ConstInfo::CROSS_VC_EVENT);
             CrossCoreWaitFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_FIX>(QLICommon::ConstInfo::CROSS_VC_EVENT + 1);
         }

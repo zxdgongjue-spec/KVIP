@@ -3821,18 +3821,34 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
             (state,) = states
             inputs = next(iter(sequence))
             state.prepare(inputs)
-            stream.synchronize()
+            output = getattr(config, 'business_trace_output', None)
+            business = None
+            if output:
+                from mr49_business_trace import BusinessTrace
+
+                if not fused or state.batch not in (16, 32):
+                    raise ValueError('LIFetch business trace requires native fused BS16 or BS32')
+                business = BusinessTrace(state)
             route = 'FUSED' if fused else 'SERIAL'
             marker = f'LIFETCH_BS{state.batch}_{route}_REPLAY'
-            marker_id = torch_npu.npu.mstx.range_start(marker, stream)
-            if not marker_id:
-                raise RuntimeError(f'MSTX range start failed for {marker}')
             try:
-                replay()
+                if business is not None:
+                    business.attach()
+                stream.synchronize()
+                marker_id = torch_npu.npu.mstx.range_start(marker, stream)
+                if not marker_id:
+                    raise RuntimeError(f'MSTX range start failed for {marker}')
+                try:
+                    replay()
+                finally:
+                    torch_npu.npu.mstx.range_end(marker_id)
+                stream.synchronize()
+                validate_all(inputs, 'measured')
+                if business is not None and checks.status == 'PASS':
+                    business.export(Path(output))
             finally:
-                torch_npu.npu.mstx.range_end(marker_id)
-            stream.synchronize()
-            validate_all(inputs, 'measured')
+                if business is not None and not pending:
+                    business.detach(stream)
             return dict(correctness=checks.status, failures=checks.failures, replay_marker=marker,
                         all_rounds=dict(graph_calls=1, timing_protocol='external_msprof'))
         rounds = {}
@@ -4036,7 +4052,9 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
         logical_addresses = (page_addresses[:, :, None] + np.arange(128, dtype=np.uint64) * np.uint64(width)).reshape(g['batch'], -1)
         if fused:
             if config.transport == 'urma':
-                (library,) = build_libraries(cache_dir=build / 'lifetch', cann=cann, headers=headers, soc=soc)
+                (library,) = build_libraries(
+                    cache_dir=build / 'lifetch', cann=cann, headers=headers, soc=soc,
+                    stage_trace=bool(getattr(config, 'business_trace_output', None)))
             else:
                 shape = UbmemGeometry(g['batch'], g['history'], g['resident'], g['heads'], width,
                                       aics, config.intermediate_fetches, soc)

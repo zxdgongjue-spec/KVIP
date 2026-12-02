@@ -1,6 +1,7 @@
 #include "terminal_runtime_abi.h"
 #include "large_batch_li.h"
 #include "window_types.h"
+#include "stage_trace.h"
 #if defined(__CCE_AICORE__)
 #include "shadow_exchange_parallel.h"
 using namespace pipeline_ab;
@@ -97,6 +98,12 @@ __aicore__ inline void RunTerminalRow(GM_ADDR binding, uint32_t b, uint32_t q){
  auto a=reinterpret_cast<__gm__ pipeline_ab::Args*>(arg);auto ctx=reinterpret_cast<__gm__ rotating::Context*>(a->context);auto s=rotating::LoadRuntimeShape(ctx);
  bool profile=(runtime->options&1U)!=0;
  uint32_t query=b*4+q;
+#if KVIP_STAGE_TRACE
+ const uint64_t stageTrace=KVIP_TRACE_WORKSPACE(arg);
+ const kvip_trace::ScanSample pipeSample{stageTrace, kvip_trace::Terminal, 0, query};
+#endif
+ KVIP_TRACE_BEGIN(kernelScope, stageTrace, Terminal, KernelBody, 0, query);
+ KVIP_TRACE_BEGIN(setupScope, stageTrace, Terminal, Setup, 0, query);
  auto flags=reinterpret_cast<__gm__ uint32_t*>(runtime->flags)+terminal_runtime::RowFlagOffset(b);
  auto ts=reinterpret_cast<__gm__ uint64_t*>(runtime->times)+terminal_runtime::QueryTraceOffset(b,q);
  const uint32_t owner=ctx->rowOwners?reinterpret_cast<__gm__ uint32_t*>(ctx->rowOwners)[b]:b;
@@ -117,12 +124,16 @@ __aicore__ inline void RunTerminalRow(GM_ADDR binding, uint32_t b, uint32_t q){
  auto ends=reinterpret_cast<__gm__ const uint32_t*>(ctx->queryEnds);
  uint32_t scanHistory=LargeBatch ? large_li::ScanHistory(s,ends,b) : rotating::ActiveScanHistory(s,ends,b);
  op.AllocEventID();if(profile)ts[1]=GetSystemCycle();
+ KVIP_TRACE_END(setupScope);
+ KVIP_TRACE_BEGIN(topkScope, stageTrace, Terminal, TerminalTopK, 0, query);
  uint32_t topkError=0;
  if constexpr (LargeBatch) {
   auto ready=reinterpret_cast<__gm__ uint32_t*>(runtime->reserved[2])+(b*8+q)*32;
   kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(ready),128);
   const uint32_t stagedCount=*reinterpret_cast<__gm__ volatile uint32_t*>(ready);
   if(runtime->reserved[4] && large_li::HasStagedMisses(stagedCount)){
+   KVIP_TRACE_BEGIN(publishedScope, stageTrace, Terminal, TerminalPublishedTopK, 0,
+                    kvip_trace::PipeDetail(b,q));
    op.LoadPublishedLargeIds(query);
    auto meta=op.IncrementalMeta(query);
    kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(meta),128);
@@ -141,7 +152,10 @@ __aicore__ inline void RunTerminalRow(GM_ADDR binding, uint32_t b, uint32_t q){
  }else{
   topkError=op.template TerminalQueryRuntime<false>(query,scanHistory);
  }
- uint32_t ownError=topkError;if(profile)ts[2]=GetSystemCycle();Signal(flags,q,generation);
+ KVIP_TRACE_END(topkScope);
+ uint32_t ownError=topkError;if(profile)ts[2]=GetSystemCycle();
+ KVIP_TRACE_BEGIN(resolvePrepareScope, stageTrace, Terminal, TerminalResolvePrepare, 0, query);
+ Signal(flags,q,generation);
  auto postWork=op.TerminalWork(),postIds=op.TerminalCompact(),postScratch=op.TerminalScratch();
  auto compact=reinterpret_cast<__gm__ uint32_t*>(ctx->locations)+query*2048;
  auto mapping=(reinterpret_cast<__gm__ uint32_t*>(ctx->mapping)+uint64_t(b)*s.history);
@@ -159,8 +173,11 @@ __aicore__ inline void RunTerminalRow(GM_ADDR binding, uint32_t b, uint32_t q){
  auto activeLru=reinterpret_cast<__gm__ uint32_t*>(ctx->lruSlots)+uint64_t(b)*rotating::kLruSlots;
  uint32_t slotCapacity=rotating::kLruSlots;bool capacityCounted=false;
  auto headers=reinterpret_cast<__gm__ uint32_t*>(rotating::TopKHeader(ctx))+b*128;
+ KVIP_TRACE_END(resolvePrepareScope);
+ KVIP_TRACE_BEGIN(resolveScope, stageTrace, Terminal, TerminalResolve, 0, query);
  for(uint32_t capacityPass=0;capacityPass<2;++capacityPass){
  if(capacityPass){
+ KVIP_TRACE_BEGIN(capacityScope, stageTrace, Terminal, TerminalCapacity, capacityPass, query);
  Simt::VF_CALL<PrepareTerminalCapacity>(Simt::Dim3{32,1,1},
   reinterpret_cast<__ubuf__ uint32_t*>(postIds.GetPhyAddr()),candidates,mapping,
   headers,flags,generation,q,priorSlots,
@@ -185,10 +202,14 @@ __aicore__ inline void RunTerminalRow(GM_ADDR binding, uint32_t b, uint32_t q){
  // Consume the original compact UB result directly; compact destinations use postWork.
  // MERGED_OUTPUT_BEFORE_WQE
  if(profile)ts[6]=GetSystemCycle();
+ KVIP_TRACE_BEGIN(resolveVfScope, stageTrace, Terminal, TerminalResolveVf, capacityPass,
+                  kvip_trace::PipeDetail(b,q));
  Simt::VF_CALL<PackUniqueLocal<LargeBatch>>(Simt::Dim3{512,1,1},reinterpret_cast<__ubuf__ uint32_t*>(postIds.GetPhyAddr()),width,counts[0],counts[1],counts[2],counts[3],q,mapping,reinterpret_cast<__ubuf__ uint32_t*>(postWork.GetPhyAddr()),reinterpret_cast<__ubuf__ uint32_t*>(postControl.GetPhyAddr()),(reinterpret_cast<__gm__ rotating::Row*>(ctx->rows)+uint64_t(b)*1),reinterpret_cast<__gm__ uint64_t*>(rotating::RequestAddressTable(ctx,b,owner,s.history)),reinterpret_cast<__ubuf__ uint32_t*>(postWork.GetPhyAddr()),reinterpret_cast<__ubuf__ uint32_t*>(postWork[2048].GetPhyAddr()),s.resident,reinterpret_cast<__ubuf__ uint32_t*>(postWork[4096].GetPhyAddr()),activeLru,slotCapacity,capacityCounted,capacityPass==0,headers,priorSlots,(reinterpret_cast<__gm__ uint32_t*>(ctx->changes)+uint64_t(b)*rotating::kChangeCapacity),(reinterpret_cast<__gm__ uint32_t*>(ctx->changeSlots)+uint64_t(b)*rotating::kChangeCapacity),(uint64_t(tailEnd)<<32)|tailBegin,tailCapacity,reinterpret_cast<__gm__ uint32_t*>(runtime->templates)+query*32,args,reinterpret_cast<__ubuf__ uint32_t*>(op.TerminalIds().GetPhyAddr()),reinterpret_cast<__ubuf__ uint32_t*>(postScratch.GetPhyAddr()),reinterpret_cast<__ubuf__ uint32_t*>(postControl[8].GetPhyAddr()),(reinterpret_cast<__gm__ uint64_t*>(a->logical)+uint64_t(owner)*s.history),flags,generation,s.history,reinterpret_cast<__gm__ uint32_t*>(ctx->selected)+query*2048,owner*uint32_t(ctx->outputStride),update,s.batch,query);
  SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
+ KVIP_TRACE_END(resolveVfScope);
  if(!postControl.GetValue(14))break;
  }
+ KVIP_TRACE_END(resolveScope);
  if(profile)ts[11]=GetSystemCycle();
  uint32_t own=postControl.GetValue(0);
  uint32_t total=postControl.GetValue(13);
@@ -196,6 +217,7 @@ __aicore__ inline void RunTerminalRow(GM_ADDR binding, uint32_t b, uint32_t q){
  uint32_t slotBase=postControl.GetValue(1);
  if(profile){ts[20]=own;ts[21]=own;ts[22]=slotBase;}
  if(profile)ts[12]=GetSystemCycle();
+ KVIP_TRACE_BEGIN(outputScope, stageTrace, Terminal, TerminalOutput, 0, query);
  auto ids=op.TerminalIds();
  GlobalTensor<uint32_t> output,slots;
  output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(runtime->logical)+query*2048);slots.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->locations)+query*2048);
@@ -206,11 +228,13 @@ __aicore__ inline void RunTerminalRow(GM_ADDR binding, uint32_t b, uint32_t q){
  if (!sharedSlotOutput) DataCopy(slots,postScratch,2048);
  PublishTerminalOutputs<LargeBatch>(update,s.batch,query,ids,postScratch,postControl[terminal_runtime::Routes<LargeBatch>::base],sharedSlotOutput ? 0 : ctx->locations+uint64_t(query)*2048*4);
  uint32_t packError=postControl.GetValue(8);ownError|=packError;
+ KVIP_TRACE_END(outputScope);
  if(profile)ts[7]=GetSystemCycle();
  auto queue=reinterpret_cast<__gm__ KvafBatchGetQueueState*>(args->queue_state);
  uint64_t originalHead=uint64_t(postWork.GetValue(6144+18))|(uint64_t(postWork.GetValue(6144+19))<<32);
  if(own){
   if(profile)ts[13]=GetSystemCycle();
+  KVIP_TRACE_BEGIN(wqeScope, stageTrace, Terminal, TerminalWqe, 0, query);
   rotating::WriteReservedWqes(s.tokenBytes,args->channel_entity,args->queue_state,args->output,postWork[4096],postScratch,postWork,postWork[2048],postWork[6144],own,256,false,nullptr,0,own,reinterpret_cast<__gm__ uint32_t*>(runtime->templates)+query*32,originalHead);
   if (batches.count > 1) {
    auto cfg = postWork[6144];
@@ -223,7 +247,10 @@ __aicore__ inline void RunTerminalRow(GM_ADDR binding, uint32_t b, uint32_t q){
  if(profile)ts[14]=GetSystemCycle();
  // Logical IDs are emitted with slots after all admissions are visible.
  if(profile)ts[15]=GetSystemCycle();
- rotating::CommitTerminalPost(args,originalHead,batches.ends[0],post);
+ {
+  KVIP_TRACE_BEGIN(doorbellScope, batches.ends[0] ? stageTrace : 0, Terminal, TerminalDoorbell, 0, query);
+  rotating::CommitTerminalPost(args,originalHead,batches.ends[0],post);
+ }
  if(profile)ts[4]=GetSystemCycle();
 
  op.FreeEventID();
@@ -245,6 +272,7 @@ __aicore__ inline void RunTerminalRow(GM_ADDR binding, uint32_t b, uint32_t q){
   SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
  }
  if(profile)ts[26]=GetSystemCycle();
+ KVIP_TRACE_BEGIN(indexScope, stageTrace, Terminal, TerminalIndex, 0, query);
  uint32_t indexError=0;
  Simt::VF_CALL<UpdateIndex>(Simt::Dim3{512,1,1},src,dst,n,s.resident,s.history,(reinterpret_cast<__gm__ uint64_t*>(a->keys)+uint64_t(owner)*s.history*16),(reinterpret_cast<__gm__ uint32_t*>(a->scales)+uint64_t(owner)*s.history),(reinterpret_cast<__gm__ uint64_t*>(a->addresses)+uint64_t(owner)*addressStride),(reinterpret_cast<__gm__ uint64_t*>(a->logical)+uint64_t(owner)*s.history),work,ctx,total,q,first,reinterpret_cast<__gm__ uint32_t*>(rotating::TopKHeader(ctx))+query*32,reinterpret_cast<__gm__ uint32_t*>(ctx->progress)+query*32,priorJournalCount,b,flags+(12+q)*32,false);
  SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
@@ -292,10 +320,15 @@ __aicore__ inline void RunTerminalRow(GM_ADDR binding, uint32_t b, uint32_t q){
   SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
  }
  ownError|=(indexError<<4);
+ KVIP_TRACE_END(indexScope);
  if(profile)ts[16]=GetSystemCycle();
- uint64_t cqError=rotating::CompleteTerminalPost(args,post,batches,originalHead);
+ uint64_t cqError=rotating::CompleteTerminalPost(args,post,batches,originalHead KVIP_PIPE_ARG);
  if(profile)ts[24]=GetSystemCycle();
- if(q==1)rotating::CompleteTerminalPrefetch(ctx,b);
+ if(q==1){
+  KVIP_TRACE_BEGIN(prefetchCqScope, stageTrace, Terminal, TerminalPrefetchCq, 0, query);
+  rotating::CompleteTerminalPrefetch(ctx,b);
+ }
+ KVIP_TRACE_BEGIN(finishScope, stageTrace, Terminal, TerminalFinish, 0, query);
  ownError|=uint32_t(cqError);
  if(profile)ts[17]=GetSystemCycle();
  if(profile)ts[9]=GetSystemCycle();

@@ -14,6 +14,7 @@ namespace kvaf_device { using ubmem_device::CleanCacheLines; constexpr uint32_t 
 #include "simt_api/device_warp_functions.h"
 #include "context.h"
 #include "indexer/ranked_candidates.h"
+#include "stage_trace.h"
 #include "../../common/lifetch/prefetch_budget.h"
 
 // Imported from direct_slots.h
@@ -264,7 +265,7 @@ __simd_vf__ inline void FinalBuild(uint32_t rt_tokenBytes,__ubuf__ uint32_t* rem
 }
 
 __aicore__ inline bool SubmitWqesAt(uint32_t rt_tokenBytes,uint64_t entityAddress,uint64_t queueAddress,uint64_t output,LocalTensor<uint32_t> slots,LocalTensor<uint32_t> words,
-    LocalTensor<uint32_t> remoteLow,LocalTensor<uint32_t> remoteHigh,LocalTensor<uint32_t> cfg,uint32_t count,uint32_t bankSize,bool final,__gm__ Row* row) {
+    LocalTensor<uint32_t> remoteLow,LocalTensor<uint32_t> remoteHigh,LocalTensor<uint32_t> cfg,uint32_t count,uint32_t bankSize,bool final,__gm__ Row* row KVIP_PIPE_PARAM_DEFAULT) {
     auto queue=reinterpret_cast<__gm__ KvafBatchGetQueueState*>(queueAddress);
     // Intermediate service exclusively owns this queue; CQ draining starts
     // after LI completes. Keep its state on the DMA path, like the batch row.
@@ -307,12 +308,15 @@ __aicore__ inline bool SubmitWqesAt(uint32_t rt_tokenBytes,uint64_t entityAddres
     // 1024 WQEs, halving the dispatch/DMA fences for the usual final batch.
     for(uint32_t begin=0;begin<count;begin+=bankSize) {
         uint32_t n=count-begin<bankSize?count-begin:bankSize;
+        KVIP_PIPE_SAMPLE(buildTrace, pipeSample, PrefetchBuildVf);
         FinalBuild(rt_tokenBytes,reinterpret_cast<__ubuf__ uint32_t*>(remoteLow.GetPhyAddr()),
             reinterpret_cast<__ubuf__ uint32_t*>(remoteHigh.GetPhyAddr()),
             reinterpret_cast<__ubuf__ uint32_t*>(slots.GetPhyAddr()),
             reinterpret_cast<__ubuf__ uint32_t*>(words.GetPhyAddr()),
             reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()),begin,n,count);
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        KVIP_TRACE_END(buildTrace);
+        KVIP_PIPE_SAMPLE(sqTrace, pipeSample, PrefetchSqMte3);
         uint32_t start=uint32_t(head+begin)&(sqDepth-1),first=n<sqDepth-start?n:sqDepth-start;
         DataCopy(sq[start*16],words,first*16);
         if(first!=n)DataCopy(sq,words[first*16],(n-first)*16);
@@ -327,6 +331,7 @@ __aicore__ inline bool SubmitWqesAt(uint32_t rt_tokenBytes,uint64_t entityAddres
         SetFlag<HardEvent::S_MTE3>(EVENT_ID0);WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
         DataCopy(queueGm,queueLocal,16);
         SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        KVIP_PIPE_SAMPLE(doorbellTrace, pipeSample, PrefetchDoorbell);
 #if V9_SIMULATION
         *reinterpret_cast<__gm__ uint64_t*>(doorbell)=head+count;
         kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(doorbell),64);
@@ -590,7 +595,8 @@ inline void UnionColdTopk(__ubuf__ uint32_t* input,__ubuf__ uint32_t* bits,
 template<bool captureIo, bool predecessorChecked=false>
 __aicore__ inline void FastService(uint32_t rt_batch,uint32_t rt_history,uint32_t rt_resident,uint32_t rt_rounds,uint32_t rt_serviceLanes,uint32_t rt_tokenBytes,uint32_t rt_postThreads,uint32_t rt_postBank,uint32_t rt_batchedRows,uint32_t rt_scanTokens,GM_ADDR pointer,uint32_t epoch,uint32_t core,uint32_t lane,
     LocalTensor<uint32_t> scratch,LocalTensor<uint16_t> flags,LocalTensor<uint32_t> ids,
-    uint32_t sequenceHalfWindow) {
+    uint32_t sequenceHalfWindow KVIP_PIPE_PARAM_DEFAULT) {
+    KVIP_PIPE_SAMPLE(serviceTrace, pipeSample, ServiceBody);
     // Only IDs in the service lane's scoring range can be nominated. Size the
     // local set by that range; mappings and global covered rows use the full stride.
     const uint32_t tokenLimit = sequenceHalfWindow
@@ -650,6 +656,7 @@ auto postInput=cfg[256+(b/rt_serviceLanes)*80];
         GlobalTensor<uint32_t> metadata,compact;
         metadata.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(rotating::TopKHeader(ctx))+b*128);
         compact.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->locations)+b*8192);
+        KVIP_PIPE_SAMPLE(selectTrace, pipeSample, ServiceSelect);
         DataCopy(cfg[128],metadata,128);
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
         uint32_t counts[4],maxCount=0;
@@ -666,10 +673,13 @@ auto postInput=cfg[256+(b/rt_serviceLanes)*80];
             SetFlag<HardEvent::V_MTE2>(EVENT_ID5);WaitFlag<HardEvent::V_MTE2>(EVENT_ID5);
             DataCopyExtParams copy;copy.blockCount=4;copy.blockLen=width*4;copy.srcStride=(2048-width)*4;copy.dstStride=0;
             DataCopyPadExtParams<uint32_t> pad{false,0,0,0};
+            KVIP_PIPE_SAMPLE(inputTrace, pipeSample, ServiceInputMte2);
             DataCopyPad(input,compact[start],copy,pad);
             SetFlag<HardEvent::MTE2_V>(EVENT_ID5);WaitFlag<HardEvent::MTE2_V>(EVENT_ID5);
             SetFlag<HardEvent::S_V>(EVENT_ID0);WaitFlag<HardEvent::S_V>(EVENT_ID0);
+            KVIP_TRACE_END(inputTrace);
             uint32_t n[4];for(uint32_t q=0;q<4;++q)n[q]=counts[q]>start?((counts[q]-start)<width?counts[q]-start:width):0;
+            KVIP_PIPE_SAMPLE(unionTrace, pipeSample, ServiceUnionVf);
             Simt::VF_CALL<UnionColdTopk>(Simt::Dim3{256,1,1},
                 reinterpret_cast<__ubuf__ uint32_t*>(input.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ uint32_t*>(scratch.GetPhyAddr()),
@@ -678,6 +688,7 @@ auto postInput=cfg[256+(b/rt_serviceLanes)*80];
                 reinterpret_cast<__gm__ uint32_t*>(ctx->mapping)+uint64_t(b)*rt_history,ctx,b,rt_resident);
         }
         SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        KVIP_TRACE_END(selectTrace);
         candidateCount=cfg.GetValue(40);if(candidateCount>kCandidateCapacity)candidateCount=kCandidateCapacity;
 
 
@@ -726,13 +737,17 @@ if (rt_batchedRows) {
                 slots+=count;requests+=count;
 } else {
                 {
+                    KVIP_PIPE_SAMPLE(prepareTrace, pipeSample, PrefetchPrepare);
                     Simt::VF_CALL<PrepareCandidateWqes>(Simt::Dim3{256,1,1},rt_resident,
                         reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()),reinterpret_cast<__ubuf__ uint32_t*>(work.GetPhyAddr()),
                         reinterpret_cast<__ubuf__ uint32_t*>(work[512].GetPhyAddr()),reinterpret_cast<__ubuf__ uint32_t*>(work[1024].GetPhyAddr()),
                         map,reinterpret_cast<__gm__ uint64_t*>(addresses),count,rt_resident+slots,ctx,b,reinterpret_cast<__gm__ uint32_t*>(kvip_prefetch_rank::CoveredAddress(ctx->incremental,rt_batch,rt_history,b)));
                     SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
                     if(captureIo && !firstDoorbell)firstDoorbell=GetSystemCycle();
-                    SubmitWqesAt(rt_tokenBytes,entityAddress,queueAddress,output,work[1024],scratch,work,work[512],cfg,count,256,false,nullptr);
+                    KVIP_TRACE_END(prepareTrace);
+                    KVIP_PIPE_SAMPLE(submitTrace, pipeSample, PrefetchSubmit);
+                    SubmitWqesAt(rt_tokenBytes,entityAddress,queueAddress,output,work[1024],scratch,work,work[512],cfg,count,256,false,nullptr KVIP_PIPE_ARG);
+                    KVIP_TRACE_END(submitTrace);
                     ++pending;
                     if(captureIo)lastDoorbell=GetSystemCycle();
                     slots+=count;requests+=count;
@@ -762,12 +777,14 @@ if (rt_batchedRows) {
     }
 if (rt_batchedRows) {
     if(postedCount) {
+        KVIP_PIPE_SAMPLE(submitTrace, pipeSample, PrefetchSubmit);
         V9_FETCH_PROFILE(begin=GetSystemCycle();)
         uint32_t maxCount=0;
         for(uint32_t b=lane;b<rt_batch;b+=rt_serviceLanes) {
             uint32_t n=cfg.GetValue(256+(b/rt_serviceLanes)*80+64);if(n>maxCount)maxCount=n;
         }
         for(uint32_t start=0;start<maxCount;start+=rt_postBank) {
+            KVIP_PIPE_SAMPLE(prepareTrace, pipeSample, PrefetchPrepare);
             Simt::VF_CALL<BatchBuild<V9_BATCH_POST==1>>(Simt::Dim3{512,1,1},rt_batch,rt_history,rt_resident,rt_serviceLanes,rt_tokenBytes,rt_postThreads,rt_postBank,sparseWindow,ctx,epoch,lane,start,
                 reinterpret_cast<__ubuf__ uint64_t*>(work[512].GetPhyAddr()),
                 reinterpret_cast<__ubuf__ uint32_t*>(work.GetPhyAddr()),
@@ -775,6 +792,7 @@ if (rt_batchedRows) {
                 reinterpret_cast<__ubuf__ uint32_t*>(scratch.GetPhyAddr()));
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
             SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
+            KVIP_TRACE_END(prepareTrace);
             for(uint32_t b=lane;b<rt_batch;b+=rt_serviceLanes) {
                 uint32_t g=b/rt_serviceLanes;auto input=cfg[256+g*80];auto in64=input.ReinterpretCast<uint64_t>();
                 uint32_t count=input.GetValue(64);if(count<=start)continue;
@@ -782,13 +800,16 @@ if (rt_batchedRows) {
                 uint32_t depth=input.GetValue(19),offset=uint32_t(in64.GetValue(25)+start)&(depth-1);
                 uint32_t first=n<depth-offset?n:depth-offset;
 #if V9_BATCH_POST == 2
+                KVIP_PIPE_SAMPLE(buildTrace, pipeSample, PrefetchBuildVf);
                 FinalBuild(rt_tokenBytes,reinterpret_cast<__ubuf__ uint32_t*>(work[512+g*rt_postBank].GetPhyAddr()),
                     reinterpret_cast<__ubuf__ uint32_t*>(work[1024+g*rt_postBank].GetPhyAddr()),
                     reinterpret_cast<__ubuf__ uint32_t*>(work[1536+g*rt_postBank].GetPhyAddr()),
                     reinterpret_cast<__ubuf__ uint32_t*>(scratch[g*rt_postBank*16].GetPhyAddr()),
                     reinterpret_cast<__ubuf__ uint32_t*>(work[g*32].GetPhyAddr()),0,n,count-start);
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                KVIP_TRACE_END(buildTrace);
 #endif
+                KVIP_PIPE_SAMPLE(sqTrace, pipeSample, PrefetchSqMte3);
                 GlobalTensor<uint32_t> sq;sq.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(in64.GetValue(7)));
                 DataCopy(sq[offset*16],scratch[g*rt_postBank*16],first*16);
                 if(first<n)DataCopy(sq,scratch[(g*rt_postBank+first)*16],(n-first)*16);
@@ -811,6 +832,7 @@ if (rt_batchedRows) {
             auto input=cfg[256+(b/rt_serviceLanes)*80];if(!input.GetValue(64))continue;
             auto in64=input.ReinterpretCast<uint64_t>();uint64_t db=in64.GetValue(8),head=in64.GetValue(25);
             if(captureIo && !firstDoorbell)firstDoorbell=GetSystemCycle();
+            KVIP_PIPE_SAMPLE(doorbellTrace, pipeSample, PrefetchDoorbell);
 #if V9_SIMULATION
             *reinterpret_cast<__gm__ uint64_t*>(db)=head;
             kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(db),64);
@@ -833,12 +855,12 @@ if (rt_batchedRows) {
 namespace rotating {
 __aicore__ inline void Service(uint32_t rt_batch,uint32_t rt_history,uint32_t rt_resident,uint32_t rt_splitQ,uint32_t rt_rounds,uint32_t rt_serviceAics,uint32_t rt_serviceLanes,uint32_t rt_tokenBytes,uint32_t rt_postThreads,uint32_t rt_postBank,uint32_t rt_batchedRows,uint32_t rt_scanTokens,GM_ADDR pointer, uint32_t epoch, uint32_t core,
     uint32_t lane, LocalTensor<uint32_t> scratch, LocalTensor<uint16_t> flags,
-    LocalTensor<uint32_t> indices, uint32_t sequenceHalfWindow = 0,bool captureIo = false) {
+    LocalTensor<uint32_t> indices, uint32_t sequenceHalfWindow = 0,bool captureIo = false KVIP_PIPE_PARAM_DEFAULT) {
     // RotateFetch calls AdvanceWindow first, which joins the same lane's
     // predecessor before touching incremental state. A second CQ-independent
     // poll here adds no ordering and delays the resumed score producer.
-    if(captureIo) FastService<true,true>(rt_batch,rt_history,rt_resident,rt_rounds,rt_serviceLanes,rt_tokenBytes,rt_postThreads,rt_postBank,rt_batchedRows,rt_scanTokens,pointer, epoch, core, ServiceLane(rt_batch,rt_splitQ,rt_serviceAics,core,lane), scratch, flags, indices, sequenceHalfWindow);
-    else FastService<false,true>(rt_batch,rt_history,rt_resident,rt_rounds,rt_serviceLanes,rt_tokenBytes,rt_postThreads,rt_postBank,rt_batchedRows,rt_scanTokens,pointer, epoch, core, ServiceLane(rt_batch,rt_splitQ,rt_serviceAics,core,lane), scratch, flags, indices, sequenceHalfWindow);
+    if(captureIo) FastService<true,true>(rt_batch,rt_history,rt_resident,rt_rounds,rt_serviceLanes,rt_tokenBytes,rt_postThreads,rt_postBank,rt_batchedRows,rt_scanTokens,pointer, epoch, core, ServiceLane(rt_batch,rt_splitQ,rt_serviceAics,core,lane), scratch, flags, indices, sequenceHalfWindow KVIP_PIPE_ARG);
+    else FastService<false,true>(rt_batch,rt_history,rt_resident,rt_rounds,rt_serviceLanes,rt_tokenBytes,rt_postThreads,rt_postBank,rt_batchedRows,rt_scanTokens,pointer, epoch, core, ServiceLane(rt_batch,rt_splitQ,rt_serviceAics,core,lane), scratch, flags, indices, sequenceHalfWindow KVIP_PIPE_ARG);
 }
 }
 

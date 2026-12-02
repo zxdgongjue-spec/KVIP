@@ -126,6 +126,8 @@ def start_case(args, out, batch, card, device):
     command = ["bash", str(args.runner), "--batch", str(batch)]
     if args.fused_only:
         command.append("--fused-only")
+    if args.business_trace:
+        command.append("--business-trace")
     if args.local_kvaf:
         command.append("--local-kvaf")
     env = dict(os.environ, KVIP_A5_DEVICE=str(device), KVIP_A5_RESULTS=str(folder),
@@ -214,6 +216,7 @@ def main():
     parser.add_argument("--timeout", type=timeout_seconds, required=True)
     parser.add_argument("--batch", nargs="+", type=int, required=True)
     parser.add_argument("--fused-only", action="store_true")
+    parser.add_argument("--business-trace", action="store_true")
     parser.add_argument("--local-kvaf", action="store_true")
     args = parser.parse_args()
     if args.jobs < 1 or len(set(args.batch)) != len(args.batch):

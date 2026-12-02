@@ -130,8 +130,8 @@ def test_cube_vector_flags_drain_between_rows(tmp_path):
     compiler = shutil.which("c++")
     if not compiler:
         pytest.skip("C++ compiler required for mixed-core protocol")
-    native = (Path(__file__).resolve().parents[3] / "csrc/operators/lightning_indexer_with_fetch"
-              / "op_kernel/indexer_large.cpp").read_text()
+    kernels = Path(__file__).resolve().parents[3] / "csrc/operators/lightning_indexer_with_fetch/op_kernel"
+    native = (kernels / "indexer_large.cpp").read_text()
     finish = native.index("} // namespace QLIKernel")
     begin = native.index("__aicore__ inline void PrimeLargeBanks(")
     range_impl = native[begin:finish]
@@ -143,6 +143,7 @@ def test_cube_vector_flags_drain_between_rows(tmp_path):
 #include <cstdint>
 #include <thread>
 #include <vector>
+#include "stage_trace.h"
 #define __aicore__
 #define ASCEND_IS_AIV (lane>=0)
 thread_local int lane;
@@ -212,5 +213,6 @@ int main() {
 """
     )
     exe = tmp_path / "mixed_flags"
-    subprocess.run([compiler, "-pthread", "-O2", "-std=c++17", str(source), "-o", str(exe)], check=True)
+    subprocess.run([compiler, "-pthread", "-O2", "-std=c++17", "-I", str(kernels),
+                    str(source), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], timeout=15, check=True)

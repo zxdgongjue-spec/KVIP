@@ -12,19 +12,28 @@ __aicore__ inline void AdvanceLargeWindowQueries(uint32_t row, uint32_t epoch, u
     if (trace && !first) {
         events[epoch * runtimeShape_.serviceLanes + row].waitBegin = GetSystemCycle();
     }
-    do {
-        kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(previous), 128);
-    } while (!reinterpret_cast<__gm__ volatile rotating::Event*>(previous)->complete);
+#if KVIP_STAGE_TRACE
+    const uint64_t stageTrace = KVIP_TRACE_WORKSPACE(streamingWorkspace_);
+#endif
+    {
+        KVIP_TRACE_BEGIN(predecessorScope, stageTrace, Cold, ServicePredecessor, epoch, row);
+        do {
+            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(previous), 128);
+        } while (!reinterpret_cast<__gm__ volatile rotating::Event*>(previous)->complete);
+    }
 
+    KVIP_TRACE_BEGIN(windowScope, stageTrace, Cold, LiWindow, epoch, row);
     const uint64_t begin = trace ? GetSystemCycle() : 0;
     GlobalTensor<uint64_t> header;
     header.SetGlobalBuffer(IncrementalMeta(row * 4 + first));
     GlobalTensor<uint32_t> rows;
     rows.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->rows) + row * sizeof(rotating::Row) / 4);
+    KVIP_TRACE_BEGIN(inputScope, stageTrace, Cold, WindowInputMte2, epoch, kvip_trace::PipeDetail(row, first));
     DataCopy(incrementalOld_, rows, 16);
     DataCopy(incrementalMetadata_, header, Queries * 16);
     SetFlag<HardEvent::MTE2_S>(EVENT_ID5);
     WaitFlag<HardEvent::MTE2_S>(EVENT_ID5);
+    KVIP_TRACE_END(inputScope);
     windowCoveredEmpty_ = incrementalOld_.GetValue(offsetof(rotating::Row, requests) / sizeof(uint32_t)) == 0;
     incrementalMetadataActive_ = true;
     exportWindowCold_ = true;
@@ -43,14 +52,18 @@ __aicore__ inline void AdvanceLargeWindowQueries(uint32_t row, uint32_t epoch, u
         incrementalNextQuery_ = row * 4 + first + i + 1;
         incrementalNextEnd0_ = end;
         incrementalNextEnd1_ = 0;
+        KVIP_TRACE_BEGIN(queryScope, stageTrace, Cold, WindowQueryTopK, epoch, row * 4 + first + i);
         AdvanceIncremental(row * 4 + first + i, end, 0, 0);
     }
+    KVIP_TRACE_BEGIN(publishScope, stageTrace, Cold, WindowOutputMte3, epoch,
+                     kvip_trace::PipeDetail(row, first));
     DrainWindowCopies();
     SetFlag<HardEvent::S_MTE3>(EVENT_ID5);
     WaitFlag<HardEvent::S_MTE3>(EVENT_ID5);
     DataCopy(header, incrementalMetadata_, Queries * 16);
     SetFlag<HardEvent::MTE3_S>(EVENT_ID5);
     WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
+    KVIP_TRACE_END(publishScope);
     incrementalMetadataActive_ = false;
     exportWindowCold_ = false;
     if (trace && !first) {

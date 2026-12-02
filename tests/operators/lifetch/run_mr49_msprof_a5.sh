@@ -8,12 +8,13 @@ support="$repo/tests/operators/lifetch/support"
 batches=()
 selected_batches=
 fused_only=false
+business_trace=false
 dry_run=false
 local_kvaf=false
 auto_devices=false
 jobs=
 usage() {
-  echo "Usage: $0 [--batch 16|20|32 ...] [--auto] [--jobs N] [--fused-only] [--local-kvaf] [--dry-run]" >&2
+  echo "Usage: $0 [--batch 16|20|32 ...] [--auto] [--jobs N] [--fused-only] [--business-trace] [--local-kvaf] [--dry-run]" >&2
 }
 while (( $# )); do
   case "$1" in
@@ -27,6 +28,7 @@ while (( $# )); do
       esac
       ;;
     --fused-only) fused_only=true ;;
+    --business-trace) business_trace=true; fused_only=true ;;
     --local-kvaf) local_kvaf=true ;;
     --auto) auto_devices=true ;;
     --jobs)
@@ -39,12 +41,17 @@ while (( $# )); do
   shift
 done
 if (( ${#batches[@]} == 0 )); then batches=(16 32); fi
+if "$business_trace" && [[ " ${batches[*]} " == *" 20 "* ]]; then
+  echo 'Business source trace supports BS16 and BS32.' >&2
+  exit 2
+fi
 
 if "$dry_run"; then
   for batch in "${batches[@]}"; do
     printf 'BS%s Q4 H131072 R16384 miss=10 seed=43 windows=4 prefetch=1024 rank=1024\n' "$batch"
     if ! "$fused_only"; then printf '  LIFETCH_BS%s_SERIAL_REPLAY\n' "$batch"; fi
     printf '  LIFETCH_BS%s_FUSED_REPLAY\n' "$batch"
+    if "$business_trace"; then printf '  bs%s/lifetch_business_trace.json\n' "$batch"; fi
     if [[ $batch == 16 ]]; then
       printf '  v9_li_kernel -> v9_li_kernel_1 -> v9_li_kernel_2 -> v9_parallel_terminal\n'
     else
@@ -61,6 +68,7 @@ if "$auto_devices" || [[ -z ${KVIP_A5_DEVICE:-} ]]; then
   options=(--runner "$repo/tests/operators/lifetch/run_mr49_msprof_a5.sh"
            --results "$results" --jobs "${jobs:-${#batches[@]}}" --timeout "$deadline")
   if "$fused_only"; then options+=(--fused-only); fi
+  if "$business_trace"; then options+=(--business-trace); fi
   if "$local_kvaf" || [[ -z ${KVAF_SERVER:-} ]]; then options+=(--local-kvaf); fi
   exec "$python" -B "$support/mr49_msprof_devices.py" "${options[@]}" --batch "${batches[@]}"
 fi
@@ -160,14 +168,14 @@ PYTHON
       exit 1
     fi
   fi
-  "$python" -B - "$case_dir" "$batch" "$device" "$kvaf" "$server" "$fused_only" <<'PY'
+  "$python" -B - "$case_dir" "$batch" "$device" "$kvaf" "$server" "$fused_only" "$business_trace" <<'PY'
 import json
 from pathlib import Path
 import sys
 
 from workloads import configuration
 
-directory, batch, device, kvaf, server, fused_only = sys.argv[1:]
+directory, batch, device, kvaf, server, fused_only, business_trace = sys.argv[1:]
 config = configuration([
     'bench', '--input', 'synthetic', '--transport', 'urma', '--device', device,
     '--kvaf-root', kvaf, '--kvaf-server', server, '--output', directory,
@@ -177,6 +185,8 @@ config = configuration([
     '--warmup', '0', '--iterations', '1',
 ])
 job = vars(config) | dict(external_msprof=True, external_msprof_fused_only=fused_only == 'true')
+if business_trace == 'true':
+    job['business_trace_output'] = str(Path(directory) / 'lifetch_business_trace.json')
 (Path(directory) / 'config.json').write_text(json.dumps(job, default=str, indent=2) + '\n')
 PY
   printf 'PROFILE BS%s fused_only=%s | KVAF %s\n' "$batch" "$fused_only" "$server"
@@ -238,5 +248,9 @@ if missing:
 for path in timelines:
     print(path)
 PY
+  if "$business_trace"; then
+    test -s "$case_dir/lifetch_business_trace.json"
+    printf 'BUSINESS_TRACE=%s\n' "$case_dir/lifetch_business_trace.json"
+  fi
 ); done
 printf 'TRACE_COMPLETE=%s\n' "$out"

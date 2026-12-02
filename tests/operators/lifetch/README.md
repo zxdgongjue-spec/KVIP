@@ -134,6 +134,11 @@ bash tests/operators/lifetch/run_mr49_msprof_a5.sh --auto --jobs 2 --fused-only 
 并行采集用于分析各自的执行链路，跨卡耗时可受共享 CPU 和网络带宽影响。
 BS16 的融合阶段依次为 Hot、Resident Threshold、Cold＋Service 和 Terminal。
 BS32 合并 Threshold、Cold Score 和窗口 Service，轨迹包含 Hot、LI23 和宽批 Terminal。
+
+用 `--business-trace` 采 BS16／32 的逐核源码区间。该选项只跑融合链，并为当前源码单独构建并缓存
+`KVIP_STAGE_TRACE=ON` 的 bridge。准备阶段和 eager 校验使用空记录指针，只有标记回放写入 per-core 记录。
+完成后打开各档根目录下的 `lifetch_business_trace.json`。原始 msprof 仍在 `timelines.txt` 中。
+业务图按校准的设备计数器渲染，MTE／VF 为源码区间，可能包含既有等待。
 如容器中没有 KVAF 服务，追加 `--local-kvaf`。脚本使用所选 KVAF 构建的
 `build-cpu/runtime/kvaf_cpu_service`，每档在本容器的临时端口启动服务，结束时退出，日志保存在该档的 `kvaf_cpu.log`。
 需要复用已验证的 CPU／URMA 位置时，可设置 `KVIP_KVAF_CPU_LIST` 和 `KVIP_KVAF_UB_DEVICE`。
