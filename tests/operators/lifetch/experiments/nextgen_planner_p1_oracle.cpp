@@ -9,6 +9,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -1270,7 +1271,7 @@ void run_target_grid_holdout_matrix() {
                   << " grid_target=" << grid_effective.target
                   << " half_grid_target=" << half_grid_effective.target
                   << " parity_targets=" << case_parity
-                  << '\\n';
+                  << '\n';
     }
 
     require(summary_parity_total > 0,
@@ -1284,7 +1285,7 @@ void run_target_grid_holdout_matrix() {
               << std::setprecision(6) << max_abs_grid_cost_delta
               << " half_grid_max_abs_cost_delta="
               << max_abs_half_grid_cost_delta
-              << '\\n';
+              << '\n';
 }
 
 void run_general_ranking_counterexample() {
