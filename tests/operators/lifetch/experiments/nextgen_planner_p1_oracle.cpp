@@ -401,12 +401,13 @@ EffectiveResult choose_effective_band_summary(const Geometry& g) {
 
     std::vector<CostOnlySummary> best_by_load(
         static_cast<size_t>(g.upper) + 1U);
+    const auto order = effective_order(g);
     uint32_t best_max_tiles = std::numeric_limits<uint32_t>::max();
     int feasible_count = 0;
 
     for (int target : targets) {
         MFeatures f;
-        if (!effective_capacity_summary(g, effective_order(g), target, f)) {
+        if (!effective_capacity_summary(g, order, target, f)) {
             continue;
         }
         require(f.max_tiles < best_by_load.size(),
@@ -461,7 +462,6 @@ EffectiveResult choose_effective_band_summary(const Geometry& g) {
             "Feature-only Reduced Band selected no admissible candidate");
 
     const auto& winner = best_by_load[selected];
-    const auto order = effective_order(g);
     Plan selected_plan;
     require(effective_capacity(g, order, winner.target, selected_plan),
             "Feature-only winning Target could not be rebuilt");
