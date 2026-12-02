@@ -153,7 +153,9 @@ JOBS="$JOBS" OUT="$BUILD_OUT" \
 LIB="$BUILD_OUT/build/libv9_bridge.so"
 test -s "$LIB"
 nm -D --defined-only "$LIB" > "$OUT/exported-symbols.txt"
-grep -Eq '[[:space:]]kvip_nextgen_prefetch_candidates_only
+grep -Eq '[[:space:]]kvip_nextgen_prefetch_candidates_only$' "$OUT/exported-symbols.txt"
+grep -Eq '[[:space:]]kvip_nextgen_prepare_shape$' "$OUT/exported-symbols.txt"
+grep -Eq '[[:space:]]kvip_nextgen_finalize_and_build_prefetch_candidates$' "$OUT/exported-symbols.txt"
 
 if [[ "$PREFETCH_P0_BUILD_ONLY" == 1 ]]; then
     echo "===== 2. BUILD-ONLY EVIDENCE ====="
