@@ -11,11 +11,11 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)
 source_dir=${LIFETCH_NATIVE_SRC:-$cann/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/quant_lightning_indexer}
 find_source() {
-    local directory=$1 pattern=$2 description=$3
+    local directory=$1 pattern=$2 description=$3 alternate=${4:-$2}
     local -a matches=()
     if [[ -d "$directory" ]]; then
         while IFS= read -r path; do matches+=("$path"); done < <(
-            find -L "$directory" -type f -path "$pattern" -print | sort
+            find -L "$directory" -type f \( -path "$pattern" -o -path "$alternate" \) -print | sort
         )
     fi
     if [[ ${#matches[@]} != 1 ]]; then
@@ -29,8 +29,9 @@ find_source() {
     fi
     printf '%s\n' "${matches[0]}"
 }
-native_header=$(find_source "$source_dir" '*/arch35/quant_lightning_indexer_kernel.h' 'arch35 native LI kernel header')
+native_header=$(find_source "$source_dir" '*/arch35/quant_lightning_indexer_kernel.h' 'arch35 native LI kernel header' '*/arch35/quant_lightning_indexer_kernel_arch35.h')
 native_root=$(dirname "$(dirname "$native_header")")
+vector_header=$(find_source "$(dirname "$native_header")" '*/quant_lightning_indexer_service_vector.h' 'arch35 native LI vector header' '*/quant_lightning_indexer_service_vector_arch35.h')
 common_source=${LIFETCH_NATIVE_COMMON_SRC:-$(dirname "$source_dir")/lightning_indexer}
 common_header=$(find_source "$common_source" '*/lightning_indexer_common.h' 'native LI common header')
 common_dir=$(dirname "$common_header")
@@ -41,14 +42,19 @@ cp "$assets"/{main.cpp,native_li_profile.cpp,CMakeLists.txt} "$work/"
 cp -R "$native_root"/. "$work/native/"
 cp -R "$common_dir"/. "$work/lightning_indexer/"
 
-python3 - "$work/native/arch35" <<'PY'
+python3 - "$work/native/arch35/$(basename "$native_header")" "$work/native/arch35/$(basename "$vector_header")" "$work/native_li_profile.cpp" <<'PY'
 from pathlib import Path
+import re
 import sys
-root = Path(sys.argv[1])
-p = root / 'quant_lightning_indexer_kernel.h'
+p, vector, wrapper = map(Path, sys.argv[1:])
 s = p.read_text()
 needle = '    __aicore__ inline void Process();'
-assert s.count(needle) == 1
+kernel = re.search(r'\b(\w+)<QLIT>::ProcessBaseBlock\s*\(', s)
+if not kernel or s.count(needle) != 1:
+    raise SystemExit(f'Unsupported kernel declarations in {p}')
+wrapper.write_text(wrapper.read_text()
+    .replace('arch35/quant_lightning_indexer_kernel.h', f'arch35/{p.name}')
+    .replace('QLIKernel::QuantLightningIndexerKernel<NativeType>', f'QLIKernel::{kernel[1]}<NativeType>'))
 s = s.replace(needle, needle + '''
     GM_ADDR profileOutput = nullptr;
     uint64_t scoreBegin = 0;
@@ -80,11 +86,14 @@ s = s[:a] + '''        if (profileOutput && runInfo.isFirstS2InnerLoop) scoreBeg
             }
         }''' + s[b:]
 p.write_text(s)
-p = root / 'quant_lightning_indexer_service_vector.h'
+p = vector
 s = p.read_text()
 s = s.replace('void ProcessTopK(const QLICommon::RunInfo &info);',
               'void ProcessTopK(const QLICommon::RunInfo &info, uint64_t *profileReady = nullptr);')
-a = s.index('::ProcessTopK(const QLICommon::RunInfo &info)')
+signature = '::ProcessTopK(const QLICommon::RunInfo &info)'
+if signature not in s:
+    raise SystemExit(f'Unsupported ProcessTopK signature in {p}')
+a = s.index(signature)
 s = s[:a] + s[a:].replace('::ProcessTopK(const QLICommon::RunInfo &info)',
                            '::ProcessTopK(const QLICommon::RunInfo &info, uint64_t *profileReady)', 1)
 a = s.index('    WaitFlag<HardEvent::MTE3_MTE2>(MTE3_MTE2_EVENT);', a)
