@@ -257,6 +257,7 @@ if [[ "$RUNTIME_RC" == 0 ]]; then
             capacity_2048 \
             invalid_after_budget \
             stale_global_epoch \
+            stale_score_epoch \
             stale_local_epoch \
             empty_global_stale_topk \
             global_empty_visible_mismatch \

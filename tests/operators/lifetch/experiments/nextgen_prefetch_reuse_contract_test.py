@@ -211,4 +211,17 @@ require("finalize_all_empty_rows" in runtime_source,
 require("PREFETCH_FINALIZE_EMPTY_ROW_DEVICE_CASE_PASS" in runtime_source,
         "A5 runtime has no Empty-row Locations/Bitmap canary assertion")
 
+a5_runner_path = root / "tests/operators/lifetch/experiments/run_nextgen_prefetch_p0_a5_runtime.sh"
+a5_runner_source = a5_runner_path.read_text(encoding="utf-8")
+for scenario in (
+    "stale_score_epoch", "stale_local_epoch", "empty_global_stale_topk",
+    "global_empty_visible_mismatch", "global_complete_zero_visible_mismatch",
+    "token_beyond_visible", "short_visible_valid", "finalize_all_empty_rows",
+):
+    require(scenario in a5_runner_source,
+            f"A5 runtime runner omits required scenario: {scenario}")
+require("PREFETCH_FINALIZE_UPSTREAM_GATE_DEVICE_CASE_PASS" in a5_runner_source
+        and "PREFETCH_FINALIZE_EMPTY_ROW_DEVICE_CASE_PASS" in a5_runner_source,
+        "A5 runtime runner omits Finalize gate/Empty-row evidence markers")
+
 print("NEXTGEN_PREFETCH_REUSE_P1_SOURCE_CONTRACT_PASS")
