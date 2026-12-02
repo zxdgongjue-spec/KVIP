@@ -288,29 +288,66 @@ Important exact output from the run:
 - Target Sweep counterexample: lower=1935, upper=4095; coarse Target=1974; full/reduced Target=1952; 102 feasible Reduced Band candidates vs 2159 feasible Full Sweep candidates.
 - General ranking: 4 feasible candidates; current estimate-selected target=608/cap=8; MTP-cost best target=669/cap=2; model-cost gap=4.510996.
 
-### Host timing warning: Reduced Band is not production-ready
+### Host timing warning: full Reduced Band is not production-ready
 
-The 100-sample Host benchmark on the generic Ubuntu CI runner reported:
+The first 100-sample Host benchmark on the generic Ubuntu CI runner showed that scanning all integer Targets in the lower+5% band is too expensive. The later feature-only evaluator reduces some overhead, but does not make the full band suitable for production.
 
-| Metric | Current mtp_plan | Test-only Reduced Band |
+Run #44 (GCC 13.3 / Ubuntu 24.04) compared four paths:
+
+| Metric | Current mtp_plan | Plan-per-Target Band | Feature-only Full Band | Quarter-percent Grid |
+|---|---:|---:|---:|---:|
+| P50 | 61.867 us | 333.369 us | 300.589 us | 114.196 us |
+| P95 | 71.277 us | 343.508 us | 311.424 us | 122.217 us |
+| P99 | 79.410 us | 347.437 us | 313.848 us | 125.924 us |
+
+The full feature-only band remains about 4.86x slower than the current Planner at P50. The quarter-percent grid is about 1.84x slower at P50 and is a substantially better candidate for A5 Host measurement.
+
+### Quarter-percent Target Grid：当前优先验证的折中方案
+
+The grid evaluates:
+
+- quarter-percent steps from 100% through 105% of Geometry.lower;
+- the existing coarse ratios outside that band;
+- deduplicated integer Targets;
+- the same feature-only evaluator, 105% load-quality envelope and production Cost tie-break.
+
+For the fixed long-sequence counterexample:
+
+- Full Sweep winner: Target=1952, cost=557.958821.
+- Quarter-percent Grid winner: Target=1955, cost=558.474382.
+- Model-cost regret: about 0.51556.
+- Final selected strategy remains Effective, rather than the current Planner's General.
+- Grid evaluates 26 feasible candidates, versus 2,159 feasible Full Sweep candidates.
+
+A separate Python source-replica compared the quarter-percent grid with Full Sweep over 220 synthetic cases:
+
+| Input matrix | Cases | Same final strategy as Full Sweep |
 |---|---:|---:|
-| P50 | 64.419 us | 337.465 us |
-| P95 | 73.044 us | 350.760 us |
-| P99 | 78.721 us | 355.136 us |
+| Short sequence / small causal gap | 100 | 100 |
+| Short sequence / broad visible gap | 100 | 100 |
+| Long sequence 64K–512K / small causal gap | 10 | 10 |
+| Long sequence 64K–512K / broad visible gap | 10 | 10 |
+| **Total** | **220** | **220** |
 
-Reduced Band is about 5.24x slower at P50 on this runner. The absolute numbers are not A5 Host measurements, but the result is sufficient to reject the current implementation as a production change.
+The maximum observed final Planner model-cost regret was 0.6874 in this matrix. The 0.5% grid is a faster alternative with 17 candidates, but its maximum observed regret was 2.7035. The quarter-percent grid is therefore the current preferred Host-validation candidate.
 
-The current streaming implementation retains only lightweight summaries between candidates, but it still constructs a full Plan and runs mf() for every Target. The next optimization must avoid materializing a full Plan for every candidate. A feature-only Effective Capacity evaluator is the next P1 task.
+These are synthetic source-replica results, not a proof over all production inputs and not device latency measurements. The generic CI CPU timing is diagnostic only; the A5 server CPU must be measured before deciding whether the extra Host cost is acceptable.
+
+### Feature-only evaluator parity
+
+The new feature-only Effective Capacity evaluator avoids constructing a full Plan for every Target. It reproduces the greedy assignment state and MFeatures directly, then rebuilds the winning Plan once through the production effective_capacity() implementation.
+
+The C++ Oracle compares all MFeatures fields against production mf() for 104 candidate Targets in the fixed counterexample, including the integer band and coarse points outside it. All comparisons pass. The final candidate is also rebuilt and validated through production pack_mtp() and PackDevicePlan().
 
 No production source has been changed. No A5 NPU testing has been performed.
 
 ## 11. Next steps
 
-1. Obtain a successful run of the source-coupled C++ Host Oracle. Fix compile or parity failures before using its output.
-2. Add 10–20 fixed MTP shapes to the Oracle matrix, including the historical V07–V10 and the Target Sweep counterexample.
-3. Derive and evaluate a reduced Target candidate set against the exhaustive oracle.
-4. Benchmark current nine-point, reduced-breakpoint and exhaustive-sweep Host P50/P95/P99.
-5. Only after the Host search quality / overhead trade-off is clear, implement one production change in mtp_planner.cpp.
-6. Re-run V07–V10 Host parity, full DevicePlan pack validation, then coordinate A5 Eager / Graph Replay with the Prefetch workstream.
+1. Extend the C++ Oracle with 10–20 fixed MTP shapes, especially Q2/empty-group cases, long/short mixtures and visible-gap boundaries.
+2. Compare the quarter-percent and half-percent grids against Full Sweep on a larger randomized holdout matrix; retain exact selected-strategy and bounded model-regret gates.
+3. Run the Host-only benchmark on the A5 server CPU, without allocating or launching an NPU workload.
+4. If A5 Host overhead is acceptable, run paired A5 Eager / Graph Replay for V07–V10 plus the new long-sequence counterexample.
+5. Compare actual Score / Local / Global Kernel savings against added Host Planner time; reject any case where net Forward benefit is negative.
+6. Only then prepare a single-variable production patch in mtp_planner.cpp and coordinate with the Prefetch workstream.
 
 No A5 NPU test has been run in this P1 stage. No production behavior change is approved by this report.
