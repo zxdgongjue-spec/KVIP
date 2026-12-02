@@ -838,19 +838,20 @@ int main() {
         shape.indexHeads=32; shape.aicCount=32; shape.splitQ=1; shape.tokenBytes=656;
         shape.rounds=rotating::kAutoWindows;
         assert(!rotating::PrepareShape(&shape));
-        assert(shape.rounds == 3);
-        assert(shape.serviceLanes == (batch == 16 ? 20 : 16));
+        assert(shape.rounds == (batch == 16 ? 3 : 1));
+        assert(shape.serviceLanes == (batch == 16 ? 20 : 8));
         assert(shape.batchedRows == 1 && shape.scanTokens == 23808);
-        assert(shape.postGroups == (batch == 16 ? 1 : 2));
+        assert(shape.postGroups == (batch == 16 ? 1 : 4));
         assert(rotating::UsePlannedCold(shape) == (batch == 32));
         if (batch == 32) {
             unsigned start = shape.resident;
-            const unsigned widths[] = {24, 24, 32, 32};
-            for (unsigned phase = 0; phase < 4; ++phase) {
+            assert(rotating::PlannedWindowEnd(shape) == shape.resident + 32 * 1024);
+            const unsigned widths[] = {58, 54};
+            for (unsigned phase = 0; phase < 2; ++phase) {
                 const unsigned stop = rotating::PlannedColdEnd(shape, phase);
                 const unsigned width = (stop - start) / 128;
                 assert(width * 128 == widths[phase] * 1024);
-                const unsigned workers = phase ? 24 : 32;
+                const unsigned workers = phase ? 28 : 32;
                 unsigned load[32]{};
                 for (unsigned row = 0; row < 32; ++row) {
                     unsigned previous = 0;

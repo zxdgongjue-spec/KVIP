@@ -191,7 +191,7 @@ __aicore__ inline void RunPlannedWindows(__gm__ uint64_t* bindings, const rotati
     for (uint32_t phase = 0; phase < rotating::kPlannedColdWindows; ++phase) {
         const uint32_t reserved = phase ? shape.serviceAics : 0;
         const uint32_t workers = shape.aicCount - reserved;
-        const uint32_t cap = rotating::PlannedColdEnd(shape, phase);
+        const uint32_t cap = rotating::PlannedWindowEnd(shape);
         for (uint32_t row = lane; row < shape.batch; row += shape.serviceLanes) {
             const uint32_t first = reserved + row * workers / shape.batch;
             const uint32_t last = reserved + ((row + 1) * workers + shape.batch - 1) / shape.batch;

@@ -811,7 +811,7 @@ __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
 #endif
     {
     uint32_t cap=half?rotating::SequenceWindowEnd(runtimeShape_.history, runtimeShape_.resident, half, epoch):
-        (plannedColdWindow_ ? rotating::PlannedColdEnd(runtimeShape_, epoch) :
+        (plannedColdWindow_ ? rotating::PlannedWindowEnd(runtimeShape_) :
          rotating::Trigger(runtimeShape_.history, runtimeShape_.resident, runtimeShape_.rounds, epoch) * 128);
     for(uint32_t b=lane;b<runtimeShape_.batch;b+=runtimeShape_.serviceLanes) for(uint32_t q=0;q<4;++q) {
         // Init clears covered; the posting path records every admission in

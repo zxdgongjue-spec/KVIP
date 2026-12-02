@@ -48,8 +48,8 @@ inline bool UseSingleShardStages(const RuntimeShape& s) {
     return !s.splitQ && s.indexHeads == 32 && s.aicCount >= 2;
 }
 
-constexpr uint32_t kPlannedColdWindows = 3;
-constexpr uint32_t kPlannedServiceAics = 8;
+constexpr uint32_t kPlannedColdWindows = 1;
+constexpr uint32_t kPlannedServiceAics = 4;
 
 #if defined(__CCE_AICORE__)
 __aicore__
@@ -71,9 +71,16 @@ inline bool UsePlannedCold(const RuntimeShape& s) {
 __aicore__
 #endif
 inline uint32_t PlannedColdEnd(const RuntimeShape& s, uint32_t phase) {
-    // First three boundaries feed the windows. The last range remains for final TopK.
-    const uint32_t coldKiB = phase == 0 ? 24 : (phase == 1 ? 48 : (phase == 2 ? 80 : 112));
-    return s.resident + coldKiB * 1024;
+    // All 32 AICs score the first 58K before handing four groups to prefetch.
+    return phase == 0 ? s.resident + 58 * 1024 : s.history;
+}
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+inline uint32_t PlannedWindowEnd(const RuntimeShape& s) {
+    // The measured window workload covers only the first 32K of Cold.
+    return s.resident + 32 * 1024;
 }
 
 // Same geometry formulas formerly evaluated by CMake. Called on the host once.
