@@ -384,10 +384,59 @@ On this runner, Half-percent Grid is about 1.31x the current Planner P50, compar
 
 No production Planner source has been changed. No A5 NPU testing has been performed.
 
+### 12-case C++ source-coupled holdout matrix（2026-12-02）
+
+The Oracle was extended with 12 deterministic B16 MTP shapes. The matrix includes:
+
+- Q2 requests with an empty second Query Group, plus Q3 / Q4 combinations;
+- total valid Query counts from 56 through 63;
+- short boundaries (17 / 19 Tiles), uniform lengths, long/short mixtures, one-long / two-long / four-long / eight-long patterns, and deterministic seeded varied lengths;
+- visible gaps sampled from 0, 1, 127, 128, 129, 255 and 256 tokens, subject to the production minimum-visible-length contract.
+
+For every case, the C++ harness compares the final Planner selection from the integer Full Sweep against the quarter-percent and half-percent grids. It also:
+
+- checks the feature-only evaluator against production `effective_capacity()` + `mf()` for every deduplicated grid Target;
+- validates the Full Sweep, quarter-grid and half-grid selected Plans through production `pack_mtp()` and `PackDevicePlan()`;
+- records strategy agreement and absolute model-cost delta.
+
+PR-triggered CI evidence:
+
+- Commit: `44881d3eb4ff9c591e92c7407adf239ce7d9e4b8`
+- Workflow run: `46831767682`
+- GCC 13.3.0 / Ubuntu 24.04
+- C++17 `-Wall -Wextra -Werror`: PASS
+- 12 / 12 quarter-grid cases selected the same final strategy as Full Sweep.
+- 12 / 12 half-grid cases selected the same final strategy as Full Sweep.
+- Feature-only MFeatures parity: 271 candidate Targets passed.
+- Full Sweep / quarter-grid / half-grid DevicePlan validation: PASS.
+- Overall Host Oracle: PASS.
+
+| Holdout metric | Quarter-percent Grid | Half-percent Grid |
+|---|---:|---:|
+| Same final strategy as Full Sweep | 12 / 12 | 12 / 12 |
+| Maximum absolute final Planner model-cost delta | 2.124864 | 2.296794 |
+| Candidate density on the fixed long-sequence counterexample | 26 feasible | 16 feasible |
+
+The 12-case matrix supports the grid strategies on the tested shapes, including Q2 empty-group cases. It is not a proof over all B16 geometries, and the model-cost delta is not a measured device-time delta.
+
+The same CI run reported these Host timings (100 samples, 10 warmups; generic Ubuntu runner):
+
+| Strategy | P50 (us) | P95 (us) | P99 (us) |
+|---|---:|---:|---:|
+| Current nine-point Planner | 48.063 | 48.542 | 56.595 |
+| Half-percent Grid | 63.335 | 68.963 | 70.736 |
+| Quarter-percent Grid | 81.653 | 87.171 | 87.672 |
+| Feature-only Full Band | 225.489 | 238.138 | 257.457 |
+| Plan-per-Target Full Band | 265.480 | 272.981 | 280.051 |
+
+On this runner, Half-percent Grid is about 1.32x the current Planner P50; Quarter-percent Grid is about 1.70x. These are diagnostic generic-CI CPU timings, not A5 Host results. The fixed sequential benchmark order also means a paired/interleaved A5 measurement is still required.
+
+No production source has been changed. No A5 NPU testing has been performed.
+
 ## 11. Next steps
 
-1. Extend the C++ Oracle with 10–20 fixed MTP shapes, especially Q2/empty-group cases, long/short mixtures and visible-gap boundaries.
-2. Compare the quarter-percent and half-percent grids against Full Sweep on a larger randomized holdout matrix; retain exact selected-strategy and bounded model-regret gates.
+1. Expand the C++ source-coupled matrix from 12 to 50–100 deterministic seeded shapes and add replay-derived holdout inputs; retain Q2/empty-group, long/short and visible-gap boundary coverage.
+2. Compare quarter-percent and half-percent grids against Full Sweep on the expanded holdout; preserve exact selected-strategy agreement where possible and report bounded model-cost delta separately.
 3. Run the Host-only benchmark on the A5 server CPU, without allocating or launching an NPU workload.
 4. If A5 Host overhead is acceptable, run paired A5 Eager / Graph Replay for V07–V10 plus the new long-sequence counterexample.
 5. Compare actual Score / Local / Global Kernel savings against added Host Planner time; reject any case where net Forward benefit is negative.
