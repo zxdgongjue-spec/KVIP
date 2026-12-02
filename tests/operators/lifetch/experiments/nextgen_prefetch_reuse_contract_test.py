@@ -112,7 +112,7 @@ finalize_checks = {
             for x in ("!ctx->locations", "!ctx->rows", "!ctx->mapping", "!ctx->lruSlots")),
     "Finalize Global gate remains before FinalizeExternalTopK":
         finalize_body.index("error_word[i] = 0U")
-        < finalize_body.index("IsGlobalStageReadyForFinalize(prefetch, query)")
+        < finalize_body.index("IsGlobalStageReadyForFinalize(prefetch, query, visible)")
         < finalize_body.index("FinalizeExternalTopK(query)"),
 }
 for name, passed in finalize_checks.items():
@@ -173,10 +173,12 @@ runtime_path = root / "tests/operators/lifetch/experiments/nextgen_prefetch_p0_d
 runtime_source = runtime_path.read_text(encoding="utf-8")
 compile(runtime_source, str(runtime_path), "exec")
 require("ct.sizeof(NextgenPrefetchArgs) == 192" in runtime_source,
-        "A5 Candidate runtime fixture is not pinned to ABI v2 size")
-require("PREFETCH_FLAG_VALIDATE_GLOBAL_STATUS | PREFETCH_FLAG_VALIDATE_UPSTREAM_STATUS" in runtime_source,
+        "A5 Candidate runtime fixture is not pinned to ABI v3 size")
+require("PREFETCH_FLAG_VALIDATE_GLOBAL_STATUS" in runtime_source
+        and "PREFETCH_FLAG_VALIDATE_UPSTREAM_STATUS" in runtime_source
+        and "PREFETCH_FLAG_VALIDATE_VISIBLE_LENGTHS" in runtime_source,
         "A5 Candidate runtime fixture does not set both validation flags")
-print("PASS A5 Candidate runtime Python syntax and ABI v2 fixture")
+print("PASS A5 Candidate runtime Python syntax and ABI v3 fixture")
 
 runtime_path = root / "tests/operators/lifetch/experiments/nextgen_prefetch_p0_device_runtime_test.py"
 runtime_source = runtime_path.read_text(encoding="utf-8")
