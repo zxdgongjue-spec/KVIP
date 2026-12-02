@@ -12,7 +12,8 @@ out=$(cd "$out" && pwd)
 upstream=${LIFETCH_OPS_TRANSFORMER:-$(dirname "$out")/ops-transformer-v9.2.0}
 revision=dff221330eecd2132233b1e73ed1072cd8925140
 if [[ ! -d "$upstream" ]]; then
-    git clone --depth 1 --branch v9.2.0 https://gitcode.com/cann/ops-transformer.git "$upstream"
+    git -c http.version=HTTP/1.1 clone --filter=blob:none --sparse \
+        --depth 1 --branch v9.2.0 https://gitcode.com/cann/ops-transformer.git "$upstream"
 fi
 actual_revision=$(git -C "$upstream" rev-parse HEAD)
 if [[ "$actual_revision" != "$revision" ]]; then
@@ -23,7 +24,9 @@ git -C "$upstream" diff --quiet HEAD || { echo "Source checkout has tracked chan
 echo "Native LI source: $upstream at $actual_revision"
 work=$out/source
 mkdir -p "$work/fixture"
-git -C "$upstream" archive "$revision" | tar -xf - -C "$work"
+git -C "$upstream" -c http.version=HTTP/1.1 archive "$revision" \
+    attention/quant_lightning_indexer/op_kernel attention/lightning_indexer/op_kernel \
+    attention/lightning_indexer_v2/op_kernel | tar -xf - -C "$work"
 cp "$assets"/{main.cpp,native_li_profile.cpp,CMakeLists.txt} "$work/"
 native_arch=$work/attention/quant_lightning_indexer/op_kernel/arch35
 python3 - "$native_arch/quant_lightning_indexer_kernel_arch35.h" "$native_arch/quant_lightning_indexer_service_vector_arch35.h" "$work/native_li_profile.cpp" <<'PY'
