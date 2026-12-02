@@ -52,7 +52,7 @@ struct TempLoopInfo {
     uint32_t validS2Len = 0U;
 };
 
-template <typename QLIT>
+template <typename QLIT, bool ScoreOnly = false>
 class QuantLightningIndexerKernel {
 public:
     __aicore__ inline QuantLightningIndexerKernel(){};
@@ -150,8 +150,8 @@ protected:
     __aicore__ inline void DealActSeqLenIsZero(uint32_t bIdx, uint32_t n2Idx, uint32_t s1Start);
 };
 
-template <typename QLIT>
-__aicore__ inline void QuantLightningIndexerKernel<QLIT>::InitTilingData(const QLITilingData *__restrict tilingData)
+template <typename QLIT, bool ScoreOnly>
+__aicore__ inline void QuantLightningIndexerKernel<QLIT, ScoreOnly>::InitTilingData(const QLITilingData *__restrict tilingData)
 {
     usedCoreNum = tilingData->usedCoreNum;
     constInfo.batchSize = tilingData->bSize;
@@ -188,30 +188,30 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::InitTilingData(const Q
     constInfo.setL2DisableFlag = constInfo.tSize / constInfo.batchSize <= constInfo.s1BaseSize;
 }
 
-template <typename QLIT>
-__aicore__ inline void QuantLightningIndexerKernel<QLIT>::InitBuffers()
+template <typename QLIT, bool ScoreOnly>
+__aicore__ inline void QuantLightningIndexerKernel<QLIT, ScoreOnly>::InitBuffers()
 {
     LIV2Common::InitBuffers(vectorService, matmulService, pipe);
 }
 
-template <typename QLIT>
-__aicore__ inline void QuantLightningIndexerKernel<QLIT>::InitActualSeqLen(__gm__ uint8_t *actualSeqLengthsQ,
+template <typename QLIT, bool ScoreOnly>
+__aicore__ inline void QuantLightningIndexerKernel<QLIT, ScoreOnly>::InitActualSeqLen(__gm__ uint8_t *actualSeqLengthsQ,
                                                                            __gm__ uint8_t *actualSeqLengthsK)
 {
     LICommon::InitActualSeqLen(actualSeqLengthsQ, actualSeqLengthsK, constInfo, actualSeqLengthsGmQ,
                                actualSeqLengthsGm);
 }
 
-template <typename QLIT>
-__aicore__ inline uint32_t QuantLightningIndexerKernel<QLIT>::GetActualSeqLen(
+template <typename QLIT, bool ScoreOnly>
+__aicore__ inline uint32_t QuantLightningIndexerKernel<QLIT, ScoreOnly>::GetActualSeqLen(
     uint32_t bIdx, uint32_t actualLenDims, bool isAccumSeq, GlobalTensor<uint32_t> &actualSeqLengthsGm,
     uint32_t defaultSeqLen)
 {
     return LICommon::GetActualSeqLen(bIdx, actualLenDims, isAccumSeq, actualSeqLengthsGm, defaultSeqLen);
 }
 
-template <typename QLIT>
-__aicore__ inline void QuantLightningIndexerKernel<QLIT>::GetS1S2ActualSeqLen(uint32_t bIdx, uint32_t &actS1Size,
+template <typename QLIT, bool ScoreOnly>
+__aicore__ inline void QuantLightningIndexerKernel<QLIT, ScoreOnly>::GetS1S2ActualSeqLen(uint32_t bIdx, uint32_t &actS1Size,
                                                                               uint32_t &actS2Size,
                                                                               uint32_t &actS2SizeOrig)
 {
@@ -222,8 +222,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::GetS1S2ActualSeqLen(ui
     actS2Size = actS2SizeOrig;
 }
 
-template <typename QLIT>
-__aicore__ inline uint32_t QuantLightningIndexerKernel<QLIT>::GetS2BaseBlockNumOnMask(uint32_t s1gIdx,
+template <typename QLIT, bool ScoreOnly>
+__aicore__ inline uint32_t QuantLightningIndexerKernel<QLIT, ScoreOnly>::GetS2BaseBlockNumOnMask(uint32_t s1gIdx,
                                                                                       uint32_t actS1Size,
                                                                                       uint32_t actS2SizeOrig)
 {
@@ -231,8 +231,8 @@ __aicore__ inline uint32_t QuantLightningIndexerKernel<QLIT>::GetS2BaseBlockNumO
                                                constInfo.s2BaseSize, &tempLoopInfo.validS2Len);
 }
 
-template <typename QLIT>
-__aicore__ inline uint32_t QuantLightningIndexerKernel<QLIT>::GetTotalBaseBlockNum()
+template <typename QLIT, bool ScoreOnly>
+__aicore__ inline uint32_t QuantLightningIndexerKernel<QLIT, ScoreOnly>::GetTotalBaseBlockNum()
 {
     uint32_t qliTotalBlockNum = 0;
     uint32_t s1GBaseNum, s2BaseNum;
@@ -255,8 +255,8 @@ __aicore__ inline uint32_t QuantLightningIndexerKernel<QLIT>::GetTotalBaseBlockN
 }
 
 // 多核版本，双闭区间。基本原则：计算每个核最少处理的块数, 剩余的部分前面的核每个核多处理一块
-template <typename QLIT>
-__aicore__ void inline QuantLightningIndexerKernel<QLIT>::SplitCore(uint32_t curCoreIdx, uint32_t &coreNum,
+template <typename QLIT, bool ScoreOnly>
+__aicore__ void inline QuantLightningIndexerKernel<QLIT, ScoreOnly>::SplitCore(uint32_t curCoreIdx, uint32_t &coreNum,
                                                                     QLICommon::SplitCoreInfo &info)
 {
     uint32_t totalBlockNum = GetTotalBaseBlockNum();
@@ -343,8 +343,8 @@ __aicore__ void inline QuantLightningIndexerKernel<QLIT>::SplitCore(uint32_t cur
     }
 }
 
-template <typename QLIT>
-__aicore__ inline void QuantLightningIndexerKernel<QLIT>::DealActSeqLenIsZero(uint32_t bIdx, uint32_t n2Idx,
+template <typename QLIT, bool ScoreOnly>
+__aicore__ inline void QuantLightningIndexerKernel<QLIT, ScoreOnly>::DealActSeqLenIsZero(uint32_t bIdx, uint32_t n2Idx,
                                                                               uint32_t s1Start)
 {
     uint32_t tBase = 0U;
@@ -355,8 +355,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::DealActSeqLenIsZero(ui
         bIdx, n2Idx, s1Start, tBase, tempLoopInfo.actS1Size, constInfo.sparseCount, constInfo, vectorService);
 }
 
-template <typename QLIT>
-__aicore__ inline void QuantLightningIndexerKernel<QLIT>::Init(
+template <typename QLIT, bool ScoreOnly>
+__aicore__ inline void QuantLightningIndexerKernel<QLIT, ScoreOnly>::Init(
     __gm__ uint8_t *query, __gm__ uint8_t *key, __gm__ uint8_t *weights, __gm__ uint8_t *queryScale,
     __gm__ uint8_t *keyScale, __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengthsK,
     __gm__ uint8_t *blockTable, __gm__ uint8_t *sparseIndices, __gm__ uint8_t *workspace,
@@ -414,14 +414,14 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::Init(
     InitBuffers();
 }
 
-template <typename QLIT>
-__aicore__ inline void QuantLightningIndexerKernel<QLIT>::GetBN2Idx(uint32_t bN2Idx)
+template <typename QLIT, bool ScoreOnly>
+__aicore__ inline void QuantLightningIndexerKernel<QLIT, ScoreOnly>::GetBN2Idx(uint32_t bN2Idx)
 {
     LIV2Common::GetBN2Idx(tempLoopInfo, constInfo, bN2Idx);
 }
 
-template <typename QLIT>
-__aicore__ inline void QuantLightningIndexerKernel<QLIT>::CalcS2LoopParams(uint32_t bN2LoopIdx, uint32_t gS1LoopIdx)
+template <typename QLIT, bool ScoreOnly>
+__aicore__ inline void QuantLightningIndexerKernel<QLIT, ScoreOnly>::CalcS2LoopParams(uint32_t bN2LoopIdx, uint32_t gS1LoopIdx)
 {
     if (!constInfo.attenMaskFlag) {
         tempLoopInfo.validS2Len = tempLoopInfo.actS2Size;
@@ -430,8 +430,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::CalcS2LoopParams(uint3
                                         &tempLoopInfo.validS2Len);
 }
 
-template <typename QLIT>
-__aicore__ inline void QuantLightningIndexerKernel<QLIT>::CalcGS1LoopParams(uint32_t bN2LoopIdx)
+template <typename QLIT, bool ScoreOnly>
+__aicore__ inline void QuantLightningIndexerKernel<QLIT, ScoreOnly>::CalcGS1LoopParams(uint32_t bN2LoopIdx)
 {
     GetBN2Idx(bN2LoopIdx);
     GetS1S2ActualSeqLen(tempLoopInfo.bIdx, tempLoopInfo.actS1Size, tempLoopInfo.actS2Size, tempLoopInfo.actS2SizeOrig);
@@ -439,8 +439,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::CalcGS1LoopParams(uint
                                                                               bN2LoopIdx);
 }
 
-template <typename QLIT>
-__aicore__ inline void QuantLightningIndexerKernel<QLIT>::CalcRunInfo(uint32_t loop, uint32_t s2LoopIdx,
+template <typename QLIT, bool ScoreOnly>
+__aicore__ inline void QuantLightningIndexerKernel<QLIT, ScoreOnly>::CalcRunInfo(uint32_t loop, uint32_t s2LoopIdx,
                                                                       QLICommon::RunInfo &runInfo, uint32_t qScaleLoop,
                                                                       uint32_t kScaleLoop)
 {
@@ -484,8 +484,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::CalcRunInfo(uint32_t l
     runInfo.indiceOutOffset = indiceOutCoreOffset;
 }
 
-template <typename QLIT>
-__aicore__ inline void QuantLightningIndexerKernel<QLIT>::Process()
+template <typename QLIT, bool ScoreOnly>
+__aicore__ inline void QuantLightningIndexerKernel<QLIT, ScoreOnly>::Process()
 {
     if (usedCoreNum == 0) {
         // 没有计算任务，直接清理输出
@@ -496,8 +496,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::Process()
     ProcessMain();
 }
 
-template <typename QLIT>
-__aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessInvalid()
+template <typename QLIT, bool ScoreOnly>
+__aicore__ inline void QuantLightningIndexerKernel<QLIT, ScoreOnly>::ProcessInvalid()
 {
     if ASCEND_IS_AIV {
         uint32_t aivCoreNum = GetBlockNum() * 2; // 2 means c:v = 1:2
@@ -520,8 +520,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessInvalid()
     }
 }
 
-template <typename QLIT>
-__aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessMain()
+template <typename QLIT, bool ScoreOnly>
+__aicore__ inline void QuantLightningIndexerKernel<QLIT, ScoreOnly>::ProcessMain()
 {
     if (!splitCoreInfo.isCoreEnable) {
         return;
@@ -576,8 +576,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessMain()
     }
 }
 
-template <typename QLIT>
-__aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessBaseBlock(uint32_t qliLoop, uint64_t s2LoopIdx,
+template <typename QLIT, bool ScoreOnly>
+__aicore__ inline void QuantLightningIndexerKernel<QLIT, ScoreOnly>::ProcessBaseBlock(uint32_t qliLoop, uint64_t s2LoopIdx,
                                                                            QLICommon::RunInfo qliRunInfo,
                                                                            uint32_t qliQScaleLoop,
                                                                            uint32_t qliKScaleLoop)
@@ -586,8 +586,13 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessBaseBlock(uint3
     if ASCEND_IS_AIC {
         matmulService.ComputeMm1(qliRunInfo);
     } else {
-        if (profileOutput && qliRunInfo.isFirstS2InnerLoop) scoreBegin = GetSystemCycle();
+        if constexpr (!ScoreOnly) {
+            if (profileOutput && qliRunInfo.isFirstS2InnerLoop) scoreBegin = GetSystemCycle();
+        }
         vectorService.ProcessVec1(qliRunInfo);
+        if constexpr (ScoreOnly) {
+            return;
+        }
         if (qliRunInfo.isLastS2InnerLoop) {
             if (!profileOutput) {
                 vectorService.ProcessTopK(qliRunInfo);

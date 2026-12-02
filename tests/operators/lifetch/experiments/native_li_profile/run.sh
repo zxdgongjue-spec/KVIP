@@ -3,6 +3,10 @@ set -euo pipefail
 device=${1:-4}
 out=${2:-/tmp/native-li-bs32}
 repeats=${3:-5}
+if [[ $# != 0 && $# != 1 && $# != 2 && $# != 3 && $# != 5 ]]; then
+    echo "Usage: $0 [device [output [repeats [first_bs last_bs]]]]" >&2
+    exit 2
+fi
 assets=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$PWD
 cann=${ASCEND_HOME_PATH:-/usr/local/Ascend/cann}
@@ -59,6 +63,11 @@ fi
   cmake --build "$out/build" -j2
 } >"$out/build.log" 2>&1 || { tail -n 100 "$out/build.log" >&2; exit 1; }
 cd "$out"
-"$out/build/native_li_split" "$device" "$work/fixture" "$repeats" > "$out/measurements.csv"
-python3 "$assets/report.py" "$out/measurements.csv"
+if [[ $# == 5 ]]; then
+    "$out/build/native_li_split" "$device" "$work/fixture" "$repeats" "$4" "$5" > "$out/measurements.csv"
+    python3 "$assets/report.py" "$out/measurements.csv" --score-sweep
+else
+    "$out/build/native_li_split" "$device" "$work/fixture" "$repeats" > "$out/measurements.csv"
+    python3 "$assets/report.py" "$out/measurements.csv"
+fi
 echo "Raw records: $out/measurements.csv"

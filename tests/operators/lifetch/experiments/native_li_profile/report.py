@@ -2,7 +2,20 @@ import csv
 import os
 import sys
 from collections import defaultdict
-from statistics import median
+from statistics import mean, median
+
+if sys.argv[2:] == ["--score-sweep"]:
+    batches = defaultdict(list)
+    with open(sys.argv[1], newline="") as source:
+        for row in csv.DictReader(source):
+            batches[int(row["bs"])].append((float(row["score_us"]), float(row["full_li_us"])))
+    print("BS | Score avg (us) | Score p50 (us) | Full LI p50 (us) | Paired delta p50 (us) | N")
+    for batch, rows in sorted(batches.items()):
+        score, full = zip(*rows)
+        delta = median(full_us - score_us for score_us, full_us in rows)
+        print(f"{batch:2} | {mean(score):14.2f} | {median(score):14.2f} | "
+              f"{median(full):16.2f} | {delta:21.2f} | {len(rows)}")
+    sys.exit(0)
 
 events = defaultdict(list)
 samples = defaultdict(list)
