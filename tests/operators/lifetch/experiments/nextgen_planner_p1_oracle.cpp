@@ -539,6 +539,41 @@ void run_target_sweep_counterexample() {
                 key_lengths.data(), visible.data()),
             "Reduced-band candidate failed DevicePlan pack");
 
+    MtpPacked current_packed{};
+    MtpPacked reduced_packed{};
+    require(mtp_plan(key_lengths.data(), visible.data(), 1,
+                     &current_packed) == 0,
+            "Production mtp_plan failed on target-sweep case");
+    require(mtp_plan_reduced(key_lengths.data(), visible.data(), 1,
+                             &reduced_packed) == 0,
+            "Reduced-band mtp_plan failed on target-sweep case");
+    require(current_packed.label == current.label,
+            "Production mtp_plan output label mismatch");
+    require(reduced_packed.label == Effective &&
+                reduced_packed.n == static_cast<uint32_t>(sweep.plan.n) &&
+                std::abs(reduced_packed.predicted - sweep.predicted) < 1e-8,
+            "Reduced-band mtp_plan output mismatch");
+
+    const TimingSummary current_timing = benchmark_host([&]() {
+        return mtp_plan(key_lengths.data(), visible.data(), 1,
+                        &current_packed);
+    }, 10, 100);
+    const TimingSummary reduced_timing = benchmark_host([&]() {
+        return mtp_plan_reduced(key_lengths.data(), visible.data(), 1,
+                                &reduced_packed);
+    }, 10, 100);
+    std::cout << "P1_HOST_BENCHMARK_PASS"
+              << " samples=100 warmup=10"
+              << " current_p50_us=" << std::fixed << std::setprecision(3)
+              << current_timing.p50
+              << " current_p95_us=" << current_timing.p95
+              << " current_p99_us=" << current_timing.p99
+              << " reduced_p50_us=" << reduced_timing.p50
+              << " reduced_p95_us=" << reduced_timing.p95
+              << " reduced_p99_us=" << reduced_timing.p99
+              << " host=execution_environment"
+              << '\n';
+
     std::cout << "P1_TARGET_SWEEP_PASS"
               << " lower=" << g.lower
               << " upper=" << g.upper
