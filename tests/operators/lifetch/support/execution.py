@@ -3278,20 +3278,31 @@ class FusedReplayState:
         from kvip.adapters.kvaf import KvafGetLease, KvafQueueView, UbmemLease
         from kvip.cache.index_storage import IndexCacheStorage
         from kvip.operators.lifetch.binding import LIFetchBinding
+        from kvip.operators.lifetch.geometry import AUTO_WINDOWS
         from kvip.operators.lifetch.index_update import DirectIndexUpdate, UbmemIndexUpdate
+        from kvip.operators.lifetch.tiling import RuntimeShape
         from kvip.operators.lifetch.workspace import LIFetchWorkspace, UbmemWorkspace
         from kvip.operators.lifetch_ubmem.binding import UbmemBinding
         from kvip.operators.lifetch_ubmem.build import UbmemGeometry
+        from kvip.runtime.loader import load_lifetch_library
 
         self.torch, self.device, self.pages, self.initial = torch, device, pages, initial
         self.logical_addresses = addresses
         g = initial.geometry
         self.batch, self.history, self.resident = g['batch'], g['history'], g['resident']
         self.stride, self.token_bytes = g['output_stride'], g['token_bytes']
+        ubmem = transport == 'ubmem'
+        if not ubmem:
+            if replay_windows == AUTO_WINDOWS:
+                replay_windows = RuntimeShape.prepare(
+                    load_lifetch_library(library), batch=self.batch,
+                    history=self.history, resident=self.resident, index_heads=g['heads'],
+                    aic_count=aics, windows=AUTO_WINDOWS, token_bytes=self.token_bytes,
+                ).rounds
+            windows = 0 if replay_windows is None else replay_windows
         self.storage = IndexCacheStorage(torch, self.batch + 1, self.history, self.resident, device)
         common = dict(batch=self.batch, history=self.history, aics=aics, windows=windows,
                       device=device, index_heads=g['heads'])
-        ubmem = transport == 'ubmem'
         self.workspace = (UbmemWorkspace(torch, resident=self.resident, **common) if ubmem
                           else LIFetchWorkspace(torch, **common))
         self.output = torch.zeros((self.batch + 1, self.stride, self.token_bytes), dtype=torch.uint8, device=device)

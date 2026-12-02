@@ -135,7 +135,7 @@ def configuration(argv=None):
             command.add_argument('--prefetch-rank-start', type=int, default=1024,
                                  help='URMA initial admission rank (1..2048); progresses to 2048 by per-Q coverage')
             command.add_argument('--intermediate-fetches', type=int,
-                                 help='Override the default zero-window URMA replay')
+                                 help='URMA defaults to automatic window count; pass 0 to disable prefetch windows')
             command.add_argument('--warmup', type=int, default=4, help='whole-graph warmup repetitions')
             command.add_argument('--iterations', type=int, default=20, help='independent complete invocations captured in one measured graph')
         if mode == 'diagnose':
@@ -186,6 +186,10 @@ def configuration(argv=None):
                     or args.seed < 0):
                 parser.error('invalid synthetic geometry or seed')
         args.replay_windows = args.intermediate_fetches if args.transport == 'urma' else None
+        if args.transport == 'urma' and args.replay_windows is None:
+            from kvip.operators.lifetch.geometry import AUTO_WINDOWS
+
+            args.replay_windows = AUTO_WINDOWS
         if args.intermediate_fetches is None:
             args.intermediate_fetches = 8
         if not 1 <= args.prefetch_rank_start <= 2048:
@@ -194,7 +198,8 @@ def configuration(argv=None):
             parser.error('prefetch-rank-start requires the URMA ranked prefetch path')
         if (args.warmup < 0 or args.iterations <= 0 or not int(args.transport != "urma") <= args.intermediate_fetches <= 32
                 or not 0 <= args.prefetch_tokens <= 2048
-                or (args.intermediate_fetches and args.prefetch_tokens % args.intermediate_fetches)):
+                or (args.transport != 'urma' and args.intermediate_fetches
+                    and args.prefetch_tokens % args.intermediate_fetches)):
             parser.error('invalid timing or prefetch configuration')
     if args.mode == 'diagnose':
         if 'all' in args.stages and len(args.stages) != 1:

@@ -832,6 +832,15 @@ int main() {
             for (auto work : load) assert(work <= (total + 31) / 32 + 16);
         }
     }
+    for (unsigned batch : {16u,32u}) {
+        rotating::RuntimeShape shape{};
+        shape.batch=batch; shape.history=131072; shape.resident=16384;
+        shape.indexHeads=32; shape.aicCount=32; shape.splitQ=1; shape.tokenBytes=656;
+        shape.rounds=rotating::kAutoWindows;
+        assert(!rotating::PrepareShape(&shape));
+        assert(shape.rounds == (batch == 16 ? 3 : 7));
+        assert(shape.serviceLanes == (batch == 16 ? 20 : 8));
+    }
     for (unsigned batch : {17u,18u,24u,32u}) {
         for (unsigned windows : {0u,1u,2u,4u,7u}) {
             rotating::RuntimeShape shape{};
