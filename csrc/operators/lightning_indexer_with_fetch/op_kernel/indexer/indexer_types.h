@@ -24,6 +24,7 @@
 using namespace AscendC;
 namespace QLICommon {
 constexpr uint32_t KScaleTiles = KVIP_LI_SCALE_TILES ? KVIP_LI_SCALE_TILES : 16;
+constexpr uint32_t BalancedKScaleTiles = KVIP_LI_SCALE_TILES ? KVIP_LI_SCALE_TILES : 32;
 #if !V9_UBMEM
 #else
 
@@ -39,12 +40,14 @@ enum class LI_LAYOUT : uint32_t {
 template <typename Q_T, typename K_T, typename OUT_T, const bool PAGE_ATTENTION = false,
           LI_LAYOUT Q_LAYOUT_T = LI_LAYOUT::BSND, LI_LAYOUT K_LAYOUT_T = LI_LAYOUT::PA_BSND,
           typename W_T = half, typename SCALE_T = half, typename QK_T = int32_t, typename SCORE_T = uint16_t,
-          typename... Args>
+          bool BALANCED_SCORE = false>
 struct QLIType {
     using queryType = Q_T;
     using keyType = K_T;
     using qkType = QK_T;
     using outputType = OUT_T;
+    static constexpr bool balancedScore = BALANCED_SCORE;
+    static constexpr uint32_t kScaleTiles = balancedScore ? BalancedKScaleTiles : KScaleTiles;
     static constexpr bool pageAttention = PAGE_ATTENTION;
     static constexpr LI_LAYOUT layout = Q_LAYOUT_T;
     static constexpr LI_LAYOUT keyLayout = K_LAYOUT_T;

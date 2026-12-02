@@ -728,36 +728,53 @@ namespace rotating {
 #define KVIP_FIXED_SCORE_SHARDS 1
 #define ASCEND_IS_AIC (true)
 namespace QLICommon {
-constexpr unsigned KScaleTiles=4;
+
+struct ConstInfo { static constexpr unsigned BUFFER_SIZE_BYTE_32B=32; };
+inline unsigned Align(unsigned size, unsigned quantum) { return (size + quantum - 1) / quantum * quantum; }
 struct RunInfo {
-    unsigned tile;
+    unsigned loop, s2Idx, kScaleLoop, bN2Idx, gS1Idx;
+    uint64_t tensorKeyOffset, tensorKeyScaleOffset;
+    unsigned actualSingleProcessSInnerSize, actualSingleProcessSInnerSizeAlign;
+    bool isAllLoopEnd;
     bool isFirstS2InnerLoop, isLastS2InnerLoop, reuseQuery=false, retainQuery=false;
 };
 }
 struct Cube {
     unsigned history, begin=0, end=0, loads=0, releases=0;
     bool occupied=false;
+    unsigned partialTile=0, partialSize=128;
     void ComputeMm1(const QLICommon::RunInfo& i) {
-        if (!occupied || i.tile < begin || i.tile >= end) {
+        assert(i.tensorKeyOffset == uint64_t(i.s2Idx) * 128 * 64);
+        assert(i.tensorKeyScaleOffset == i.s2Idx * 128);
+        const unsigned size = i.s2Idx == partialTile ? partialSize : 128;
+        assert(i.actualSingleProcessSInnerSize == size);
+        assert(i.actualSingleProcessSInnerSizeAlign == QLICommon::Align(size, 32));
+        if (!occupied || i.s2Idx < begin || i.s2Idx >= end) {
             // A cache miss needs the current KEY_MTE1_MTE2 credit.
             assert(!occupied);
-            begin=i.tile;
+            begin=i.s2Idx;
             end=std::min(history, begin+2);
             occupied=true;
         }
-        if (i.tile+1 == end || i.isLastS2InnerLoop) occupied=false;
+        if (i.s2Idx+1 == end || i.isLastS2InnerLoop) occupied=false;
         if (i.isFirstS2InnerLoop && !i.reuseQuery) ++loads;
         if (i.isLastS2InnerLoop && !i.retainQuery) ++releases;
     }
 };
-template<class T> struct QuantLightningIndexerKernel {
-    struct { unsigned s2Start; } splitCoreInfo;
-    struct { unsigned s2LoopEnd, validS2Len; } tempLoopInfo;
+struct ScoreConfig { static constexpr unsigned kScaleTiles=4; };
+template<class QLIT> struct QuantLightningIndexerKernel {
+    struct { unsigned s2Start, bN2End=0, gS1End=0, s2End=0; } splitCoreInfo;
+    struct { unsigned s2LoopEnd, validS2Len, actS2Size=8192, s2BasicSizeTail=128; } tempLoopInfo;
+    struct { unsigned kHeadNum=1, headDim=64; } constInfo;
     Cube matmulService{};
     bool fixedReady_ = true;
     struct { void ProcessVec1(QLICommon::RunInfo, unsigned, bool, bool) {} } vectorService;
     static constexpr unsigned S2_BASE_SIZE=128;
-    void CalcRunInfo(unsigned, unsigned tile, QLICommon::RunInfo& out, unsigned, unsigned) { out.tile=tile; }
+    void CalcRunInfo(unsigned, unsigned tile, QLICommon::RunInfo& out, unsigned, unsigned) {
+        out = {};
+        out.tensorKeyOffset = uint64_t(tile) * S2_BASE_SIZE * constInfo.headDim;
+        out.tensorKeyScaleOffset = tile * S2_BASE_SIZE;
+    }
     void ScanSequenceHalf(unsigned,unsigned,unsigned,unsigned&,unsigned&,bool,bool=false,bool=false);
 };
 """
@@ -765,11 +782,15 @@ template<class T> struct QuantLightningIndexerKernel {
         + r"""
 int main() {
     // A disjoint recent range can reuse the same Q after the hot range.
-    QuantLightningIndexerKernel<int> recent;
+    QuantLightningIndexerKernel<ScoreConfig> recent;
     recent.matmulService.history = 32;
     unsigned loop = 0, scale = 0;
     recent.ScanSequenceHalf(0, 3, 0, loop, scale, false);
     assert(!recent.matmulService.occupied && !recent.matmulService.releases);
+    recent.tempLoopInfo.actS2Size = 20 * 128 + 37;
+    recent.tempLoopInfo.s2BasicSizeTail = 37;
+    recent.matmulService.partialTile = 20;
+    recent.matmulService.partialSize = 37;
     recent.ScanSequenceHalf(20, 21, 0, loop, scale, true);
     assert(!recent.matmulService.occupied && recent.matmulService.loads == 1 && recent.matmulService.releases == 1);
     for (unsigned batch : {1u,4u,8u,14u,15u,16u,23u,26u,32u}) {
@@ -823,7 +844,7 @@ int main() {
             assert(rotating::SequenceWindowEnd(s.history, s.resident, half * 128, epoch) == s.resident + expectedTriggers[batchIndex][epoch]);
         ++batchIndex;
         for (unsigned side=0; side<2; ++side) for (unsigned p=0; p<parts; ++p) {
-            QuantLightningIndexerKernel<int> op;
+            QuantLightningIndexerKernel<ScoreConfig> op;
             op.matmulService.history=history/128;
             unsigned loop=0, scale=0;
             for (unsigned span=0; span<segments; ++span) {

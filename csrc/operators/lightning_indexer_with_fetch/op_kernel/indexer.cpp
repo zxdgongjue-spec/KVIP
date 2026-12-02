@@ -38,7 +38,7 @@ __aicore__ inline void RunBalancedRow(__gm__ uint64_t* bindings, const rotating:
     using namespace AscendC;
     using namespace QLICommon;
     using Type = QLIType<fp8_e4m3fn_t, fp8_e4m3fn_t, int32_t, true, LI_LAYOUT::BSND,
-        LI_LAYOUT::PA_BSND, bfloat16_t, float, float, uint16_t>;
+        LI_LAYOUT::PA_BSND, bfloat16_t, float, float, uint16_t, true>;
     QLITilingData tiling{shape.batch,shape.batch*4,shape.indexHeads,4,shape.history,
         2048,shape.liCores,128,shape.history/128,0,16384,128,shape.resident,0,shape.aicCount};
     TPipe pipe;

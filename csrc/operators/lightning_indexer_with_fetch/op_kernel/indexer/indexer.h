@@ -218,7 +218,13 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::InitTilingData(const Q
         constInfo.s1BaseSize /= 2;
     }
 
-    constInfo.setL2DisableFlag = !sequenceSplit_ && constInfo.tSize / constInfo.batchSize <= constInfo.s1BaseSize;
+    bool sequenceSharesCache = sequenceSplit_;
+#if KVIP_FIXED_SCORE_SHARDS
+    // Balanced scoring assigns each key tile to exactly one AIC for this phase.
+    sequenceSharesCache = sequenceSplit_ && balancedRow_ == UINT32_MAX;
+#endif
+    constInfo.setL2DisableFlag = !sequenceSharesCache &&
+        constInfo.tSize / constInfo.batchSize <= constInfo.s1BaseSize;
 }
 
 template <typename QLIT>
@@ -696,10 +702,28 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
     splitCoreInfo.s2Start = begin;
     tempLoopInfo.s2LoopEnd = end - 1;
     tempLoopInfo.validS2Len = end * S2_BASE_SIZE;
+    if (begin == end) return;
+    // The sequence, query, and output base are invariant until the next range.
+    QLICommon::RunInfo fixedInfo;
+    CalcRunInfo(loop, begin, fixedInfo, 0, scaleLoop);
+    const auto initialKey = fixedInfo.tensorKeyOffset;
+    const auto initialScale = fixedInfo.tensorKeyScaleOffset;
+    const uint32_t lastTile = (tempLoopInfo.actS2Size + S2_BASE_SIZE - 1) / S2_BASE_SIZE - 1;
+    const uint64_t keyTileStride = uint64_t(S2_BASE_SIZE) * constInfo.kHeadNum * constInfo.headDim;
+    const uint64_t scaleTileStride = uint64_t(S2_BASE_SIZE) * constInfo.kHeadNum;
     for (uint32_t tile = begin; tile < end; ++tile, ++loop) {
-        if ((tile - begin) % QLICommon::KScaleTiles == 0) ++scaleLoop;
-        QLICommon::RunInfo info;
-        CalcRunInfo(loop, tile, info, 0, scaleLoop);
+        if ((tile - begin) % QLIT::kScaleTiles == 0) ++scaleLoop;
+        QLICommon::RunInfo info = fixedInfo;
+        info.loop = loop;
+        info.s2Idx = tile;
+        info.kScaleLoop = scaleLoop;
+        info.tensorKeyOffset = initialKey + (tile - begin) * keyTileStride;
+        info.tensorKeyScaleOffset = initialScale + (tile - begin) * scaleTileStride;
+        info.actualSingleProcessSInnerSize = tile == lastTile ? tempLoopInfo.s2BasicSizeTail : S2_BASE_SIZE;
+        info.actualSingleProcessSInnerSizeAlign = QLICommon::Align(
+            uint32_t(info.actualSingleProcessSInnerSize), QLICommon::ConstInfo::BUFFER_SIZE_BYTE_32B);
+        info.isAllLoopEnd = info.bN2Idx == splitCoreInfo.bN2End && info.gS1Idx == splitCoreInfo.gS1End &&
+                            tile == splitCoreInfo.s2End;
 #if !V9_UBMEM
         info.isFirstS2InnerLoop = loop == 0 || (newQuery && tile == begin);
 #else
@@ -755,7 +779,7 @@ __aicore__ inline bool QuantLightningIndexerKernel<QLIT>::ScoreRecent(
     tempLoopInfo.validS2Len = tiles.end * S2_BASE_SIZE;
     uint32_t scaleLoop = 0;
     for (uint32_t tile = tiles.begin; tile < tiles.end; ++tile, ++loop) {
-        if ((tile - tiles.begin) % QLICommon::KScaleTiles == 0) ++scaleLoop;
+        if ((tile - tiles.begin) % QLIT::kScaleTiles == 0) ++scaleLoop;
         QLICommon::RunInfo info;
         CalcRunInfo(loop, tile, info, qScaleLoop, scaleLoop);
         if (reuseRetained) {
@@ -1007,7 +1031,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessMain()
 #endif
             uint32_t kScaleLoop = 0;
             for (int s2LoopIdx = splitCoreInfo.s2Start; s2LoopIdx <= tempLoopInfo.s2LoopEnd; s2LoopIdx++) {
-                if ((s2LoopIdx - splitCoreInfo.s2Start) % QLICommon::KScaleTiles == 0) {
+                if ((s2LoopIdx - splitCoreInfo.s2Start) % QLIT::kScaleTiles == 0) {
                     ++kScaleLoop;
                 }
 #if !V9_UBMEM
