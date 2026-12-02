@@ -342,13 +342,17 @@ def test_terminal_admission_snapshot_restores_unused_without_stale_entries():
     assert "error" in algorithm_after(rotating, before, admissions=np.array([[1, 1]]))
 
 
-def test_terminal_transfer_scopes_use_separate_final_and_prefetch_completion():
+@pytest.mark.parametrize("paired", [False, True])
+def test_terminal_transfer_scopes_use_separate_final_and_prefetch_completion(paired):
     import pytest
     import numpy as np
     from diagnostics import terminal_diagnostics
 
     t = [0] * 32
-    for index, slot in enumerate((0, 1, 2, 3, 11, 7, 15, 4, 5, 8, 26, 16, 24, 17, 10), 10):
+    order = ((0, 1, 2, 3, 6, 11, 15, 4, 12, 7, 26, 16, 8, 24, 17, 10) if paired
+             else (0, 1, 2, 3, 11, 7, 15, 4, 5, 8, 26, 16, 24, 17, 10))
+    t[31] = int(paired)
+    for index, slot in enumerate(order, 10):
         t[slot] = index * 1000
     stamps = [[t.copy() for _ in range(4)]]
     stamps[0][0][20] = 2
@@ -367,6 +371,10 @@ def test_terminal_transfer_scopes_use_separate_final_and_prefetch_completion():
     assert result["prefetch_bandwidth"]["last_cycles"] == t[17]
     assert result["prefetch_services"][0]["posted_count"] == 2
     assert result["final_counts"][0]["conflict"] == 0
+    trace = result["terminal_timeline"]["cores"]
+    assert [core["aiv"] for core in trace] == ([0, 1, 0, 1] if paired else [0, 1, 2, 3])
+    phases = [stage["name"] for stage in trace[0]["stages"]]
+    assert (phases.index("WQE_and_publish") < phases.index("output")) == paired
     dest[0, 2] = 10
     with pytest.raises(ValueError, match="overlap"):
         terminal_diagnostics(stamps, rows, posts, event.view(np.uint8), dest, 1, 656, 1000)

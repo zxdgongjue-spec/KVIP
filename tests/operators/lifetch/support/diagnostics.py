@@ -2134,7 +2134,7 @@ def summarize_transport_tail(root, transport):
 
 
 def decode_terminal_timeline(rows, clock_mhz):
-    """Decode the four-core terminal's own stamps, without inventing old stages."""
+    """Decode per-Q terminal stamps and identify each Q's physical AIV."""
     if clock_mhz <= 0:
         raise ValueError('Invalid terminal counter frequency')
     active = [(b, q, t) for b, queries in enumerate(rows) for q, t in enumerate(queries) if t[10]]
@@ -2167,7 +2167,8 @@ def decode_terminal_timeline(rows, clock_mhz):
                 start_us=(begin-origin)/clock_mhz, end_us=(end-origin)/clock_mhz,
                 duration_us=(end-begin)/clock_mhz))
             cursor = end
-        cores.append(dict(block=b*4+q, role=f'terminal b{b} Q{q+1}',
+        aiv = b*2+q%2 if t[31] else b*4+q
+        cores.append(dict(block=b*4+q, aiv=aiv, role=f'terminal b{b} Q{q+1}',
             start_us=(t[0]-origin)/clock_mhz, end_us=(t[10]-origin)/clock_mhz,
             duration_us=(t[10]-t[0])/clock_mhz, stages=stages))
     last = max(cores, key=lambda core: core['end_us'])
@@ -2196,7 +2197,8 @@ def terminal_diagnostics(stamps, rows, posts, events, destinations, service_lane
             if count:
                 if not 0 < t[15] <= t[4] <= t[24]:
                     raise ValueError('Missing terminal submission/CQ timestamps')
-                groups.append(dict(block=b*4+q, query=q+1, lane=b, entries=count,
+                groups.append(dict(block=b*4+q, aiv=b*2+q%2 if t[31] else b*4+q,
+                    query=q+1, lane=b, entries=count,
                     bytes=count*token_bytes, first_cycles=t[15], last_cycles=t[24],
                     span_us=(t[24]-t[15])/clock_mhz))
         result.append(dict(batch=b, final_counts=counts))
