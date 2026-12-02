@@ -2160,3 +2160,149 @@ Graph Replay 必须通过 Epoch 区分不同 Invocation。
 **当前 C2.1 Unified Build 已通过，但 Prefetch 端到端适配尚未完成。**
 
 这是本次架构评审必须坚持的结论。
+
+---
+
+# 十八、2026-12-02 验证基础设施修复与下一轮执行门槛
+
+本节记录架构文档提交后，针对 C1 / C2.1 验证脚本完成的实际代码修改。它们只修改验证基础设施，没有修改 Score、Local TopK、Global TopK、Finalize 或 Candidate Kernel 的执行逻辑。
+
+## 18.1 已提交的验证脚本修复
+
+当前分支新增两个提交：
+
+| 提交 | 修改文件 | 改动 |
+|---|---|---|
+| \`31991df387dc8de249ab69f7fe02cbd72089451f\` | \`run_nextgen_prefetch_p0c_c1.sh\` | CANN source 条件执行、RC 捕获、ASCEND_HOME_PATH 检查、CANN Log 入证据 |
+| \`5e6b1f08d5e47b17aaabf4f8122811c36bcb0227\` | \`run_nextgen_v4_c2_unified_build.sh\` | 补齐 Prefetch 源码 Hash、KVAF Header Hash、Candidate Runtime Test Hash 和 Prefetch API Symbol Gate |
+
+### C1 Runner 修复
+
+原脚本在 \`set -Eeuo pipefail\` 下只执行 \`set +u\`，随后直接 \`source "$CANN/set_env.sh"\`。
+
+现已改为：
+
+1. 初始化 \`USER\`。
+2. 仅在 CANN Source 阶段关闭 nounset。
+3. 将 source 放入 if 条件执行。
+4. 捕获 \`CANN_SOURCE_RC\`。
+5. 显式恢复 \`set -Eeuo pipefail\`。
+6. 检查 \`ASCEND_HOME_PATH\` 是否存在且为目录。
+7. 显式设置 \`ASCEND_HOME_PATH\` 和 \`ASCEND_CANN_PACKAGE_PATH\`。
+8. 保存 \`cann-set-env.log\`，并将其纳入最终证据 Hash。
+
+同时，C1 Source Hash 清单补入 \`test_nextgen_v3b_resource_gate.py\`。
+
+### C2.1 Source Hash 补齐
+
+新增纳入 \`source-sha256.txt\` 的文件：
+
+- \`include/context.h\`
+- \`include/nextgen_prefetch_abi.h\`
+- \`op_kernel/pipeline_types.h\`
+- \`op_kernel/nextgen_prefetch_candidate.cpp\`
+- \`op_kernel/staged_topk_classify.h\`
+- \`op_kernel/indexer/indexer_vector.h\`
+- KVAF \`kvaf_batch_get_device.h\`
+- \`nextgen_prefetch_p0_device_runtime_test.py\`
+- C1 Runner
+- C2.1 Runner
+
+原来已纳入的 \`api.h\`、\`nextgen_launch.cpp\`、\`nextgen_stage_status.h\`、\`nextgen_finalize.cpp\` 等文件继续保留。
+
+### C2.1 Prefetch Symbol Gate 补齐
+
+现在必须逐一检查以下 9 个 Prefetch Host API：
+
+1. \`kvip_nextgen_prefetch_args_bytes\`
+2. \`kvip_nextgen_prefetch_workspace_header_bytes\`
+3. \`kvip_nextgen_prefetch_workspace_layout\`
+4. \`kvip_nextgen_init_stage_status\`
+5. \`kvip_nextgen_stage_prefetch_args\`
+6. \`kvip_nextgen_stage_prefetch_workspace_header\`
+7. \`kvip_nextgen_stage_global_stage_status\`
+8. \`kvip_nextgen_prefetch_candidates_only\`
+9. \`kvip_nextgen_finalize_and_build_prefetch_candidates\`
+
+任意符号缺失时，C2.1 必须失败，不允许打印 \`C2_UNIFIED_SYMBOLS_PASS\` 或 \`C2_1_UNIFIED_BUILD_PASS\`。
+
+最终 \`evidence-sha256.txt\` 现在也覆盖：
+
+- Unified Shared Library
+- Exported Symbols
+- LDD 输出
+- compile_commands
+- default-off targets
+- Score Header Overlay
+- Source Hash Manifest
+- test_commit
+- CANN Source Log
+
+## 18.2 当前分支与代码变更边界
+
+上述两个验证脚本提交之后，分支 HEAD 为：
+
+\`\`\`
+5e6b1f08d5e47b17aaabf4f8122811c36bcb0227
+\`\`\`
+
+这两个提交均未修改 \`csrc/operators/lightning_indexer_with_fetch\` 下的算子源码。因此，Score / Local / Global / Finalize / Candidate 的算子源码仍与架构审计基线 \`9180738de3def6f60d83ea3043069ac409e8fcc4\` 一致。
+
+此前构建目录：
+
+\`\`\`
+/tmp/nextgen-v4-c21-unified.P8jnNx
+\`\`\`
+
+对应的是旧基线 \`9180738d\` 和旧 C2.1 验收脚本。它可以作为历史构建记录，但**不能代替本次新增 Prefetch Source Hash / Symbol Gate 的重新构建结果**。
+
+## 18.3 A5 环境参数
+
+最近一次确认的环境参数如下；运行前仍需检查对应路径存在：
+
+| 参数 | 路径 / 值 |
+|---|---|
+| KVIP 仓库 | \`/tmp/KVIP-nextgen-v4-b4-plan-bf8665b3\` |
+| CANN | \`/usr/local/Ascend/cann-9.2.1\` |
+| KVAF Include | \`/home/z00945955/Fuse/gitcode_proj/scripts/third_party/KVAF/access_operator/demo/aiv_batch_get/include\` |
+| Python VENV | \`/home/z00945955/Fuse/nextgen-79c6a225/venv\` |
+| Python | \`/home/z00945955/Fuse/nextgen-79c6a225/venv/bin/python\` |
+| Runtime Manifest | \`/tmp/nextgen-prefetch-p0c-c1-runtime.env\` |
+| SOC | \`Ascend950DT_9582\` |
+
+之前的构建目录和 Library 路径仅用于历史证据，不应在新 Gate 中复用为本次构建产物。
+
+## 18.4 下一轮验证顺序
+
+必须按以下顺序执行：
+
+1. 从最新分支 HEAD 建立干净隔离 Worktree。
+2. 执行 C2.1 Unified Build，确认 Prefetch 全部 9 个 API 导出。
+3. 检查 Build Commit、Source Hash、KVAF Header Hash、Library Hash 和 LDD。
+4. 在确认物理 NPU 空闲后执行 C1 Device smoke。
+5. C1 smoke 通过后，执行当前清理版 Candidate A5 Runtime（History 32K / 512K，共 20 个场景）。
+6. 再执行 C1 长序列场景（优先 v07，History 512K）。
+7. 上述 Gate 通过后，开发并执行真实 Global → Finalize → Candidate 集成测试。
+
+C1 Device 与 Candidate Runtime 仍是两个不同 Gate：
+
+- C1 Device 证明真实 Score / Local / Global 设备执行和 Host Gate。
+- Candidate Runtime 证明 Candidate Kernel，但其输入 Global StageStatus / Finalize QueryErrors 仍由测试合成。
+- 两者均通过仍不等于真实 Finalize 集成通过。
+
+在真实 Global → Finalize → Candidate 集成通过之前，不进入 WQE / SQ 实现。
+
+## 18.5 本轮状态
+
+| 项目 | 状态 |
+|---|---|
+| C1 Runner CANN 初始化修复 | 已提交，尚待 A5 执行 |
+| C2.1 Prefetch Source Hash 补齐 | 已提交，尚待 A5 执行 |
+| C2.1 Prefetch Symbol Gate 补齐 | 已提交，尚待 A5 执行 |
+| 新基线 C2.1 Build | 待执行 |
+| C1 Device | 待执行 |
+| 当前 Candidate 清理版 A5 Runtime | 待执行 |
+| 真实 Global → Finalize → Candidate | 待实现 / 待验证 |
+| WQE / SQ / CQ / Resolver | 暂不进入 |
+
+**本轮提交完成的是验证门槛修复，不是 Prefetch Runtime PASS。**
