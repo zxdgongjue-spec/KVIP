@@ -1,9 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+from types import SimpleNamespace
 
 import pytest
 
-from support.credit_ab import NO_TILE, compare, trace_rows
+from support.credit_ab import NO_TILE, compare, replay_traffic, trace_rows
+
+
+def test_replay_traffic_uses_native_binding_runtime_shape():
+    row = [0] * 256
+    row[9], row[247] = 18, 128
+    row[16:20] = [0, 5, 6, 7]
+    rows = SimpleNamespace(cpu=lambda: SimpleNamespace(numpy=lambda: [row, []]))
+    binding = SimpleNamespace(runtime_shape=SimpleNamespace(batch=1, rounds=4), rows=rows)
+
+    assert replay_traffic(binding) == [dict(windows=[0, 5, 6, 7], prefetch=18, final=128)]
 
 
 def test_cross_window_matches_row_and_ignores_drain_as_tile():

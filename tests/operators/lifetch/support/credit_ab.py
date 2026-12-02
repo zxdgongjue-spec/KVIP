@@ -11,9 +11,10 @@ NO_TILE = (1 << 20) - 1
 
 
 def replay_traffic(rotating):
+    shape = rotating.runtime_shape
     per_request = []
-    for row in rotating.rows.cpu().numpy()[:rotating.batch]:
-        windows = list(map(int, row[16:16 + rotating.rounds]))
+    for row in rotating.rows.cpu().numpy()[:shape.batch]:
+        windows = list(map(int, row[16:16 + shape.rounds]))
         prefetch, final = int(row[9]), int(row[247])
         if sum(windows) != prefetch:
             raise ValueError("Per-window WQE and per-request prefetch counters differ")
