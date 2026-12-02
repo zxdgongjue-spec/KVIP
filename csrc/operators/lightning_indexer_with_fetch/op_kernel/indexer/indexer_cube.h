@@ -40,6 +40,10 @@ public:
     __aicore__ inline void AllocEventID();
     __aicore__ inline void FreeEventID();
     __aicore__ inline void ComputeMm1(const QLICommon::RunInfo &runInfo KVIP_PIPE_PARAM_DEFAULT);
+#if KVIP_W1_L1_PREFILL && KVIP_LARGE_BATCH_LI
+    __aicore__ inline void PrefillFirstMm1(const QLICommon::RunInfo &runInfo KVIP_PIPE_PARAM_DEFAULT);
+    __aicore__ inline bool FirstMm1Prefilled() const { return firstMm1Prefilled_; }
+#endif
 
     static constexpr uint64_t KEY_BUF_NUM = 3;
     static constexpr uint64_t QUERY_BUF_NUM = 2;
@@ -104,6 +108,9 @@ protected:
     uint64_t queryL1Mte1BufIdx_ = 0;
     uint64_t l0BufIdx_ = 0;
 
+#if KVIP_W1_L1_PREFILL && KVIP_LARGE_BATCH_LI
+    bool firstMm1Prefilled_ = false;
+#endif
     bool isKeyCacheValid_ = false; // L1中是否有可复用的数据
     uint64_t keyGmStart_ = 0; // L1数据对应的GM S2偏移
     uint64_t keyLoadedSize_ = 0; // L1中实际加载的S2元素数量
@@ -153,6 +160,44 @@ QLIMatmul<QLIT>::InitMm1GlobalTensor(const GlobalTensor<int32_t> &blkTableGm, co
     keyGm_ = keyGm;
     queryGm_ = queryGm;
 }
+
+#if KVIP_W1_L1_PREFILL && KVIP_LARGE_BATCH_LI
+template <typename QLIT>
+__aicore__ inline void QLIMatmul<QLIT>::PrefillFirstMm1(const QLICommon::RunInfo &runInfo KVIP_PIPE_PARAM)
+{
+    const uint64_t start = runInfo.s2Idx * constInfo_.s2BaseSize;
+    if (s2BasicBlock_ != 256 || !runInfo.isValid || runInfo.isLastS2InnerLoop ||
+        runInfo.actMBaseSize != constInfo_.mBaseSize || constInfo_.mBaseSize != 128 ||
+        runInfo.actS2Size < start + s2BasicBlock_) {
+        return;
+    }
+
+    // Reserve the same L1 slots as ComputeMm1. The first score tile will
+    // retire these slots through the ordinary MTE1 release path.
+    AllocEventID();
+    {
+        KVIP_PIPE_SAMPLE(keyScope, pipeSample, AicKeyMte2);
+        WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + keyL1BufIdx_ % KEY_BUF_NUM);
+        KeyNd2NzForPA(s2BasicBlock_, start, runInfo);
+        SetFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
+        WaitFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
+    }
+    isKeyCacheValid_ = true;
+    keyGmStart_ = start;
+    keyLoadedSize_ = s2BasicBlock_;
+
+    {
+        KVIP_PIPE_SAMPLE(queryScope, pipeSample, AicQueryMte2);
+        ++queryL1Mte2BufIdx_;
+        queryL1Mte1BufIdx_ = queryL1Mte2BufIdx_;
+        WaitFlag<HardEvent::MTE1_MTE2>(QUERY_MTE1_MTE2_EVENT + queryL1Mte2BufIdx_ % QUERY_BUF_NUM);
+        QueryNd2Nz(runInfo.actMBaseSize, 0, runInfo);
+        SetFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
+        WaitFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
+    }
+    firstMm1Prefilled_ = true;
+}
+#endif
 
 template <typename QLIT>
 __aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &runInfo KVIP_PIPE_PARAM)
@@ -248,8 +293,13 @@ __aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &run
             keyL1BufIdx_++;
         }
     } else if (s2BasicBlock_ == 256) {
-        // 第一个s2循环 keycache置为false
-        if (runInfo.isFirstS2InnerLoop) {
+#if KVIP_W1_L1_PREFILL && KVIP_LARGE_BATCH_LI
+        const bool prefetched = firstMm1Prefilled_;
+        firstMm1Prefilled_ = false;
+#else
+        constexpr bool prefetched = false;
+#endif
+        if (runInfo.isFirstS2InnerLoop && !prefetched) {
             isKeyCacheValid_ = false;
         }
         for (uint64_t s2GmOffset = 0; s2GmOffset < s2ProcessSize; s2GmOffset += s2BasicBlock_) {
@@ -286,7 +336,7 @@ __aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &run
                                            constInfo_.mBaseSize;
                 uint64_t s1gL1SizeAlign2G = CeilAlign(s1gL1RealSize, 2 * constInfo_.gSize);
 #if !V9_UBMEM
-                if (runInfo.LoadQuery() && s2GmOffset == 0) {
+                if (!prefetched && runInfo.LoadQuery() && s2GmOffset == 0) {
 #else
                 if (runInfo.isFirstS2InnerLoop && s2GmOffset == 0) {
 #endif

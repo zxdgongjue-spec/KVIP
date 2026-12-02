@@ -31,6 +31,24 @@ __aicore__ inline void PrimeLargeBanks() {
     CrossCoreSetFlag<Flags::QLI_SYNC_MODE4, PIPE_V>(Flags::CROSS_VC_EVENT + 1);
 }
 
+#if KVIP_W1_L1_PREFILL
+template <class T>
+__aicore__ inline void QuantLightningIndexerKernel<T>::PrefillLargeFirstScore(uint32_t begin, uint32_t end) {
+    CalcGS1LoopParams(assignedRow_);
+    CalcS2LoopParams(assignedRow_, 0);
+    splitCoreInfo.s2Start = begin;
+    tempLoopInfo.s2LoopEnd = end - 1;
+    tempLoopInfo.validS2Len = end * S2_BASE_SIZE;
+    QLICommon::RunInfo info;
+    CalcRunInfo(0, begin, info, 0, 1);
+#if KVIP_STAGE_TRACE
+    const kvip_trace::ScanSample pipeSample{stageTrace_, kvip_trace::Cold, 1,
+        kvip_trace::PipeDetail(assignedRow_, kvip_trace::kAllQueries, begin)};
+#endif
+    matmulService.PrefillFirstMm1(info KVIP_PIPE_ARG);
+}
+#endif
+
 template <class T>
 __aicore__ inline void QuantLightningIndexerKernel<T>::ProcessLargeScore(uint32_t begin, uint32_t end, bool cold,
                                                                          bool loadThreshold, bool banksPrimed) {
@@ -50,7 +68,12 @@ __aicore__ inline void QuantLightningIndexerKernel<T>::ProcessLargeScore(uint32_
         }
         if (!banksPrimed) PrimeLargeBanks();
     } else {
-        matmulService.AllocEventID();
+#if KVIP_W1_L1_PREFILL
+        if (!matmulService.FirstMm1Prefilled())
+#endif
+        {
+            matmulService.AllocEventID();
+        }
     }
     uint32_t loop = 0, scaleLoop = 0;
     ScanSequenceHalf(begin, end, cold ? 0 : 2, loop, scaleLoop, true);
@@ -452,10 +475,32 @@ __aicore__ inline void CaptureLastWindowCost(const Inputs& input, uint32_t row, 
 
 template<bool DeferLastWindow, bool AutoPolicy>
 __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint32_t planCount) {
+#if KVIP_W1_L1_PREFILL
+    TPipe pipe;
+    Indexer op;
+    bool initialized = false;
+    if ASCEND_IS_AIC {
+        const auto first = large_li::Window(plan.start, plan.end, input.shape.rounds, 1);
+        if (!DeferLastWindow && !AutoPolicy && input.shape.batch == 32 && input.shape.liCores == 32 &&
+            plan.quota == 0 && first.end - first.begin >= 2) {
+            input.Init(op, pipe, plan.row, false);
+            initialized = true;
+#if KVIP_STAGE_TRACE
+            op.stageTrace_ = input.stageTrace;
+#endif
+            op.PrefillLargeFirstScore(first.begin, first.end);
+        }
+    }
+    JoinThreshold(input, plan.row, 0);
+    if (!initialized) {
+        input.Init(op, pipe, plan.row, false);
+    }
+#else
     JoinThreshold(input, plan.row, 0);
     TPipe pipe;
     Indexer op;
     input.Init(op, pipe, plan.row, false);
+#endif
     const bool overlap = large_li::CanOverlapBanks(plan.tiles, plan.quota, input.shape.rounds);
     if ASCEND_IS_AIV {
         if (overlap) QLIKernel::PrimeLargeBanks();

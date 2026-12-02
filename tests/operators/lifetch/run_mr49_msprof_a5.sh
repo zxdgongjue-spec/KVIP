@@ -46,9 +46,35 @@ if "$business_trace" && [[ " ${batches[*]} " == *" 20 "* ]]; then
   exit 2
 fi
 
+ab_arm=${KVIP_W1_AB_ARM:-}
+history=131072
+resident=16384
+iterations=1
+warmup=0
+timing_only=false
+if [[ -n "$ab_arm" ]]; then
+  if [[ "$ab_arm" != baseline && "$ab_arm" != prefill ]] || ! "$fused_only" ||
+      [[ "${batches[*]}" != 32 ]] || "$auto_devices"; then
+    echo 'W1 L1 comparison requires BS32 fused-only on a fixed device.' >&2
+    exit 2
+  fi
+  if [[ ${KVIP_W1_AB_FULL:-0} != 1 ]]; then
+    history=16384
+    resident=4096
+  fi
+  if ! "$business_trace"; then
+    timing_only=true
+    iterations=4
+    warmup=2
+  fi
+fi
+
 if "$dry_run"; then
   for batch in "${batches[@]}"; do
-    printf 'BS%s Q4 H131072 R16384 miss=10 seed=43 windows=4 prefetch=1024 rank=1024\n' "$batch"
+    printf 'BS%s Q4 H%s R%s miss=10 seed=43 windows=4 prefetch=1024 rank=1024\n' "$batch" "$history" "$resident"
+    if [[ -n "$ab_arm" ]]; then
+      printf '  arm=%s timing_only=%s calls=%s warmup=%s\n' "$ab_arm" "$timing_only" "$iterations" "$warmup"
+    fi
     if ! "$fused_only"; then printf '  LIFETCH_BS%s_SERIAL_REPLAY\n' "$batch"; fi
     printf '  LIFETCH_BS%s_FUSED_REPLAY\n' "$batch"
     if "$business_trace"; then printf '  bs%s/lifetch_business_trace.json\n' "$batch"; fi
@@ -64,6 +90,9 @@ fi
 python=${KVIP_PYTHON:-python3}
 results=${KVIP_A5_RESULTS:-$repo/tests/results/lifetch}
 deadline=${KVIP_A5_TRACE_TIMEOUT:-1800}
+if [[ -n "$ab_arm" ]]; then
+  : "${KVIP_A5_DEVICE:?Set KVIP_A5_DEVICE to a fixed container-visible device}"
+fi
 if "$auto_devices" || [[ -z ${KVIP_A5_DEVICE:-} ]]; then
   options=(--runner "$repo/tests/operators/lifetch/run_mr49_msprof_a5.sh"
            --results "$results" --jobs "${jobs:-${#batches[@]}}" --timeout "$deadline")
@@ -106,25 +135,31 @@ except (OSError, ValueError) as error:
 PYTHON
 fi
 
-msprof=$(command -v msprof)
-help=$("$msprof" --help 2>&1 || true)
-if [[ "$help" != *--task-block* ]]; then
-  echo "CANN msprof must support --task-block for per-core tracks." >&2
-  exit 2
-fi
-if grep -Eq -- '--msproftx([=[:space:],]|$)' <<< "$help"; then
-  mstx=--msproftx=on
-elif grep -Eq -- '--mstx([=[:space:],]|$)' <<< "$help"; then
-  mstx=--mstx=on
-else
-  echo "CANN msprof must support MSTX markers." >&2
-  exit 2
+if ! "$timing_only"; then
+  msprof=$(command -v msprof)
+  help=$("$msprof" --help 2>&1 || true)
+  if [[ "$help" != *--task-block* ]]; then
+    echo "CANN msprof must support --task-block for per-core tracks." >&2
+    exit 2
+  fi
+  if grep -Eq -- '--msproftx([=[:space:],]|$)' <<< "$help"; then
+    mstx=--msproftx=on
+  elif grep -Eq -- '--mstx([=[:space:],]|$)' <<< "$help"; then
+    mstx=--mstx=on
+  else
+    echo "CANN msprof must support MSTX markers." >&2
+    exit 2
+  fi
 fi
 
 cd "$repo"
 mkdir -p "$results"
 out=$(mktemp -d "$(cd "$results" && pwd -P)/mr49-msprof-device${device}.XXXXXX")
-git rev-parse HEAD >"$out/revision.txt"
+if [[ -n "$ab_arm" && -r "$repo/KVIP_W1_AB_SOURCE" ]]; then
+  cp "$repo/KVIP_W1_AB_SOURCE" "$out/revision.txt"
+else
+  git rev-parse HEAD >"$out/revision.txt"
+fi
 printf 'TRACE_ROOT=%s\n' "$out"
 
 for batch in "${batches[@]}"; do (
@@ -168,27 +203,36 @@ PYTHON
       exit 1
     fi
   fi
-  "$python" -B - "$case_dir" "$batch" "$device" "$kvaf" "$server" "$fused_only" "$business_trace" <<'PY'
+  "$python" -B - "$case_dir" "$batch" "$device" "$kvaf" "$server" "$fused_only" "$business_trace" \
+      "$ab_arm" "$history" "$resident" "$iterations" "$warmup" "$timing_only" <<'PY'
 import json
 from pathlib import Path
 import sys
 
 from workloads import configuration
 
-directory, batch, device, kvaf, server, fused_only, business_trace = sys.argv[1:]
+directory, batch, device, kvaf, server, fused_only, business_trace, arm, history, resident, iterations, warmup, timing_only = sys.argv[1:]
 config = configuration([
     'bench', '--input', 'synthetic', '--transport', 'urma', '--device', device,
     '--kvaf-root', kvaf, '--kvaf-server', server, '--output', directory,
-    '--batches', batch, '--queries', '4', '--history', '131072', '--resident', '16384',
+    '--batches', batch, '--queries', '4', '--history', history, '--resident', resident,
     '--index-heads', '32', '--miss-percent', '10', '--seed', '43',
     '--intermediate-fetches', '4', '--prefetch-tokens', '1024', '--prefetch-rank-start', '1024',
-    '--warmup', '0', '--iterations', '1',
+    '--warmup', warmup, '--iterations', iterations,
 ])
-job = vars(config) | dict(external_msprof=True, external_msprof_fused_only=fused_only == 'true')
+job = vars(config) | dict(external_msprof=timing_only != 'true', external_msprof_fused_only=fused_only == 'true')
+if arm:
+    job['w1_l1_ab_arm'] = arm
 if business_trace == 'true':
     job['business_trace_output'] = str(Path(directory) / 'lifetch_business_trace.json')
 (Path(directory) / 'config.json').write_text(json.dumps(job, default=str, indent=2) + '\n')
 PY
+  if "$timing_only"; then
+    timeout --kill-after=30s "$deadline" "$python" -B -u "$support/execution.py" "$case_dir/config.json" \
+      2>&1 | tee "$case_dir/worker.log"
+    "$python" -B "$support/w1_l1_ab.py" check "$case_dir"
+    exit 0
+  fi
   printf 'PROFILE BS%s fused_only=%s | KVAF %s\n' "$batch" "$fused_only" "$server"
   profiler=("$msprof")
   if [[ ${KVIP_A5_TRACE_DISPATCHED:-} != 1 ]]; then

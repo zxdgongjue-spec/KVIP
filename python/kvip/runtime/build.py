@@ -40,7 +40,7 @@ def build_failure(log, stage, returncode):
     )
 
 
-def build_libraries(*, cache_dir, cann, headers, soc, stage_trace=False):
+def build_libraries(*, cache_dir, cann, headers, soc, stage_trace=False, w1_l1_prefill=False):
     """Build one shape-independent binary per source/toolchain/SoC."""
     root = Path(__file__).resolve().parents[3] / "csrc/operators"
     options = dict(
@@ -50,6 +50,8 @@ def build_libraries(*, cache_dir, cann, headers, soc, stage_trace=False):
         SOC_VERSION=soc,
         KVIP_STAGE_TRACE="ON" if stage_trace else "OFF",
     )
+    if w1_l1_prefill:
+        options["KVIP_W1_L1_PREFILL"] = "ON"
     digest = hashlib.sha256(json.dumps(options, sort_keys=True).encode())
     for relative in (
         "version.info",

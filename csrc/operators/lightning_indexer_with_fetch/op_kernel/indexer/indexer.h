@@ -105,6 +105,9 @@ public:
     __aicore__ inline void ProcessLargeScore(uint32_t begin, uint32_t end, bool cold, bool loadThreshold = true,
                                             bool banksPrimed = false);
     __aicore__ inline void ProcessLargeThreshold(uint32_t query);
+#if KVIP_W1_L1_PREFILL
+    __aicore__ inline void PrefillLargeFirstScore(uint32_t begin, uint32_t end);
+#endif
 #endif
 #endif
 private:
