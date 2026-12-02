@@ -22,8 +22,9 @@ STAGE_STATUS_BYTES = 4096
 QUERY_ERROR_STRIDE = 32
 FINALIZE_EPOCH_WORD = 2
 PREFETCH_MAGIC = 0x50524631
-PREFETCH_ABI_VERSION = 1
+PREFETCH_ABI_VERSION = 2
 PREFETCH_FLAG_VALIDATE_GLOBAL_STATUS = 1
+PREFETCH_FLAG_VALIDATE_UPSTREAM_STATUS = 2
 PHASE_FILTERED = 1
 PHASE_FAILED = 3
 STATUS_COMPLETE = 1
@@ -32,6 +33,7 @@ ERR_INVALID_TOKEN = 1 << 0
 ERR_FINALIZE = 1 << 16
 ERR_FINALIZE_INCOMPLETE = 1 << 17
 ERR_GLOBAL_STAGE_INCOMPLETE = 1 << 18
+ERR_UPSTREAM_STAGE_INCOMPLETE = 1 << 19
 
 
 class RuntimeShape(ct.Structure):
@@ -110,6 +112,11 @@ class NextgenPrefetchArgs(ct.Structure):
         ("workspace_bytes", ct.c_uint64),
         ("global_stage_status", ct.c_uint64),
         ("global_stage_status_bytes", ct.c_uint64),
+        ("score_stage_status", ct.c_uint64),
+        ("score_stage_status_bytes", ct.c_uint64),
+        ("local_stage_status", ct.c_uint64),
+        ("local_stage_status_bytes", ct.c_uint64),
+        ("reserved", ct.c_uint64 * 4),
     ]
 
 
@@ -253,9 +260,9 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     assert ct.sizeof(RuntimeShape) == 80
     assert ct.sizeof(RotatingContext) == 352
     assert ct.sizeof(StreamingArgs) == 256
-    assert ct.sizeof(NextgenPrefetchArgs) == 128
+    assert ct.sizeof(NextgenPrefetchArgs) == 192
     assert ct.sizeof(PrefetchWorkspaceHeader) == 128
-    assert int(api["args_bytes"]()) == 128
+    assert int(api["args_bytes"]()) == 192
     assert int(api["header_bytes"]()) == 128
 
     # Allocate all device-visible objects with the ABI-required alignment.
@@ -269,7 +276,7 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     workspace_bytes = int(header.total_bytes)
 
     dev_workspace = aligned_buffer(torch, workspace_bytes, 128, device=device)
-    dev_args = aligned_buffer(torch, 128, 64, device=device)
+    dev_args = aligned_buffer(torch, 192, 64, device=device)
     dev_context = aligned_buffer(torch, ct.sizeof(RotatingContext), 64, device=device)
     dev_stream_args = aligned_buffer(torch, ct.sizeof(StreamingArgs), 128, device=device)
     dev_bindings = aligned_buffer(torch, 16 * 8, 64, device=device).view(torch.uint64)
@@ -279,6 +286,8 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     dev_locations = aligned_buffer(torch, BATCH * QUERIES * TOPK * 4, 128,
                                    device=device).view(torch.int32).reshape(BATCH, QUERIES, TOPK)
     dev_status = aligned_buffer(torch, STAGE_STATUS_BYTES, 64, device=device).view(torch.int32)
+    dev_score_status = aligned_buffer(torch, STAGE_STATUS_BYTES, 64, device=device).view(torch.int32)
+    dev_local_status = aligned_buffer(torch, STAGE_STATUS_BYTES, 64, device=device).view(torch.int32)
     dev_query_errors = aligned_buffer(
         torch, BATCH * QUERIES * QUERY_ERROR_STRIDE * 4, 128,
         device=device).view(torch.int32).reshape(BATCH * QUERIES, QUERY_ERROR_STRIDE)
@@ -293,10 +302,12 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
         torch, BATCH * QUERIES * TOPK * 4, 64, pin=True
     ).view(torch.int32).reshape(BATCH, QUERIES, TOPK)
     host_status = aligned_buffer(torch, STAGE_STATUS_BYTES, 64, pin=True).view(torch.int32)
+    host_score_status = aligned_buffer(torch, STAGE_STATUS_BYTES, 64, pin=True).view(torch.int32)
+    host_local_status = aligned_buffer(torch, STAGE_STATUS_BYTES, 64, pin=True).view(torch.int32)
     host_query_errors = aligned_buffer(
         torch, BATCH * QUERIES * QUERY_ERROR_STRIDE * 4, 128, pin=True
     ).view(torch.int32).reshape(BATCH * QUERIES, QUERY_ERROR_STRIDE)
-    host_args = aligned_buffer(torch, 128, 64, pin=True)
+    host_args = aligned_buffer(torch, 192, 64, pin=True)
 
     dev_context_metadata = aligned_buffer(torch, 4096, 128, device=device)
     dev_query_bitmaps = aligned_buffer(
@@ -467,7 +478,23 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
     scenarios.append(("stale_global_epoch", epoch, TOPK, topk, locations,
                       expected, stage_mutation, None))
 
-    # 10. A stale Finalize epoch fails only its owning request.
+    # 10. A stale Score lane invalidates the batch-wide upstream contract.
+    epoch += 1
+    topk, locations, put = make_fixture(np, history)
+    for b in range(BATCH):
+        put(b, 0, 0, RESIDENT + b * 32 + 22)
+    scenarios.append(("stale_score_epoch", epoch, TOPK, topk, locations,
+                      {b: failure(ERR_UPSTREAM_STAGE_INCOMPLETE) for b in range(BATCH)}, None, None))
+
+    # 11. A stale Local lane also invalidates the batch-wide upstream contract.
+    epoch += 1
+    topk, locations, put = make_fixture(np, history)
+    for b in range(BATCH):
+        put(b, 0, 0, RESIDENT + b * 32 + 23)
+    scenarios.append(("stale_local_epoch", epoch, TOPK, topk, locations,
+                      {b: failure(ERR_UPSTREAM_STAGE_INCOMPLETE) for b in range(BATCH)}, None, None))
+
+    # 12. A stale Finalize epoch fails only its owning request.
     epoch += 1
     topk, locations, put = make_fixture(np, history)
     expected = {}
@@ -484,6 +511,12 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
         stage_np[:, 0] = epoch
         stage_np[:, 1] = epoch
         stage_np[:, 2] = STATUS_COMPLETE
+        score_stage_np = stage_np.copy()
+        local_stage_np = stage_np.copy()
+        if name == "stale_score_epoch":
+            score_stage_np[7, 1] = epoch - 1
+        if name == "stale_local_epoch":
+            local_stage_np[11, 1] = epoch - 1
         if name == "cross_query_dedup":
             # Empty Global TopK lane is valid and must not poison the request.
             stage_np[3, 2] = STATUS_EMPTY
@@ -502,6 +535,8 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
         host_topk.view(torch.int32).numpy()[:] = topk_np
         host_locations.view(torch.int32).numpy()[:] = locations_np
         host_status.view(torch.int32).numpy().view(np.uint32).reshape(STAGE_LANES, 16)[:] = stage_np
+        host_score_status.view(torch.int32).numpy().view(np.uint32).reshape(STAGE_LANES, 16)[:] = score_stage_np
+        host_local_status.view(torch.int32).numpy().view(np.uint32).reshape(STAGE_LANES, 16)[:] = local_stage_np
         host_query_errors.view(torch.int32).numpy().view(np.uint32).reshape(
             BATCH * QUERIES, QUERY_ERROR_STRIDE)[:] = errors_np
 
@@ -510,6 +545,8 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
         dev_topk.copy_(host_topk, non_blocking=True)
         dev_locations.copy_(host_locations, non_blocking=True)
         dev_status.copy_(host_status, non_blocking=True)
+        dev_score_status.copy_(host_score_status, non_blocking=True)
+        dev_local_status.copy_(host_local_status, non_blocking=True)
         dev_query_errors.copy_(host_query_errors, non_blocking=True)
 
         # First isolate H2D/ABI fixture correctness before blaming Candidate.
@@ -572,16 +609,20 @@ def run_history_suite(torch, np, lib, api, stream, device, history, epoch_base):
         prefetch.candidate_capacity = TOPK
         prefetch.service_blocks = BATCH
         prefetch.wqe_bank_size = 256
-        prefetch.flags = PREFETCH_FLAG_VALIDATE_GLOBAL_STATUS
         prefetch.workspace_bytes = workspace_bytes
         prefetch.global_stage_status = dev_status.data_ptr()
         prefetch.global_stage_status_bytes = STAGE_STATUS_BYTES
+        prefetch.score_stage_status = dev_score_status.data_ptr()
+        prefetch.score_stage_status_bytes = STAGE_STATUS_BYTES
+        prefetch.local_stage_status = dev_local_status.data_ptr()
+        prefetch.local_stage_status_bytes = STAGE_STATUS_BYTES
+        prefetch.flags = PREFETCH_FLAG_VALIDATE_GLOBAL_STATUS | PREFETCH_FLAG_VALIDATE_UPSTREAM_STATUS
         ct.memmove(host_args.data_ptr(), ct.byref(prefetch), ct.sizeof(prefetch))
 
         stage_rc = api["stage_args"](
             ct.c_void_p(host_args.data_ptr()),
             ct.c_void_p(dev_args.data_ptr()),
-            128,
+            192,
             ct.c_void_p(stream.npu_stream),
         )
         assert stage_rc == 0, (name, "stage args", stage_rc)

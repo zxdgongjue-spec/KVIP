@@ -73,3 +73,14 @@ Host source-contract tests verify that all ownership/output checks precede the f
 - Fill A.locations and B.queryErrors / B.queryBitmaps with distinct canaries.
 - Launch the Prefetch Finalize + Candidate wrapper.
 - Expected: no change to A.locations, B.queryErrors, or B.queryBitmaps; Candidate must not report a Filtered request from an old Finalize epoch.
+
+
+## P0-2 audit repair: explicit Score / Local / Global completion contract
+
+Prefetch ABI is now version 2 (192 bytes). It carries independent Score and Local `StageLaneStatus[64]` pointers and byte sizes in addition to the existing Global status array. All three arrays must carry the same nonzero invocation epoch.
+
+Before Finalize consumes any Global TopK row, it validates all 64 physical AIV-lane records from Score and Local: expected epoch, published epoch, Complete/Empty code, and zero error. A failed upstream lane causes a per-query `kFinalizeUpstreamStageIncomplete` record and skips classification. Candidate repeats the whole-stage gate so the standalone Candidate diagnostic entry cannot accept a synthetic or stale Finalize record when Score/Local are incomplete.
+
+The A5 Candidate synthetic test now stages three independent status arrays and adds stale-Score and stale-Local cases. This verifies consumer-side rejection with synthetic records; it does not yet replace the next required true Score → Local → Global → Finalize → Candidate Eager integration test.
+
+Host callers must pass the exact Score/Local completion buffers used by the current invocation and retain them until Finalize/Candidate finish. The status arrays must not be reused or have expected epochs rewritten while downstream consumers are in flight.

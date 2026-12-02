@@ -139,4 +139,31 @@ for name, passed in candidate_checks.items():
     require(passed, name)
     print(f"PASS {name}")
 
+abi_path = root / "csrc/operators/lightning_indexer_with_fetch/include/nextgen_prefetch_abi.h"
+abi_source = abi_path.read_text(encoding="utf-8")
+finalize_source = (root / "csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_finalize.cpp").read_text(encoding="utf-8")
+candidate_source = (root / "csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_candidate.cpp").read_text(encoding="utf-8")
+
+require("kPrefetchAbiVersion = 2" in abi_source, "Prefetch ABI version is not 2")
+require("sizeof(NextgenPrefetchArgs) == 192" in abi_source, "Prefetch ABI size is not 192")
+for field in ("score_stage_status", "score_stage_status_bytes",
+              "local_stage_status", "local_stage_status_bytes"):
+    require(field in abi_source, f"missing ABI field {field}")
+require("IsStageArrayReadyForFinalize" in finalize_source,
+        "Finalize does not validate Score/Local stage arrays")
+require("kFinalizeUpstreamStageIncomplete" in finalize_source,
+        "Finalize does not publish upstream stage failure")
+require("IsStageArrayReadyForCandidate" in candidate_source,
+        "Candidate does not validate Score/Local stage arrays")
+require("kCandidateUpstreamStageIncomplete" in candidate_source,
+        "Candidate does not fail requests on upstream stage failure")
+require("stale_score_epoch" in (root / "tests/operators/lifetch/experiments/nextgen_prefetch_p0_device_runtime_test.py").read_text(encoding="utf-8"),
+        "missing stale Score runtime scenario")
+require("stale_local_epoch" in (root / "tests/operators/lifetch/experiments/nextgen_prefetch_p0_device_runtime_test.py").read_text(encoding="utf-8"),
+        "missing stale Local runtime scenario")
+print("PASS Prefetch ABI v2 carries independent Score/Local status buffers")
+print("PASS Finalize gates on all 64 Score and Local lanes")
+print("PASS Candidate gates on all 64 Score and Local lanes")
+print("PASS A5 synthetic Candidate runtime covers stale Score and Local epochs")
+
 print("NEXTGEN_PREFETCH_REUSE_P1_SOURCE_CONTRACT_PASS")

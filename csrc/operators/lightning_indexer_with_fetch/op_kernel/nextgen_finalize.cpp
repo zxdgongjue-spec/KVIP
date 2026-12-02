@@ -22,6 +22,29 @@ using Type=QLIType<fp8_e4m3fn_t,fp8_e4m3fn_t,int32_t,true,
     LI_LAYOUT::BSND,LI_LAYOUT::PA_BSND,bfloat16_t,float,float,uint16_t>;
 
 constexpr uint32_t kFinalizeGlobalStageIncomplete = 1U << 18;
+constexpr uint32_t kFinalizeUpstreamStageIncomplete = 1U << 19;
+
+__aicore__ inline bool IsStageArrayReadyForFinalize(
+    uint64_t address, uint64_t bytes, uint32_t expected_epoch) {
+    if (!address || (address & 63U) != 0U ||
+        bytes != nextgen::kStageStatusBytes || expected_epoch == 0U) {
+        return false;
+    }
+    auto base = reinterpret_cast<__gm__ uint32_t*>(address);
+    for (uint32_t lane = 0; lane < nextgen::kStageStatusLanes; ++lane) {
+        auto status = base + lane * nextgen::kStageStatusWords;
+        const uint32_t expected = ReadGmByPassDCache<uint32_t>(status);
+        const uint32_t published = ReadGmByPassDCache<uint32_t>(status + 1);
+        const uint32_t code = ReadGmByPassDCache<uint32_t>(status + 2);
+        const uint32_t error = ReadGmByPassDCache<uint32_t>(status + 5);
+        if (expected != expected_epoch || published != expected_epoch ||
+            error != 0U ||
+            (code != nextgen::kStageComplete && code != nextgen::kStageEmpty)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 __aicore__ inline bool IsGlobalStageReadyForFinalize(
     __gm__ const nextgen::NextgenPrefetchArgs* prefetch, uint32_t query) {
@@ -105,8 +128,18 @@ __aicore__ inline void RunLiFinalize(GM_ADDR bindings, GM_ADDR prefetch_args_add
             !prefetch->global_stage_status ||
             (prefetch->global_stage_status & 63U) != 0U ||
             prefetch->global_stage_status_bytes != nextgen::kStageStatusBytes ||
-            (prefetch->flags & nextgen::kPrefetchFlagValidateGlobalStatus) == 0U ||
-            (prefetch->flags & ~nextgen::kPrefetchFlagValidateGlobalStatus) != 0U) {
+            !prefetch->score_stage_status ||
+            (prefetch->score_stage_status & 63U) != 0U ||
+            prefetch->score_stage_status_bytes != nextgen::kStageStatusBytes ||
+            !prefetch->local_stage_status ||
+            (prefetch->local_stage_status & 63U) != 0U ||
+            prefetch->local_stage_status_bytes != nextgen::kStageStatusBytes ||
+            (prefetch->flags & (nextgen::kPrefetchFlagValidateGlobalStatus |
+                                nextgen::kPrefetchFlagValidateUpstreamStatus)) !=
+                (nextgen::kPrefetchFlagValidateGlobalStatus |
+                 nextgen::kPrefetchFlagValidateUpstreamStatus) ||
+            (prefetch->flags & ~(nextgen::kPrefetchFlagValidateGlobalStatus |
+                                 nextgen::kPrefetchFlagValidateUpstreamStatus)) != 0U) {
             return;
         }
         for (uint32_t i = 0; i < 8; ++i) {
@@ -156,6 +189,23 @@ __aicore__ inline void RunLiFinalize(GM_ADDR bindings, GM_ADDR prefetch_args_add
         }
         kvaf_device::CleanCacheLines(
             reinterpret_cast<__gm__ uint8_t*>(error_word), 128);
+
+        // Same-stream ordering does not prove upstream business success.
+        // Validate every physical AIV lane from both producer stages before
+        // any query consumes the logical Global TopK rows.
+        if (!IsStageArrayReadyForFinalize(
+                prefetch->score_stage_status,
+                prefetch->score_stage_status_bytes,
+                prefetch->expected_global_epoch) ||
+            !IsStageArrayReadyForFinalize(
+                prefetch->local_stage_status,
+                prefetch->local_stage_status_bytes,
+                prefetch->expected_global_epoch)) {
+            error_word[0] = kFinalizeUpstreamStageIncomplete;
+            kvaf_device::CleanCacheLines(
+                reinterpret_cast<__gm__ uint8_t*>(error_word), 128);
+            return;
+        }
 
         // Device-side pre-consumption Gate: never call FinalizeExternalTopK
         // with a stale, incomplete, empty-invalid, or failed Global TopK row.

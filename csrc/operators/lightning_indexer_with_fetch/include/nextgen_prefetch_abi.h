@@ -10,7 +10,7 @@
 namespace nextgen {
 
 constexpr uint32_t kPrefetchMagic = 0x50524631U;  // "PRF1"
-constexpr uint32_t kPrefetchAbiVersion = 1;
+constexpr uint32_t kPrefetchAbiVersion = 2;
 constexpr uint32_t kPrefetchAlignment = 128;
 constexpr uint32_t kPrefetchQueries = 4;
 constexpr uint32_t kPrefetchTopK = 2048;
@@ -19,6 +19,7 @@ constexpr uint32_t kPrefetchWqeBankSize = 256;
 constexpr uint32_t kPrefetchQueryErrorStrideWords = 32;
 constexpr uint32_t kPrefetchQueryFinalizeEpochWord = 2;
 constexpr uint32_t kPrefetchFlagValidateGlobalStatus = 1U << 0;
+constexpr uint32_t kPrefetchFlagValidateUpstreamStatus = 1U << 1;
 
 
 enum PrefetchPhase : uint32_t {
@@ -74,15 +75,23 @@ struct alignas(64) NextgenPrefetchArgs {
     uint32_t reserved0;
 
     uint64_t workspace_bytes;       // caller-provided allocation size in bytes
-    uint64_t global_stage_status;   // StageLaneStatus[64], same expected epoch
+    uint64_t global_stage_status;   // Global StageLaneStatus[64]
     uint64_t global_stage_status_bytes; // exactly kStageStatusBytes
+
+    // Score and Local publish physical AIV-lane status; Global publishes
+    // logical query-row status. All three arrays use expected_global_epoch.
+    uint64_t score_stage_status;       // Score StageLaneStatus[64]
+    uint64_t score_stage_status_bytes; // exactly kStageStatusBytes
+    uint64_t local_stage_status;       // Local StageLaneStatus[64]
+    uint64_t local_stage_status_bytes; // exactly kStageStatusBytes
+    uint64_t reserved[4];
 };
 #if !defined(__CCE_AICORE__)
 static_assert(std::is_standard_layout_v<NextgenPrefetchArgs>);
 static_assert(std::is_trivially_copyable_v<NextgenPrefetchArgs>);
 #endif
 static_assert(alignof(NextgenPrefetchArgs) == 64);
-static_assert(sizeof(NextgenPrefetchArgs) == 128);
+static_assert(sizeof(NextgenPrefetchArgs) == 192);
 static_assert(offsetof(NextgenPrefetchArgs, context) == 0);
 static_assert(offsetof(NextgenPrefetchArgs, magic) == 40);
 static_assert(offsetof(NextgenPrefetchArgs, batch) == 56);
@@ -91,6 +100,11 @@ static_assert(offsetof(NextgenPrefetchArgs, service_blocks) == 88);
 static_assert(offsetof(NextgenPrefetchArgs, workspace_bytes) == 104);
 static_assert(offsetof(NextgenPrefetchArgs, global_stage_status) == 112);
 static_assert(offsetof(NextgenPrefetchArgs, global_stage_status_bytes) == 120);
+static_assert(offsetof(NextgenPrefetchArgs, score_stage_status) == 128);
+static_assert(offsetof(NextgenPrefetchArgs, score_stage_status_bytes) == 136);
+static_assert(offsetof(NextgenPrefetchArgs, local_stage_status) == 144);
+static_assert(offsetof(NextgenPrefetchArgs, local_stage_status_bytes) == 152);
+static_assert(offsetof(NextgenPrefetchArgs, reserved) == 160);
 
 // The header and all payload sections are independently 128-byte aligned.
 // Offsets are relative to the beginning of the Workspace allocation.

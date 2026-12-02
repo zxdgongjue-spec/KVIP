@@ -21,6 +21,7 @@ constexpr uint32_t kCandidateInvalidToken = 1U << 0;
 constexpr uint32_t kCandidateFinalizeError = 1U << 16;
 constexpr uint32_t kCandidateFinalizeIncomplete = 1U << 17;
 constexpr uint32_t kCandidateGlobalStageIncomplete = 1U << 18;
+constexpr uint32_t kCandidateUpstreamStageIncomplete = 1U << 19;
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(kCandidateThreads)
 inline void ClearCandidateBitmap(__gm__ uint32_t* bitmap, uint32_t words) {
@@ -220,6 +221,18 @@ __aicore__ inline bool ValidateCandidateArgs(
         !args->global_stage_status ||
         (args->global_stage_status & 63U) != 0U ||
         args->global_stage_status_bytes != kStageStatusBytes ||
+        !args->score_stage_status ||
+        (args->score_stage_status & 63U) != 0U ||
+        args->score_stage_status_bytes != kStageStatusBytes ||
+        !args->local_stage_status ||
+        (args->local_stage_status & 63U) != 0U ||
+        args->local_stage_status_bytes != kStageStatusBytes ||
+        (args->flags & (kPrefetchFlagValidateGlobalStatus |
+                        kPrefetchFlagValidateUpstreamStatus)) !=
+            (kPrefetchFlagValidateGlobalStatus |
+             kPrefetchFlagValidateUpstreamStatus) ||
+        (args->flags & ~(kPrefetchFlagValidateGlobalStatus |
+                         kPrefetchFlagValidateUpstreamStatus)) != 0U ||
         args->token_bytes != ctx->shape.tokenBytes ||
         block >= args->batch) {
         return false;
@@ -277,6 +290,27 @@ __aicore__ inline bool ValidateCandidateArgs(
         header->total_bytes >= sizeof(PrefetchWorkspaceHeader) &&
         (header->total_bytes % kPrefetchAlignment) == 0U &&
         header->total_bytes <= args->workspace_bytes;
+}
+
+__aicore__ inline bool IsStageArrayReadyForCandidate(
+    uint64_t address, uint64_t bytes, uint32_t expected_epoch) {
+    if (!address || (address & 63U) != 0U ||
+        bytes != kStageStatusBytes || expected_epoch == 0U) {
+        return false;
+    }
+    auto base = reinterpret_cast<__gm__ uint32_t*>(address);
+    for (uint32_t lane = 0; lane < kStageStatusLanes; ++lane) {
+        auto status = base + lane * kStageStatusWords;
+        const uint32_t expected = ReadGmByPassDCache<uint32_t>(status);
+        const uint32_t published = ReadGmByPassDCache<uint32_t>(status + 1);
+        const uint32_t code = ReadGmByPassDCache<uint32_t>(status + 2);
+        const uint32_t error = ReadGmByPassDCache<uint32_t>(status + 5);
+        if (expected != expected_epoch || published != expected_epoch ||
+            error != 0U || (code != kStageComplete && code != kStageEmpty)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 __aicore__ inline void PublishCandidateValidationStatus(
@@ -359,6 +393,14 @@ __aicore__ inline void RunPrefetchCandidateKernel(
         reinterpret_cast<__gm__ uint8_t*>(request_status),
         kPrefetchQueries * sizeof(StageLaneStatus));
     uint32_t stage_error = 0U;
+    if (!IsStageArrayReadyForCandidate(
+            args->score_stage_status, args->score_stage_status_bytes,
+            args->expected_global_epoch) ||
+        !IsStageArrayReadyForCandidate(
+            args->local_stage_status, args->local_stage_status_bytes,
+            args->expected_global_epoch)) {
+        stage_error |= kCandidateUpstreamStageIncomplete;
+    }
     for (uint32_t q = 0; q < kPrefetchQueries; ++q) {
         const auto& status = request_status[q];
         if (status.expected_epoch != args->expected_global_epoch ||
