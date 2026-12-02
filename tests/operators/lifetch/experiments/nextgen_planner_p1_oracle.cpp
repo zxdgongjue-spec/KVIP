@@ -395,8 +395,12 @@ EffectiveResult choose_effective_targets_summary(
     std::sort(targets.begin(), targets.end());
     targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
 
-    std::vector<CostOnlySummary> best_by_load(
-        static_cast<size_t>(g.upper) + 1U);
+    constexpr int kMaxHistoryTiles = 524288 / TILE;
+    constexpr size_t kMaxTargetSummaries = 256;
+    std::array<int, kMaxHistoryTiles + 1> slot_for_load{};
+    slot_for_load.fill(-1);
+    std::array<CostOnlySummary, kMaxTargetSummaries> summaries{};
+    size_t summary_count = 0;
     const auto order = effective_order(g);
     uint32_t best_max_tiles = std::numeric_limits<uint32_t>::max();
     int feasible_count = 0;
@@ -406,12 +410,19 @@ EffectiveResult choose_effective_targets_summary(
         if (!effective_capacity_summary(g, order, target, f)) {
             continue;
         }
-        require(f.max_tiles < best_by_load.size(),
-                "Feature-only max_tiles exceeds summary table");
+        require(f.max_tiles <= static_cast<uint32_t>(kMaxHistoryTiles),
+                "Feature-only max_tiles exceeds fixed summary map");
         ++feasible_count;
         best_max_tiles = std::min(best_max_tiles, f.max_tiles);
 
-        auto& slot = best_by_load[f.max_tiles];
+        int slot_index = slot_for_load[f.max_tiles];
+        if (slot_index < 0) {
+            require(summary_count < summaries.size(),
+                    "Feature-only target summary capacity exceeded");
+            slot_index = static_cast<int>(summary_count++);
+            slot_for_load[f.max_tiles] = slot_index;
+        }
+        auto& slot = summaries[static_cast<size_t>(slot_index)];
         const double predicted = cost(f, g, Effective, 1);
         const auto key = std::make_tuple(
             predicted, f.n, f.candidates, f.max_tiles, target);
@@ -440,8 +451,8 @@ EffectiveResult choose_effective_targets_summary(
 
     int selected = -1;
     std::tuple<double, uint32_t, uint32_t, uint32_t, int> best_key{};
-    for (int load = 0; load < static_cast<int>(best_by_load.size()); ++load) {
-        const auto& slot = best_by_load[load];
+    for (size_t i = 0; i < summary_count; ++i) {
+        const auto& slot = summaries[i];
         if (!slot.valid ||
             100U * slot.max_tiles > 105U * best_max_tiles) {
             continue;
@@ -450,14 +461,14 @@ EffectiveResult choose_effective_targets_summary(
             slot.predicted, slot.n, slot.candidates,
             slot.max_tiles, slot.target);
         if (selected < 0 || key < best_key) {
-            selected = load;
+            selected = static_cast<int>(i);
             best_key = key;
         }
     }
     require(selected >= 0,
             "Feature-only search selected no admissible candidate");
 
-    const auto& winner = best_by_load[selected];
+    const auto& winner = summaries[static_cast<size_t>(selected)];
     Plan selected_plan;
     require(effective_capacity(g, order, winner.target, selected_plan),
             "Feature-only winning Target could not be rebuilt");
