@@ -75,18 +75,23 @@ __aicore__ inline void ExportWindowCold(uint32_t query) {
     if(valid>runtimeShape_.history)valid=runtimeShape_.history;
     // The complete Top2048 remains untouched for the next incremental window.
     auto compact=incrementalNew_.template ReinterpretCast<uint32_t>();
-    auto recent=kvip_recent_index::RecentRange(ctx,query/4,valid);
-    uint32_t coveredCount;
-    uint32_t rank=WindowRank(ctx, valid, rankEnd0_, rankEnd1_, rankHalf_, recent, coveredCount);
-    if(rankTrace_ && rankedEpoch_<32) {
-        uint32_t ready=kvip_coverage::Covered(uint32_t(rankReady_),uint32_t(rankReady_>>32),runtimeShape_.resident,valid,rankHalf_,recent.begin,recent.end);
-        uint64_t record=uint64_t(ready)|(uint64_t(coveredCount)<<18)|(uint64_t(rank)<<36);
-        if(runtimeShape_.history>=(1U<<18))
-            record=(1ULL<<63)|uint64_t(ready)|(uint64_t(coveredCount)<<26)|(uint64_t(rank-1)<<52);
-        auto trace=reinterpret_cast<__gm__ uint64_t*>(ctx->incremental+
-            runtimeShape_.batch*(512+4*2048*6+1024+(runtimeShape_.history+255)/256*32));
-        trace[query*32+rankedEpoch_]=record;
-        kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(trace+query*32+rankedEpoch_),8);
+    // The Hot window contains the resident prefix and seeded tail only.
+    uint32_t rank = ctx->prefetchRankStart ? uint32_t(ctx->prefetchRankStart) : 1024;
+    if (rankedEpoch_ || !runtimeShape_.rounds || rankTrace_) {
+        auto recent=kvip_recent_index::RecentRange(ctx,query/4,valid);
+        uint32_t coveredCount;
+        rank=WindowRank(ctx, valid, rankEnd0_, rankEnd1_, rankHalf_, recent, coveredCount);
+        if(rankTrace_ && rankedEpoch_<32) {
+            uint32_t ready=kvip_coverage::Covered(uint32_t(rankReady_), uint32_t(rankReady_ >> 32),
+                runtimeShape_.resident, valid, rankHalf_, recent.begin, recent.end);
+            uint64_t record=uint64_t(ready)|(uint64_t(coveredCount)<<18)|(uint64_t(rank)<<36);
+            if(runtimeShape_.history>=(1U<<18))
+                record=(1ULL<<63)|uint64_t(ready)|(uint64_t(coveredCount)<<26)|(uint64_t(rank-1)<<52);
+            auto trace=reinterpret_cast<__gm__ uint64_t*>(ctx->incremental+
+                runtimeShape_.batch*(512+4*2048*6+1024+(runtimeShape_.history+255)/256*32));
+            trace[query*32+rankedEpoch_]=record;
+            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(trace+query*32+rankedEpoch_),8);
+        }
     }
     uint32_t b=query/4;
     auto covered=reinterpret_cast<__gm__ uint32_t*>(kvip_prefetch_rank::CoveredAddress(
@@ -285,13 +290,13 @@ __aicore__ inline void PreloadIncremental(uint32_t half) {
     if(half && (prior[0]!=prior[1] || ends[0]!=ends[1])) {
     while(base<Max(ends[0],half?ends[1]:ends[0])) {
         if(!half)break;
-        auto slice=rotating::SequenceSliceAt(base,runtimeShape_.resident,half);
+        auto slice=rotating::SequenceSliceAt(base, runtimeShape_.resident, half);
         if(base<prior[slice.shard]){base=Min(slice.end,prior[slice.shard]);continue;}
         limit=Min(slice.end,ends[slice.shard]);
         if(base>=limit){base=slice.end;continue;}
         uint32_t next=limit;
         while(next<Max(ends[0],ends[1]) && next-base<kIncrementalInputTokens) {
-            auto following=rotating::SequenceSliceAt(next,runtimeShape_.resident,half);
+            auto following=rotating::SequenceSliceAt(next, runtimeShape_.resident, half);
             if(next<prior[following.shard] || next>=ends[following.shard])break;
             uint32_t stop=Min(following.end,ends[following.shard]);
             if(stop<=next)break;
@@ -389,12 +394,13 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
     auto countLocal=maskLocal[rawCapacity/8].template ReinterpretCast<uint32_t>();
     uint32_t packed=0,packBase=0;
     const uint16_t cutoff=uint16_t(incrementalMetadataActive_?incrementalMetadata_.GetValue(mi+2):meta[2]);
+    const auto seeded = kvip_recent_index::RecentRange(ctx, batch, mappedValid_);
     Duplicate(mrgValueLocal_[2048],uint16_t(0),trunkLen_);
     for (uint32_t base=Min(prior[0],half?prior[1]:prior[0]);base<Max(end0,half?end1:end0);) {
         uint32_t shard=0,limit=end0;
         bool contiguous=!half || (prior[0]==prior[1] && end0==end1);
         if (half && !contiguous) {
-            auto slice=rotating::SequenceSliceAt(base,runtimeShape_.resident,half);
+            auto slice=rotating::SequenceSliceAt(base, runtimeShape_.resident, half);
             shard=slice.shard;limit=Min(slice.end,ends[shard]);
             if (base<prior[shard]) {base=Min(slice.end,prior[shard]);continue;}
             if (base>=limit) {base=slice.end;continue;}
@@ -404,7 +410,7 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
         if(half && !contiguous) {
             uint32_t next=limit;
             while(next<Max(end0,end1) && next-base<rawCapacity) {
-                auto slice=rotating::SequenceSliceAt(next,runtimeShape_.resident,half);
+                auto slice=rotating::SequenceSliceAt(next, runtimeShape_.resident, half);
                 if(next<prior[slice.shard] || next>=ends[slice.shard])break;
                 uint32_t stop=Min(slice.end,ends[slice.shard]);
                 if(stop<=next)break;
@@ -425,7 +431,6 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
         DataCopy(rawLocal,raw[base],n);DataCopy(maskLocal,bitmap[base/8],n/8);
         SetFlag<HardEvent::MTE2_V>(EVENT_ID5);WaitFlag<HardEvent::MTE2_V>(EVENT_ID5);
         }
-        auto seeded=kvip_recent_index::RecentRange(reinterpret_cast<__gm__ rotating::Context*>(rotationContext_),query/4,mappedValid_);
         if(base<seeded.end && base+n>seeded.begin) {
             kvip_recent_index::ExcludeSeeded(reinterpret_cast<__ubuf__ uint16_t*>(maskLocal.GetPhyAddr()),base,n,seeded.begin,seeded.end);
             PipeBarrier<PIPE_V>();
@@ -516,9 +521,15 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
         }
         }
         uint32_t stop=base+n;
-        if(contiguous && (!half || (stop-runtimeShape_.resident)%(2*half)==0)) {prior[0]=stop;prior[1]=stop;base=stop;}
+        // A contiguous chunk consumed every position up to stop. Both shard
+        // cursors can move there even when the chunk ends inside one half.
+        if (contiguous) {
+            prior[0] = stop;
+            prior[1] = stop;
+            base = stop;
+        }
         while(base<stop) {
-            auto slice=half?rotating::SequenceSliceAt(base,runtimeShape_.resident,half):rotating::SequenceSlice{0,stop};
+            auto slice=half?rotating::SequenceSliceAt(base, runtimeShape_.resident, half):rotating::SequenceSlice{0,stop};
             base=Min(slice.end,stop);prior[slice.shard]=base;
         }
     }
@@ -528,9 +539,8 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
     PreloadIncremental(half);
 #if KVIP_URMA_WINDOW_LI
     if (packed && packed<=1024 && exportWindowCold_ && rankedEpoch_<runtimeShape_.rounds) {
-        const auto recent=kvip_recent_index::RecentRange(ctx,query/4,mappedValid_);
         uint32_t covered;
-        windowRank_=WindowRank(ctx, mappedValid_, prior[0], prior[1], half, recent, covered);
+        windowRank_=WindowRank(ctx, mappedValid_, prior[0], prior[1], half, seeded, covered);
         windowFloor_=cutoff;
     }
 #endif
@@ -571,6 +581,94 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
         kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(meta),128);
     }
 }
+__aicore__ inline void DrainWindowCopies() {
+    JoinColdOutput();
+    if(incrementalInputPending_) {
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID6);incrementalInputPending_=false;
+    }
+    incrementalHasNext_=false;
+    if(incrementalOutputPending_) {
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID6);incrementalOutputPending_=false;
+    }
+}
+#if KVIP_WINDOW_Q1
+__aicore__ inline void RunWindowQ1(uint32_t row, uint32_t query, uint32_t half, uint32_t epoch) {
+    auto ctx = reinterpret_cast<__gm__ rotating::Context*>(rotationContext_);
+    auto snapshot = fixed_window_q1::Frontier(windowQ1_, row);
+    kvaf_device::CleanCacheLines(fixed_window_q1::Line(windowQ1_, row, 0), fixed_window_q1::kLineBytes);
+    const uint64_t ready = snapshot->frontier[query];
+    const uint32_t cap = rotating::SequenceWindowEnd(runtimeShape_.history, runtimeShape_.resident, half, epoch);
+    const uint32_t end0 = Min(uint32_t(ready), cap), end1 = Min(uint32_t(ready >> 32), cap);
+    incrementalCalls_ = 0;
+    incrementalScanned_ = 0;
+    incrementalCandidates_ = 0;
+    if (end0 < runtimeShape_.resident) return;
+
+    // Score, IDs, candidates and metadata are disjoint across the four Qs.
+    // Take one Q's canonical header instead of writing back the full row.
+    GlobalTensor<uint64_t> metadata;
+    metadata.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(rotating::TopKHeader(ctx)));
+    const uint32_t offset = (row * fixed_window_q1::kQueryCount + query) * 16;
+    DataCopy(incrementalMetadata_, metadata[offset], 16);
+    SetFlag<HardEvent::MTE2_S>(EVENT_ID5); WaitFlag<HardEvent::MTE2_S>(EVENT_ID5);
+    incrementalMetadata_.SetValue(4, ready);
+    incrementalMetadataActive_ = true;
+    incrementalMetadataIndex_ = 0;
+    incrementalHasNext_ = false;
+    exportWindowCold_ = true;
+    windowCoveredEmpty_ = snapshot->coveredEmpty != 0;
+    rankReady_ = ready;
+    rankHalf_ = half;
+    rankedEpoch_ = epoch;
+    rankTrace_ = streamingWorkspace_ &&
+        (reinterpret_cast<__gm__ pipeline_ab::Args*>(streamingWorkspace_)->prefetchCount & 0x80000000U);
+    AdvanceIncremental(row * fixed_window_q1::kQueryCount + query, end0, end1, half);
+    DrainWindowCopies();
+    SetFlag<HardEvent::S_MTE3>(EVENT_ID5); WaitFlag<HardEvent::S_MTE3>(EVENT_ID5);
+    DataCopy(metadata[offset], incrementalMetadata_, 16);
+    SetFlag<HardEvent::MTE3_S>(EVENT_ID5); WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
+    incrementalMetadataActive_ = false;
+    exportWindowCold_ = false;
+}
+
+__aicore__ inline void PublishWindowQuery(uint32_t row, uint32_t query) {
+    auto done = fixed_window_q1::Signal(windowQ1_, row, query);
+    done->calls = incrementalCalls_;
+    done->scanned = incrementalScanned_;
+    done->candidates = incrementalCandidates_;
+    fixed_window_q1::Publish(windowQ1_, row, query, 1);
+}
+
+__aicore__ inline void AdvanceParallelLastWindow(uint32_t lane, uint32_t half, uint32_t epoch,
+                                                uint32_t requests0, uint32_t requests1) {
+    for (uint32_t row = lane, local = 0; row < runtimeShape_.batch; row += runtimeShape_.serviceLanes, ++local) {
+        auto snapshot = fixed_window_q1::Frontier(windowQ1_, row);
+        for (uint32_t q = 0; q < fixed_window_q1::kQueryCount; ++q) {
+            snapshot->frontier[q] = incrementalMetadata_.GetValue((local * fixed_window_q1::kQueryCount + q) * 16 + 4);
+        }
+        snapshot->coveredEmpty = (local == 0 ? requests0 : requests1) == 0;
+        kvaf_device::CleanCacheLines(fixed_window_q1::Line(windowQ1_, row, 0), fixed_window_q1::kLineBytes);
+        fixed_window_q1::Publish(windowQ1_, row, 0, 1);
+    }
+    uint32_t calls = 0, scanned = 0, candidates = 0;
+    for (uint32_t row = lane; row < runtimeShape_.batch; row += runtimeShape_.serviceLanes) {
+        RunWindowQ1(row, 0, half, epoch);
+        calls += incrementalCalls_;
+        scanned += incrementalScanned_;
+        candidates += incrementalCandidates_;
+        for (uint32_t q = 1; q < fixed_window_q1::kQueryCount; ++q) {
+            fixed_window_q1::Wait(windowQ1_, row, q);
+            auto done = fixed_window_q1::Signal(windowQ1_, row, q);
+            calls += done->calls;
+            scanned += done->scanned;
+            candidates += done->candidates;
+        }
+    }
+    incrementalCalls_ = calls;
+    incrementalScanned_ = scanned;
+    incrementalCandidates_ = candidates;
+}
+#endif
 __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
     auto ctx=reinterpret_cast<__gm__ rotating::Context*>(rotationContext_);
     uint32_t lane=rotating::ServiceLane(runtimeShape_.batch,runtimeShape_.splitQ,
@@ -617,7 +715,13 @@ __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
         for(uint32_t i=0;i<ownedQueries;++i)
             incrementalMetadata_.SetValue(i*16+4,uint64_t(incrementalOld_.GetValue(i*32))|(uint64_t(incrementalOld_.GetValue(i*32+16))<<32));
     }
-    uint32_t cap=half?rotating::SequenceWindowEnd(runtimeShape_.history,runtimeShape_.resident,half,epoch):
+#if KVIP_WINDOW_Q1
+    if (windowQ1_ && half && epoch + 1 == runtimeShape_.rounds && lane < runtimeShape_.batch) {
+        AdvanceParallelLastWindow(lane, half, epoch, requests0, requests1);
+    } else
+#endif
+    {
+    uint32_t cap=half?rotating::SequenceWindowEnd(runtimeShape_.history, runtimeShape_.resident, half, epoch):
         rotating::Trigger(runtimeShape_.history,runtimeShape_.resident,runtimeShape_.rounds,epoch)*128;
     for(uint32_t b=lane;b<runtimeShape_.batch;b+=runtimeShape_.serviceLanes) for(uint32_t q=0;q<4;++q) {
         // Init clears covered; the posting path records every admission in
@@ -645,20 +749,14 @@ __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
         }
         AdvanceIncremental(b*4+q,end0,end1,half);
     }
-    JoinColdOutput();
-    if(incrementalInputPending_) {
-        WaitFlag<HardEvent::MTE2_V>(EVENT_ID6);incrementalInputPending_=false;
-    }
-    incrementalHasNext_=false;
-    if(incrementalOutputPending_) {
-        WaitFlag<HardEvent::MTE3_V>(EVENT_ID6);incrementalOutputPending_=false;
-    }
+    DrainWindowCopies();
     if(incrementalMetadataActive_) {
         SetFlag<HardEvent::S_MTE3>(EVENT_ID5);WaitFlag<HardEvent::S_MTE3>(EVENT_ID5);
         for(uint32_t b=lane,i=0;b<runtimeShape_.batch;b+=runtimeShape_.serviceLanes,i+=64)
             DataCopy(metadata[b*64],incrementalMetadata_[i],64);
         SetFlag<HardEvent::MTE3_S>(EVENT_ID5);WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
         incrementalMetadataActive_=false;
+    }
     }
     exportWindowCold_=false;
     // The producer's progress lookup table shares the TopK score buffer.

@@ -2018,7 +2018,6 @@ def run_urma_case(
         history=h,
         resident=r,
         aic_count=aics,
-        intermediate_fetches=args.intermediate_fetches,
         final_workers=0,
         prefetch_limit=args.prefetch_tokens,
         prefetch_rank_start=getattr(args, "prefetch_rank_start", 1024),
@@ -2041,7 +2040,7 @@ def run_urma_case(
         locations=rotating.locations,
         rotating=rotating,
     )
-    pipeline = StreamingForward(rotating, update, torch, args.prefetch_tokens, fused_final=True, q_workers=args.q_workers)
+    pipeline = StreamingForward(rotating, update, q_workers=args.q_workers)
     pipeline.legacy_layout = False
     pipeline.parallel_finalize = True
     pipeline.prepare_metadata = True
@@ -2483,6 +2482,7 @@ def run_urma_case(
         correctness=correctness.status,
         correctness_failures=correctness.failures,
         boundary_coverage=boundary_phases,
+        actual_windows=rotating.rounds,
         counter_clock_mhz=counter_clock_mhz,
         timing=completed_timings, wall_costs=wall_costs,
         full_trace=full_trace,
@@ -2803,7 +2803,7 @@ def run_ubmem_case(
             query_inputs=workspace.inputs,
             outputs=torch.empty((2, batch * 4, 1, 2048), dtype=torch.int32, device=device),
         )
-        forward = StreamingForward(rotating, update, torch, prefetch_tokens, fused_final=True, q_workers=q_workers)
+        forward = StreamingForward(rotating, update, q_workers=q_workers)
         forward.ubmem_overlap_fetch = 'overlap' == "overlap"
         forward.prepare_metadata = True
         forward.parallel_finalize = True
@@ -3309,7 +3309,7 @@ class FusedReplayState:
                 self.rotating = LIFetchBinding(
                     torch, library, self.workspace.arguments(self.storage), owner,
                     batch=self.batch, history=self.history, resident=self.resident,
-                    intermediate_fetches=windows, prefetch_limit=prefetch_tokens,
+                    prefetch_limit=prefetch_tokens,
                     prefetch_rank_start=prefetch_rank_start,
                     aic_count=aics, token_bytes=self.token_bytes, **binding)
             update_type = UbmemIndexUpdate if ubmem else DirectIndexUpdate
@@ -3320,7 +3320,7 @@ class FusedReplayState:
                 query_inputs=self.workspace.inputs,
                 status=torch.zeros(self.batch, dtype=torch.int32, device=device),
                 outputs=torch.zeros((2, self.batch * 4, 1, 2048), dtype=torch.int32, device=device))
-            self.forward = StreamingForward(self.rotating, self.update, torch, prefetch_tokens)
+            self.forward = StreamingForward(self.rotating, self.update)
             self.reset()
         except BaseException:
             if self.owns_lease:
@@ -4036,7 +4036,8 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                         torch, runtime, view, library, initial, pages, logical_addresses,
                         transport=config.transport, device=device, aics=aics, windows=config.intermediate_fetches,
                         prefetch_tokens=config.prefetch_tokens, soc=soc,
-                        prefetch_rank_start=getattr(config, 'prefetch_rank_start', 1024), lease=state.lease)
+                        prefetch_rank_start=getattr(config, 'prefetch_rank_start', 1024),
+                        lease=state.lease)
                     replica.failure_directory = directory
                 else:
                     replica = NativeReplayState(torch, torch_npu, runtime, expanded, initial, pages, device=device)
@@ -4049,6 +4050,8 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
             result.update(transport=config.transport, path='fused' if fused else 'serial',
                           runtime_workers=shared_pool.workers if borrowed else workers, geometry=g,
                           input_paths=[str(ref.manifest_path) for refs in sequence.rounds for ref in refs])
+            if fused:
+                result['actual_windows'] = state.rotating.rounds
             atomic_json(directory / 'path_result.json', result)
             return result
         state.reset()
@@ -4096,6 +4099,8 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                       if config.input == 'real' else 'deterministic C8; synthetic controlled Q/Index'),
                       lru_initialization='captured 2048 oldest slots; remaining order initialized by slot ID',
                       geometry=g, input_paths=[str(ref.manifest_path) for refs in sequence.rounds for ref in refs])
+        if fused:
+            result['actual_windows'] = state.rotating.rounds
         atomic_json(directory / 'path_result.json', result)
         if config.mode == 'diagnose' and fused:
             from diagnostics import collect_replay
@@ -4282,11 +4287,6 @@ def run_stateful(config, directory):
 
 
 class StreamingForward(LIFetchForward):
-    def __init__(self, rotating, update, torch, prefetch_limit, *, fused_final=True, q_workers=2):
-        if torch is not rotating.torch or prefetch_limit != rotating.prefetch_limit or not fused_final:
-            raise ValueError("Diagnostics must use the exact public LIFetch binding and budget")
-        super().__init__(rotating, update, q_workers=q_workers)
-
     def calibrate_counter_mhz(self):
         """Approximate cycle frequency against a long independent graph event."""
         if not self.q_workers:
