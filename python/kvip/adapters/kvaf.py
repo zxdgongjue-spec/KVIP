@@ -105,6 +105,8 @@ class KvafGetLease(StreamLease):
     def __init__(self, torch, runtime, library, output, stream):
         _require_fused_runtime(runtime, "URMA", ("get_graph_urma_resources",))
         self.torch, self.runtime, self.stream = torch, runtime, stream
+        # Kept so a second lease can be built for another stream.
+        self.library_path = library
         self.library = load_lifetch_library(library)
         self.sizes = {}
         for name in ("args", "status", "entity", "queue"):

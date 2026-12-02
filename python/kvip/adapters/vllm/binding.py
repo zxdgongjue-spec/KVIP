@@ -116,6 +116,33 @@ def _bind_selectors(torch, policy, config, setup, workspace):
     return selectors
 
 
+def bind_stream_lease(torch, policy, stream, outputs=()):
+    """Second lease on `stream` over the same runtimes, outputs pre-registered.
+
+    LIFetch registers each lease's queues on one stream, so a Get issued from
+    another stream needs its own lease. The compute lease keeps its stream;
+    this one carries the overlapping stream only. Outputs are registered here so
+    capture never registers a graph lease lazily.
+    """
+    leases = {}
+    for key, runtime in policy.writer.runtimes.items():
+        lease = getattr(runtime, "lease", None)
+        if lease is None:
+            continue
+        pending = [output for output in outputs if output is not None]
+        registered = [output for output, _ in lease.outputs.values()]
+        first = registered[0] if registered else (pending.pop(0) if pending else None)
+        if first is None:
+            continue
+        # Registration checks the caller's stream, so build inside the target.
+        with torch.npu.stream(stream):
+            twin = KvafGetLease(torch, lease.runtime, lease.library_path, first, stream)
+            for output in pending:
+                twin.register_output(output)
+        leases[key] = LeasedRuntime(twin)
+    return leases
+
+
 def prepare_workspace(torch, policy, config, device_id, soc, index_heads=64):
     if config.transport != "ubmem" or not policy.fused_index_storage or policy.fused_workspace is not None:
         raise RuntimeError("UBmem workspace requires initialized Index storage and exactly one preparation")
