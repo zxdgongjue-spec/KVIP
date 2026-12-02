@@ -649,30 +649,58 @@ struct TimingSummary {
     double p99 = 0.0;
 };
 
-template <typename Fn>
-TimingSummary benchmark_host(Fn&& fn, int warmup, int repeats) {
+template <size_t N, typename Fn>
+std::array<TimingSummary, N> benchmark_host_interleaved(
+    Fn&& fn, int warmup, int repeats) {
+    require(N > 0 && warmup >= 0 && repeats > 0,
+            "Invalid interleaved Host benchmark dimensions");
+    std::array<std::vector<double>, N> samples;
+    for (auto& series : samples) {
+        series.reserve(static_cast<size_t>(repeats));
+    }
+
+    // Warm up every path while rotating the execution order.
     for (int i = 0; i < warmup; ++i) {
-        require(fn() == 0, "Host benchmark warmup failed");
+        for (size_t offset = 0; offset < N; ++offset) {
+            const size_t index =
+                (static_cast<size_t>(i) + offset) % N;
+            require(fn(index) == 0,
+                    "Interleaved Host benchmark warmup failed");
+        }
     }
-    std::vector<double> samples;
-    samples.reserve(static_cast<size_t>(repeats));
+
+    // Each round measures every strategy once. Rotate the first strategy so
+    // no implementation always benefits from being measured first or last.
     for (int i = 0; i < repeats; ++i) {
-        const auto start = std::chrono::steady_clock::now();
-        const int rc = fn();
-        const auto stop = std::chrono::steady_clock::now();
-        require(rc == 0, "Host benchmark iteration failed");
-        samples.push_back(
-            std::chrono::duration<double, std::micro>(stop - start).count());
+        for (size_t offset = 0; offset < N; ++offset) {
+            const size_t index =
+                (static_cast<size_t>(i) + offset) % N;
+            const auto start = std::chrono::steady_clock::now();
+            const int rc = fn(index);
+            const auto stop = std::chrono::steady_clock::now();
+            require(rc == 0,
+                    "Interleaved Host benchmark iteration failed");
+            samples[index].push_back(
+                std::chrono::duration<double, std::micro>(
+                    stop - start).count());
+        }
     }
-    std::sort(samples.begin(), samples.end());
-    const auto percentile = [&](double p) {
-        const size_t index = std::min(
-            samples.size() - 1U,
-            static_cast<size_t>(std::ceil(p * samples.size())) - 1U);
-        return samples[index];
-    };
-    return TimingSummary{
-        percentile(0.50), percentile(0.95), percentile(0.99)};
+
+    std::array<TimingSummary, N> result{};
+    for (size_t i = 0; i < N; ++i) {
+        auto& series = samples[i];
+        std::sort(series.begin(), series.end());
+        const auto percentile = [&](double p) {
+            const size_t index = std::min(
+                series.size() - 1U,
+                static_cast<size_t>(
+                    std::ceil(p * static_cast<double>(series.size()))) - 1U);
+            return series[index];
+        };
+        result[i] = TimingSummary{
+            percentile(0.50), percentile(0.95), percentile(0.99)};
+    }
+    return result;
 }
 
 // Enumerate every distinct General Plan that the existing cap/percentage
@@ -1014,28 +1042,35 @@ void run_target_sweep_counterexample() {
                 std::abs(half_grid_packed.predicted - half_grid_choice.predicted) < 1e-8,
             "Half-percent grid mtp_plan output mismatch");
 
-    const TimingSummary current_timing = benchmark_host([&]() {
-        return mtp_plan(key_lengths.data(), visible.data(), 1,
-                        &current_packed);
-    }, 10, 100);
-    const TimingSummary reduced_timing = benchmark_host([&]() {
-        return mtp_plan_reduced(key_lengths.data(), visible.data(), 1,
-                                &reduced_packed);
-    }, 10, 100);
-    const TimingSummary summary_timing = benchmark_host([&]() {
-        return mtp_plan_summary(key_lengths.data(), visible.data(), 1,
-                                &summary_packed);
-    }, 10, 100);
-    const TimingSummary grid_timing = benchmark_host([&]() {
-        return mtp_plan_grid(key_lengths.data(), visible.data(), 1,
-                             &grid_packed);
-    }, 10, 100);
-    const TimingSummary half_grid_timing = benchmark_host([&]() {
-        return mtp_plan_half_grid(key_lengths.data(), visible.data(), 1,
-                                  &half_grid_packed);
-    }, 10, 100);
+    const auto timings = benchmark_host_interleaved<5>(
+        [&](size_t index) {
+            switch (index) {
+                case 0:
+                    return mtp_plan(key_lengths.data(), visible.data(), 1,
+                                    &current_packed);
+                case 1:
+                    return mtp_plan_reduced(key_lengths.data(), visible.data(), 1,
+                                            &reduced_packed);
+                case 2:
+                    return mtp_plan_summary(key_lengths.data(), visible.data(), 1,
+                                             &summary_packed);
+                case 3:
+                    return mtp_plan_grid(key_lengths.data(), visible.data(), 1,
+                                         &grid_packed);
+                case 4:
+                    return mtp_plan_half_grid(key_lengths.data(), visible.data(), 1,
+                                              &half_grid_packed);
+                default:
+                    return -1;
+            }
+        }, 10, 100);
+    const TimingSummary& current_timing = timings[0];
+    const TimingSummary& reduced_timing = timings[1];
+    const TimingSummary& summary_timing = timings[2];
+    const TimingSummary& grid_timing = timings[3];
+    const TimingSummary& half_grid_timing = timings[4];
     std::cout << "P1_HOST_BENCHMARK_PASS"
-              << " samples=100 warmup=10"
+              << " samples=100 warmup=10 benchmark=interleaved_rotating_order"
               << " current_p50_us=" << std::fixed << std::setprecision(3)
               << current_timing.p50
               << " current_p95_us=" << current_timing.p95
