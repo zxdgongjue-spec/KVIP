@@ -809,8 +809,11 @@ void run_target_sweep_counterexample() {
         choose_effective_band_streaming(g);
     const EffectiveResult summary_band =
         choose_effective_band_summary(g);
+    const EffectiveResult grid_band =
+        choose_effective_grid_summary(g);
     const Choice reduced_choice = select_plan_band(g, false);
-    const Choice summary_choice = select_plan_band(g, false, true);
+    const Choice summary_choice = select_plan_band(g, false, 1);
+    const Choice grid_choice = select_plan_band(g, false, 2);
     const double required = std::max(5.0, 0.05 * current.base);
     const bool sweep_passes_gate =
         current.base - sweep.predicted + 1e-8 >= required;
@@ -837,6 +840,14 @@ void run_target_sweep_counterexample() {
                 same(summary_band.plan, sweep.plan) &&
                 std::abs(summary_band.predicted - sweep.predicted) < 1e-8,
             "Feature-only Reduced Band differs from exhaustive Target Sweep");
+    require(grid_band.target == 1955 &&
+                grid_band.predicted >= sweep.predicted &&
+                grid_band.predicted - sweep.predicted <= 0.6,
+            "Quarter-percent grid exceeds fixed-case cost tolerance");
+    require(grid_choice.label == Effective &&
+                same(grid_choice.p, grid_band.plan) &&
+                std::abs(grid_choice.predicted - grid_band.predicted) < 1e-8,
+            "Quarter-percent grid full Planner mismatch");
     require(reduced_choice.label == Effective &&
                 same(reduced_choice.p, sweep.plan) &&
                 std::abs(reduced_choice.predicted - sweep.predicted) < 1e-8,
@@ -848,8 +859,24 @@ void run_target_sweep_counterexample() {
 
     const auto row_order = effective_order(g);
     const int band_upper = std::min(g.upper, ceildiv(g.lower * 105, 100));
-    int summary_parity_targets = 0;
+    std::vector<int> summary_targets;
     for (int target = g.lower; target <= band_upper; ++target) {
+        summary_targets.push_back(target);
+    }
+    constexpr int kCoarsePct[] = {100, 102, 105, 110, 115, 120, 130, 150, 200};
+    for (int pct : kCoarsePct) {
+        summary_targets.push_back(ceildiv(g.lower * pct, 100));
+    }
+    std::sort(summary_targets.begin(), summary_targets.end());
+    summary_targets.erase(
+        std::remove_if(summary_targets.begin(), summary_targets.end(),
+            [&](int target) { return target < g.lower || target > g.upper; }),
+        summary_targets.end());
+    summary_targets.erase(
+        std::unique(summary_targets.begin(), summary_targets.end()),
+        summary_targets.end());
+    int summary_parity_targets = 0;
+    for (int target : summary_targets) {
         Plan reference_plan;
         const bool reference_ok =
             effective_capacity(g, row_order, target, reference_plan);
@@ -867,8 +894,8 @@ void run_target_sweep_counterexample() {
         }
         ++summary_parity_targets;
     }
-    require(summary_parity_targets == band_upper - g.lower + 1,
-            "Feature-only parity did not cover the full Reduced Band");
+    require(summary_parity_targets == static_cast<int>(summary_targets.size()),
+            "Feature-only parity did not cover all search targets");
     require(changes_selection,
             "Target Sweep did not change final strategy in counterexample");
     require(pack_and_validate(
@@ -886,10 +913,16 @@ void run_target_sweep_counterexample() {
                 summary_band.predicted, current.base, g, 524288,
                 key_lengths.data(), visible.data()),
             "Feature-only candidate failed DevicePlan pack");
+    require(pack_and_validate(
+                grid_band.plan, grid_band.features, Effective, 1,
+                grid_band.predicted, current.base, g, 524288,
+                key_lengths.data(), visible.data()),
+            "Quarter-percent grid candidate failed DevicePlan pack");
 
     MtpPacked current_packed{};
     MtpPacked reduced_packed{};
     MtpPacked summary_packed{};
+    MtpPacked grid_packed{};
     require(mtp_plan(key_lengths.data(), visible.data(), 1,
                      &current_packed) == 0,
             "Production mtp_plan failed on target-sweep case");
@@ -899,6 +932,9 @@ void run_target_sweep_counterexample() {
     require(mtp_plan_summary(key_lengths.data(), visible.data(), 1,
                              &summary_packed) == 0,
             "Feature-only mtp_plan failed on target-sweep case");
+    require(mtp_plan_grid(key_lengths.data(), visible.data(), 1,
+                          &grid_packed) == 0,
+            "Quarter-percent grid mtp_plan failed on target-sweep case");
     require(current_packed.label == static_cast<uint32_t>(current.label),
             "Production mtp_plan output label mismatch");
     require(reduced_packed.label == Effective &&
@@ -909,6 +945,10 @@ void run_target_sweep_counterexample() {
                 summary_packed.n == static_cast<uint32_t>(sweep.plan.n) &&
                 std::abs(summary_packed.predicted - sweep.predicted) < 1e-8,
             "Feature-only mtp_plan output mismatch");
+    require(grid_packed.label == Effective &&
+                grid_packed.n == static_cast<uint32_t>(grid_band.plan.n) &&
+                std::abs(grid_packed.predicted - grid_band.predicted) < 1e-8,
+            "Quarter-percent grid mtp_plan output mismatch");
 
     const TimingSummary current_timing = benchmark_host([&]() {
         return mtp_plan(key_lengths.data(), visible.data(), 1,
@@ -922,6 +962,10 @@ void run_target_sweep_counterexample() {
         return mtp_plan_summary(key_lengths.data(), visible.data(), 1,
                                 &summary_packed);
     }, 10, 100);
+    const TimingSummary grid_timing = benchmark_host([&]() {
+        return mtp_plan_grid(key_lengths.data(), visible.data(), 1,
+                             &grid_packed);
+    }, 10, 100);
     std::cout << "P1_HOST_BENCHMARK_PASS"
               << " samples=100 warmup=10"
               << " current_p50_us=" << std::fixed << std::setprecision(3)
@@ -934,6 +978,9 @@ void run_target_sweep_counterexample() {
               << " summary_p50_us=" << summary_timing.p50
               << " summary_p95_us=" << summary_timing.p95
               << " summary_p99_us=" << summary_timing.p99
+              << " grid_p50_us=" << grid_timing.p50
+              << " grid_p95_us=" << grid_timing.p95
+              << " grid_p99_us=" << grid_timing.p99
               << " host=execution_environment"
               << '\n';
 
