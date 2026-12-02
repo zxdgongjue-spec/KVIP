@@ -134,7 +134,8 @@ def configuration(argv=None):
             command.add_argument('--prefetch-tokens', type=int, default=512)
             command.add_argument('--prefetch-rank-start', type=int, default=1024,
                                  help='URMA initial admission rank (1..2048); progresses to 2048 by per-Q coverage')
-            command.add_argument('--intermediate-fetches', type=int, default=8)
+            command.add_argument('--intermediate-fetches', type=int,
+                                 help='Override the automatic window count for real URMA replay')
             command.add_argument('--warmup', type=int, default=4, help='whole-graph warmup repetitions')
             command.add_argument('--iterations', type=int, default=20, help='independent complete invocations captured in one measured graph')
         if mode == 'diagnose':
@@ -181,6 +182,9 @@ def configuration(argv=None):
                     or args.history <= args.resident + 4 or args.index_heads not in (32, 64)
                     or args.seed < 0):
                 parser.error('invalid synthetic geometry or seed')
+        args.replay_windows = args.intermediate_fetches if args.input == 'real' and args.transport == 'urma' else None
+        if args.intermediate_fetches is None:
+            args.intermediate_fetches = 8
         if not 1 <= args.prefetch_rank_start <= 2048:
             parser.error('prefetch-rank-start must be in 1..2048')
         if args.transport != 'urma' and args.prefetch_rank_start != 1024:
