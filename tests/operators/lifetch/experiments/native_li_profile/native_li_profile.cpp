@@ -4,7 +4,7 @@ struct QLITilingData {
     uint32_t bSize,tSize,gSize,s1Size,s2Size,sparseCount,usedCoreNum,blockSize,maxBlockNumPerBatch,sparseMode;
     uint32_t keyStride0,keyDequantScaleStride0;
 };
-#include "arch35/quant_lightning_indexer_kernel.h"
+#include "arch35/quant_lightning_indexer_kernel_arch35.h"
 using NativeType = QLICommon::QLIType<fp8_e4m3fn_t,fp8_e4m3fn_t,int32_t,true,
     QLICommon::LI_LAYOUT::BSND,QLICommon::LI_LAYOUT::PA_BSND,bfloat16_t,float,float,uint16_t>;
 #endif
