@@ -512,6 +512,19 @@ EffectiveResult choose_effective_grid_summary(const Geometry& g) {
     return choose_effective_targets_summary(g, targets);
 }
 
+EffectiveResult choose_effective_half_grid_summary(const Geometry& g) {
+    std::vector<int> targets;
+    // Half-percent grid from 100% through 105%, plus the legacy coarse ratios.
+    for (int pct_halves = 200; pct_halves <= 210; ++pct_halves) {
+        targets.push_back(ceildiv(g.lower * pct_halves, 200));
+    }
+    constexpr int kPct[] = {100, 102, 105, 110, 115, 120, 130, 150, 200};
+    for (int pct : kPct) {
+        targets.push_back(ceildiv(g.lower * pct, 100));
+    }
+    return choose_effective_targets_summary(g, targets);
+}
+
 Choice select_plan_band(const Geometry& g, bool baseline,
                         int search_mode = 0) {
     Choice out;
@@ -565,7 +578,9 @@ Choice select_plan_band(const Geometry& g, bool baseline,
         }
     }
     EffectiveResult effective;
-    if (search_mode == 2) {
+    if (search_mode == 3) {
+        effective = choose_effective_half_grid_summary(g);
+    } else if (search_mode == 2) {
         effective = choose_effective_grid_summary(g);
     } else if (search_mode == 1) {
         effective = choose_effective_band_summary(g);
@@ -609,6 +624,18 @@ __attribute__((noinline)) int mtp_plan_grid(
         return -1;
     }
     const Choice choice = select_plan_band(g, mode == 0, 2);
+    return pack_mtp(choice, g, *out) ? 0 : -2;
+}
+
+__attribute__((noinline)) int mtp_plan_half_grid(
+    const uint32_t* key_lengths, const uint32_t* visible,
+    int mode, MtpPacked* out) {
+    Geometry g;
+    if (!out || mode < 0 || mode > 1 ||
+        !geometry(key_lengths, visible, g)) {
+        return -1;
+    }
+    const Choice choice = select_plan_band(g, mode == 0, 3);
     return pack_mtp(choice, g, *out) ? 0 : -2;
 }
 
@@ -822,9 +849,12 @@ void run_target_sweep_counterexample() {
         choose_effective_band_summary(g);
     const EffectiveResult grid_band =
         choose_effective_grid_summary(g);
+    const EffectiveResult half_grid_band =
+        choose_effective_half_grid_summary(g);
     const Choice reduced_choice = select_plan_band(g, false);
     const Choice summary_choice = select_plan_band(g, false, 1);
     const Choice grid_choice = select_plan_band(g, false, 2);
+    const Choice half_grid_choice = select_plan_band(g, false, 3);
     const double required = std::max(5.0, 0.05 * current.base);
     const bool sweep_passes_gate =
         current.base - sweep.predicted + 1e-8 >= required;
@@ -878,6 +908,12 @@ void run_target_sweep_counterexample() {
     for (int pct : kCoarsePct) {
         summary_targets.push_back(ceildiv(g.lower * pct, 100));
     }
+    for (int pct_quarters = 400; pct_quarters <= 420; ++pct_quarters) {
+        summary_targets.push_back(ceildiv(g.lower * pct_quarters, 400));
+    }
+    for (int pct_halves = 200; pct_halves <= 210; ++pct_halves) {
+        summary_targets.push_back(ceildiv(g.lower * pct_halves, 200));
+    }
     std::sort(summary_targets.begin(), summary_targets.end());
     summary_targets.erase(
         std::remove_if(summary_targets.begin(), summary_targets.end(),
@@ -929,11 +965,17 @@ void run_target_sweep_counterexample() {
                 grid_band.predicted, current.base, g, 524288,
                 key_lengths.data(), visible.data()),
             "Quarter-percent grid candidate failed DevicePlan pack");
+    require(pack_and_validate(
+                half_grid_band.plan, half_grid_band.features, Effective, 1,
+                half_grid_band.predicted, current.base, g, 524288,
+                key_lengths.data(), visible.data()),
+            "Half-percent grid candidate failed DevicePlan pack");
 
     MtpPacked current_packed{};
     MtpPacked reduced_packed{};
     MtpPacked summary_packed{};
     MtpPacked grid_packed{};
+    MtpPacked half_grid_packed{};
     require(mtp_plan(key_lengths.data(), visible.data(), 1,
                      &current_packed) == 0,
             "Production mtp_plan failed on target-sweep case");
@@ -946,6 +988,9 @@ void run_target_sweep_counterexample() {
     require(mtp_plan_grid(key_lengths.data(), visible.data(), 1,
                           &grid_packed) == 0,
             "Quarter-percent grid mtp_plan failed on target-sweep case");
+    require(mtp_plan_half_grid(key_lengths.data(), visible.data(), 1,
+                               &half_grid_packed) == 0,
+            "Half-percent grid mtp_plan failed on target-sweep case");
     require(current_packed.label == static_cast<uint32_t>(current.label),
             "Production mtp_plan output label mismatch");
     require(reduced_packed.label == Effective &&
@@ -960,6 +1005,10 @@ void run_target_sweep_counterexample() {
                 grid_packed.n == static_cast<uint32_t>(grid_band.plan.n) &&
                 std::abs(grid_packed.predicted - grid_band.predicted) < 1e-8,
             "Quarter-percent grid mtp_plan output mismatch");
+    require(half_grid_packed.label == static_cast<uint32_t>(half_grid_choice.label) &&
+                half_grid_packed.n == static_cast<uint32_t>(half_grid_choice.p.n) &&
+                std::abs(half_grid_packed.predicted - half_grid_choice.predicted) < 1e-8,
+            "Half-percent grid mtp_plan output mismatch");
 
     const TimingSummary current_timing = benchmark_host([&]() {
         return mtp_plan(key_lengths.data(), visible.data(), 1,
@@ -977,6 +1026,10 @@ void run_target_sweep_counterexample() {
         return mtp_plan_grid(key_lengths.data(), visible.data(), 1,
                              &grid_packed);
     }, 10, 100);
+    const TimingSummary half_grid_timing = benchmark_host([&]() {
+        return mtp_plan_half_grid(key_lengths.data(), visible.data(), 1,
+                                  &half_grid_packed);
+    }, 10, 100);
     std::cout << "P1_HOST_BENCHMARK_PASS"
               << " samples=100 warmup=10"
               << " current_p50_us=" << std::fixed << std::setprecision(3)
@@ -992,6 +1045,9 @@ void run_target_sweep_counterexample() {
               << " grid_p50_us=" << grid_timing.p50
               << " grid_p95_us=" << grid_timing.p95
               << " grid_p99_us=" << grid_timing.p99
+              << " half_grid_p50_us=" << half_grid_timing.p50
+              << " half_grid_p95_us=" << half_grid_timing.p95
+              << " half_grid_p99_us=" << half_grid_timing.p99
               << " host=execution_environment"
               << '\n';
 
@@ -1010,6 +1066,10 @@ void run_target_sweep_counterexample() {
               << " reduced_feasible_candidates=" << streaming_band.candidate_count
               << " summary_feasible_candidates=" << summary_band.candidate_count
               << " grid_feasible_candidates=" << grid_band.candidate_count
+              << " half_grid_target=" << half_grid_band.target
+              << " half_grid_cost=" << half_grid_band.predicted
+              << " half_grid_regret=" << (half_grid_band.predicted - sweep.predicted)
+              << " half_grid_feasible_candidates=" << half_grid_band.candidate_count
               << " full_feasible_candidates=" << sweep.candidate_count
               << " summary_parity_targets=" << summary_parity_targets
               << " grid_cost=" << grid_band.predicted
@@ -1020,6 +1080,7 @@ void run_target_sweep_counterexample() {
               << " reduced_label=" << reduced_choice.label
               << " summary_label=" << summary_choice.label
               << " grid_label=" << grid_choice.label
+              << " half_grid_label=" << half_grid_choice.label
               << " sweep_changes_selection=" << (changes_selection ? 1 : 0)
               << " tasks=" << sweep.plan.n
               << " max_tiles=" << sweep.features.max_tiles
