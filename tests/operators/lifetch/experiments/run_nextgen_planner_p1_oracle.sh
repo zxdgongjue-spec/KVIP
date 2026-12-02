@@ -28,6 +28,7 @@ grep -Fxq "NEXTGEN_PLANNER_P1_ORACLE_PASS" "$OUT/oracle.log"
 test "$(grep -c '^P1_BASELINE_PASS ' "$OUT/oracle.log")" = 4
 grep -q '^P1_TARGET_SWEEP_PASS ' "$OUT/oracle.log"
 grep -q '^P1_GENERAL_RANKING_PASS ' "$OUT/oracle.log"
+grep -q '^P1_HOLDOUT_MATRIX_PASS ' "$OUT/oracle.log"
 grep -q '^P1_HOST_BENCHMARK_PASS ' "$OUT/oracle.log"
 
 sha256sum \
