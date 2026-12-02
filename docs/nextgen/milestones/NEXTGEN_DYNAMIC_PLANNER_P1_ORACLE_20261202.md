@@ -431,13 +431,46 @@ The same CI run reported these Host timings (100 samples, 10 warmups; generic Ub
 
 On this runner, Half-percent Grid is about 1.32x the current Planner P50; Quarter-percent Grid is about 1.70x. These are diagnostic generic-CI CPU timings, not A5 Host results. The fixed sequential benchmark order also means a paired/interleaved A5 measurement is still required.
 
+### Interleaved Host Benchmark：消除固定执行顺序偏差（2026-12-02）
+
+The initial Host benchmark measured each strategy in a separate block. That fixed order could bias results through CPU frequency / system-load drift. The harness now measures all five variants round-robin, rotating the first variant on each sample round:
+
+- Current nine-point Planner
+- Plan-per-Target Full Band
+- Feature-only Full Band
+- Quarter-percent Grid
+- Half-percent Grid
+
+The warmup and measurement order are interleaved; each variant receives 10 warmups and 100 measured samples. The timing scope remains the full Host `mtp_plan`-equivalent call, including Geometry, search and MtpPacked construction.
+
+PR-triggered CI evidence:
+
+- Commit: `2d027b1be1c70c979893a2f1cd38266c0ee9a019`
+- Workflow run: `46832074598`
+- GCC 13.3.0 / Ubuntu 24.04
+- C++17 `-Wall -Wextra -Werror`: PASS
+- V07–V10 baseline parity and 12-case holdout matrix: PASS
+- `benchmark=interleaved_rotating_order`: PASS
+
+| Strategy | P50 (us) | P95 (us) | P99 (us) |
+|---|---:|---:|---:|
+| Current nine-point Planner | 98.418 | 106.363 | 130.416 |
+| Half-percent Grid | 126.296 | 139.438 | 173.995 |
+| Quarter-percent Grid | 161.869 | 174.687 | 228.496 |
+| Feature-only Full Band | 385.589 | 407.927 | 424.543 |
+| Plan-per-Target Full Band | 448.347 | 474.574 | 484.894 |
+
+Relative to Current, Half-percent Grid measured 1.283x / 1.311x / 1.334x at P50 / P95 / P99; Quarter-percent Grid measured 1.645x / 1.642x / 1.752x. Half-percent Grid was about 22% faster than Quarter-percent Grid at P50 on this run.
+
+The absolute values vary substantially across generic CI runs, while the relative ordering is consistent. These are still generic Ubuntu runner timings, not A5 Host results. The A5 CPU benchmark is now ready to use the same interleaved method; no NPU is allocated or launched by this Host-only runner.
+
 No production source has been changed. No A5 NPU testing has been performed.
 
 ## 11. Next steps
 
 1. Expand the C++ source-coupled matrix from 12 to 50–100 deterministic seeded shapes and add replay-derived holdout inputs; retain Q2/empty-group, long/short and visible-gap boundary coverage.
 2. Compare quarter-percent and half-percent grids against Full Sweep on the expanded holdout; preserve exact selected-strategy agreement where possible and report bounded model-cost delta separately.
-3. Run the Host-only benchmark on the A5 server CPU, without allocating or launching an NPU workload.
+3. Run the new interleaved Host-only benchmark on the A5 server CPU, without allocating or launching an NPU workload; repeat at least three times and compare P50/P95/P99 ratios.
 4. If A5 Host overhead is acceptable, run paired A5 Eager / Graph Replay for V07–V10 plus the new long-sequence counterexample.
 5. Compare actual Score / Local / Global Kernel savings against added Host Planner time; reject any case where net Forward benefit is negative.
 6. Only then prepare a single-variable production patch in mtp_planner.cpp and coordinate with the Prefetch workstream.
