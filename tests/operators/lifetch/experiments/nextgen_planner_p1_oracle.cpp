@@ -53,19 +53,37 @@ std::array<int, C> effective_order(const Geometry& g) {
     return order;
 }
 
-EffectiveResult choose_effective(const Geometry& g, bool exhaustive) {
+EffectiveResult choose_effective(const Geometry& g, bool exhaustive, bool lower_band = false) {
     std::vector<int> targets;
     if (exhaustive) {
         for (int target = g.lower; target <= g.upper; ++target) {
             targets.push_back(target);
         }
     } else {
+        if (lower_band) {
+            const int band_upper = std::min(
+                g.upper, ceildiv(g.lower * 105, 100));
+            for (int target = g.lower; target <= band_upper; ++target) {
+                targets.push_back(target);
+            }
+        }
         constexpr int kPct[] = {100, 102, 105, 110, 115, 120, 130, 150, 200};
         for (int pct : kPct) {
             const int target = ceildiv(g.lower * pct, 100);
             if (targets.empty() || targets.back() != target) {
                 targets.push_back(target);
             }
+        }
+        if (lower_band) {
+            targets.erase(
+                std::remove_if(targets.begin(), targets.end(),
+                    [&](int target) {
+                        return target < g.lower || target > g.upper;
+                    }),
+                targets.end());
+            std::sort(targets.begin(), targets.end());
+            targets.erase(std::unique(targets.begin(), targets.end()),
+                          targets.end());
         }
     }
 
@@ -285,6 +303,7 @@ void run_target_sweep_counterexample() {
     const Choice current = select_plan(g, false);
     const EffectiveResult coarse = choose_effective(g, false);
     const EffectiveResult sweep = choose_effective(g, true);
+    const EffectiveResult band = choose_effective(g, false, true);
     const double required = std::max(5.0, 0.05 * current.base);
     const bool sweep_passes_gate =
         current.base - sweep.predicted + 1e-8 >= required;
@@ -300,6 +319,9 @@ void run_target_sweep_counterexample() {
             "Target Sweep case: exhaustive target changed");
     require(sweep.predicted + 1e-8 < coarse.predicted,
             "Target Sweep did not improve current Effective candidate");
+    require(band.target == sweep.target && same(band.plan, sweep.plan) &&
+                std::abs(band.predicted - sweep.predicted) < 1e-8,
+            "Lower+5% reduced search differs from exhaustive Target Sweep");
     require(changes_selection,
             "Target Sweep did not change final strategy in counterexample");
     require(pack_and_validate(
@@ -307,6 +329,11 @@ void run_target_sweep_counterexample() {
                 sweep.predicted, current.base, g, 524288,
                 key_lengths.data(), visible.data()),
             "Target Sweep candidate failed DevicePlan pack");
+    require(pack_and_validate(
+                band.plan, band.features, Effective, 1,
+                band.predicted, current.base, g, 524288,
+                key_lengths.data(), visible.data()),
+            "Reduced-band candidate failed DevicePlan pack");
 
     std::cout << "P1_TARGET_SWEEP_PASS"
               << " lower=" << g.lower
@@ -316,6 +343,9 @@ void run_target_sweep_counterexample() {
               << coarse.predicted
               << " sweep_target=" << sweep.target
               << " sweep_cost=" << sweep.predicted
+              << " reduced_target=" << band.target
+              << " reduced_feasible_candidates=" << band.candidate_count
+              << " full_feasible_candidates=" << sweep.candidate_count
               << " delta=" << (coarse.predicted - sweep.predicted)
               << " current_label=" << current.label
               << " current_cost=" << current.predicted
