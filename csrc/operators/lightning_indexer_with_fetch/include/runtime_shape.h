@@ -38,7 +38,7 @@ inline uint32_t AutoWindows(const RuntimeShape& shape);
 __aicore__
 #endif
 inline bool UseBalancedScore(const RuntimeShape& s) {
-    return s.batch && s.aicCount >= 2 && !s.rounds && s.indexHeads == 32 && s.finalWorkers == 4;
+    return s.batch && s.aicCount >= 2 && (s.batch > 16 || !s.rounds) && s.indexHeads == 32 && s.finalWorkers == 4;
 }
 
 #if defined(__CCE_AICORE__)
