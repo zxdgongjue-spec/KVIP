@@ -3,8 +3,8 @@ set -euo pipefail
 device=${1:-4}
 out=${2:-/tmp/native-li-bs32}
 repeats=${3:-5}
-if [[ $# != 0 && $# != 1 && $# != 2 && $# != 3 && $# != 5 ]]; then
-    echo "Usage: $0 [device [output [repeats [first_bs last_bs]]]]" >&2
+if [[ $# != 0 && $# != 1 && $# != 2 && $# != 3 && $# != 5 && $# != 6 ]]; then
+    echo "Usage: $0 [device [output [repeats [first_bs last_bs [even-and-one]]]]]" >&2
     exit 2
 fi
 assets=$(cd -- "$(dirname -- "$0")" && pwd)
@@ -63,8 +63,8 @@ fi
   cmake --build "$out/build" -j2
 } >"$out/build.log" 2>&1 || { tail -n 100 "$out/build.log" >&2; exit 1; }
 cd "$out"
-if [[ $# == 5 ]]; then
-    "$out/build/native_li_split" "$device" "$work/fixture" "$repeats" "$4" "$5" > "$out/measurements.csv"
+if [[ $# -ge 5 ]]; then
+    "$out/build/native_li_split" "$device" "$work/fixture" "$repeats" "${@:4}" > "$out/measurements.csv"
     python3 "$assets/report.py" "$out/measurements.csv" --score-sweep
 else
     "$out/build/native_li_split" "$device" "$work/fixture" "$repeats" > "$out/measurements.csv"

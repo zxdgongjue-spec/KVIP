@@ -36,8 +36,10 @@ template<class T> std::vector<T> readback(void* ptr, size_t count) {
     return data;
 }
 int main(int argc, char** argv) {
-    if (argc != 4 && argc != 6) return 2;
-    const bool sweep = argc == 6;
+    if (argc != 4 && argc != 6 && argc != 7) return 2;
+    const bool sweep = argc >= 6;
+    const bool evenAndOne = argc == 7 && std::string(argv[6]) == "even-and-one";
+    if (argc == 7 && !evenAndOne) return 2;
     const int first = sweep ? std::stoi(argv[4]) : 32;
     const int last = sweep ? std::stoi(argv[5]) : 32;
     if (first < 1 || last > 32 || first > last) return 2;
@@ -75,6 +77,7 @@ int main(int argc, char** argv) {
     if (sweep) {
         std::cout << "bs,repeat,score_us,full_li_us" << std::endl;
         for (int batch = first; batch <= last; ++batch) {
+            if (evenAndOne && batch > 1 && batch % 2 != 0) continue;
             auto launch = [&](bool scoreOnly) {
                 if (scoreOnly) check(aclrtlaunch_native_li_score(bs, stream, args, batch));
                 else check(aclrtlaunch_native_li_profile(bs, stream, args, 0, batch));
