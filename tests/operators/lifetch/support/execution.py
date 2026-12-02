@@ -4243,12 +4243,15 @@ def run_synthetic_batch(config, directory, *, shared_pool=None):
             pages.token_payload = lambda row, ids: payload(row, np.asarray(ids))
         folder = directory / f'case-b{batch}'
         results = {}
-        for name in ('serial', 'fused'):
+        fused_trace_only = getattr(config, 'external_msprof', False) and getattr(
+            config, 'external_msprof_fused_only', False)
+        routes = ('fused',) if fused_trace_only else ('serial', 'fused')
+        for name in routes:
             results[name] = run_path(config, folder / name, sequence, pages,
                                      fused=name == 'fused', shared_pool=shared_pool)
+            timing = {'native_chain': results['serial']['all_rounds']} if 'serial' in results else {}
             report = dict(batch=batch, miss_percent=config.miss_percent, input='synthetic',
-                          correctness='NOT_RUN', execution='INCOMPLETE',
-                          timing={'native_chain': results['serial']['all_rounds']})
+                          correctness='NOT_RUN', execution='INCOMPLETE', timing=timing)
             if 'fused' in results:
                 report.update(execution='COMPLETED', correctness='PASS' if all(
                     result['correctness']=='PASS' for result in results.values()) else 'FAIL')

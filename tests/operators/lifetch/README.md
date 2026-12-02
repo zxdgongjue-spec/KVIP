@@ -109,24 +109,29 @@ python tests/operators/lifetch/test_lifetch.py diagnose \
 URMA 合成负载支持 Fetch-only；UBmem 和真实回放仍使用完整图诊断。
 `all` 执行默认 check 后，用同一次配对测试生成 bench 和 level 1 诊断，不另跑 report。
 
-### A5 宽批串行和融合 msprof 轨迹
+### A5 BS16／BS32 融合算子 msprof 轨迹
 
-在共享仓库的 MR49 checkout 内，沿用上述 CANN、KVAF 和 LIDU 环境。
-默认采集 BS20 和 BS32，固定 Q4、128K、resident 16K、miss 10%、seed 43、W4 和预取预算 1024。
-每档在同一份合成输入上各执行一次已校验的串行与融合图回放。
+在共享仓库的 MR50 checkout 内，使用 MR49 算子源码和已加载的 CANN、KVAF 环境。
+默认采集 BS16 和 BS32，固定 Q4、128K、resident 16K、miss 10%、seed 43、W4 和预取预算 1024。
+`--fused-only` 只执行已校验的融合图回放，使用合成输入参考校验 TopK、KV 和 Index。
+默认模式还执行一次同输入的串行图回放，需要已构建的 LIDU。
 
 ```bash
-bash tests/operators/lifetch/run_mr49_msprof_a5.sh --dry-run
-bash tests/operators/lifetch/run_mr49_msprof_a5.sh
+bash tests/operators/lifetch/run_mr49_msprof_a5.sh --fused-only --dry-run
+bash tests/operators/lifetch/run_mr49_msprof_a5.sh --batch 16 --fused-only --local-kvaf
+bash tests/operators/lifetch/run_mr49_msprof_a5.sh --batch 32 --fused-only --local-kvaf
 ```
 
-可用 `--batch 20` 或 `--batch 32` 单独采集。宽批融合臂走 MR49 原生路径。
+可重复传 `--batch` 并按指定顺序采集，原 BS20 用例可用 `--batch 20`。
+BS16 的融合阶段依次为 Hot、Resident Threshold、Cold＋Service 和 Terminal。
+BS32 合并 Threshold、Cold Score 和窗口 Service，轨迹包含 Hot、LI23 和宽批 Terminal。
 如容器中没有 KVAF 服务，追加 `--local-kvaf`。脚本使用所选 KVAF 构建的
 `build-cpu/runtime/kvaf_cpu_service`，每档在本容器的临时端口启动服务，结束时退出，日志保存在该档的 `kvaf_cpu.log`。
 需要复用已验证的 CPU／URMA 位置时，可设置 `KVIP_KVAF_CPU_LIST` 和 `KVIP_KVAF_UB_DEVICE`。
 打开对应 BS 目录中 `timelines.txt` 列出的 `msprof_*.json`，搜索 `LIFETCH_BS*_SERIAL_REPLAY`
 和 `LIFETCH_BS*_FUSED_REPLAY`。原始轨迹保留 DDR Put 等准备阶段，业务回放由这两个 MSTX 区间标识。
-采集包含 task-block 与 PipeUtilization 数据。正确性回执在 `miss10/case-b*/report.json`。
+用 Perfetto 打开原始 JSON。采集请求 task-block 与 PipeUtilization，用于分析 AIC／AIV 活动和流水利用率。
+正确性回执在 `miss10/case-b*/report.json`，融合回放回执在对应 `fused/path_result.json`。
 
 ## 真实回放与旧 trace 转换
 

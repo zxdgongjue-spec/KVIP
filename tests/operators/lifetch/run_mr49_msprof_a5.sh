@@ -5,31 +5,45 @@ set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd -P)
 support="$repo/tests/operators/lifetch/support"
-batches=(20 32)
+batches=()
+selected_batches=
+fused_only=false
 dry_run=false
 local_kvaf=false
 usage() {
-  echo "Usage: $0 [--batch 20|32] [--local-kvaf] [--dry-run]" >&2
+  echo "Usage: $0 [--batch 16|20|32 ...] [--fused-only] [--local-kvaf] [--dry-run]" >&2
 }
 while (( $# )); do
   case "$1" in
     --batch)
       case "${2:-}" in
-        20|32) batches=("$2"); shift ;;
+        16|20|32)
+          case " $selected_batches " in *" $2 "*) usage; exit 2 ;; esac
+          selected_batches+=" $2"
+          batches+=("$2"); shift ;;
         *) usage; exit 2 ;;
       esac
       ;;
+    --fused-only) fused_only=true ;;
     --local-kvaf) local_kvaf=true ;;
+    --help|-h) usage; exit 0 ;;
     --dry-run) dry_run=true ;;
     *) usage; exit 2 ;;
   esac
   shift
 done
+if (( ${#batches[@]} == 0 )); then batches=(16 32); fi
 
 if "$dry_run"; then
   for batch in "${batches[@]}"; do
     printf 'BS%s Q4 H131072 R16384 miss=10 seed=43 windows=4 prefetch=1024 rank=1024\n' "$batch"
-    printf '  LIFETCH_BS%s_SERIAL_REPLAY\n  LIFETCH_BS%s_FUSED_REPLAY\n' "$batch" "$batch"
+    if ! "$fused_only"; then printf '  LIFETCH_BS%s_SERIAL_REPLAY\n' "$batch"; fi
+    printf '  LIFETCH_BS%s_FUSED_REPLAY\n' "$batch"
+    if [[ $batch == 16 ]]; then
+      printf '  v9_li_kernel -> v9_li_kernel_1 -> v9_li_kernel_2 -> v9_parallel_terminal\n'
+    else
+      printf '  v9_li_large_hot -> v9_li_large_threshold_cold -> v9_parallel_terminal_large\n'
+    fi
   done
   exit 0
 fi
@@ -37,13 +51,16 @@ fi
 python=${KVIP_PYTHON:-python3}
 device=${KVIP_A5_DEVICE:-0}
 kvaf=$(cd -- "${KVIP_KVAF_ROOT:-$repo/third_party/KVAF}" && pwd -P)
-lidu=$(cd -- "${KVIP_LIDU_ROOT:-$repo/csrc/operators/lidu}" && pwd -P)
 results=${KVIP_A5_RESULTS:-$repo/tests/results/lifetch}
 deadline=${KVIP_A5_TRACE_TIMEOUT:-1800}
 test -f "$kvaf/build-npu/python/kvaf/__init__.py"
-test -f "$lidu/_custom_opp/vendors/customize/op_api/lib/libcust_opapi.so"
-export PYTHONPATH="$repo/python:$support:$kvaf/build-npu/python:$lidu/torch_extension${PYTHONPATH:+:$PYTHONPATH}"
-export ASCEND_CUSTOM_OPP_PATH="$lidu/_custom_opp/vendors/customize${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+export PYTHONPATH="$repo/python:$support:$kvaf/build-npu/python${PYTHONPATH:+:$PYTHONPATH}"
+if ! "$fused_only"; then
+  lidu=$(cd -- "${KVIP_LIDU_ROOT:-$repo/csrc/operators/lidu}" && pwd -P)
+  test -f "$lidu/_custom_opp/vendors/customize/op_api/lib/libcust_opapi.so"
+  export PYTHONPATH="$PYTHONPATH:$lidu/torch_extension"
+  export ASCEND_CUSTOM_OPP_PATH="$lidu/_custom_opp/vendors/customize${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+fi
 
 if "$local_kvaf"; then
   cpu_service="$kvaf/build-cpu/runtime/kvaf_cpu_service"
@@ -130,14 +147,14 @@ PYTHON
       exit 1
     fi
   fi
-  "$python" -B - "$case_dir" "$batch" "$device" "$kvaf" "$server" <<'PY'
+  "$python" -B - "$case_dir" "$batch" "$device" "$kvaf" "$server" "$fused_only" <<'PY'
 import json
 from pathlib import Path
 import sys
 
 from workloads import configuration
 
-directory, batch, device, kvaf, server = sys.argv[1:]
+directory, batch, device, kvaf, server, fused_only = sys.argv[1:]
 config = configuration([
     'bench', '--input', 'synthetic', '--transport', 'urma', '--device', device,
     '--kvaf-root', kvaf, '--kvaf-server', server, '--output', directory,
@@ -146,10 +163,10 @@ config = configuration([
     '--intermediate-fetches', '4', '--prefetch-tokens', '1024', '--prefetch-rank-start', '1024',
     '--warmup', '0', '--iterations', '1',
 ])
-job = vars(config) | dict(external_msprof=True)
+job = vars(config) | dict(external_msprof=True, external_msprof_fused_only=fused_only == 'true')
 (Path(directory) / 'config.json').write_text(json.dumps(job, default=str, indent=2) + '\n')
 PY
-  printf 'PROFILE BS%s serial and fused | KVAF %s\n' "$batch" "$server"
+  printf 'PROFILE BS%s fused_only=%s | KVAF %s\n' "$batch" "$fused_only" "$server"
   if ! timeout "$deadline" "$msprof" --output="$case_dir/msprof" \
     --task-time=l1 --ai-core=on --aic-mode=task-based --aic-metrics=PipeUtilization \
     --task-block=on "$mstx" "$python" -B -u "$support/execution.py" "$case_dir/config.json" \
@@ -158,7 +175,7 @@ PY
     exit 1
   fi
 
-  "$python" -B - "$case_dir" "$batch" <<'PY' | tee "$case_dir/timelines.txt"
+  "$python" -B - "$case_dir" "$batch" "$fused_only" <<'PY' | tee "$case_dir/timelines.txt"
 import json
 from pathlib import Path
 import re
@@ -173,25 +190,32 @@ if (not receipt.is_file() or json.loads(receipt.read_text())['exit_code'] != 0
     raise SystemExit(f'BS{batch} replay worker did not complete. See {directory / "worker.log"}.')
 if json.loads(report.read_text())['correctness'] != 'PASS':
     raise SystemExit(f'KV/Index validation failed: {case}')
-markers = {f'LIFETCH_BS{batch}_{route}_REPLAY' for route in ('SERIAL', 'FUSED')}
-kernel_groups = [
-    ('quantlightningindexer',),
-    ('a5lidufusedbatchgetpreparemtp',),
-    ('kvafexecutebatchgetaivkernelv3', 'kvafexecutebatchgetaivkernelv2'),
-    ('v9lilargehot',),
-    ('v9lilargethresholdcold',),
-    ('v9parallelterminallarge',),
-]
+routes = ('FUSED',) if sys.argv[3] == 'true' else ('SERIAL', 'FUSED')
+markers = {f'LIFETCH_BS{batch}_{route}_REPLAY' for route in routes}
+fused_kernels = (
+    ('v9_li_kernel', 'v9_li_kernel_1', 'v9_li_kernel_2', 'v9_parallel_terminal')
+    if batch == '16' else ('v9_li_large_hot', 'v9_li_large_threshold_cold', 'v9_parallel_terminal_large')
+)
 names = set()
 timelines = sorted((directory / 'msprof').rglob('msprof_[0-9]*.json'))
 for path in timelines:
     trace = json.loads(path.read_text())
     events = trace['traceEvents'] if isinstance(trace, dict) else trace
     names.update(event.get('name') or '' for event in events if event.get('ph') != 'M')
-normalized = {re.sub(r'[^a-z0-9]', '', name.lower()) for name in names}
 missing = sorted(markers - names)
-missing.extend(group[0] for group in kernel_groups
-               if not any(alias in name for name in normalized for alias in group))
+kernel_suffix = r'(?:_(?:mix_ai[cv]|ai[cv]|[0-9]+))*'
+kernel_names = {name.lower() for name in names}
+missing.extend(kernel for kernel in fused_kernels
+               if not any(re.fullmatch(re.escape(kernel) + kernel_suffix, name)
+                          for name in kernel_names))
+if 'SERIAL' in routes:
+    normalized = {re.sub(r'[^a-z0-9]', '', name) for name in kernel_names}
+    serial_kernels = (
+        ('quantlightningindexer',), ('a5lidufusedbatchgetpreparemtp',),
+        ('kvafexecutebatchgetaivkernelv3', 'kvafexecutebatchgetaivkernelv2'),
+    )
+    missing.extend(group[0] for group in serial_kernels
+                   if not any(alias in name for name in normalized for alias in group))
 if missing:
     raise SystemExit(f'BS{batch} missing replay markers or kernels: {", ".join(missing)}; see {directory}')
 for path in timelines:
