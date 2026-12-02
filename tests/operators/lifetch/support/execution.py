@@ -3976,7 +3976,7 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
     batch_states = []
     pending = False
     def replay_stage(label):
-        progress(directory.parent, f"REPLAY {'fused' if fused else 'serial'}: {label}")
+        progress(getattr(config, "output", directory.parent), f"REPLAY {'fused' if fused else 'serial'}: {label}")
     replay_stage('transport initialization')
     try:
         block_bytes = 128 * width
@@ -4052,8 +4052,35 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                 pending = False
         pending = True
         replay_stage('first eager forward and device completion')
-        state.forward()
-        stream.synchronize()
+        if fused and getattr(state.forward, "terminal", None) is not None:
+            forward = state.forward
+            probe_type = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32)
+            stage_error = None
+
+            @probe_type
+            def wait_stage(name, first_row):
+                nonlocal stage_error
+                label = f"first eager {name.decode()} row={first_row}"
+                try:
+                    replay_stage(label)
+                    stream.synchronize()
+                except Exception as error:
+                    stage_error = RuntimeError(f"{label}: {error}")
+                    return 1
+                return 0
+
+            probe = forward.rotating.library.kvip_parallel_tail_probe
+            probe.argtypes = [ctypes.c_void_p] * 4 + [probe_type]
+            probe.restype = ctypes.c_uint32
+            status = probe(forward.bindings.data_ptr(), forward.terminal.workspace.data_ptr(),
+                           stream.npu_stream, forward.shape_pointer, wait_stage)
+            if stage_error is not None:
+                raise stage_error
+            if status:
+                raise RuntimeError(f"First eager terminal launch failed: {status}")
+        else:
+            state.forward()
+            stream.synchronize()
         replay_stage('first eager completed; correctness check')
         checks.check('eager', lambda: validate(initial))
         if config.mode in ('bench', 'diagnose'):

@@ -140,8 +140,10 @@ extern "C" uint32_t kvip_parallel_tail_supported(const rotating::RuntimeShape* s
     return shape && shape->batch && shape->batch<=16 && shape->finalWorkers==4 &&
         shape->batch*4<=shape->aicCount*2 && rotating::UseSequenceSplit(*shape);
 }
-extern "C" uint32_t kvip_parallel_tail_forward(void* bindings,void* terminal,
-    void* stream,const rotating::RuntimeShape* shape) {
+using TerminalStageProbe = uint32_t (*)(const char*, uint32_t);
+template<bool Probe>
+static uint32_t LaunchParallelTail(void* bindings,void* terminal,void* stream,
+    const rotating::RuntimeShape* shape,TerminalStageProbe probe) {
     if(!bindings || !terminal || !stream || !kvip_parallel_tail_supported(shape))return 100000;
     const bool balanced = rotating::UseBalancedScore(*shape);
     const uint32_t coldGroups = fixed_score_reassign::ColdGroups(*shape);
@@ -151,10 +153,13 @@ extern "C" uint32_t kvip_parallel_tail_forward(void* bindings,void* terminal,
     const uint32_t thresholdBlocks = balanced ? shape->batch : shape->liCores;
     uint32_t result = aclrtlaunch_v9_li_kernel(hotGroups, stream, bindings,
                                               (balanced || coldGroups) ? terminal : nullptr);
+    if constexpr (Probe) if (!result) result = probe("Hot score", 0);
     if (!result) result = aclrtlaunch_v9_li_kernel_1(thresholdBlocks, stream, bindings,
                                                    balanced ? terminal : nullptr);
+    if constexpr (Probe) if (!result) result = probe("resident TopK", 0);
     if (!result) result = aclrtlaunch_v9_li_kernel_2(coldBlocks, stream, bindings,
                                                    (balanced || coldGroups) ? terminal : nullptr);
+    if constexpr (Probe) if (!result) result = probe("Cold score and prefetch", 0);
     const uint32_t workers = terminal_runtime::WorkersPerRequest(shape->batch);
     const uint32_t rowsPerWave = 2 * shape->aicCount / workers;
     const uint32_t mode = workers == 2 ? terminal_runtime::kPairedTerminal : 0;
@@ -162,6 +167,18 @@ extern "C" uint32_t kvip_parallel_tail_forward(void* bindings,void* terminal,
         const uint32_t left = shape->batch - row;
         result = aclrtlaunch_v9_parallel_terminal(workers * (left < rowsPerWave ? left : rowsPerWave),
                                                   stream, terminal, row | mode);
+        if constexpr (Probe) if (!result) result = probe("TopK/resolve/Index/CQ", row);
     }
     return result;
+}
+
+extern "C" uint32_t kvip_parallel_tail_forward(void* bindings,void* terminal,
+    void* stream,const rotating::RuntimeShape* shape) {
+    return LaunchParallelTail<false>(bindings,terminal,stream,shape,nullptr);
+}
+
+extern "C" uint32_t kvip_parallel_tail_probe(void* bindings,void* terminal,
+    void* stream,const rotating::RuntimeShape* shape,TerminalStageProbe probe) {
+    if (!probe) return 100000;
+    return LaunchParallelTail<true>(bindings,terminal,stream,shape,probe);
 }
