@@ -1,11 +1,30 @@
 #!/usr/bin/env bash
 set -eo pipefail
 if [[ $# != 3 ]]; then
-    echo "Usage: $0 DEVICE KVAF_INCLUDE OUTPUT" >&2
+    echo "Usage: $0 DEVICE KVAF_ROOT_OR_INCLUDE OUTPUT" >&2
     exit 2
 fi
 device=$1
-headers=$(cd "$2" && pwd)
+if [[ ! -d $2 ]]; then
+    echo "KVAF directory does not exist: $2. Pass the KVAF repository root or the device header directory." >&2
+    exit 2
+fi
+kvaf=$(cd "$2" && pwd)
+headers=
+for candidate in "$kvaf" \
+    "$kvaf/access_operator/algorithms/get/direct/urma_aiv/include" \
+    "$kvaf/access_operator/demo/aiv_batch_get/include" \
+    "$kvaf/kvaf/algorithms/get/direct/urma_aiv/include"; do
+    if [[ -f "$candidate/kvaf_batch_get_device.h" ]]; then
+        headers=$candidate
+        break
+    fi
+done
+if [[ -z $headers ]]; then
+    echo "Missing kvaf_batch_get_device.h under $kvaf. Use the KVAF checkout prepared by the KVIP build." >&2
+    exit 2
+fi
+echo "KVAF device headers: $headers"
 mkdir -p "$3"
 output=$(cd "$3" && pwd)
 source_dir=$(cd "$(dirname "$0")" && pwd)
