@@ -384,19 +384,14 @@ struct CostOnlySummary {
 
 // Same Reduced Band, but each Target is evaluated by the feature-only greedy
 // evaluator. A full Plan is materialized only once, for the winning Target.
-EffectiveResult choose_effective_band_summary(const Geometry& g) {
-    std::vector<int> targets;
-    const int band_upper = std::min(g.upper, ceildiv(g.lower * 105, 100));
-    for (int target = g.lower; target <= band_upper; ++target) {
-        targets.push_back(target);
-    }
-    constexpr int kPct[] = {100, 102, 105, 110, 115, 120, 130, 150, 200};
-    for (int pct : kPct) {
-        const int target = ceildiv(g.lower * pct, 100);
-        if (target >= g.lower && target <= g.upper) {
-            targets.push_back(target);
-        }
-    }
+EffectiveResult choose_effective_targets_summary(
+    const Geometry& g, std::vector<int> targets) {
+    targets.erase(
+        std::remove_if(targets.begin(), targets.end(),
+            [&](int target) {
+                return target < g.lower || target > g.upper;
+            }),
+        targets.end());
     std::sort(targets.begin(), targets.end());
     targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
 
@@ -460,7 +455,7 @@ EffectiveResult choose_effective_band_summary(const Geometry& g) {
         }
     }
     require(selected >= 0,
-            "Feature-only Reduced Band selected no admissible candidate");
+            "Feature-only search selected no admissible candidate");
 
     const auto& winner = best_by_load[selected];
     Plan selected_plan;
@@ -477,6 +472,33 @@ EffectiveResult choose_effective_band_summary(const Geometry& g) {
     return EffectiveResult{
         selected_plan, selected_features, winner.target,
         feasible_count, cost(selected_features, g, Effective, 1)};
+}
+
+EffectiveResult choose_effective_band_summary(const Geometry& g) {
+    std::vector<int> targets;
+    const int band_upper = std::min(g.upper, ceildiv(g.lower * 105, 100));
+    for (int target = g.lower; target <= band_upper; ++target) {
+        targets.push_back(target);
+    }
+    constexpr int kPct[] = {100, 102, 105, 110, 115, 120, 130, 150, 200};
+    for (int pct : kPct) {
+        targets.push_back(ceildiv(g.lower * pct, 100));
+    }
+    return choose_effective_targets_summary(g, targets);
+}
+
+EffectiveResult choose_effective_grid_summary(const Geometry& g) {
+    std::vector<int> targets;
+    // Quarter-percent grid from 100% through 105%, plus the legacy coarse
+    // ratios outside this interval.
+    for (int pct_quarters = 400; pct_quarters <= 420; ++pct_quarters) {
+        targets.push_back(ceildiv(g.lower * pct_quarters, 400));
+    }
+    constexpr int kPct[] = {100, 102, 105, 110, 115, 120, 130, 150, 200};
+    for (int pct : kPct) {
+        targets.push_back(ceildiv(g.lower * pct, 100));
+    }
+    return choose_effective_targets_summary(g, targets);
 }
 
 Choice select_plan_band(const Geometry& g, bool baseline,
