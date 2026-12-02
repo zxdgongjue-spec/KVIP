@@ -215,8 +215,12 @@ __aicore__ inline bool ValidateCandidateArgs(
         args->prefetch_limit > args->candidate_capacity ||
         args->wqe_bank_size != kPrefetchWqeBankSize ||
         args->expected_global_epoch == 0U ||
-        (args->flags & kPrefetchFlagValidateGlobalStatus) == 0U ||
-        (args->flags & ~kPrefetchFlagValidateGlobalStatus) != 0U ||
+        (args->flags & (kPrefetchFlagValidateGlobalStatus |
+                        kPrefetchFlagValidateUpstreamStatus)) !=
+            (kPrefetchFlagValidateGlobalStatus |
+             kPrefetchFlagValidateUpstreamStatus) ||
+        (args->flags & ~(kPrefetchFlagValidateGlobalStatus |
+                         kPrefetchFlagValidateUpstreamStatus)) != 0U ||
         args->workspace_bytes < sizeof(PrefetchWorkspaceHeader) ||
         !args->global_stage_status ||
         (args->global_stage_status & 63U) != 0U ||

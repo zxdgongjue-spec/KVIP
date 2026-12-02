@@ -124,6 +124,9 @@ candidate_source = candidate_path.read_text(encoding="utf-8")
 candidate_validation = function_body(candidate_source, "ValidateCandidateArgs(")
 
 candidate_checks = {
+    "Candidate requires both Global and upstream stage status flags":
+        "(args->flags & (kPrefetchFlagValidateGlobalStatus |" in candidate_validation
+        and "kPrefetchFlagValidateUpstreamStatus" in candidate_validation,
     "Candidate rejects a StreamingWorkspace owned by another Context":
         "stream_args->context != args->context" in candidate_validation,
     "Candidate rejects missing QueryBitmap output":

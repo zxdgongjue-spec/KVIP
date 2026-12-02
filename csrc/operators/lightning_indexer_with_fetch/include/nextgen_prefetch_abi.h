@@ -57,7 +57,7 @@ struct alignas(64) NextgenPrefetchArgs {
     uint32_t magic;
     uint32_t abi_version;
     uint32_t struct_bytes;
-    uint32_t expected_global_epoch;
+    uint32_t expected_global_epoch; // shared invocation epoch for Score/Local/Global
 
     uint32_t batch;
     uint32_t history;
@@ -71,7 +71,7 @@ struct alignas(64) NextgenPrefetchArgs {
 
     uint32_t service_blocks;      // P0: equals batch
     uint32_t wqe_bank_size;       // P0: 256
-    uint32_t flags;               // P0-B requires kPrefetchFlagValidateGlobalStatus
+    uint32_t flags;               // Requires Global and Upstream StageStatus validation
     uint32_t reserved0;
 
     uint64_t workspace_bytes;       // caller-provided allocation size in bytes

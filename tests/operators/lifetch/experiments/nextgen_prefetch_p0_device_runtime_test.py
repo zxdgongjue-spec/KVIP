@@ -676,7 +676,7 @@ def main():
     api = bind_library(lib)
     assert ct.sizeof(RotatingContext) == 352
     assert ct.sizeof(StreamingArgs) == 256
-    assert ct.sizeof(NextgenPrefetchArgs) == 128
+    assert ct.sizeof(NextgenPrefetchArgs) == 192
     assert ct.sizeof(PrefetchWorkspaceHeader) == 128
 
     results = {}

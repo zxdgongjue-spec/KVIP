@@ -84,7 +84,11 @@ int main() {
         return 3;
     }
 
-    static_assert(sizeof(nextgen::NextgenPrefetchArgs) == 128);
+    static_assert(sizeof(nextgen::NextgenPrefetchArgs) == 192);
+    static_assert(offsetof(nextgen::NextgenPrefetchArgs, score_stage_status) == 128);
+    static_assert(offsetof(nextgen::NextgenPrefetchArgs, score_stage_status_bytes) == 136);
+    static_assert(offsetof(nextgen::NextgenPrefetchArgs, local_stage_status) == 144);
+    static_assert(offsetof(nextgen::NextgenPrefetchArgs, local_stage_status_bytes) == 152);
     static_assert(offsetof(nextgen::NextgenPrefetchArgs, workspace_bytes) == 104);
     static_assert(offsetof(nextgen::NextgenPrefetchArgs, global_stage_status) == 112);
     static_assert(offsetof(nextgen::NextgenPrefetchArgs, global_stage_status_bytes) == 120);

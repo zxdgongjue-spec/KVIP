@@ -84,3 +84,5 @@ Before Finalize consumes any Global TopK row, it validates all 64 physical AIV-l
 The A5 Candidate synthetic test now stages three independent status arrays and adds stale-Score and stale-Local cases. This verifies consumer-side rejection with synthetic records; it does not yet replace the next required true Score → Local → Global → Finalize → Candidate Eager integration test.
 
 Host callers must pass the exact Score/Local completion buffers used by the current invocation and retain them until Finalize/Candidate finish. The status arrays must not be reused or have expected epochs rewritten while downstream consumers are in flight.
+
+The Host workspace-layout test now pins the ABI v2 size and appended offsets; the Python device fixture pins the same 192-byte descriptor size. Candidate's descriptor gate requires both validation flags, not merely the legacy Global-only bit.
