@@ -551,7 +551,7 @@ void run_target_sweep_counterexample() {
     require(mtp_plan_reduced(key_lengths.data(), visible.data(), 1,
                              &reduced_packed) == 0,
             "Reduced-band mtp_plan failed on target-sweep case");
-    require(current_packed.label == current.label,
+    require(current_packed.label == static_cast<uint32_t>(current.label),
             "Production mtp_plan output label mismatch");
     require(reduced_packed.label == Effective &&
                 reduced_packed.n == static_cast<uint32_t>(sweep.plan.n) &&
