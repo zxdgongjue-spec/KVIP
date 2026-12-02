@@ -18,6 +18,8 @@ host_runner_path = root / "tests/operators/lifetch/experiments/run_nextgen_prefe
 device_runner_path = root / "tests/operators/lifetch/experiments/run_nextgen_prefetch_p0_device_build.sh"
 
 service = service_path.read_text(encoding="utf-8")
+candidate_path = base / "op_kernel/nextgen_prefetch_candidate.cpp"
+candidate = candidate_path.read_text(encoding="utf-8")
 cmake = cmake_path.read_text(encoding="utf-8")
 host_runner = host_runner_path.read_text(encoding="utf-8")
 device_runner = device_runner_path.read_text(encoding="utf-8")
@@ -75,6 +77,9 @@ checks = {
         and 'grep -F "nextgen_prefetch_service"' in device_runner,
     "A5 device runner hashes the Service source":
         "op_kernel/nextgen_prefetch_service.cpp" in device_runner,
+    "Candidate CANN GM bypass reads cast away const only at the read API boundary":
+        "const_cast<__gm__ uint32_t*>(visible_lengths + q)" in candidate
+        and "const_cast<__gm__ uint32_t*>(visible_lengths + query)" in candidate,
 }
 
 for name, passed in checks.items():

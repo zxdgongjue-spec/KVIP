@@ -130,8 +130,8 @@ tests/operators/lifetch/experiments/nextgen_prefetch_service_contract_test.py
 | Host Tests 接入 | 已修改 |
 | CMake Service Target | 已新增 |
 | A5 Artifact 检查 | 已修改 |
-| Host Tests 实际执行 | 未执行 |
-| CANN / AscendC 编译 | 未执行 |
+| Host Tests 实际执行 | PASS（2026-12-02，含 Service Contract） |
+| CANN / AscendC 编译 | BLOCKED：Candidate Kernel 两处 GM 指针 const 限定符不匹配；Service Precompile 已通过 |
 | A5 Eager | 未执行 |
 | A5 Graph Replay | 未执行 |
 | CQ State Bridge | 未实现 |
@@ -177,3 +177,46 @@ bash tests/operators/lifetch/experiments/run_nextgen_prefetch_p0_device_build.sh
 本阶段只完成 Service Kernel 的源码修正和编译注册。
 
 没有修改旧 Forward，没有接入新 Host API，没有执行 NPU 编译或性能测试。所有运行时结论等待 A5 证据。
+
+## 9. C6B-1.1：A5 首轮构建日志与单变量修复
+
+用户在 A5 / CANN 9.2.1 环境执行了 run_nextgen_prefetch_p0_device_build.sh。
+
+### 已通过
+
+- Worktree 基线为 1de5225eb61cb96846c834b1ee7e43d02c1d2e5e；
+- Host ABI / Oracle 全部通过；
+- Cache Visibility Contract 通过；
+- 新增 Service Contract 通过；
+- CMake Configure / Generate 通过；
+- nextgen_prefetch_service_kernel_precompile 通过，Service 源码的 Precompile 阶段成功。
+
+### 阻断原因
+
+正式 AIC/AIV 构建在 nextgen_prefetch_candidate.cpp 失败：
+
+- 第 419 行：ReadGmByPassDCache(visible_lengths + q)；
+- 第 482 行：ReadGmByPassDCache(visible_lengths + query)。
+
+CANN 9.2.1 的 ReadGmByPassDCache 形参为 __gm__ T*，传入 const __gm__ uint32_t* 会触发 would lose const qualifier。
+
+这与 Candidate 逻辑无关，是读取 API 的指针限定符适配问题。
+
+### 修复
+
+只在两处读取调用边界添加：
+
+    const_cast<__gm__ uint32_t*>(...)
+
+底层 visible_lengths 仍保持 const 视图；没有改变内存内容、算法、可见长度边界或输出行为。
+
+同时将两处限定符适配纳入 Service/Device Host Contract，避免回归。
+
+### 本轮尚未通过的门槛
+
+- Candidate AIC/AIV 正式编译；
+- Service AIC/AIV 正式编译及对象合并；
+- Finalize / Candidate / Service 完整 v9_bridge；
+- A5 Eager / Graph Replay。
+
+警告中 ReadGmByPassDCache / WriteGmByPassDCache deprecated 是 CANN 9.2.1 的弃用提醒，不是本轮编译阻断原因。本轮不扩大修改到全仓 API 命名替换。

@@ -416,7 +416,8 @@ __aicore__ inline void RunPrefetchCandidateKernel(
         args->visible_lengths) + uint64_t(block) * kPrefetchQueries;
     for (uint32_t q = 0; q < kPrefetchQueries; ++q) {
         const auto& status = request_status[q];
-        const uint32_t visible = ReadGmByPassDCache<uint32_t>(visible_lengths + q);
+        const uint32_t visible = ReadGmByPassDCache<uint32_t>(
+            const_cast<__gm__ uint32_t*>(visible_lengths + q));
         if (status.expected_epoch != args->expected_global_epoch ||
             status.published_epoch != args->expected_global_epoch ||
             status.error != 0U ||
@@ -480,7 +481,7 @@ __aicore__ inline void RunPrefetchCandidateKernel(
 
     for (uint32_t query = 0; query < kPrefetchQueries; ++query) {
         const uint32_t visible = ReadGmByPassDCache<uint32_t>(
-            visible_lengths + query);
+            const_cast<__gm__ uint32_t*>(visible_lengths + query));
         // A verified Empty Global row has no visible tokens. Skip it even if
         // stale non-padding TopK data remains from an older invocation.
         if (visible == 0U) continue;
