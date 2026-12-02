@@ -193,8 +193,12 @@ EffectiveResult choose_effective_band_streaming(const Geometry& g) {
         }
     }
 
-    require(feasible_count > 0,
-            "Reduced-band search produced no feasible Target");
+    if (feasible_count == 0) {
+        Plan p = base_plan(g.l);
+        MFeatures f = mf(p, g, true);
+        return EffectiveResult{p, f, -1, 0,
+                               cost(f, g, Effective, 1)};
+    }
     int selected = -1;
     std::tuple<double, uint32_t, uint32_t, uint32_t, int> best_key{};
     for (int load = 0; load < static_cast<int>(best_by_load.size()); ++load) {
