@@ -126,6 +126,7 @@ bash tests/operators/lifetch/run_mr49_msprof_a5.sh --auto --jobs 2 --fused-only 
 按物理卡配独立进程和临时 KVAF 服务。有两张空闲卡时并行采集，有一张时顺序执行。
 默认采集脚本在 `KVIP_A5_DEVICE` 未设置时自动选卡。显式 `--auto` 优先于该环境变量。
 使用同一个外部 `KVAF_SERVER` 时按单卡执行。自动模式的 `summary.tsv` 列出每档卡号、状态、日志和时间线路径。
+自动模式用 `KVIP_A5_TRACE_TIMEOUT` 限制每档的完整采集，默认 1800 秒。超时会清理该档进程组，并在汇总中记录状态码 124。
 并行采集用于分析各自的执行链路，跨卡耗时可受共享 CPU 和网络带宽影响。
 BS16 的融合阶段依次为 Hot、Resident Threshold、Cold＋Service 和 Terminal。
 BS32 合并 Threshold、Cold Score 和窗口 Service，轨迹包含 Hot、LI23 和宽批 Terminal。

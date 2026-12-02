@@ -56,18 +56,16 @@ fi
 
 python=${KVIP_PYTHON:-python3}
 results=${KVIP_A5_RESULTS:-$repo/tests/results/lifetch}
+deadline=${KVIP_A5_TRACE_TIMEOUT:-1800}
 if "$auto_devices" || [[ -z ${KVIP_A5_DEVICE:-} ]]; then
   options=(--runner "$repo/tests/operators/lifetch/run_mr49_msprof_a5.sh"
-           --results "$results" --jobs "${jobs:-${#batches[@]}}")
+           --results "$results" --jobs "${jobs:-${#batches[@]}}" --timeout "$deadline")
   if "$fused_only"; then options+=(--fused-only); fi
   if "$local_kvaf" || [[ -z ${KVAF_SERVER:-} ]]; then options+=(--local-kvaf); fi
   exec "$python" -B "$support/mr49_msprof_devices.py" "${options[@]}" --batch "${batches[@]}"
 fi
 device=$KVIP_A5_DEVICE
 kvaf=$(cd -- "${KVIP_KVAF_ROOT:-$repo/third_party/KVAF}" && pwd -P)
-deadline=${KVIP_A5_TRACE_TIMEOUT:-1800}
-timeout_options=(--kill-after=30s)
-if [[ ${KVIP_A5_TRACE_DISPATCHED:-} == 1 ]]; then timeout_options+=(--foreground); fi
 test -f "$kvaf/build-npu/python/kvaf/__init__.py"
 export PYTHONPATH="$repo/python:$support:$kvaf/build-npu/python${PYTHONPATH:+:$PYTHONPATH}"
 if ! "$fused_only"; then
@@ -182,7 +180,11 @@ job = vars(config) | dict(external_msprof=True, external_msprof_fused_only=fused
 (Path(directory) / 'config.json').write_text(json.dumps(job, default=str, indent=2) + '\n')
 PY
   printf 'PROFILE BS%s fused_only=%s | KVAF %s\n' "$batch" "$fused_only" "$server"
-  if ! timeout "${timeout_options[@]}" "$deadline" "$msprof" --output="$case_dir/msprof" \
+  profiler=("$msprof")
+  if [[ ${KVIP_A5_TRACE_DISPATCHED:-} != 1 ]]; then
+    profiler=(timeout --kill-after=30s "$deadline" "$msprof")
+  fi
+  if ! "${profiler[@]}" --output="$case_dir/msprof" \
     --task-time=l1 --ai-core=on --aic-mode=task-based --aic-metrics=PipeUtilization \
     --task-block=on "$mstx" "$python" -B -u "$support/execution.py" "$case_dir/config.json" \
     2>&1 | tee "$case_dir/worker.log"; then

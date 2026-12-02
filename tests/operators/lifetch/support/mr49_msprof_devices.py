@@ -7,6 +7,7 @@ import ctypes
 from collections import deque
 from contextlib import ExitStack
 import fcntl
+import math
 import os
 from pathlib import Path
 import re
@@ -60,28 +61,39 @@ def available_devices(idle):
     return result
 
 
+def timeout_seconds(value):
+    units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+    unit = value[-1:]
+    try:
+        seconds = float(value[:-1]) * units[unit] if unit in units else float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"Invalid trace timeout: {value}") from error
+    if seconds < 0 or not math.isfinite(seconds):
+        raise argparse.ArgumentTypeError(f"Invalid trace timeout: {value}")
+    return seconds
+
+
 def stop(process):
-    if process.poll() is None:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait()
-
-
-def terminate_failed_group(process):
-    """Clean up workers left by a profiler that exited before its application."""
+    """Stop the whole case, including descendants of an exited launcher."""
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
-        pass
+        process.wait()
+        return
+    grace_deadline = time.monotonic() + 5
+    while time.monotonic() < grace_deadline:
+        process.poll()
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    process.wait()
 
 
 def start_case(args, out, batch, card, device):
@@ -108,13 +120,16 @@ def schedule(args, out, devices):
     finished = {}
     try:
         while waiting or active:
-            for card, (process, batch, device, logfile) in list(active.items()):
+            for card, (process, batch, device, logfile, expires) in list(active.items()):
                 status = process.poll()
                 if status is None:
-                    continue
-                del active[card]
+                    if time.monotonic() < expires:
+                        continue
+                    print(f"TIMEOUT BS{batch} physical={card} after {args.timeout:g}s", flush=True)
+                    status = 124
                 if status:
-                    terminate_failed_group(process)
+                    stop(process)
+                del active[card]
                 roots = [line.removeprefix("TRACE_ROOT=") for line in logfile.read_text(errors="replace").splitlines()
                          if line.startswith("TRACE_ROOT=")]
                 trace = Path(roots[-1]) / f"bs{batch}" / "timelines.txt" if roots else None
@@ -132,7 +147,9 @@ def schedule(args, out, devices):
                         break
                     if card in idle_now:
                         batch = waiting.popleft()
-                        active[card] = start_case(args, out, batch, card, devices[card])
+                        case = start_case(args, out, batch, card, devices[card])
+                        expires = time.monotonic() + args.timeout if args.timeout else math.inf
+                        active[card] = (*case, expires)
                 if waiting and not active:
                     print("Previously available cards now have NPU processes.", flush=True)
                     break
@@ -157,6 +174,7 @@ def main():
     parser.add_argument("--runner", type=Path, required=True)
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--jobs", type=int, required=True)
+    parser.add_argument("--timeout", type=timeout_seconds, required=True)
     parser.add_argument("--batch", nargs="+", type=int, required=True)
     parser.add_argument("--fused-only", action="store_true")
     parser.add_argument("--local-kvaf", action="store_true")
