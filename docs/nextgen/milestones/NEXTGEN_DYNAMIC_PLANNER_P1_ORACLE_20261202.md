@@ -184,7 +184,14 @@ The swept plan's physical row ranges were checked in the source-replica for cont
 3. 需要补充真实生产分布的 holdout，并在 C++ source-coupled Oracle 中复核。
 4. 不能因为候选数更少就直接合入生产；必须先测 Planner P50/P95/P99。
 
-C++ Oracle 已增加对该 Reduced Band 的校验：在固定长序列反例中，要求其 Target、Plan 和 Cost 与 Full Sweep 完全一致，并分别通过生产 pack_mtp() 和 PackDevicePlan()。C++ 执行结果仍待 CI / Host 实际运行确认。
+C++ Oracle 已增加对该 Reduced Band 的校验：在固定长序列反例中，要求其 Target、Plan 和 Cost 与 Full Sweep 完全一致，并分别通过生产 pack_mtp() 和 PackDevicePlan()。另外增加了一个 test-only streaming 实现：
+
+- 每个 Target 只构造一个临时 Plan；
+- 只保留按 max_tiles 分桶的轻量 Summary，不保存全部 Plan；
+- 确定 105% load envelope 后，重新构造最终获胜 Plan；
+- 与 vector-based Reduced Band 和 Full Sweep 比较 Target / Plan / Cost。
+
+该测试路径还会对当前 mtp_plan() 与 test-only mtp_plan_reduced() 做 10 次 warmup + 100 次 Host P50/P95/P99 计时。计时值只代表执行测试的 CPU 环境，不自动代表 A5 Host 性能。C++ 执行结果仍待 CI / Host 实际运行确认。
 
 ### 5.5 Interpretation
 
@@ -246,9 +253,9 @@ The reduced search is accepted only if it preserves the full-sweep selected plan
 
 ## 9. Current repository artifacts
 
-- tests/operators/lifetch/experiments/nextgen_planner_p1_oracle.cpp
-- tests/operators/lifetch/experiments/run_nextgen_planner_p1_oracle.sh
-- .github/workflows/nextgen-dynamic-planner-p1.yml
+- tests/operators/lifetch/experiments/nextgen_planner_p1_oracle.cpp：source-coupled Oracle、Full Sweep、Reduced Band、streaming Plan summary、Host benchmark。
+- tests/operators/lifetch/experiments/run_nextgen_planner_p1_oracle.sh：C++17 Host build / run / SHA256 evidence。
+- .github/workflows/nextgen-dynamic-planner-p1.yml：独立 Host Oracle workflow。
 
 These files are test / workflow artifacts only. No production source file has been changed.
 
