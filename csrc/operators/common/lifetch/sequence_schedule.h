@@ -57,6 +57,38 @@ LIFETCH_SCHEDULE_DEVICE inline uint32_t ScoreBoundary(uint32_t total, uint32_t c
     return snapped < rowTiles ? snapped : rowTiles;
 }
 
+struct BalancedScoreSlice {
+    uint32_t begin, end;
+
+    LIFETCH_SCHEDULE_DEVICE uint32_t Length() const { return end - begin; }
+};
+
+LIFETCH_SCHEDULE_DEVICE inline BalancedScoreSlice BalancedRowSlice(uint32_t total, uint32_t cores,
+    uint32_t core, uint32_t rowStart, uint32_t rowTiles) {
+    return {ScoreBoundary(total, cores, core, rowStart, rowTiles),
+            ScoreBoundary(total, cores, core + 1, rowStart, rowTiles)};
+}
+
+// All quantities are actual tiles assigned to this core, including any
+// rounding at request boundaries. Epoch zero runs before any Cold work.
+LIFETCH_SCHEDULE_DEVICE inline uint32_t BalancedWindowTiles(uint32_t coreTiles,
+    uint32_t windows, uint32_t epoch) {
+    return windows > 1 ? coreTiles * epoch / (windows - 1) : 0;
+}
+
+// A producer publishes how much of its assigned ordered work has drained.
+// Intersect that frontier with a request slice without treating a later
+// producer's publication as readiness for an earlier slice.
+LIFETCH_SCHEDULE_DEVICE inline BalancedScoreSlice PublishedBalancedSlice(BalancedScoreSlice slice,
+    uint32_t precedingTiles, uint32_t publishedTiles, uint32_t consumedTiles) {
+    const uint32_t length = slice.Length();
+    const uint32_t published = publishedTiles > precedingTiles ? publishedTiles - precedingTiles : 0;
+    const uint32_t consumed = consumedTiles > precedingTiles ? consumedTiles - precedingTiles : 0;
+    const uint32_t begin = consumed < length ? consumed : length;
+    const uint32_t end = published < length ? published : length;
+    return {slice.begin + begin, slice.begin + (end > begin ? end : begin)};
+}
+
 struct SequenceSlice { uint32_t shard, end; };
 
 // Hot predicates belong to the shared prefix; cold halves alternate in S2.

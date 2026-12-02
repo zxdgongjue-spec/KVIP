@@ -64,11 +64,60 @@ LocalTensor<uint32_t> multiCovered_, singletonPairs_;
 uint32_t multiRequestRows_ = 0;
 bool multiCoveredEnabled_ = false;
 uint32_t multiCoveredRow_ = UINT32_MAX;
+__gm__ uint32_t* balancedProgress_ = nullptr;
+uint32_t balancedCovered_ = 0;
+__aicore__ inline void SetBalancedProgress(__gm__ uint32_t* progress) {
+    balancedProgress_ = progress;
+}
+
+__aicore__ inline uint32_t ReadBalancedRanges(uint32_t query, uint32_t valid,
+    rotating::BalancedScoreSlice* ranges) {
+    auto rows = balancedProgress_ + 64 * 32;
+    auto row = rows + (query / 4) * 5 * 32;
+    auto consumed = row + (1 + query % 4) * 32;
+    kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(row), 128);
+    kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(consumed), 128);
+    const uint32_t start = row[0], stop = start + row[1];
+    const uint32_t hot = runtimeShape_.resident;
+    auto ctx = reinterpret_cast<__gm__ rotating::Context*>(rotationContext_);
+    const auto recent = kvip_recent_index::RecentRange(ctx, query/4, valid);
+    balancedCovered_ = kvip_coverage::Covered(0, 0, hot, valid, 0, recent.begin, recent.end);
+    uint32_t count = 0;
+    for (uint32_t core = row[2]; core < row[3]; ++core) {
+        auto line = balancedProgress_ + (2*core + (query%4)/2) * 32;
+        kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+        const uint32_t end = *reinterpret_cast<__gm__ volatile uint32_t*>(line);
+        // Epoch zero uses only the resident prefix. Other windows sample
+        // each producer once and never wait for a missing slice.
+        const uint32_t before = consumed[core];
+        const uint32_t published = rankedEpoch_ && end ? end - 1 : 0;
+        const uint32_t origin = (published || before) ? line[1] : 0;
+        const uint32_t ready = published > before ? published : before;
+        const uint32_t visibleBegin = Min(valid, hot + (Max(origin,start)-start)*128);
+        const uint32_t visibleEnd = Min(valid, hot + (Max(start,Min(ready,stop))-start)*128);
+        if (visibleEnd > visibleBegin) {
+            const uint32_t overlapBegin = Max(visibleBegin,recent.begin);
+            const uint32_t overlapEnd = Min(visibleEnd,recent.end);
+            balancedCovered_ += visibleEnd-visibleBegin-(overlapEnd>overlapBegin?overlapEnd-overlapBegin:0);
+        }
+        const uint32_t sliceBegin = Max(origin,start);
+        if (sliceBegin >= stop) continue;
+        auto range = rotating::PublishedBalancedSlice({sliceBegin,stop}, sliceBegin, ready, before);
+        if (range.Length()) {
+            ranges[count++] = {hot+(range.begin-start)*128,hot+(range.end-start)*128};
+            consumed[core] = range.end;
+        }
+    }
+    kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(consumed), 128);
+    return count;
+}
+
 __aicore__ inline uint32_t WindowRank(__gm__ rotating::Context* ctx, uint32_t valid,
     uint32_t end0, uint32_t end1, uint32_t half, kvip_recent_index::Range recent, uint32_t& covered) const {
     const auto resident = runtimeShape_.resident;
     const auto initial = kvip_coverage::Covered(0, 0, resident, valid, 0, recent.begin, recent.end);
-    covered = kvip_coverage::Covered(end0, end1, resident, valid, half, recent.begin, recent.end);
+    covered = balancedProgress_ ? balancedCovered_ :
+        kvip_coverage::Covered(end0, end1, resident, valid, half, recent.begin, recent.end);
     return kvip_coverage::Rank(covered, initial, valid, ctx->prefetchRankStart ? uint32_t(ctx->prefetchRankStart) : 1024);
 }
 __aicore__ inline void ExportWindowCold(uint32_t query) {
@@ -94,6 +143,7 @@ __aicore__ inline void ExportWindowCold(uint32_t query) {
         if(rankTrace_ && rankedEpoch_<32) {
             uint32_t ready=kvip_coverage::Covered(uint32_t(rankReady_), uint32_t(rankReady_ >> 32),
                 runtimeShape_.resident, valid, rankHalf_, recent.begin, recent.end);
+            if (balancedProgress_) ready = coveredCount;
             uint64_t record=uint64_t(ready)|(uint64_t(coveredCount)<<18)|(uint64_t(rank)<<36);
             if(runtimeShape_.history>=(1U<<18))
                 record=(1ULL<<63)|uint64_t(ready)|(uint64_t(coveredCount)<<26)|(uint64_t(rank-1)<<52);
@@ -378,9 +428,17 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
     uint32_t ends[2]={end0,end1};
     rankEnd0_=prior[0];rankEnd1_=prior[1];
     if (!source) return;
+    rotating::BalancedScoreSlice ranges[32];
+    uint32_t rangeCount = 0, rangeIndex = 0;
+    if (balancedProgress_) {
+        auto ctx = reinterpret_cast<__gm__ rotating::Context*>(rotationContext_);
+        const auto ends = reinterpret_cast<__gm__ const uint32_t*>(ctx->queryEnds);
+        const uint32_t valid = ends ? Min(ends[query],runtimeShape_.history) : runtimeShape_.history;
+        rangeCount = ReadBalancedRanges(query, valid, ranges);
+    }
     const uint32_t callsBefore=incrementalCalls_;
     mappedExport_=false;
-    if (end0<=prior[0] && (!half || end1<=prior[1])) {
+    if (balancedProgress_ ? !rangeCount : (end0<=prior[0] && (!half || end1<=prior[1]))) {
         JoinColdOutput();
         if(exportWindowCold_) {
             GlobalTensor<uint32_t> saved; saved.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(WindowTopkPrefix()+uint64_t(query/4)*prefixBytes+4*2048*2)+(query%4)*2048);
@@ -401,7 +459,7 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
     stateIds.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(WindowTopkPrefix()+batch*prefixBytes+4*2048*2)+q*2048);
     raw.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(source));
     bitmap.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(ctx->hits)+uint64_t(query)*runtimeShape_.history/8);
-    if(!incrementalInputPending_ && incrementalPipeline_ && incrementalMetadataActive_) {
+    if(!balancedProgress_ && !incrementalInputPending_ && incrementalPipeline_ && incrementalMetadataActive_) {
         uint32_t nq=incrementalNextQuery_,ni=incrementalNextIndex_,e0=incrementalNextEnd0_,e1=incrementalNextEnd1_;bool hn=incrementalHasNext_;
         incrementalNextQuery_=query;incrementalNextIndex_=incrementalMetadataIndex_;incrementalNextEnd0_=end0;incrementalNextEnd1_=end1;incrementalHasNext_=true;
         PreloadIncremental(half);
@@ -432,8 +490,18 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
     const uint16_t cutoff=uint16_t(incrementalMetadataActive_?incrementalMetadata_.GetValue(mi+2):meta[2]);
     const auto seeded = kvip_recent_index::RecentRange(ctx, batch, mappedValid_);
     Duplicate(mrgValueLocal_[2048],uint16_t(0),trunkLen_);
-    for (uint32_t base=Min(prior[0],half?prior[1]:prior[0]);base<Max(end0,half?end1:end0);) {
+    uint32_t base = balancedProgress_ ? ranges[0].begin : Min(prior[0],half?prior[1]:prior[0]);
+    for (;;) {
         uint32_t shard=0,limit=end0;
+        if (balancedProgress_) {
+            if (base == ranges[rangeIndex].end) {
+                if (++rangeIndex == rangeCount) break;
+                FlushIncremental(packed,packBase,false);
+                packed=0;
+                base=ranges[rangeIndex].begin;
+            }
+            limit=ranges[rangeIndex].end;
+        } else if (base>=Max(end0,half?end1:end0)) break;
         bool contiguous=!half || (prior[0]==prior[1] && end0==end1);
         if (half && !contiguous) {
             auto slice=rotating::SequenceSliceAt(base, runtimeShape_.resident, half);
@@ -619,7 +687,7 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
     // Current input is dead after compaction. Start the next Q's MTE2 while
     // this Q performs TopK, ID mapping, threshold reduction and writeback.
 
-    PreloadIncremental(half);
+    if (!balancedProgress_) PreloadIncremental(half);
 #if KVIP_URMA_WINDOW_LI
     if (packed && packed<=1024 && exportWindowCold_ && rankedEpoch_<runtimeShape_.rounds) {
         uint32_t covered;
@@ -823,7 +891,7 @@ __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
         }
         uint32_t end0=Min(uint32_t(ready),cap),end1=half?Min(uint32_t(ready>>32),cap):0;
         rankReady_=ready;rankHalf_=half;
-        if(end0<runtimeShape_.resident)continue;
+        if(!balancedProgress_ && end0<runtimeShape_.resident)continue;
         incrementalMetadataIndex_=((b-lane)/runtimeShape_.serviceLanes)*4+q;
         uint32_t nextB=q==3?b+runtimeShape_.serviceLanes:b,nextQ=(q+1)%4;
         incrementalHasNext_=incrementalPipeline_ && incrementalMetadataActive_ && nextB<runtimeShape_.batch;

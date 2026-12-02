@@ -192,6 +192,7 @@ __aicore__ inline void RunPairedTerminal(
     op.InitParams(info, &tiling, false);
     op.InitBuffers(&pipe, false);
     op.SetRotationContext(reinterpret_cast<GM_ADDR>(ctx));
+    if (shape.rounds) op.SetBalancedProgress(reinterpret_cast<__gm__ uint32_t*>(runtime->reserved[3]));
     GlobalTensor<uint16_t> scores;
     GlobalTensor<bfloat16_t> weights;
     GlobalTensor<float> queryScales, keyScales;

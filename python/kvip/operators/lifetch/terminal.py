@@ -99,7 +99,8 @@ class TerminalLeaseBinding:
         groups_fn.argtypes = [ctypes.POINTER(type(shape))]
         groups_fn.restype = ctypes.c_uint32
         groups = groups_fn(ctypes.byref(shape))
-        self.fixed_score_ready = torch.empty((2 * groups, 32), dtype=torch.int32, device=device) if groups else None
+        ready_lines = (64 + 5 * shape.batch) if shape.batch > 16 and shape.rounds else 2 * groups
+        self.fixed_score_ready = torch.empty((ready_lines, 32), dtype=torch.int32, device=device) if ready_lines else None
         self.window_q1_scratch = (
             torch.empty((shape.batch, 5, 32), dtype=torch.int32, device=device) if groups else None
         )

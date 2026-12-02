@@ -49,7 +49,11 @@ __aicore__ inline void RunBalancedRow(__gm__ uint64_t* bindings, const rotating:
     op.sequenceSplit_ = true;
     op.sequenceTopKOnly_ = Phase == SequenceLiPhase::Threshold;
 #define BALANCED_PTR(i) reinterpret_cast<GM_ADDR>(bindings[i])
-    if ASCEND_IS_AIV { op.vectorService.SetStreamingWorkspace(BALANCED_PTR(15)); }
+    if ASCEND_IS_AIV {
+        op.vectorService.SetStreamingWorkspace(BALANCED_PTR(15));
+        // Balanced slices publish through their own producer line.
+        op.vectorService.fixedHelper_ = true;
+    }
     op.Init(BALANCED_PTR(0),BALANCED_PTR(1),BALANCED_PTR(2),BALANCED_PTR(3),BALANCED_PTR(4),BALANCED_PTR(5),BALANCED_PTR(6),BALANCED_PTR(7),BALANCED_PTR(9),BALANCED_PTR(12),&tiling,&pipe);
     if ASCEND_IS_AIV {
         op.vectorService.SetPrefixStorage(BALANCED_PTR(13));
@@ -74,55 +78,179 @@ __aicore__ inline void RunBalancedRow(__gm__ uint64_t* bindings, const rotating:
 #undef BALANCED_PTR
 }
 
+struct BalancedScorePlan {
+    uint32_t order[32], tiles[32], hotTiles[32], recent[32];
+    uint32_t total;
+};
+
 template <SequenceLiPhase Phase>
-__aicore__ inline void RunBalancedScore(__gm__ uint64_t* bindings, const rotating::RuntimeShape& shape) {
+__aicore__ inline void BuildBalancedScorePlan(__gm__ uint64_t* bindings,
+    const rotating::RuntimeShape& shape, BalancedScorePlan& plan) {
     using namespace AscendC;
     using namespace QLICommon;
-    const auto context = reinterpret_cast<__gm__ rotating::Context*>(bindings[14]);
+    auto context = reinterpret_cast<__gm__ rotating::Context*>(bindings[14]);
+    plan.total = 0;
+    const auto ends = reinterpret_cast<__gm__ const uint32_t*>(context->queryEnds);
+    const auto lengths = reinterpret_cast<__gm__ const uint32_t*>(bindings[6]);
+
+    for (uint32_t row = 0; row < shape.batch; ++row) {
+        uint32_t end = shape.history;
+        if (ends) {
+            uint32_t maximum = 0;
+            for (uint32_t q = 0; q < 4; ++q) maximum = Max(maximum, ends[row * 4 + q]);
+            end = Min(end, maximum);
+        }
+        if (lengths) end = Min(end, lengths[row]);
+        if constexpr (Phase == SequenceLiPhase::Hot) {
+            plan.hotTiles[row] = (Min(end, shape.resident) + 127) / 128;
+            auto range = kvip_recent_index::Tiles(kvip_recent_index::RecentRange(context, row, end), 0, 1);
+            plan.recent[row] = range.begin;
+            plan.tiles[row] = plan.hotTiles[row] + range.end - range.begin;
+        } else {
+            plan.tiles[row] = end > shape.resident ? (end - shape.resident + 127) / 128 : 0;
+            plan.hotTiles[row] = plan.recent[row] = 0;
+        }
+        plan.total += plan.tiles[row];
+        uint32_t rank = row;
+        while (rank && plan.tiles[plan.order[rank - 1]] > plan.tiles[row]) {
+            plan.order[rank] = plan.order[rank - 1];
+            --rank;
+        }
+        plan.order[rank] = row;
+    }
+}
+
+template <SequenceLiPhase Phase>
+__aicore__ inline void RunBalancedScore(__gm__ uint64_t* bindings, const rotating::RuntimeShape& shape) {
     uint32_t core = GetBlockIdx();
     if ASCEND_IS_AIV { core /= 2; }
     if constexpr (Phase == SequenceLiPhase::Threshold) {
         if (core < shape.batch) RunBalancedRow<Phase>(bindings, shape, core, 0, 0);
     } else {
-        const auto ends = reinterpret_cast<__gm__ const uint32_t*>(context->queryEnds);
-        const auto lengths = reinterpret_cast<__gm__ const uint32_t*>(bindings[6]);
-        uint32_t order[32], tiles[32], hotTiles[32], recent[32], total = 0;
-        for (uint32_t row = 0; row < shape.batch; ++row) {
-            uint32_t end = shape.history;
-            if (ends) {
-                uint32_t maximum = 0;
-                for (uint32_t q = 0; q < 4; ++q) maximum = Max(maximum, ends[row * 4 + q]);
-                end = Min(end, maximum);
-            }
-            if (lengths) end = Min(end, lengths[row]);
-            if constexpr (Phase == SequenceLiPhase::Hot) {
-                hotTiles[row] = (Min(end, shape.resident) + 127) / 128;
-                auto range = kvip_recent_index::Tiles(kvip_recent_index::RecentRange(context, row, end), 0, 1);
-                recent[row] = range.begin;
-                tiles[row] = hotTiles[row] + range.end - range.begin;
-            } else {
-                tiles[row] = end > shape.resident ? (end - shape.resident + 127) / 128 : 0;
-                hotTiles[row] = recent[row] = 0;
-            }
-            total += tiles[row];
-            uint32_t rank = row;
-            while (rank && tiles[order[rank - 1]] > tiles[row]) {
-                order[rank] = order[rank - 1];
-                --rank;
-            }
-            order[rank] = row;
-        }
+        BalancedScorePlan plan;
+        BuildBalancedScorePlan<Phase>(bindings, shape, plan);
         uint32_t start = 0;
         for (uint32_t i = 0; i < shape.batch; ++i) {
-            const uint32_t row = order[i];
-            const uint32_t count = tiles[row];
-            const auto begin = rotating::ScoreBoundary(total, shape.aicCount, core, start, count);
-            const auto end = rotating::ScoreBoundary(total, shape.aicCount, core + 1, start, count);
-            if (begin < end) RunBalancedRow<Phase>(bindings, shape, row, begin, end, hotTiles[row], recent[row]);
+            const uint32_t row = plan.order[i];
+            const uint32_t count = plan.tiles[row];
+            const auto slice = rotating::BalancedRowSlice(plan.total, shape.aicCount, core, start, count);
+            if (slice.Length()) RunBalancedRow<Phase>(bindings, shape, row,
+                slice.begin, slice.end, plan.hotTiles[row], plan.recent[row]);
             start += count;
         }
     }
 }
+__aicore__ inline void PublishBalancedProgress(__gm__ uint32_t* line, uint32_t value) {
+    *reinterpret_cast<__gm__ volatile uint32_t*>(line) = value;
+    kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(line), 128);
+}
+
+__aicore__ inline void ServiceBalancedWindow(__gm__ uint64_t* bindings,
+    const rotating::RuntimeShape& shape, uint32_t epoch, __gm__ uint32_t* ready) {
+    using namespace AscendC;
+    using namespace QLICommon;
+    using Type = QLIType<fp8_e4m3fn_t, fp8_e4m3fn_t, int32_t, true,
+        LI_LAYOUT::BSND, LI_LAYOUT::PA_BSND, bfloat16_t, float, float, uint16_t>;
+    QLIKernel::QLIVector<Type> op;
+    op.SetRotationContext(reinterpret_cast<GM_ADDR>(bindings[14]));
+    op.SetStreamingWorkspace(reinterpret_cast<GM_ADDR>(bindings[15]));
+    op.ConfigureWindowRows(shape.batch, shape.serviceLanes);
+    op.SetBalancedProgress(ready);
+    ConstInfo info{};
+    info.gSize = info.qHeadNum = 32;
+    info.kHeadNum = 1;
+    info.headDim = 128;
+    info.s1BaseSize = 2;
+    info.mBaseSize = 64;
+    info.s2BaseSize = info.kCacheBlockSize = 128;
+    info.sparseCount = 2048;
+    info.kSeqSize = shape.history;
+    info.maxBlockNumPerBatch = shape.history / 128;
+    QLITilingData tiling{};
+    TPipe pipe;
+    op.InitParams(info, &tiling, false);
+    op.InitBuffers(&pipe, false);
+    op.AllocEventID();
+    op.RotateFetch(epoch, 0);
+    op.FreeEventID();
+    pipe.Destroy();
+}
+
+__aicore__ inline void ResetBalancedProgress(__gm__ uint64_t* bindings,
+    const rotating::RuntimeShape& shape, __gm__ uint32_t* ready) {
+    const uint32_t block = GetBlockIdx();
+    PublishBalancedProgress(ready + block * 32, 0);
+    auto rows = ready + terminal_runtime::kBalancedProducerWords;
+    if (block < shape.batch) {
+        BalancedScorePlan plan;
+        BuildBalancedScorePlan<SequenceLiPhase::Cold>(bindings, shape, plan);
+        uint32_t start = 0;
+        for (uint32_t i = 0; plan.order[i] != block; ++i) start += plan.tiles[plan.order[i]];
+        auto line = rows + block * terminal_runtime::kBalancedProgressWordsPerRow;
+        const uint32_t tiles = plan.tiles[block];
+        uint32_t first = shape.aicCount, last = shape.aicCount;
+        for (uint32_t core = 0; core < shape.aicCount; ++core) {
+            if (!rotating::BalancedRowSlice(plan.total, shape.aicCount, core, start, tiles).Length()) continue;
+            if (first == shape.aicCount) first = core;
+            last = core + 1;
+        }
+        line[1] = tiles;
+        line[2] = first;
+        line[3] = last;
+        PublishBalancedProgress(line, start);
+    }
+    for (uint32_t query = block; query < shape.batch * 4; query += 2 * shape.aicCount) {
+        auto last = rows + (query / 4) * terminal_runtime::kBalancedProgressWordsPerRow + (1 + query % 4) * 32;
+        for (uint32_t producer = 0; producer < shape.aicCount; ++producer) last[producer] = 0;
+        kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(last), 128);
+    }
+}
+
+__aicore__ inline void RunBalancedCold(__gm__ uint64_t* bindings,
+    const rotating::RuntimeShape& shape, __gm__ uint32_t* ready) {
+    BalancedScorePlan plan;
+    BuildBalancedScorePlan<SequenceLiPhase::Cold>(bindings, shape, plan);
+    const uint32_t block = GetBlockIdx();
+    uint32_t core = block;
+    if ASCEND_IS_AIV { core /= 2; }
+    uint32_t start = 0, coreBegin = 0, coreTiles = 0;
+    for (uint32_t i = 0; ready && i < shape.batch; ++i) {
+        const uint32_t count = plan.tiles[plan.order[i]];
+        auto slice = rotating::BalancedRowSlice(plan.total, shape.aicCount, core, start, count);
+        if (slice.Length()) {
+            if (!coreTiles) coreBegin = start + slice.begin;
+            coreTiles += slice.Length();
+        }
+        start += count;
+    }
+    auto line = ready ? ready + block * 32 : nullptr;
+    const uint32_t epoch = rotating::ServiceRank(shape.batch, shape.splitQ, core) / shape.serviceAics;
+    const bool service = ready && epoch < shape.rounds;
+    const uint32_t threshold = service ? rotating::BalancedWindowTiles(coreTiles, shape.rounds, epoch) : coreTiles;
+    if ASCEND_IS_AIV {
+        if (line) line[1] = coreBegin;
+        if (!threshold && service) ServiceBalancedWindow(bindings, shape, epoch, ready);
+    }
+    start = 0;
+    uint32_t done = 0;
+    for (uint32_t i = 0; i < shape.batch; ++i) {
+        const uint32_t row = plan.order[i], count = plan.tiles[row];
+        auto slice = rotating::BalancedRowSlice(plan.total, shape.aicCount, core, start, count);
+        for (uint32_t begin = slice.begin; begin < slice.end;) {
+            uint32_t end = slice.end;
+            if (done < threshold && threshold - done < end - begin) end = begin + threshold - done;
+            RunBalancedRow<SequenceLiPhase::Cold>(bindings, shape, row, begin, end);
+            done += end - begin;
+            if ASCEND_IS_AIV {
+                if (line) PublishBalancedProgress(line, coreBegin + done + 1);
+                if (service && done == threshold) ServiceBalancedWindow(bindings, shape, epoch, ready);
+            }
+            begin = end;
+        }
+        start += count;
+    }
+}
+
 #endif
 
 template <SequenceLiPhase Phase>
@@ -138,7 +266,16 @@ __aicore__ inline void RunLi(GM_ADDR bindings
 #if KVIP_FIXED_SCORE_SHARDS
     if constexpr (Phase != SequenceLiPhase::Final) {
         if (terminal && rotating::UseBalancedScore(shape)) {
-            RunBalancedScore<Phase>(a, shape);
+            auto args = reinterpret_cast<__gm__ terminal_runtime::Binding*>(terminal);
+            auto ready = shape.rounds ? reinterpret_cast<__gm__ uint32_t*>(args->reserved[3]) : nullptr;
+            if constexpr (Phase == SequenceLiPhase::Cold) {
+                RunBalancedCold(a, shape, ready);
+            } else {
+                if constexpr (Phase == SequenceLiPhase::Hot) {
+                    if ASCEND_IS_AIV { if (ready) ResetBalancedProgress(a, shape, ready); }
+                }
+                RunBalancedScore<Phase>(a, shape);
+            }
             return;
         }
     }

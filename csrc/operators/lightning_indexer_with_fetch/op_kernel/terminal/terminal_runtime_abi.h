@@ -15,6 +15,9 @@ constexpr uint32_t WorkersPerRequest(uint32_t batch){
 
 constexpr uint32_t kTop=2048;
 constexpr uint32_t kFlagWordsPerRow=32*32;
+// One cache line per producer, row, and Q consumer.
+constexpr uint32_t kBalancedProducerWords=64*32;
+constexpr uint32_t kBalancedProgressWordsPerRow=5*32;
 constexpr uint32_t kTraceWordsPerQuery=32;
 // Small batches keep their existing layout. The wide masks sit after the
 // admission and capacity scratch in control words 0..18.

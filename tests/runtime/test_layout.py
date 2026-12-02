@@ -861,13 +861,45 @@ int main() {
         assert(shape.serviceLanes == 4 && shape.postGroups == 4);
         assert(shape.postThreads == 128 && shape.postBank == 120);
     }
-    for (unsigned batch : {17u,18u,24u,32u}) {
-        for (unsigned windows : {0u,1u,2u,4u,7u}) {
+    // A later producer can publish while the preceding producer is still
+    // writing. Re-reading the same frontier must consume zero tiles.
+    const rotating::BalancedScoreSlice first{0, 16}, second{16, 32};
+    auto range = rotating::PublishedBalancedSlice(first, 8, 8, 8);
+    assert(range.begin == 0 && range.end == 0);
+    range = rotating::PublishedBalancedSlice(second, 0, 10, 0);
+    assert(range.begin == 16 && range.end == 26);
+    range = rotating::PublishedBalancedSlice(second, 0, 10, 10);
+    assert(range.begin == 26 && range.end == 26);
+    range = rotating::PublishedBalancedSlice(second, 0, 16, 10);
+    assert(range.begin == 26 && range.end == 32);
+    assert(rotating::BalancedWindowTiles(701, 4, 0) == 0);
+    assert(rotating::BalancedWindowTiles(701, 4, 1) == 233);
+    assert(rotating::BalancedWindowTiles(701, 4, 2) == 467);
+    assert(rotating::BalancedWindowTiles(701, 4, 3) == 701);
+    // Producer 1 can finish while producer 0 has not published. The next
+    // sample consumes only new tiles, and the final sample fills the gap.
+    const unsigned frontiers[][2] = {{0, 29}, {11, 32}, {16, 32}};
+    unsigned consumed[2]{}, visits[32]{};
+    for (const auto& frontier : frontiers) {
+        for (unsigned core = 0; core < 2; ++core) {
+            const auto slice = core ? second : first;
+            const auto delta = rotating::PublishedBalancedSlice(slice, slice.begin, frontier[core], consumed[core]);
+            for (unsigned tile = delta.begin; tile < delta.end; ++tile) {
+                assert(tile < frontier[core] && ++visits[tile] == 1);
+            }
+            consumed[core] = frontier[core];
+        }
+    }
+    for (unsigned visit : visits) assert(visit == 1);
+    for (unsigned batch : {17u,20u,24u,28u,32u}) {
+        for (unsigned windows : {0u,1u,2u,4u,7u,rotating::kAutoWindows}) {
             rotating::RuntimeShape shape{};
             shape.batch=batch; shape.history=131072; shape.resident=16384;
             shape.indexHeads=32; shape.aicCount=32; shape.splitQ=1; shape.tokenBytes=656;
             shape.rounds=windows;
-            assert(!rotating::PrepareShape(&shape) && rotating::UseSingleShardStages(shape));
+            assert(!rotating::PrepareShape(&shape) && rotating::UseBalancedScore(shape));
+            assert(shape.rounds == (windows == rotating::kAutoWindows ? 4 : windows));
+            windows = shape.rounds;
             assert(!shape.splitQ && shape.liCores == batch && shape.finalWorkers == 4);
             unsigned begin = shape.resident / 128;
             for (unsigned epoch = 1; epoch <= rotating::SequenceSegments(shape); ++epoch) {
