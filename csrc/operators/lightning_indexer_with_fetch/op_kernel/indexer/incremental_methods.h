@@ -104,7 +104,10 @@ __aicore__ inline uint32_t ReadBalancedRanges(uint32_t query, uint32_t valid,
         if (sliceBegin >= stop) continue;
         auto range = rotating::PublishedBalancedSlice({sliceBegin,stop}, sliceBegin, ready, before);
         if (range.Length()) {
-            ranges[count++] = {hot+(range.begin-start)*128,hot+(range.end-start)*128};
+            const uint32_t begin = hot + (range.begin-start)*128;
+            const uint32_t finish = hot + (range.end-start)*128;
+            if (count && ranges[count-1].end == begin) ranges[count-1].end = finish;
+            else ranges[count++] = {begin, finish};
             consumed[core] = range.end;
         }
     }
@@ -326,7 +329,10 @@ __aicore__ inline void FlushIncremental(uint32_t count,uint32_t base,bool clearC
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID6);incrementalOutputPending_=false;
     }
 #if KVIP_URMA_WINDOW_LI
-    if (MergeWindowRanks(count,base)) return;
+    if (MergeWindowRanks(count,base)) {
+        if (clearCandidates) Duplicate(mrgValueLocal_[2048],uint16_t(0),trunkLen_);
+        return;
+    }
 #endif
     PipeBarrier<PIPE_V>();
     DataCopy(mrgValueLocal_,scoreOutLocal_,2048);
@@ -496,7 +502,9 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
         if (balancedProgress_) {
             if (base == ranges[rangeIndex].end) {
                 if (++rangeIndex == rangeCount) break;
-                FlushIncremental(packed,packBase,false);
+                // The next span has a different ID base. Clear the old
+                // candidates before the next merge rounds its input to 256.
+                FlushIncremental(packed,packBase);
                 packed=0;
                 base=ranges[rangeIndex].begin;
             }
