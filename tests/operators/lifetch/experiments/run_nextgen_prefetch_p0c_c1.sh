@@ -74,6 +74,7 @@ sha256sum \
     "$DIR/b16_score_queue_test.py" \
     "$DIR/nextgen_v3b_topk_test.py" \
     "$DIR/nextgen_v3b_resource_gate.py" \
+    "$DIR/test_nextgen_v3b_resource_gate.py" \
     "$SCRIPT" | tee "$OUT/source-sha256.txt"
 git -C "$REPO" diff --quiet HEAD -- csrc/operators/lightning_indexer_with_fetch \
     tests/operators/lifetch/experiments
@@ -174,11 +175,28 @@ echo "LIBRARY_BUILD_COMMIT=$BUILD_COMMIT"
 echo "LIBRARY_SHA256=$ACTUAL_SO_SHA"
 
 echo '===== 3. PHYSICAL DEVICE RESOURCE GATE ====='
-set +u
-source "$CANN/set_env.sh"
-set -Eeuo pipefail
-export ASCEND_RT_VISIBLE_DEVICES="$PHYSICAL" DEVICE_ID=0 PYTHONNOUSERSITE=1
+# CANN 9.2.1 may return non-zero from optional Driver Metadata probes.
+# Run vendor initialization in a conditional context, capture its real status,
+# then explicitly restore the runner's strict shell policy.
 export USER="${USER:-$(id -un)}"
+CANN_SOURCE_LOG="$OUT/cann-set-env.log"
+set +u
+if source "$CANN/set_env.sh" > >(tee "$CANN_SOURCE_LOG") 2>&1; then
+    CANN_SOURCE_RC=0
+else
+    CANN_SOURCE_RC=$?
+fi
+set -Eeuo pipefail
+if [[ "$CANN_SOURCE_RC" -ne 0 ]]; then
+    echo "CANN_ENV_SOURCE_FAILED rc=$CANN_SOURCE_RC log=$CANN_SOURCE_LOG" >&2
+    exit 6
+fi
+if [[ -z "${ASCEND_HOME_PATH:-}" || ! -d "$ASCEND_HOME_PATH" ]]; then
+    echo "CANN_ENV_INVALID_ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-UNSET}" >&2
+    exit 6
+fi
+export ASCEND_HOME_PATH="$CANN" ASCEND_CANN_PACKAGE_PATH="$CANN"
+export ASCEND_RT_VISIBLE_DEVICES="$PHYSICAL" DEVICE_ID=0 PYTHONNOUSERSITE=1
 export PATH="$VENV/bin:$PATH" PYTHON="$VPY"
 echo "SELECTED_PHYSICAL_DEVICE=$PHYSICAL"
 echo "CASE=$CASE"
@@ -238,7 +256,8 @@ PY
 
 npu-smi info | tee "$OUT/npu-after.txt"
 sha256sum "$OUT/$CASE.json" "$OUT/device-test.log" \
-    "$OUT/unified-library-sha256.txt" | tee "$OUT/final-evidence-sha256.txt"
+    "$OUT/cann-set-env.log" "$OUT/unified-library-sha256.txt" \
+    | tee "$OUT/final-evidence-sha256.txt"
 COMPLETE=1
 echo "NEXTGEN_PREFETCH_P0C1_DEVICE_PASS case=$CASE npu=$PHYSICAL"
 echo "OUTPUT_DIR=$OUT"
