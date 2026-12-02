@@ -320,19 +320,20 @@ __aicore__ inline bool MergeWindowRanks(uint32_t added, uint32_t base) {
     return true;
 }
 #endif
-__aicore__ inline void FlushIncremental(uint32_t count,uint32_t base,bool clearCandidates=true) {
+__aicore__ inline void FlushIncremental(uint32_t count,uint32_t base) {
     if(incrementalIdsPending_){WaitFlag<HardEvent::MTE2_V>(EVENT_ID7);incrementalIdsPending_=false;}
     mappedExport_=false;
     if(!count)return;
     ++incrementalCalls_;
+    if (count % 256) {
+        lifetch_incremental::ClearMergePadding(
+            reinterpret_cast<__ubuf__ uint16_t*>(mrgValueLocal_[2048].GetPhyAddr()), count);
+    }
     if(incrementalOutputPending_) {
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID6);incrementalOutputPending_=false;
     }
 #if KVIP_URMA_WINDOW_LI
-    if (MergeWindowRanks(count,base)) {
-        if (clearCandidates) Duplicate(mrgValueLocal_[2048],uint16_t(0),trunkLen_);
-        return;
-    }
+    if (MergeWindowRanks(count,base)) return;
 #endif
     PipeBarrier<PIPE_V>();
     DataCopy(mrgValueLocal_,scoreOutLocal_,2048);
@@ -354,7 +355,6 @@ __aicore__ inline void FlushIncremental(uint32_t count,uint32_t base,bool clearC
         reinterpret_cast<__ubuf__ uint16_t*>(incrementalNew_.GetPhyAddr()),base);
     }
     PipeBarrier<PIPE_V>();
-    if(clearCandidates)Duplicate(mrgValueLocal_[2048],uint16_t(0),trunkLen_);
 }
 // Skipped windows do not own state. Follow them to the last real service.
 __aicore__ inline bool PreviousServiceReady(uint32_t epoch,uint32_t lane) {
@@ -495,17 +495,14 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
     uint32_t packed=0,packBase=0;
     const uint16_t cutoff=uint16_t(incrementalMetadataActive_?incrementalMetadata_.GetValue(mi+2):meta[2]);
     const auto seeded = kvip_recent_index::RecentRange(ctx, batch, mappedValid_);
-    Duplicate(mrgValueLocal_[2048],uint16_t(0),trunkLen_);
     uint32_t base = balancedProgress_ ? ranges[0].begin : Min(prior[0],half?prior[1]:prior[0]);
     for (;;) {
         uint32_t shard=0,limit=end0;
         if (balancedProgress_) {
             if (base == ranges[rangeIndex].end) {
                 if (++rangeIndex == rangeCount) break;
-                // The next span has a different ID base. Clear the old
-                // candidates before the next merge rounds its input to 256.
-                FlushIncremental(packed,packBase);
-                packed=0;
+                // Keep the existing ID base across gaps. The compaction
+                // paths flush only when the candidate buffer or ID span fills.
                 base=ranges[rangeIndex].begin;
             }
             limit=ranges[rangeIndex].end;
@@ -578,11 +575,16 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
         }
         if (multiRequestRows_ && rankedEpoch_ && !compacted && exportWindowCold_ &&
             (!packed || base + n - packBase <= 65536)) {
-            lifetch_incremental::CountWindowMask(
-                reinterpret_cast<__ubuf__ uint32_t*>(maskLocal.GetPhyAddr()),
-                reinterpret_cast<__ubuf__ uint32_t*>(countLocal.GetPhyAddr()), n);
-            SetFlag<HardEvent::V_S>(EVENT_ID5); WaitFlag<HardEvent::V_S>(EVENT_ID5);
-            if (countLocal.GetValue(0) <= trunkLen_ - packed) {
+            const uint32_t remaining = trunkLen_ - packed;
+            uint32_t bound = n;
+            if (bound > remaining) {
+                lifetch_incremental::CountWindowMask(
+                    reinterpret_cast<__ubuf__ uint32_t*>(maskLocal.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint32_t*>(countLocal.GetPhyAddr()), n);
+                SetFlag<HardEvent::V_S>(EVENT_ID5); WaitFlag<HardEvent::V_S>(EVENT_ID5);
+                bound = countLocal.GetValue(0);
+            }
+            if (bound <= remaining) {
                 if (!packed) packBase = base;
                 JoinColdOutput();
                 lifetch_incremental::CompactWindowMask(
@@ -703,7 +705,7 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
         windowFloor_=cutoff;
     }
 #endif
-    FlushIncremental(packed,packBase,false);
+    FlushIncremental(packed,packBase);
     PipeBarrier<PIPE_V>();
     // A nonzero cutoff already describes the unchanged TopK when this
     // window did not flush any candidates. Final TopK keeps its old path.

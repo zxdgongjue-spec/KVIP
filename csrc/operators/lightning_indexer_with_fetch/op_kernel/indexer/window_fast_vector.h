@@ -1,6 +1,20 @@
 #pragma once
 // Native LI bitmap layout; preserve exact candidates and the existing TopK primitive.
 namespace lifetch_incremental {
+// Both rank implementations round the input to 256. Clear only that tail.
+__simd_vf__ inline void ClearMergePadding(__ubuf__ uint16_t* scores, uint32_t count) {
+    using namespace MicroAPI;
+    auto all = CreateMask<uint16_t, MaskPattern::ALL>();
+    RegTensor<int16_t> lanes;
+    RegTensor<uint16_t> zeros;
+    MaskReg tail;
+    Arange(lanes, int16_t(0));
+    Duplicate(zeros, uint16_t(0));
+    CompareScalar<int16_t, CMPMODE::GE>(tail, lanes, int16_t(count % 128), all);
+    const uint32_t begin = count / 128 * 128;
+    StoreAlign(scores + begin, zeros, tail);
+    if (count % 256 < 128) StoreAlign(scores + begin + 128, zeros, all);
+}
 // Sparse masks often contain one selected score per word. Gather the score
 // directly from each selected position, falling back if any word has more.
 __simd_vf__ inline void PackSingletonWords(__ubuf__ uint32_t* raw,
