@@ -5,7 +5,11 @@ umask 077
 ROOT=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 EXP="$ROOT/tests/operators/lifetch/experiments"
 PROD="$ROOT/csrc/operators/lightning_indexer_with_fetch/op_host/nextgen"
-OUT=\${1:-$(mktemp -d /tmp/nextgen-planner-p1.XXXXXX)}
+if [[ $# -ge 1 ]]; then
+  OUT="$1"
+else
+  OUT=$(mktemp -d /tmp/nextgen-planner-p1.XXXXXX)
+fi
 mkdir -p "$OUT"
 
 exec > >(tee "$OUT/run.log") 2>&1
@@ -22,8 +26,8 @@ g++ -std=c++17 -O3 -Wall -Wextra -Werror -ffp-contract=off \
 
 grep -Fxq "NEXTGEN_PLANNER_P1_ORACLE_PASS" "$OUT/oracle.log"
 test "$(grep -c '^P1_BASELINE_PASS ' "$OUT/oracle.log")" = 4
-grep -Fxq "P1_TARGET_SWEEP_PASS" "$(grep '^P1_TARGET_SWEEP_PASS' "$OUT/oracle.log")"
-grep -Fxq "P1_GENERAL_RANKING_PASS" "$(grep '^P1_GENERAL_RANKING_PASS' "$OUT/oracle.log")"
+grep -q '^P1_TARGET_SWEEP_PASS ' "$OUT/oracle.log"
+grep -q '^P1_GENERAL_RANKING_PASS ' "$OUT/oracle.log"
 
 sha256sum \
   "$PROD/planner_core.hpp" \
