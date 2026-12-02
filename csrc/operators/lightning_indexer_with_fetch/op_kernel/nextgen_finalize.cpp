@@ -5,6 +5,7 @@
 #if defined(__CCE_AICORE__)
 #include "context.h"
 #include "pipeline_types.h"
+#include "nextgen_stage_status.h"
 #include "nextgen_prefetch_abi.h"
 
 struct QLITilingData {
@@ -19,6 +20,30 @@ using namespace AscendC;
 using namespace QLICommon;
 using Type=QLIType<fp8_e4m3fn_t,fp8_e4m3fn_t,int32_t,true,
     LI_LAYOUT::BSND,LI_LAYOUT::PA_BSND,bfloat16_t,float,float,uint16_t>;
+
+constexpr uint32_t kFinalizeGlobalStageIncomplete = 1U << 18;
+
+__aicore__ inline bool IsGlobalStageReadyForFinalize(
+    const nextgen::NextgenPrefetchArgs* prefetch, uint32_t query) {
+    if (!prefetch || query >= nextgen::kStageStatusLanes ||
+        !prefetch->global_stage_status ||
+        (prefetch->global_stage_status & 63U) != 0U ||
+        prefetch->global_stage_status_bytes != nextgen::kStageStatusBytes ||
+        prefetch->expected_global_epoch == 0U) {
+        return false;
+    }
+    auto status = reinterpret_cast<__gm__ uint32_t*>(
+        prefetch->global_stage_status) +
+        query * nextgen::kStageStatusWords;
+    const uint32_t expected = ReadGmByPassDCache<uint32_t>(status);
+    const uint32_t published = ReadGmByPassDCache<uint32_t>(status + 1);
+    const uint32_t code = ReadGmByPassDCache<uint32_t>(status + 2);
+    const uint32_t error = ReadGmByPassDCache<uint32_t>(status + 5);
+    return expected == prefetch->expected_global_epoch &&
+        published == prefetch->expected_global_epoch &&
+        error == 0U &&
+        (code == nextgen::kStageComplete || code == nextgen::kStageEmpty);
+}
 
 __aicore__ inline void RunLiFinalize(GM_ADDR bindings, GM_ADDR prefetch_args_addr) {
     auto a=reinterpret_cast<__gm__ uint64_t*>(bindings);
@@ -38,10 +63,12 @@ __aicore__ inline void RunLiFinalize(GM_ADDR bindings, GM_ADDR prefetch_args_add
         auto query_errors=reinterpret_cast<__gm__ uint32_t*>(stream_args->queryErrors);
         auto error_word=query_errors+
             uint64_t(query)*nextgen::kPrefetchQueryErrorStrideWords;
-        // Clear the prior invocation's Finalize epoch before any validation or
-        // classification can fail. Candidate must observe this invocation's
-        // publication, never an old matching epoch left in replayed Workspace.
-        error_word[nextgen::kPrefetchQueryFinalizeEpochWord]=0U;
+        // Reset the complete per-query record for this Invocation. In
+        // particular, a failed Global gate must not inherit an old success
+        // epoch or an old classification error from Graph Replay.
+        for (uint32_t i = 0; i < nextgen::kPrefetchQueryErrorStrideWords; ++i) {
+            error_word[i] = 0U;
+        }
         kvaf_device::CleanCacheLines(
             reinterpret_cast<__gm__ uint8_t*>(error_word),128);
     }
@@ -57,10 +84,26 @@ __aicore__ inline void RunLiFinalize(GM_ADDR bindings, GM_ADDR prefetch_args_add
          prefetch->batch != shape.batch ||
          prefetch->history != shape.history ||
          prefetch->resident != shape.resident ||
-         prefetch->token_bytes != shape.tokenBytes)) return;
+         prefetch->token_bytes != shape.tokenBytes ||
+         !prefetch->global_stage_status ||
+         (prefetch->global_stage_status & 63U) != 0U ||
+         prefetch->global_stage_status_bytes != nextgen::kStageStatusBytes ||
+         (prefetch->flags & nextgen::kPrefetchFlagValidateGlobalStatus) == 0U ||
+         (prefetch->flags & ~nextgen::kPrefetchFlagValidateGlobalStatus) != 0U)) return;
     if (prefetch) {
         for (uint32_t i = 0; i < 8; ++i) {
             if (!a[i]) return;
+        }
+        // Device-side pre-consumption Gate: never call FinalizeExternalTopK
+        // with a stale, incomplete, empty-invalid, or failed Global TopK row.
+        if (!IsGlobalStageReadyForFinalize(prefetch, query)) {
+            auto query_errors=reinterpret_cast<__gm__ uint32_t*>(stream_args->queryErrors);
+            auto error_word=query_errors+
+                uint64_t(query)*nextgen::kPrefetchQueryErrorStrideWords;
+            error_word[0] = kFinalizeGlobalStageIncomplete;
+            kvaf_device::CleanCacheLines(
+                reinterpret_cast<__gm__ uint8_t*>(error_word),128);
+            return;
         }
     }
     TPipe pipe;
