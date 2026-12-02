@@ -48,7 +48,7 @@ inline bool UseSingleShardStages(const RuntimeShape& s) {
     return !s.splitQ && s.indexHeads == 32 && s.aicCount >= 2;
 }
 
-constexpr uint32_t kPlannedColdWindows = 1;
+constexpr uint32_t kDefaultPlannedColdWindows = 1;
 constexpr uint32_t kPlannedServiceAics = 4;
 
 #if defined(__CCE_AICORE__)
@@ -62,8 +62,15 @@ inline bool PlannedColdGeometry(const RuntimeShape& s) {
 #if defined(__CCE_AICORE__)
 __aicore__
 #endif
+inline bool PlannedColdSchedule(const RuntimeShape& s) {
+    return PlannedColdGeometry(s) && (s.rounds == 1 || s.rounds == 2);
+}
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
 inline bool UsePlannedCold(const RuntimeShape& s) {
-    return PlannedColdGeometry(s) && s.rounds == kPlannedColdWindows &&
+    return PlannedColdSchedule(s) &&
         s.serviceAics == kPlannedServiceAics;
 }
 
@@ -71,16 +78,17 @@ inline bool UsePlannedCold(const RuntimeShape& s) {
 __aicore__
 #endif
 inline uint32_t PlannedColdEnd(const RuntimeShape& s, uint32_t phase) {
-    // All 32 AICs score the first 58K before handing four groups to prefetch.
-    return phase == 0 ? s.resident + 58 * 1024 : s.history;
+    if (phase >= s.rounds) return s.history;
+    // Two windows hand off at 16K and publish the second range at 58K.
+    return s.resident + (s.rounds == 2 && phase == 0 ? 16 : 58) * 1024;
 }
 
 #if defined(__CCE_AICORE__)
 __aicore__
 #endif
-inline uint32_t PlannedWindowEnd(const RuntimeShape& s) {
-    // The measured window workload covers only the first 32K of Cold.
-    return s.resident + 32 * 1024;
+inline uint32_t PlannedWindowEnd(const RuntimeShape& s, uint32_t phase) {
+    const uint32_t coldK = s.rounds == 1 ? 32 : (phase == 0 ? 16 : 48);
+    return s.resident + coldK * 1024;
 }
 
 // Same geometry formulas formerly evaluated by CMake. Called on the host once.
@@ -98,7 +106,7 @@ inline uint32_t PrepareShape(RuntimeShape* s) {
     const uint32_t maxService = s->rounds ? s->liCores / s->rounds : 1;
     if(!s->rounds)s->serviceAics=1;
     if (!s->serviceAics) {
-        s->serviceAics = PlannedColdGeometry(*s) && s->rounds == kPlannedColdWindows
+        s->serviceAics = PlannedColdSchedule(*s)
             ? kPlannedServiceAics : maxService;
     }
     if(s->serviceAics>maxService)return 100000;
@@ -167,7 +175,7 @@ KVIP_REASSIGN_DEVICE inline uint32_t ColdGroups(const rotating::RuntimeShape& sh
 
 namespace rotating {
 inline uint32_t AutoWindows(const RuntimeShape& shape) {
-    if (PlannedColdGeometry(shape)) return kPlannedColdWindows;
+    if (PlannedColdGeometry(shape)) return kDefaultPlannedColdWindows;
     const uint32_t cold = shape.history - shape.resident;
     const uint32_t fixedGroups = fixed_score_reassign::ColdGroups(shape);
     // The generic Q-split path makes each group scan the full history.

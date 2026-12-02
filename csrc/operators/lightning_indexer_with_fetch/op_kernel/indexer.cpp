@@ -188,10 +188,10 @@ __aicore__ inline void RunPlannedWindows(__gm__ uint64_t* bindings, const rotati
     op.AllocEventID();
 
     auto progress = reinterpret_cast<__gm__ uint32_t*>(context->progress);
-    for (uint32_t phase = 0; phase < rotating::kPlannedColdWindows; ++phase) {
+    for (uint32_t phase = 0; phase < shape.rounds; ++phase) {
         const uint32_t reserved = phase ? shape.serviceAics : 0;
         const uint32_t workers = shape.aicCount - reserved;
-        const uint32_t cap = rotating::PlannedWindowEnd(shape);
+        const uint32_t cap = rotating::PlannedWindowEnd(shape, phase);
         for (uint32_t row = lane; row < shape.batch; row += shape.serviceLanes) {
             const uint32_t first = reserved + row * workers / shape.batch;
             const uint32_t last = reserved + ((row + 1) * workers + shape.batch - 1) / shape.batch;
@@ -228,11 +228,11 @@ __aicore__ inline void RunPlannedCold(__gm__ uint64_t* bindings, const rotating:
         core /= 2;
     }
     uint32_t start = shape.resident;
-    for (uint32_t phase = 0; phase <= rotating::kPlannedColdWindows; ++phase) {
+    for (uint32_t phase = 0; phase <= shape.rounds; ++phase) {
         if (phase && core < shape.serviceAics) {
             if ASCEND_IS_AIV {
                 RunPlannedWindows(bindings, shape, ready, GetBlockIdx(), generation);
-                PublishPlannedPhase(line, generation + rotating::kPlannedColdWindows + 1);
+                PublishPlannedPhase(line, generation + shape.rounds + 1);
             }
             return;
         }

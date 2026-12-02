@@ -832,25 +832,35 @@ int main() {
             for (auto work : load) assert(work <= (total + 31) / 32 + 16);
         }
     }
-    for (unsigned batch : {16u,32u}) {
+    for (unsigned requested : {rotating::kAutoWindows, 1u, 2u}) {
+        const unsigned batch = requested == rotating::kAutoWindows ? 16 : 32;
         rotating::RuntimeShape shape{};
         shape.batch=batch; shape.history=131072; shape.resident=16384;
         shape.indexHeads=32; shape.aicCount=32; shape.splitQ=1; shape.tokenBytes=656;
-        shape.rounds=rotating::kAutoWindows;
+        shape.rounds=requested;
         assert(!rotating::PrepareShape(&shape));
-        assert(shape.rounds == (batch == 16 ? 3 : 1));
+        assert(shape.rounds == (batch == 16 ? 3 : requested));
         assert(shape.serviceLanes == (batch == 16 ? 20 : 8));
         assert(shape.batchedRows == 1 && shape.scanTokens == 23808);
         assert(shape.postGroups == (batch == 16 ? 1 : 4));
         assert(rotating::UsePlannedCold(shape) == (batch == 32));
         if (batch == 32) {
             unsigned start = shape.resident;
-            assert(rotating::PlannedWindowEnd(shape) == shape.resident + 32 * 1024);
-            const unsigned widths[] = {58, 54};
-            for (unsigned phase = 0; phase < 2; ++phase) {
+            auto automatic = shape;
+            automatic.rounds = rotating::kAutoWindows;
+            automatic.serviceAics = 0;
+            assert(!rotating::PrepareShape(&automatic) && automatic.rounds == 1);
+            const unsigned windowEnds[] = {requested == 1 ? 32u : 16u, 48u};
+            const unsigned widths[] = {requested == 1 ? 58u : 16u, requested == 1 ? 54u : 42u, 54u};
+            for (unsigned phase = 0; phase <= shape.rounds; ++phase) {
                 const unsigned stop = rotating::PlannedColdEnd(shape, phase);
                 const unsigned width = (stop - start) / 128;
                 assert(width * 128 == widths[phase] * 1024);
+                if (phase < shape.rounds) {
+                    const auto windowEnd = rotating::PlannedWindowEnd(shape, phase);
+                    assert(windowEnd == shape.resident + windowEnds[phase] * 1024);
+                    assert(windowEnd <= stop);
+                }
                 const unsigned workers = phase ? 28 : 32;
                 unsigned load[32]{};
                 for (unsigned row = 0; row < 32; ++row) {
