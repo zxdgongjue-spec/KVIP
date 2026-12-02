@@ -26,7 +26,7 @@ struct RuntimeShape {
 };
 static_assert(sizeof(RuntimeShape)==80,"Runtime shape ABI");
 constexpr uint32_t kAutoWindows = 33;
-constexpr uint32_t kColdTokensPerWindow = 16 * 1024;
+constexpr uint32_t kColdTokensPerWindow = 12 * 1024;
 inline uint32_t AutoWindows(const RuntimeShape& shape);
 
 // Same geometry formulas formerly evaluated by CMake. Called on the host once.
