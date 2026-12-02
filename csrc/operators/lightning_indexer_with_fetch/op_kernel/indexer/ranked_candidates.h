@@ -157,7 +157,7 @@ __aicore__ inline uint32_t SelectBitmap(LocalTensor<uint32_t> ids,LocalTensor<ui
     LocalTensor<uint32_t> output,LocalTensor<uint32_t> scratch,
     __gm__ uint32_t* covered,uint32_t history,uint32_t valid,uint32_t rank,uint32_t quota,
     uint64_t* clocks=nullptr,uint32_t minimum=0,bool coveredEmpty=false,
-    uint32_t knownRankCut=UINT32_MAX) {
+    uint32_t knownRankCut=UINT32_MAX, LocalTensor<uint32_t> cached = {}, bool useCache = false) {
     uint64_t begin=clocks?GetSystemCycle():0;
     auto p=reinterpret_cast<__ubuf__ uint32_t*>(scratch.GetPhyAddr());
     auto eligible=output[2048];
@@ -167,10 +167,15 @@ __aicore__ inline uint32_t SelectBitmap(LocalTensor<uint32_t> ids,LocalTensor<ui
     if(coveredEmpty){
         PackUncovered<false,true>(id,score,p,out,p+4096,p+6144,valid);
     }else if(history<=131072){
-        GlobalTensor<uint32_t> bits;bits.SetGlobalBuffer(covered);
-        DataCopy(scratch,bits,(history+255)/256*8);
-        SetFlag<HardEvent::MTE2_V>(EVENT_ID4);WaitFlag<HardEvent::MTE2_V>(EVENT_ID4);
-        PackUncovered<false>(id,score,p,out,p+4096,p+6144,valid);
+        auto bitmap = p;
+        if (useCache) {
+            bitmap = reinterpret_cast<__ubuf__ uint32_t*>(cached.GetPhyAddr());
+        } else {
+            GlobalTensor<uint32_t> bits;bits.SetGlobalBuffer(covered);
+            DataCopy(scratch,bits,(history+255)/256*8);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID4);WaitFlag<HardEvent::MTE2_V>(EVENT_ID4);
+        }
+        PackUncovered<false>(id,score,bitmap,out,p+4096,p+6144,valid);
     }else if(history<=262144){
         // At most two DMA chunks; reuse the eligible bank for gathered words.
         // Longer histories use sparse loads rather than scanning every chunk.

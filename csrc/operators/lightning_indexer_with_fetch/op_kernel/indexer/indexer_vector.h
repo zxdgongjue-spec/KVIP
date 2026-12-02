@@ -130,6 +130,10 @@ public:
     }
 #endif
 #if KVIP_FIXED_SCORE_SHARDS
+    __aicore__ inline void ConfigureWindowRows(uint32_t batch, uint32_t lanes) {
+        const uint32_t rows = (batch + lanes - 1) / lanes;
+        if (rows >= 2 && rows <= 4) multiRequestRows_ = rows;
+    }
     bool tuneHotScore_ = false;
     bool batchWindowMasks_ = false;
     bool fixedHelper_ = false;
@@ -580,14 +584,27 @@ __aicore__ inline void QLIVector<QLIT>::InitBuffers(TPipe *pipe, bool topkOnly)
 #endif
 
 #if !V9_UBMEM
-    pipe->InitBuffer(incrementalIdsBuf_, trunkLen_*2 + ((topkOnly && streamingWorkspace_) ? 0 : 2048*4) + 1024);
+    const uint32_t metadataBytes = multiRequestRows_ > 2 ? 2048 : 1024;
+    pipe->InitBuffer(incrementalIdsBuf_, trunkLen_*2 + ((topkOnly && streamingWorkspace_) ? 0 : 2048*4) + metadataBytes);
     incrementalNew_ = incrementalIdsBuf_.Get<uint16_t>();
     incrementalOld_ = (topkOnly && streamingWorkspace_) ? streamingOutput_ : incrementalNew_[trunkLen_].template ReinterpretCast<uint32_t>();
     incrementalMetadata_ = incrementalNew_[trunkLen_ + ((topkOnly && streamingWorkspace_) ? 0 : 4096)].template ReinterpretCast<uint64_t>();
     if (!topkOnly) {
-        uint32_t used=2*CeilDiv(constInfo_.mBaseSize,2)*s2BaseSize_*sizeof(QK_T)+1536+6*CeilDiv(s1BaseSize_,2)*UB_BANK_DEPTH_STRIDE+2*s2BaseSize_*ScaleTiles()*sizeof(SCALE_T)+2*CeilDiv(s1BaseSize_,2)*s2BaseSize_*sizeof(SCORE_T)+(topkCountAlign256_+trunkLen_)*sizeof(SCORE_T)+(topkCountAlign256_+64)*4+topkCountAlign256_*sizeof(SCORE_T)+topkSharedTmpSize+trunkLen_*2+8192+1024;
+        uint32_t used=2*CeilDiv(constInfo_.mBaseSize,2)*s2BaseSize_*sizeof(QK_T)+1536+6*CeilDiv(s1BaseSize_,2)*UB_BANK_DEPTH_STRIDE+2*s2BaseSize_*ScaleTiles()*sizeof(SCALE_T)+2*CeilDiv(s1BaseSize_,2)*s2BaseSize_*sizeof(SCORE_T)+(topkCountAlign256_+trunkLen_)*sizeof(SCORE_T)+(topkCountAlign256_+64)*4+topkCountAlign256_*sizeof(SCORE_T)+topkSharedTmpSize+trunkLen_*2+8192+metadataBytes;
         incrementalPipeline_=used+kIncrementalInputBytes<=223232;
         if(incrementalPipeline_){pipe->InitBuffer(incrementalInputBuf_,kIncrementalInputBytes);incrementalInput_=incrementalInputBuf_.Get<uint16_t>();}
+        if (multiRequestRows_ > 2) {
+            constexpr uint32_t coveredBytes = 131072 / 8;
+            constexpr uint32_t singletonBytes = 4096;
+            multiCoveredEnabled_ = used + (incrementalPipeline_ ? kIncrementalInputBytes : 0) +
+                coveredBytes + singletonBytes <= 223232;
+            if (multiCoveredEnabled_) {
+                pipe->InitBuffer(multiCoveredBuf_, coveredBytes);
+                multiCovered_ = multiCoveredBuf_.Get<uint32_t>();
+                pipe->InitBuffer(singletonBuf_, singletonBytes);
+                singletonPairs_ = singletonBuf_.Get<uint32_t>();
+            }
+        }
     }
 #endif
     if (!topkOnly) Duplicate(kScaleUB_, static_cast<SCALE_T>(0), 2 * s2BaseSize_ * ScaleTiles());
@@ -615,6 +632,9 @@ __aicore__ inline void QLIVector<QLIT>::InitParams(const struct QLICommon::Const
     } else {
         trunkLen_ = (s1BaseSize_ == 2 || topkOnly) ? TRUNK_LEN_16K : 8192;
     }
+#if !V9_UBMEM
+    if (!topkOnly && multiRequestRows_ > 2) trunkLen_ = 10240;
+#endif
     topkCount_ = constInfo.sparseCount;
     topkOp_.Init(topkCount_, trunkLen_);
     topkCountAlign256_ = QLICommon::Align(constInfo.sparseCount, (uint64_t)256); // topkCount对齐到256

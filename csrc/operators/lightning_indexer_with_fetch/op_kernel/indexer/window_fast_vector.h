@@ -1,6 +1,146 @@
 #pragma once
 // Native LI bitmap layout; preserve exact candidates and the existing TopK primitive.
 namespace lifetch_incremental {
+// Sparse masks often contain one selected score per word. Gather the score
+// directly from each selected position, falling back if any word has more.
+__simd_vf__ inline void PackSingletonWords(__ubuf__ uint32_t* raw,
+    __ubuf__ uint32_t* bitmap, __ubuf__ uint32_t* pairs,
+    __ubuf__ uint32_t* status, uint32_t n, uint32_t base, uint16_t cutoff) {
+    using namespace MicroAPI;
+    constexpr static CastTrait toFloat{RegLayout::UNKNOWN, SatMode::UNKNOWN,
+        MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+    auto full = CreateMask<uint32_t, MaskPattern::ALL>();
+    auto oneLane = CreateMask<uint32_t, MaskPattern::VL1>();
+    RegTensor<uint32_t> bits, value, mask, minus, multiple, sum, tmp, pos, offset, score, shift;
+    RegTensor<int32_t> seq;
+    RegTensor<float> power;
+    MaskReg active, nonzero, selected, larger;
+    UnalignRegForStore store;
+    Arange(seq, int32_t(0));
+    Muls(offset, reinterpret_cast<RegTensor<uint32_t>&>(seq), uint32_t(16), full);
+    Duplicate(mask, uint32_t(0x55555555));
+    Duplicate(multiple, uint32_t(0));
+    Duplicate(sum, uint32_t(0));
+    ClearSpr<SpecialPurposeReg::AR>();
+    for (uint32_t word=0;word<n/16;word+=64) {
+        uint32_t left = n/16-word;
+        active=UpdateMask<uint32_t>(left);
+        LoadAlign(value,bitmap+word);
+        And(bits,value,mask,active);
+        Adds(minus,bits,UINT32_MAX,full);
+        And(tmp,bits,minus,full); Or(multiple,multiple,tmp,full);
+        CompareScalar<uint32_t,CMPMODE::NE>(nonzero,bits,uint32_t(0),active);
+        Cast<float,int32_t,toFloat>(power,reinterpret_cast<RegTensor<int32_t>&>(bits),nonzero);
+        ShiftRights(pos,reinterpret_cast<RegTensor<uint32_t>&>(power),int16_t(23),full);
+        Adds(pos,pos,uint32_t(0-127),full);
+        ShiftRights(pos,pos,int16_t(1),full);
+        Add(pos,offset,pos,full); Adds(pos,pos,word*16,full);
+        ShiftRights(tmp,pos,int16_t(1),full);
+        Gather(score,raw,tmp,nonzero);
+        Duplicate(shift,uint32_t(1)); And(shift,pos,shift,full);
+        ShiftLefts(shift,shift,int16_t(4),full);
+        ShiftRight(score,score,reinterpret_cast<RegTensor<int32_t>&>(shift),full);
+        Duplicate(value,uint32_t(65535)); And(score,score,value,full);
+        CompareScalar<uint32_t,CMPMODE::GT>(larger,score,uint32_t(cutoff),full);
+        MaskAnd(selected,larger,nonzero,full);
+        Duplicate<uint32_t,MaskMergeMode::ZEROING>(value,uint32_t(1),selected);Add(sum,sum,value,full);
+        Adds(pos,pos,base,full); ShiftLefts(pos,pos,int16_t(16),full); Or(score,score,pos,full);
+        Squeeze<uint32_t, MicroAPI::GatherMaskMode::STORE_REG>(tmp,score,selected);
+        StoreUnAlign<uint32_t,PostLiteral::POST_MODE_UPDATE>(pairs,tmp,store);
+    }
+    StoreUnAlignPost(pairs,store);
+    ReduceSum(tmp,sum,full);StoreAlign(status,tmp,oneLane);
+    ReduceMax(tmp,multiple,full);StoreAlign(status+8,tmp,oneLane);
+}
+__simd_vf__ inline void UnpackSingletonScores(__ubuf__ uint32_t* pairs,
+    __ubuf__ uint16_t* scores, __ubuf__ uint16_t* ids, uint32_t count) {
+    using namespace MicroAPI;
+    auto full=CreateMask<uint32_t,MaskPattern::ALL>();
+    RegTensor<uint32_t> values, lower, mask;
+    Duplicate(mask,uint32_t(65535));
+    // Deinterleave each packed score/ID pair. The final store is masked by
+    // the number of selected positions, even when it ends inside a vector.
+    for (uint32_t i=0;i<count;i+=64) {
+        uint32_t left=count-i;
+        auto valid=UpdateMask<uint32_t>(left);
+        LoadAlign(values,pairs+i);
+        And(lower,values,mask,full);
+        ShiftRights(values,values,int16_t(16),full);
+        StoreAlign<uint32_t,StoreDist::DIST_PACK_B32>(reinterpret_cast<__ubuf__ uint32_t*>(scores+i),lower,valid);
+        StoreAlign<uint32_t,StoreDist::DIST_PACK_B32>(reinterpret_cast<__ubuf__ uint32_t*>(ids+i),values,valid);
+    }
+}
+
+// Count set score lanes, using the low bit of each native 2-bit mask lane.
+__simd_vf__ inline void CountWindowMask(__ubuf__ uint32_t* bitmap, __ubuf__ uint32_t* count, uint32_t n) {
+    using namespace MicroAPI;
+    auto full = CreateMask<uint32_t, MaskPattern::ALL>();
+    auto one = CreateMask<uint32_t, MaskPattern::VL1>();
+    RegTensor<uint32_t> value, bits, tmp, mask, sum;
+    Duplicate(sum, uint32_t(0));
+    for (uint16_t i = 0; i < n / 16; i += 64) {
+        uint32_t left = n / 16 - i; auto valid = UpdateMask<uint32_t>(left);
+        LoadAlign(value, bitmap + i);
+        Duplicate(mask, uint32_t(0x55555555));
+        And(bits, value, mask, full);
+        ShiftRights(tmp, bits, int16_t(2), full);
+        Duplicate(mask, uint32_t(0x11111111));
+        And(bits, bits, mask, full);
+        And(tmp, tmp, mask, full);
+        Add(bits, bits, tmp, full);
+        ShiftRights(tmp, bits, int16_t(4), full);
+        Add(bits, bits, tmp, full);
+        Duplicate(mask, uint32_t(0x0f0f0f0f));
+        And(bits, bits, mask, full);
+        Muls(bits, bits, uint32_t(0x01010101), full);
+        ShiftRights(bits, bits, int16_t(24), full);
+        Duplicate(tmp, uint32_t(0));
+        Select(bits, bits, tmp, valid);
+        Add(sum, sum, bits, full);
+    }
+    ReduceSum(tmp, sum, full);
+    StoreAlign(count, tmp, one);
+}
+
+__simd_vf__ inline void CompactWindowMask(__ubuf__ uint16_t* raw, __ubuf__ uint16_t* bitmap,
+    __ubuf__ uint16_t* packed, __ubuf__ uint16_t* mapping, __ubuf__ uint32_t* count,
+    uint32_t n, uint16_t base, uint16_t cutoff) {
+    using namespace MicroAPI;
+    auto full = CreateMask<uint16_t, MaskPattern::ALL>();
+    auto one = CreateMask<uint32_t, MaskPattern::VL1>();
+    RegTensor<uint16_t> values, selectedValues, selectedIds, ones, sum;
+    RegTensor<int16_t> ids;
+    MaskReg selected, above;
+    UnalignRegForStore scoreStore, idStore;
+    Duplicate(sum, uint16_t(0));
+    ClearSpr<SpecialPurposeReg::AR>();
+    for (uint16_t i = 0; i < n; i += 128) {
+        LoadAlign(selected, bitmap + i / 8);
+        LoadAlign(values, raw + i);
+        CompareScalar<uint16_t, CMPMODE::GT>(above, values, cutoff, full);
+        MaskAnd(selected, selected, above, full);
+        Duplicate<uint16_t, MaskMergeMode::ZEROING>(ones, uint16_t(1), selected);
+        Add(sum, sum, ones, full);
+        Squeeze<uint16_t, MicroAPI::GatherMaskMode::STORE_REG>(selectedValues, values, selected);
+        StoreUnAlign<uint16_t, PostLiteral::POST_MODE_UPDATE>(packed, selectedValues, scoreStore);
+        StoreAlign(bitmap + i / 8, selected);
+    }
+    StoreUnAlignPost(packed, scoreStore);
+    LocalMemBar<MemType::VEC_STORE,MemType::VEC_LOAD>();
+    ClearSpr<SpecialPurposeReg::AR>();
+    for (uint16_t i = 0; i < n; i += 128) {
+        LoadAlign(selected, bitmap + i / 8);
+        Arange(ids, int16_t(base+i));
+        Squeeze<uint16_t, MicroAPI::GatherMaskMode::STORE_REG>(selectedIds,
+            reinterpret_cast<RegTensor<uint16_t>&>(ids), selected);
+        StoreUnAlign<uint16_t, PostLiteral::POST_MODE_UPDATE>(mapping, selectedIds, idStore);
+    }
+    StoreUnAlignPost(mapping, idStore);
+    RegTensor<uint32_t> total;
+    ReduceSum(total, sum, full);
+    StoreAlign(count, total, one);
+}
+
 __simd_vf__ inline void MarkNonemptyTiles(__ubuf__ uint16_t* bitmap,__ubuf__ uint16_t* flags,uint32_t n){
  using namespace MicroAPI;auto all=CreateMask<uint32_t,MaskPattern::ALL>();RegTensor<int32_t> seq;RegTensor<uint32_t> offsets,part,bits,value;MaskReg nonempty,valid;
  Arange(seq,int32_t(0));Muls(offsets,reinterpret_cast<RegTensor<uint32_t>&>(seq),uint32_t(8),all);

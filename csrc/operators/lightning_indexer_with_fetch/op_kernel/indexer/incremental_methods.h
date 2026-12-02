@@ -59,6 +59,11 @@ bool mappedExport_=false;uint32_t mappedValid_=0;
 // QLIVector member: called after ID recovery while the complete Q is in UB.
 bool exportWindowCold_=false;bool rankTrace_=false;
 uint32_t rankedEpoch_=0;bool windowCoveredEmpty_=false;
+TBuf<TPosition::VECCALC> multiCoveredBuf_, singletonBuf_;
+LocalTensor<uint32_t> multiCovered_, singletonPairs_;
+uint32_t multiRequestRows_ = 0;
+bool multiCoveredEnabled_ = false;
+uint32_t multiCoveredRow_ = UINT32_MAX;
 __aicore__ inline uint32_t WindowRank(__gm__ rotating::Context* ctx, uint32_t valid,
     uint32_t end0, uint32_t end1, uint32_t half, kvip_recent_index::Range recent, uint32_t& covered) const {
     const auto resident = runtimeShape_.resident;
@@ -77,7 +82,12 @@ __aicore__ inline void ExportWindowCold(uint32_t query) {
     auto compact=incrementalNew_.template ReinterpretCast<uint32_t>();
     // The Hot window contains the resident prefix and seeded tail only.
     uint32_t rank = ctx->prefetchRankStart ? uint32_t(ctx->prefetchRankStart) : 1024;
-    if (rankedEpoch_ || !runtimeShape_.rounds || rankTrace_) {
+    bool reuseRank = false;
+#if KVIP_URMA_WINDOW_LI
+    reuseRank = multiRequestRows_ > 2 && windowRank_ && !rankTrace_ && rankedEpoch_;
+    if (reuseRank) rank = windowRank_;
+#endif
+    if ((rankedEpoch_ && !reuseRank) || !runtimeShape_.rounds || rankTrace_) {
         auto recent=kvip_recent_index::RecentRange(ctx,query/4,valid);
         uint32_t coveredCount;
         rank=WindowRank(ctx, valid, rankEnd0_, rankEnd1_, rankHalf_, recent, coveredCount);
@@ -108,9 +118,21 @@ __aicore__ inline void ExportWindowCold(uint32_t query) {
     bitmapLength=valid?valid:runtimeShape_.history;
     rankCut=windowRankCut_;
 #endif
-    uint32_t count=kvip_prefetch_rank::SelectBitmap(indicesOutLocal_,scoreOutLocal_,compact,
-        topkSharedTmpLocal_[128],covered,bitmapLength,valid,rank,limit,rankTrace_?rankClocks:nullptr,minimum,
-        windowCoveredEmpty_,rankCut);
+    uint32_t count;
+    bool cached = false;
+    if (multiRequestRows_ > 2)
+        cached = multiCoveredEnabled_ && rankedEpoch_ && runtimeShape_.history <= 131072 && !windowCoveredEmpty_;
+    if (cached && multiCoveredRow_ != b) {
+        GlobalTensor<uint32_t> bits;
+        bits.SetGlobalBuffer(covered);
+        DataCopy(multiCovered_, bits, (runtimeShape_.history+255)/256*8);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID4); WaitFlag<HardEvent::MTE2_V>(EVENT_ID4);
+        multiCoveredRow_ = b;
+    }
+    count=kvip_prefetch_rank::SelectBitmap(
+        indicesOutLocal_,scoreOutLocal_,compact,topkSharedTmpLocal_[128],covered,bitmapLength,
+        valid,rank,limit,rankTrace_?rankClocks:nullptr,minimum,windowCoveredEmpty_,rankCut,
+        multiCovered_,cached);
     if(rankTrace_) {
         uint64_t delta[3]={rankClocks[1]-rankClocks[0],rankClocks[4]-rankClocks[1],1};
         for(uint32_t k=0;k<3;++k) {
@@ -203,15 +225,29 @@ __aicore__ inline bool MergeWindowRanks(uint32_t added, uint32_t base) {
     auto cdf = reinterpret_cast<__ubuf__ uint16_t *>(hist.GetPhyAddr());
     uint32_t count = 2048 + added;
     PipeBarrier<PIPE_V>();
-    kvip_window_ranks::AddScores(keys, cdf, floor, count);
-    PipeBarrier<PIPE_V>();
-    kvip_window_ranks::ReadCuts(cdf, reinterpret_cast<__ubuf__ uint16_t *>(cuts.GetPhyAddr()), floor, count,
-                                windowRank_);
-    SetFlag<HardEvent::V_S>(EVENT_ID5);
-    WaitFlag<HardEvent::V_S>(EVENT_ID5);
-    uint32_t cut = cuts.GetValue(0), rankCut = cuts.GetValue(128);
-    if (cut < floor || rankCut < floor || cut - floor >= 64 || rankCut - floor >= 64)
-        return false;
+    uint32_t cut, rankCut;
+    if (multiRequestRows_ && rankedEpoch_) {
+        const uint16_t loops = (count + 255) / 256;
+        auto thresholds = reinterpret_cast<__ubuf__ uint16_t *>(cuts.GetPhyAddr());
+        kvip_prefetch_rank::RegisterThresholdPair(keys, thresholds, loops,
+            loops * 256 - 2048 + 1, loops * 256 - windowRank_ + 1);
+        SetFlag<HardEvent::V_S>(EVENT_ID5);
+        WaitFlag<HardEvent::V_S>(EVENT_ID5);
+        cut = cuts.GetValue(0);
+        rankCut = cuts.GetValue(128);
+        if (!cut) return false;
+    } else {
+        kvip_window_ranks::AddScores(keys, cdf, floor, count);
+        PipeBarrier<PIPE_V>();
+        kvip_window_ranks::ReadCuts(cdf, reinterpret_cast<__ubuf__ uint16_t *>(cuts.GetPhyAddr()), floor, count,
+                                    windowRank_);
+        SetFlag<HardEvent::V_S>(EVENT_ID5);
+        WaitFlag<HardEvent::V_S>(EVENT_ID5);
+        cut = cuts.GetValue(0);
+        rankCut = cuts.GetValue(128);
+        if (cut < floor || rankCut < floor || cut - floor >= 64 || rankCut - floor >= 64)
+            return false;
+    }
     DataCopy(scratch, indicesOutLocal_, 2048);
     lifetch_incremental::BuildAddedMap(reinterpret_cast<__ubuf__ uint16_t *>(incrementalNew_.GetPhyAddr()),
                                        reinterpret_cast<__ubuf__ uint32_t *>(scratch[2048].GetPhyAddr()), added,
@@ -442,6 +478,52 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
             kvip_recent_index::ExcludeSeeded(reinterpret_cast<__ubuf__ uint16_t*>(maskLocal.GetPhyAddr()),base,n,mappedValid_,base+n);
             PipeBarrier<PIPE_V>();
         }
+        bool compacted = false;
+        if (multiCoveredEnabled_ && rankedEpoch_ && exportWindowCold_ && !packed && n % 1024 == 0) {
+            lifetch_incremental::PackSingletonWords(
+                reinterpret_cast<__ubuf__ uint32_t*>(rawLocal.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t*>(maskLocal.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t*>(singletonPairs_.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t*>(countLocal.GetPhyAddr()), n, 0, cutoff);
+            SetFlag<HardEvent::V_S>(EVENT_ID5); WaitFlag<HardEvent::V_S>(EVENT_ID5);
+            if (countLocal.GetValue(8) == 0) {
+                packed = countLocal.GetValue(0);
+                packBase = base;
+                JoinColdOutput();
+                lifetch_incremental::UnpackSingletonScores(
+                   reinterpret_cast<__ubuf__ uint32_t*>(singletonPairs_.GetPhyAddr()),
+                   reinterpret_cast<__ubuf__ uint16_t*>(mrgValueLocal_[2048].GetPhyAddr()),
+                   reinterpret_cast<__ubuf__ uint16_t*>(incrementalNew_.GetPhyAddr()), packed);
+                PipeBarrier<PIPE_V>();
+                incrementalScanned_ += n;
+                incrementalCandidates_ += packed;
+                compacted = true;
+            }
+        }
+        if (multiRequestRows_ && rankedEpoch_ && !compacted && exportWindowCold_ &&
+            (!packed || base + n - packBase <= 65536)) {
+            lifetch_incremental::CountWindowMask(
+                reinterpret_cast<__ubuf__ uint32_t*>(maskLocal.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint32_t*>(countLocal.GetPhyAddr()), n);
+            SetFlag<HardEvent::V_S>(EVENT_ID5); WaitFlag<HardEvent::V_S>(EVENT_ID5);
+            if (countLocal.GetValue(0) <= trunkLen_ - packed) {
+                if (!packed) packBase = base;
+                JoinColdOutput();
+                lifetch_incremental::CompactWindowMask(
+                    reinterpret_cast<__ubuf__ uint16_t*>(rawLocal.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint16_t*>(maskLocal.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint16_t*>(mrgValueLocal_[2048+packed].GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint16_t*>(incrementalNew_[packed].GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint32_t*>(countLocal.GetPhyAddr()), n, uint16_t(base-packBase), cutoff);
+                SetFlag<HardEvent::V_S>(EVENT_ID5); WaitFlag<HardEvent::V_S>(EVENT_ID5);
+                const uint32_t count = countLocal.GetValue(0);
+                packed += count;
+                incrementalScanned_ += n;
+                incrementalCandidates_ += count;
+                compacted = true;
+            }
+        }
+        if (!compacted) {
         auto tileList=indicesOutLocal_[2048].template ReinterpretCast<uint16_t>();
         lifetch_incremental::MarkNonemptyTiles(
             reinterpret_cast<__ubuf__ uint16_t*>(maskLocal.GetPhyAddr()),
@@ -518,6 +600,7 @@ __aicore__ inline void AdvanceIncremental(uint32_t query,uint32_t end0,uint32_t 
                 reinterpret_cast<__ubuf__ uint16_t*>(mrgValueLocal_[2048+packed].GetPhyAddr()),
                 reinterpret_cast<__ubuf__ uint16_t*>(incrementalNew_[packed].GetPhyAddr()),n,uint16_t(base-packBase));
             packed+=count;
+        }
         }
         }
         uint32_t stop=base+n;
@@ -640,13 +723,13 @@ __aicore__ inline void PublishWindowQuery(uint32_t row, uint32_t query) {
 }
 
 __aicore__ inline void AdvanceParallelLastWindow(uint32_t lane, uint32_t half, uint32_t epoch,
-                                                uint32_t requests0, uint32_t requests1) {
+                                                const uint32_t* requests) {
     for (uint32_t row = lane, local = 0; row < runtimeShape_.batch; row += runtimeShape_.serviceLanes, ++local) {
         auto snapshot = fixed_window_q1::Frontier(windowQ1_, row);
         for (uint32_t q = 0; q < fixed_window_q1::kQueryCount; ++q) {
             snapshot->frontier[q] = incrementalMetadata_.GetValue((local * fixed_window_q1::kQueryCount + q) * 16 + 4);
         }
-        snapshot->coveredEmpty = (local == 0 ? requests0 : requests1) == 0;
+        snapshot->coveredEmpty = requests[local] == 0;
         kvaf_device::CleanCacheLines(fixed_window_q1::Line(windowQ1_, row, 0), fixed_window_q1::kLineBytes);
         fixed_window_q1::Publish(windowQ1_, row, 0, 1);
     }
@@ -688,17 +771,19 @@ __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
     }
     uint64_t begin=trace?GetSystemCycle():0;
     exportWindowCold_=true;rankedEpoch_=epoch;rankTrace_=trace;
+    if (multiRequestRows_ > 2) multiCoveredRow_ = UINT32_MAX;
     incrementalCalls_=0;incrementalScanned_=0;incrementalCandidates_=0;
-    incrementalMetadataActive_=(runtimeShape_.batch+runtimeShape_.serviceLanes-1)/runtimeShape_.serviceLanes<=2;
+    const uint32_t metadataRows = multiRequestRows_ > 2 ? 4 : 2;
+    const uint32_t rowHeaderOffset = metadataRows * 128;
+    incrementalMetadataActive_=(runtimeShape_.batch+runtimeShape_.serviceLanes-1)/runtimeShape_.serviceLanes<=metadataRows;
     if(incrementalMetadataActive_) {
     GlobalTensor<uint32_t> progressSource;progressSource.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->progress));
     for(uint32_t b=lane,i=0;b<runtimeShape_.batch;b+=runtimeShape_.serviceLanes,i+=128)
         DataCopy(incrementalOld_[i],progressSource[b*128],128);
-    // Stage the first 64 bytes of each row after progress. At most two rows
-    // use words [256, 288), disjoint from progress words [0, 256).
+    // Stage row headers after the fixed-size area for progress records.
     GlobalTensor<uint32_t> rowsSource;rowsSource.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->rows));
     for(uint32_t b=lane,i=0;b<runtimeShape_.batch;b+=runtimeShape_.serviceLanes,++i)
-        DataCopy(incrementalOld_[256+i*16],rowsSource[b*256],16);
+        DataCopy(incrementalOld_[rowHeaderOffset+i*16],rowsSource[b*256],16);
     }
     GlobalTensor<uint64_t> metadata;
     metadata.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(rotating::TopKHeader(ctx)));
@@ -708,16 +793,16 @@ __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
         SetFlag<HardEvent::MTE2_S>(EVENT_ID5);WaitFlag<HardEvent::MTE2_S>(EVENT_ID5);
     }
     uint32_t ownedQueries=lane<runtimeShape_.batch?((runtimeShape_.batch-1-lane)/runtimeShape_.serviceLanes+1)*4:0;
-    uint32_t requests0=0,requests1=0;
+    uint32_t requests[4]{};
     if(incrementalMetadataActive_) {
-        if(ownedQueries>0)requests0=incrementalOld_.GetValue(256+9);
-        if(ownedQueries>4)requests1=incrementalOld_.GetValue(256+16+9);
+        for (uint32_t i = 0; i < ownedQueries / 4; ++i)
+            requests[i] = incrementalOld_.GetValue(rowHeaderOffset + i * 16 + 9);
         for(uint32_t i=0;i<ownedQueries;++i)
             incrementalMetadata_.SetValue(i*16+4,uint64_t(incrementalOld_.GetValue(i*32))|(uint64_t(incrementalOld_.GetValue(i*32+16))<<32));
     }
 #if KVIP_WINDOW_Q1
     if (windowQ1_ && half && epoch + 1 == runtimeShape_.rounds && lane < runtimeShape_.batch) {
-        AdvanceParallelLastWindow(lane, half, epoch, requests0, requests1);
+        AdvanceParallelLastWindow(lane, half, epoch, requests);
     } else
 #endif
     {
@@ -726,7 +811,8 @@ __aicore__ inline bool AdvanceWindow(uint32_t epoch,uint32_t half) {
     for(uint32_t b=lane;b<runtimeShape_.batch;b+=runtimeShape_.serviceLanes) for(uint32_t q=0;q<4;++q) {
         // Init clears covered; the posting path records every admission in
         // requests. The predecessor fence makes the row and bitmap visible.
-        windowCoveredEmpty_=incrementalMetadataActive_ && (((b-lane)/runtimeShape_.serviceLanes)==0 ? requests0==0 : requests1==0);
+        windowCoveredEmpty_ = incrementalMetadataActive_ &&
+            requests[(b - lane) / runtimeShape_.serviceLanes] == 0;
         uint32_t progressIndex=(((b-lane)/runtimeShape_.serviceLanes)*4+q)*16+4;
         uint64_t ready;
         if(incrementalMetadataActive_)ready=incrementalMetadata_.GetValue(progressIndex);
