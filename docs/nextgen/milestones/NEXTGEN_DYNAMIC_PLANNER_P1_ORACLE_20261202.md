@@ -259,7 +259,19 @@ The reduced search is accepted only if it preserves the full-sweep selected plan
 
 These files are test / workflow artifacts only. No production source file has been changed.
 
-## 10. Next steps
+## 10. C++ Host Oracle CI status
+
+The first PR-triggered Host Oracle workflow reached the C++ compile stage:
+
+- Workflow run: 46828545167
+- Shell syntax validation: PASS
+- Diff whitespace validation: PASS
+- C++ compile: FAIL under -Werror because uint32_t MtpPacked.label was compared directly with the int Choice.label.
+- Fix: explicit uint32_t cast committed as b308d12fd0aa63cb95eab159eb0fa46ab9725c4c.
+
+The failure was a test-harness signedness warning, not a production source error. The follow-up run for the corrected commit has not yet been observed. Therefore the source-coupled C++ Oracle, DevicePlan pack checks, streaming-band parity and Host timing are still NOT PASS.
+
+## 11. Next steps
 
 1. Obtain a successful run of the source-coupled C++ Host Oracle. Fix compile or parity failures before using its output.
 2. Add 10–20 fixed MTP shapes to the Oracle matrix, including the historical V07–V10 and the Target Sweep counterexample.
