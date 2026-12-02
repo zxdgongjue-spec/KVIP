@@ -150,7 +150,43 @@ One reproducible counterexample is encoded in the C++ Oracle:
 
 The swept plan's physical row ranges were checked in the source-replica for contiguous full-row coverage and no row exceeded the eight-shard limit. The C++ harness additionally sends the candidate through production pack_mtp() and PackDevicePlan().
 
-### 5.4 Interpretation
+### 5.4 Reduced Target Band：当前最有希望的生产候选集
+
+在完整整数 Sweep 之上，又验证了一个更小的候选集合：
+
+- 保留当前九个 coarse Target；
+- 额外枚举整数 Target：Geometry.lower 到 min(Geometry.upper, ceil(1.05 * Geometry.lower))；
+- 对合并后的 Target 去重，再执行原有 effective_capacity() 和原有 105% load-quality envelope / Cost tie-break。
+
+与全整数 Sweep 对照，当前 source-replica 已完成 224 组输入的逐计划比较：
+
+| 输入矩阵 | Cases | 相同 Target | 相同 Plan | 相同 Cost |
+|---|---:|---:|---:|---:|
+| 短序列 / 小 causal gap | 100 | 100 | 100 | 100 |
+| 短序列 / 大 visible gap | 100 | 100 | 100 | 100 |
+| 长序列 64K–512K / 小 causal gap | 10 | 10 | 10 | 10 |
+| 长序列 64K–512K / 大 visible gap | 10 | 10 | 10 | 10 |
+| 历史 V07–V10 | 4 | 4 | 4 | 4 |
+| **合计** | **224** | **224** | **224** | **224** |
+
+候选数量对比（220 组随机合成输入，不含 V07–V10）：
+
+- Reduced Band + coarse 候选数：中位数 35，最大 122。
+- Full Sweep 可行候选数：中位数 421.5，最大 3406。
+- Reduced 候选数 / Full Sweep 可行候选数：中位数约 7.28%，最大约 18.55%。
+
+这说明当前最值得进入 Host Benchmark 的不是 9 点原方案，也不是 4K 点全量搜索，而是“lower 到 105% lower 的整数带 + 原有 coarse 点”。
+
+重要限制：
+
+1. 224/224 是当前合成输入和历史回放矩阵上的精确匹配，不是对所有输入的数学证明。
+2. 这些比较是 Host cost-model / Plan 结果，不是设备耗时。
+3. 需要补充真实生产分布的 holdout，并在 C++ source-coupled Oracle 中复核。
+4. 不能因为候选数更少就直接合入生产；必须先测 Planner P50/P95/P99。
+
+C++ Oracle 已增加对该 Reduced Band 的校验：在固定长序列反例中，要求其 Target、Plan 和 Cost 与 Full Sweep 完全一致，并分别通过生产 pack_mtp() 和 PackDevicePlan()。C++ 执行结果仍待 CI / Host 实际运行确认。
+
+### 5.5 Interpretation
 
 The nine ratios are not mathematically sufficient to find the minimum of the current cost function. The target cost surface is discrete and non-monotonic because Target changes:
 
@@ -198,13 +234,13 @@ The full Target Sweep is an oracle, not a proposed production implementation.
 
 For the largest current geometry, the integer range can span roughly four thousand Targets. Evaluating every Target can be much more expensive than the current nine-point search. The next optimization must reduce the candidate set while retaining most of the oracle's decision quality.
 
-Candidate directions to test:
+Candidate directions to test, in priority order:
 
-1. Add exact quotient breakpoints derived from each visible row length divided by shard counts 1..8.
-2. Add a small neighborhood around the best coarse Target.
-3. Deduplicate Target values before running effective_capacity().
-4. Record the number of attempted / feasible targets and Host wall time.
-5. Compare the reduced search against the full integer oracle on a fixed train/holdout matrix.
+1. Benchmark the Reduced Band: all integers from lower through min(upper, ceil(1.05 * lower)), plus the existing coarse targets.
+2. Record candidate count, attempted / feasible Target count, and Host wall time.
+3. Compare the Reduced Band against Full Sweep on a fixed train / holdout matrix and real replay distributions.
+4. Only if the Reduced Band misses a holdout case, add exact quotient breakpoints derived from visible row lengths divided by shard counts 1..8.
+5. Keep a small neighborhood around the best coarse Target as a fallback comparison, not as the primary candidate generator.
 
 The reduced search is accepted only if it preserves the full-sweep selected plan or stays within a declared cost-model tolerance, while keeping Host Planner P50/P95 within budget.
 
