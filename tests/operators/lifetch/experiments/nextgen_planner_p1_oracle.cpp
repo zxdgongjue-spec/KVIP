@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
@@ -130,6 +131,198 @@ EffectiveResult choose_effective(const Geometry& g, bool exhaustive, bool lower_
     EffectiveResult result = candidates[selected];
     result.candidate_count = static_cast<int>(candidates.size());
     return result;
+}
+
+struct EffectiveSummary {
+    bool valid = false;
+    int target = -1;
+    uint32_t n = 0;
+    uint32_t candidates = 0;
+    uint32_t max_tiles = 0;
+    double predicted = std::numeric_limits<double>::infinity();
+};
+
+// Production-shaped reduced search: evaluate one Plan at a time, retain only
+// the best summary for each max_tiles value, then rebuild the winning Plan.
+// This avoids keeping dozens/hundreds of full Plan objects on the Host stack.
+EffectiveResult choose_effective_band_streaming(const Geometry& g) {
+    std::vector<int> targets;
+    const int band_upper = std::min(g.upper, ceildiv(g.lower * 105, 100));
+    for (int target = g.lower; target <= band_upper; ++target) {
+        targets.push_back(target);
+    }
+    constexpr int kPct[] = {100, 102, 105, 110, 115, 120, 130, 150, 200};
+    for (int pct : kPct) {
+        const int target = ceildiv(g.lower * pct, 100);
+        if (target >= g.lower && target <= g.upper) {
+            targets.push_back(target);
+        }
+    }
+    std::sort(targets.begin(), targets.end());
+    targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+
+    const auto order = effective_order(g);
+    std::vector<EffectiveSummary> best_by_load(
+        static_cast<size_t>(g.upper) + 1U);
+    uint32_t best_max_tiles = std::numeric_limits<uint32_t>::max();
+    int feasible_count = 0;
+
+    for (int target : targets) {
+        Plan p;
+        if (!effective_capacity(g, order, target, p)) continue;
+        const MFeatures f = mf(p, g, true);
+        const double predicted = cost(f, g, Effective, 1);
+        require(f.max_tiles < best_by_load.size(),
+                "Reduced-band max_tiles exceeds summary table");
+        ++feasible_count;
+        best_max_tiles = std::min(best_max_tiles, f.max_tiles);
+
+        auto& slot = best_by_load[f.max_tiles];
+        const auto key = std::make_tuple(
+            predicted, f.n, f.candidates, f.max_tiles, target);
+        const auto old_key = std::make_tuple(
+            slot.predicted, slot.n, slot.candidates,
+            slot.max_tiles, slot.target);
+        if (!slot.valid || key < old_key) {
+            slot.valid = true;
+            slot.target = target;
+            slot.n = f.n;
+            slot.candidates = f.candidates;
+            slot.max_tiles = f.max_tiles;
+            slot.predicted = predicted;
+        }
+    }
+
+    require(feasible_count > 0,
+            "Reduced-band search produced no feasible Target");
+    int selected = -1;
+    std::tuple<double, uint32_t, uint32_t, uint32_t, int> best_key{};
+    for (int load = 0; load < static_cast<int>(best_by_load.size()); ++load) {
+        const auto& slot = best_by_load[load];
+        if (!slot.valid ||
+            100U * slot.max_tiles > 105U * best_max_tiles) {
+            continue;
+        }
+        const auto key = std::make_tuple(
+            slot.predicted, slot.n, slot.candidates,
+            slot.max_tiles, slot.target);
+        if (selected < 0 || key < best_key) {
+            selected = load;
+            best_key = key;
+        }
+    }
+    require(selected >= 0,
+            "Reduced-band selection produced no admissible candidate");
+
+    const int selected_target = best_by_load[selected].target;
+    Plan selected_plan;
+    require(effective_capacity(g, order, selected_target, selected_plan),
+            "Reduced-band winning Target could not be rebuilt");
+    MFeatures selected_features = mf(selected_plan, g, true);
+    return EffectiveResult{
+        selected_plan, selected_features, selected_target,
+        feasible_count, cost(selected_features, g, Effective, 1)};
+}
+
+Choice select_plan_band(const Geometry& g, bool baseline) {
+    Choice out;
+    out.p = base_plan(g.l);
+    out.f = mf(out.p, g, false);
+    out.base = out.predicted = cost(out.f, g, Count, 0);
+    if (baseline) return out;
+
+    int scans = 0;
+    for (auto v : g.v) scans += ceildiv(static_cast<int>(v), 8192);
+    const double optimistic =
+        25.28977509043643 +
+        0.16685339451843886 * g.lower +
+        0.015531602670248825 * (static_cast<double>(sum(g.l)) / B) +
+        1.7811570487347388 * ceildiv(scans, B * Q) + 45.0;
+    if (out.base - optimistic + 1e-8 <
+        std::max(5.0, 0.05 * out.base)) {
+        out.gate = 1;
+        return out;
+    }
+
+    const double required = std::max(5.0, 0.05 * out.base);
+    const double split_lower =
+        optimistic + 8.100773020100553 + 40.0;
+    if (out.base - split_lower + 1e-8 < required) {
+        const double count_clip =
+            cost(mf(out.p, g, true), g, Count, 1);
+        if (out.base - count_clip + 1e-8 < required) {
+            out.gate = 1;
+            return out;
+        }
+    }
+
+    auto consider = [&](const Plan& p, int label, int mode) {
+        const MFeatures f = mf(p, g, mode != 0);
+        const double predicted = cost(f, g, label, mode);
+        if (out.base - predicted >= required &&
+            predicted < out.predicted) {
+            out.p = p;
+            out.f = f;
+            out.label = label;
+            out.mode = mode;
+            out.predicted = predicted;
+        }
+    };
+
+    const auto candidates = generate(g.l, true);
+    for (int i = 0; i < candidates.n; ++i) {
+        for (int mode : {0, 1}) {
+            consider(candidates.p[i], candidates.label[i], mode);
+        }
+    }
+    const EffectiveResult effective =
+        choose_effective_band_streaming(g);
+    consider(effective.plan, Effective, 1);
+    return out;
+}
+
+__attribute__((noinline)) int mtp_plan_reduced(
+    const uint32_t* key_lengths, const uint32_t* visible,
+    int mode, MtpPacked* out) {
+    Geometry g;
+    if (!out || mode < 0 || mode > 1 ||
+        !geometry(key_lengths, visible, g)) {
+        return -1;
+    }
+    const Choice choice = select_plan_band(g, mode == 0);
+    return pack_mtp(choice, g, *out) ? 0 : -2;
+}
+
+struct TimingSummary {
+    double p50 = 0.0;
+    double p95 = 0.0;
+    double p99 = 0.0;
+};
+
+template <typename Fn>
+TimingSummary benchmark_host(Fn&& fn, int warmup, int repeats) {
+    for (int i = 0; i < warmup; ++i) {
+        require(fn() == 0, "Host benchmark warmup failed");
+    }
+    std::vector<double> samples;
+    samples.reserve(static_cast<size_t>(repeats));
+    for (int i = 0; i < repeats; ++i) {
+        const auto start = std::chrono::steady_clock::now();
+        const int rc = fn();
+        const auto stop = std::chrono::steady_clock::now();
+        require(rc == 0, "Host benchmark iteration failed");
+        samples.push_back(
+            std::chrono::duration<double, std::micro>(stop - start).count());
+    }
+    std::sort(samples.begin(), samples.end());
+    const auto percentile = [&](double p) {
+        const size_t index = std::min(
+            samples.size() - 1U,
+            static_cast<size_t>(std::ceil(p * samples.size())) - 1U);
+        return samples[index];
+    };
+    return TimingSummary{
+        percentile(0.50), percentile(0.95), percentile(0.99)};
 }
 
 // Enumerate every distinct General Plan that the existing cap/percentage
@@ -304,6 +497,9 @@ void run_target_sweep_counterexample() {
     const EffectiveResult coarse = choose_effective(g, false);
     const EffectiveResult sweep = choose_effective(g, true);
     const EffectiveResult band = choose_effective(g, false, true);
+    const EffectiveResult streaming_band =
+        choose_effective_band_streaming(g);
+    const Choice reduced_choice = select_plan_band(g, false);
     const double required = std::max(5.0, 0.05 * current.base);
     const bool sweep_passes_gate =
         current.base - sweep.predicted + 1e-8 >= required;
@@ -322,6 +518,14 @@ void run_target_sweep_counterexample() {
     require(band.target == sweep.target && same(band.plan, sweep.plan) &&
                 std::abs(band.predicted - sweep.predicted) < 1e-8,
             "Lower+5% reduced search differs from exhaustive Target Sweep");
+    require(streaming_band.target == sweep.target &&
+                same(streaming_band.plan, sweep.plan) &&
+                std::abs(streaming_band.predicted - sweep.predicted) < 1e-8,
+            "Streaming Reduced Band differs from exhaustive Target Sweep");
+    require(reduced_choice.label == Effective &&
+                same(reduced_choice.p, sweep.plan) &&
+                std::abs(reduced_choice.predicted - sweep.predicted) < 1e-8,
+            "Reduced-band full Planner did not select the sweep winner");
     require(changes_selection,
             "Target Sweep did not change final strategy in counterexample");
     require(pack_and_validate(
@@ -344,11 +548,13 @@ void run_target_sweep_counterexample() {
               << " sweep_target=" << sweep.target
               << " sweep_cost=" << sweep.predicted
               << " reduced_target=" << band.target
-              << " reduced_feasible_candidates=" << band.candidate_count
+              << " streaming_target=" << streaming_band.target
+              << " reduced_feasible_candidates=" << streaming_band.candidate_count
               << " full_feasible_candidates=" << sweep.candidate_count
               << " delta=" << (coarse.predicted - sweep.predicted)
               << " current_label=" << current.label
               << " current_cost=" << current.predicted
+              << " reduced_label=" << reduced_choice.label
               << " sweep_changes_selection=" << (changes_selection ? 1 : 0)
               << " tasks=" << sweep.plan.n
               << " max_tiles=" << sweep.features.max_tiles
