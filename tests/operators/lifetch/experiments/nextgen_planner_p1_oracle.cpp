@@ -79,8 +79,9 @@ bool effective_capacity_summary(const Geometry& g,
 
     auto push_summary = [&](int c, uint32_t b, uint32_t group,
                             uint32_t lo, uint32_t hi) {
-        if (out.n >= MAX || c < 0 || c >= C || b >= B ||
-            group >= 2 || lo >= hi) {
+        if (out.n >= static_cast<uint32_t>(MAX) ||
+            c < 0 || c >= C || b >= static_cast<uint32_t>(B) ||
+            group >= 2U || lo >= hi) {
             return false;
         }
         const int id = static_cast<int>(b * 2U + group);
