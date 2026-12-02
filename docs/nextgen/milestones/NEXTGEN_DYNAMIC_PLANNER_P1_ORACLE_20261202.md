@@ -261,15 +261,48 @@ These files are test / workflow artifacts only. No production source file has be
 
 ## 10. C++ Host Oracle CI status
 
-The first PR-triggered Host Oracle workflow reached the C++ compile stage:
+The first PR-triggered compile reached g++ and found one test-harness signedness warning under -Werror: uint32_t MtpPacked.label was compared directly with int Choice.label. This was fixed with an explicit uint32_t cast in commit b308d12fd0aa63cb95eab159eb0fa46ab9725c4c.
 
-- Workflow run: 46828545167
-- Shell syntax validation: PASS
-- Diff whitespace validation: PASS
-- C++ compile: FAIL under -Werror because uint32_t MtpPacked.label was compared directly with the int Choice.label.
-- Fix: explicit uint32_t cast committed as b308d12fd0aa63cb95eab159eb0fa46ab9725c4c.
+The corrected source-coupled Host Oracle then passed:
 
-The failure was a test-harness signedness warning, not a production source error. The follow-up run for the corrected commit has not yet been observed. Therefore the source-coupled C++ Oracle, DevicePlan pack checks, streaming-band parity and Host timing are still NOT PASS.
+- Workflow run: 46828772002
+- PR: https://github.com/zxdgongjue-spec/KVIP/pull/2
+- CI commit: 3fa4dcca5723f7a74e65994c38163f394860c657
+- Compiler: GCC 13.3.0
+- OS: Ubuntu 24.04
+- Diff check: PASS
+- Shell syntax: PASS
+- C++17 build with -Wall -Wextra -Werror: PASS
+- V07–V10 baseline parity: PASS
+- Full Sweep / vector Reduced Band / streaming Reduced Band parity: PASS
+- MtpPacked / production PackDevicePlan validation: PASS
+- General candidate ranking counterexample: PASS
+- Host benchmark: PASS
+
+Important exact output from the run:
+
+- V07: label=2, tasks=44, model=341.351974
+- V08: label=3, tasks=46, model=239.018451
+- V09: label=4, tasks=48, model=667.948867
+- V10: label=2, tasks=44, model=341.158228
+- Target Sweep counterexample: lower=1935, upper=4095; coarse Target=1974; full/reduced Target=1952; 102 feasible Reduced Band candidates vs 2159 feasible Full Sweep candidates.
+- General ranking: 4 feasible candidates; current estimate-selected target=608/cap=8; MTP-cost best target=669/cap=2; model-cost gap=4.510996.
+
+### Host timing warning: Reduced Band is not production-ready
+
+The 100-sample Host benchmark on the generic Ubuntu CI runner reported:
+
+| Metric | Current mtp_plan | Test-only Reduced Band |
+|---|---:|---:|
+| P50 | 64.419 us | 337.465 us |
+| P95 | 73.044 us | 350.760 us |
+| P99 | 78.721 us | 355.136 us |
+
+Reduced Band is about 5.24x slower at P50 on this runner. The absolute numbers are not A5 Host measurements, but the result is sufficient to reject the current implementation as a production change.
+
+The current streaming implementation retains only lightweight summaries between candidates, but it still constructs a full Plan and runs mf() for every Target. The next optimization must avoid materializing a full Plan for every candidate. A feature-only Effective Capacity evaluator is the next P1 task.
+
+No production source has been changed. No A5 NPU testing has been performed.
 
 ## 11. Next steps
 
