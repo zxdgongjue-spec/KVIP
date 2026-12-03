@@ -292,3 +292,88 @@ Descriptor、Generation、State、Queue 或 Row 状态校验失败时：
 - B16 Graph Replay 连续多轮状态隔离验证。
 
 当前阶段状态：**C6B-2 静态验收 PASS，进入 C6B-3 构建与设备验证准备；尚未生产准入。**
+
+
+## 9. R10-C Host Bisheng 编译阻塞与修复（2026-12-03）
+
+### 9.1 新工作树验证结果
+
+用户在 C6B-2 新工作树执行 R10 验证：
+
+- Source worktree：`/tmp/KVIP-prefetch-c6b2-verify-20261203`
+- 原验证 Commit：`527c81700280ab1753e51a4334dfb7517d612a4c`
+- R10 build：`/tmp/nextgen-prefetch-c6b2-device-r10/build`
+
+结果：
+
+- Host Precompile：PASS
+- Device Preprocess：PASS
+- AIV Device Compile / Merge：PASS
+- AIC Device Compile / Merge：PASS
+- 完整 `nextgen_prefetch_service_kernel`：FAIL
+- 静态库未生成
+
+失败位于 `host_bisheng_obj` 编译 `op_kernel/nextgen_prefetch_service.cpp`：
+
+- `pipeline_types.h`：`KVIP_OUTPUT_WORKER` 未定义。
+- `rank_threshold.h`：`AscendC::MicroAPI` / `RegTensor` 类型解析失败。
+
+这不是 AIC/AIV 设备编译失败；两条设备编译和 Merge 路径已经通过。
+
+### 9.2 根因判断
+
+`nextgen_prefetch_service.cpp` 原先把以下设备侧头文件放在 `#if defined(__CCE_AICORE__)` 之前：
+
+- `pipeline_types.h`
+- `prefetch.h`
+- 以及 Context、KVAF、SIMT、Prefetch ABI 等设备实现依赖。
+
+因此 Host Bisheng 子构建也会解析设备侧头文件。其编译上下文没有设备编译所需的宏和 MicroAPI 类型，产生上述错误。
+
+此判断与失败头文件、缺失宏和类型错误吻合。修复采用编译边界隔离，而不是给 Host 编译强行补设备宏或伪造 MicroAPI 类型。
+
+### 9.3 修复提交
+
+修复分支：
+
+`experiment/nextgen-prefetch-c6b2-host-compile-guard`
+
+基线：
+
+`527c81700280ab1753e51a4334dfb7517d612a4c`
+
+提交：
+
+1. `1271edaeadc8cceeb81dbcf6638f297d6327dee1`
+   - `fix(prefetch): guard device-only service headers from host compile`
+2. `725f3ad5116ff6a51131e0ab12ae749ef8fb74fe`
+   - `test(prefetch): enforce host-safe service include boundary`
+
+代码修改：
+
+- 保留 `kernel_operator.h` 在 AICORE guard 外，使 Host Stub 仍能识别导出的 Kernel 入口声明。
+- 将 `context.h`、`pipeline_types.h`、Prefetch ABI、KVAF、SIMT 和 `prefetch.h` 等头文件移入 `#if defined(__CCE_AICORE__)`。
+- 设备编译仍在同一 Guard 内看到完整头文件和 Kernel 实现。
+- Host Bisheng 不再解析设备专属的 `pipeline_types.h` 和 MicroAPI Rank Threshold 实现。
+
+新增 Service 源码契约，检查：
+
+- `kernel_operator.h` 保持在 Guard 外。
+- 设备实现头文件全部位于 AICORE Guard 内。
+- 导出的 Kernel 入口声明仍位于设备实现 Guard 之后。
+
+### 9.4 尚未验证与下一步
+
+本修复目前已提交 GitHub，但尚未在 A5 上重新编译，不能标记为构建修复 PASS。
+
+下一步必须从修复分支创建全新工作树和全新构建目录，重新执行：
+
+1. Service / Completion 两个 Python 契约测试。
+2. Host Precompile。
+3. AIC/AIV Preprocess。
+4. 完整 `nextgen_prefetch_service_kernel` 构建。
+5. `v9_bridge` 构建及导出符号检查。
+
+不得复用旧 R10 构建目录：其 CMake 生成规则仍指向原工作树 `/tmp/KVIP-prefetch-c6b2-verify-20261203`，无法作为新修复工作树的独立构建证据。
+
+验收重点：Host Bisheng 编译不再出现 `KVIP_OUTPUT_WORKER`、`MicroAPI`、`RegTensor` 错误；AIC/AIV 原有编译及 Merge 路径继续通过。
