@@ -66,17 +66,10 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups):
     last_cq = max(q[5] for row in trace for q in row)
     last_commit = max(q[6] for row in trace for q in row)
     first_wqes = [q[13] for row in trace for q in row if q[13]]
-    jetty_stats = {}
-    for row, phases in zip(rows, trace):
-        for lane, q in enumerate(phases):
-            jetty_stats[4 * (row["service"] - 1) + lane] = q[14]
-    credit = dict(first_wqe_to_last_cq=last_cq - min(first_wqes) if first_wqes else 0,
-                  max_jetty_inflight=max((stat >> 32 for stat in jetty_stats.values()), default=0),
-                  inflight_upper_bound=sum(stat >> 32 for stat in jetty_stats.values()),
-                  early_cq_reclaims=sum(stat & 0xffffffff for stat in jetty_stats.values()))
     return dict(unit="ticks", rows=rows, rounds=rounds, last_post=last_post - origin,
                 cq_tail=last_cq - last_post, commit_tail=last_commit - last_cq,
-                last_commit=last_commit - origin, raw=trace, credit=credit)
+                last_commit=last_commit - origin, raw=trace,
+                first_wqe_to_last_cq=last_cq - min(first_wqes) if first_wqes else 0)
 
 
 def write_v2_core_timeline(path, detail):
@@ -151,8 +144,7 @@ def write_v2_core_timeline(path, detail):
         '<p>横轴为设备 ticks，编号为请求。每个 AIC 下两条线分别使用配套 AIV '
         '的实测分片开工和分数发布时间。悬停查看精确时间。</p>'
         '<p>Post 三段依次为 TopK + 写回、LIDU、校验 + WQE。'
-        'Post 使用四个 Q 的阶段汇总。各核在校验通过后提交映射，末尾单独标出 CQ 和状态收尾。'
-        f'中途 CQ 回收 {detail["credit"]["early_cq_reclaims"]} 次，发生在校验 + WQE 阶段。</p>'
+        'Post 使用四个 Q 的阶段汇总。各核在校验通过后提交映射，末尾单独标出 CQ 和状态收尾。</p>'
         '<section>' + "".join(chart) + '</section></html>', encoding="utf-8")
 
 
@@ -389,7 +381,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                          0,
                          post_state.data_ptr(), terminal_args.data_ptr(), templates.data_ptr(),
                          terminal_posts.data_ptr(), routes.data_ptr(),
-                         TOKEN_BYTES | (resident << 32), resident | (lru_count << 32), config.max_inflight_wqes])
+                         TOKEN_BYTES | (resident << 32), resident | (lru_count << 32)])
 
         def submit(on_stream):
             code = launch(on_stream.npu_stream, binding.data_ptr(),
@@ -520,6 +512,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             trace_counts = check_status("diagnostic replay")
             detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups)
             if config.level == 3:
+                # Only the leader posts WQEs. Save counters from this replay.
+                post_breakdown = post_state[:, 0, 4:6].cpu().tolist()
+                for row, (load, submit_ticks) in zip(detail["rows"], post_breakdown):
+                    row.update(descriptor_load_ticks=load, wqe_submit_ticks=submit_ticks)
                 # Read the same replay as the post timeline, before reset replaces the flags.
                 origin = min(q[7] for row in detail["raw"] for q in row)
                 flags = ready[:, :, :3].cpu().tolist()
@@ -728,7 +724,6 @@ def run_v2_bench(config, directory):
         case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library})
         report = dict(batch=case.batch, miss_percent=case.miss_percent, operator="lifetchv2", input=case.input,
                       history=case.history, resident=case.resident, post_aiv_count=case.post_aiv_count,
-                      max_inflight_wqes=case.max_inflight_wqes,
                       batch_per_round=case.batch_per_round, execution="INCOMPLETE", correctness="NOT_RUN", timing={})
         if replay is not None:
             report.update(source_round=replay.source_round, source_paths=list(replay.source_paths),

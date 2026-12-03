@@ -147,18 +147,33 @@ __aicore__ inline void CopyPostBank(GlobalTensor<uint32_t> sq, LocalTensor<uint3
     if (reuse) set_flag(PIPE_MTE3, PIPE_V, event);
 }
 
-__aicore__ inline void RingPostBank(__gm__ UrmaQueueState* queue, __gm__ uint32_t* doorbell,
-    uint64_t nextHead, event_t event, uint64_t* firstWqe) {
-    wait_flag(PIPE_MTE3, PIPE_S, event);
+__aicore__ inline void RingPost(__gm__ UrmaQueueState* queue, __gm__ uint32_t* doorbell,
+    uint64_t nextHead, uint64_t* firstWqe) {
     queue->sq_producer_index = nextHead;
     st_dev(uint32_t(nextHead), doorbell, 0);
     if (firstWqe && !*firstWqe) *firstWqe = GetSystemCycle();
 }
 
+__aicore__ inline void FinishPostBank(__gm__ UrmaQueueState* queue, __gm__ uint32_t* doorbell,
+    uint64_t nextHead, event_t event, bool publish, uint64_t* firstWqe) {
+    wait_flag(PIPE_MTE3, PIPE_S, event);
+    if (publish) RingPost(queue, doorbell, nextHead, firstWqe);
+}
+
+__aicore__ inline void PublishStagedWqes(__gm__ const UrmaEntity* entity,
+    __gm__ UrmaQueueState* queue, uint64_t head, uint32_t count, uint64_t* firstWqe) {
+    auto doorbell = reinterpret_cast<__gm__ uint32_t*>(entity->sq_db_va);
+    for (uint32_t sent = 0; sent < count;) {
+        const uint32_t remaining = count - sent;
+        sent += remaining < kWqesPerDoorbell ? remaining : kWqesPerDoorbell;
+        RingPost(queue, doorbell, head + sent, firstWqe);
+    }
+}
+
 __aicore__ inline void SubmitTerminalWqes(const __gm__ KvafExecuteBatchGetKernelArgs* args,
     uint32_t tokenBytes, LocalTensor<uint32_t> slots, LocalTensor<uint32_t> words,
     LocalTensor<uint32_t> remoteLow, LocalTensor<uint32_t> remoteHigh, LocalTensor<uint32_t> cfg,
-    uint64_t head, uint32_t count, __gm__ FinalPost* post, uint64_t* firstWqe) {
+    uint64_t head, uint32_t count, bool complete, bool publish, uint64_t* firstWqe) {
     const auto entity = reinterpret_cast<__gm__ const UrmaEntity*>(args->channel_entity);
     auto queue = reinterpret_cast<__gm__ UrmaQueueState*>(args->queue_state);
     auto doorbell = reinterpret_cast<__gm__ uint32_t*>(entity->sq_db_va);
@@ -189,25 +204,22 @@ __aicore__ inline void SubmitTerminalWqes(const __gm__ KvafExecuteBatchGetKernel
                    reinterpret_cast<__ubuf__ uint32_t*>(remoteHigh.GetPhyAddr()),
                    reinterpret_cast<__ubuf__ uint32_t*>(slots.GetPhyAddr()),
                    reinterpret_cast<__ubuf__ uint32_t*>(words[bank * bankWords].GetPhyAddr()),
-                   reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()), offset, size, count);
+                   reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()), offset, size, complete ? count : UINT32_MAX);
         set_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(bank));
         if (i >= 2) {
-            RingPostBank(queue, doorbell, head + offset - kWqesPerDoorbell,
-                         static_cast<event_t>(bank), firstWqe);
+            FinishPostBank(queue, doorbell, head + offset - kWqesPerDoorbell,
+                         static_cast<event_t>(bank), publish, firstWqe);
         }
     }
     const uint32_t finalBank = (posts - 1) % 2;
     CopyPostBank(sq, words[finalBank * bankWords], head + count - finalCount, depth,
                  finalCount, static_cast<event_t>(finalBank), false);
     if (posts > 1) {
-        RingPostBank(queue, doorbell, head + count - finalCount,
-                     static_cast<event_t>(1 - finalBank), firstWqe);
+        FinishPostBank(queue, doorbell, head + count - finalCount,
+                     static_cast<event_t>(1 - finalBank), publish, firstWqe);
     }
-    RingPostBank(queue, doorbell, head + count, static_cast<event_t>(finalBank), firstWqe);
-    post->head = head;
-    post->count = count;
-    post->error = 0;
-    post->pending = 1;
+    FinishPostBank(queue, doorbell, head + count, static_cast<event_t>(finalBank), publish, firstWqe);
+
 }
 
 // Check the entire row before modifying SQ state, so a bad table entry

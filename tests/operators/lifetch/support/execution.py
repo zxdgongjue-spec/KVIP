@@ -358,13 +358,11 @@ def dispatch(config):
         from v2_bench import v2_check_jobs
         checks = configuration(['check', '--operator', 'lifetchv2']) if config.mode == 'all' else config
         if config.mode == 'all':
-            vars(checks).update(common, post_aiv_count=config.post_aiv_count, batch_per_round=config.batch_per_round,
-                                max_inflight_wqes=config.max_inflight_wqes)
+            vars(checks).update(common, post_aiv_count=config.post_aiv_count, batch_per_round=config.batch_per_round)
         jobs = list(v2_check_jobs(checks))
         if config.mode == 'all':
             diagnose = configuration(['diagnose', '--operator', 'lifetchv2'])
-            vars(diagnose).update(common, post_aiv_count=config.post_aiv_count, batch_per_round=config.batch_per_round,
-                                max_inflight_wqes=config.max_inflight_wqes)
+            vars(diagnose).update(common, post_aiv_count=config.post_aiv_count, batch_per_round=config.batch_per_round)
             jobs.append(('bench_diagnose', diagnose))
     elif config.mode == 'all':
         check = configuration(['check'])

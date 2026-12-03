@@ -111,7 +111,6 @@ def configuration(argv=None):
         command.add_argument('--operator', choices=('lifetch', 'lifetchv2'), default='lifetch')
         command.add_argument('--batch-per-round', type=int)
         command.add_argument('--post-aiv-count', type=int)
-        command.add_argument('--max-inflight-wqes', type=int, help='V2 total READ credits, 0 disables the cap')
         command.add_argument('--transport', choices=('urma', 'ubmem'), default='urma')
         command.add_argument('--device', type=int, default=0)
         command.add_argument('--kvaf-root', type=Path, default=ROOT / 'third_party/KVAF')
@@ -159,11 +158,8 @@ def configuration(argv=None):
         args.post_aiv_count = 8 if args.post_aiv_count is None else args.post_aiv_count
         if not 1 <= args.batch_per_round <= 32 or not 4 <= args.post_aiv_count <= 60 or args.post_aiv_count % 4:
             parser.error('lifetchv2 requires batch-per-round in 1..32 and post-aiv-count in groups of four (4..60)')
-        args.max_inflight_wqes = args.max_inflight_wqes or 0
-        if args.max_inflight_wqes and not args.post_aiv_count // 4 <= args.max_inflight_wqes <= 65536:
-            parser.error('max-inflight-wqes must be 0 or between the number of post groups and 65536')
-    elif any(value is not None for value in (args.batch_per_round, args.post_aiv_count, args.max_inflight_wqes)):
-        parser.error('batch-per-round, post-aiv-count and max-inflight-wqes apply only to lifetchv2')
+    elif args.batch_per_round is not None or args.post_aiv_count is not None:
+        parser.error('batch-per-round and post-aiv-count apply only to lifetchv2')
     if args.mode == 'check':
         if 'all' in args.suite and len(args.suite) != 1:
             parser.error('suite all cannot be combined with individual suites')

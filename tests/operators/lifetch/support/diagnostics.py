@@ -108,11 +108,15 @@ def summarize_v2(directory, config):
             f"{row['start_at']}→{row['ready_at']}" for row in trace['rounds']))
         lines.append(f"Last WQE at {trace['last_post']} | WQE→last CQ {trace['cq_tail']} | "
                      f"CQ→last status {trace['commit_tail']} | Last status at {trace['last_commit']}")
-        if credit := trace.get("credit"):
-            lines.append(f"URMA credits | first WQE→last CQ {credit['first_wqe_to_last_cq']} ticks | "
-                         f"max Jetty inflight {credit['max_jetty_inflight']} | "
-                         f"sum of Jetty peaks {credit['inflight_upper_bound']} | "
-                         f"early CQ reclaims {credit['early_cq_reclaims']}")
+        if "first_wqe_to_last_cq" in trace:
+            lines.append(f"URMA | first WQE→last CQ {trace['first_wqe_to_last_cq']} ticks")
+        phases = ("descriptor_load_ticks", "wqe_submit_ticks")
+        if trace["rows"] and all(key in trace["rows"][0] for key in phases):
+            lines.append("Leader post phase p50/max (ticks) | " + " | ".join(
+                f"{label} {np.median(values):.0f}/{max(values)}"
+                for label, values in (
+                    (label, [row[key] for row in trace["rows"]])
+                    for label, key in zip(("descriptor load", "WQE submit"), phases))))
         if 'topk_detail_ticks' in trace:
             stamp = [q for row in trace['topk_detail_ticks'] for q in row]
             lines.append('TopK separate diagnostic replay, per-Q medians (ticks): ' + ', '.join(

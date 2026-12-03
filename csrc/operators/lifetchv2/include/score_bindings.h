@@ -17,13 +17,13 @@ struct alignas(128) PostTrace {
     uint64_t ready, start, topkDone, liduDone, postDone, cqDone, commitDone;
     uint64_t scoreBegin, scoreEnd;
     uint64_t topkLoad, topkSelect, topkMerge, topkWrite;
-    uint64_t firstWqe, creditStats, topkDetail;
+    uint64_t firstWqe, reserved, topkDetail;
 };
 static_assert(sizeof(PostTrace) == 128);
 
 constexpr uint32_t kPostQueries = 4;
 constexpr uint32_t kPostLineWords = 32;
-enum PostWord : uint32_t { Stage, Error, MissCount, CqError };
+enum PostWord : uint32_t { Stage, Error, MissCount, CqError, TraceLoadTicks, TraceSubmitTicks };
 enum PostStage : uint32_t { Classified = 1, Compacted, Validated, Posted, Completed };
 
 struct ScoreBindings {
@@ -60,9 +60,8 @@ struct ScoreBindings {
     uint32_t outputStride;
     uint32_t resident;    // At most 65,536 slots per request.
     uint32_t lruCount;
-    uint64_t maxInflightWqes; // Total READ credits across the post AIVs. Zero disables the cap.
 };
 
-static_assert(sizeof(ScoreBindings) == 32 * sizeof(uint64_t));
+static_assert(sizeof(ScoreBindings) == 31 * sizeof(uint64_t));
 
 }  // namespace lifetchv2

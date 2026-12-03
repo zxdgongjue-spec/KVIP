@@ -173,14 +173,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     // requests. Keep its authoritative head on the submitting AIV; the
     // packer's SIMT GM load is not ordered with scalar queue-head stores.
     uint64_t nextHead = initialHead;
-    uint32_t pendingCompletions = 0;
-    const uint32_t budget = args->maxInflightWqes
-        ? uint32_t(args->maxInflightWqes / groups +
-                   (group < args->maxInflightWqes % groups)) : 0;
-    constexpr uint32_t creditSlots = kMaxBatch;
-    uint16_t credits[creditSlots];
-    uint32_t oldestCredit = 0, outstanding = 0, peak = 0, reclaimed = 0;
-    uint64_t creditError = 0;
+    constexpr uint32_t requestWindow = 2;
+    uint64_t completionHeads[requestWindow]{};
+    uint64_t retiredHead = initialHead, windowError = 0;
+    uint32_t pendingCompletions = 0, oldestRequest = 0;
     uint32_t rowErrors[kMaxBatch]{}, rowMisses[kMaxBatch]{};
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
@@ -314,12 +310,11 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             if (!status && !q && unique) {
                 const uint32_t depth = entity->sq_depth;
-                const uint64_t used = nextHead - initialHead;
+                const uint64_t used = nextHead - retiredHead;
                 const uint64_t outputEnd = outputBase + args->resident;
                 const auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
-                if (depth < 2 || (depth & (depth - 1)) || entity->cq_depth < 2 ||
-                    (!budget && (used >= depth || unique >= depth - used ||
-                       pendingCompletions + (unique + kTopK - 1) / kTopK >= entity->cq_depth))) {
+                if (depth < 2 || (depth & (depth - 1)) || entity->cq_depth <= requestWindow ||
+                    used >= depth || unique >= depth - used) {
                     status = static_cast<uint32_t>(lifetchv2::LiduStatus::QueueCapacity);
                 } else if (!tokenBytes || args->resident > args->outputStride ||
                            outputEnd > entity->local_hbm_size / tokenBytes ||
@@ -353,7 +348,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             // The leader sends the dense list. Each lane installs its own
             // slice after validation; final status is gated on leader CQ.
             auto inverse = reinterpret_cast<__gm__ uint32_t*>(args->slotToToken) + uint64_t(row) * args->resident;
-            uint64_t firstWqe = 0;
+            uint64_t firstWqe = 0, loadTicks = 0, submitTicks = 0;
             if (!status && q && count) {
                 const auto threads = Simt::Dim3{kLiduThreads,1,1};
                 Simt::VF_CALL<ClearLiduVictims>(threads, map, inverse, destinations + begin, count, history);
@@ -362,53 +357,58 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 PipeBarrier<PIPE_ALL>();
             }
             if (!status && !q && unique) {
-                const uint32_t limit = budget ? Shorter(budget, entity->sq_depth - 1) : unique;
-                // Leave room for a second batch when this request needs to
-                // reclaim credits. A request that fits still posts together.
-                const bool needsWindow = budget && unique > limit - outstanding;
-                const uint32_t window = needsWindow && limit > 1 ? limit / 2 : limit;
-                const uint32_t batchLimit = Shorter(window, kTopK);
+                const bool stageOnly = pendingCompletions == requestWindow;
+                const uint64_t requestHead = nextHead;
                 uint32_t sent = 0;
                 while (sent < unique) {
-                    const uint32_t chunk = Shorter(unique - sent, batchLimit);
-                    if (budget) {
-                        while (outstanding + chunk > limit || pendingCompletions == creditSlots ||
-                               pendingCompletions + 1 >= entity->cq_depth) {
-                            const auto result = DrainQueue(entity, queue, 1);
-                            if (result.error) {
-                                creditError = result.error;
-                                queue->poisoned = 1;
-                                queue->last_error = creditError;
-                                status = static_cast<uint32_t>(LiduStatus::TransportFailure);
-                                break;
-                            }
-                            outstanding -= credits[oldestCredit];
-                            oldestCredit = (oldestCredit + 1) % creditSlots;
-                            --pendingCompletions;
-                            ++reclaimed;
-                        }
-                        if (creditError) break;
-                    }
+                    const uint32_t chunk = Shorter(unique - sent, kTopK);
+                    const uint64_t loadBegin = timings ? GetSystemCycle() : 0;
                     Simt::VF_CALL<LoadPostChunk>(Simt::Dim3{256,1,1}, tokens + sent, destinations + sent,
                         addresses, chunk, uint32_t(outputBase),
                         reinterpret_cast<__ubuf__ uint32_t*>(dest.GetPhyAddr()),
                         reinterpret_cast<__ubuf__ uint32_t*>(lo.GetPhyAddr()),
                         reinterpret_cast<__ubuf__ uint32_t*>(hi.GetPhyAddr()));
                     PipeBarrier<PIPE_ALL>();
+                    const uint64_t submitBegin = timings ? GetSystemCycle() : 0;
+                    if (timings) loadTicks += submitBegin - loadBegin;
                     SubmitTerminalWqes(terminalArgs, tokenBytes, dest, workspace, lo, hi,
-                        cfg, nextHead, chunk, terminalPosts + index, timings ? &firstWqe : nullptr);
-                    if (budget) credits[(oldestCredit + pendingCompletions) % creditSlots] = chunk;
-                    nextHead += chunk;
-                    ++pendingCompletions;
-                    outstanding += chunk;
-                    if (outstanding > peak) peak = outstanding;
+                        cfg, requestHead + sent, chunk, sent + chunk == unique,
+                        !stageOnly, timings ? &firstWqe : nullptr);
+                    if (timings) submitTicks += GetSystemCycle() - submitBegin;
                     sent += chunk;
+                }
+                if (stageOnly) {
+                    const auto completion = DrainQueue(entity, queue, 1);
+                    if (completion.error) {
+                        windowError = completion.error;
+                        queue->poisoned = 1;
+                        queue->last_error = windowError;
+                        status = static_cast<uint32_t>(LiduStatus::TransportFailure);
+                    } else {
+                        retiredHead = completionHeads[oldestRequest];
+                        oldestRequest = (oldestRequest + 1) % requestWindow;
+                        --pendingCompletions;
+                        PublishStagedWqes(entity, queue, requestHead, unique, timings ? &firstWqe : nullptr);
+                    }
+                }
+                if (!status) {
+                    nextHead = requestHead + unique;
+                    completionHeads[(oldestRequest + pendingCompletions) % requestWindow] = nextHead;
+                    ++pendingCompletions;
+                    auto record = terminalPosts + index;
+                    record->head = requestHead;
+                    record->count = unique;
+                    record->error = 0;
+                    record->pending = 1;
                 }
             }
             if (timings) {
                 timings->postDone = GetSystemCycle();
                 timings->firstWqe = firstWqe;
-                timings->creditStats = (uint64_t(peak) << 32) | reclaimed;
+                GlobalTensor<uint32_t> line;
+                line.SetGlobalBuffer(own);
+                line.SetValue(TraceLoadTicks, uint32_t(loadTicks));
+                line.SetValue(TraceSubmitTicks, uint32_t(submitTicks));
             }
             if (!status && !q && count) {
                 const auto threads = Simt::Dim3{kLiduThreads,1,1};
@@ -432,7 +432,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         const uint32_t row = schedule.FirstRow(round) + last;
         WaitPost(allState + row * kStateWords, Posted, kQueries, control);
     }
-    const auto completion = creditError ? CqDrainResult{creditError, 0, 0} :
+    const auto completion = windowError ? CqDrainResult{windowError, 0, 0} :
         DrainQueue(entity, queue, pendingCompletions);
     const uint64_t cqDone = trace ? GetSystemCycle() : 0;
     if (completion.error) {
