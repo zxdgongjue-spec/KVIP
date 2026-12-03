@@ -5,15 +5,16 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: run_bs32_qk_pipeline_host.sh [--sync-only | --skip-sync] [--short] [--trace] [--dry-run]
+Usage: run_bs32_qk_pipeline_host.sh [--sync-only | --skip-sync] [--short] [--trace] [--serial-compare] [--dry-run]
   --sync-only  Update the shared checkout on the host.
   --skip-sync  Run the existing shared checkout without Git network access.
   --short      Pass the short A5 fixture option to the container runner.
   --trace      Collect business traces instead of the default timing comparison.
+  --serial-compare  Compare serial, native fused and Q+K2 fused.
   --dry-run    Print the host plan without contacting Git, Docker, or the NPU.
 Environment: KVIP_A5_ROOT, KVIP_A5_REPO, KVIP_A5_REVISION, KVIP_A5_CONTAINER,
              KVIP_A5_DEVICE (container-visible ordinal), KVIP_A5_RESULTS,
-             KVIP_KVAF_ROOT, KVIP_PYTHON, KVAF_SERVER.
+             KVIP_KVAF_ROOT, KVIP_LIDU_ROOT, KVIP_PYTHON, KVAF_SERVER.
 USAGE
 }
 
@@ -21,6 +22,7 @@ mode=sync-and-run
 dry=false
 short=false
 trace=false
+serial_compare=false
 for flag in "$@"; do
   case "$flag" in
     --sync-only|--skip-sync)
@@ -29,20 +31,21 @@ for flag in "$@"; do
       ;;
     --short) short=true ;;
     --trace) trace=true ;;
+    --serial-compare) serial_compare=true ;;
     --dry-run) dry=true ;;
     --help|-h) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
 done
-if [[ "$mode" == sync-only ]] && { "$short" || "$trace"; }; then
-  printf '%s\n' 'Use --short and --trace with an execution mode.' >&2
+if [[ "$mode" == sync-only ]] && { "$short" || "$trace" || "$serial_compare"; }; then
+  printf '%s\n' 'Use --short, --trace and --serial-compare with an execution mode.' >&2
   exit 2
 fi
 
 origin=https://gitcode.com/CacheOS/KVIP.git
-branch=codex/lifetch-bs32-async-k2-a5
+branch=codex/lifetch-bs32-serial-fused-ab
 root=${KVIP_A5_ROOT:-/home/w00568585/li-aligned-a5}
-repo=${KVIP_A5_REPO:-$root/KVIP-bs32-async-k2}
+repo=${KVIP_A5_REPO:-$root/KVIP-bs32-serial-fused-ab}
 container=${KVIP_A5_CONTAINER:-lifetch-aligned-a5}
 device=${KVIP_A5_DEVICE:-0}
 kvaf=${KVIP_KVAF_ROOT:-$root/KVAF-unified-813f1750}
@@ -59,7 +62,8 @@ done
 
 printf 'MODE=%s\nORIGIN=%s\nBRANCH=%s\nREPO=%s\n' "$mode" "$origin" "$branch" "$repo"
 printf 'CONTAINER=%s\nLOGICAL_NPU=%s\nRESULTS=%s\n' "$container" "$device" "$results"
-printf 'REQUESTED_REVISION=%s\nSHORT=%s\nTRACE=%s\n' "${revision:-branch tip for sync}" "$short" "$trace"
+printf 'REQUESTED_REVISION=%s\nSHORT=%s\nTRACE=%s\nSERIAL_COMPARE=%s\n' \
+  "${revision:-branch tip for sync}" "$short" "$trace" "$serial_compare"
 if "$dry"; then
   printf 'CONTAINER_RUNNER=%s/%s\n' "$repo" "$runner"
   exit 0
@@ -121,7 +125,7 @@ mkdir -p "$results"
 log=$(mktemp "$results/bs32-qk-host-device$device.XXXXXX")
 printf 'HOST_LOG=%s\n' "$log"
 docker exec -i "$container" bash -s -- "$repo" "$head" "$kvaf" "$results" "$device" "$python" \
-  "${KVAF_SERVER:-}" "$short" "$trace" "$runner" <<'CONTAINER' 2>&1 | tee "$log"
+  "${KVAF_SERVER:-}" "$short" "$trace" "$runner" "$serial_compare" "${KVIP_LIDU_ROOT:-}" <<'CONTAINER' 2>&1 | tee "$log"
 set -eo pipefail
 repo=$1
 head=$2
@@ -131,6 +135,8 @@ server=$7
 short=$8
 trace=$9
 runner=${10}
+serial_compare=${11}
+if [[ -n ${12} ]]; then export KVIP_LIDU_ROOT=${12}; fi
 
 if [[ ! -r "$repo/$runner" || $(git -C "$repo" rev-parse --verify HEAD) != "$head" ]]; then
   printf 'Container checkout at %s does not match host HEAD %s. Check the shared mount.\n' "$repo" "$head" >&2
@@ -190,5 +196,6 @@ fi
 options=()
 if "$short"; then options+=(--short); fi
 if "$trace"; then options+=(--trace); fi
+if "$serial_compare"; then options+=(--serial-compare); fi
 exec bash "$runner" "${options[@]}"
 CONTAINER

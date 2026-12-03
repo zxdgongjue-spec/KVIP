@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Validate the BS32 QK pipeline comparison and report like-for-like timings."""
+from collections import defaultdict
 import csv
 from decimal import Decimal
 import json
@@ -9,12 +10,17 @@ import re
 from statistics import mean, median
 import sys
 
+from credit_pmu import read_graph_pmu
+
 
 ARMS = {
     'native': ('0', '0'),
     'q-resident': ('1', '0'),
     'q-k2': ('1', '1'),
 }
+SERIAL_ARM = 'serial'
+SERIAL_SWITCHES = ('0', '0')
+SERIAL_STAGES = {'serial_li_us': 'li', 'serial_lidu_us': 'lidu_prepare', 'serial_get_us': 'fetch'}
 SWITCHES = ('KVIP_WIDE_Q_RESIDENT', 'KVIP_WIDE_ASYNC_K2')
 KERNELS = {
     'hot_us': 'v9_li_large_hot',
@@ -31,7 +37,8 @@ FIXTURE = {
 
 def check_config(config):
     arm = config.qk_pipeline_arm
-    if arm not in ARMS or tuple(os.environ.get(key) for key in SWITCHES) != ARMS[arm]:
+    expected = SERIAL_SWITCHES if arm == SERIAL_ARM else ARMS.get(arm)
+    if tuple(os.environ.get(key) for key in SWITCHES) != expected:
         raise ValueError('QK pipeline arm differs from its build switches')
     values = vars(config) | {'batches': list(config.batches)}
     if any(values[key] != value for key, value in FIXTURE.items()):
@@ -60,6 +67,17 @@ def replay_traffic(rotating):
             raise ValueError('Inconsistent prefetch WQE or final Get counters')
         entries.append(dict(windows=windows, prefetch=prefetch, final=final))
     return entries
+
+
+def serial_traffic(counts):
+    if len(counts) != 33 or min(counts) < 0 or sum(counts[:-1]) != counts[-1]:
+        raise ValueError('Inconsistent BS32 LIDU Get counts')
+    return [dict(windows=[0] * 4, prefetch=0, final=int(count)) for count in counts[:-1]]
+
+
+def serial_stage_breakdown(samples):
+    return {name: mean(sample['stages_us'][stage] for sample in samples)
+            for name, stage in SERIAL_STAGES.items()}
 
 
 def read_events(path):
@@ -93,6 +111,57 @@ def stage_breakdown(path, calls):
     return {key: mean(float(length) for _, length in values) for key, values in stages.items()}
 
 
+def summarize_source_trace(events, origin):
+    cold = defaultdict(list)
+    terminal = defaultdict(list)
+    for event in events:
+        args = event.get('args', {})
+        if event.get('ph') != 'X' or 'phase_id' not in args:
+            continue
+        phase = args['phase_id']
+        begin = event['ts'] - origin
+        span = (begin, begin + event['dur'])
+        if args['stage'] == 'Cold Score + Service':
+            if (phase == 180 and event['pid'] == 1) or phase == 223:
+                request = args['detail'] >> 24
+            elif phase in (150, 151, 25):
+                request = args['detail']
+            elif phase in (21, 22):
+                request = args['request']
+            else:
+                continue
+            if 0 <= request < 32:
+                cold[request, args['window'], phase].append(span)
+        elif args['stage'] == 'Parallel Terminal' and phase in (160, 165, 166, 167, 168, 169):
+            terminal[args['request'], args['query'], phase].append(span)
+
+    def interval(spans):
+        if not spans:
+            return None
+        return dict(first_us=min(start for start, _ in spans),
+                    last_us=max(end for _, end in spans), count=len(spans),
+                    max_span_us=max(end - start for start, end in spans))
+
+    windows = []
+    queries = []
+    for request in range(32):
+        for window in range(4):
+            values = {key: interval(cold[request, window, phase]) for key, phase in (
+                ('aic_score_job', 21), ('aiv_score_job', 22),
+                ('sampled_credit_wait', 180), ('service', 150), ('predecessor_wait', 151),
+                ('topk_publication', 25), ('prefetch_doorbell', 223))}
+            windows.append(dict(request=request, window=window, **values))
+        for query in range(1, 5):
+            values = {key: interval(terminal[request, query, phase]) for key, phase in (
+                ('topk', 160), ('final_doorbell', 165), ('index_update', 166),
+                ('final_cq_wait', 167), ('prefetch_cq_join', 168), ('finish', 169))}
+            doorbell, cq = values['final_doorbell'], values['final_cq_wait']
+            queries.append(dict(request=request, query=query, **values,
+                                final_doorbell_to_last_cq_us=(cq['last_us'] - doorbell['first_us']
+                                                             if doorbell and cq else None)))
+    return dict(windows=windows, terminal_queries=queries)
+
+
 def trace_breakdown(path):
     events = read_events(path)
     stages = {e['name']: (e['ts'], e['ts'] + e['dur']) for e in events if e.get('pid') == 0 and e.get('ph') == 'X'}
@@ -106,7 +175,8 @@ def trace_breakdown(path):
                 li23_us=max(threshold[1], score[1]) - min(threshold[0], score[0]),
                 terminal_us=terminal[1] - terminal[0],
                 source_graph_envelope_us=terminal[1] - hot[0],
-                first_prefetch_doorbell_us=first_wqe)
+                first_prefetch_doorbell_us=first_wqe,
+                diagnostics=summarize_source_trace(events, hot[0]))
 
 
 def checked(case):
@@ -115,9 +185,10 @@ def checked(case):
     config = json.loads((case / 'config.json').read_text())
     if receipt['exit_code'] != 0 or report['correctness'] != 'PASS' or report['execution'] != 'COMPLETED':
         raise ValueError(f'BS32 KV/Index or completion validation failed in {case}')
-    timing = report['timing']['prototype_with_update']
     arm = config['qk_pipeline_arm']
-    if timing['qk_pipeline_arm'] != arm or arm not in ARMS:
+    serial = arm == SERIAL_ARM
+    timing = report['timing']['native_chain' if serial else 'prototype_with_update']
+    if timing['qk_pipeline_arm'] != arm or (not serial and arm not in ARMS):
         raise ValueError(f'QK pipeline replay arm mismatch in {case}')
     traffic = timing['traffic']
     external = timing['timing_protocol'] == 'external_msprof'
@@ -131,7 +202,9 @@ def checked(case):
         if len(sampled) != timing['graph_calls'] or any(len(rows) != 32 for rows in sampled):
             raise ValueError(f'Incomplete stage-profile Get counters in {case}')
         traffic = [*traffic, *sampled]
-    stages = trace_breakdown(case / 'lifetch_business_trace.json') if external else timing['stages']
+    business_trace = case / 'lifetch_business_trace.json' if external and not serial else None
+    stages = trace_breakdown(business_trace) if business_trace else ({} if external else timing['stages'])
+    pmu = read_graph_pmu(case) if business_trace else None
     fixture = {key: config[key] for key in (*FIXTURE, 'device', 'history', 'resident')}
     if any(fixture[key] != value for key, value in FIXTURE.items()):
         raise ValueError(f'Unexpected QK pipeline fixture in {case}')
@@ -143,40 +216,61 @@ def checked(case):
                 prefetch_per_window=[sum(row['windows'][w] for row in requests) for w in range(4)],
                 final_get=sum(row['final'] for row in requests),
                 traffic_stable=all(call == requests for call in traffic),
-                trace=str(case / 'lifetch_business_trace.json') if external else timing['stage_trace'])
+                trace=str(business_trace) if business_trace else timing.get('stage_trace'),
+                timelines=(case / 'timelines.txt').read_text().splitlines() if external else [],
+                pmu_csv=sorted(str(path) for path in (case / 'msprof').rglob('op_summary_*.csv')),
+                pmu=pmu)
 
 
 def compare(output, cases):
     legs = [checked(case) for case in cases]
-    order = list(ARMS)
+    serial_compare = legs[0]['arm'] == SERIAL_ARM
+    order = [SERIAL_ARM, 'native', 'q-k2'] if serial_compare else list(ARMS)
     expected = order if len(legs) == 3 else [*order, *reversed(order)]
     if [leg['arm'] for leg in legs] != expected:
         raise ValueError('Unexpected three-arm benchmark order')
     first = legs[0]
     if any(any(leg[key] != first[key] for key in ('fixture', 'protocol', 'revision')) for leg in legs):
         raise ValueError('Fixture, revision or timing protocol differs between legs')
-    equality = all(leg['traffic_stable'] and leg['per_request'] == first['per_request'] for leg in legs)
-    fields = ('hot_us', 'li23_us', 'terminal_us')
+    fused = [leg for leg in legs if leg['arm'] != SERIAL_ARM]
+    equality = all(leg['traffic_stable'] and leg['per_request'] == fused[0]['per_request'] for leg in fused)
+    serial_stable = all(leg['traffic_stable'] and leg['per_request'] == first['per_request']
+                        for leg in legs if leg['arm'] == SERIAL_ARM)
+    fields = ('hot_us', 'li23_us', 'terminal_us', *SERIAL_STAGES) if serial_compare else (
+        'hot_us', 'li23_us', 'terminal_us')
     arms = []
     for arm in order:
         group = [leg for leg in legs if leg['arm'] == arm]
         prefetch = sum(group[0]['prefetch_per_window'])
         final_get = group[0]['final_get']
         row = dict(arm=arm, prefetch=prefetch, final_get=final_get, total_get=prefetch + final_get,
-                   **{f'prefetch_w{window}': count for window, count in enumerate(group[0]['prefetch_per_window'])},
-                   **{stage: median(leg['stages'][stage] for leg in group) for stage in fields})
+                   **{f'prefetch_w{window}': count for window, count in enumerate(group[0]['prefetch_per_window'])})
+        for stage in fields:
+            values = [leg['stages'][stage] for leg in group if stage in leg['stages']]
+            row[stage] = median(values) if values else None
         row['kv_ready_p50_us'] = (None if first['protocol'] == 'external_msprof'
                                   else median(value for leg in group for value in leg['kv_ready_samples_us']))
         if first['protocol'] == 'external_msprof':
-            row['first_prefetch_doorbell_us'] = group[0]['stages']['first_prefetch_doorbell_us']
-            row['source_graph_envelope_us'] = group[0]['stages']['source_graph_envelope_us']
+            row['first_prefetch_doorbell_us'] = group[0]['stages'].get('first_prefetch_doorbell_us')
+            row['source_graph_envelope_us'] = group[0]['stages'].get('source_graph_envelope_us')
+            pmu = group[0]['pmu'] or {}
+            row['pmu_status'] = pmu.get('status')
+            counters = pmu.get('kernels', {}).get('li23', {})
+            for key in ('aic_total_cycles', 'aic_mac_time_us', 'aic_mac_ratio',
+                        'aic_mte2_ratio', 'aic_fixpipe_ratio'):
+                row[f'li23_{key}'] = counters.get(key)
         arms.append(row)
-    if equality and first['protocol'] == 'event_only':
+    if equality and serial_stable and first['protocol'] == 'event_only':
+        baseline = arms[order.index('native')]
         for row in arms:
             for field in ('kv_ready_p50_us', 'li23_us'):
-                row[f'{field}_over_native'] = row[field] / arms[0][field]
-                row[f'{field}_over_q_resident'] = row[field] / arms[1][field]
-    summary = dict(traffic_match=equality, revision=first['revision'], fixture=first['fixture'],
+                row[f'{field}_over_native'] = row[field] / baseline[field] if row[field] is not None else None
+                if serial_compare and field == 'kv_ready_p50_us':
+                    row[f'{field}_over_serial'] = row[field] / arms[0][field]
+                if not serial_compare:
+                    row[f'{field}_over_q_resident'] = row[field] / arms[1][field]
+    summary = dict(traffic_match=equality, serial_traffic_stable=serial_stable,
+                   revision=first['revision'], fixture=first['fixture'],
                    protocol=first['protocol'], arms=arms, legs=legs)
     output.write_text(json.dumps(summary, indent=2, allow_nan=False) + '\n')
     with output.with_suffix('.csv').open('w', newline='') as stream:
@@ -186,8 +280,8 @@ def compare(output, cases):
     print(f'SUMMARY={output} traffic_match={equality}')
     for row in arms:
         print(json.dumps(row))
-    if not equality:
-        raise ValueError('Per-request window WQE/final Get counts differ. Ratios withheld.')
+    if not equality or not serial_stable:
+        raise ValueError('Per-request Get counters differ within the fused comparison or serial repeats. Ratios withheld.')
 
 
 def main(argv):

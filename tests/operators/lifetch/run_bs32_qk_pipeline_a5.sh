@@ -7,14 +7,16 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 options=(--batch 32 --fused-only)
 trace=false
 dry=false
+serial_compare=false
 export KVIP_PIPE_A5_SHORT=0
 for argument in "$@"; do
   case "$argument" in
     --short) KVIP_PIPE_A5_SHORT=1 ;;
     --trace) trace=true ;;
+    --serial-compare) serial_compare=true ;;
     --dry-run) dry=true ;;
-    --help|-h) echo "Usage: $0 [--short] [--trace] [--dry-run]"; exit 0 ;;
-    *) echo "Usage: $0 [--short] [--trace] [--dry-run]" >&2; exit 2 ;;
+    --help|-h) echo "Usage: $0 [--short] [--trace] [--serial-compare] [--dry-run]"; exit 0 ;;
+    *) echo "Usage: $0 [--short] [--trace] [--serial-compare] [--dry-run]" >&2; exit 2 ;;
   esac
 done
 
@@ -25,17 +27,26 @@ if "$trace"; then
   options+=(--business-trace)
   arms=(native q-resident q-k2)
 fi
+if "$serial_compare"; then
+  arms=(serial native q-k2)
+  if ! "$trace"; then arms+=(q-k2 native serial); fi
+fi
 if [[ -z ${KVAF_SERVER:-} ]]; then options+=(--local-kvaf); fi
 
 run_arm() {
   local arm=$1 q=0 k2=0
+  local arm_options=("${options[@]}")
+  if [[ "$arm" == serial ]]; then
+    arm_options=(--batch 32)
+    if [[ -z ${KVAF_SERVER:-} ]]; then arm_options+=(--local-kvaf); fi
+  fi
   shift
   case "$arm" in
     q-resident) q=1 ;;
     q-k2) q=1; k2=1 ;;
   esac
-  KVIP_PIPE_A5_ARM="$arm" KVIP_WIDE_Q_RESIDENT="$q" KVIP_WIDE_ASYNC_K2="$k2" \
-    bash "$here/run_mr49_msprof_a5.sh" "${options[@]}" "$@"
+  KVIP_PIPE_A5_ARM="$arm" KVIP_PIPE_A5_SERIAL_TRACE="$trace" KVIP_WIDE_Q_RESIDENT="$q" KVIP_WIDE_ASYNC_K2="$k2" \
+    bash "$here/run_mr49_msprof_a5.sh" "${arm_options[@]}" "$@"
 }
 
 if "$dry"; then

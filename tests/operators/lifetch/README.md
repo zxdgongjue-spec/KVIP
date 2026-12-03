@@ -147,6 +147,39 @@ BS32 合并 Threshold、Cold Score 和窗口 Service，轨迹包含 Hot、LI23 �
 用 Perfetto 打开原始 JSON。采集请求 task-block 与 PipeUtilization，用于分析 AIC／AIV 活动和流水利用率。
 正确性回执在 `miss10/case-b*/report.json`，融合回放回执在对应 `fused/path_result.json`。
 
+### BS32 串行、原生融合与 Q＋K2 融合同卡对照
+
+默认 BS32、Q4、H128K、resident 16K、miss 10%、seed 43、四窗，预取预算和 rank 起点均为 1024。
+串行执行 QuantLightningIndexer、LIDU Prepare 和 KVAF BatchGet。原生融合关闭两项候选开关。
+候选在同一请求的 Cold 窗之间保留 Q 的 L1 槽，并给下一窗第二块 256-token K 的提前搬入独立就绪事件。
+两路融合沿用原分核、阈值、窗口顺序、预取规则和 Terminal。
+
+容器中加载 CANN，设置 `KVIP_A5_DEVICE` 为同一张空闲卡的容器可见编号，
+`KVIP_KVAF_ROOT` 为已构建的 KVAF checkout，`KVIP_LIDU_ROOT` 为已构建的 LIDU 目录。
+已有 `KVAF_SERVER` 时复用。没有时启动临时 KVAF CPU 服务。
+
+```bash
+runner="$PWD/tests/operators/lifetch/run_bs32_qk_pipeline_a5.sh"
+bash "$runner" --serial-compare --dry-run
+bash "$runner" --serial-compare
+bash "$runner" --serial-compare --trace
+```
+
+宿主机可以用 `run_bs32_qk_pipeline_host.sh --serial-compare` 同步共享 checkout 并进入运行中的容器。
+加 `--trace` 执行单独的采集。`KVIP_A5_REPO`、`KVIP_A5_CONTAINER`、`KVIP_A5_RESULTS` 可覆盖默认位置。
+已有固定 checkout 时可加 `--skip-sync`，用 `KVIP_A5_REVISION` 校验完整提交号。
+
+计时正反序执行，四调用／图、两图预热、五图计时，每臂两轮。`AB_ROOT/summary.csv` 含每臂的
+KV ready p50、串行三段或融合 Hot／LI23／Terminal，以及 W0–W3 预取、最终和总 Get。
+`summary.json` 保留分轮样本和逐请求记录。三臂验证 TopK／KV／Index。两条融合臂逐请求逐窗预取和最终 Get
+须一致，串行只与串行自己的重复对账。任一对账失败仍保留原始结果，收益比值留空。
+
+`--trace` 给三臂各采一次原始 msprof，两条融合臂额外导出 `lifetch_business_trace.json`。
+在 `summary.json` 的 `legs` 找 `timelines`、`pmu_csv` 与 `trace`。融合 trace 的 `stages.diagnostics`
+保留逐请求逐窗 Score、采样 credit 等待、TopK 和门铃，以及逐 Q 最终门铃到最后 CQ 和预取 CQ 汇合。
+只有可唯一归属的 LI23 才汇总 `op_summary` 的 MAC／MTE2／FIXP，其他情况用状态与原始 CSV 表示。
+源码打点的 Score 和 credit 区间含准备、回收及抽样，性能比较以独立无业务打点的图事件为准。
+
 ## 真实回放与旧 trace 转换
 
 已有 schema-4 `dp*/series.json` 可直接连续回放，必须包含真实 Q、Index keys/scales、weights、query scale：

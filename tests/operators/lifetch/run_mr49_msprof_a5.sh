@@ -52,17 +52,23 @@ resident=16384
 iterations=1
 warmup=0
 timing_only=false
+serial_only=false
 if [[ -n "$pipeline_arm" ]]; then
-  case "$pipeline_arm" in native|q-resident|q-k2) ;; *) usage; exit 2 ;; esac
-  if ! "$fused_only" || [[ "${batches[*]}" != 32 ]] || "$auto_devices"; then
-    echo 'The QK pipeline experiment requires BS32 fused-only on a fixed device.' >&2
+  case "$pipeline_arm" in
+    serial) serial_only=true ;;
+    native|q-resident|q-k2) ;;
+    *) usage; exit 2 ;;
+  esac
+  if [[ "${batches[*]}" != 32 ]] || "$auto_devices" ||
+     { "$serial_only" && "$fused_only"; } || { ! "$serial_only" && ! "$fused_only"; }; then
+    echo 'The QK pipeline experiment requires BS32 and an explicit serial or fused arm on a fixed device.' >&2
     exit 2
   fi
   if [[ ${KVIP_PIPE_A5_SHORT:-0} == 1 ]]; then
     history=16384
     resident=4096
   fi
-  if ! "$business_trace"; then
+  if ! "$business_trace" && { ! "$serial_only" || [[ ${KVIP_PIPE_A5_SERIAL_TRACE:-false} != true ]]; }; then
     timing_only=true
     iterations=4
     warmup=2
@@ -77,6 +83,10 @@ if "$dry_run"; then
         "$pipeline_arm" "${KVIP_WIDE_Q_RESIDENT:-}" "${KVIP_WIDE_ASYNC_K2:-}" "$timing_only" "$iterations" "$warmup"
     fi
     if ! "$fused_only"; then printf '  LIFETCH_BS%s_SERIAL_REPLAY\n' "$batch"; fi
+    if "$serial_only"; then
+      printf '  QuantLightningIndexer -> LIDU Prepare -> KVAF BatchGet\n'
+      continue
+    fi
     printf '  LIFETCH_BS%s_FUSED_REPLAY\n' "$batch"
     if "$business_trace"; then printf '  bs%s/lifetch_business_trace.json\n' "$batch"; fi
     if [[ $batch == 16 ]]; then
@@ -244,7 +254,7 @@ PY
     exit 1
   fi
 
-  "$python" -B - "$case_dir" "$batch" "$fused_only" <<'PY' | tee "$case_dir/timelines.txt"
+  "$python" -B - "$case_dir" "$batch" "$fused_only" "$serial_only" <<'PY' | tee "$case_dir/timelines.txt"
 import json
 from pathlib import Path
 import re
@@ -259,7 +269,8 @@ if (not receipt.is_file() or json.loads(receipt.read_text())['exit_code'] != 0
     raise SystemExit(f'BS{batch} replay worker did not complete. See {directory / "worker.log"}.')
 if json.loads(report.read_text())['correctness'] != 'PASS':
     raise SystemExit(f'KV/Index validation failed: {case}')
-routes = ('FUSED',) if sys.argv[3] == 'true' else ('SERIAL', 'FUSED')
+routes = ('SERIAL',) if sys.argv[4] == 'true' else (
+    ('FUSED',) if sys.argv[3] == 'true' else ('SERIAL', 'FUSED'))
 markers = {f'LIFETCH_BS{batch}_{route}_REPLAY' for route in routes}
 fused_kernels = (
     ('v9_li_kernel', 'v9_li_kernel_1', 'v9_li_kernel_2', 'v9_parallel_terminal')
@@ -274,9 +285,10 @@ for path in timelines:
 missing = sorted(markers - names)
 kernel_suffix = r'(?:_(?:mix_ai[cv]|ai[cv]|[0-9]+))*'
 kernel_names = {name.lower() for name in names}
-missing.extend(kernel for kernel in fused_kernels
-               if not any(re.fullmatch(re.escape(kernel) + kernel_suffix, name)
-                          for name in kernel_names))
+if 'FUSED' in routes:
+    missing.extend(kernel for kernel in fused_kernels
+                   if not any(re.fullmatch(re.escape(kernel) + kernel_suffix, name)
+                              for name in kernel_names))
 if 'SERIAL' in routes:
     normalized = {re.sub(r'[^a-z0-9]', '', name) for name in kernel_names}
     serial_kernels = (

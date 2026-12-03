@@ -3745,8 +3745,10 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
     compact = config.mode == "bench" and len(sequence.rounds) == 1 and not pipe_arm
 
     def traffic():
-        from qk_pipeline_ab import replay_traffic
-        return [replay_traffic(state.rotating) for state in states]
+        from qk_pipeline_ab import replay_traffic, serial_traffic
+        if fused:
+            return [replay_traffic(state.rotating) for state in states]
+        return [serial_traffic(state.native.counts.cpu().tolist()) for state in states]
 
     def validate_all(inputs, label):
         nonlocal pending
@@ -3860,7 +3862,7 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
             return dict(correctness=checks.status, failures=checks.failures, replay_marker=marker,
                         all_rounds=timing)
         if pipe_arm:
-            from qk_pipeline_ab import stage_breakdown
+            from qk_pipeline_ab import serial_stage_breakdown, stage_breakdown
 
             inputs = next(iter(sequence))
             begin, end = [torch.npu.Event(enable_timing=True) for _ in range(2)]
@@ -3884,14 +3886,16 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                 requests.extend(traffic())
             restore()
             profiled = profile_graph_batch(torch, TrackedGraph(), calls=len(states),
-                                           folder=directory / 'stage_profile', stream=stream)
+                                           folder=directory / 'stage_profile', serial=not fused, stream=stream)
+            stages = (stage_breakdown(Path(profiled['trace']), len(states)) if fused
+                      else serial_stage_breakdown(profiled['samples']))
             validate_all(inputs, 'stage_profile')
             return dict(correctness=checks.status, failures=checks.failures,
                         all_rounds=dict(**timing_summary(values), graph_calls=len(states),
                                         measured_graphs=len(values), timing_protocol='event_only',
                                         qk_pipeline_arm=pipe_arm, traffic=requests,
                                         profiler_traffic=traffic(),
-                                        stages=stage_breakdown(Path(profiled['trace']), len(states)),
+                                        stages=stages,
                                         stage_trace=profiled['trace']))
         rounds = {}
         for inputs in sequence:
@@ -4314,17 +4318,22 @@ def run_synthetic_batch(config, directory, *, shared_pool=None):
         results = {}
         fused_trace_only = getattr(config, 'external_msprof', False) and getattr(
             config, 'external_msprof_fused_only', False)
-        routes = ('fused',) if fused_trace_only or pipe_arm else ('serial', 'fused')
+        if pipe_arm == 'serial':
+            routes = ('serial',)
+        else:
+            routes = ('fused',) if fused_trace_only or pipe_arm else ('serial', 'fused')
+        timing = {}
+        timing_keys = {'serial': 'native_chain', 'fused': 'prototype_with_update'}
         for name in routes:
             results[name] = run_path(config, folder / name, sequence, pages,
                                      fused=name == 'fused', shared_pool=shared_pool)
-            timing = {'native_chain': results['serial']['all_rounds']} if 'serial' in results else {}
+            timing[timing_keys[name]] = results[name]['all_rounds']
+            complete = len(results) == len(routes)
+            correctness = ('PASS' if all(result['correctness'] == 'PASS' for result in results.values())
+                           else 'FAIL') if complete else 'NOT_RUN'
             report = dict(batch=batch, miss_percent=config.miss_percent, input='synthetic',
-                          correctness='NOT_RUN', execution='INCOMPLETE', timing=timing)
-            if 'fused' in results:
-                report.update(execution='COMPLETED', correctness='PASS' if all(
-                    result['correctness']=='PASS' for result in results.values()) else 'FAIL')
-                report['timing']['prototype_with_update'] = results['fused']['all_rounds']
+                          correctness=correctness, execution='COMPLETED' if complete else 'INCOMPLETE',
+                          timing=timing)
             atomic_json(folder / 'report.json', report)
         failed |= report['correctness'] != 'PASS'
     return int(failed)
