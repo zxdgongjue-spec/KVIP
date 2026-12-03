@@ -176,6 +176,11 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     round_size = min(batch, size)
     groups = lanes // QUERIES
     resident = config.resident
+    slot_case = getattr(config, "slot_case", None)
+    tail_capacity = PAGE if slot_case == "abc_without_ddr" else 0
+    output_stride = resident + tail_capacity
+    owners = [2, 0] if slot_case == "owner_stride" else list(range(batch))
+    tail_begin, tail_end = (TOPK - PAGE, TOPK) if tail_capacity else (0, 0)
     pages = history // PAGE
     block_bytes = PAGE * TOKEN_BYTES
     page_count = pages if replay is None else replay_pages.page_count
@@ -241,7 +246,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         offsets = torch.arange(PAGE, dtype=torch.int64, device=device) * TOKEN_BYTES
         page_addresses = expanded.addresses.to(torch.int64).reshape(-1, 1) + offsets
         addresses = page_addresses.masked_fill(expanded.valid.reshape(-1, 1) == 0, 0).reshape(batch, history)
-        output = torch.zeros((batch * resident, TOKEN_BYTES), dtype=torch.uint8, device=device)
+        if tail_capacity:
+            addresses[:, tail_begin:tail_end].zero_()
+        output = torch.zeros(((max(owners) + 1) * output_stride, TOKEN_BYTES),
+                             dtype=torch.uint8, device=device)
+        row_owners = (torch.tensor(owners, dtype=torch.int32, device=device)
+                      if slot_case == "owner_stride" else None)
+        tail_bounds = (torch.tensor([[tail_begin, tail_end]] * batch, dtype=torch.int32, device=device)
+                       if tail_capacity else None)
         lease = runtime.begin_get_graph(get, output, 1, stream)
         resources = runtime.get_graph_urma_resources(lease)
         if resources["worker_count"] != lanes or resources["jettys_per_core"] != 1:
@@ -292,7 +304,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             weights = torch.ones((batch, QUERIES, HEADS), dtype=torch.bfloat16, device=device)
             qscale = torch.ones(weights.shape, dtype=torch.float32, device=device)
             kscale = torch.ones((pages, PAGE, 1), dtype=torch.float32, device=device)
-            length = TOPK if getattr(config, "slot_case", None) == "candidate_hit" else history
+            length = TOPK if slot_case in {"candidate_hit", "abc_without_ddr"} else history
             klength = scratch((batch,), length)
             page_table = torch.arange(pages, dtype=torch.int32, device=device).expand(batch, pages).contiguous()
             visible = np.full((batch, QUERIES), length, dtype=np.int32)
@@ -355,15 +367,21 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         else:
             seed_ids = []
         for row, ids in enumerate(seed_ids):
+            if tail_capacity:
+                ids = ids[ids < tail_begin][1:]  # Keep one genuine DDR miss alongside the ABC hits.
             count = ids.numel()
             initial_map[row, ids] = torch.arange(count, dtype=torch.int32)
             initial_inverse[row, :count] = ids.to(torch.int32)
             max_seeded_slots = max(max_seeded_slots, count)
-            output[row * resident:row * resident + count].copy_(payload[row, ids].to(device))
+            base = owners[row] * output_stride
+            output[base:base + count].copy_(payload[row, ids].to(device))
+            if tail_capacity:
+                tail_tokens = torch.arange(tail_begin, tail_end)
+                tail_slots = (base + resident + tail_tokens % tail_capacity).to(device)
+                output[tail_slots] = payload[row, tail_tokens].to(device)
         # All rows seed a prefix of slots. Give the V1 packer the free
         # suffix directly, with no holes and no occupied slots.
         candidates = torch.arange(max_seeded_slots, resident, dtype=torch.int32)
-        slot_case = getattr(config, "slot_case", None)
         candidate_bitmap = None
         if slot_case == "candidate_hit":
             # Put the occupied candidate last so its token must move and its
@@ -386,8 +404,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                          *(tensor.data_ptr() for tensor in work),
                          0,
                          post_state.data_ptr(), templates.data_ptr(),
-                         TOKEN_BYTES | (resident << 32), resident | (lru_count << 32),
-                         candidate_bitmap.data_ptr() if candidate_bitmap is not None else 0])
+                         TOKEN_BYTES | (output_stride << 32), resident | (lru_count << 32),
+                         candidate_bitmap.data_ptr() if candidate_bitmap is not None else 0,
+                         row_owners.data_ptr() if row_owners is not None else 0,
+                         tail_bounds.data_ptr() if tail_bounds is not None else 0])
 
         def submit(on_stream):
             code = launch(on_stream.npu_stream, binding.data_ptr(),
@@ -456,7 +476,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 raise AssertionError("V2 fetched tokens again after committing the first replay")
         selected = selected.cpu()
         slots = slots.cpu()
-        output = output.cpu().reshape(batch, resident, TOKEN_BYTES)
+        output = output.cpu().reshape(-1, output_stride, TOKEN_BYTES)
+        if slot_case == "owner_stride" and bool(output[1].any()):
+            raise AssertionError("URMA wrote into an unowned output partition")
         final_map = mapping.cpu()
         final_inverse = inverse.cpu()
         # LIv2 writes sortable unsigned keys. Compare score multisets to accept
@@ -477,16 +499,21 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             slot = slots[row][active].long()
             if not torch.all(slots[row][~active] == -1):
                 raise AssertionError(f"row {row} contains a slot for a padded TopK entry")
-            miss = initial_map[row][token] < 0
+            abc = (token >= tail_begin) & (token < tail_end)
+            if tail_capacity and (abc.sum().item() != QUERIES * PAGE or counts[row] != 1
+                                  or not torch.equal(slot[abc], resident + token[abc] % tail_capacity)):
+                raise AssertionError("ABC must hit the ring with DDR addresses cleared")
+            hot_tokens, hot_slots = token[~abc], slot[~abc]
+            miss = initial_map[row][hot_tokens] < 0
             if candidate_bitmap is not None:
-                miss |= torch.isin(initial_map[row][token], candidates)
+                miss |= torch.isin(initial_map[row][hot_tokens], candidates)
             if (token.numel() != QUERIES * min(history, TOPK) or not torch.all(token < history)
-                    or not torch.all((slot >= 0) & (slot < resident))
-                    or counts[row] != token[miss].unique().numel()
-                    or not torch.equal(output[row][slot], payload[row, token])
-                    or not torch.equal(final_map[row][token].long(), slot)):
+                    or not torch.all((hot_slots >= 0) & (hot_slots < resident))
+                    or counts[row] != hot_tokens[miss].unique().numel()
+                    or not torch.equal(output[owners[row]][slot], payload[row, token])
+                    or not torch.equal(final_map[row][hot_tokens].long(), hot_slots)):
                 raise AssertionError(f"row {row} failed TopK bounds, deduplication or fetched KV check")
-            unique_tokens = token.unique()
+            unique_tokens = hot_tokens.unique()
             assigned = final_map[row][unique_tokens].long()
             prior_slots = initial_map[row][unique_tokens]
             hits = prior_slots >= 0
@@ -562,9 +589,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         table = None
         runtime.shutdown()
         runtime = None
-        # The serial fixture uses its own candidate policy. These two cases
-        # assert the V2 allocation against their explicit candidate list.
-        if slot_case in {"candidate_hit", "extend_candidates"}:
+        # These cases validate V2 against an explicit slot layout or candidate list.
+        if slot_case in {"candidate_hit", "extend_candidates", "owner_stride", "abc_without_ddr"}:
             return None, None
         runtime = create_runtime()
         table = upload_pages(runtime)
@@ -777,7 +803,8 @@ def v2_check_jobs(config):
         "basic": [(name, batch, miss) for name, batch, miss, _ in FIXED_CASES["basic"]]
                  + [("basic_bs32", 32, 5.)],
         "boundary": [("all_hit", 2, 0.), ("all_miss", 2, 100.), ("boundary_regular", 2, 10.),
-                     ("candidate_hit", 2, 0.), ("extend_candidates", 2, 5.)],
+                     ("candidate_hit", 2, 0.), ("extend_candidates", 2, 5.),
+                     ("owner_stride", 2, 100.), ("abc_without_ddr", 2, 0.)],
         "stateful": [("stateful", 2, 100.)],
     }
     defaults = vars(configuration(["bench", "--operator", "lifetchv2"]))
@@ -794,7 +821,7 @@ def v2_check_jobs(config):
                     "slot_case": name,
                     "input": "real" if suite == "real" else "synthetic",
                     **({"history": TOPK, "resident": TOPK} if name == "all_hit" else
-                       {"history": TOPK + PAGE, "resident": TOPK + PAGE} if name == "candidate_hit" else {}),
+                       {"history": TOPK + PAGE, "resident": TOPK + PAGE} if name in {"candidate_hit", "abc_without_ddr"} else {}),
                 })
 
 
