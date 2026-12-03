@@ -480,3 +480,105 @@ R10-C 的 Host 编译阻塞已由 Host Guard 修复，并在全新工作树、�
 5. 单请求成功后再验证 NoWork；错误注入、B16、多轮 Graph Replay 和并发隔离分阶段执行。
 
 **当前阶段状态：C6B-2 源码、契约、Service Kernel 和 v9_bridge 构建全部 PASS；进入 Artifact Audit / C6B-3 设备运行时验证，尚未生产准入。**
+
+
+## 11. R11 Artifact Audit（2026-12-03）
+
+### 11.1 源码与产物身份
+
+用户在 A5 上对 R11 产物执行 Artifact Audit：
+
+- Source worktree：`/tmp/KVIP-prefetch-c6b2-host-guard-20261203`
+- Source HEAD：`f6a6cb480cc39dc02afd3bf691b40030f92e2078`
+- `git status --short`：无输出，工作树干净。
+- R11 build：`/tmp/nextgen-prefetch-c6b2-host-guard-r11/build`
+- Shared library：`build/libv9_bridge.so`
+
+产物清单中还确认：
+
+- `lib/libnextgen_prefetch_service_kernel.a`
+- Service Host Bisheng object
+- Service AIC/AIV device object
+- Service 自动生成的 Host Stub C++ 文件
+- Service Kernel Launch ABI 头文件
+
+### 11.2 ELF 与架构
+
+`file` 输出：
+
+`ELF 64-bit LSB shared object, ARM aarch64, dynamically linked, stripped`
+
+`readelf -h`：
+
+- Class：ELF64
+- Data：Little Endian
+- Type：DYN（Shared object）
+- Machine：AArch64
+
+因此，本次共享库架构与 A5 目标平台一致。
+
+### 11.3 生产入口导出
+
+`nm -D --defined-only | c++filt` 确认三个关键入口存在：
+
+- `aclrtlaunch_v9_streaming_resolve_update_nextgen`
+- `kvip_nextgen_prefetch_pipeline_launch`
+- `kvip_nextgen_prefetch_service_launch`
+
+共享库 SHA256：
+
+`6285142473e3cf5b60dcbf8bb7a8bfcea07159d2027f5ad7e575351517137313`
+
+### 11.4 Artifact Audit 结论与边界
+
+本轮确认：
+
+- R11 源码工作树干净。
+- 最终共享库已生成。
+- 共享库为 AArch64 ELF64 DYN。
+- Pipeline、Service、NextGen Resolver 三个生产入口均已导出。
+- Service 静态库、Host Stub、AIC/AIV 编译对象及生成 ABI 头文件存在。
+
+本轮尚未检查：
+
+- `ldd -r` / 动态依赖闭包与运行时符号重定位。
+- 实际进程中的 `dlopen`。
+- A5 上对共享库执行完整的 Kernel Launch。
+- WQE 提交、CQ Drain、NoWork Completed 和错误路径。
+
+因此，**Artifact Audit PASS 不等于 Device Runtime PASS**。Stripped 共享库的动态符号仍可由 `nm -D` 检查，但这不能代替实际加载与执行。
+
+### 11.5 C6B-3 运行时验证的测试边界
+
+现有 `run_nextgen_prefetch_p0_a5_runtime.sh` / `nextgen_prefetch_p0_device_runtime_test.py` 是 P0-B Candidate + Finalize upstream-gate 测试。其脚本说明明确排除：
+
+- 真实 Score/Local/Global producer chain；
+- KVAF WQE submission；
+- Streaming Resolver；
+- CQ completion。
+
+不得将该 P0 runner 的 PASS 当作 C6B-2 Completion Bridge 的运行时 PASS。
+
+C6B-3 应新增独立的 Completion Bridge runtime test，至少分为两个隔离层次：
+
+**C6B-3A：B16 NoWork Eager**
+
+- 同一 Stream 先准备 epoch-valid Score/Local/Global StageStatus 与空 Global TopK 输入。
+- Pipeline API 运行 Finalize → Candidate → Service → NextGen Resolver。
+- 让 Service 对 16 个请求均走 NoWork，不创建 WQE、不等待 CQE。
+- 检查 16 个请求状态均为当前 generation、Completed、error=0、accepted/submitted/completed 计数均为 0，NoWork flag 正确。
+- 检查 Row.pending 为 0，Resolver Row Error 为 0。
+- 此用例只验证 NoWork 完整链路，不宣称非空 WQE/CQ 已通过。
+
+**C6B-3B：非空 WQE Eager**
+
+- 使用真实、有效的 KVAF V1 Entity、SQ/CQ、URMA 注册、Output 与 Queue State。
+- 先由 Service 提交真实 WQE。
+- 必须由原 Generic LI Resolver 的唯一 `CompletePrefetch/DrainQueue` 消费 CQE。
+- NextGen 只在 CQ Drain 之后镜像完成状态。
+- 检查 submitted_wqes、submitted_batches、completed_batches、SQ Producer、CQ Consumer、Row.pending 和 Queue Last Error 的一致性。
+- 不得使用伪造 CQE、伪造 Queue Counter 或第二个 CQ Consumer 来制造 PASS。
+
+完成 C6B-3A 后再推进 C6B-3B；C6B-3B 通过后才进入 CQ Timeout / Queue Error / Poison 注入与 Graph Replay。
+
+**当前阶段状态：C6B-2 构建、v9_bridge 链接、Artifact Audit 均 PASS；C6B-3 设备运行时尚未开始。**
