@@ -681,3 +681,134 @@ C6B-3 应新增独立的 Completion Bridge runtime harness。开发顺序：
 在 NoWork fixture 尚未证明满足 Context/Resolver 的完整 ABI 和内存生命周期前，不得直接调用 Pipeline；先完成 Host-side fixture ABI 审计和设备内存布局检查。
 
 **当前阶段：R11 Artifact Audit PASS；C6B-3 Completion Bridge 运行时 Harness 尚待开发，设备端 WQE/CQ 仍未验证。**
+
+
+## 13. R11 动态依赖与实际加载审计（2026-12-03）
+
+### 13.1 动态依赖闭包
+
+用户在 A5 执行：
+
+`ldd -r /tmp/nextgen-prefetch-c6b2-host-guard-r11/build/libv9_bridge.so`
+
+结果：
+
+- `LDD_RC=0`
+- 所列依赖均解析到实际路径。
+- CANN 9.2.1 的 `libascendcl.so`、`libruntime.so`、`libregister.so`、`libplatform.so`、`libacl_rt.so` 等依赖均成功解析。
+- Driver 的 `libascend_hal.so` 成功解析。
+- `liburma.so.0` 与 `liburma_common.so.0` 成功解析。
+- 输出未出现 `not found` 或 `undefined symbol`。
+
+因此本次动态依赖与重定位检查通过。
+
+### 13.2 目标进程实际加载
+
+用户通过 Python `ctypes.CDLL` 使用：
+
+`os.RTLD_NOW | os.RTLD_LOCAL`
+
+实际加载共享库成功，随后通过 `getattr` 成功取得：
+
+- `kvip_nextgen_prefetch_pipeline_launch`
+- `kvip_nextgen_prefetch_service_launch`
+- `aclrtlaunch_v9_streaming_resolve_update_nextgen`
+
+输出：
+
+`NEXTGEN_DLOPEN_PASS`
+
+`DLOPEN_RC=0`
+
+这证明目标进程可以在当前 A5/CANN 9.2.1 环境中加载该共享库，并完成这三个动态符号的立即解析。它仍不证明这些入口已经执行或设备 Kernel 已成功运行。
+
+### 13.3 产物身份复核
+
+本次加载审计后的 SHA256：
+
+`6285142473e3cf5b60dcbf8bb7a8bfcea07159d2027f5ad7e575351517137313`
+
+与 R11 Artifact Audit 记录一致，未发现共享库产物漂移。
+
+### 13.4 R11 最终审计结论
+
+R11 的以下检查均已通过：
+
+1. 源码工作树干净，Commit 身份明确。
+2. AArch64 ELF64 共享库生成成功。
+3. Service Kernel Host/AIC/AIV 产物进入最终桥接库构建链。
+4. Pipeline、Service、NextGen Resolver 三个入口均动态导出。
+5. `ldd -r` 动态依赖和重定位检查通过。
+6. A5 进程以 `RTLD_NOW` 实际加载成功，并能取得三个入口符号。
+7. SHA256 与 Artifact Audit 一致。
+
+**R11 Artifact + Dynamic Load Audit：PASS。**
+
+本结论不包含 Kernel Launch、设备执行、WQE Submit、CQ Drain、NoWork Completed 或 Graph Replay。
+
+### 13.5 C6B-3A NoWork Eager 的 Host/Device ABI 审计约束
+
+对当前生产 Pipeline 与 Generic Resolver 源码的复核发现：C6B-3A 不能沿用 P0 Candidate Runtime 的轻量 Context fixture，也不能仅分配 Prefetch ABI 的几个缓冲区后直接调用 Pipeline。
+
+**A. Pipeline 的调用前提**
+
+`kvip_nextgen_prefetch_pipeline_launch` 是异步 Host 编排入口，不执行隐藏同步。调用前，Score、Local TopK、Global TopK 必须已经在同一 Stream 入队；Pipeline 随后依次入队：
+
+1. NextGen Finalize Prefetch；
+2. Candidate；
+3. Prefetch Service；
+4. NextGen Generic LI Resolver。
+
+Pipeline 要求 B16、NextGen 合法 RuntimeShape、workers ∈ {1,2,4}，且 shape / bindings / device Prefetch Args / streaming workspace 的 ABI、地址和字段必须一致。测试必须显式同步并读取设备状态，不能把 Host launch 返回 0 当作运行成功。
+
+**B. Resolver 是完整 Generic LI 执行体**
+
+`RunStreamingResolveUpdate` 并非仅执行 Completion Bridge。对每个 B16 请求，它还执行：
+
+- Producer + FinalizeStreaming；
+- Consumer；
+- OutputWorker；
+- 由额外 AIV block 执行的四组 FetchQueryGroup（每组按 workers 分 lane）。
+
+因此，Resolver 需要完整的 `rotating::Context`、`pipeline_ab::Args`、BatchFlag、Row、FinalPost、Event、Mapping、Locations、Selected、Owners、KVAF Args、Queue State、Core Status，以及 Output/Fetch 所依赖的工作区。具体指针必须按实际启用的编译配置和分支逐项确认，不能把一个大块 dummy allocation 的基地址填入所有字段来冒充有效 ABI。
+
+**C. NoWork 仍然需要合法的 Generic Resolver Queue State**
+
+Service 的 `candidate_count == 0` 分支会调用 `PublishNoWork` 并提前返回，不提交 WQE，也不验证该请求的 KVAF Entity/Queue。
+
+但随后 Resolver 的 `CompletePrefetch` 仍会：
+
+- 从 `ctx->args + b*2` 读取 KVAF 参数；
+- 获取并清理 Queue State；
+- 读取 SQ Producer / CQ Consumer；
+- 将结果写入 Core Status；
+- 初始化 spare Core Status。
+
+当 `row->pending == 0` 时，`DrainQueue` 不读取 CQE；但 Queue State 和 Core Status 指针仍必须有效。不能因为这是 NoWork case 就把 `ctx->args`、`queue_state` 或 `core_status` 置空。
+
+此外，四组 FetchQueryGroup 也可能使用其各自的 KVAF Queue/Entity 视图。测试必须证明它们没有产生意外的非空请求；否则这个测试就不再是“无 WQE”的 NoWork 用例。
+
+**D. 推荐的 NoWork 输入**
+
+Candidate 现有设备测试已覆盖 `all_resolved` 与 `budget_zero` 两类零候选情形。C6B-3A 至少应分别保留：
+
+- all-resolved：真实有效 TopK/可见长度/上游 StageStatus，Candidate 输出 16 个零候选 RequestState；
+- budget-zero：相同的有效上游链路，将 Prefetch Limit 设为 0，并确保 `Args.prefetchCount`、`Context.prefetchLimit` 与 `NextgenPrefetchArgs.prefetch_limit` 三处一致。
+
+两者都必须让 Service 真正执行 NoWork 分支，并由同一个 Resolver 完成状态发布。测试需要同时验证所有 16 个请求的 generation、phase、error、NoWork flag、accepted/submitted/completed 计数，以及 Row.pending、Row.error、Queue State 和 Core Status。
+
+**E. 开发前置门槛**
+
+在写入并运行 C6B-3A Device Harness 前，先完成一个独立的 Resolver Fixture ABI Manifest，逐项记录：
+
+- 每个 Host ctypes/C++ 结构的 sizeof、alignof、offsetof；
+- 每个 Context / Streaming Args 指针的生产来源、shape、字节数、对齐和生命周期；
+- B16 每个请求的两个 Prefetch Queue Views；
+- 四组 FetchQueryGroup 使用的 Queue Views；
+- 每个 Queue 对应的 Entity、SQ/CQ、Doorbell 和 Core Status；
+- Flags、Rows、FinalPost、Events、Mapping、Locations、Selected、Owners、Output/Fetch scratch；
+- 每个字段由哪个 Kernel/Block 写入、哪个 Kernel/Block 读取，以及同 Stream 顺序或设备同步依据。
+
+只有 ABI Manifest 和 Host fixture preflight 通过，才允许启动真实 Pipeline。首轮应使用隔离 NPU、超时保护和完整证据目录；不允许自动重置设备、清理未知 URMA 资源或重启现有服务。
+
+**阶段状态更新：R11 Artifact + Dynamic Load Audit PASS；C6B-3A Resolver Fixture ABI Manifest 尚待完成，尚未启动 Pipeline Device Runtime。**
