@@ -22,12 +22,20 @@ constexpr uint32_t kPrefetchFlagValidateGlobalStatus = 1U << 0;
 constexpr uint32_t kPrefetchFlagValidateUpstreamStatus = 1U << 1;
 constexpr uint32_t kPrefetchFlagValidateVisibleLengths = 1U << 2;
 
+// Transport / completion state shared by the Service and unique Resolver CQ consumer.
+constexpr uint32_t kPrefetchTransportFlagNoWork = 1U << 3;
+constexpr uint32_t kPrefetchCompletionErrorDescriptor = 1U << 21;
+constexpr uint32_t kPrefetchCompletionErrorState = 1U << 22;
+constexpr uint32_t kPrefetchCompletionErrorQueue = 1U << 23;
+
 
 enum PrefetchPhase : uint32_t {
     kPrefetchPhaseEmpty = 0,
     kPrefetchPhaseFiltered = 1,
     kPrefetchPhaseSubmitted = 2,
     kPrefetchPhaseFailed = 3,
+    // CQ has been drained by the unique Generic LI Resolver (or no work existed).
+    kPrefetchPhaseCompleted = 4,
 };
 
 enum PrefetchDeviceStatus : uint32_t {

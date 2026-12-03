@@ -9,6 +9,7 @@
 #include "staged_urma_pack.h"
 #include "staged_outputs.h"
 #include "pipeline_types.h"
+#include "nextgen_prefetch_abi.h"
 #include "shadow_exchange_parallel.h"
 #include "index_cache_update.h"
 using namespace AscendC;
@@ -1041,7 +1042,222 @@ inline void CollectFinalPosts(__gm__ FinalPost* posts,__ubuf__ uint32_t* output)
 #if !V9_UBMEM
 #include "joined_final.h"
 #endif
-__aicore__ inline void FinalizeStreaming(__gm__ Args* a,uint32_t b){
+
+// C6B-2: mirror the result of the existing unique CQ consumer into the
+// NextGen request state. This function never reads CQEs or advances the CQ;
+// CompletePrefetch/DrainQueue above remains the sole CQ consumer.
+__aicore__ inline void FailNextgenPrefetchCompletion(
+    __gm__ Row* row,
+    __gm__ nextgen::PrefetchRequestState* state,
+    uint32_t error) {
+    if (state) {
+        state->error |= error;
+        state->completed_batches = 0U;
+        state->phase = nextgen::kPrefetchPhaseFailed;
+        kvaf_device::CleanCacheLines(
+            reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+    }
+    if (row) {
+        row->error |= error;
+        kvaf_device::CleanCacheLines(
+            reinterpret_cast<__gm__ uint8_t*>(row), 64U);
+    }
+}
+
+__aicore__ inline void PublishNextgenPrefetchCompletion(
+    __gm__ Args* stream_args, uint32_t b, GM_ADDR raw_prefetch_args) {
+    if (!raw_prefetch_args || !stream_args || !stream_args->context) return;
+
+    auto ctx = reinterpret_cast<__gm__ Context*>(stream_args->context);
+    if (!ctx->rows || b >= ctx->shape.batch) return;
+    auto row = reinterpret_cast<__gm__ Row*>(ctx->rows) + b;
+    kvaf_device::CleanCacheLines(
+        reinterpret_cast<__gm__ uint8_t*>(row), 64U);
+
+    const uint64_t raw_address = reinterpret_cast<uint64_t>(raw_prefetch_args);
+    if ((raw_address & (alignof(nextgen::NextgenPrefetchArgs) - 1U)) != 0U) {
+        FailNextgenPrefetchCompletion(
+            row, nullptr, nextgen::kPrefetchCompletionErrorDescriptor);
+        return;
+    }
+
+    auto args = reinterpret_cast<__gm__ nextgen::NextgenPrefetchArgs*>(
+        raw_prefetch_args);
+    if (args->magic != nextgen::kPrefetchMagic ||
+        args->abi_version != nextgen::kPrefetchAbiVersion ||
+        args->struct_bytes != sizeof(nextgen::NextgenPrefetchArgs) ||
+        args->expected_global_epoch == 0U ||
+        args->batch != ctx->shape.batch ||
+        b >= args->batch ||
+        args->context != stream_args->context ||
+        args->streaming_workspace != reinterpret_cast<uint64_t>(stream_args) ||
+        !args->workspace ||
+        (args->workspace & (nextgen::kPrefetchAlignment - 1U)) != 0U ||
+        args->workspace_bytes < sizeof(nextgen::PrefetchWorkspaceHeader)) {
+        FailNextgenPrefetchCompletion(
+            row, nullptr, nextgen::kPrefetchCompletionErrorDescriptor);
+        return;
+    }
+
+    auto workspace = reinterpret_cast<__gm__ uint8_t*>(args->workspace);
+    auto header = reinterpret_cast<__gm__ nextgen::PrefetchWorkspaceHeader*>(
+        workspace);
+    kvaf_device::CleanCacheLines(
+        reinterpret_cast<__gm__ uint8_t*>(header), sizeof(*header));
+
+    const uint64_t state_begin = header->request_state_offset;
+    const uint64_t state_bytes =
+        uint64_t(args->batch) * header->request_state_stride_bytes;
+    const uint64_t state_end = state_begin + state_bytes;
+    if (header->magic != nextgen::kPrefetchMagic ||
+        header->abi_version != nextgen::kPrefetchAbiVersion ||
+        header->struct_bytes != sizeof(nextgen::PrefetchWorkspaceHeader) ||
+        header->batch != args->batch ||
+        header->request_state_stride_bytes !=
+            sizeof(nextgen::PrefetchRequestState) ||
+        header->request_state_offset < sizeof(nextgen::PrefetchWorkspaceHeader) ||
+        (header->request_state_offset &
+            (nextgen::kPrefetchAlignment - 1U)) != 0U ||
+        (header->request_state_stride_bytes &
+            (nextgen::kPrefetchAlignment - 1U)) != 0U ||
+        state_end < state_begin ||
+        state_end > header->total_bytes ||
+        header->total_bytes > args->workspace_bytes) {
+        FailNextgenPrefetchCompletion(
+            row, nullptr, nextgen::kPrefetchCompletionErrorDescriptor);
+        return;
+    }
+
+    auto state = reinterpret_cast<__gm__ nextgen::PrefetchRequestState*>(
+        workspace + header->request_state_offset +
+        uint64_t(b) * header->request_state_stride_bytes);
+    kvaf_device::CleanCacheLines(
+        reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+
+    const uint32_t generation = state->generation;
+    const uint32_t phase = state->phase;
+    const uint32_t state_error = state->error;
+    if (generation != args->expected_global_epoch) {
+        // Do not mutate a state slot that may belong to another invocation.
+        FailNextgenPrefetchCompletion(
+            row, nullptr, nextgen::kPrefetchCompletionErrorState);
+        return;
+    }
+
+    // Preserve the Service's original failure code and propagate it into the
+    // Resolver row so the existing update/status path cannot report success.
+    if (phase == nextgen::kPrefetchPhaseFailed) {
+        const uint32_t error = state_error
+            ? state_error : nextgen::kPrefetchCompletionErrorState;
+        row->error |= error;
+        kvaf_device::CleanCacheLines(
+            reinterpret_cast<__gm__ uint8_t*>(row), 64U);
+        return;
+    }
+    if (phase != nextgen::kPrefetchPhaseSubmitted || state_error != 0U) {
+        FailNextgenPrefetchCompletion(
+            row, state, nextgen::kPrefetchCompletionErrorState);
+        return;
+    }
+
+    const uint32_t no_work =
+        (state->transport.flags &
+            nextgen::kPrefetchTransportFlagNoWork) != 0U;
+    kvaf_device::CleanCacheLines(
+        reinterpret_cast<__gm__ uint8_t*>(row), 64U);
+    const uint32_t row_pending = row->pending;
+    const uint32_t row_error = row->error;
+
+    if (no_work) {
+        if (state->accepted_count != 0U ||
+            state->submitted_wqes != 0U ||
+            state->submitted_batches != 0U ||
+            row_pending != 0U || row_error != 0U) {
+            FailNextgenPrefetchCompletion(
+                row, state, nextgen::kPrefetchCompletionErrorState);
+            return;
+        }
+        state->transport.cq_consumer_end =
+            state->transport.cq_consumer_begin;
+        state->completed_batches = 0U;
+        state->error = 0U;
+        state->phase = nextgen::kPrefetchPhaseCompleted;
+        kvaf_device::CleanCacheLines(
+            reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+        return;
+    }
+
+    if (state->accepted_count == 0U ||
+        state->submitted_wqes != state->accepted_count ||
+        state->submitted_batches != 1U ||
+        state->transport.sq_head_end < state->transport.sq_head_begin ||
+        state->transport.sq_head_end - state->transport.sq_head_begin !=
+            state->submitted_wqes) {
+        FailNextgenPrefetchCompletion(
+            row, state, nextgen::kPrefetchCompletionErrorState);
+        return;
+    }
+
+    if (!ctx->args) {
+        FailNextgenPrefetchCompletion(
+            row, state, nextgen::kPrefetchCompletionErrorDescriptor);
+        return;
+    }
+    auto kvaf_args =
+        reinterpret_cast<__gm__ const KvafExecuteBatchGetKernelArgs*>(
+            ctx->args) + b * 2U;
+    if (!kvaf_args->queue_state ||
+        (kvaf_args->queue_state & 63U) != 0U) {
+        FailNextgenPrefetchCompletion(
+            row, state, nextgen::kPrefetchCompletionErrorDescriptor);
+        return;
+    }
+
+    auto queue = reinterpret_cast<__gm__ KvafBatchGetQueueState*>(
+        kvaf_args->queue_state);
+    kvaf_device::CleanCacheLines(
+        reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
+
+    const uint64_t sq_end = queue->sq_producer_index;
+    const uint64_t cq_end = queue->cq_consumer_index;
+    const uint64_t queue_error = queue->last_error;
+    const uint32_t completed_pending = row->pending;
+    const uint32_t completed_row_error = row->error;
+
+    state->transport.cq_consumer_end = cq_end;
+
+    uint32_t error = 0U;
+    if (sq_end != state->transport.sq_head_end ||
+        cq_end < state->transport.cq_consumer_begin ||
+        cq_end - state->transport.cq_consumer_begin !=
+            state->submitted_batches) {
+        error |= nextgen::kPrefetchCompletionErrorQueue;
+    }
+    if (completed_pending != 0U) {
+        error |= nextgen::kPrefetchCompletionErrorState;
+    }
+    if (completed_row_error != 0U) error |= completed_row_error;
+    if (queue_error != 0U) {
+        error |= nextgen::kPrefetchCompletionErrorQueue |
+            static_cast<uint32_t>(queue_error);
+    }
+
+    if (error != 0U) {
+        FailNextgenPrefetchCompletion(row, state, error);
+        return;
+    }
+
+    // One SubmitBatchedJobs invocation produces one pending CQ batch, even
+    // when it contains many WQEs. CompletePrefetch has now drained that CQE.
+    state->completed_batches = state->submitted_batches;
+    state->error = 0U;
+    state->phase = nextgen::kPrefetchPhaseCompleted;
+    kvaf_device::CleanCacheLines(
+        reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+}
+
+__aicore__ inline void FinalizeStreaming(
+    __gm__ Args* a, uint32_t b, GM_ADDR nextgen_prefetch_args = nullptr) {
  auto ctx=reinterpret_cast<__gm__ Context*>(a->context);auto shape=LoadRuntimeShape(ctx);
  auto flags=reinterpret_cast<__gm__ BatchFlag*>(a->flags)+b*kFlagCount;
  auto row=reinterpret_cast<__gm__ Row*>(ctx->rows)+b;uint64_t error=0;
@@ -1059,6 +1275,11 @@ __aicore__ inline void FinalizeStreaming(__gm__ Args* a,uint32_t b){
 #else
  CompletePrefetch(ctx,b,true,profile?&polls:nullptr,profile?&drain:nullptr,profile?&arrival:nullptr);
 #endif
+ // CompletePrefetch above is the only CQ consumer. NextGen only mirrors its
+ // terminal result; it must never poll or advance the CQ a second time.
+ if (nextgen_prefetch_args) {
+  PublishNextgenPrefetchCompletion(a,b,nextgen_prefetch_args);
+ }
  if(profile){ft[4]=GetSystemCycle();ft[5]=polls;ft[6]=drain;ft[7]=arrival;}error|=row->error;flags[7].error=error;flags[7].ready=1;
  kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(flags+7),kBatchFlagPayloadBytes);
  uint32_t deferredPrefix=0;
@@ -1211,9 +1432,10 @@ inline void RetireRoundControl(__gm__ Args* a,uint32_t batch,uint32_t workers,ui
  asc_threadfence();
 }
 #endif
-extern "C" __global__ __aicore__ void v9_streaming_resolve_update(GM_ADDR arg) {
 #if defined(__CCE_AICORE__)
- KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+namespace {
+__aicore__ inline void RunStreamingResolveUpdate(
+    GM_ADDR arg, GM_ADDR nextgen_prefetch_args) {
  if ASCEND_IS_AIV {
   auto a=reinterpret_cast<__gm__ Args*>(arg);uint32_t block=GetBlockIdx();
   auto shape=LoadRuntimeShape(reinterpret_cast<__gm__ Context*>(a->context));
@@ -1225,7 +1447,7 @@ extern "C" __global__ __aicore__ void v9_streaming_resolve_update(GM_ADDR arg) {
   if(block<shape.batch*kResolveCores){uint32_t b=block/kResolveCores,role=block%kResolveCores;
    if(role==0){
     Producer(a,b);
-    FinalizeStreaming(a,b);
+    FinalizeStreaming(a,b,nextgen_prefetch_args);
    }else if(role==1)Consumer(a,b);
    else OutputWorker(a,b);
 #if !V9_UBMEM
@@ -1268,6 +1490,24 @@ extern "C" __global__ __aicore__ void v9_streaming_resolve_update(GM_ADDR arg) {
 #endif
   if(profile){trace[1]=GetSystemCycle();kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(trace),32*8);}
  }
+}
+}  // namespace
+#endif
+
+extern "C" __global__ __aicore__ void v9_streaming_resolve_update(GM_ADDR arg) {
+#if defined(__CCE_AICORE__)
+ KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+ RunStreamingResolveUpdate(arg, nullptr);
+#endif
+}
+
+// NextGen uses the same resolver body and the same exclusive CQ consumer;
+// the second argument only enables publication of the drained result.
+extern "C" __global__ __aicore__ void v9_streaming_resolve_update_nextgen(
+    GM_ADDR arg, GM_ADDR nextgen_prefetch_args) {
+#if defined(__CCE_AICORE__)
+ KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+ RunStreamingResolveUpdate(arg, nextgen_prefetch_args);
 #endif
 }
 

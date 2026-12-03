@@ -21,6 +21,8 @@ extern "C" uint32_t aclrtlaunch_v9_nextgen_prefetch_candidate_kernel(
 extern "C" uint32_t aclrtlaunch_v9_nextgen_prefetch_service_kernel(
     uint32_t, void*, void*, void*);
 extern "C" uint32_t aclrtlaunch_v9_streaming_resolve_update(uint32_t,void*,void*);
+extern "C" uint32_t aclrtlaunch_v9_streaming_resolve_update_nextgen(
+    uint32_t, void*, void*, void*);
 
 // V4-C2.2 Host/DevicePlan bridge. The output host image may be ordinary or
 // page-locked memory; use page-locked memory for genuinely asynchronous H2D.
@@ -308,4 +310,48 @@ extern "C" uint32_t kvip_nextgen_finalize_and_resolve(
             shape->batch*pipeline_ab::kResolveCores+4*workers,stream,workspace);
     }
     return result;
+}
+
+
+// C6B-2 production orchestration. The caller has already enqueued Score,
+// Local TopK and Global TopK on this same stream. This wrapper intentionally
+// calls the existing Finalize+Candidate and Service launch helpers exactly
+// once, then runs the existing Resolver with the completion-state bridge.
+extern "C" uint32_t kvip_nextgen_prefetch_pipeline_launch(
+    void* bindings,
+    void* device_prefetch_args,
+    void* streaming_workspace,
+    void* stream,
+    const rotating::RuntimeShape* shape,
+    uint32_t workers,
+    uint32_t upstream_validated) {
+    if (!bindings || !device_prefetch_args || !streaming_workspace ||
+        !stream || !shape || upstream_validated != 1U ||
+        shape->batch != 16U ||
+        (reinterpret_cast<std::uintptr_t>(bindings) % alignof(uint64_t)) != 0U ||
+        (reinterpret_cast<std::uintptr_t>(device_prefetch_args) %
+            alignof(nextgen::NextgenPrefetchArgs)) != 0U ||
+        (reinterpret_cast<std::uintptr_t>(streaming_workspace) %
+            alignof(pipeline_ab::Args)) != 0U ||
+        (workers != 1U && workers != 2U && workers != 4U) ||
+        uint64_t(shape->batch) * pipeline_ab::kResolveCores + 4U * workers >
+            uint64_t(shape->aicCount) * 2U) {
+        return 100000;
+    }
+
+    // Exactly one FinalizePrefetch + Candidate sequence.
+    uint32_t result = kvip_nextgen_finalize_and_build_prefetch_candidates(
+        bindings, device_prefetch_args, stream, shape, upstream_validated);
+    if (result != 0U) return result;
+
+    // Service submits WQEs on the same stream; it does not consume CQEs.
+    result = kvip_nextgen_prefetch_service_launch(
+        device_prefetch_args, bindings, stream);
+    if (result != 0U) return result;
+
+    // The existing Resolver owns CompletePrefetch/DrainQueue and publishes
+    // the resulting NextGen terminal state after that unique CQ drain.
+    return aclrtlaunch_v9_streaming_resolve_update_nextgen(
+        shape->batch * pipeline_ab::kResolveCores + 4U * workers,
+        stream, streaming_workspace, device_prefetch_args);
 }

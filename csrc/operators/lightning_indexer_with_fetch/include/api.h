@@ -23,6 +23,22 @@ uint32_t kvip_nextgen_finalize_and_build_prefetch_candidates(
 // The caller must establish those prerequisites on the same stream.
 uint32_t kvip_nextgen_prefetch_candidates_only(
     void* device_prefetch_args, void* bindings, void* stream);
+
+// Low-level diagnostic entry: enqueue the independent AIV WQE submit Service.
+// Production callers should prefer kvip_nextgen_prefetch_pipeline_launch.
+uint32_t kvip_nextgen_prefetch_service_launch(
+    void* device_prefetch_args, void* finalize_bindings, void* stream);
+
+// Production Prefetch path. Score/Local/Global must already be enqueued on
+// the same stream. This wrapper enqueues Finalize, Candidate, Service, then
+// the existing unique Generic LI Resolver/CQ consumer.
+// streaming_workspace is a caller-owned pipeline_ab::Args device allocation.
+// The call is asynchronous and performs no hidden synchronization.
+uint32_t kvip_nextgen_prefetch_pipeline_launch(
+    void* bindings, void* device_prefetch_args, void* streaming_workspace,
+    void* stream, const rotating::RuntimeShape* shape,
+    uint32_t workers, uint32_t upstream_validated);
+
 uint32_t kvip_nextgen_finalize_and_resolve(void* bindings, void* update,
     void* workspace, void* stream, const rotating::RuntimeShape* shape,
     uint32_t workers, uint32_t prefetch_limit, uint32_t upstream_validated);
