@@ -13,7 +13,8 @@ native=4f2624d87b174312e00cb8306eb0a09da1f9ddeb
 previous=e8ec5d521ba7bc3961e1abee732240fe3af044e1
 if git -C "$repo" diff --quiet "$previous" "$launcher" -- . \
     ':(exclude)tests/operators/lifetch/pr55_q4_matrix.sh' \
-    ':(exclude)tests/operators/lifetch/pr55_boost_headers.sh'; then
+    ':(exclude)tests/operators/lifetch/pr55_boost_headers.sh' \
+    ':(exclude)tests/operators/lifetch/build_deps/libboost1.74-dev_1.74.0+ds1-21_arm64.deb'; then
     reader=$previous
 fi
 tools_rev=45a5521b722788907ef1856e454cd593898bb33c
@@ -139,7 +140,7 @@ if [[ ! -s $root/build/dependencies.json ]]; then
         if [[ -f $lib ]]; then export KVAF_URMA_LIBRARY="$lib"; fi
     fi
     BOOST_INCLUDEDIR=$(git -C "$repo" show "${launcher}:tests/operators/lifetch/pr55_boost_headers.sh" |
-        bash -s -- "$area" "$sdk" "$cann")
+        bash -s -- "$area" "$sdk" "$cann" "$repo" "$launcher")
     export BOOST_INCLUDEDIR
     export CMAKE_INCLUDE_PATH="$BOOST_INCLUDEDIR${CMAKE_INCLUDE_PATH:+:$CMAKE_INCLUDE_PATH}"
     "$PYTHON" -B "$root/scripts/build.py" --kvaf-root "$sdk" --transport urma --cann "$cann" --soc "$soc" \

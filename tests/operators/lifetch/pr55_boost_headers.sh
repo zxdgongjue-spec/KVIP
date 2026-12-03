@@ -6,6 +6,8 @@ sdk=${2:?KVAF checkout}
 cann=${3:?CANN root}
 deb=libboost1.74-dev_1.74.0+ds1-21_arm64.deb
 tgz=boost_1_87_0.tar.gz
+repo=${4:?KVIP checkout}
+launcher=${5:?launcher commit}
 
 usable() {
     [[ -n $1 && -r "$1/boost/property_tree/json_parser.hpp" ]] || return 1
@@ -48,17 +50,6 @@ checksum() {
         return 1
     fi
 }
-acquire() {
-    local url=$1 archive=$2
-    if [[ -n ${PR55_BOOST_ARCHIVE:-} ]]; then
-        [[ -r $PR55_BOOST_ARCHIVE && ${PR55_BOOST_ARCHIVE##*/} == "$archive" ]] || return 1
-        cp -- "$PR55_BOOST_ARCHIVE" "$scratch/$archive"
-    else
-        echo "BOOST_FETCH $url" >&2
-        curl --fail --location --silent --show-error --connect-timeout 8 --max-time 120 \
-            --output "$scratch/$archive" "$url"
-    fi
-}
 publish() {
     local include=$1 final=$2
     usable "$include" || { echo "Incomplete Boost headers: $include" >&2; return 1; }
@@ -70,22 +61,26 @@ publish() {
     echo "BOOST_READY include=$final existing=0" >&2
     printf '%s\n' "$final"
 }
-# This Debian archive is just a compact carrier for the portable Boost headers.
-# GNU ar and tar are sufficient on RPM-based servers; no package is installed.
-if command -v ar >/dev/null; then
-    for mirror in https://repo.huaweicloud.com/debian https://deb.debian.org/debian; do
-        if acquire "$mirror/pool/main/b/boost1.74/$deb" "$deb" \
-            && checksum eace6c077b48f97f66a47d07c31c3645d99ccd772a7ed857078faf6eb4d93bad "$scratch/$deb" \
-            && ar p "$scratch/$deb" data.tar.xz | tar -xJf - -C "$scratch" ./usr/include/boost \
-            && publish "$scratch/usr/include" "$cache/debian-1.74"; then exit 0; fi
-    done
+# The checked-in blob is the unmodified Debian bookworm arm64 development
+# package from deb.debian.org/debian/pool/main/b/boost1.74/ (copyright included).
+# Use ar to read the data member. Only source headers are extracted.
+archive=${PR55_BOOST_ARCHIVE:-}
+if [[ -z $archive ]]; then
+    name="tests/operators/lifetch/build_deps/$deb"
+    archive="$scratch/$deb"
+    git -C "$repo" cat-file blob "${launcher}:$name" > "$archive"
+    echo "BOOST_SOURCE=git bytes=$(wc -c < "$archive")" >&2
 fi
-for url in "https://gitcode.com/cann-src-third-party/boost/releases/download/v1.87.0/$tgz" \
-    "https://archives.boost.io/release/1.87.0/source/$tgz"; do
-    if acquire "$url" "$tgz" \
-        && checksum f55c340aa49763b1925ccf02b2e83f35fdcf634c9d5164a2acb87540173c741d "$scratch/$tgz" \
-        && tar -xzf "$scratch/$tgz" -C "$scratch" boost_1_87_0/boost \
-        && publish "$scratch/boost_1_87_0" "$cache/upstream-1.87"; then exit 0; fi
-done
-echo "Boost.PropertyTree headers unavailable. Set BOOST_INCLUDEDIR to a complete local include directory or PR55_BOOST_ARCHIVE to $deb or $tgz." >&2
-exit 1
+case "${archive##*/}" in
+    "$deb")
+        checksum eace6c077b48f97f66a47d07c31c3645d99ccd772a7ed857078faf6eb4d93bad "$archive"
+        ar p "$archive" data.tar.xz | tar -xJf - -C "$scratch" ./usr/include/boost
+        publish "$scratch/usr/include" "$cache/debian-1.74"
+        ;;
+    "$tgz")
+        checksum f55c340aa49763b1925ccf02b2e83f35fdcf634c9d5164a2acb87540173c741d "$archive"
+        tar -xzf "$archive" -C "$scratch" boost_1_87_0/boost
+        publish "$scratch/boost_1_87_0" "$cache/upstream-1.87"
+        ;;
+    *) echo "Unrecognized local Boost package: $archive" >&2; exit 1 ;;
+esac
