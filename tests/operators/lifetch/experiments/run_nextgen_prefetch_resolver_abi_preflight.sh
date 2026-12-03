@@ -30,6 +30,20 @@ KVAF_INCLUDE="$(sed -n 's/^KVAF_INCLUDE:[^=]*=//p' "$CACHE" | tail -n 1)"
     echo "STOP: KVAF_DEVICE_HEADER_NOT_FOUND=$KVAF_INCLUDE/kvaf_batch_get_device.h" >&2; exit 2;
 }
 
+# The ABI probe must use the exact tracked KVAF header from the R11 build.
+KVAF_ROOT="$(git -C "$KVAF_INCLUDE" rev-parse --show-toplevel)"
+KVAF_COMMIT="$(git -C "$KVAF_ROOT" rev-parse HEAD)"
+KVAF_ABI_HEADER="$(realpath "$KVAF_INCLUDE/batch_get_abi.h")"
+KVAF_ABI_REL="$(realpath --relative-to="$KVAF_ROOT" "$KVAF_ABI_HEADER")"
+git -C "$KVAF_ROOT" ls-files --error-unmatch "$KVAF_ABI_REL" >/dev/null || {
+    echo "STOP: KVAF_ABI_HEADER_NOT_TRACKED=$KVAF_ABI_REL" >&2; exit 3;
+}
+if ! git -C "$KVAF_ROOT" show "HEAD:$KVAF_ABI_REL" | cmp -s - "$KVAF_ABI_HEADER"; then
+    echo "STOP: KVAF_ABI_HEADER_DIFFERS_FROM_HEAD=$KVAF_ABI_REL" >&2
+    exit 3
+fi
+KVAF_ABI_HEADER_SHA256="$(sha256sum "$KVAF_ABI_HEADER" | awk '{print $1}')"
+
 BUILD_REPO="$(git -C "$OP_DIR" rev-parse --show-toplevel)"
 BUILD_BRANCH="$(git -C "$BUILD_REPO" branch --show-current)"
 BUILD_COMMIT="$(git -C "$BUILD_REPO" rev-parse HEAD)"
@@ -68,8 +82,12 @@ echo "PROBE_SOURCE_BRANCH=$PROBE_BRANCH"
 echo "PROBE_SOURCE_COMMIT=$PROBE_COMMIT"
 echo "OP_DIR=$OP_DIR"
 echo "KVAF_INCLUDE=$KVAF_INCLUDE"
-echo "KVAF_ROOT=$(git -C "$KVAF_INCLUDE" rev-parse --show-toplevel 2>/dev/null || echo NOT_A_GIT_WORKTREE)"
-echo "KVAF_COMMIT=$(git -C "$KVAF_INCLUDE" rev-parse HEAD 2>/dev/null || echo UNKNOWN)"
+echo "KVAF_ROOT=$KVAF_ROOT"
+echo "KVAF_COMMIT=$KVAF_COMMIT"
+echo "KVAF_ABI_HEADER=$KVAF_ABI_HEADER"
+echo "KVAF_ABI_REL=$KVAF_ABI_REL"
+echo "KVAF_ABI_HEADER_SHA256=$KVAF_ABI_HEADER_SHA256"
+git -C "$KVAF_ROOT" status --short -- "$KVAF_ABI_REL"
 echo "CXX=$CXX"
 "$CXX" -dumpmachine || true
 echo "LIB=$LIB"
@@ -106,7 +124,10 @@ echo "===== 5. EVIDENCE ====="
     echo "PROBE_SOURCE_BRANCH=$PROBE_BRANCH"
     echo "PROBE_SOURCE_COMMIT=$PROBE_COMMIT"
     echo "KVAF_INCLUDE=$KVAF_INCLUDE"
-    echo "KVAF_COMMIT=$(git -C "$KVAF_INCLUDE" rev-parse HEAD 2>/dev/null || echo UNKNOWN)"
+    echo "KVAF_COMMIT=$KVAF_COMMIT"
+    echo "KVAF_ABI_HEADER=$KVAF_ABI_HEADER"
+    echo "KVAF_ABI_REL=$KVAF_ABI_REL"
+    echo "KVAF_ABI_HEADER_SHA256=$KVAF_ABI_HEADER_SHA256"
     echo "BUILD=$BUILD"
     echo "LIB=$LIB"
 } > "$OUT/source-identity.txt"
