@@ -937,3 +937,28 @@ bash "$WT/tests/operators/lifetch/experiments/run_nextgen_prefetch_resolver_abi_
 ```
 
 Expected to proceed beyond the previous missing-member error. This is a new attempt; Host ABI PASS is not yet established.
+
+
+### 14.8 C6B-3A Host ABI Preflight PASS (2026-12-03)
+
+The corrected A5 Host ABI probe completed successfully against the R11 artifact.
+
+- R11 source commit: `f6a6cb480cc39dc02afd3bf691b40030f92e2078`
+- R11 library SHA256: `6285142473e3cf5b60dcbf8bb7a8bfcea07159d2027f5ad7e575351517137313`
+- Probe commit: `7a3a5fc5e084198fa2d23d257fbe94fdf331e05b`
+- KVAF commit: `1c1310387ebfb6776a07316874e924265b209ada`
+- KVAF ABI header SHA256: `3db6b0cf8edd7b3116093e11ef6a4489b8b818cb64ad090812feb9f7ef12a077`
+- Output: `/tmp/nextgen-prefetch-c6b2-r12-abi-manifest-r2`
+
+Markers:
+- `ABI_PROBE_COMPILE_PASS`
+- `ABI_HOST_PROBE_PASS`
+- `NEXTGEN_PREFETCH_RESOLVER_ABI_HOST_PREFLIGHT_PASS`
+- Five evidence files passed `sha256sum -c`.
+- `NO_DEVICE_ACTION=1`.
+
+The probe confirmed all KVIP Resolver, NextGen Prefetch and KVAF ABI record sizes/alignments, all reported field offsets, B16 queue-view counts for workers 1/2/4, and Prefetch Workspace layouts for H=32K/64K/128K/256K/512K.
+
+This closes **C6B-3A.1 Host ABI Preflight**. It does not close C6B-3A Host Fixture Allocation Preflight, All-resolved Eager, or any device runtime gate.
+
+Next work is to derive and verify every Resolver pointer's backing allocation, size, alignment, initialization and lifetime from the R11 source ABI. In particular, do not infer whole-Resolver NoWork from Service candidate_count alone: the fixture must independently verify B16 x Q4 FinalPost counts and zero-size FetchQueryGroup paths. Do not start Pipeline launch until that Host Fixture Allocation Manifest and pointer preflight are complete.
