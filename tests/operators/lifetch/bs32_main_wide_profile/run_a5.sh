@@ -31,6 +31,7 @@ sync_checkout() {
     git -C "$repo" log -1 --oneline
 }
 
+original=
 case ${1:-} in
     host)
         test -d "$root"
@@ -50,7 +51,11 @@ case ${1:-} in
         exit 0
         ;;
     container) ;;
-    *) echo "Usage: bash $0 {host|container|plan}" >&2; exit 2 ;;
+    serial-recapture)
+        test "$#" -eq 2
+        original=$(cd -- "$2" && pwd -P)
+        ;;
+    *) echo "Usage: bash $0 {host|container|plan|serial-recapture AB_ROOT}" >&2; exit 2 ;;
 esac
 
 test "$(git -C "$main" rev-parse HEAD)" = "$main_rev"
@@ -65,7 +70,11 @@ results=${KVIP_A5_RESULTS:-$root/results}
 mkdir -p "$results"
 exec 9>"$results/.bs32-main-ab-$container-device$KVIP_A5_DEVICE.lock"
 flock -n 9 || { echo 'A BS32 A/B already holds the fixed-card runner lock.' >&2; exit 1; }
-out=$(mktemp -d "$results/bs32-main-ab-device$KVIP_A5_DEVICE.XXXXXX")
+if [[ -n $original ]]; then
+    out=$(mktemp -d "$original/serial-recapture.XXXXXX")
+else
+    out=$(mktemp -d "$results/bs32-main-ab-device$KVIP_A5_DEVICE.XXXXXX")
+fi
 printf 'AB_ROOT=%s\n' "$out"
 
 cann=$(sed -n 's/^ASCEND_CANN_PACKAGE_PATH:[^=]*=//p' "$KVIP_KVAF_ROOT/build-npu/CMakeCache.txt")
@@ -93,18 +102,26 @@ if torch.ones(1, device=f'npu:{device}').item() != 1:
 print(f'NPU_SMOKE_PASS device={device} resources={resources}')
 PY
 
-stage="$out/wide-harness"
-git clone -q --local --shared "$wide" "$stage"
-"$KVIP_PYTHON" -B "$here/report.py" prepare "$main" "$stage" "$out" "$KVIP_KVAF_ROOT" "$cann"
+if [[ -n $original ]]; then
+    stage="$original/wide-harness"
+    "$KVIP_PYTHON" -B "$here/report.py" check-recapture "$original" "$KVIP_KVAF_ROOT" "$cann" "$KVIP_A5_DEVICE"
+    export KVIP_LIDU_ROOT="$original/main-lidu"
+    export KVIP_PYTHON="$original/lidu-env/bin/python"
+else
+    stage="$out/wide-harness"
+    git clone -q --local --shared "$wide" "$stage"
+    "$KVIP_PYTHON" -B "$here/report.py" prepare "$main" "$stage" "$out" "$KVIP_KVAF_ROOT" "$cann"
 
-# The LIDU script registers its extension via a .pth file. Confine it to this run's venv.
-export KVIP_LIDU_ROOT="$out/main-lidu"
-mkdir "$KVIP_LIDU_ROOT"
-git -C "$main" archive HEAD:csrc/operators/lidu | tar -x -C "$KVIP_LIDU_ROOT"
-"$KVIP_PYTHON" -m venv --without-pip --system-site-packages "$out/lidu-env"
-export KVIP_PYTHON="$out/lidu-env/bin/python"
-NANOVLLM_A5_OPS_PYTHON="$KVIP_PYTHON" NANOVLLM_A5_OPS_BUILD_JOBS=2 \
-    bash "$KVIP_LIDU_ROOT/build_lidu_fused_batch_get_prepare_mtp.sh" 2>&1 | tee "$out/lidu-build.log"
+    # The LIDU script registers its extension via a .pth file. Confine it to this run's venv.
+    export KVIP_LIDU_ROOT="$out/main-lidu"
+    mkdir "$KVIP_LIDU_ROOT"
+    git -C "$main" archive HEAD:csrc/operators/lidu | tar -x -C "$KVIP_LIDU_ROOT"
+    "$KVIP_PYTHON" -m venv --without-pip --system-site-packages "$out/lidu-env"
+    export KVIP_PYTHON="$out/lidu-env/bin/python"
+    NANOVLLM_A5_OPS_PYTHON="$KVIP_PYTHON" NANOVLLM_A5_OPS_BUILD_JOBS=2 \
+        bash "$KVIP_LIDU_ROOT/build_lidu_fused_batch_get_prepare_mtp.sh" 2>&1 | tee "$out/lidu-build.log"
+fi
+test -x "$KVIP_PYTHON"
 test -s "$KVIP_LIDU_ROOT/_custom_opp/vendors/customize/op_api/lib/libcust_opapi.so"
 export PYTHONPATH="$KVIP_LIDU_ROOT/torch_extension${PYTHONPATH:+:$PYTHONPATH}"
 
@@ -126,6 +143,11 @@ run_arm() {
     test -d "$trace_root/bs32"
     printf '%s\n' "$trace_root/bs32" > "$out/$id.path"
 }
+
+if [[ -n $original ]]; then
+    run_arm trace-serial serial trace
+    exec "$KVIP_PYTHON" -B "$here/report.py" serial "$original" "$out"
+fi
 
 run_arm timing-1 serial timing
 run_arm timing-2 native timing

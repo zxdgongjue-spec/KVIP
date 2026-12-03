@@ -25,6 +25,23 @@ bash "$runner" container
 
 结果位置由 `AB_ROOT` 打印。用 Perfetto 打开融合的 `lifetch_business_trace.json` 和串行的 `serial_business_trace.json`。原始 msprof 时间线、逐核 PMU 和脚本校验结果可从 `trace-summary.json` 找到。
 
+### 恢复或重采串行
+
+如果已有完整 A/B 与串行采集目录，可在容器内直接重导，无需运行 NPU。将 `ab` 指向原有 `AB_ROOT`。
+
+```bash
+ab=/path/to/prior/AB_ROOT
+python3 -B "$(dirname "$runner")/report.py" serial "$ab"
+```
+
+导出优先使用设备 MSTX 窗口与 msprof 设备任务。若 msprof 仍无法唯一归属，导出时使用同轮已通过校验的 `timing-1` 独立 `torch_npu` 设备 profiler 回放。JSON 的 metadata 保留来源标记，`serial-trace-summary.json` 保留原始 msprof 路径与归属诊断。
+
+需要重抓原始串行 msprof 时，保留上方环境变量，执行以下命令。会复用原运行的 LIDU、Python 和回放目录，在 `AB_ROOT/serial-recapture.*` 生成独立产物。
+
+```bash
+bash "$runner" serial-recapture "$ab"
+```
+
 ## 实验口径
 
 - 主仓串行采用 `d7be921` 的 `NativeReplayState.forward`、原生 LI、LIDU prepare、KVAF Get。现有宽批回放工具承载串行执行，并在启动前逐方法验证与主仓 AST 一致。LIDU 直接用主仓源码构建，串行为 40 个 Get worker、每 worker 2 个 jetty，与主仓常规 bench 资源一致。

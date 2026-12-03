@@ -6,6 +6,7 @@ import csv
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
+from math import isfinite
 from pathlib import Path
 import re
 from statistics import median
@@ -184,14 +185,14 @@ def timing(out, stage):
 
 
 def serial_label(raw):
-    name = re.sub(r'[^a-z0-9]', '', raw.lower())
+    name = re.sub(r'[^a-z0-9]', '', raw.lower().split(':')[-1])
     return next((label for label, aliases in SERIAL_KERNELS.items()
                  if name.startswith(aliases)), None)
 
 
 def write_serial_trace(found, destination, metadata):
     origin = min(start for _, start, _, _ in found)
-    events = [dict(ph='X', pid=1, tid=1, name=label, cat='msprof measured graph',
+    events = [dict(ph='X', pid=1, tid=1, name=label, cat=metadata['evidence'],
                    ts=float(start - origin), dur=float(duration), args={'kernel': kernel})
               for label, start, duration, kernel in found]
     save(destination, dict(traceEvents=events, metadata=metadata))
@@ -201,71 +202,189 @@ def write_serial_trace(found, destination, metadata):
 
 def ordered_serial(found):
     ordered = sorted(found, key=lambda key: key[1])
-    if [row[0] for row in ordered] != list(SERIAL_KERNELS):
-        return None
-    return ordered if all(start + duration <= nxt[1] for (_, start, duration, _), nxt
-                          in zip(ordered, ordered[1:])) else None
+    stage_ends = {}
+    for label, start, duration, _ in ordered:
+        if label in stage_ends and label != next(reversed(stage_ends)):
+            return None
+        if label not in stage_ends and stage_ends:
+            # Task start and duration are exported separately at finite precision.
+            if float(next(reversed(stage_ends.values())) - start) > 0.002:
+                return None
+        stage_ends[label] = max(stage_ends.get(label, start), start + duration)
+    return ordered if list(stage_ends) == list(SERIAL_KERNELS) else None
+
+
+def csv_rows(filename):
+    with Path(filename).open(encoding='utf-8-sig', newline='') as stream:
+        reader = csv.DictReader(stream)
+        if reader.fieldnames:
+            reader.fieldnames = [re.sub(r'[^a-z0-9]', '', key.lower()) for key in reader.fieldnames]
+            yield from reader
+
+
+def device_scopes(directory):
+    bounds = set()
+    for filename in directory.glob('msprof_tx_*.csv'):
+        for row in csv_rows(filename):
+            if (row.get('message') or '').strip() != SERIAL_MARKER:
+                continue
+            try:
+                begin, end = (Decimal(row[key].strip()) for key in ('devicestarttimeus', 'deviceendtimeus'))
+            except (InvalidOperation, KeyError, AttributeError):
+                continue
+            if begin.is_finite() and end.is_finite() and 0 < begin < end:
+                bounds.add((begin, end))
+    return bounds
 
 
 def serial_trace(timelines, pmu_csv, destination):
     """Pick only device kernels contained in the measured MSTX replay range."""
+    scopes_seen = 0
+    marker_candidates = {}
     for filename in timelines:
-        data = load(filename)
+        data = json.loads(Path(filename).read_text(), parse_float=Decimal)
         events = data['traceEvents'] if isinstance(data, dict) else data
         scopes = [event for event in events if event.get('name') == SERIAL_MARKER and event.get('ph') == 'X']
-        if len(scopes) == 1:
+        scopes_seen += len(scopes)
+        bounds = device_scopes(Path(filename).parent)
+        if not bounds and len(scopes) == 1:
             scope = scopes[0]
-            begin = scope['ts']
-            finish = begin + scope['dur']
+            bounds.add((scope['ts'], scope['ts'] + scope['dur']))
+        hardware = {event['pid'] for event in events if event.get('ph') == 'M'
+                    and event.get('name') == 'process_name'
+                    and 'ascend hardware' in str(event.get('args', {}).get('name', '')).lower()}
+        for begin, finish in bounds:
             matches = {}
             for event in events:
                 if event.get('ph') != 'X' or not begin <= event['ts'] < finish:
                     continue
                 category = str(event.get('cat', '')).lower()
-                if not any(token in category for token in ('kernel', 'device task', 'ascend hardware')):
+                if any(token in category for token in ('cpu', 'runtime', 'python', 'host')):
+                    continue
+                if event.get('pid') not in hardware and not any(
+                    token in category for token in ('kernel', 'device task', 'ascend hardware')
+                ):
                     continue
                 if event['ts'] + event.get('dur', 0) > finish or event.get('dur', 0) <= 0:
                     continue
                 raw = event.get('name') or ''
                 label = serial_label(raw)
                 if label:
-                    matches[label, event['ts'], event['dur']] = raw
-            found = ordered_serial([(*key, raw) for key, raw in matches.items()])
+                    key = (event.get('pid'), event.get('tid'), label, event['ts'], event['dur'])
+                    matches[key] = raw
+            found = ordered_serial([(*key[2:], raw) for key, raw in matches.items()])
             if found:
-                return write_serial_trace(found, destination, dict(msprof=str(filename), replay=SERIAL_MARKER,
-                                                                  evidence='device spans in MSTX replay'))
+                marker_candidates[tuple(found)] = str(filename)
+    if len(marker_candidates) == 1:
+        found, filename = next(iter(marker_candidates.items()))
+        return write_serial_trace(found, destination, dict(msprof=filename, replay=SERIAL_MARKER,
+                                                          evidence='device spans in MSTX replay'))
 
     # Some msprof versions put MSTX and device activity in separate exports.
     # The worker captures one graph replay. Reject ambiguous graphs and eager rows.
     models = defaultdict(dict)
     for filename in pmu_csv:
-        with Path(filename).open(encoding='utf-8-sig', newline='') as stream:
-            reader = csv.DictReader(stream)
-            if reader.fieldnames is None:
+        for row in csv_rows(filename):
+            raw = row.get('opname') or ''
+            label = serial_label(raw)
+            device, model, stream_id, task = ((row.get(key) or '').strip()
+                                              for key in ('deviceid', 'modelid', 'streamid', 'taskid'))
+            if not label or not all(x.isdecimal() for x in (device, model, stream_id, task)):
                 continue
-            reader.fieldnames = [re.sub(r'[^a-z0-9]', '', key.lower()) for key in reader.fieldnames]
-            for row in reader:
-                raw = row.get('opname') or ''
-                label = serial_label(raw)
-                device, model, stream_id, task = ((row.get(key) or '').strip()
-                                                  for key in ('deviceid', 'modelid', 'streamid', 'taskid'))
-                if not label or not all(x.isdecimal() for x in (device, model, stream_id, task)):
-                    continue
-                if int(model) >= (1 << 32) - 1:
-                    continue
-                try:
-                    start, duration = (Decimal(row[key].strip()) for key in ('taskstarttimeus', 'taskdurationus'))
-                except (InvalidOperation, KeyError, AttributeError):
-                    continue
-                if start.is_finite() and duration.is_finite() and duration > 0:
-                    tasks = models[device, model, stream_id]
-                    item = (label, start, duration, raw)
-                    require(tasks.setdefault(task, item) == item, f'Inconsistent msprof task {task}')
+            if int(model) >= (1 << 32) - 1:
+                continue
+            try:
+                start, duration = (Decimal(row[key].strip()) for key in ('taskstarttimeus', 'taskdurationus'))
+            except (InvalidOperation, KeyError, AttributeError):
+                continue
+            if start.is_finite() and duration.is_finite() and duration > 0:
+                # The same stream/task identity may recur in separate replays.
+                # Preserve all distinct starts so repeated rounds stay ambiguous.
+                tasks = models[device, model]
+                task_key = stream_id, task, start
+                item = (label, start, duration, raw)
+                require(tasks.setdefault(task_key, item) == item, f'Inconsistent msprof task {task}')
     candidates = [(model, order) for model, rows in models.items() if (order := ordered_serial(rows.values()))]
-    require(len(candidates) == 1, 'No unique complete serial device graph. Inspect MSTX and op_summary exports.')
+    require(len(candidates) == 1 and len(marker_candidates) <= 1,
+            f'Cannot uniquely attribute the serial msprof replay: scopes={scopes_seen}, '
+            f'MSTX candidates={len(marker_candidates)}, profiled models={len(models)}, '
+            f'complete models={len(candidates)}.')
     model, found = candidates[0]
     return write_serial_trace(found, destination, dict(op_summary=list(map(str, pmu_csv)), model=model,
                                                       evidence='unique non-eager graph in op_summary'))
+
+
+def measured_serial_profile(path, destination):
+    """Use the independent, checked torch_npu profiler capture from timing-1."""
+    profile = load(path)
+    timing = profile['timing']
+    require(timing['timing_protocol'] == 'one_profiled_graph' and timing['graph_calls'] == len(profile['samples']),
+            f'Invalid serial stage profile: {path}')
+    require(len(profile['samples']) > 0 and 'error' not in profile['accounting'],
+            f'Missing checked device intervals: {path}')
+    sample = profile['samples'][0]
+    stage_keys = dict(zip(SERIAL_KERNELS, ('li', 'lidu_prepare', 'fetch')))
+    found = []
+    for label, key in stage_keys.items():
+        for start, end in sample['intervals_us'].get(key, []):
+            require(isfinite(start) and isfinite(end) and start < end, f'Invalid interval for {key}')
+            found.append((label, start, end - start, key))
+    require(ordered_serial(found), f'Serial stage profile contains an incomplete invocation: {path}')
+    return write_serial_trace(ordered_serial(found), destination,
+                              dict(torch_npu_profile=str(path), trace=profile['trace'],
+                                   invocation=sample['invocation'], graph_calls=timing['graph_calls'],
+                                   evidence='independent checked torch_npu device profiler replay'))
+
+
+def export_serial(serial, timing_out, destination):
+    try:
+        return dict(serial_business_stages=serial_trace(serial['timelines'], serial['pmu_csv'], destination))
+    except ValueError as error:
+        profile = case_path(timing_out, 'timing-1') / 'miss10/case-b32/serial/stage_profile/graph_profile.json'
+        if not profile.is_file():
+            raise
+        return dict(serial_business_stages=measured_serial_profile(profile, destination),
+                    serial_msprof_attribution=str(error))
+
+
+def serial_only(timing_out, capture_out=None):
+    capture_out = capture_out or timing_out
+    _, arms, hashes = read_cases(capture_out, timing_out / 'wide-harness', ['trace-serial'], ['serial'], trace=True)
+    serial = arms[0]
+    timings = load(timing_out / 'timing-summary.json')
+    require(timings['fixture_sha256'] == hashes and timings['fixture'] == serial['fixture'],
+            'Serial capture fixture or device differs from timing')
+    initial = timings['legs'][0]['input_state']
+    require(all(initial[key] == serial['input_state'][key] for key in ('captured_layout', 'captured_hot_valid')),
+            'Initial serial resident mapping differs from timing')
+    result = dict(serial_msprof=serial['timelines'], serial_op_summary=serial['pmu_csv'],
+                  serial_input_state=serial['input_state'], serial_lru_matches_timing=(
+                      initial['captured_lru'] == serial['input_state']['captured_lru']),
+                  serial_traffic=traffic(serial))
+    result.update(export_serial(serial, timing_out, capture_out / 'serial_business_trace.json'))
+    if capture_out == timing_out:
+        summary = capture_out / 'trace-summary.json'
+        if summary.is_file():
+            existing = load(summary)
+            existing.pop('serial_business_error', None)
+            save(summary, existing | result)
+    save(capture_out / 'serial-trace-summary.json', result)
+    print(f'SERIAL_BUSINESS_TRACE={capture_out / "serial_business_trace.json"}')
+
+
+def check_recapture(out, kvaf, cann, device):
+    provenance = load(out / 'provenance.json')
+    timings = load(out / 'timing-summary.json')
+    require((provenance['main_serial'], provenance['wide_fused']) == (MAIN, WIDE),
+            'Original capture source revisions differ')
+    require((str(kvaf), str(cann), git(kvaf, 'rev-parse', 'HEAD')) ==
+            (provenance['kvaf_root'], provenance['cann'], provenance['kvaf_commit']),
+            'Recapture must use the original KVAF and CANN')
+    require(timings['fixture']['device'] == int(str(device)), 'Recapture must use the original device')
+    stage = out / 'wide-harness'
+    require(git(stage, 'rev-parse', 'HEAD') == WIDE and
+            sha256((stage / SUPPORT / 'execution.py').read_bytes()).hexdigest() == provenance['harness_sha256'],
+            'Original staging harness changed')
 
 
 def interval(spans):
@@ -354,8 +473,7 @@ def trace(out, stage):
                   matched_doorbell_cq_prefixes=len(transfers),
                   trace_semantics='One measured replay per arm. Nested spans and concurrent lanes can overlap.')
     try:
-        result['serial_business_stages'] = serial_trace(serial['timelines'], serial['pmu_csv'],
-                                                        out / 'serial_business_trace.json')
+        result.update(export_serial(serial, out, out / 'serial_business_trace.json'))
     except ValueError as error:
         result['serial_business_error'] = str(error)
         save(out / 'trace-summary.json', result)
@@ -366,4 +484,5 @@ def trace(out, stage):
 
 if __name__ == '__main__':
     action, *paths = sys.argv[1:]
-    {'prepare': prepare, 'timing': timing, 'trace': trace}[action](*map(Path, paths))
+    {'prepare': prepare, 'timing': timing, 'trace': trace, 'serial': serial_only,
+     'check-recapture': check_recapture}[action](*map(Path, paths))
