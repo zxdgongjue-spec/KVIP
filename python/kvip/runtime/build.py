@@ -40,15 +40,28 @@ def build_failure(log, stage, returncode):
     )
 
 
-def build_libraries(*, cache_dir, cann, headers, soc):
+def build_libraries(*, cache_dir, cann, soc, headers=None, operator="lifetch", jobs=2):
     """Build one shape-independent binary per source/toolchain/SoC."""
     root = Path(__file__).resolve().parents[3] / "csrc/operators"
+    if operator == "lifetch":
+        if headers is None:
+            raise ValueError("LIFetch requires KVAF device headers")
+        source = root / "lightning_indexer_with_fetch"
+        target = "v9_bridge"
+        inputs = (source, root / "common", Path(headers))
+    elif operator == "lifetchv2":
+        source = root / operator
+        target = "lifetchv2_bridge"
+        inputs = (source,)
+    else:
+        raise ValueError(f"Unknown LIFetch operator: {operator}")
     options = dict(
         RUN_MODE="npu",
         ASCEND_CANN_PACKAGE_PATH=str(cann),
-        KVAF_INCLUDE=str(headers),
         SOC_VERSION=soc,
     )
+    if operator == "lifetch":
+        options["KVAF_INCLUDE"] = str(headers)
     digest = hashlib.sha256(json.dumps(options, sort_keys=True).encode())
     for relative in (
         "version.info",
@@ -59,27 +72,29 @@ def build_libraries(*, cache_dir, cann, headers, soc):
         if tool.is_file():
             stat = tool.stat()
             digest.update(f"{tool.resolve()}:{stat.st_size}:{stat.st_mtime_ns}".encode())
-    for directory in (root / "lightning_indexer_with_fetch", root / "common", Path(headers)):
+    for directory in inputs:
         for path in sorted(directory.rglob("*")):
             if path.is_file() and (path.suffix in (".h", ".cpp", ".py") or path.name == "CMakeLists.txt"):
                 digest.update(str(path.relative_to(directory)).encode())
                 digest.update(path.read_bytes())
-    shared_selector = root / "lidu/op_kernel/hot_slot_selection.h"
-    digest.update(str(shared_selector.relative_to(root)).encode())
-    digest.update(shared_selector.read_bytes())
+    if operator == "lifetch":
+        shared_selector = root / "lidu/op_kernel/hot_slot_selection.h"
+        digest.update(str(shared_selector.relative_to(root)).encode())
+        digest.update(shared_selector.read_bytes())
+    else:
+        digest.update(operator.encode())
     directory = Path(cache_dir) / digest.hexdigest()[:20]
     directory.mkdir(parents=True, exist_ok=True)
-    libraries = directory / "libv9_bridge.so",
+    libraries = directory / f"lib{target}.so",
     log = directory / "build.log"
     logging.getLogger("kvip").info("Universal LIFetch build: soc=%s log=%s", soc, log)
     with (directory / "build.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not (directory / "complete.json").is_file() or not all(p.is_file() for p in libraries):
             with log.open("w") as output:
-                source = root / "lightning_indexer_with_fetch"
                 for command in (
                     ["cmake", "-S", str(source), "-B", str(directory), *[f"-D{k}={v}" for k, v in options.items()]],
-                    ["cmake", "--build", str(directory), "--target", "v9_bridge", "--parallel", "2"],
+                    ["cmake", "--build", str(directory), "--target", target, "--parallel", str(jobs)],
                 ):
                     output.write(json.dumps(command) + "\n")
                     output.flush()

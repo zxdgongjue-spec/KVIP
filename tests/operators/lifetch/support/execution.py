@@ -243,7 +243,7 @@ def run_config(path, shared_pool=None):
     config = SimpleNamespace(**json.loads(path.read_text()))
     config.kvaf_root = Path(config.kvaf_root).resolve()
     config.output = path.parent
-    use_pool = config.mode in ('bench', 'diagnose')
+    use_pool = getattr(config, 'operator', 'lifetch') == 'lifetch' and config.mode in ('bench', 'diagnose')
     if use_pool and config.input == 'synthetic' and shared_pool is None:
         pool = BenchPool(config)
         misses = config.miss_percent if isinstance(config.miss_percent, list) else [config.miss_percent]
@@ -292,6 +292,11 @@ def run_config(path, shared_pool=None):
     actual = Path(kvaf.__file__).resolve()
     if not actual.is_relative_to(expected):
         raise RuntimeError(f'Wrong KVAF module: loaded {actual}; expected {expected}')
+    if getattr(config, 'operator', 'lifetch') == 'lifetchv2':
+        from v2_bench import run_v2_bench
+        code = run_v2_bench(config, path.parent)
+        atomic_json(path.parent / 'worker-result.json', dict(exit_code=code))
+        return code
     if operation == 'real' or getattr(config, 'input', 'synthetic') == 'real':
         if operation == 'real':
             from workloads import configuration

@@ -88,8 +88,8 @@ def batch_values(value):
         batches = tuple(int(item) for item in csv_values(value))
     except ValueError as error:
         raise argparse.ArgumentTypeError('BS must be comma-separated integers') from error
-    if any(not 1 <= batch <= 16 for batch in batches):
-        raise argparse.ArgumentTypeError('LIFetch supports BS1..16')
+    if any(batch < 1 for batch in batches):
+        raise argparse.ArgumentTypeError('batch sizes must be positive')
     return batches
 
 
@@ -108,6 +108,7 @@ def configuration(argv=None):
     commands = parser.add_subparsers(dest='mode', required=True)
     for mode in ('all', 'check', 'bench', 'diagnose'):
         command = commands.add_parser(mode)
+        command.add_argument('--operator', choices=('lifetch', 'lifetchv2'), default='lifetch')
         command.add_argument('--transport', choices=('urma', 'ubmem'), default='urma')
         command.add_argument('--device', type=int, default=0)
         command.add_argument('--kvaf-root', type=Path, default=ROOT / 'third_party/KVAF')
@@ -124,6 +125,8 @@ def configuration(argv=None):
             command.add_argument('--miss-percent', type=miss_values if mode == 'bench' else float)
             command.add_argument('--queries', type=int)
             command.add_argument('--batches', type=batch_values)
+            command.add_argument('--batch-per-round', type=int)
+            command.add_argument('--post-aiv-count', type=int)
             command.add_argument('--seed', type=int)
             command.add_argument('--history', type=int)
             command.add_argument('--resident', type=int)
@@ -131,10 +134,10 @@ def configuration(argv=None):
             command.add_argument('--trace-root', type=Path)
             command.add_argument('--group', type=int)
             command.add_argument('--round-range', type=round_range)
-            command.add_argument('--prefetch-tokens', type=int, default=512)
-            command.add_argument('--prefetch-rank-start', type=int, default=1024,
+            command.add_argument('--prefetch-tokens', type=int)
+            command.add_argument('--prefetch-rank-start', type=int,
                                  help='URMA initial admission rank (1..2048); progresses to 2048 by per-Q coverage')
-            command.add_argument('--intermediate-fetches', type=int, default=8)
+            command.add_argument('--intermediate-fetches', type=int)
             command.add_argument('--warmup', type=int, default=4, help='whole-graph warmup repetitions')
             command.add_argument('--iterations', type=int, default=20, help='independent complete invocations captured in one measured graph')
         if mode == 'diagnose':
@@ -148,6 +151,10 @@ def configuration(argv=None):
         return args
     if args.device < 0 or args.timeout_seconds <= 0:
         parser.error('device must be nonnegative and timeout positive')
+    if args.operator == 'lifetchv2' and (
+        args.mode != 'bench' or args.transport != 'urma' or args.input != 'synthetic'
+    ):
+        parser.error('lifetchv2 currently supports bench --transport urma --input synthetic')
     if args.mode == 'check':
         if 'all' in args.suite and len(args.suite) != 1:
             parser.error('suite all cannot be combined with individual suites')
@@ -177,10 +184,31 @@ def configuration(argv=None):
             misses = args.miss_percent if isinstance(args.miss_percent, tuple) else (args.miss_percent,)
             if any(not math.isfinite(miss) or not 0 <= miss <= 100 for miss in misses) or args.queries != 4:
                 parser.error('current full-chain fixture supports Q4 and miss in 0..100')
+            if args.operator == 'lifetchv2':
+                if any(getattr(args, name) is not None for name in
+                       ('prefetch_tokens', 'prefetch_rank_start', 'intermediate_fetches')):
+                    parser.error('prefetch options apply only to lifetch')
+                if (any(batch > 32 for batch in args.batches) or args.index_heads != 32
+                        or not TOPK <= args.history <= 524288 or args.history % BLOCK
+                        or not TOPK <= args.resident <= min(args.history, 65536) or args.resident % BLOCK
+                        or args.seed < 0 or args.warmup < 0 or args.iterations <= 0):
+                    parser.error('invalid lifetchv2 geometry or timing (Q4, 32 heads, BS1..32, 128-token alignment)')
+                args.batch_per_round = 8 if args.batch_per_round is None else args.batch_per_round
+                args.post_aiv_count = 8 if args.post_aiv_count is None else args.post_aiv_count
+                if not 1 <= args.batch_per_round <= 32 or not 4 <= args.post_aiv_count <= 60 or args.post_aiv_count % 4:
+                    parser.error('lifetchv2 requires batch-per-round in 1..32 and post-aiv-count in groups of four (4..60)')
+                return args
             if (args.history % 256 or args.resident % 256 or args.resident < 2048
                     or args.history <= args.resident + 4 or args.index_heads not in (32, 64)
                     or args.seed < 0):
                 parser.error('invalid synthetic geometry or seed')
+        if args.batch_per_round is not None or args.post_aiv_count is not None:
+            parser.error('batch-per-round and post-aiv-count apply only to lifetchv2')
+        if args.batches is not None and any(batch > 16 for batch in args.batches):
+            parser.error('lifetch supports BS1..16')
+        for name, default in (('prefetch_tokens', 512), ('prefetch_rank_start', 1024), ('intermediate_fetches', 8)):
+            if getattr(args, name) is None:
+                setattr(args, name, default)
         if not 1 <= args.prefetch_rank_start <= 2048:
             parser.error('prefetch-rank-start must be in 1..2048')
         if args.transport != 'urma' and args.prefetch_rank_start != 1024:

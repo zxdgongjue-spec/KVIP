@@ -118,3 +118,30 @@ python tests/operators/lifetch/test_lifetch.py bench --input real \
 ```
 
 每次运行结果由唯一目录保存，失败也保留已完成 case。
+
+## LIFetchV2 synthetic comparison
+
+The existing `test_lifetch.py` entry point defaults to `--operator lifetch`.
+Select `--operator lifetchv2` for synthetic URMA graph benchmarking against
+native LI, LIDU, and KVAF BatchGet. Both graph measurements exclude the
+fixture reset and have separate KVAF queue state. Per-case reports retain
+actual miss counts for both paths.
+
+```bash
+bash scripts/build.sh --operator lifetchv2 --transport urma
+source scripts/env.sh
+python tests/operators/lifetch/test_lifetch.py bench \
+  --operator lifetchv2 --transport urma --input synthetic \
+  --kvaf-server 127.0.0.1:28885 --device 4 \
+  --batches 16,32 --batch-per-round 8 --post-aiv-count 16 \
+  --queries 4 --index-heads 32 --history 131072 --resident 16384 \
+  --miss-percent 5 --warmup 4 --iterations 20 --timeout-seconds 300
+```
+
+The build and benchmark use the same source/SoC cache under
+`build/lifetch/<hash>/liblifetchv2_bridge.so`. V2 uses Q4, 32 index heads,
+BS1–32 and 128-token alignment. The comparison requires at least 2,048
+history tokens and resident slots for native LIDU. The device must have
+score AICs left after reserving the requested post AIVs in groups of four.
+V2 prefetch flags, UBmem, real trace replay, and `check`/`diagnose` modes
+are rejected by this benchmark entry.
