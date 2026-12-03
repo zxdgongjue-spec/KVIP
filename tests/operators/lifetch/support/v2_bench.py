@@ -562,6 +562,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         table = None
         runtime.shutdown()
         runtime = None
+        # The serial fixture uses its own candidate policy. These two cases
+        # assert the V2 allocation against their explicit candidate list.
+        if slot_case in {"candidate_hit", "extend_candidates"}:
+            return None, None
         runtime = create_runtime()
         table = upload_pages(runtime)
         expanded = request_table(runtime, table)
@@ -752,8 +756,10 @@ def run_v2_bench(config, directory):
         except Exception as error:
             record_case_failure(folder, error)
             raise
-        report["timing"]["native_chain"] = serial
-        report.update(execution="COMPLETED", correctness="PASS", serial_misses=counts)
+        if serial is not None:
+            report["timing"]["native_chain"] = serial
+            report["serial_misses"] = counts
+        report.update(execution="COMPLETED", correctness="PASS")
         atomic_json(folder / "report.json", report)
         checks.append(dict(case=name, correctness="PASS"))
     if config.mode == "check":
