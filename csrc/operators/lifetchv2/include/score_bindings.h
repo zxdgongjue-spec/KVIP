@@ -42,7 +42,7 @@ struct ScoreBindings {
     uint64_t pendingSlots;
     uint64_t uniqueTokens;  // Dense list per row, partitioned for mapping updates.
     uint64_t destinations;  // Physical slots in the same row-wide order.
-    uint64_t outputSlots;
+    uint64_t outputSlots;  // Per-query row-local slots (including the ABC ring).
     uint64_t rowStatus;
     uint64_t missCounts;
     uint64_t addresses;   // Canonical DDR address per row and history position.
@@ -56,8 +56,10 @@ struct ScoreBindings {
     uint32_t resident;    // At most 65,536 slots per request.
     uint32_t lruCount;
     uint64_t lruBitmap;  // Optional per-row uint32 bitmap of occupied eviction candidates.
+    uint64_t rowOwners;   // Optional uint32[batch]: output pool owner, defaults to graph row.
+    uint64_t tailBounds;  // Optional uint32[batch][2]: [committed, writeEnd) per graph row.
 };
 
-static_assert(sizeof(ScoreBindings) == 29 * sizeof(uint64_t));
+static_assert(sizeof(ScoreBindings) == 31 * sizeof(uint64_t));
 
 }  // namespace lifetchv2

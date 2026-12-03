@@ -65,9 +65,21 @@ __aicore__ inline void PublishPost(__gm__ uint32_t* state, uint32_t stage,
 
 #include "terminal_pack.h"
 
+// Same ABC ring addressing as V1's DirectTailSlot.
+struct TailRange {
+    uint32_t begin, end, capacity;
+};
+
+__simt_callee__ inline uint32_t V2TailSlot(uint32_t token, uint32_t resident, TailRange tail) {
+    if (token >= tail.begin && token < tail.end && token - tail.begin < tail.capacity) {
+        return resident + token % tail.capacity;
+    }
+    return UINT32_MAX;
+}
+
 __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PrepareV2Misses(
     __ubuf__ uint32_t* ids, uint32_t valid, uint32_t length, uint32_t resident,
-    __gm__ uint32_t* residentMap, __gm__ uint32_t* lruBitmap, __ubuf__ uint32_t* input,
+    __gm__ uint32_t* residentMap, __gm__ uint32_t* lruBitmap, TailRange tail, __ubuf__ uint32_t* input,
     __ubuf__ uint32_t* counter) {
     const uint32_t thread = AscendC::Simt::GetThreadIdx();
     const uint32_t lane = thread % 32;
@@ -76,10 +88,11 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PrepareV2Misses(
         const bool active = pos < valid;
         const uint32_t token = active ? ids[pos] : 0;
         const bool validToken = active && token < length;
-        const uint32_t slot = validToken ? asc_ldcg(residentMap + token) : UINT32_MAX;
+        const uint32_t abcSlot = validToken ? V2TailSlot(token, resident, tail) : UINT32_MAX;
+        const uint32_t slot = validToken && abcSlot == UINT32_MAX ? asc_ldcg(residentMap + token) : abcSlot;
         const uint32_t invalid = asc_ballot(active && !validToken);
         if (lane == 0 && invalid) asc_atomic_or(counter + 8, 1U);
-        const bool miss = validToken && (slot >= resident ||
+        const bool miss = validToken && abcSlot == UINT32_MAX && (slot >= resident ||
             (lruBitmap && (asc_ldcg(lruBitmap + slot / 32) & (1U << (slot % 32)))));
         const uint32_t mask = asc_ballot(miss);
         uint32_t start = 0;
@@ -94,7 +107,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PrepareV2Misses(
 // slots that neither belong to it nor hold a selected resident token.
 __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ExtendV2Lru(
     __gm__ uint32_t* selected, __gm__ uint32_t* map, uint32_t history,
-    __gm__ uint32_t* lru, uint32_t capacity, uint32_t resident, uint32_t unique,
+    __gm__ uint32_t* lru, uint32_t capacity, uint32_t resident, uint32_t unique, TailRange tail,
     __gm__ uint32_t* tokens, __gm__ uint32_t* destinations, __gm__ uint32_t* pending,
     __ubuf__ uint32_t* bitmap, __ubuf__ uint32_t* status) {
     const uint32_t thread = AscendC::Simt::GetThreadIdx();
@@ -107,7 +120,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ExtendV2Lru(
     }
     for (uint32_t i = thread; i < lifetchv2::kRowTopK; i += 512) {
         const uint32_t token = asc_ldcg(selected + i);
-        const uint32_t slot = token < history ? asc_ldcg(map + token) : UINT32_MAX;
+        const uint32_t slot = token < history && V2TailSlot(token, resident, tail) == UINT32_MAX ?
+            asc_ldcg(map + token) : UINT32_MAX;
         if (slot < resident) asc_atomic_or(bitmap + slot / 32, 1U << (slot % 32));
     }
     asc_syncthreads();
@@ -196,6 +210,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     auto queryLengths = reinterpret_cast<__gm__ const uint32_t*>(args->queryLengths);
     auto keyLengths = reinterpret_cast<__gm__ const uint32_t*>(args->keyLengths);
     auto queryEnds = reinterpret_cast<__gm__ const uint32_t*>(args->queryEnds);
+    const auto rowOwners = reinterpret_cast<__gm__ const uint32_t*>(args->rowOwners);
+    const auto tailBounds = reinterpret_cast<__gm__ const uint32_t*>(args->tailBounds);
     auto readyFlags = reinterpret_cast<__gm__ uint64_t*>(args->ready);
     auto allState = reinterpret_cast<__gm__ uint32_t*>(args->postState);
     auto trace = reinterpret_cast<__gm__ PostTrace*>(args->postTrace);
@@ -295,7 +311,13 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             auto destinations = reinterpret_cast<__gm__ uint32_t*>(args->destinations) + rowBase;
             auto lru = reinterpret_cast<__gm__ uint32_t*>(args->lru) + uint64_t(row) * args->lruCount;
             auto addresses = reinterpret_cast<__gm__ uint64_t*>(args->addresses) + mapBase;
-            const uint64_t outputBase = uint64_t(row) * args->outputStride;
+            const uint32_t owner = rowOwners ? rowOwners[row] : row;
+            const uint64_t outputBase = uint64_t(owner) * args->outputStride;
+            TailRange tail{};
+            if (tailBounds) {
+                tail = {tailBounds[row * 2], tailBounds[row * 2 + 1],
+                        args->outputStride > args->resident ? args->outputStride - args->resident : 0U};
+            }
             const uint32_t tokenBytes = args->tokenBytes;
             const uint32_t capacity = args->lruCount;
             const auto bitmap = args->lruBitmap ?
@@ -304,11 +326,15 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             Duplicate(control, 0U, 16);
             PipeBarrier<PIPE_ALL>();
             auto workers = Simt::Dim3{512,1,1};
-            Simt::VF_CALL<PrepareV2Misses>(workers, idsUb, valid, visible, args->resident, map, bitmap,
+            Simt::VF_CALL<PrepareV2Misses>(workers, idsUb, valid, visible, args->resident, map, bitmap, tail,
                 reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), controlUb);
             PipeBarrier<PIPE_ALL>();
             uint32_t status = control.GetValue(8);
-            if (outputBase + args->resident > UINT32_MAX) status |= 1U;
+            const uint64_t outputEnd = outputBase + (tail.begin < tail.end ? args->outputStride : args->resident);
+            if (outputEnd > UINT32_MAX || (tail.begin < tail.end &&
+                    (!tail.capacity || !tokenBytes || outputEnd > leaderEntity->local_hbm_size / tokenBytes))) {
+                status |= static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
+            }
             const uint32_t misses = status ? 0 : control.GetValue(0);
             uint32_t unique = 0;
             {
@@ -317,7 +343,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 Simt::VF_CALL<PackUniqueLocal>(workers,
                     reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), misses, q, pending,
                     reinterpret_cast<__ubuf__ uint32_t*>(packed.GetPhyAddr()), controlUb,
-                    state + kCursorLine * kPostWords, lru, capacity, tokens, destinations,
+                    state + kCursorLine * kPostWords, lru, capacity, args->resident, tokens, destinations,
                     templateWords, reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()), state);
                 PipeBarrier<PIPE_ALL>();
                 unique = control.GetValue(13);
@@ -329,7 +355,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 if (!q) {
                     Simt::VF_CALL<ExtendV2Lru>(workers,
                         reinterpret_cast<__gm__ uint32_t*>(args->selected) + rowBase, map, history,
-                        lru, capacity, args->resident, unique, tokens, destinations, pending,
+                        lru, capacity, args->resident, unique, tail, tokens, destinations, pending,
                         reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), controlUb + 8);
                     PipeBarrier<PIPE_ALL>();
                     PublishPost(own, SlotsExpanded, control.GetValue(8), 0);
@@ -347,7 +373,6 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             if (!status && !q && unique) {
                 const uint32_t depth = entity->sq_depth;
                 const uint64_t used = nextHead - retiredHead;
-                const uint64_t outputEnd = outputBase + args->resident;
                 const auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
                 if (depth < 2 || (depth & (depth - 1)) || entity->cq_depth <= requestWindow ||
                     used >= depth || unique >= depth - used) {
