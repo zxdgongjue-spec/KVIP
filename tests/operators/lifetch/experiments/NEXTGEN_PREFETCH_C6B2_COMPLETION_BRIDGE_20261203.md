@@ -582,3 +582,102 @@ C6B-3 应新增独立的 Completion Bridge runtime test，至少分为两个隔�
 完成 C6B-3A 后再推进 C6B-3B；C6B-3B 通过后才进入 CQ Timeout / Queue Error / Poison 注入与 Graph Replay。
 
 **当前阶段状态：C6B-2 构建、v9_bridge 链接、Artifact Audit 均 PASS；C6B-3 设备运行时尚未开始。**
+
+
+## 12. R11 Artifact Audit 实际执行结果（2026-12-03）
+
+### 12.1 源码身份
+
+用户在 A5 执行 Artifact Audit：
+
+- Worktree：`/tmp/KVIP-prefetch-c6b2-host-guard-20261203`
+- HEAD：`f6a6cb480cc39dc02afd3bf691b40030f92e2078`
+- `git status --short`：无输出，工作树干净。
+- Build：`/tmp/nextgen-prefetch-c6b2-host-guard-r11/build`
+
+### 12.2 最终共享库
+
+定位到：
+
+`/tmp/nextgen-prefetch-c6b2-host-guard-r11/build/libv9_bridge.so`
+
+`file` 确认：
+
+- ELF 64-bit LSB shared object
+- ARM aarch64
+- dynamically linked
+- stripped
+
+`readelf -h` 确认：
+
+- Class：ELF64
+- Data：Little Endian
+- Type：DYN（Shared object）
+- Machine：AArch64
+
+### 12.3 Service 产物
+
+实际清单包含：
+
+- `build/lib/libnextgen_prefetch_service_kernel.a`
+- Service Host Bisheng object
+- Service AIC/AIV device object
+- `build/include/nextgen_prefetch_service_kernel/aclrtlaunch_v9_nextgen_prefetch_service_kernel.h`
+- `build/auto_gen/nextgen_prefetch_service_kernel/auto_gen_nextgen_prefetch_service.cpp`
+
+结合 R11 的 Service Kernel 和 v9_bridge 构建日志，确认 Service 目标已进入最终桥接库构建链。
+
+### 12.4 动态导出符号
+
+`nm -D --defined-only libv9_bridge.so | c++filt` 确认：
+
+- `aclrtlaunch_v9_streaming_resolve_update_nextgen`
+- `kvip_nextgen_prefetch_pipeline_launch`
+- `kvip_nextgen_prefetch_service_launch`
+
+三个入口均存在。
+
+共享库 SHA256：
+
+`6285142473e3cf5b60dcbf8bb7a8bfcea07159d2027f5ad7e575351517137313`
+
+### 12.5 Artifact Audit 结论
+
+本次 Artifact Audit 实际执行通过：
+
+- 源码工作树干净且 Commit 身份明确。
+- `libv9_bridge.so` 已生成，ELF 架构与 A5 AArch64 一致。
+- Service 静态库、Host Stub/Host object、AIC/AIV device object 和生成的 Launch ABI 头文件存在。
+- Production Pipeline、Service Diagnostic Launch、NextGen Resolver Launch 三个动态符号均已导出。
+- 共享库 SHA256 已记录。
+
+仍未验证：
+
+- `ldd -r` 动态依赖闭包与运行时重定位。
+- 目标进程对该共享库的实际 `dlopen`。
+- Pipeline 在 A5 上的实际 Kernel Launch。
+- 非空 WQE 提交、唯一 CQ Drain 和 Completion 发布。
+- NoWork、Queue Error、CQ Timeout、Poison 与 Graph Replay 状态隔离。
+
+因此本节只将 **R11 Artifact Audit 标记为 PASS**，不将其等同于 C6B-3 Device Runtime PASS 或生产准入。
+
+### 12.6 下一步：C6B-3 Runtime Harness 开发
+
+当前仓库只有 P0 Candidate/Finalize 设备测试：
+
+- `nextgen_prefetch_p0_device_runtime_test.py`
+- `run_nextgen_prefetch_p0_a5_runtime.sh`
+
+该测试明确不覆盖 WQE submission、Streaming Resolver 或 CQ。不得复用其 PASS 作为 Completion Bridge 的运行时证据。
+
+C6B-3 应新增独立的 Completion Bridge runtime harness。开发顺序：
+
+1. 首先审计并实现 B16 NoWork Eager，使用真实 Pipeline API 和真实 Resolver，但不提交 WQE、不等待 CQE。
+2. 确认 16 个 RequestState 的 generation、phase、error、NoWork flag 和计数；同时检查 Row.pending 与 Resolver Row Error。
+3. NoWork PASS 后，再设计真实 KVAF V1 Entity/SQ/CQ/URMA 的非空 WQE Eager 测试。
+4. 非空测试必须由原 Generic LI Resolver 作为唯一 CQ Consumer；禁止测试自行 Drain CQ 或伪造完成计数。
+5. 再分别覆盖 Queue Error、CQ Timeout、Queue Poison 和 B16 Graph Replay。
+
+在 NoWork fixture 尚未证明满足 Context/Resolver 的完整 ABI 和内存生命周期前，不得直接调用 Pipeline；先完成 Host-side fixture ABI 审计和设备内存布局检查。
+
+**当前阶段：R11 Artifact Audit PASS；C6B-3 Completion Bridge 运行时 Harness 尚待开发，设备端 WQE/CQ 仍未验证。**
