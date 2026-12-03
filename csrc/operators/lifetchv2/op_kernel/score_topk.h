@@ -32,6 +32,7 @@ public:
         pipe.InitBuffer(merge_, (kCount + kChunk) * sizeof(uint16_t));
         pipe.InitBuffer(indices_, (kCount + 64) * sizeof(uint32_t));
         pipe.InitBuffer(scores_, kCount * sizeof(uint16_t));
+        pipe.InitBuffer(otherChunk_, kChunk * sizeof(uint16_t));
         pipe.InitBuffer(scratch_, topk_.GetSharedTmpBufferSize());
         auto storage = scratch_.Get<uint32_t>();
         auto indices = indices_.Get<uint32_t>();
@@ -39,7 +40,7 @@ public:
     }
 
     __aicore__ inline AscendC::LocalTensor<uint32_t> Select(
-        AscendC::GlobalTensor<uint16_t> input, uint32_t length, uint64_t* timing = nullptr) {
+        AscendC::GlobalTensor<uint16_t> input, uint32_t length, uint64_t* timing, AscendC::LocalTensor<uint16_t> firstChunk) {
         using namespace AscendC;
         auto indices = indices_.Get<uint32_t>();
         if (length <= kCount) {
@@ -55,43 +56,45 @@ public:
         auto merged = merge_.Get<uint16_t>();
         auto scores = scores_.Get<uint16_t>();
         const uint32_t chunks = 1 + (length - 1) / kChunk;
+        LocalTensor<uint16_t> staging[2]{firstChunk, otherChunk_.Get<uint16_t>()};
+        SubmitCopy(input, length, 0, staging[0]);
         for (uint32_t i = 0; i < chunks; ++i) {
-            const uint32_t start = i * kChunk;
-            const uint32_t remaining = length - start;
+            auto current = staging[i % 2];
+            const uint32_t remaining = length - i * kChunk;
             const uint32_t size = remaining < kChunk ? remaining : kChunk;
             const uint32_t prefix = i ? kCount : 0;
             const uint32_t aligned = (size + kAlignment - 1) / kAlignment * kAlignment;
             const uint64_t loadBegin = timing ? GetSystemCycle() : 0;
-            if (i) {
-                DataCopy(merged, scores, kCount);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            // Load the next block while the vector pipe reads this one.
+            if (i + 1 < chunks) {
+                SubmitCopy(input, length, i + 1, staging[(i + 1) % 2]);
             }
             if (size != aligned) {
-                const uint32_t last = size / kAlignment * kAlignment;
-                Duplicate(merged[prefix + last], uint16_t{0}, aligned - last);
+                const uint32_t copied = (size + 15) / 16 * 16;
+                if (copied < aligned) Duplicate(current[copied], uint16_t{0}, aligned - copied);
+                PipeBarrier<PIPE_V>();
+            }
+            if (timing) timing[0] += GetSystemCycle() - loadBegin;
+            bool keep = false;
+            if (i) {
+                auto maximum = indices[kCount].ReinterpretCast<uint16_t>();
+                ChunkMax(reinterpret_cast<__ubuf__ uint16_t*>(current.GetPhyAddr()),
+                         reinterpret_cast<__ubuf__ uint16_t*>(maximum.GetPhyAddr()), aligned);
+                SetFlag<HardEvent::V_S>(EVENT_ID0);
+                WaitFlag<HardEvent::V_S>(EVENT_ID0);
+                keep = maximum.GetValue(0) < topk_.Cutoff();
+            }
+            if (keep) {
+                topk_.KeepPrevious(i, i + 1 == chunks);
+            } else {
+                if (i) DataCopy(merged, scores, kCount);
+                DataCopy(merged[prefix], current, aligned);
+                PipeBarrier<PIPE_V>();
+                topk_(merged, indices, scores, prefix + aligned, i, chunks, timing ? timing + 1 : nullptr);
             }
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-            const DataCopyExtParams copy{1, size * uint32_t(sizeof(uint16_t)), 0, 0, 0};
-            const DataCopyPadExtParams<uint16_t> pad{true, 0, 0, 0};
-            DataCopyPad(merged[prefix], input[start], copy, pad);
-            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            if (timing) {
-                PipeBarrier<PIPE_ALL>();
-                timing[0] += GetSystemCycle() - loadBegin;
-            }
-            if (i) {
-                auto maximum = indices[kCount].ReinterpretCast<uint16_t>();
-                ChunkMax(reinterpret_cast<__ubuf__ uint16_t*>(merged[prefix].GetPhyAddr()),
-                         reinterpret_cast<__ubuf__ uint16_t*>(maximum.GetPhyAddr()), aligned);
-                PipeBarrier<PIPE_ALL>();
-                // Strict comparison retains the native selection order for ties.
-                if (maximum.GetValue(0) < topk_.Cutoff()) {
-                    topk_.KeepPrevious(i, i + 1 == chunks);
-                    continue;
-                }
-            }
-            topk_(merged, indices, scores, prefix + aligned, i, chunks, timing ? timing + 1 : nullptr);
         }
         PipeBarrier<PIPE_ALL>();
         return indices;
@@ -108,7 +111,18 @@ public:
 
 
 private:
-    AscendC::TBuf<AscendC::TPosition::VECCALC> merge_, indices_, scores_, scratch_;
+    __aicore__ inline void SubmitCopy(AscendC::GlobalTensor<uint16_t> input, uint32_t length,
+                                     uint32_t chunk, AscendC::LocalTensor<uint16_t> target) {
+        using namespace AscendC;
+        const uint32_t start = chunk * kChunk;
+        const uint32_t remaining = length - start;
+        const uint32_t size = remaining < kChunk ? remaining : kChunk;
+        const DataCopyExtParams copy{1, size * uint32_t(sizeof(uint16_t)), 0, 0, 0};
+        const DataCopyPadExtParams<uint16_t> pad{true, 0, 0, 0};
+        DataCopyPad(target, input[start], copy, pad);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    }
+    AscendC::TBuf<AscendC::TPosition::VECCALC> merge_, indices_, scores_, scratch_, otherChunk_;
     topk::LITopk<uint16_t> topk_;
 };
 

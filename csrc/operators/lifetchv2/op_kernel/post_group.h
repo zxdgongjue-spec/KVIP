@@ -219,7 +219,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             const uint32_t valid = Shorter(visible, kTopK);
             const bool topkDetail = timings && timings->topkDetail;
             uint64_t topkTicks[3]{};
-            auto ids = select.Select(scores[uint64_t(index) * stride], visible, topkDetail ? topkTicks : nullptr);
+            auto ids = select.Select(scores[uint64_t(index) * stride], visible, topkDetail ? topkTicks : nullptr, post.ReinterpretCast<uint16_t>());
             const auto writeBegin = topkDetail ? GetSystemCycle() : 0;
             const auto idsUb = reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr());
             const uint64_t rowBase = uint64_t(row) * kRowTopK;
