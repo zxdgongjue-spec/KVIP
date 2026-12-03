@@ -15,7 +15,7 @@ sys.path[:0] = [
 ]
 
 from reporting import timing_summary  # noqa: E402
-from smoke import PAGE, QUERIES, main as smoke_main  # noqa: E402
+from smoke import PAGE, QUERIES, TOKEN_BYTES, main as smoke_main  # noqa: E402
 
 
 def serial_benchmark(config, torch, torch_npu, runtime, view, device, payload,
@@ -65,7 +65,30 @@ def serial_benchmark(config, torch, torch_npu, runtime, view, device, payload,
 
     def validate():
         nonlocal counts
-        counts = native.verify(selected)[:-1]
+        try:
+            counts = native.verify(selected)[:-1]
+        except ValueError as error:
+            if not str(error).startswith("native_mtp_payload_mismatch:"):
+                raise
+            total = int(native.total.cpu().item())
+            row = int(str(error).rsplit("=", 1)[1])
+            forward = native.forward[row].cpu().long()
+            ids = selected.reshape(config.batch, -1)[row].cpu().long().unique()
+            output = native.output.reshape(config.batch, resident, TOKEN_BYTES)[row].cpu()
+            mismatched = ids[(output[forward[ids]] != payload[ids]).any(dim=1)][:4]
+            destinations = native.outputs[:total].cpu()
+            indices = native.indices[:total].cpu()
+            offsets = native.offsets[:total].cpu()
+            details = []
+            for token in mismatched.tolist():
+                slot = int(forward[token])
+                matches = (destinations == row * resident + slot).nonzero().flatten()
+                descriptors = [(int(indices[i]), int(offsets[i])) for i in matches[:4]]
+                details.append(dict(token=token, slot=slot, initial_slot=int(initial_cpu[row, token]),
+                                    expected_source=(row * pages + token // PAGE, token % PAGE * TOKEN_BYTES),
+                                    descriptors=descriptors, actual_first_bytes=output[slot, :8].tolist(),
+                                    expected_first_bytes=payload[token, :8].tolist()))
+            raise ValueError(f"{error}; total={total}; first mismatches={details}") from error
         rows = selected.cpu().reshape(config.batch, -1).long()
         demand = [ids[initial_cpu[row, ids] < 0].unique().numel() for row, ids in enumerate(rows)]
         if counts != demand:

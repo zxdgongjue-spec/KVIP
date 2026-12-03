@@ -109,29 +109,35 @@ def run(config, report, *, serial_benchmark=None):
     get = kvaf.GetExecutionConfig("urma", "aiv", "direct")
     put = kvaf.PutExecutionConfig("urma", "aiv")
     binary_root = config.kvaf_root / "build-npu" / "bin"
-    runtime = kvaf.NpuRuntime(
-        batch_get_token_bytes=TOKEN_BYTES, batch_get_tokens_per_block=PAGE,
-        device_id=config.device, transport_mode="urma", default_get=get, default_put=put,
-        get_resources=[(get, kvaf.ExecutionResources(
-            cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o")))],
-        put_resources=[(put, kvaf.ExecutionResources(
-            cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_put_kernels.o")))],
-    )
+    def create_runtime():
+        return kvaf.NpuRuntime(
+            batch_get_token_bytes=TOKEN_BYTES, batch_get_tokens_per_block=PAGE,
+            device_id=config.device, transport_mode="urma", default_get=get, default_put=put,
+            get_resources=[(get, kvaf.ExecutionResources(
+                cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o")))],
+            put_resources=[(put, kvaf.ExecutionResources(
+                cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_put_kernels.o")))],
+        )
+
+    def upload_pages(runtime, source, keys):
+        runtime.link_to(config.kvaf_server)
+        runtime.initialize((pages + 2) * block_bytes, block_bytes)
+        for first in range(0, pages, 128):
+            chunk = keys[first:first + 128]
+            runtime.batch_put(chunk, source, [k * block_bytes for k in chunk], [block_bytes] * len(chunk))
+            stream.synchronize()
+        return runtime.prepare_access_table(keys)
+
+    runtime = create_runtime()
     if not callable(getattr(runtime, "get_graph_urma_resources", None)):
         raise RuntimeError("Use the KVAF build with KVIP's URMA graph-resource binding")
     lease = table = graph = None
     cleanup_safe = True
     try:
-        runtime.link_to(config.kvaf_server)
-        runtime.initialize((pages + 2) * block_bytes, block_bytes)
         payload = torch.randint(0, 256, (history, TOKEN_BYTES), dtype=torch.uint8)
         source = payload.to(device)
         keys = list(range(pages))
-        for first in range(0, pages, 128):
-            chunk = keys[first:first + 128]
-            runtime.batch_put(chunk, source, [k * block_bytes for k in chunk], [block_bytes] * len(chunk))
-            stream.synchronize()
-        table = runtime.prepare_access_table(keys)
+        table = upload_pages(runtime, source, keys)
         view = runtime.access_table_view(table, device="npu")
         offsets = torch.arange(PAGE, dtype=torch.int64, device=device) * TOKEN_BYTES
         addresses = (view.addresses[:pages].to(torch.int64).reshape(-1, 1) + offsets).reshape(1, history)
@@ -463,7 +469,14 @@ def run(config, report, *, serial_benchmark=None):
                 graph = None
             runtime.end_get_graph(lease, stream, discard_result=True)
             lease = None
-            report("Running native LI + LIDU + BatchGet after V2 validation")
+            runtime.release_access_table(table)
+            table = None
+            runtime.shutdown()
+            runtime = None
+            report("Running native LI + LIDU + BatchGet with independent KVAF queues")
+            runtime = create_runtime()
+            table = upload_pages(runtime, source, keys)
+            view = runtime.access_table_view(table, device="npu")
             serial = serial_benchmark(
                 config, torch, torch_npu, runtime, view, device, payload,
                 (query, key, weights, qscale, kscale, qlength, klength, page_table),
@@ -488,7 +501,8 @@ def run(config, report, *, serial_benchmark=None):
                 runtime.end_get_graph(lease, stream, discard_result=True)
             if table is not None:
                 runtime.release_access_table(table)
-            runtime.shutdown()
+            if runtime is not None:
+                runtime.shutdown()
 
 
 def main(argv=None, *, serial_benchmark=None):
