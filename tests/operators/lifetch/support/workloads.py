@@ -185,9 +185,11 @@ def configuration(argv=None):
             parser.error('prefetch-rank-start must be in 1..2048')
         if args.transport != 'urma' and args.prefetch_rank_start != 1024:
             parser.error('prefetch-rank-start requires the URMA ranked prefetch path')
-        if (args.warmup < 0 or args.iterations <= 0 or not 1 <= args.intermediate_fetches <= 32
+        minimum_windows = 0 if args.transport == 'urma' else 1
+        if (args.warmup < 0 or args.iterations <= 0
+                or not minimum_windows <= args.intermediate_fetches <= 32
                 or not 0 <= args.prefetch_tokens <= 2048
-                or args.prefetch_tokens % args.intermediate_fetches):
+                or (args.intermediate_fetches and args.prefetch_tokens % args.intermediate_fetches)):
             parser.error('invalid timing or prefetch configuration')
     if args.mode == 'diagnose':
         if 'all' in args.stages and len(args.stages) != 1:

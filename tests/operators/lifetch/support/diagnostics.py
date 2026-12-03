@@ -2164,7 +2164,12 @@ def decode_terminal_timeline(rows, clock_mhz):
             cursor = end
         cores.append(dict(block=b*4+q, role=f'terminal b{b} Q{q+1}',
             start_us=(t[0]-origin)/clock_mhz, end_us=(t[10]-origin)/clock_mhz,
-            duration_us=(t[10]-t[0])/clock_mhz, stages=stages))
+            duration_us=(t[10]-t[0])/clock_mhz, stages=stages,
+            phase_ticks=dict(
+                output_plan=t[12]-t[11], output_write=t[7]-t[12],
+                wqe_prepare=t[13]-t[7] if t[13] else t[14]-t[7],
+                wqe_write=t[14]-t[13] if t[13] else 0,
+                wqe_publish=t[4]-t[14])))
     last = max(cores, key=lambda core: core['end_us'])
     return dict(clock_mhz=clock_mhz, cores=cores, last_block=last['block'],
                 observed_span_us=last['end_us'])
