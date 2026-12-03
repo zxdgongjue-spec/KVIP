@@ -235,3 +235,60 @@ Descriptor、Generation、State、Queue 或 Row 状态校验失败时：
 生产准入前必须确认：唯一 CQ Consumer、Completion 状态闭环、错误传播、Graph Replay 重用和多请求隔离全部通过设备验证。
 
 ---
+
+
+## 8. A5 新工作树静态验收结果（2026-12-03）
+
+用户已在 A5 环境从远端拉取本分支，并创建独立验证工作树：
+
+- Worktree：\`/tmp/KVIP-prefetch-c6b2-verify-20261203\`
+- HEAD：\`dd8c7c0291c7b60b69540656802253fa5659052b\`
+- 工作区：detached HEAD
+- \`git diff --check\`：PASS
+
+实际执行两个契约测试：
+
+- \`nextgen_prefetch_service_contract_test.py\`：28/28 PASS
+- \`nextgen_prefetch_completion_contract_test.py\`：16/16 PASS
+- 合计：44/44 PASS
+
+两个测试均输出各自的终态标记：
+
+- \`NEXTGEN_PREFETCH_SERVICE_CONTRACT_PASS\`
+- \`NEXTGEN_PREFETCH_COMPLETION_CONTRACT_PASS\`
+
+这次结果是用户在 A5 新工作树中实际运行的测试结果，不再只是远端源码的静态条件核对。
+
+### 8.1 CQ Batch 计数的补充源码审计
+
+复核 \`op_kernel/prefetch.h\` 中的 \`SubmitBatchedJobs()\` 和 \`BatchBuild()\`：
+
+1. \`SubmitBatchedJobs()\` 按 \`rt_postBank\` 分片构建并写入 SQ。
+2. 所有分片完成后，统一更新 Queue Producer。
+3. 随后对该请求发布一次 Doorbell。
+4. \`BatchBuild()\` 仅在最后一个 WQE 分片完成时，将该请求的 \`Row.pending\` 增加一次。
+
+因此，在当前 Service 每个请求只调用一次 \`SubmitBatchedJobs()\` 的实现下：
+
+- \`submitted_wqes = accepted\` 表示本次请求提交的 WQE 数。
+- \`submitted_batches = 1\` 表示本次请求产生的一个待完成 CQ Batch。
+- Generic Resolver 按 \`Row.pending\` 消费该 CQ Batch。
+
+该计数关系与现有 Generic LI 提交协议一致。该结论是源码调用路径审计结果，仍需设备运行时验证 CQ 实际完成行为。
+
+### 8.2 当前验证边界更新
+
+已经完成：
+
+- 新分支拉取与 HEAD 核对。
+- Service / Completion 两套 A5 静态契约测试。
+- CQ Batch 计数关系的源码审计。
+
+仍未完成：
+
+- 新工作树的 R9 overlay 完整构建。
+- Eager 正常 WQE / CQ 运行时验证。
+- NoWork、CQ Timeout、Queue Error 的设备端验证。
+- B16 Graph Replay 连续多轮状态隔离验证。
+
+当前阶段状态：**C6B-2 静态验收 PASS，进入 C6B-3 构建与设备验证准备；尚未生产准入。**
