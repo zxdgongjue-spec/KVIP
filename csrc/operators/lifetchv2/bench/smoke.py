@@ -152,12 +152,30 @@ def run(config, report):
         code = copy(snapshot, len(snapshot), entities, len(snapshot), 2)
         if code:
             raise RuntimeError(f"KVAF entity read failed ({code})")
-        jetty_fields = []
+        jetty_fields, terminal_fields, template_bytes = [], [], bytearray()
         for lane in range(lanes):
             entity = struct.unpack_from("<24Q", snapshot, lane * ENTITY_BYTES)
             delta = entity[17] - entity[1] if entity[17] else 0
-            jetty_fields.extend([entities + lane * ENTITY_BYTES, queues + lane * QUEUE_BYTES, delta])
+            entity_address = entities + lane * ENTITY_BYTES
+            queue_address = queues + lane * QUEUE_BYTES
+            jetty_fields.extend([entity_address, queue_address, delta])
+            terminal_fields.extend([entity_address, queue_address, entity[4]])
+            fields = struct.unpack_from("<48I", snapshot, lane * ENTITY_BYTES)
+            template = bytearray(128)
+            struct.pack_into("<9I", template, 4, 6 << 8,
+                             (fields[20] & 0xffffff) | 0x1000000, fields[6] & 0xfffff,
+                             *fields[22:26], fields[7], 0)
+            struct.pack_into("<QIIQ", template, 40, delta & ((1 << 64) - 1),
+                             TOKEN_BYTES, fields[12], entity[4])
+            struct.pack_into("<I", template, 68, fields[19])
+            struct.pack_into("<Q", template, 96, entity[7])
+            template_bytes.extend(template)
         jettys = words(jetty_fields)
+        terminal_args = words(terminal_fields)
+        templates = torch.frombuffer(template_bytes, dtype=torch.int32).to(device)
+        inactive_routes = words([0] * (32 * 2))
+        routes = words([0] * 20 + [inactive_routes.data_ptr()] * 2)
+        terminal_posts = scratch((batch, QUERIES, 32))
 
         def fp8(*shape):
             raw = torch.rand(shape).to(torch.float8_e4m3fn).view(torch.uint8)
@@ -174,12 +192,10 @@ def run(config, report):
         scores = torch.empty((batch, QUERIES, history), dtype=torch.int16, device=device)
         ready = torch.empty((batch, 2 * (config.aic_count - lanes // 2), 16),
                             dtype=torch.int64, device=device)
-        post_state = scratch((batch, 13, 32))
-        hit_slots = scratch((batch, QUERIES, (resident + 255) // 256 * 8))
-        packed_lru = scratch((batch, resident))
+        post_state = scratch((batch, 29, 32))
         selected = scratch((batch, QUERIES, TOPK))
         mapping = scratch((batch, history))
-        initial_lru = torch.arange(resident, dtype=torch.int32).repeat(batch, 1)
+        max_seeded_slots = 0
         pending = scratch((batch, history))
         tokens = scratch((batch, QUERIES, TOPK))
         destinations = scratch(tokens.shape)
@@ -208,11 +224,12 @@ def run(config, report):
                 ids = ids[:count].long()
                 initial_map[row, ids] = torch.arange(count, dtype=torch.int32)
                 initial_inverse[row, :count] = ids.to(torch.int32)
-                # Preserve the seeded payload across replays even when a
-                # cutoff tie changes which of those tokens this call uses.
-                initial_lru[row, :count] = -1
+                max_seeded_slots = max(max_seeded_slots, count)
                 output[row * resident:row * resident + count].copy_(payload[ids].to(device))
-        lru = initial_lru.to(device)
+        # All rows seed a prefix of slots. Give the V1 packer the free
+        # suffix directly, with no holes and no occupied slots.
+        lru_count = resident - max_seeded_slots
+        lru = torch.arange(max_seeded_slots, resident, dtype=torch.int32).repeat(batch, 1).to(device)
         initial_map_device = initial_map.to(device)
         initial_inverse_device = initial_inverse.to(device)
 
@@ -224,8 +241,9 @@ def run(config, report):
         binding = words([*(tensor.data_ptr() for tensor in inputs), 0,
                          *(tensor.data_ptr() for tensor in work),
                          post_trace.data_ptr() if post_trace is not None else 0,
-                         post_state.data_ptr(), hit_slots.data_ptr(), packed_lru.data_ptr(),
-                         TOKEN_BYTES | (resident << 32), resident | (resident << 32)])
+                         post_state.data_ptr(), terminal_args.data_ptr(), templates.data_ptr(),
+                         terminal_posts.data_ptr(), routes.data_ptr(),
+                         TOKEN_BYTES | (resident << 32), resident | (lru_count << 32)])
 
         def submit(on_stream):
             code = launch(on_stream.npu_stream, binding.data_ptr(),

@@ -24,7 +24,7 @@ static_assert(sizeof(PostTrace) == 128);
 constexpr uint32_t kPostQueries = 4;
 constexpr uint32_t kPostLineWords = 32;
 enum PostWord : uint32_t { Stage, Error, MissCount, CqError };
-enum PostStage : uint32_t { Classified = 1, LruReady, Compacted, Validated, Posted, Completed };
+enum PostStage : uint32_t { Classified = 1, Compacted, Validated, Posted, Completed };
 
 struct ScoreBindings {
     uint64_t query;
@@ -51,15 +51,17 @@ struct ScoreBindings {
     uint64_t slotToToken;
     uint64_t jettys;      // Exactly one JettyBinding per post AIV.
     uint64_t postTrace;  // Optional PostTrace[batch][4].
-    uint64_t postState;  // uint32[batch][13][32]: four Q states, eight pack flags, one cursor.
-    uint64_t hitSlots;   // Per-Q protected resident bitmap.
-    uint64_t packedLru;  // Dense, protected V1 LRU prefix for each request.
+    uint64_t postState;  // uint32[batch][29][32].
+    uint64_t terminalArgs;  // Per-AIV V1 queue arguments.
+    uint64_t templates;     // Per-AIV V1 WQE templates.
+    uint64_t terminalPosts; // Per-row/Q V1 publish records.
+    uint64_t routes;        // V1 output routing descriptor with inactive routes for V2.
     uint32_t tokenBytes;
     uint32_t outputStride;
     uint32_t resident;    // At most 65,536 slots per request.
     uint32_t lruCount;
 };
 
-static_assert(sizeof(ScoreBindings) == 29 * sizeof(uint64_t));
+static_assert(sizeof(ScoreBindings) == 31 * sizeof(uint64_t));
 
 }  // namespace lifetchv2

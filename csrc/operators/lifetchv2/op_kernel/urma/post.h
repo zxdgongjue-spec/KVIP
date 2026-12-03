@@ -121,20 +121,49 @@ __simd_vf__ inline void FinalBuild(uint32_t rt_tokenBytes,__ubuf__ uint32_t* rem
     }
 }
 
-__aicore__ inline bool WriteReservedWqes(uint32_t rt_tokenBytes, LocalTensor<uint32_t> slots, LocalTensor<uint32_t> words,
-    LocalTensor<uint32_t> remoteLow, LocalTensor<uint32_t> remoteHigh, LocalTensor<uint32_t> cfg,
-    uint32_t count, uint32_t bankSize, uint64_t originalHead) {
+struct KvafExecuteBatchGetKernelArgs {
+    uint64_t channel_entity, queue_state, output;
+};
+using KvafBatchGetQueueState = UrmaQueueState;
+using KvafBatchGetDirectUrmaEntity = UrmaEntity;
+struct Row;
+struct alignas(128) FinalPost {
+    uint32_t count, pending, error, deferred, descriptor, nonconflicting;
+    uint64_t head;
+};
+namespace kvaf_device {
+struct PendingPost {
+    uint64_t doorbell, queueAddress, nextHead;
+    uint32_t event;
+};
+__aicore__ inline void CommitPostScalarStage(const PendingPost* pending) {
+    WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+    auto queue = reinterpret_cast<__gm__ UrmaQueueState*>(pending->queueAddress);
+    queue->sq_producer_index = pending->nextHead;
+    st_dev(uint32_t(pending->nextHead), reinterpret_cast<__gm__ uint32_t*>(pending->doorbell), 0);
+}
+}
+
+__aicore__ inline bool WriteReservedWqes(uint32_t rt_tokenBytes,uint64_t entityAddress,uint64_t queueAddress,uint64_t output,LocalTensor<uint32_t> slots,LocalTensor<uint32_t> words,
+    LocalTensor<uint32_t> remoteLow,LocalTensor<uint32_t> remoteHigh,LocalTensor<uint32_t> cfg,uint32_t count,uint32_t bankSize,bool final,__gm__ Row* row,uint32_t offset,uint32_t total,__gm__ uint32_t* boundTemplate,uint64_t originalHead) {
     if(!count)return false;
-    auto cfg64=cfg.ReinterpretCast<uint64_t>();uint64_t head=originalHead;
+    auto cfg64=cfg.ReinterpretCast<uint64_t>();uint64_t head=originalHead+offset;
+#ifdef KVIP_KVAF_URMA_REGISTERED_BASE
+    auto entity=reinterpret_cast<__gm__ const KvafBatchGetDirectUrmaEntity*>(entityAddress);
+    cfg64.SetValue(5,entity->registered_base-entity->remote_host_ddr_address);
+#endif
     uint32_t sqDepth=cfg.GetValue(17);uint64_t sqAddress=cfg64.GetValue(12);
+    if(final && (head>UINT64_MAX-count || count>=sqDepth))return false;
     SetFlag<HardEvent::S_V>(EVENT_ID0);WaitFlag<HardEvent::S_V>(EVENT_ID0);
     GlobalTensor<uint32_t> sq;sq.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(sqAddress));
+    // selected and locations are both dead: their contiguous 64KiB holds
+    // 1024 WQEs, halving the dispatch/DMA fences for the usual final batch.
     if(count<=bankSize){
         FinalBuild(rt_tokenBytes,reinterpret_cast<__ubuf__ uint32_t*>(remoteLow.GetPhyAddr()),
             reinterpret_cast<__ubuf__ uint32_t*>(remoteHigh.GetPhyAddr()),
             reinterpret_cast<__ubuf__ uint32_t*>(slots.GetPhyAddr()),
             reinterpret_cast<__ubuf__ uint32_t*>(words.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()),0,count,count);
+            reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()),0,count,total-offset);
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         uint32_t start=uint32_t(head)&(sqDepth-1),first=count<sqDepth-start?count:sqDepth-start;
         DataCopy(sq[start*16],words,first*16);
@@ -147,7 +176,7 @@ __aicore__ inline bool WriteReservedWqes(uint32_t rt_tokenBytes, LocalTensor<uin
             reinterpret_cast<__ubuf__ uint32_t*>(remoteHigh.GetPhyAddr()),
             reinterpret_cast<__ubuf__ uint32_t*>(slots.GetPhyAddr()),
             reinterpret_cast<__ubuf__ uint32_t*>(words.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()),begin,n,count);
+            reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()),begin,n,total-offset);
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         uint32_t start=uint32_t(head+begin)&(sqDepth-1),first=n<sqDepth-start?n:sqDepth-start;
         DataCopy(sq[start*16],words,first*16);
@@ -159,15 +188,24 @@ __aicore__ inline bool WriteReservedWqes(uint32_t rt_tokenBytes, LocalTensor<uin
     return true;
 }
 
-// V1 CommitTerminalPost publishes a single prefix. The V2 caller keeps the
-// pending count in its lane and drains the Jetty after the last request.
-__aicore__ inline void CommitTerminalPost(const __gm__ UrmaEntity* entity,
-    __gm__ UrmaQueueState* queue, uint64_t head, uint32_t first) {
+__aicore__ inline void PublishTerminalPrefix(
+    const __gm__ KvafExecuteBatchGetKernelArgs* args, const __gm__ KvafBatchGetDirectUrmaEntity* entity,
+    uint64_t head) {
+    SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+    kvaf_device::PendingPost pending{entity->sq_db_va, args->queue_state, head, 0U};
+    kvaf_device::CommitPostScalarStage(&pending);
+}
+
+__aicore__ inline void CommitTerminalPost(
+    const __gm__ KvafExecuteBatchGetKernelArgs* args, uint64_t head, uint32_t first,
+    __gm__ FinalPost* post) {
+    post->head = head;
+    post->count = first;
+    post->error = 0;
+    post->pending = first != 0;
     if (first != 0) {
-        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
-        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
-        queue->sq_producer_index = head + first;
-        st_dev(uint32_t(head + first), reinterpret_cast<__gm__ uint32_t*>(entity->sq_db_va), 0);
+        auto entity = reinterpret_cast<const __gm__ KvafBatchGetDirectUrmaEntity*>(args->channel_entity);
+        PublishTerminalPrefix(args, entity, head + first);
     }
 }
 
