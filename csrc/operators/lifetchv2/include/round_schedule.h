@@ -39,8 +39,12 @@ struct RoundSchedule {
         return scoreCores * kVectorsPerCube;
     }
 
+    LIFETCH_V2_DEVICE uint32_t ScoreCores(uint32_t round) const {
+        return round == 0 ? scoreCores + postAivs / kVectorsPerCube : scoreCores;
+    }
+
     LIFETCH_V2_DEVICE uint32_t ReadyWord(uint32_t row, uint32_t scoreVector) const {
-        return (row * FirstPostVector() + scoreVector) * kReadyWords;
+        return (row * (ScoreCores(0) * kVectorsPerCube) + scoreVector) * kReadyWords;
     }
 
     LIFETCH_V2_DEVICE uint32_t ReadyStorageWords() const {

@@ -169,6 +169,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
+        const uint32_t scoreCores = schedule.ScoreCores(round);
+        const uint32_t producers = scoreCores * lifetchv2::kVectorsPerCube;
         uint32_t lengths[kMaxBatch];
         ScoreRow ordered[kMaxBatch];
         for (uint32_t i = 0; i < n; ++i) lengths[i] = Shorter(keyLengths[first + i], history);
@@ -184,12 +186,11 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             // Match the scorer's snapped boundaries, including empty shards.
             uint64_t active = 0;
             uint32_t previous = 0;
-            for (uint32_t core = 0; core < schedule.scoreCores; ++core) {
-                const uint32_t next = ScoreBoundary(total, schedule.scoreCores, core + 1, ordered[rank]);
+            for (uint32_t core = 0; core < scoreCores; ++core) {
+                const uint32_t next = ScoreBoundary(total, scoreCores, core + 1, ordered[rank]);
                 if (previous != next) active |= uint64_t{3} << (2 * core);
                 previous = next;
             }
-            const uint32_t producers = schedule.FirstPostVector();
             if (active) {
                 do {
                     Simt::VF_CALL<ReadScoreReady>(Simt::Dim3{kReadyThreads,1,1},
@@ -363,6 +364,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     countOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->missCounts));
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
+        const uint32_t scoreCores = schedule.ScoreCores(round);
+        const uint32_t producers = scoreCores * lifetchv2::kVectorsPerCube;
         for (uint32_t local = group; local < n; local += groups) {
             const uint32_t row = first + local, index = row * kQueries + q;
             auto state = allState + row * kStateWords;

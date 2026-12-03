@@ -40,20 +40,11 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         core /= lifetchv2::kVectorsPerCube;
     }
     auto args = reinterpret_cast<__gm__ const lifetchv2::ScoreBindings*>(bindings);
-    if (core >= schedule.scoreCores) {
-        if ASCEND_IS_AIV {
-            const uint32_t lane = block - schedule.FirstPostVector();
-            if (lane < schedule.postAivs) {
-                RunPost(args, schedule, lane, history);
-            }
-        }
-        return;
-    }
     const auto keyLengths = reinterpret_cast<__gm__ const uint32_t*>(args->keyLengths);
     constexpr uint32_t heads = 32, topk = lifetchv2::ScoreTopK::kCount;
     constexpr uint32_t tile = lifetchv2::kScoreTileTokens;
     const QLITilingData tiling{batch, batch * kQueries, heads, kQueries, history, topk,
-        schedule.scoreCores, tile, (history + tile - 1) / tile, 0, tile * 128, tile};
+        schedule.ScoreCores(0), tile, (history + tile - 1) / tile, 0, tile * 128, tile};
     using Type = QLICommon::QLIType<fp8_e4m3fn_t, fp8_e4m3fn_t, int32_t, true,
         QLICommon::LI_LAYOUT::BSND, QLICommon::LI_LAYOUT::PA_BSND, bfloat16_t, float, float, uint16_t>;
     TPipe pipe;
@@ -71,6 +62,8 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     }
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
+        const uint32_t scoreCores = schedule.ScoreCores(round);
+        if (core >= scoreCores) break;
         uint32_t lengths[lifetchv2::kMaxBatch];
         lifetchv2::ScoreRow rows[lifetchv2::kMaxBatch];
         const uint32_t count = schedule.RowCount(round);
@@ -80,8 +73,8 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         }
         const uint64_t total = lifetchv2::OrderScoreRows(schedule, round, lengths, rows);
         for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t begin = lifetchv2::ScoreBoundary(total, schedule.scoreCores, core, rows[i]);
-            const uint32_t end = lifetchv2::ScoreBoundary(total, schedule.scoreCores, core + 1, rows[i]);
+            const uint32_t begin = lifetchv2::ScoreBoundary(total, scoreCores, core, rows[i]);
+            const uint32_t end = lifetchv2::ScoreBoundary(total, scoreCores, core + 1, rows[i]);
             if (begin == end) continue;
             uint64_t scoreBegin = 0;
             if ASCEND_IS_AIV {
@@ -100,6 +93,11 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         }
     }
     pipe.Destroy();
+    if ASCEND_IS_AIV {
+        if (block >= schedule.FirstPostVector()) {
+            RunPost(args, schedule, block - schedule.FirstPostVector(), history);
+        }
+    }
 #endif
 }
 
