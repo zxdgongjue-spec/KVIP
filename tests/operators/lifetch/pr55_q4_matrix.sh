@@ -2,11 +2,20 @@
 # Run on the Ascend host. The operator and native LIDU come from the PR55 merge.
 set -eo pipefail
 repo=${1:?usage: pr55_q4_matrix.sh KVIP_REPO READER_SHA PHYSICAL_CARD}
-reader=${2:?missing test revision}
+launcher=${2:?missing test revision}
+reader=$launcher
 card=${3:?select a physical NPU 0..7}
 [[ $card =~ ^[0-7]$ ]] || { echo "Invalid physical NPU: $card" >&2; exit 2; }
 repo=$(cd "$repo" && pwd)
 native=4f2624d87b174312e00cb8306eb0a09da1f9ddeb
+# A dependency-only launcher fix can continue from the original worktree:
+# CMake stores absolute paths there. Reuse only for identical benchmark sources.
+previous=e8ec5d521ba7bc3961e1abee732240fe3af044e1
+if git -C "$repo" diff --quiet "$previous" "$launcher" -- . \
+    ':(exclude)tests/operators/lifetch/pr55_q4_matrix.sh' \
+    ':(exclude)tests/operators/lifetch/pr55_boost_headers.sh'; then
+    reader=$previous
+fi
 tools_rev=45a5521b722788907ef1856e454cd593898bb33c
 work=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
 mkdir -p "$work/fused-scan-sources" "$work/peer-baseline"
@@ -129,6 +138,10 @@ if [[ ! -s $root/build/dependencies.json ]]; then
         lib=$(sed -n 's/^KVAF_URMA_LIBRARY:[^=]*=//p' "$cache")
         if [[ -f $lib ]]; then export KVAF_URMA_LIBRARY="$lib"; fi
     fi
+    BOOST_INCLUDEDIR=$(git -C "$repo" show "${launcher}:tests/operators/lifetch/pr55_boost_headers.sh" |
+        bash -s -- "$area" "$sdk" "$cann")
+    export BOOST_INCLUDEDIR
+    export CMAKE_INCLUDE_PATH="$BOOST_INCLUDEDIR${CMAKE_INCLUDE_PATH:+:$CMAKE_INCLUDE_PATH}"
     "$PYTHON" -B "$root/scripts/build.py" --kvaf-root "$sdk" --transport urma --cann "$cann" --soc "$soc" \
         --jobs "${KVAF_BUILD_JOBS:-4}" >"$root/build/pr55-build.log" 2>&1 || { tail -40 "$root/build/pr55-build.log"; exit 1; }
 fi
