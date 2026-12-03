@@ -416,3 +416,69 @@ B16 Prefetch Workspace results:
 This closes the Host ABI Preflight gate only. It does not allocate device buffers, validate device pointer contents, execute Candidate/Service/Resolver, prove all-resolved Q counts, submit WQEs, or drain CQEs.
 
 Next gate is the full Host Fixture Allocation Manifest and pointer/capacity/alignment preflight. Only after that manifest passes may the All-resolved Pipeline Eager fixture be implemented and launched.
+
+
+## 11. Critical source audit correction before the full Resolver fixture
+
+The full Pipeline's NoWork fixture must not set `ctx->reservedHot = nullptr`.
+
+1. `nextgen_prefetch_service.cpp::ValidateServiceArgs` explicitly requires non-null `ctx->reservedHot`, along with `rows`, `mapping`, `args`, `locations`, `lruSlots`, `changes` and `changeSlots`.
+2. `streaming.cpp::Producer` selects `streamQueries = (ctx->reservedHot != 0)`. Therefore a valid full Pipeline fixture necessarily takes the streaming-query Resolver path.
+3. `indexer_vector.h::BeginFinalMetadata` and `EmitFinalClassification` read the resident-valid and reserved-hot metadata when running `FinalizeExternalTopK`.
+
+For the proposed all-resident fixture:
+- allocate `ctx->hotValid[B][resident]` and initialize every slot to 1;
+- allocate `ctx->reservedHot[B][resident]` and initialize every entry to -1 (unreserved);
+- allocate `ctx->mapping[B][history]` and `ctx->lruSlots[B][2048]` with valid backing storage; initialize the LRU list to a valid identity/permutation;
+- initialize `ctx->changes` and `ctx->changeSlots` to -1, and `ctx->changeCount[b]` to `kLruSlots=2048`, matching `InitializeTailMappings`;
+- keep each Row's pending/error/slot/request/suppressed state zero before the run.
+
+### 11.1 Do not reuse the P0 Candidate-only all-resolved image
+
+The P0 runtime test's `all_resolved` case (in `nextgen_prefetch_p0_device_runtime_test.py`) injects TopK IDs above `resident` and manually supplies non-`UINT32_MAX` Locations. That is a valid isolated Candidate test because it bypasses Finalize classification.
+
+The full Pipeline first calls `FinalizeExternalTopK`, which recomputes `ctx->locations` from Global TopK IDs and the Context residency metadata. It overwrites the manually supplied Location image. A TopK ID above the resident window is therefore not all-resolved unless its mapping/tail state is also valid.
+
+For the first full-pipeline NoWork fixture, use TopK IDs inside the resident range. With B=16, Q=4, K=2048, resident=16384, a deterministic image is:
+
+```text
+global_topk_ids[b][q][rank] = q * 2048 + rank
+visible_lengths[b][q] = history
+```
+
+All IDs are in [0,8192), so they are inside the resident window. With `hotValid=1` and `reservedHot=-1`, Finalize should classify every non-padding TopK entry as resident and Candidate should produce zero candidates. Do not prefill `ctx->locations` as the source of truth; inspect the locations written by the real Finalize kernel.
+
+### 11.2 Service NoWork is not URMA validation
+
+`RunPrefetchServiceKernel` validates the request state and then checks `candidate_count == 0`. It publishes `kTransportFlagNoWork` and returns before the non-empty path validates/uses live Entity, SQ/CQ, doorbell and output fields.
+
+The Resolver still calls `CompletePrefetch`: with `row->pending == 0`, `DrainQueue` returns before dereferencing Entity, but QueueState and primary/spare CoreStatus are read/written. `FinalizeStreaming` also reads the Q3 QueueState and final status storage.
+
+Therefore this test proves the full NoWork control-flow and zero-WQE path only. It does not prove a live URMA Entity, SQ/CQ, doorbell or non-empty WQE path. Keep that distinction in the result name and report.
+
+## 12. Proposed first full-Pipeline fixture parameters
+
+Use the previously exercised A5 geometry as the first controlled case:
+
+| Parameter | Value | Reason |
+|---|---:|---|
+| Batch | 16 | Required by NextGen Prefetch Service |
+| History | 131072 | Existing A5 long-history baseline and supported by the current LIFetch binding |
+| Resident | 16384 | Required NextGen resident window |
+| Token bytes | 656 | Existing A5 Index transfer geometry |
+| Final workers | 4 | Required four-Q publication layout |
+| Resolver Fetch workers | 4 | Exercises the maximum 64-view queue matrix |
+| Prefetch limit | 2048 | Non-zero maximum capacity; distinguishes NoWork from budget-zero |
+| Resolver blocks | 64 | `16*3 + 4*4`, exactly the `32*2` AIV budget |
+
+The three prefetch budget values must agree:
+`NextgenPrefetchArgs.prefetch_limit == Context.prefetchLimit == (StreamingArgs.prefetchCount & 0xffff)`.
+For this case, `StreamingArgs.prefetchCount = 2048 | (4 << 16)`.
+
+The 64-view NextGen array is 64 * 112 = 7168 bytes. Its 32 queue pairs each need valid backing for two Entity records, two QueueState records, and primary/spare CoreStatus destinations. The minimum pair mapping remains:
+- 16 Prefetch pairs: `2*b`;
+- 16 Fetch pairs: `32 + 2*(q*4 + lane)`.
+
+The source-derived Index update ABI must be created with the existing `DirectIndexUpdate` contract, not a shortened ad-hoc pointer array: keys are contiguous uint8 `[owner, history, 128]`; scales are float32 `[owner, history]`; addresses and logical IDs are int64 `[owner, history]`; row owners are int32 `[B]`; and the binding contains exactly 28 uint64 words. With `query_inputs=None`, words 20..23 remain zero and OutputWorker's optional logical-output path is disabled. The status pointer (word 6), address stride (word 7), row-owner pointer (word 9), hot-valid pointer (word 16), history/resident (words 24/25), and change-count pointer (word 26) must still be correct.
+
+Do not launch yet. First create and run a device-allocation-only fixture preflight that records every buffer's pointer, capacity, alignment, owner, initialization pattern and alias relationships. It must not call Finalize, Candidate, Service, Resolver or any kernel. Only after this preflight passes should the All-resolved Eager launch be added.
