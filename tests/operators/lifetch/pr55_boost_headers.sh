@@ -50,6 +50,26 @@ checksum() {
         return 1
     fi
 }
+extract_headers() {
+    local file=$1 member=$2
+    [[ $file == /* ]] || file="$PWD/$file"
+    # GNU tar -J starts an external xz process, which minimal replay hosts lack.
+    # CMake uses libarchive in-process. Some CMake distributions omit XZ support.
+    if (cd "$scratch" && cmake -E tar xf "$file" -- "$member"); then
+        return
+    fi
+    echo "Retrying Boost extraction with the replay Python standard library" >&2
+    "${PYTHON:-python3}" -B - "$file" "$member" "$scratch" <<'PY'
+import sys
+import tarfile
+
+source, subtree, destination = sys.argv[1:]
+with tarfile.open(source, "r|*") as archive:
+    members = (entry for entry in archive
+               if entry.name == subtree or entry.name.startswith(subtree + "/"))
+    archive.extractall(destination, members=members, filter="data")
+PY
+}
 publish() {
     local include=$1 final=$2
     usable "$include" || { echo "Incomplete Boost headers: $include" >&2; return 1; }
@@ -74,12 +94,13 @@ fi
 case "${archive##*/}" in
     "$deb")
         checksum eace6c077b48f97f66a47d07c31c3645d99ccd772a7ed857078faf6eb4d93bad "$archive"
-        ar p "$archive" data.tar.xz | tar -xJf - -C "$scratch" ./usr/include/boost
+        ar p "$archive" data.tar.xz > "$scratch/data.tar.xz"
+        extract_headers "$scratch/data.tar.xz" ./usr/include/boost
         publish "$scratch/usr/include" "$cache/debian-1.74"
         ;;
     "$tgz")
         checksum f55c340aa49763b1925ccf02b2e83f35fdcf634c9d5164a2acb87540173c741d "$archive"
-        tar -xzf "$archive" -C "$scratch" boost_1_87_0/boost
+        extract_headers "$archive" boost_1_87_0/boost
         publish "$scratch/boost_1_87_0" "$cache/upstream-1.87"
         ;;
     *) echo "Unrecognized local Boost package: $archive" >&2; exit 1 ;;
