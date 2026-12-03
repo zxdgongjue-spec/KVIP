@@ -168,19 +168,27 @@ def block_anchors(timeline, isolated):
 
 
 def block_ranges(database, anchors):
+    resolved_keys = {}
     with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True) as connection:
         fields = {row[1] for row in connection.execute('PRAGMA table_info(V6BlockPmu)')}
         required = {'stream_id', 'task_id', 'subtask_id', 'batch_id', 'start_time', 'duration', 'core_type', 'core_id'}
         if not required <= fields:
             return []
         rows = defaultdict(set)
-        for key in {anchor[1] for anchor in anchors}:
+        for key in dict.fromkeys(anchor[1] for anchor in anchors):
             query = '''SELECT start_time, duration, core_type, core_id FROM V6BlockPmu
                        WHERE stream_id=? AND task_id=? AND subtask_id=? AND batch_id IS ?'''
-            rows[key].update(connection.execute(query, key))
+            group = list(connection.execute(query, key))
+            actual_key = key
+            if not group and key[3] == 0:
+                # The C++ exporter renders a nullable PMU batch ID as numeric zero.
+                actual_key = (*key[:3], None)
+                group = list(connection.execute(query, actual_key))
+            resolved_keys[key] = actual_key
+            rows[actual_key].update(group)
     offsets = []
     for stamp, key, core_type, core in anchors:
-        found = [start for start, _, role, number in rows[key] if (role, number) == (core_type, core)]
+        found = [start for start, _, role, number in rows[resolved_keys[key]] if (role, number) == (core_type, core)]
         require(len(found) == 1, f'Ambiguous or missing Block Detail match for {key}, core={core}')
         offsets.append(stamp - Decimal(str(found[0])) / 1000)
     require(max(offsets) - min(offsets) <= Decimal('0.005'), 'Inconsistent Block Detail clock anchors')
