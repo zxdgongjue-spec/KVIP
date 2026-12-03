@@ -3715,7 +3715,8 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
             nonlocal pending
             pending = False
     # Multi-round validation also advances the host LRU for the next input.
-    compact = config.mode == "bench" and len(sequence.rounds) == 1
+    split_baseline = getattr(config, "bs32_split_baseline", None)
+    compact = config.mode == "bench" and len(sequence.rounds) == 1 and not split_baseline
 
     def validate_all(inputs, label):
         nonlocal pending
@@ -3787,6 +3788,12 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                 validate_all(inputs, f'warmup{warmup}')
         for state in states:
             state.reset()
+        if split_baseline:
+            from main_split_ab import measure_split
+
+            timing = measure_split(torch, states, stream, next(iter(sequence)), split_baseline,
+                                   directory, replay, TrackedGraph(), validate_all)
+            return dict(all_rounds=timing, correctness=checks.status, failures=checks.failures)
         rounds = {}
         for inputs in sequence:
             before = []
@@ -4193,6 +4200,12 @@ def run_synthetic_batch(config, directory, *, shared_pool=None):
             from workloads import payload
             pages.token_payload = lambda row, ids: payload(row, np.asarray(ids))
             folder = directory / f'case-b{batch}'
+            if getattr(config, 'bs32_split_baseline', None):
+                result = run_path(config, folder / 'fused', sequence, pages, fused=True, shared_pool=pool)
+                atomic_json(folder / 'report.json', dict(batch=batch, correctness=result['correctness'],
+                            execution='COMPLETED', timing={'prototype_with_update': result['all_rounds']}))
+                failed |= result['correctness'] != 'PASS'
+                continue
             results = {}
             for name in ('serial', 'fused'):
                 results[name] = run_path(config, folder / name, sequence, pages,
