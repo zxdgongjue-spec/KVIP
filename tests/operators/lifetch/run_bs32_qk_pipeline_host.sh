@@ -5,11 +5,12 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: run_bs32_qk_pipeline_host.sh [--sync-only | --skip-sync] [--short] [--trace] [--dry-run]
+Usage: run_bs32_qk_pipeline_host.sh [--sync-only | --skip-sync] [--short] [--trace | --dependency] [--dry-run]
   --sync-only  Update the shared checkout on the host.
   --skip-sync  Run the existing shared checkout without Git network access.
   --short      Pass the short A5 fixture option to the container runner.
   --trace      Collect business traces instead of the default timing comparison.
+  --dependency Run uninstrumented timing plus separate BS32/H128K dependencies on one fixed card.
   --dry-run    Print the host plan without contacting Git, Docker, or the NPU.
 Environment: KVIP_A5_ROOT, KVIP_A5_REPO, KVIP_A5_REVISION, KVIP_A5_CONTAINER,
              KVIP_A5_DEVICE (container-visible ordinal), KVIP_A5_RESULTS,
@@ -21,6 +22,7 @@ mode=sync-and-run
 dry=false
 short=false
 trace=false
+dependency=false
 for flag in "$@"; do
   case "$flag" in
     --sync-only|--skip-sync)
@@ -29,13 +31,18 @@ for flag in "$@"; do
       ;;
     --short) short=true ;;
     --trace) trace=true ;;
+    --dependency) dependency=true ;;
     --dry-run) dry=true ;;
     --help|-h) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
 done
-if [[ "$mode" == sync-only ]] && { "$short" || "$trace"; }; then
-  printf '%s\n' 'Use --short and --trace with an execution mode.' >&2
+if [[ "$mode" == sync-only ]] && { "$short" || "$trace" || "$dependency"; }; then
+  printf '%s\n' 'Use --short, --trace or --dependency with an execution mode.' >&2
+  exit 2
+fi
+if "$dependency" && { "$trace" || "$short"; }; then
+  printf '%s\n' 'Use --dependency with the full-length fixture and without --trace.' >&2
   exit 2
 fi
 
@@ -60,6 +67,7 @@ done
 printf 'MODE=%s\nORIGIN=%s\nBRANCH=%s\nREPO=%s\n' "$mode" "$origin" "$branch" "$repo"
 printf 'CONTAINER=%s\nLOGICAL_NPU=%s\nRESULTS=%s\n' "$container" "$device" "$results"
 printf 'REQUESTED_REVISION=%s\nSHORT=%s\nTRACE=%s\n' "${revision:-branch tip for sync}" "$short" "$trace"
+printf 'DEPENDENCY=%s\n' "$dependency"
 if "$dry"; then
   printf 'CONTAINER_RUNNER=%s/%s\n' "$repo" "$runner"
   exit 0
@@ -121,7 +129,7 @@ mkdir -p "$results"
 log=$(mktemp "$results/bs32-qk-host-device$device.XXXXXX")
 printf 'HOST_LOG=%s\n' "$log"
 docker exec -i "$container" bash -s -- "$repo" "$head" "$kvaf" "$results" "$device" "$python" \
-  "${KVAF_SERVER:-}" "$short" "$trace" "$runner" <<'CONTAINER' 2>&1 | tee "$log"
+  "${KVAF_SERVER:-}" "$short" "$trace" "$runner" "$dependency" <<'CONTAINER' 2>&1 | tee "$log"
 set -eo pipefail
 repo=$1
 head=$2
@@ -131,6 +139,7 @@ server=$7
 short=$8
 trace=$9
 runner=${10}
+dependency=${11}
 
 if [[ ! -r "$repo/$runner" || $(git -C "$repo" rev-parse --verify HEAD) != "$head" ]]; then
   printf 'Container checkout at %s does not match host HEAD %s. Check the shared mount.\n' "$repo" "$head" >&2
@@ -190,5 +199,6 @@ fi
 options=()
 if "$short"; then options+=(--short); fi
 if "$trace"; then options+=(--trace); fi
+if "$dependency"; then options+=(--dependency); fi
 exec bash "$runner" "${options[@]}"
 CONTAINER

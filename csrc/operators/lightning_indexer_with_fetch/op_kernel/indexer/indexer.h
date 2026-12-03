@@ -92,6 +92,7 @@ public:
     uint64_t stageTrace_ = 0;
     uint32_t traceKernel_ = 0;
     uint32_t traceWindow_ = 0;
+    bool traceDependency_ = false;
 #endif
 #if KVIP_FIXED_SCORE_SHARDS
     __gm__ uint32_t* fixedReady_ = nullptr;
@@ -712,6 +713,11 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
     splitCoreInfo.s2Start = begin;
     tempLoopInfo.s2LoopEnd = end - 1;
     tempLoopInfo.validS2Len = end * S2_BASE_SIZE;
+#if KVIP_STAGE_TRACE
+    const uint32_t row = tempLoopInfo.bIdx;
+    const bool probeRow = row == 0 || row == 7 || row == 15 || row == 16 || row == 23 || row == 31;
+    const uint32_t probeOrder = ((row >= 16) != (traceWindow_ == 2)) ? 2 : 1;
+#endif
     for (uint32_t tile = begin; tile < end; ++tile, ++loop) {
         if ((tile - begin) % QLICommon::KScaleTiles == 0) ++scaleLoop;
         QLICommon::RunInfo info;
@@ -734,13 +740,16 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
         info.reuseQuery = newQuery && tile == begin;
 #endif
 #if KVIP_STAGE_TRACE
-        // Capture the boundary tiles of each scan, retaining full-scan enclosing spans.
+        // Retain legacy boundary samples and capture the early tile edges for the opt-in probe.
         kvip_trace::ScanSample pipeSample;
-        if (stageTrace_ && (tile == begin || tile + 1 == end)) {
+        const uint32_t localTile = tile - begin + 1;
+        const bool dependencyTile = traceDependency_ && localTile <= 8;
+        if (stageTrace_ && (tile == begin || tile + 1 == end || dependencyTile)) {
             uint32_t firstQuery = kvip_trace::kAllQueries;
             if ASCEND_IS_AIV { firstQuery = (tmpBlockIdx % 2) * 2; }
             pipeSample = {stageTrace_, traceKernel_, traceWindow_,
-                kvip_trace::PipeDetail(info.bIdx, firstQuery, tile)};
+                kvip_trace::PipeDetail(info.bIdx, firstQuery, tile), dependencyTile ? localTile : 0,
+                dependencyTile && probeRow && end - begin >= 7 ? probeOrder : 0};
         }
 #endif
         if ASCEND_IS_AIC {

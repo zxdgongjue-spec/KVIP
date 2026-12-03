@@ -39,9 +39,12 @@ def test_export_native_mr49_business_replay(batch, threshold_kernel, terminal_ke
         scopes.extend((kernel, 1, lane) for lane in range(lane_count))
     for kernel, phase in ((21, 23), (23, 161)):
         scopes.extend((kernel, phase, query % 64, query) for query in range(batch * 4))
+    if batch == 32:
+        scopes.extend([(22, 257, 71, (7 << 24) | (15 << 20) | 430),
+                       (22, 259, 15, (7 << 24) | (2 << 20) | 426)])
     raw = recording(scopes)
     records = business.decode(raw)
-    trace = business.render(records, batch, 25)
+    trace = business.render(records, batch, 25, dependency=batch == 32)
     events = [event for event in trace['traceEvents'] if event['ph'] == 'X']
     markers = {event['name']: event for event in events}
     assert markers['Resident Top2048 and threshold']['args']['kernel_entry'] == threshold_kernel
@@ -50,6 +53,13 @@ def test_export_native_mr49_business_replay(batch, threshold_kernel, terminal_ke
     assert markers['AIC QK matmul scan']['pid'] == 1
     assert markers['AIV Score and classify scan']['pid'] == 2
     assert trace['metadata']['sample_count'] == 1
+    if batch == 32:
+        assert trace['metadata']['dependency_rows'] == [0, 7, 15, 16, 23, 31]
+        markers = {event['args'].get('phase_id'): event['args'] for event in events}
+        assert (markers[257]['request'], markers[257]['tile']) == (7, 430)
+        assert (markers[259]['request'], markers[259]['tile'], markers[259]['query']) == (7, 426, 3)
+    else:
+        assert 'qk_tile_dependency' not in trace['metadata']
 
     with pytest.raises(ValueError, match='missing source scopes'):
         business.render([r for r in records if r['phase'] != 151], batch, 25)

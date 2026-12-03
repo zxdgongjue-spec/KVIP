@@ -16,6 +16,8 @@ CAPACITY = 4096
 HEADER_BYTES = LANE_BYTES = 128
 EVENT = struct.Struct('<3Q8IQ')
 WORKSPACE_OFFSET = 192
+DEPENDENCY_ROWS = (0, 7, 15, 16, 23, 31)
+TILE_MASK = (1 << 20) - 1
 KERNELS = {
     16: {20: 'v9_li_kernel', 21: 'v9_li_kernel_1',
          22: 'v9_li_kernel_2', 23: 'v9_parallel_terminal'},
@@ -68,14 +70,19 @@ PHASES = {
     250: 'Wait for request Threshold publication', 251: 'Wait for helper score suffix',
     252: 'Wait for sibling window TopK publication', 253: 'Publish Cold Score ready cursor',
     254: 'Stage published misses for Terminal', 255: 'Load published TopK and staged misses',
+    256: 'AIV credit publication issue',
+    257: 'Observe K at L0B via completion relay',
+    258: 'Observe producer FIXP bank release',
+    259: 'Observe AIV credit publication',
 }
 
 
 class BusinessTrace:
     """Bind the opt-in recorder only after graph capture and before one replay."""
 
-    def __init__(self, state):
+    def __init__(self, state, *, dependency=False):
         self.state = state
+        self.dependency = dependency
         self.workspace = state.forward.workspace
         probe = getattr(state.rotating.library, 'kvip_stage_trace_supported', None)
         if probe is None:
@@ -86,7 +93,7 @@ class BusinessTrace:
         torch = state.torch
         size = HEADER_BYTES + LANES * (LANE_BYTES + CAPACITY * EVENT.size)
         self.buffer = torch.zeros(size, dtype=torch.uint8, device=state.device)
-        header = struct.pack('<Q4I', MAGIC, VERSION, LANES, CAPACITY, EVENT.size)
+        header = struct.pack('<Q4IQ', MAGIC, VERSION, LANES, CAPACITY, EVENT.size, int(dependency))
         self.buffer[:len(header)].copy_(torch.tensor(list(header), dtype=torch.uint8, device=state.device))
         pointer = struct.pack('<Q', self.buffer.data_ptr())
         self.pointer = torch.tensor(list(pointer), dtype=torch.uint8, device=state.device)
@@ -101,7 +108,7 @@ class BusinessTrace:
 
     def export(self, path):
         raw = self.buffer.cpu().numpy().tobytes()
-        document = render(decode(raw), self.state.batch, self.clock_mhz)
+        document = render(decode(raw), self.state.batch, self.clock_mhz, dependency=self.dependency)
         atomic_json(path, document)
 
 
@@ -135,7 +142,7 @@ def decode(raw):
     return sorted(records, key=lambda row: (row['begin'], -row['end'], row['lane']))
 
 
-def render(records, batch, clock_mhz):
+def render(records, batch, clock_mhz, *, dependency=False):
     if batch not in KERNELS or not math.isfinite(clock_mhz) or clock_mhz <= 0:
         raise ValueError('Business trace requires BS16/32 and a calibrated counter clock')
     scopes = {(row['kernel'], row['phase'], row['lane'] >= 64) for row in records}
@@ -194,9 +201,18 @@ def render(records, batch, clock_mhz):
             if batch == 32 and row['detail'] >= (1 << 20):
                 name = f'{core_type} Score job (setup through credit drain)'
                 args['request'] = row['detail'] >> 24
-                args['first_tile'] = row['detail'] & ((1 << 20) - 1)
+                args['first_tile'] = row['detail'] & TILE_MASK
             else:
                 args['request'] = row['detail']
+        if kernel == 22 and (180 <= phase <= 193 or 256 <= phase <= 259):
+            detail = row['detail']
+            tile = detail & TILE_MASK
+            args['request'] = detail >> 24
+            query = (detail >> 20) & 15
+            if query != 15:
+                args['query'] = query + 1
+            if tile != TILE_MASK:
+                args['tile'] = tile
         span(pid, lane, name, STAGES[kernel], row['begin'], row['end'], args)
         counts[f'{kernel}/{phase}'] += 1
         begin, end = envelopes.get(kernel, (row['begin'], row['end']))
@@ -223,10 +239,16 @@ def render(records, batch, clock_mhz):
             span(3, index, name, 'Between recorded source envelopes', begin, end,
                  dict(begin_tick=begin, end_tick=end))
 
-    return dict(traceEvents=trace, displayTimeUnit='ms', metadata=dict(
+    metadata = dict(
         batch=batch, clock='AIC/AIV GetSystemCycle', counter_mhz=clock_mhz,
         source='MR49 native fused replay', sample_count=1, phase_counts=dict(counts),
         scope_semantics='Source scopes include existing waits and can overlap. MTE/VF labels describe '
                         'source issue or issue plus fence, not hardware busy intervals.',
         wide_semantics='BS32 Resident threshold and Cold Score + Service share the LI23 hardware launch.',
-    ))
+    )
+    if dependency:
+        metadata.update(qk_tile_dependency=True, dependency_rows=list(DEPENDENCY_ROWS),
+                        dependency_scope_semantics='Source-ordered scalar observations are upper bounds. '
+                        'They include queue/observation effects and are separate from clean timing. '
+                        'K observation includes the MTE1 to MTE2 to scalar completion relay.')
+    return dict(traceEvents=trace, displayTimeUnit='ms', metadata=metadata)

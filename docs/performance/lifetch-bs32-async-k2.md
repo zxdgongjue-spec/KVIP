@@ -42,3 +42,11 @@ bash "$host" --skip-sync --trace
 ```
 
 `--short` 改用 H16K／R4K。默认计时顺序为三臂正序和反序，同一张卡完成。计时和业务 trace 分开执行。结果目录由 `AB_ROOT` 打印，`summary.csv` 与 `summary.json` 记录 Hot、LI23、Terminal、图回放折算每次调用的 KV ready，以及逐请求各窗预取和最终 Get。业务 trace 模式生成各臂的 `lifetch_business_trace.json`，报告首个预取门铃和源打点阶段耗时。三臂的逐请求搬运计数发生变化时，报告保留原始数据并拒绝生成同口径性能比值。A5 性能待实测。
+
+### Tile 4→5、6→7 诊断
+
+在已同步的共享 checkout 所在宿主机执行 `bash "$host" --skip-sync --dependency`。固定全长用例，六腿无打点计时结束后，按原生、Q 留驻、Q 留驻＋K1/K2 各采一次增强业务 trace。首次运行会为各臂构建计时和打点二进制。
+
+每个请求的 W1／W2／W3 保留首尾样本并增加开头 8 个 tile 的源作用域。对请求 0、7、15、16、23、31 加入完成观测。每臂有 36 个诊断边界。K 经 L0B 装载后的 MTE1→MTE2→Scalar 事件观测；FIXP 经生产 tile 3／5 上 L0C 释放之后的独立 FIXP→Scalar 事件观测。两个 AIV 在归还 UB bank credit 后各有一个 V→Scalar 观测。计时均使用设备系统计数器。
+
+完成观测给出上界，包含事件中转和标量读取开销。K／FIXP 的读取顺序按固定请求与窗口交替。第二次读取的等待区间用于观察剩余等待，后续 tile 的发射也可能受到前一个探针的影响。`DEPENDENCY_ROOT` 中的 `qk_tile_dependencies.csv` 保存逐请求和逐边界记录，`qk_observer_groups.csv` 按观测顺序汇总，`qk_dependency_summary.csv` 附无打点的 LI23、KV ready 与 Get 计数。判断滚动 K 预装载时，先看各窗的 FIXP-first 样本是否仍有可见 K 等待，再与 K-first 样本、无打点性能和流量对应。

@@ -61,6 +61,39 @@ public:
     static constexpr uint32_t MTE1_M_EVENT = EVENT_ID2;
     static constexpr uint32_t FIX_M_EVENT = EVENT_ID2;
     static constexpr uint32_t M_FIX_EVENT = EVENT_ID3;
+#if KVIP_STAGE_TRACE && KVIP_LARGE_BATCH_LI && !V9_UBMEM
+    // K L1 slot credits use IDs 2..4 and Q uses 5..6 in MTE1->MTE2.
+    static constexpr uint32_t K_OBSERVE_RELAY = EVENT_ID0;
+    static constexpr uint32_t K_OBSERVE_SCALAR = EVENT_ID0;
+    static constexpr uint32_t FIX_OBSERVE_TILE3 = EVENT_ID6;
+    static constexpr uint32_t FIX_OBSERVE_TILE5 = EVENT_ID7;
+
+    __aicore__ inline void ObserveTileDependencies(const kvip_trace::ScanSample& sample, uint32_t fixEvent) {
+        const uint64_t begin = AscendC::GetSystemCycle();
+        uint64_t kBegin, kEnd, fixBegin, fixEnd;
+        // Take both timestamps before touching the GM recorder. The second
+        // interval only observes residual wait after the first observation.
+        if (sample.dependencyOrder == 1) {
+            WaitFlag<HardEvent::MTE2_S>(K_OBSERVE_SCALAR);
+            kBegin = begin;
+            kEnd = AscendC::GetSystemCycle();
+            fixBegin = kEnd;
+            WaitFlag<HardEvent::FIX_S>(fixEvent);
+            fixEnd = AscendC::GetSystemCycle();
+        } else {
+            WaitFlag<HardEvent::FIX_S>(fixEvent);
+            fixBegin = begin;
+            fixEnd = AscendC::GetSystemCycle();
+            kBegin = fixEnd;
+            WaitFlag<HardEvent::MTE2_S>(K_OBSERVE_SCALAR);
+            kEnd = AscendC::GetSystemCycle();
+        }
+        KVIP_PIPE_SAMPLE(kObservation, sample, AicKInL0bObserved);
+        kObservation.Measured(kBegin, kEnd);
+        KVIP_PIPE_SAMPLE(fixObservation, sample, AicFixpReleaseObserved);
+        fixObservation.Measured(fixBegin, fixEnd);
+    }
+#endif
 
     static constexpr uint64_t M_BASIC_BLOCK = 256;
     static constexpr uint64_t D_BASIC_BLOCK = 128;
@@ -430,6 +463,17 @@ __aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &run
                         WaitFlag<HardEvent::MTE1_M>(MTE1_M_EVENT);
                         KVIP_TRACE_END(l0Scope);
 
+#if KVIP_STAGE_TRACE && KVIP_LARGE_BATCH_LI && !V9_UBMEM
+                        const uint32_t probeTile = pipeSample.dependencyOrder ? pipeSample.dependencyTile : 0;
+                        const bool observe = probeTile == 5 || probeTile == 7;
+                        if (observe) {
+                            // Independent of the consumer's FIX_M wait. There is no
+                            // MTE1_S on this target, so use the otherwise free relay.
+                            SetFlag<HardEvent::MTE1_MTE2>(K_OBSERVE_RELAY);
+                            WaitFlag<HardEvent::MTE1_MTE2>(K_OBSERVE_RELAY);
+                            SetFlag<HardEvent::MTE2_S>(K_OBSERVE_SCALAR);
+                        }
+#endif
                         KVIP_PIPE_SAMPLE(fixWaitScope, pipeSample, AicFixpWait);
                         WaitFlag<HardEvent::FIX_M>(FIX_M_EVENT + l0BufIdx_ % L0_BUF_NUM);
                         KVIP_TRACE_END(fixWaitScope);
@@ -444,6 +488,16 @@ __aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &run
                                                 s1gL0RealSize, s2L0RealSize, runInfo);
                         KVIP_TRACE_END(fixScope);
                         SetFlag<HardEvent::FIX_M>(FIX_M_EVENT + l0BufIdx_ % L0_BUF_NUM);
+#if KVIP_STAGE_TRACE && KVIP_LARGE_BATCH_LI && !V9_UBMEM
+                        // Tile 5 both consumes the earlier observation and publishes
+                        // the next one. Distinct events keep the generations separate.
+                        if (probeTile == 3 || probeTile == 5) {
+                            SetFlag<HardEvent::FIX_S>(probeTile == 3 ? FIX_OBSERVE_TILE3 : FIX_OBSERVE_TILE5);
+                        }
+                        if (observe) {
+                            ObserveTileDependencies(pipeSample, probeTile == 5 ? FIX_OBSERVE_TILE3 : FIX_OBSERVE_TILE5);
+                        }
+#endif
                         l0BufIdx_++;
                     }
                 }

@@ -60,7 +60,9 @@ enum Phase : uint32_t {
     ResidentWindowSeed = 242, WindowReadyLoad = 243, WindowStateFlush = 244,
     ResidentQuerySetup = 245,
     WideThresholdWait = 250, WideSuffixWait = 251, WidePairWait = 252,
-    WideProgressPublish = 253, WideStagedMissClassify = 254, TerminalPublishedTopK = 255
+    WideProgressPublish = 253, WideStagedMissClassify = 254, TerminalPublishedTopK = 255,
+    AivCreditPublish = 256, AicKInL0bObserved = 257, AicFixpReleaseObserved = 258,
+    AivCreditObserved = 259
 };
 
 // Separate IDs for opt-in scheduling; leave the LI handoff range distinct.
@@ -76,6 +78,12 @@ __aicore__ inline uint64_t WorkspaceAddress(GM_ADDR workspace) {
     return *reinterpret_cast<__gm__ uint64_t*>(workspace + kWorkspaceOffset);
 }
 
+__aicore__ inline bool DependencyProbe(uint64_t base) {
+    if (!base) return false;
+    auto header = reinterpret_cast<__gm__ const Header*>(base);
+    return header->magic == kMagic && header->version == kVersion && header->reserved[0] == 1;
+}
+
 // Detail holds the logical request row, local Q, and absolute 128-score tile.
 constexpr uint32_t kNoTile = (1U << 20) - 1;
 constexpr uint32_t kAllQueries = 15;
@@ -87,6 +95,8 @@ struct ScanSample {
     uint32_t kernel = 0;
     uint32_t epoch = 0;
     uint32_t detail = 0;
+    uint32_t dependencyTile = 0; // One-based tile within its Cold owner span.
+    uint32_t dependencyOrder = 0; // 0 passive, 1 K first, 2 FIXP first.
 };
 __aicore__ inline uint32_t ScanPhase() {
     if ASCEND_IS_AIV { return LiScore; }
@@ -131,11 +141,21 @@ public:
         event_->begin=AscendC::GetSystemCycle();
     }
     __aicore__ inline void End() {
-        if(!event_)return;
-        event_->end=AscendC::GetSystemCycle();event_->complete=1;
+        if (!event_) return;
+        EndAt(AscendC::GetSystemCycle());
+    }
+    __aicore__ inline void Measured(uint64_t begin, uint64_t end) {
+        if (!event_) return;
+        event_->begin = begin;
+        EndAt(end);
+    }
+private:
+    __aicore__ inline void EndAt(uint64_t end) {
+        event_->end=end;event_->complete=1;
         Flush(reinterpret_cast<uint64_t>(event_));
         Flush(reinterpret_cast<uint64_t>(lane_));event_=nullptr;
     }
+public:
     __aicore__ inline ~Scope(){End();}
 };
 }

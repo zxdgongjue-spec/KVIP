@@ -3827,13 +3827,16 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
             inputs = next(iter(sequence))
             state.prepare(inputs)
             output = getattr(config, 'business_trace_output', None)
+            dependency = getattr(config, 'qk_tile_dependency', False)
+            if dependency and (not output or state.batch != 32 or config.history != 131072 or not pipe_arm):
+                raise ValueError('QK dependency observation requires the BS32/H128K fused business replay')
             business = None
             if output:
                 from mr49_business_trace import BusinessTrace
 
                 if not fused or state.batch not in (16, 32):
                     raise ValueError('LIFetch business trace requires native fused BS16 or BS32')
-                business = BusinessTrace(state)
+                business = BusinessTrace(state, dependency=dependency)
             route = 'FUSED' if fused else 'SERIAL'
             marker = f'LIFETCH_BS{state.batch}_{route}_REPLAY'
             try:

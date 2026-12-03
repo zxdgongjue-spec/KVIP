@@ -47,6 +47,7 @@ if "$business_trace" && [[ " ${batches[*]} " == *" 20 "* ]]; then
 fi
 
 pipeline_arm=${KVIP_PIPE_A5_ARM:-}
+tile_dependency=${KVIP_PIPE_A5_DEPENDENCY:-0}
 history=131072
 resident=16384
 iterations=1
@@ -68,6 +69,12 @@ if [[ -n "$pipeline_arm" ]]; then
     warmup=2
   fi
 fi
+if [[ "$tile_dependency" != 0 ]]; then
+  if [[ "$tile_dependency" != 1 || -z "$pipeline_arm" || $history != 131072 ]] || ! "$business_trace"; then
+    echo 'Tile dependency tracing requires the fixed BS32/H128K QK business-trace replay.' >&2
+    exit 2
+  fi
+fi
 
 if "$dry_run"; then
   for batch in "${batches[@]}"; do
@@ -79,6 +86,7 @@ if "$dry_run"; then
     if ! "$fused_only"; then printf '  LIFETCH_BS%s_SERIAL_REPLAY\n' "$batch"; fi
     printf '  LIFETCH_BS%s_FUSED_REPLAY\n' "$batch"
     if "$business_trace"; then printf '  bs%s/lifetch_business_trace.json\n' "$batch"; fi
+    if [[ "$tile_dependency" == 1 ]]; then printf '  tile_dependencies=4_to_5,6_to_7\n'; fi
     if [[ $batch == 16 ]]; then
       printf '  v9_li_kernel -> v9_li_kernel_1 -> v9_li_kernel_2 -> v9_parallel_terminal\n'
     else
@@ -201,14 +209,14 @@ PYTHON
     fi
   fi
   "$python" -B - "$case_dir" "$batch" "$device" "$kvaf" "$server" "$fused_only" "$business_trace" \
-      "$pipeline_arm" "$history" "$resident" "$iterations" "$warmup" "$timing_only" <<'PY'
+      "$pipeline_arm" "$history" "$resident" "$iterations" "$warmup" "$timing_only" "$tile_dependency" <<'PY'
 import json
 from pathlib import Path
 import sys
 
 from workloads import configuration
 
-directory, batch, device, kvaf, server, fused_only, business_trace, arm, history, resident, iterations, warmup, timing_only = sys.argv[1:]
+directory, batch, device, kvaf, server, fused_only, business_trace, arm, history, resident, iterations, warmup, timing_only, tile_dependency = sys.argv[1:]
 config = configuration([
     'bench', '--input', 'synthetic', '--transport', 'urma', '--device', device,
     '--kvaf-root', kvaf, '--kvaf-server', server, '--output', directory,
@@ -222,6 +230,8 @@ if arm:
     job['qk_pipeline_arm'] = arm
 if business_trace == 'true':
     job['business_trace_output'] = str(Path(directory) / 'lifetch_business_trace.json')
+if tile_dependency == '1':
+    job['qk_tile_dependency'] = True
 (Path(directory) / 'config.json').write_text(json.dumps(job, default=str, indent=2) + '\n')
 PY
   if "$timing_only"; then

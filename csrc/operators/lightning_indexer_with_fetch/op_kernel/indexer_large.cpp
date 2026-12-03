@@ -485,6 +485,12 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
     TPipe pipe;
     Indexer op;
     input.Init(op, pipe, plan.row, false);
+#if KVIP_STAGE_TRACE
+    op.traceDependency_ = input.shape.batch == 32 && input.shape.indexHeads == 32 &&
+                          input.shape.history == 131072 && input.shape.resident == 16384 &&
+                          input.shape.rounds == 4 && !input.helpers &&
+                          kvip_trace::DependencyProbe(input.stageTrace);
+#endif
     const bool overlap = large_li::CanOverlapBanks(plan.tiles, plan.quota, input.shape.rounds);
     if ASCEND_IS_AIV {
         if (overlap) QLIKernel::PrimeLargeBanks();

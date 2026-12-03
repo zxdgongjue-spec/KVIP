@@ -967,7 +967,30 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
 #endif
     KVIP_TRACE_END(outputScope);
     SetFlag<HardEvent::MTE3_V>(VEC1_MTE3_V_EVENT + pingpong);
+#if KVIP_STAGE_TRACE && KVIP_LARGE_BATCH_LI && !V9_UBMEM
+    const bool sampleCredit = pipeSample.dependencyTile == 1 || pipeSample.dependencyTile == 3 ||
+                              pipeSample.dependencyTile == 5;
+    const uint64_t sourceBegin = sampleCredit ? AscendC::GetSystemCycle() : 0;
+#endif
     CrossCoreSetFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_V>(QLICommon::ConstInfo::CROSS_VC_EVENT + pingpong);   //V核处理完，通知C核可以把mm1Res搬运到UB
+#if KVIP_STAGE_TRACE && KVIP_LARGE_BATCH_LI && !V9_UBMEM
+    if (sampleCredit) {
+        const uint64_t sourceEnd = AscendC::GetSystemCycle();
+        uint64_t observedBegin = 0, observedEnd = 0;
+        if (pipeSample.dependencyOrder) {
+            SetFlag<HardEvent::V_S>(EVENT_ID7);
+            observedBegin = AscendC::GetSystemCycle();
+            WaitFlag<HardEvent::V_S>(EVENT_ID7);
+            observedEnd = AscendC::GetSystemCycle();
+        }
+        KVIP_PIPE_SAMPLE(creditSource, pipeSample, AivCreditPublish);
+        creditSource.Measured(sourceBegin, sourceEnd);
+        if (pipeSample.dependencyOrder) {
+            KVIP_PIPE_SAMPLE(creditObservation, pipeSample, AivCreditObserved);
+            creditObservation.Measured(observedBegin, observedEnd);
+        }
+    }
+#endif
 }
 
 #if KVIP_STREAMING_LI
