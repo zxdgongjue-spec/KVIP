@@ -47,7 +47,7 @@ Therefore:
 
 - \`prefetch_limit=0\` alone is not a valid whole-Pipeline NoWork proof.
 - C6B-3A must prove that all B16 x Q4 FinalPost counts are zero and that all four FetchQueryGroup workers take their zero-size path.
-- The preferred case is **All-resolved**: TopK rows are already resident, Candidate emits zero candidates, and all four Q groups have zero fetch descriptors.
+- The preferred case is **All-resolved**: TopK rows are already resident, Candidate emits zero candidates, and all four Q groups have zero fetch descriptors. In Candidate code, a valid TopK item is added to the Prefetch candidate list only when its classified location equals `UINT32_MAX`; therefore the All-resolved input must have a non-`UINT32_MAX` classified location for every valid TopK item. This is a Candidate condition only; it does not replace the independent Q-group zero-count assertion.
 - A budget-zero case is only a second NoWork case if it independently proves all Q-group fetch counts are also zero.
 
 The runtime evidence must distinguish:
@@ -194,6 +194,22 @@ For each request, \`CompletePrefetch\`:
 When \`row->pending == 0\`, \`DrainQueue\` returns before dereferencing the Entity. The QueueState and both CoreStatus destinations are nevertheless accessed and must be valid. This is a source-level no-pending path, not permission to pass null queue/status pointers.
 
 Afterward, \`FinalizeStreaming\` reads the Q3 worker's QueueState and writes \`ctx->finalStatus[b*2]\` and \`ctx->finalStatus[b*2+1]\`.
+
+
+### 5.2 Validation order and alignment requirements
+
+Candidate validates:
+- `NextgenPrefetchArgs` alignment: 64 B;
+- Prefetch workspace, Global TopK IDs, streaming workspace, visible lengths, query bitmaps, query errors, and `ctx->locations`: 128 B;
+- Score/Local/Global StageStatus arrays: 64 B;
+- Finalize bindings: 8 B.
+
+Service validates:
+- Prefetch workspace and streaming workspace: 128 B;
+- Finalize bindings and `ctx->args`: 8 B;
+- `ctx->rows`, `mapping`, `locations`, `lruSlots`, `reservedHot`, `changes`, and `changeSlots`: non-null.
+
+For a non-empty Service request, it additionally requires `channel_entity` and `queue_state` pointers to be non-null and 64-byte aligned, and `output` to be non-null and 32-byte aligned. However, the `candidate_count == 0` early return occurs before these non-empty checks. The All-resolved NoWork test must not interpret a successful early return as proof that live URMA entities/queues are valid.
 
 ## 6. Other source-derived minimum allocations
 
