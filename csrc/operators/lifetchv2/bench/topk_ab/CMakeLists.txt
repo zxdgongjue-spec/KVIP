@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.16)
+project(lifetchv2_topk_ab LANGUAGES C CXX)
+set(CMAKE_BUILD_TYPE Release)
+set(ASCEND_CANN_PACKAGE_PATH "${CANN_ROOT}")
+include("${CANN_ROOT}/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
+ascendc_library(topk_probe STATIC kernel.cpp)
+ascendc_include_directories(topk_probe PRIVATE "${KERNEL_HEADERS}"
+    "${KERNEL_HEADERS}/score/attention/quant_lightning_indexer/op_kernel")
+ascendc_compile_options(topk_probe PRIVATE -O2 -g --cce-auto-sync=off
+    -mllvm -user-reserved-ub-size=223232)
+add_executable(topk_ab main.cpp)
+target_compile_features(topk_ab PRIVATE cxx_std_17)
+target_include_directories(topk_ab PRIVATE "${CANN_ROOT}/include")
+target_link_directories(topk_ab PRIVATE "${CANN_ROOT}/lib64")
+target_link_options(topk_ab PRIVATE "-Wl,-rpath-link,${CANN_ROOT}/lib64" -Wl,--allow-shlib-undefined)
+target_link_libraries(topk_ab PRIVATE topk_probe ascendcl runtime profapi unified_dlog mmpa c_sec)

@@ -252,3 +252,24 @@ scores, 512 WQE addresses, 32 simulated CQEs and both committed maps.
 Every post lane started after the peer score producers completed that
 round. Five first-round lanes overlapped the next score round's
 scheduling span in this fixture.
+
+## Standalone TopK threshold experiment
+
+This runs the existing TopK and the threshold-compaction prototype on the
+same scores. Each AIV selects four rows of 2,048 entries from 128K scores
+per row. The eight-AIV run replicates the same request. Both variants check
+the selected score multisets and reject duplicate and out-of-range IDs.
+
+```bash
+source /usr/local/Ascend/cann-9.2.0/set_env.sh
+bash csrc/operators/lifetchv2/bench/topk_ab/run.sh 4 "$(mktemp -d /tmp/lifetchv2-topk.XXXXXX)"
+```
+
+The default uses CPU-reconstructed scores for request 0 of the BS24 smoke
+workload. To use scores produced by the device, append
+`--dump-topk-scores /tmp/lifetchv2-score.u16` to the 128K smoke command, then
+pass that file as the third argument to `run.sh`. The prototype accepts at
+most 4,096 retained candidates per later chunk and the host checks this
+before launching. Set `LIFETCH_TOPK_CLOCK_MHZ` to a calibrated device clock
+to report microseconds. The experiment builds its copies of the headers in
+the output directory.

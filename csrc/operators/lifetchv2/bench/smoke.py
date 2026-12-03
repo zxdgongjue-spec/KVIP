@@ -270,6 +270,10 @@ def run(config, report):
         # LIv2 writes sortable unsigned keys. Compare score multisets to accept
         # any token at a tied cutoff while rejecting duplicate or lower ranks.
         sortable_scores = scores.cpu().to(torch.int32).bitwise_and(0xffff)
+        if config.dump_topk_scores is not None:
+            score_dump = sortable_scores[0].short().contiguous().numpy().astype("<i2", copy=False)
+            config.dump_topk_scores.write_bytes(score_dump.tobytes())
+            report(f"TopK scores from request 0: {config.dump_topk_scores.resolve()}")
         unique_demand = 0
         for row in range(batch):
             active = selected[row] >= 0
@@ -419,6 +423,7 @@ def main():
     parser.add_argument("--iterations", type=int, default=3)
     parser.add_argument("--post-trace", action="store_true", help="Print final invocation phase timing")
     parser.add_argument("--topk-detail", action="store_true", help="Synchronize and time internal TopK stages")
+    parser.add_argument("--dump-topk-scores", type=Path, help="Save request 0 sortable scores for the TopK AB")
     parser.add_argument("--clock-mhz", type=float, help="Calibrated GetSystemCycle MHz for trace conversion")
     parser.add_argument("--post-limit-us", type=float, help="Check the maximum ready-to-post time over rows")
     parser.add_argument("--graph", action="store_true", help="Capture and replay the reset and V2 launch")
