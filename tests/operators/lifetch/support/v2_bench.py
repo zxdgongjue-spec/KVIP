@@ -292,9 +292,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             weights = torch.ones((batch, QUERIES, HEADS), dtype=torch.bfloat16, device=device)
             qscale = torch.ones(weights.shape, dtype=torch.float32, device=device)
             kscale = torch.ones((pages, PAGE, 1), dtype=torch.float32, device=device)
-            klength = scratch((batch,), history)
+            length = TOPK if getattr(config, "slot_case", None) == "candidate_hit" else history
+            klength = scratch((batch,), length)
             page_table = torch.arange(pages, dtype=torch.int32, device=device).expand(batch, pages).contiguous()
-            visible = np.full((batch, QUERIES), history, dtype=np.int32)
+            visible = np.full((batch, QUERIES), length, dtype=np.int32)
         else:
             def upload(array):
                 return torch.from_numpy(np.ascontiguousarray(array)).to(device)
@@ -361,8 +362,21 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             output[row * resident:row * resident + count].copy_(payload[row, ids].to(device))
         # All rows seed a prefix of slots. Give the V1 packer the free
         # suffix directly, with no holes and no occupied slots.
-        lru_count = resident - max_seeded_slots
-        lru = torch.arange(max_seeded_slots, resident, dtype=torch.int32).repeat(batch, 1).to(device)
+        candidates = torch.arange(max_seeded_slots, resident, dtype=torch.int32)
+        slot_case = getattr(config, "slot_case", None)
+        candidate_bitmap = None
+        if slot_case == "candidate_hit":
+            # Put the occupied candidate last so its token must move and its
+            # old inverse entry must be cleared without overwriting that slot.
+            candidates = torch.tensor([max_seeded_slots, 0], dtype=torch.int32)
+            bitmap_words = torch.zeros((batch, (resident + 31) // 32), dtype=torch.int32)
+            for slot in candidates.tolist():
+                bitmap_words[:, slot // 32] |= int(np.array(1 << (slot % 32), dtype=np.uint32).view(np.int32))
+            candidate_bitmap = bitmap_words.to(device)
+        elif slot_case == "extend_candidates":
+            candidates = candidates[:1]
+        lru_count = candidates.numel()
+        lru = candidates.repeat(batch, 1).to(device)
         initial_map_device = initial_map.to(device)
         initial_inverse_device = initial_inverse.to(device)
 
@@ -372,7 +386,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                          *(tensor.data_ptr() for tensor in work),
                          0,
                          post_state.data_ptr(), templates.data_ptr(),
-                         TOKEN_BYTES | (resident << 32), resident | (lru_count << 32)])
+                         TOKEN_BYTES | (resident << 32), resident | (lru_count << 32),
+                         candidate_bitmap.data_ptr() if candidate_bitmap is not None else 0])
 
         def submit(on_stream):
             code = launch(on_stream.npu_stream, binding.data_ptr(),
@@ -462,9 +477,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             slot = slots[row][active].long()
             if not torch.all(slots[row][~active] == -1):
                 raise AssertionError(f"row {row} contains a slot for a padded TopK entry")
+            miss = initial_map[row][token] < 0
+            if candidate_bitmap is not None:
+                miss |= torch.isin(initial_map[row][token], candidates)
             if (token.numel() != QUERIES * min(history, TOPK) or not torch.all(token < history)
                     or not torch.all((slot >= 0) & (slot < resident))
-                    or counts[row] != token[initial_map[row][token] < 0].unique().numel()
+                    or counts[row] != token[miss].unique().numel()
                     or not torch.equal(output[row][slot], payload[row, token])
                     or not torch.equal(final_map[row][token].long(), slot)):
                 raise AssertionError(f"row {row} failed TopK bounds, deduplication or fetched KV check")
@@ -472,6 +490,18 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             assigned = final_map[row][unique_tokens].long()
             prior_slots = initial_map[row][unique_tokens]
             hits = prior_slots >= 0
+            if candidate_bitmap is not None:
+                hits &= ~torch.isin(prior_slots, candidates)
+            if slot_case == "candidate_hit":
+                candidate_token = initial_inverse[row, 0]
+                if not bool((unique_tokens == candidate_token).any()) or counts[row] != 1:
+                    raise AssertionError("candidate-hit case must refetch exactly the occupied candidate")
+                if int(final_map[row, candidate_token]) != int(candidates[0]):
+                    raise AssertionError("refetched token did not use the first candidate")
+            if slot_case == "extend_candidates" and counts[row] <= lru_count:
+                raise AssertionError("extension case did not exceed the supplied candidate count")
+            if slot_case and not torch.isin(candidates[:min(counts[row], lru_count)], assigned[~hits]).all():
+                raise AssertionError("allocation did not preserve the candidate prefix")
             if assigned.unique().numel() != unique_tokens.numel() or not torch.equal(
                     assigned[hits], prior_slots[hits].long()):
                 raise AssertionError(f"row {row} reassigned a hit or assigned one slot to multiple tokens")
@@ -479,6 +509,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             expected_inverse = initial_inverse[row].clone()
             victims = expected_inverse[assigned[~hits]]
             expected_map[victims[victims >= 0].long()] = -1
+            moved = (~hits) & (prior_slots >= 0) & (assigned != prior_slots)
+            expected_inverse[prior_slots[moved].long()] = -1
             expected_map[unique_tokens] = assigned.to(torch.int32)
             expected_inverse[assigned] = unique_tokens.to(torch.int32)
             if not torch.equal(final_map[row], expected_map) or not torch.equal(final_inverse[row], expected_inverse):
@@ -738,7 +770,8 @@ def v2_check_jobs(config):
         "real": [("real", 1, 0.)],
         "basic": [(name, batch, miss) for name, batch, miss, _ in FIXED_CASES["basic"]]
                  + [("basic_bs32", 32, 5.)],
-        "boundary": [("all_hit", 2, 0.), ("all_miss", 2, 100.), ("boundary_regular", 2, 10.)],
+        "boundary": [("all_hit", 2, 0.), ("all_miss", 2, 100.), ("boundary_regular", 2, 10.),
+                     ("candidate_hit", 2, 0.), ("extend_candidates", 2, 5.)],
         "stateful": [("stateful", 2, 100.)],
     }
     defaults = vars(configuration(["bench", "--operator", "lifetchv2"]))
@@ -752,8 +785,10 @@ def v2_check_jobs(config):
                 yield name, SimpleNamespace(**{
                     **defaults, **vars(config), "operation": suite, "check_suite": suite,
                     "batches": (batch,), "miss_percent": miss, "warmup": 0, "iterations": 1,
+                    "slot_case": name,
                     "input": "real" if suite == "real" else "synthetic",
-                    **({"history": TOPK, "resident": TOPK} if name == "all_hit" else {}),
+                    **({"history": TOPK, "resident": TOPK} if name == "all_hit" else
+                       {"history": TOPK + PAGE, "resident": TOPK + PAGE} if name == "candidate_hit" else {}),
                 })
 
 

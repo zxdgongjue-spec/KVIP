@@ -22,7 +22,7 @@ static_assert(sizeof(PostTrace) == 128);
 
 constexpr uint32_t kPostLineWords = 32;
 enum PostWord : uint32_t { Stage, Error, MissCount, CqError, TraceLoadTicks, TraceSubmitTicks };
-enum PostStage : uint32_t { Validated = 3, Posted, Completed };
+enum PostStage : uint32_t { SlotsExpanded = 1, Validated = 3, Posted, Completed };
 
 struct ScoreBindings {
     uint64_t query;
@@ -55,8 +55,9 @@ struct ScoreBindings {
     uint32_t outputStride;
     uint32_t resident;    // At most 65,536 slots per request.
     uint32_t lruCount;
+    uint64_t lruBitmap;  // Optional per-row uint32 bitmap of occupied eviction candidates.
 };
 
-static_assert(sizeof(ScoreBindings) == 28 * sizeof(uint64_t));
+static_assert(sizeof(ScoreBindings) == 29 * sizeof(uint64_t));
 
 }  // namespace lifetchv2
