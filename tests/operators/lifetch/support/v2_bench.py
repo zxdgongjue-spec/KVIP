@@ -162,7 +162,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     diagnostic_folder=None):
     import kvaf
     import torch
-    import torch_npu  # noqa: F401
+    import torch_npu
+    from execution import gather_access_table, upload_kv_pages
+    from performance import replay_graph_samples
 
     torch.npu.set_device(config.device)
     if replay is None:
@@ -203,27 +205,22 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     def upload_pages(runtime):
         runtime.link_to(config.kvaf_server)
         runtime.initialize((page_count + 2) * block_bytes, block_bytes)
-        keys = list(range(page_count))
-        for first in range(0, page_count, 128):
-            chunk = keys[first:first + 128]
+        def source_batch(keys):
             if replay is None:
-                data = source
-                offsets = [k * block_bytes for k in chunk]
-            else:
-                data = torch.from_numpy(replay_pages.page_payload(chunk)).to(device)
-                offsets = [i * block_bytes for i in range(len(chunk))]
-            runtime.batch_put(chunk, data, offsets, [block_bytes] * len(chunk))
-            stream.synchronize()
-        table = runtime.prepare_access_table(keys)
-        return table
+                return source, [key * block_bytes for key in keys]
+            data = torch.from_numpy(replay_pages.page_payload(keys)).to(device)
+            return data, [i * block_bytes for i in range(len(keys))]
+
+        upload_kv_pages(runtime, stream, page_count, block_bytes, source_batch)
+        return runtime.prepare_access_table(list(range(page_count)))
 
     def request_table(runtime, table):
         view = runtime.access_table_view(table, device="npu")
-        valid = view.valid[page_ids].reshape(-1)
+        valid = None
         if replay is not None:
             published = replay.logical_address_valid[:, ::PAGE].reshape(-1)
-            valid = torch.from_numpy(published).to(device=device, dtype=valid.dtype)
-        return SimpleNamespace(addresses=view.addresses[page_ids].reshape(-1), valid=valid)
+            valid = torch.from_numpy(published).to(device=device, dtype=view.valid.dtype)
+        return gather_access_table(view, page_ids, valid=valid)
 
     runtime = create_runtime()
     if not callable(getattr(runtime, "get_graph_urma_resources", None)):
@@ -262,14 +259,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         code = copy(snapshot, len(snapshot), entities, len(snapshot), 2)
         if code:
             raise RuntimeError(f"KVAF entity read failed ({code})")
-        jetty_fields, terminal_fields, template_bytes = [], [], bytearray()
+        jetty_fields, template_bytes = [], bytearray()
         for lane in range(lanes):
             entity = struct.unpack_from("<24Q", snapshot, lane * ENTITY_BYTES)
             delta = entity[17] - entity[1] if entity[17] else 0
             entity_address = entities + lane * ENTITY_BYTES
             queue_address = queues + lane * QUEUE_BYTES
-            jetty_fields.extend([entity_address, queue_address, delta])
-            terminal_fields.extend([entity_address, queue_address, entity[4]])
+            jetty_fields.extend([entity_address, queue_address])
             fields = struct.unpack_from("<48I", snapshot, lane * ENTITY_BYTES)
             template = bytearray(128)
             struct.pack_into("<9I", template, 4, 6 << 8,
@@ -281,9 +277,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             struct.pack_into("<Q", template, 96, entity[7])
             template_bytes.extend(template)
         jettys = words(jetty_fields)
-        terminal_args = words(terminal_fields)
         templates = torch.frombuffer(template_bytes, dtype=torch.int32).to(device)
-        terminal_posts = scratch((batch, QUERIES, 32))
 
         def fp8(*shape):
             raw = torch.rand(shape).to(torch.float8_e4m3fn).view(torch.uint8)
@@ -377,8 +371,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         binding = words([*(tensor.data_ptr() for tensor in inputs), query_ends.data_ptr() if query_ends is not None else 0,
                          *(tensor.data_ptr() for tensor in work),
                          0,
-                         post_state.data_ptr(), terminal_args.data_ptr(), templates.data_ptr(),
-                         terminal_posts.data_ptr(),
+                         post_state.data_ptr(), templates.data_ptr(),
                          TOKEN_BYTES | (resident << 32), resident | (lru_count << 32)])
 
         def submit(on_stream):
@@ -396,7 +389,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             states = status[:, 0].cpu().tolist()
             if any(states):
                 lanes_state = post_state[:, :QUERIES, 1:4].cpu().tolist()
-                posts = terminal_posts[:, :, :8].cpu().tolist()
+                queue_snapshot = ctypes.create_string_buffer(lanes * QUEUE_BYTES)
+                queue_read = copy(queue_snapshot, len(queue_snapshot), queues, len(queue_snapshot), 2)
                 details = []
                 for row, value in enumerate(states):
                     if not value:
@@ -405,11 +399,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     group = local % groups
                     for q, (error, count, cq_error) in enumerate(lanes_state[row]):
                         if error or (count and cq_error):
-                            record = posts[row][q]
-                            head = ((record[7] & 0xffffffff) << 32) | (record[6] & 0xffffffff)
-                            details.append(dict(request=row + 1, q=q + 1, jetty=group * QUERIES + q,
-                                                post_error=error, posted=count, sq_head=head if count else None,
-                                                cq_error=cq_error))
+                            jetty = group * QUERIES + q
+                            queue_state = {} if queue_read else dict(zip(
+                                ("sq_producer", "cq_consumer", "completed", "last_error", "poisoned"),
+                                struct.unpack_from("<5Q", queue_snapshot, jetty * QUEUE_BYTES + 8),
+                            ))
+                            details.append(dict(request=row + 1, q=q + 1, jetty=jetty,
+                                                post_error=error, posted=count,
+                                                cq_error=cq_error, queue=queue_state))
                 print(f"LIFetchV2 {phase} failure. All failed lanes: {details}")
                 raise RuntimeError(f"LIFetchV2 {phase} row status={states}, misses={counts}")
             return counts
@@ -434,16 +431,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             graph.replay()
             stream.synchronize()
 
-        events = []
-        for _ in range(config.iterations):
-            reset()
-            stream.synchronize()
-            begin, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
-            begin.record(stream)
-            graph.replay()
-            end.record(stream)
-            events.append((begin, end))
-        stream.synchronize()
+        times = replay_graph_samples(torch, graph, stream, reset, config.iterations)
 
         counts = check_status("measured replay")
         if stateful:
@@ -495,7 +483,6 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             expected_inverse[assigned] = unique_tokens.to(torch.int32)
             if not torch.equal(final_map[row], expected_map) or not torch.equal(final_inverse[row], expected_inverse):
                 raise AssertionError(f"row {row} committed inconsistent token and slot maps")
-        times = [start.elapsed_time(end) * 1000 for start, end in events]
         fused = timing_summary(times)
         publish_v2(fused, counts)
         graph.reset()
@@ -578,18 +565,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payload,
                      inputs, initial_map, initial_inverse, seeded, resident, sparse_mode, *, diagnostic_folder=None):
     from execution import (
-        NativeMtp, Registration, capture_native_get, native_li, prepare_native_bitmap, seed_native_bitmap,
+        NativeMtp, Registration, capture_native_get, native_li, native_mtp_fixture,
+        prepare_native_bitmap, seed_native_bitmap,
     )
     from kvip.cache.lru import SlotLRU
     from performance import measure_graph, profile_graph_batch
 
     Registration.require_a5_dsa_registration(("lidu_fused_batch_get_prepare_mtp_out",))
-    query, key, weights, qscale, kscale, qlength, klength, page_table = inputs
-    fixture = dict(
-        sparse_mode=sparse_mode, query=query, key=key, block_table=page_table, actual_key=klength, li_query_lengths=qlength,
-        actual_query=torch.arange(1, config.batch + 1, dtype=torch.int32, device=device) * QUERIES,
-        native_inputs=dict(weights=weights, query_scale=qscale, key_scale=kscale),
-    )
+    fixture = native_mtp_fixture(torch, device, inputs, sparse_mode)
     # Native LIDU indexes request-major logical pages. Every request in this
     # fixture references the same registered physical pages as V2.
     pages = config.history // PAGE
@@ -618,32 +601,28 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
         selected = native_li(torch_npu, fixture)
         native.launch(selected)
 
+    def describe_mismatch(row, ids, slots, actual, expected):
+        total = int(native.total.cpu().item())
+        destinations = native.outputs[:total].cpu()
+        indices = native.indices[:total].cpu()
+        offsets = native.offsets[:total].cpu()
+        mismatched = (actual != expected).any(dim=1).nonzero().flatten().tolist()
+        positions = {int(ids[i]): i for i in mismatched}
+        details = []
+        for token in sorted(positions)[:4]:
+            i = positions[token]
+            slot = int(slots[i])
+            matches = (destinations == row * resident + slot).nonzero().flatten()
+            details.append(dict(token=token, slot=slot, initial_slot=int(initial_cpu[row, token]),
+                                expected_source=(row * pages + token // PAGE, token % PAGE * TOKEN_BYTES),
+                                descriptors=[(int(indices[j]), int(offsets[j])) for j in matches[:4]],
+                                actual_first_bytes=actual[i, :8].tolist(),
+                                expected_first_bytes=expected[i, :8].tolist()))
+        return f"; total={total}; first mismatches={details}"
+
     def validate():
         nonlocal counts
-        try:
-            counts = native.verify(selected)[:-1]
-        except ValueError as error:
-            if not str(error).startswith("native_mtp_payload_mismatch:"):
-                raise
-            total = int(native.total.cpu().item())
-            row = int(str(error).rsplit("=", 1)[1])
-            forward = native.forward[row].cpu().long()
-            ids = selected.reshape(config.batch, -1)[row].cpu().long().unique()
-            output = native.output.reshape(config.batch, resident, TOKEN_BYTES)[row].cpu()
-            mismatched = ids[(output[forward[ids]] != payload[row, ids]).any(dim=1)][:4]
-            destinations = native.outputs[:total].cpu()
-            indices = native.indices[:total].cpu()
-            offsets = native.offsets[:total].cpu()
-            details = []
-            for token in mismatched.tolist():
-                slot = int(forward[token])
-                matches = (destinations == row * resident + slot).nonzero().flatten()
-                descriptors = [(int(indices[i]), int(offsets[i])) for i in matches[:4]]
-                details.append(dict(token=token, slot=slot, initial_slot=int(initial_cpu[row, token]),
-                                    expected_source=(row * pages + token // PAGE, token % PAGE * TOKEN_BYTES),
-                                    descriptors=descriptors, actual_first_bytes=output[slot, :8].tolist(),
-                                    expected_first_bytes=payload[row, torch.tensor([token])][0, :8].tolist()))
-            raise ValueError(f"{error}; total={total}; first mismatches={details}") from error
+        counts = native.verify(selected, describe_mismatch=describe_mismatch)[:-1]
         rows = selected.cpu().reshape(config.batch, -1).long()
         demand = [ids[initial_cpu[row, ids] < 0].unique().numel() for row, ids in enumerate(rows)]
         if counts != demand:

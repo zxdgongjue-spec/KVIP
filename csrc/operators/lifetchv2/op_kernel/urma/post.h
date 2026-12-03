@@ -121,16 +121,6 @@ __simd_vf__ inline void FinalBuild(uint32_t rt_tokenBytes,__ubuf__ uint32_t* rem
     }
 }
 
-struct KvafExecuteBatchGetKernelArgs {
-    uint64_t channel_entity, queue_state, output;
-};
-using KvafBatchGetQueueState = UrmaQueueState;
-using KvafBatchGetDirectUrmaEntity = UrmaEntity;
-struct Row;
-struct alignas(128) FinalPost {
-    uint32_t count, pending, error, deferred, descriptor, nonconflicting;
-    uint64_t head;
-};
 // KVAF's two-bank vector -> MTE3 -> scalar pipeline. Each group rings
 // at most 128 WQEs per doorbell and requests just one CQE, at its end.
 constexpr uint32_t kWqesPerDoorbell = 128;
@@ -170,12 +160,12 @@ __aicore__ inline void PublishStagedWqes(__gm__ const UrmaEntity* entity,
     }
 }
 
-__aicore__ inline void SubmitTerminalWqes(const __gm__ KvafExecuteBatchGetKernelArgs* args,
+__aicore__ inline void SubmitTerminalWqes(const __gm__ JettyBinding* jetty,
     uint32_t tokenBytes, LocalTensor<uint32_t> slots, LocalTensor<uint32_t> words,
     LocalTensor<uint32_t> remoteLow, LocalTensor<uint32_t> remoteHigh, LocalTensor<uint32_t> cfg,
     uint64_t head, uint32_t count, bool complete, bool publish, uint64_t* firstWqe) {
-    const auto entity = reinterpret_cast<__gm__ const UrmaEntity*>(args->channel_entity);
-    auto queue = reinterpret_cast<__gm__ UrmaQueueState*>(args->queue_state);
+    const auto entity = reinterpret_cast<__gm__ const UrmaEntity*>(jetty->entity);
+    auto queue = reinterpret_cast<__gm__ UrmaQueueState*>(jetty->queue);
     auto doorbell = reinterpret_cast<__gm__ uint32_t*>(entity->sq_db_va);
     auto cfg64 = cfg.ReinterpretCast<uint64_t>();
 #ifdef KVIP_KVAF_URMA_REGISTERED_BASE

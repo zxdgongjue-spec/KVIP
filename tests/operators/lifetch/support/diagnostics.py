@@ -79,6 +79,13 @@ def final_transfer_scope(raw, requests, transport):
     return result
 
 
+def write_diagnostic_summary(directory, rendered, *, level=None):
+    if level is not None:
+        (directory / f'level{level}_summary.log').write_text(rendered + '\n')
+    (directory / 'diagnostic_summary.log').write_text(rendered + '\n')
+    print(rendered, flush=True)
+
+
 def summarize_v2(directory, config):
     paths = sorted(directory.rglob('v2_timeline.json'))
     result = dict(level=config.level, stages=list(config.stages), transport=config.transport,
@@ -133,9 +140,7 @@ def summarize_v2(directory, config):
             result['unavailable'].append(f'{case}: {note}')
             lines.append(f'Serial profiler unavailable: {note}')
     atomic_json(directory / 'diagnostic.json', result)
-    rendered = '\n'.join(lines)
-    (directory / 'diagnostic_summary.log').write_text(rendered + '\n')
-    print(rendered, flush=True)
+    write_diagnostic_summary(directory, '\n'.join(lines))
     return result
 
 
@@ -392,16 +397,9 @@ def summarize(directory, config):
             writer = csv.DictWriter(output, fieldnames=list(timeline_rows[0]))
             writer.writeheader()
             writer.writerows(timeline_rows)
-    if config.level == 1:
-        rendered = level_one_tables(result)
-        (directory / 'level1_summary.log').write_text(rendered + '\n')
-        (directory / 'diagnostic_summary.log').write_text(rendered + '\n')
-        print(rendered, flush=True)
-    elif config.level >= 2:
-        rendered = level_two_tables(result)
-        (directory / f'level{config.level}_summary.log').write_text(rendered + '\n')
-        (directory / 'diagnostic_summary.log').write_text(rendered + '\n')
-        print(rendered, flush=True)
+    if config.level >= 1:
+        render = level_one_tables if config.level == 1 else level_two_tables
+        write_diagnostic_summary(directory, render(result), level=config.level)
     else:
         print('\n'.join(lines), flush=True)
     return result

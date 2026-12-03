@@ -5,7 +5,7 @@
 #include "score_bindings.h"
 
 struct QLITilingData {
-    uint32_t bSize, tSize, gSize, s1Size, s2Size, sparseCount, usedCoreNum, blockSize;
+    uint32_t bSize, tSize, gSize, s1Size, s2Size, blockSize;
     uint32_t maxBlockNumPerBatch, sparseMode, keyStride0, keyDequantScaleStride0;
 };
 
@@ -41,10 +41,10 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     }
     auto args = reinterpret_cast<__gm__ const lifetchv2::ScoreBindings*>(bindings);
     const auto keyLengths = reinterpret_cast<__gm__ const uint32_t*>(args->keyLengths);
-    constexpr uint32_t heads = 32, topk = lifetchv2::ScoreTopK::kCount;
+    constexpr uint32_t heads = 32;
     constexpr uint32_t tile = lifetchv2::kScoreTileTokens;
-    const QLITilingData tiling{batch, batch * kQueries, heads, kQueries, history, topk,
-        schedule.ScoreCores(0), tile, (history + tile - 1) / tile, 0, tile * 128, tile};
+    const QLITilingData tiling{batch, batch * kQueries, heads, kQueries, history, tile,
+        (history + tile - 1) / tile, 0, tile * 128, tile};
     using Type = QLICommon::QLIType<fp8_e4m3fn_t, fp8_e4m3fn_t, int32_t, true,
         QLICommon::LI_LAYOUT::BSND, QLICommon::LI_LAYOUT::PA_BSND, bfloat16_t, float, float, uint16_t>;
     TPipe pipe;

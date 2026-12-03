@@ -9,7 +9,6 @@ namespace lifetchv2 {
 struct JettyBinding {
     uint64_t entity;
     uint64_t queue;
-    uint64_t registeredAddressDelta;
 };
 
 // A cache line per Q avoids sharing flags or trace writes across AIVs.
@@ -21,10 +20,9 @@ struct alignas(128) PostTrace {
 };
 static_assert(sizeof(PostTrace) == 128);
 
-constexpr uint32_t kPostQueries = 4;
 constexpr uint32_t kPostLineWords = 32;
 enum PostWord : uint32_t { Stage, Error, MissCount, CqError, TraceLoadTicks, TraceSubmitTicks };
-enum PostStage : uint32_t { Classified = 1, Compacted, Validated, Posted, Completed };
+enum PostStage : uint32_t { Validated = 3, Posted, Completed };
 
 struct ScoreBindings {
     uint64_t query;
@@ -52,15 +50,13 @@ struct ScoreBindings {
     uint64_t jettys;      // Exactly one JettyBinding per post AIV.
     uint64_t postTrace;  // Optional PostTrace[batch][4].
     uint64_t postState;  // uint32[batch][29][32].
-    uint64_t terminalArgs;  // Per-AIV V1 queue arguments.
     uint64_t templates;     // Per-AIV V1 WQE templates.
-    uint64_t terminalPosts; // Per-row/Q V1 publish records.
     uint32_t tokenBytes;
     uint32_t outputStride;
     uint32_t resident;    // At most 65,536 slots per request.
     uint32_t lruCount;
 };
 
-static_assert(sizeof(ScoreBindings) == 30 * sizeof(uint64_t));
+static_assert(sizeof(ScoreBindings) == 28 * sizeof(uint64_t));
 
 }  // namespace lifetchv2

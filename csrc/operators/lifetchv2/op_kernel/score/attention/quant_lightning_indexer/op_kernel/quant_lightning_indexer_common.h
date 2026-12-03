@@ -63,10 +63,7 @@ struct RunInfo {
     uint32_t actualSingleProcessSInnerSizeAlign;
 
     uint64_t tensorQueryOffset;
-    uint64_t tensorKeyOffset;
-    uint64_t tensorKeyScaleOffset;
     uint64_t tensorWeightsOffset;
-    uint64_t indiceOutOffset;
 
     bool isFirstS2InnerLoop;
     bool isLastS2InnerLoop;
@@ -114,7 +111,6 @@ struct ConstInfo {
     uint64_t headDim;
     uint64_t keyStride0;
     uint64_t keyDequantScaleStride0;
-    uint64_t sparseCount;             // topK选取大小
     uint64_t kSeqSize = 0ULL;         // kv最大S长度
     uint64_t qSeqSize = 1ULL;         // q最大S长度
     uint32_t kCacheBlockSize = 0;     // PA场景的block size

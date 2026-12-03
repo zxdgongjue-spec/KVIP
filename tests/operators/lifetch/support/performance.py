@@ -146,6 +146,29 @@ def split_graph_invocations(accounting, calls, *, serial=False):
                 outside_invocations_us=event-sum(sample['us'] for sample in samples))
 
 
+def replay_graph_samples(torch, graph, stream, reset, steps, *, validate_step=None):
+    """Time graph replay with restoration outside the event pair."""
+    events, samples = [], []
+    for step in range(steps):
+        reset()
+        stream.synchronize()
+        start = torch.npu.Event(enable_timing=True)
+        end = torch.npu.Event(enable_timing=True)
+        start.record(stream)
+        graph.replay()
+        end.record(stream)
+        if validate_step is None:
+            events.append((start, end))
+        else:
+            end.synchronize()
+            samples.append(start.elapsed_time(end) * 1000)
+            validate_step(step)
+    if events:
+        stream.synchronize()
+        samples = [start.elapsed_time(end) * 1000 for start, end in events]
+    return samples
+
+
 def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=None,
                   validate_each=True, capture_scope=None):
     """Restore outside events; preserve completed samples on numerical failures.
@@ -159,7 +182,6 @@ def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=
     capture = torch.npu.Stream()
     graph = torch.npu.NPUGraph()
     checks = CorrectnessRecorder()
-    samples = []
     resources = None
     try:
         reset()
@@ -176,19 +198,13 @@ def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=
             with torch.npu.graph(graph, stream=capture):
                 call()
         capture.synchronize()
-        for step in range(warmup + iterations):
-            reset()
-            stream.synchronize()
-            start = torch.npu.Event(enable_timing=True)
-            end = torch.npu.Event(enable_timing=True)
-            start.record(stream)
-            graph.replay()
-            end.record(stream)
-            end.synchronize()
-            if step >= warmup:
-                samples.append(start.elapsed_time(end) * 1000)
+
+        def validate_step(step):
             if validate_each or step == warmup + iterations - 1:
                 checks.check(f'replay{step}', validate)
+
+        samples = replay_graph_samples(torch, graph, stream, reset, warmup + iterations,
+                                       validate_step=validate_step)[warmup:]
         if diagnose is not None:
             diagnose(graph, reset, lambda: checks.check('diagnostic', validate))
         return dict(timing=timing_summary(samples), correctness=checks.status,

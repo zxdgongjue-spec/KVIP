@@ -45,7 +45,6 @@ struct LightningIndexerV2LdSplitCoreInfo {
     uint32_t workspaceNum = 0U; // 当前AIV核上规约任务的S2切分数量
     uint32_t mStart = 0U;
     uint32_t mNum = 0U;
-    uint64_t indiceOutCoreOffset = 0ULL; // 最终输出索引搬出Topk的初始偏移地址
 };
 
 template <typename T>

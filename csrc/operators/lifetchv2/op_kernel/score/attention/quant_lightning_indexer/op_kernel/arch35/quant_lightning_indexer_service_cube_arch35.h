@@ -80,8 +80,6 @@ protected:
                                           uint64_t s1gL0RealSize, const QLICommon::RunInfo &qliCubeRunInfo);
     __aicore__ inline void QueryNd2Nz(uint64_t s1gL1RealSize, uint64_t s1gL1Offset,
                                       const QLICommon::RunInfo &qliCubeRunInfo);
-    __aicore__ inline void KeyNd2Nz(uint64_t s2L1RealSize, uint64_t qliS2GmOffset,
-                                    const QLICommon::RunInfo &qliCubeRunInfo);
     __aicore__ inline void KeyNd2NzForPA(uint64_t s2L1RealSize, uint64_t qliS2GmOffset,
                                          const QLICommon::RunInfo &qliCubeRunInfo);
     GlobalTensor<int32_t> blkTableGm_;
@@ -118,7 +116,6 @@ protected:
     ConstInfo qliCubeConstInfo;
 
 private:
-    static constexpr bool PAGE_ATTENTION = QLIT::pageAttention;
 };
 
 template <typename QLIT>
@@ -174,11 +171,7 @@ __aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &qli
             WaitFlag<HardEvent::MTE1_MTE2>(QLI_KEY_MTE1_MTE2_EVENT + keyL1BufIdx_ % KEY_BUF_NUM);
             uint64_t s2L1RealSize =
                 qliS2GmOffset + s2BasicBlock_ > s2ProcessSize ? s2ProcessSize - qliS2GmOffset : s2BasicBlock_;
-            if (PAGE_ATTENTION) {
-                KeyNd2NzForPA(s2L1RealSize, qliS2GmBaseOffset + qliS2GmOffset, qliCubeRunInfo);
-            } else {
-                KeyNd2Nz(s2L1RealSize, qliS2GmOffset, qliCubeRunInfo);
-            }
+            KeyNd2NzForPA(s2L1RealSize, qliS2GmBaseOffset + qliS2GmOffset, qliCubeRunInfo);
 
             SetFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
             WaitFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
@@ -248,11 +241,7 @@ __aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &qli
                 // 缓存未命中，需要从GM搬到L1 min（256, 剩余s2）
                 uint64_t s2TotalRemainNum = qliCubeRunInfo.actS2Size - qliS2GmBaseOffset;
                 uint64_t qliS2L1LoadSize = (s2TotalRemainNum < s2BasicBlock_) ? s2TotalRemainNum : s2BasicBlock_;
-                if (PAGE_ATTENTION) {
-                    KeyNd2NzForPA(qliS2L1LoadSize, qliS2GmBaseOffset + qliS2GmOffset, qliCubeRunInfo);
-                } else {
-                    KeyNd2Nz(qliS2L1LoadSize, qliS2GmOffset, qliCubeRunInfo);
-                }
+                KeyNd2NzForPA(qliS2L1LoadSize, qliS2GmBaseOffset + qliS2GmOffset, qliCubeRunInfo);
 
                 SetFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
                 WaitFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
@@ -327,24 +316,6 @@ __aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &qli
                                                                      qliCubeRunInfo.loop % 2);
     CrossCoreSetFlag<QLICommon::ConstInfo::QLI_SYNC_MODE4, PIPE_FIX>(
         QLICommon::ConstInfo::CROSS_CV_EVENT + qliCubeRunInfo.loop % 2 + QLICommon::ConstInfo::AIV0_AIV1_OFFSET);
-}
-
-template <typename QLIT>
-__aicore__ inline void QLIMatmul<QLIT>::KeyNd2Nz(uint64_t s2L1RealSize, uint64_t qliS2GmOffset,
-                                                 const QLICommon::RunInfo &qliCubeRunInfo)
-{
-    Nd2NzParams qliNd2nzPara;
-    qliNd2nzPara.ndNum = 1;
-    qliNd2nzPara.nValue = s2L1RealSize; // 行数
-    qliNd2nzPara.dValue = qliCubeConstInfo.headDim;
-    qliNd2nzPara.srcDValue = qliCubeConstInfo.headDim;
-    qliNd2nzPara.dstNzC0Stride = CeilAlign(s2L1RealSize, (uint64_t)BLOCK_CUBE); // 对齐到16 单位block
-    qliNd2nzPara.dstNzNStride = 1;
-    qliNd2nzPara.srcNdMatrixStride = 0;
-    qliNd2nzPara.dstNzMatrixStride = 0;
-    // 默认一块buf最多放两份
-    DataCopy(keyL1_[(keyL1BufIdx_ % KEY_BUF_NUM) * keyBufferOffset_],
-             keyGm_[qliCubeRunInfo.tensorKeyOffset + qliS2GmOffset * qliCubeConstInfo.headDim], qliNd2nzPara);
 }
 
 // blkNum, blkSize, N2, D

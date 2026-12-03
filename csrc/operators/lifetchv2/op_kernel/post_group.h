@@ -146,9 +146,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     auto lo = post, hi = post[kTopK], dest = post[2 * kTopK], cfg = post[3 * kTopK];
     auto packed = post[3 * kTopK + 32];
     auto workspace = select.MissBitmap();
-    auto terminalArgs = reinterpret_cast<__gm__ KvafExecuteBatchGetKernelArgs*>(args->terminalArgs) + lane;
     auto templateWords = reinterpret_cast<__gm__ uint32_t*>(args->templates) + lane * 32;
-    auto terminalPosts = reinterpret_cast<__gm__ FinalPost*>(args->terminalPosts);
 
     GlobalTensor<uint16_t> scores;
     scores.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(args->scores));
@@ -355,7 +353,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     PipeBarrier<PIPE_ALL>();
                     const uint64_t submitBegin = timings ? GetSystemCycle() : 0;
                     if (timings) loadTicks += submitBegin - loadBegin;
-                    SubmitTerminalWqes(terminalArgs, tokenBytes, dest, workspace, lo, hi,
+                    SubmitTerminalWqes(jetty, tokenBytes, dest, workspace, lo, hi,
                         cfg, requestHead + sent, chunk, sent + chunk == unique,
                         !stageOnly, timings ? &firstWqe : nullptr);
                     if (timings) submitTicks += GetSystemCycle() - submitBegin;
@@ -379,11 +377,6 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     nextHead = requestHead + unique;
                     completionHeads[(oldestRequest + pendingCompletions) % requestWindow] = nextHead;
                     ++pendingCompletions;
-                    auto record = terminalPosts + index;
-                    record->head = requestHead;
-                    record->count = unique;
-                    record->error = 0;
-                    record->pending = 1;
                 }
             }
             if (timings) {
@@ -432,9 +425,6 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         for (uint32_t local = group; local < n; local += groups) {
             const uint32_t row = first + local, index = row * kQueries + q;
             auto state = allState + row * kStateWords;
-            if (completion.error && rowMisses[row]) {
-                CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(terminalPosts + index), sizeof(FinalPost));
-            }
             PublishPost(state + q * kPostWords, Completed, rowErrors[row], rowMisses[row], uint32_t(completion.error));
             WaitPost(state, Completed, kQueries, control);
             uint32_t status = 0, total = 0;

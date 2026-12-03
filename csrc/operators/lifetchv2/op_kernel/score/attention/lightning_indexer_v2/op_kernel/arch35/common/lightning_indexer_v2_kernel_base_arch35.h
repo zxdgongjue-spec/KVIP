@@ -152,50 +152,6 @@ __aicore__ inline bool InitRunInfoBase(uint32_t loop, uint32_t s2LoopIdx, RunInf
     return true;
 }
 
-template <typename RunInfoT, typename TempLoopInfoT, typename ConstInfoT, typename SplitCoreInfoT,
-          typename LdSplitCoreInfoT>
-__aicore__ inline bool InitRunInfo(uint32_t loop, uint32_t s2LoopIdx, RunInfoT &runInfo,
-                                   const TempLoopInfoT &tempLoopInfo, const ConstInfoT &constInfo,
-                                   const SplitCoreInfoT &splitCoreInfo, LdSplitCoreInfoT &ldInfo,
-                                   bool isOutputIdxOffsetValid)
-{
-    runInfo.isNeedLD = tempLoopInfo.isNeedLD;
-    if (runInfo.isNeedLD && s2LoopIdx == tempLoopInfo.s2LoopEnd) {
-        runInfo.saveWorkSpaceIdx = ldInfo.saveWorkSpaceIdx;
-        ldInfo.saveWorkSpaceIdx++;
-    }
-    if (!InitRunInfoBase(loop, s2LoopIdx, runInfo, tempLoopInfo, constInfo, splitCoreInfo)) {
-        return false;
-    }
-    runInfo.isOutputIdxOffsetValid = isOutputIdxOffsetValid;
-    return true;
-}
-
-template <auto TND_LAYOUT, auto BSND_LAYOUT, typename ConstInfoT, typename VectorServiceT>
-__aicore__ inline void DealActSeqLenIsZero(uint32_t bIdx, uint32_t n2Idx, uint32_t s1Start, uint32_t tBase,
-                                           uint32_t s1Count, uint32_t topk, const ConstInfoT &constInfo,
-                                           VectorServiceT &vectorService)
-{
-    if ASCEND_IS_AIV {
-        if (constInfo.outputLayout == TND_LAYOUT) {
-            for (uint32_t s1Idx = s1Start; s1Idx < s1Count; s1Idx++) {
-                uint64_t indiceOutOffset =
-                    (static_cast<uint64_t>(tBase) + s1Idx) * constInfo.kHeadNum * topk + // T轴、s1轴偏移
-                    static_cast<uint64_t>(n2Idx) * topk;                                 // N2轴偏移
-                vectorService.CleanInvalidOutput(indiceOutOffset);
-            }
-        } else if (constInfo.outputLayout == BSND_LAYOUT) {
-            for (uint32_t s1Idx = s1Start; s1Idx < constInfo.qSeqSize; s1Idx++) {
-                // B,S1,N2,K
-                uint64_t indiceOutOffset =
-                    static_cast<uint64_t>(bIdx) * constInfo.qSeqSize * constInfo.kHeadNum * topk +
-                    static_cast<uint64_t>(s1Idx) * constInfo.kHeadNum * topk + static_cast<uint64_t>(n2Idx) * topk;
-                vectorService.CleanInvalidOutput(indiceOutOffset);
-            }
-        }
-    }
-}
-
 template <typename VectorServiceT, typename MatmulServiceT, typename PipeT>
 __aicore__ inline void InitBuffers(VectorServiceT &vectorService, MatmulServiceT &matmulService, PipeT *pipe)
 {

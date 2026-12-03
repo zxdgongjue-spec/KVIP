@@ -33,7 +33,6 @@ public:
     // =================================类型定义区=================================
     static constexpr LI_LAYOUT Q_LAYOUT_T = QLIT::layout;
     static constexpr LI_LAYOUT K_LAYOUT_T = QLIT::keyLayout;
-    static constexpr bool PAGE_ATTENTION = QLIT::pageAttention;
     using W_T = typename QLIT::weightType;
     using SCALE_T = typename QLIT::scaleType;
     using QK_T = typename QLIT::qkType;
@@ -195,42 +194,32 @@ __aicore__ inline void QLIVector<QLIT>::GetKeyScale(const QLICommon::RunInfo &ru
     // startS2一定能整除kCacheBlockSize_
     AscendC::DataCopyPadExtParams<SCALE_T> v1PadParams{false, 0, 0, 0};
     AscendC::DataCopyExtParams v1CopyInParams;
-    if constexpr (PAGE_ATTENTION) {
-        // V2 schedules tile-aligned starts with one 128-token tile per page.
-        // Group consecutive scale pages into one DMA, retaining original page
-        // order for arbitrary block tables.
-        const uint32_t first = batchId * maxBlockNumPerBatch_ + startS2 / kCacheBlockSize_;
-        const uint32_t pages = CeilDiv(getLen, kCacheBlockSize_);
-        const uint32_t bank = kScaleTiles * (runInfo.kScaleLoop % 2) * s2BaseSize_;
-        uint32_t begin = 0;
-        uint32_t page = blockTableGm.GetValue(first);
-        while (begin < pages) {
-            uint32_t end = begin + 1;
-            uint32_t next = 0;
-            for (; end < pages; ++end) {
-                next = blockTableGm.GetValue(first + end);
-                if (next != page + end - begin) {
-                    break;
-                }
+    // V2 schedules tile-aligned starts with one 128-token tile per page.
+    // Group consecutive scale pages into one DMA, retaining original page
+    // order for arbitrary block tables.
+    const uint32_t first = batchId * maxBlockNumPerBatch_ + startS2 / kCacheBlockSize_;
+    const uint32_t pages = CeilDiv(getLen, kCacheBlockSize_);
+    const uint32_t bank = kScaleTiles * (runInfo.kScaleLoop % 2) * s2BaseSize_;
+    uint32_t begin = 0;
+    uint32_t page = blockTableGm.GetValue(first);
+    while (begin < pages) {
+        uint32_t end = begin + 1;
+        uint32_t next = 0;
+        for (; end < pages; ++end) {
+            next = blockTableGm.GetValue(first + end);
+            if (next != page + end - begin) {
+                break;
             }
-            const uint32_t limit = end * kCacheBlockSize_;
-            const uint32_t clipped = limit < getLen ? limit : getLen;
-            v1CopyInParams.blockLen = (clipped - begin * kCacheBlockSize_) * sizeof(SCALE_T);
-            SetFlag<HardEvent::S_MTE2>(KSCALE_S_MTE2_EVENT);
-            WaitFlag<HardEvent::S_MTE2>(KSCALE_S_MTE2_EVENT);
-            AscendC::DataCopyPad(kScaleUB[bank + begin * kCacheBlockSize_],
-                kScaleGm[uint64_t(page) * constInfo_.keyDequantScaleStride0], v1CopyInParams, v1PadParams);
-            begin = end;
-            page = next;
         }
-    } else {
-        v1CopyInParams.blockCount = 1;
-        v1CopyInParams.blockLen = getLen * sizeof(SCALE_T);
-        v1CopyInParams.srcStride = 0;
-        v1CopyInParams.dstStride = 0;
-        v1CopyInParams.rsv = 0;
-        AscendC::DataCopyPad(kScaleUB[kScaleTiles * (runInfo.kScaleLoop % 2) * s2BaseSize_],
-                             kScaleGm[runInfo.tensorKeyScaleOffset], v1CopyInParams, v1PadParams);
+        const uint32_t limit = end * kCacheBlockSize_;
+        const uint32_t clipped = limit < getLen ? limit : getLen;
+        v1CopyInParams.blockLen = (clipped - begin * kCacheBlockSize_) * sizeof(SCALE_T);
+        SetFlag<HardEvent::S_MTE2>(KSCALE_S_MTE2_EVENT);
+        WaitFlag<HardEvent::S_MTE2>(KSCALE_S_MTE2_EVENT);
+        AscendC::DataCopyPad(kScaleUB[bank + begin * kCacheBlockSize_],
+            kScaleGm[uint64_t(page) * constInfo_.keyDequantScaleStride0], v1CopyInParams, v1PadParams);
+        begin = end;
+        page = next;
     }
 }
 

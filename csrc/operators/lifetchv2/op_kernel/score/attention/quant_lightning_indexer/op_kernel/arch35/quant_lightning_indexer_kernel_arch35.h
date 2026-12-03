@@ -71,6 +71,8 @@ public:
     static constexpr bool PAGE_ATTENTION = QLIT::pageAttention;
     static constexpr LI_LAYOUT Q_LAYOUT_T = QLIT::layout;
     static constexpr LI_LAYOUT K_LAYOUT_T = QLIT::keyLayout;
+    static_assert(PAGE_ATTENTION && Q_LAYOUT_T == LI_LAYOUT::BSND &&
+                  K_LAYOUT_T == LI_LAYOUT::PA_BSND, "V2 uses BSND queries and paged KV");
     using W_T = typename QLIT::weightType;
     using SCALE_T = typename QLIT::scaleType;
     using SCORE_T = typename QLIT::scoreType;
@@ -97,10 +99,7 @@ protected:
 
     // offset
     uint64_t queryCoreOffset = 0ULL;
-    uint64_t keyCoreOffset = 0ULL;
-    uint64_t keyScaleCoreOffset = 0ULL;
     uint64_t weightsCoreOffset = 0ULL;
-    uint64_t indiceOutCoreOffset = 0ULL;
     // ================================Global Buffer区=================================
     GlobalTensor<Q_T> queryGm;
     GlobalTensor<K_T> keyGm;
@@ -115,7 +114,6 @@ protected:
     // aic、aiv核信息
     uint32_t tmpBlockIdx = 0U;
     uint32_t aiCoreIdx = 0U;
-    uint32_t usedCoreNum = 0U;
 
     QLICommon::ConstInfo constInfo{};
     TempLoopInfo tempLoopInfo{};
@@ -140,26 +138,18 @@ protected:
 template <typename QLIT>
 __aicore__ inline void QuantLightningIndexerKernel<QLIT>::InitTilingData(const QLITilingData *__restrict tilingData)
 {
-    usedCoreNum = tilingData->usedCoreNum;
     constInfo.batchSize = tilingData->bSize;
     constInfo.tSize = tilingData->tSize;
     constInfo.qHeadNum = constInfo.gSize = tilingData->gSize;
     constInfo.kSeqSize = tilingData->s2Size;
     constInfo.kCacheBlockSize = tilingData->blockSize;
     constInfo.maxBlockNumPerBatch = tilingData->maxBlockNumPerBatch;
-    constInfo.sparseCount = tilingData->sparseCount;
     constInfo.qSeqSize = tilingData->s1Size;
     constInfo.attenMaskFlag = (tilingData->sparseMode == 3);
     constInfo.keyStride0 = tilingData->keyStride0;
     constInfo.keyDequantScaleStride0 = tilingData->keyDequantScaleStride0;
     constInfo.outputLayout = Q_LAYOUT_T; // 输出和输入形状一致
 
-    if (Q_LAYOUT_T == LI_LAYOUT::TND) {
-        constInfo.isAccumSeqS1 = true;
-    }
-    if (K_LAYOUT_T == LI_LAYOUT::TND) {
-        constInfo.isAccumSeqS2 = true;
-    }
     constInfo.kHeadNum = K_HEAD_NUM;
     constInfo.headDim = HEAD_DIM;
 
@@ -248,9 +238,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::Init(
     } else {
         matmulService.InitParams(constInfo);
         queryGm.SetGlobalBuffer((__gm__ Q_T *)query);
-        if constexpr (PAGE_ATTENTION) {
-            blockTableGm.SetGlobalBuffer((__gm__ int32_t *)blockTable);
-        }
+        blockTableGm.SetGlobalBuffer((__gm__ int32_t *)blockTable);
         keyGm.SetGlobalBuffer((__gm__ K_T *)key);
         if (constInfo.setL2DisableFlag) {
             keyGm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
@@ -299,35 +287,15 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::CalcRunInfo(uint32_t l
     }
 
     if (runInfo.isFirstS2InnerLoop) {
-        uint64_t actualSeqQPrefixSum;
-        if constexpr (Q_LAYOUT_T == LI_LAYOUT::TND) {
-            actualSeqQPrefixSum = (runInfo.bIdx <= 0) ? 0 : actualSeqLengthsGmQ.GetValue(runInfo.bIdx - 1);
-        } else { // BSND
-            actualSeqQPrefixSum = (runInfo.bIdx <= 0) ? 0 : runInfo.bIdx * constInfo.qSeqSize;
-        }
+        const uint64_t actualSeqQPrefixSum = uint64_t(runInfo.bIdx) * constInfo.qSeqSize;
         uint64_t tndBIdxOffset = actualSeqQPrefixSum * constInfo.qHeadNum * constInfo.headDim;
         // B,S1,N1(N2,G),D
         queryCoreOffset = tndBIdxOffset + runInfo.gS1Idx * constInfo.mBaseSize * constInfo.headDim;
         // B,S1,N1(N2,G)/T,N1(N2,G)
         weightsCoreOffset = actualSeqQPrefixSum * constInfo.qHeadNum + runInfo.n2Idx * constInfo.gSize;
-        // B,S1,N2,k/T,N2,k
-        indiceOutCoreOffset =
-            actualSeqQPrefixSum * constInfo.kHeadNum * constInfo.sparseCount + runInfo.n2Idx * constInfo.sparseCount;
     }
-    uint64_t actualSeqKPrefixSum;
-    if constexpr (K_LAYOUT_T == LI_LAYOUT::TND) { // T N2 D
-        actualSeqKPrefixSum = (runInfo.bIdx <= 0) ? 0 : actualSeqLengthsGm.GetValue(runInfo.bIdx - 1);
-    } else {
-        actualSeqKPrefixSum = (runInfo.bIdx <= 0) ? 0 : runInfo.bIdx * constInfo.kSeqSize;
-    }
-    uint64_t tndBIdxOffsetForK = actualSeqKPrefixSum * constInfo.kHeadNum * constInfo.headDim;
-    keyCoreOffset = tndBIdxOffsetForK + runInfo.s2Idx * constInfo.s2BaseSize * constInfo.kHeadNum * constInfo.headDim;
-    keyScaleCoreOffset = (actualSeqKPrefixSum + runInfo.s2Idx * constInfo.s2BaseSize) * constInfo.kHeadNum;
     runInfo.tensorQueryOffset = queryCoreOffset;
-    runInfo.tensorKeyOffset = keyCoreOffset;
-    runInfo.tensorKeyScaleOffset = keyScaleCoreOffset;
     runInfo.tensorWeightsOffset = weightsCoreOffset;
-    runInfo.indiceOutOffset = indiceOutCoreOffset;
 }
 
 
