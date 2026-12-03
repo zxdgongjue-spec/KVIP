@@ -336,4 +336,83 @@ If the R11 build directory is elsewhere, pass its actual \`libv9_bridge.so\` pat
 - [ ] Only then implement All-resolved C6B-3A Eager.
 - [ ] Keep budget-zero as a separate case and prove Generic LI Q Fetch remains empty before classifying it as whole-Pipeline NoWork.
 
-**Current status: source audit complete for the structures and queue-view contract; Host ABI probe added but not yet run on A5; no C6B-3A device runtime PASS.**
+**Current status: source audit complete for the structures and queue-view contract; A5 Host ABI probe PASS (2026-12-03); no C6B-3A device runtime PASS.**
+
+
+## 10. A5 Host ABI Preflight actual result (2026-12-03)
+
+The corrected probe was executed against the exact R11 shared library:
+
+- Build source repo: `/tmp/KVIP-prefetch-c6b2-host-guard-20261203`
+- Build source commit: `f6a6cb480cc39dc02afd3bf691b40030f92e2078`
+- Probe repo: `/tmp/KVIP-prefetch-c6b3a-abi-preflight`
+- Probe branch: `experiment/nextgen-prefetch-c6b3a-abi-preflight`
+- Probe commit: `7a3a5fc5e084198fa2d23d257fbe94fdf331e05b`
+- KVAF commit: `1c1310387ebfb6776a07316874e924265b209ada`
+- Exact KVAF header: `access_operator/demo/aiv_batch_get/include/batch_get_abi.h`
+- KVAF header SHA256: `3db6b0cf8edd7b3116093e11ef6a4489b8b818cb64ad090812feb9f7ef12a077`
+- Compiler target: `aarch64-openEuler-linux`
+- R11 library SHA256: `6285142473e3cf5b60dcbf8bb7a8bfcea07159d2027f5ad7e575351517137313`
+
+Output directory:
+
+`/tmp/nextgen-prefetch-c6b2-r12-abi-manifest-r2`
+
+Observed compile/runtime markers:
+
+- `ABI_PROBE_COMPILE_PASS`
+- `ABI_HOST_PROBE_PASS (no device allocation, no kernel launch)`
+- `NEXTGEN_PREFETCH_RESOLVER_ABI_HOST_PREFLIGHT_PASS`
+- All five evidence hashes verified by `sha256sum -c`.
+- `NO_DEVICE_ACTION=1`.
+
+Observed ABI type sizes and alignments:
+
+| Type | Size | Alignment |
+|---|---:|---:|
+| `rotating::RuntimeShape` | 80 B | 4 B |
+| `rotating::Context` | 352 B | 8 B |
+| `rotating::Row` | 1024 B | 128 B |
+| `rotating::Event` | 128 B | 128 B |
+| `rotating::MappingJournal` | 8320 B | 128 B |
+| `rotating::Progress` | 128 B | 128 B |
+| `rotating::FinalPost` | 128 B | 128 B |
+| `pipeline_ab::Args` | 256 B | 128 B |
+| `pipeline_ab::BatchFlag` | 128 B | 128 B |
+| `nextgen::NextgenPrefetchArgs` | 192 B | 64 B |
+| `nextgen::PrefetchWorkspaceHeader` | 128 B | 128 B |
+| `nextgen::PrefetchRequestState` | 128 B | 128 B |
+| `KvafExecuteBatchGetKernelArgs` | 112 B | 8 B |
+| `KvafBatchGetQueueState` | 64 B | 8 B |
+| `KvafBatchGetCoreStatus` | 1216 B | 8 B |
+| `KvafBatchGetDirectUrmaEntity` | 192 B | 8 B |
+
+Compile configuration constants:
+
+- `KVIP_OUTPUT_WORKER=1`
+- `kResolveCores=3`
+- `kFlagCount=16`
+
+The probe reported the exact KVAF Entity tail offsets: `jfc_id=120`, `cq_depth=124`, `cqe_size=128`, `reserved0=132`, `reserved=136`. This confirms the corrected array-member ABI and excludes the nonexistent `registered_base` field.
+
+B16 queue-view results:
+
+| Resolver workers | Prefetch views | Fetch views | Total views | Args bytes |
+|---:|---:|---:|---:|---:|
+| 1 | 32 | 8 | 40 | 4480 |
+| 2 | 32 | 16 | 48 | 5376 |
+| 4 | 32 | 32 | 64 | 7168 |
+
+B16 Prefetch Workspace results:
+
+| History | Request-state offset/stride | Bitmap offset/stride | Candidate offset/stride | Total bytes |
+|---:|---:|---:|---:|---:|
+| 32K | 128 / 128 | 2176 / 4096 | 67712 / 8192 | 198784 |
+| 64K | 128 / 128 | 2176 / 8192 | 133248 / 8192 | 264320 |
+| 128K | 128 / 128 | 2176 / 16384 | 264320 / 8192 | 395392 |
+| 256K | 128 / 128 | 2176 / 32768 | 526464 / 8192 | 657536 |
+| 512K | 128 / 128 | 2176 / 65536 | 1050752 / 8192 | 1181824 |
+
+This closes the Host ABI Preflight gate only. It does not allocate device buffers, validate device pointer contents, execute Candidate/Service/Resolver, prove all-resolved Q counts, submit WQEs, or drain CQEs.
+
+Next gate is the full Host Fixture Allocation Manifest and pointer/capacity/alignment preflight. Only after that manifest passes may the All-resolved Pipeline Eager fixture be implemented and launched.
