@@ -1,0 +1,307 @@
+# C6B-3A Resolver Fixture ABI Manifest
+
+Date: 2026-12-03
+
+Branch: \`experiment/nextgen-prefetch-c6b3a-abi-preflight\`
+
+Scope: source audit and Host-only ABI preflight. This document does **not** claim a device fixture or Pipeline runtime PASS.
+
+## 1. Why C6B-3A needs a separate fixture
+
+The production entry \`kvip_nextgen_prefetch_pipeline_launch()\` is asynchronous. It enqueues:
+
+1. NextGen Finalize Prefetch;
+2. NextGen Candidate;
+3. NextGen Prefetch Service;
+4. the existing \`v9_streaming_resolve_update_nextgen\` Resolver.
+
+The Resolver is not a small completion-only kernel. With \`KVIP_OUTPUT_WORKER=1\`, it dispatches three blocks per request:
+
+- Producer + FinalizeStreaming;
+- Consumer;
+- OutputWorker;
+
+and it additionally dispatches four \`FetchQueryGroup\` workers, each with \`workers\` lanes.
+
+Relevant source:
+- \`csrc/operators/lightning_indexer_with_fetch/op_host/nextgen_launch.cpp\`
+- \`csrc/operators/lightning_indexer_with_fetch/op_kernel/streaming.cpp\`
+- \`csrc/operators/lightning_indexer_with_fetch/op_kernel/staged_fetch_worker.h\`
+- \`csrc/operators/lightning_indexer_with_fetch/op_kernel/staged_fetch_worker.h\`
+- \`csrc/operators/lightning_indexer_with_fetch/op_kernel/output_worker.h\`
+- \`csrc/operators/lightning_indexer_with_fetch/op_kernel/nextgen_prefetch_service.cpp\`
+
+The P0 Candidate Runtime fixture is intentionally insufficient: its own test doc says it does not run the real Score/Local/Global producers, KVAF WQE submission, Resolver, or CQ.
+
+## 2. Important semantic correction: Service NoWork is not whole-Resolver NoWork
+
+The Service branch:
+
+\`candidate_count == 0 -> PublishNoWork(state, ...) -> return\`
+
+proves only that the **NextGen Prefetch Service** does not submit its own WQEs for that request.
+
+It does not prove that the Resolver's four \`FetchQueryGroup\` workers have no work. Each Q worker derives request ranges from FinalPost and calls \`KvafBatchGetDevice\` when its \`size\` is nonzero.
+
+Therefore:
+
+- \`prefetch_limit=0\` alone is not a valid whole-Pipeline NoWork proof.
+- C6B-3A must prove that all B16 x Q4 FinalPost counts are zero and that all four FetchQueryGroup workers take their zero-size path.
+- The preferred case is **All-resolved**: TopK rows are already resident, Candidate emits zero candidates, and all four Q groups have zero fetch descriptors.
+- A budget-zero case is only a second NoWork case if it independently proves all Q-group fetch counts are also zero.
+
+The runtime evidence must distinguish:
+- NextGen Service WQE count = 0;
+- Generic LI FetchQueryGroup WQE count = 0;
+- CQ drain count = 0;
+- Resolver terminal completion = success.
+
+## 3. Source-declared structure ABI
+
+The following sizes are declared by source static assertions or the existing P0 test's explicit size checks. The new C++ probe prints exact \`sizeof\`, \`alignof\`, and \`offsetof\` using the **same KVAF_INCLUDE from the R11 build's CMakeCache**.
+
+| Type | Expected size | Alignment | Source |
+|---|---:|---:|---|
+| \`rotating::RuntimeShape\` | 80 B | 4 B | \`runtime_shape.h\` |
+| \`rotating::Context\` | 352 B | 8 B | \`context.h\` |
+| \`rotating::Row\` | 1024 B | 128 B | \`context.h\` |
+| \`rotating::Event\` | 128 B | 128 B | \`context.h\` |
+| \`rotating::MappingJournal\` | 8320 B | 128 B | \`context.h\` |
+| \`rotating::Progress\` | 128 B | 128 B | \`context.h\` |
+| \`rotating::FinalPost\` | 128 B | 128 B | \`context.h\` |
+| \`pipeline_ab::Args\` | 256 B | 128 B | \`pipeline_types.h\`; P0 Python fixture checks size |
+| \`pipeline_ab::BatchFlag\` | 128 B | 128 B | \`pipeline_types.h\` |
+| \`nextgen::NextgenPrefetchArgs\` | 192 B | 64 B | \`nextgen_prefetch_abi.h\` |
+| \`nextgen::PrefetchWorkspaceHeader\` | 128 B | 128 B | \`nextgen_prefetch_abi.h\` |
+| \`nextgen::PrefetchRequestState\` | 128 B | 128 B | \`nextgen_prefetch_abi.h\` |
+| \`KvafExecuteBatchGetKernelArgs\` | 112 B | 8 B | KVAF \`batch_get_abi.h\`; KVIP asserts 14 uint64 words |
+| \`KvafBatchGetQueueState\` | 64 B | 8 B | KVAF \`batch_get_abi.h\` |
+| \`KvafBatchGetCoreStatus\` | 1216 B | 8 B | KVAF \`batch_get_abi.h\` |
+| \`KvafBatchGetDirectUrmaEntity\` | 192 B | 8 B | KVAF \`batch_get_abi.h\` |
+
+The KVAF rows are deliberately compiled against the build's external header directory. Do not copy sizes from a different KVAF checkout into the fixture.
+
+## 4. Important Context and Streaming Args offsets
+
+The C++ probe prints every field offset. These source-derived offsets are useful review anchors.
+
+### 4.1 \`rotating::Context\`
+
+| Field | Offset |
+|---|---:|
+| progress | 0 |
+| rows | 8 |
+| mapping | 16 |
+| locations | 24 |
+| events | 32 |
+| hits | 40 |
+| selected | 48 |
+| owners | 56 |
+| args | 64 |
+| sourceBlocks | 72 |
+| sourceOffsets | 80 |
+| destinations | 88 |
+| count | 96 |
+| rowStatus | 104 |
+| finalStatus | 112 |
+| prefetchLimit | 120 |
+| windowLimit | 124 |
+| lruSlots | 128 |
+| reservedHot | 136 |
+| changes | 144 |
+| queryEnds | 152 |
+| fallbackAddresses | 160 |
+| fallbackValid | 168 |
+| hotValid | 176 |
+| rowOwners | 184 |
+| tokenAddresses | 192 |
+| addressStride | 200 |
+| outputStride | 208 |
+| tailBounds | 216 |
+| shape | 224 |
+| changeSlots | 304 |
+| changeCount | 312 |
+| incremental | 320 |
+| prefetchRankStart | 328 |
+| mappingJournal | 336 |
+| rowAddressBase | 344 |
+
+### 4.2 \`pipeline_ab::Args\`
+
+| Field | Offset |
+|---|---:|
+| context | 0 |
+| keys | 8 |
+| scales | 16 |
+| addresses | 24 |
+| logical | 32 |
+| valid | 40 |
+| flags | 48 |
+| eventsSrc | 56 |
+| eventsDst | 64 |
+| workerStatus | 72 |
+| times | 80 |
+| history | 88 |
+| resident | 92 |
+| prefetchCount | 96 |
+| maxEvents | 100 |
+| queryBitmaps | 104 |
+| queryErrors | 112 |
+| updateBindings | 120 |
+| denseShadow | 128 |
+| packedFetch | 136 |
+| completedFlags | 144 |
+| liveCount | 152 |
+| completedRows | 160 |
+| completedEvents | 168 |
+| completedMapping | 176 |
+| completedJournal | 184 |
+
+The fields occupy 192 bytes; \`alignas(128)\` rounds the object size to 256 bytes. The device pointer supplied as \`streaming_workspace\` must be 128-byte aligned.
+
+## 5. KVAF queue-view matrix
+
+\`ctx->args\` is an array of \`KvafExecuteBatchGetKernelArgs\` views, not a single argument record.
+
+The code uses:
+- Prefetch-owned pair for request \`b\`: \`ctx->args + 2*b\`; the odd sibling is the spare view.
+- FetchQueryGroup pair: \`2*B + 2*(q*workers + lane)\`.
+- \`FinalizeStreaming\` also reads the Q3 worker's queue view:
+  \`2*B + 2*((finalWorkers-1)*workers + b%workers)\`.
+
+For B16:
+
+| workers | Prefetch views | Fetch views (4 Q x workers x 2) | Total views | \`ctx->args\` bytes |
+|---:|---:|---:|---:|---:|
+| 1 | 32 | 8 | 40 | 4480 |
+| 2 | 32 | 16 | 48 | 5376 |
+| 4 | 32 | 32 | 64 | 7168 |
+
+All view slots must be inside the allocated array. For the zero-fetch test, all QueueState pointers used by the Resolver must refer to valid aligned memory. The primary prefetch view's CoreStatus and its odd sibling's CoreStatus must also be valid.
+
+### 5.1 What CompletePrefetch actually touches on NoWork
+
+\`FinalizeStreaming\` calls \`CompletePrefetch(ctx,b,true,...)\` before it mirrors the NextGen completion state.
+
+For each request, \`CompletePrefetch\`:
+1. reads the Row and \`row->pending\`;
+2. obtains the primary view at \`ctx->args + 2*b\`;
+3. obtains its QueueState and reads SQ/CQ indices for status publication;
+4. calls \`DrainQueue(entity, queue, row->pending)\`;
+5. writes the primary CoreStatus;
+6. initializes the spare view's CoreStatus.
+
+When \`row->pending == 0\`, \`DrainQueue\` returns before dereferencing the Entity. The QueueState and both CoreStatus destinations are nevertheless accessed and must be valid. This is a source-level no-pending path, not permission to pass null queue/status pointers.
+
+Afterward, \`FinalizeStreaming\` reads the Q3 worker's QueueState and writes \`ctx->finalStatus[b*2]\` and \`ctx->finalStatus[b*2+1]\`.
+
+## 6. Other source-derived minimum allocations
+
+These are byte formulas, not a complete allocator implementation. Apply 128-byte alignment to device allocations unless the specific ABI only requires a weaker alignment. The runtime probe and actual fixture preflight must validate the resulting pointers and capacities.
+
+| Buffer / field | Minimum source-derived capacity |
+|---|---|
+| \`ctx->rows\` | \`B * sizeof(Row)\` |
+| \`ctx->mapping\` | \`B * H * sizeof(uint32_t)\` |
+| \`ctx->locations\` | \`B * kSlots * sizeof(uint32_t)\` |
+| \`ctx->selected\` | \`B * kSlots * sizeof(uint32_t)\` |
+| \`ctx->destinations\` | \`B * kSlots * sizeof(int32_t)\` |
+| \`ctx->sourceBlocks\`, \`ctx->sourceOffsets\` | each \`B * 4 * kTop * sizeof(int32_t)\` |
+| \`ctx->lruSlots\` | \`B * kLruSlots * sizeof(uint32_t)\` |
+| \`ctx->reservedHot\`, \`ctx->hotValid\` | each \`B * resident * sizeof(uint32_t)\` |
+| \`ctx->changes\`, \`ctx->changeSlots\` | each \`B * (kLruSlots+kSlots) * sizeof(uint32_t)\` |
+| \`ctx->changeCount\` | \`B * sizeof(uint32_t)\` |
+| \`ctx->rowStatus\` | \`B * kRowStatusWords * sizeof(uint32_t)\` |
+| \`ctx->finalStatus\` | \`B * 2 * sizeof(KvafBatchGetCoreStatus)\` |
+| \`ctx->owners\` | at least \`shape.finalOwnerBytes\` |
+| \`ctx->progress\` when supplied | \`B * 4 * sizeof(Progress)\` |
+| \`ctx->incremental\` | \`B*(512 + 4*2048*6 + 1024) + B*ceil(H/256)*32\` bytes |
+| \`a->flags\` | \`B * kFlagCount * sizeof(BatchFlag)\`; with output worker, \`kFlagCount=16\` |
+| \`a->eventsSrc\`, \`a->eventsDst\` | each \`B * maxEvents * sizeof(uint32_t)\`; Producer requires \`maxEvents >= kPrefetch+kSlots = 10240\` |
+| \`a->queryBitmaps\` | \`B * 4 * ceil(resident/32) * sizeof(uint32_t)\` |
+| \`a->queryErrors\` | \`B * 4 * 32 * sizeof(uint32_t)\` |
+| \`a->workerStatus\` | \`B * 32 * sizeof(uint32_t)\` |
+| \`a->updateBindings\` | 28 uint64 words = 224 bytes |
+| \`a->packedFetch\` | \`4*workers*(9*(B*kTop) + metadataWords + 64) * sizeof(int32_t)\`, where \`metadataWords=(3*B+31)&~31\` |
+
+The Resolver's Index-update pointers are supplied through the 28-word DirectIndexUpdate ABI in \`python/kvip/operators/lifetch/index_update.py\`. In particular:
+- word 6: per-request update status;
+- word 7: address row stride;
+- word 9: row owners;
+- word 16: hot-valid map;
+- words 20..23: unpack/output-valid/logical-output/slot-output pointers;
+- word 24: history;
+- word 25: resident;
+- word 26: change count.
+
+Do not construct a shorter updateBindings array based only on the Prefetch Service's field accesses. Producer, Consumer, OutputWorker and FinalizeStreaming all consume this shared ABI.
+
+## 7. NoWork fixture acceptance conditions
+
+Before calling the production Pipeline, Host Preflight must prove:
+
+1. B16 \`RuntimeShape\` is prepared by \`kvip_nextgen_prepare_shape\`; the supplied shape matches the prepared structure byte-for-byte.
+2. \`workers\` is one of 1, 2, 4 and satisfies the AIC block budget.
+3. \`NextgenPrefetchArgs\`, \`pipeline_ab::Args\`, \`Context\`, and all device pointer arrays satisfy the exact sizes and alignment.
+4. \`NextgenPrefetchArgs.context == Context device address\`.
+5. \`NextgenPrefetchArgs.streaming_workspace == pipeline_ab::Args device address\`.
+6. Finalize bindings[9], [14], [15] match Global TopK, Context and Streaming Args; bindings[0..7] and [12] are nonzero as required by Candidate/Service validation.
+7. \`args.prefetch_limit == Context.prefetchLimit == (streamingArgs.prefetchCount & 0xffff)\`.
+8. All 16 Rows begin clean: \`pending=0\`, \`error=0\`, and no prior request/slot state.
+9. All 16 Candidate states begin at the expected epoch and are filtered successfully by the Candidate stage.
+10. All 64 FinalPost records are valid and each Q's count is zero for the All-resolved test.
+11. Every FetchQueryGroup lane sees zero request size; no generic Fetch WQE is submitted.
+12. The primary QueueState and primary/spare CoreStatus pointers for each request are valid; Q worker QueueState views and \`ctx->finalStatus\` are valid.
+13. The full Resolver workspaces listed above are allocated and initialized; no pointer is a repeated dummy base standing in for unrelated arrays.
+
+Device-side completion must then prove for all B16 requests:
+- matching generation;
+- \`phase == kPrefetchPhaseCompleted\`;
+- \`error == 0\`;
+- \`transport.flags\` contains NoWork;
+- accepted/submitted/submitted-batch/completed-batch counts are zero;
+- \`Row.pending == 0\` and \`Row.error == 0\`;
+- all four Q Fetch counts are zero;
+- queue SQ/CQ indices remain unchanged;
+- no Service or Fetch WQE was submitted.
+
+## 8. Host ABI probe and runner
+
+Added:
+- \`nextgen_prefetch_resolver_abi_probe.cpp\`
+- \`run_nextgen_prefetch_resolver_abi_preflight.sh\`
+
+The runner reads \`CMAKE_HOME_DIRECTORY\` and \`KVAF_INCLUDE\` from the exact R11 build's \`CMakeCache.txt\`, compiles against that local KVAF header directory, prints sizes/alignments/offsets and B16 queue-view capacities, and records hashes.
+
+It does **not**:
+- allocate NPU buffers;
+- create URMA entities or queues;
+- launch any kernel;
+- synchronize a device;
+- modify production source.
+
+Run it on A5 after checking out this branch:
+
+\`\`\`bash
+bash tests/operators/lifetch/experiments/run_nextgen_prefetch_resolver_abi_preflight.sh \\
+  /tmp/nextgen-prefetch-c6b2-host-guard-r11/build/libv9_bridge.so \\
+  /tmp/nextgen-prefetch-c6b2-r12-abi-manifest
+\`\`\`
+
+Expected terminal marker:
+
+\`NEXTGEN_PREFETCH_RESOLVER_ABI_HOST_PREFLIGHT_PASS\`
+
+If the R11 build directory is elsewhere, pass its actual \`libv9_bridge.so\` path as the first argument and a fresh output directory as the second.
+
+## 9. Remaining gates
+
+- [ ] Run Host ABI probe against the exact A5 C6B-2 build and KVAF_INCLUDE.
+- [ ] Compare actual ABI output with this manifest; investigate any mismatch.
+- [ ] Build a complete Host Fixture Allocation Manifest for the selected \`history\` and \`workers\`.
+- [ ] Reuse the real validated LI/Index update buffers where possible; do not fabricate an incomplete Context.
+- [ ] Add Host pointer/capacity/alignment preflight for every device buffer.
+- [ ] Only then implement All-resolved C6B-3A Eager.
+- [ ] Keep budget-zero as a separate case and prove Generic LI Q Fetch remains empty before classifying it as whole-Pipeline NoWork.
+
+**Current status: source audit complete for the structures and queue-view contract; Host ABI probe added but not yet run on A5; no C6B-3A device runtime PASS.**
