@@ -90,13 +90,15 @@ def run(config, report):
     device = torch.device(f"npu:{config.device}")
     stream = torch.npu.current_stream(device)
     batch, history, size = config.batch, config.history, config.batch_per_round
-    lanes = min(batch, size)
+    lanes = config.post_aiv_count
+    round_size = min(batch, size)
+    groups = lanes // QUERIES
     resident = config.resident or history
     pages = history // PAGE
     block_bytes = PAGE * TOKEN_BYTES
 
     launch = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch
-    launch.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint32] * 4
+    launch.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_uint32] * 5
     launch.restype = ctypes.c_int
     copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
     copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
@@ -170,8 +172,10 @@ def run(config, report):
         klength = scratch((batch,), history)
         page_table = torch.arange(pages, dtype=torch.int32, device=device).expand(batch, pages).contiguous()
         scores = torch.empty((batch, QUERIES, history), dtype=torch.int16, device=device)
-        rounds = (batch + lanes - 1) // lanes
-        ready = words([0] * (rounds * 2 * (config.aic_count - (lanes + 1) // 2) * 16))
+        ready = torch.empty((batch, 2 * (config.aic_count - lanes // 2), 16),
+                            dtype=torch.int64, device=device)
+        post_state = scratch((batch, QUERIES, 32))
+        hit_slots = scratch((batch, (resident + 255) // 256 * 8))
         selected = scratch((batch, QUERIES, TOPK))
         mapping = scratch((batch, history))
         initial_lru = torch.arange(resident, dtype=torch.int32).repeat(batch, 1)
@@ -213,17 +217,18 @@ def run(config, report):
 
         inputs = (query, key, weights, qscale, kscale, qlength, klength, page_table, scores, ready, selected)
         work = (mapping, lru, pending, tokens, destinations, slots, status, misses, addresses, inverse, jettys)
-        post_trace = torch.zeros((batch, 16), dtype=torch.int64, device=device) if config.post_trace else None
+        post_trace = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device) if config.post_trace else None
         if config.topk_detail:
-            post_trace[:, 15].fill_(1)
+            post_trace[:, :, 15].fill_(1)
         binding = words([*(tensor.data_ptr() for tensor in inputs), 0,
                          *(tensor.data_ptr() for tensor in work),
                          post_trace.data_ptr() if post_trace is not None else 0,
+                         post_state.data_ptr(), hit_slots.data_ptr(),
                          TOKEN_BYTES | (resident << 32), resident | (resident << 32)])
 
         def submit(on_stream):
-            code = launch(on_stream.npu_stream, binding.data_ptr(), ready.data_ptr(),
-                          batch, size, history, config.aic_count)
+            code = launch(on_stream.npu_stream, binding.data_ptr(),
+                          batch, size, history, config.aic_count, lanes)
             if code:
                 raise RuntimeError(f"LIFetchV2 launch failed ({code})")
 
@@ -319,64 +324,53 @@ def run(config, report):
         if len(times) > 1:
             report(f"After first sample: mean={mean(times[1:]):.2f} us N={len(times) - 1}")
         if post_trace is not None:
-            names = ("topk", "lidu", "validate_and_post", "output")
             values = post_trace.cpu().tolist()
-            ticks_per_us = config.clock_mhz
-            unit = "us" if ticks_per_us else "ticks"
+            clock = config.clock_mhz
+            unit = "us" if clock else "ticks"
 
             def scaled(ticks):
-                return f"{ticks / ticks_per_us:.2f}" if ticks_per_us else f"{ticks:.0f}"
+                return f"{ticks / clock:.2f}" if clock else str(ticks)
 
-            print(f"Final invocation, {unit}")
-            ready_to_post = []
-            origin = min(clocks[8] for clocks in values)
-            for row, clocks in enumerate(values):
-                ready, topk, lidu, posted, output_done, cq_done, commit, classified = clocks[:8]
-                score_begin, score_end = clocks[8:10]
-                if not 0 < score_begin <= score_end <= ready <= topk <= classified <= lidu <= posted <= output_done <= cq_done <= commit:
-                    raise AssertionError(f"row {row} has invalid score/post trace order: {clocks[:10]}")
-                if row >= lanes and values[row - lanes][4] > ready:
-                    raise AssertionError(f"row {row} started before its AIV finished the previous round")
-                if row + lanes < batch and values[row + lanes][5] != cq_done:
-                    raise AssertionError(f"row {row} does not share the terminal CQ drain of its AIV")
-                durations = [b - a for a, b in zip(clocks[:4], clocks[1:5])]
-                ready_to_post.append(posted - ready)
-                phases = " ".join(f"{name}={scaled(ticks)}" for name, ticks in zip(names, durations))
-                print(f"round={row // lanes + 1} row={row} aiv_lane={row % lanes} "
-                      f"score_begin_at={scaled(score_begin - origin)} score_end_at={scaled(score_end - origin)} "
-                      f"ready_at={scaled(ready - origin)} posted_at={scaled(posted - origin)} "
-                      f"output_at={scaled(output_done - origin)} cq_at={scaled(cq_done - origin)} "
-                      f"{phases} classify={scaled(classified - topk)} "
-                      f"pick_slots={scaled(lidu - classified)} ready_to_post={scaled(posted - ready)} "
-                      f"output_to_final_cq={scaled(cq_done - output_done)} "
-                      f"final_cq_to_commit={scaled(commit - cq_done)}")
-            worst = max(ready_to_post)
-            report(f"Final invocation ({unit}); TopK, LIDU and Fetch columns are means across AIVs")
-            report("Round | Score span | TopK + writeback | LIDU | Fetch validate + submit | Ready to submit")
-            for first in range(0, batch, lanes):
-                rows = values[first:first + lanes]
-                fields = [
-                    max(row[9] for row in rows) - min(row[8] for row in rows),
-                    *(mean(row[end] - row[start] for row in rows)
-                      for start, end in ((0, 1), (1, 2), (2, 3), (0, 3))),
-                ]
-                report(f"{first // lanes + 1} | " + " | ".join(scaled(value) for value in fields))
-            if config.topk_detail:
-                report("Round | Load + prefix | Block TopK | Cross-block merge | HBM write | Other")
-                for first in range(0, batch, lanes):
-                    rows = values[first:first + lanes]
-                    totals = [mean(row[index] for row in rows) for index in range(10, 14)]
-                    remaining = mean(row[1] - row[0] for row in rows) - sum(totals)
-                    report(f"{first // lanes + 1} | " + " | ".join(scaled(v) for v in (*totals, remaining)))
-            last_rows = values[max(0, batch - lanes):]
-            cq = [row[5] - row[4] for row in last_rows]
-            report(f"Terminal CQ (last output to CQ done): min={scaled(min(cq))} "
-                   f"max={scaled(max(cq))} {unit}")
-            report(f"ready_to_post max={scaled(worst)} {unit}")
-            if config.post_limit_us is not None and worst / ticks_per_us > config.post_limit_us:
-                raise AssertionError(
-                    f"max ready_to_post {scaled(worst)} us exceeds {config.post_limit_us:.2f} us"
-                )
+            origin = min(q[7] for row in values for q in row)
+            report(f"Final invocation ({unit}), per-request milestones across four AIVs")
+            report("Round | Request | Service | LI span | Score ready at | Service start at | Queue wait | "
+                   "TopK + write | LIDU | Verify + post | Service to post | WQE published at")
+            previous_post = [0] * groups
+            for row, queries in enumerate(values):
+                round_id, local = divmod(row, round_size)
+                group = local % groups
+                for q, t in enumerate(queries):
+                    ready, start, topk, lidu, post, cq, commit, score_begin, score_end = t[:9]
+                    if not 0 < score_begin <= score_end == ready <= start <= topk <= lidu <= post <= cq <= commit:
+                        raise AssertionError(f"request {row + 1} Q{q + 1} invalid phase order: {t[:9]}")
+                    print(f"request={row + 1} Q{q + 1} AIV={group * QUERIES + q} ticks={t[:9]}")
+                    if config.topk_detail:
+                        print(f"  TopK detail ticks load={t[9]} select={t[10]} merge={t[11]} write={t[12]}")
+                ready = max(q[0] for q in queries)
+                start = min(q[1] for q in queries)
+                topk = max(q[2] for q in queries)
+                lidu = max(q[3] for q in queries)
+                post = max(q[4] for q in queries)
+                if start < previous_post[group]:
+                    raise AssertionError(f"service {group + 1} started before its previous WQE publish")
+                previous_post[group] = post
+                fields = (ready - min(q[7] for q in queries), ready - origin, start - origin,
+                          start - ready, topk - start, lidu - topk, post - lidu, post - start, post - origin)
+                report(f"{round_id + 1} | {row + 1} | {group + 1} | " + " | ".join(map(scaled, fields)))
+            spans = []
+            for first in range(0, batch, round_size):
+                queries = [q for row in values[first:first + round_size] for q in row]
+                spans.append(scaled(max(q[8] for q in queries) - min(q[7] for q in queries)))
+            report(f"LI score span per round ({unit}): " + ", ".join(spans))
+            last_post = max(q[4] for row in values for q in row)
+            last_cq = max(q[5] for row in values for q in row)
+            if min(q[5] for row in values for q in row) < last_post:
+                raise AssertionError("CQ drain completed before all WQEs were published")
+            report(f"All WQEs published to last CQ: {scaled(last_cq - last_post)} {unit}")
+            worst = max(max(q[4] for q in row) - max(q[0] for q in row) for row in values)
+            report(f"Score ready to WQE published max={scaled(worst)} {unit}")
+            if config.post_limit_us is not None and worst / clock > config.post_limit_us:
+                raise AssertionError(f"max ready-to-post {scaled(worst)} us exceeds {config.post_limit_us:.2f} us")
         if config.profile_dir is not None:
             config.profile_dir.mkdir(parents=True, exist_ok=True)
             path = (config.profile_dir / "trace.json").resolve()
@@ -414,6 +408,7 @@ def main():
     parser.add_argument("--device", type=int, default=4)
     parser.add_argument("--batch", type=int, default=32)
     parser.add_argument("--batch-per-round", type=int, default=8)
+    parser.add_argument("--post-aiv-count", type=int, default=8, help="Post AIVs in groups of four")
     parser.add_argument("--aic-count", type=int, default=32)
     parser.add_argument("--history", type=int, default=256)
     parser.add_argument("--resident", type=int, default=0, help="Resident slot count, defaults to history")
@@ -422,7 +417,7 @@ def main():
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--iterations", type=int, default=3)
     parser.add_argument("--post-trace", action="store_true", help="Print final invocation phase timing")
-    parser.add_argument("--topk-detail", action="store_true", help="Synchronize and time internal TopK stages")
+    parser.add_argument("--topk-detail", action="store_true", help="Save per-Q TopK stage ticks in the detailed log")
     parser.add_argument("--dump-topk-scores", type=Path, help="Save request 0 sortable scores for the TopK AB")
     parser.add_argument("--clock-mhz", type=float, help="Calibrated GetSystemCycle MHz for trace conversion")
     parser.add_argument("--post-limit-us", type=float, help="Check the maximum ready-to-post time over rows")
@@ -431,8 +426,11 @@ def main():
     parser.add_argument("--profile-dir", type=Path, help="Export a separate warmed graph profiler trace")
     parser.add_argument("--profile-iterations", type=int, default=3)
     config = parser.parse_args()
+    if config.topk_detail:
+        config.post_trace = True
     if not (1 <= config.batch <= 32 and config.batch_per_round > 0
-            and (min(config.batch, config.batch_per_round) + 1) // 2 < config.aic_count <= 32
+            and 4 <= config.post_aiv_count < 2 * config.aic_count <= 64
+            and config.post_aiv_count % 4 == 0
             and PAGE <= config.history <= 524288 and config.history % PAGE == 0
             and 1 <= (config.resident or config.history) <= min(config.history, 65536)
             and 0 <= config.miss_percent <= 100
@@ -445,8 +443,6 @@ def main():
         parser.error("--post-limit-us requires a positive limit, --post-trace and --clock-mhz")
     if config.profile_dir is not None and (not config.graph or config.profile_iterations < 1):
         parser.error("--profile-dir requires --graph and positive --profile-iterations")
-    if config.topk_detail:
-        config.post_trace = True
     mode = "graph" if config.graph else "eager"
     log = config.native_log or Path(f"lifetchv2-{mode}-{os.getpid()}.log")
     print(f"Detailed log: {log.resolve()}", flush=True)

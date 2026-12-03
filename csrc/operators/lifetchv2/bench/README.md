@@ -17,13 +17,18 @@ cmake --build "$BUILD" --target lifetchv2_bridge -j2
 timeout 120s python csrc/operators/lifetchv2/bench/smoke.py \
   --library "$BUILD/liblifetchv2_bridge.so" --kvaf-root "$KVAF_ROOT" \
   --kvaf-server 127.0.0.1:28885 --device 4 \
-  --batch 32 --batch-per-round 8 --history 256 --warmup 1 --iterations 3
+  --batch 32 --batch-per-round 8 --post-aiv-count 8 --history 256 --warmup 1 --iterations 3
 ```
 
 This synthetic all-miss smoke test uses a 256-token sequence by default.
 It checks the request's TopK bounds, miss deduplication, selected output slots,
-fetched KV bytes and the committed map. BS32 with eight requests per round
-uses eight Jettys and reserves 28 AICs for scoring. Device events measure
+fetched KV bytes and the committed map. With eight post AIVs, BS32 uses
+eight Jettys and 28 AICs plus 56 AIVs for scoring. Each group of four post
+AIVs processes one request at a time, with one Q and one Jetty per AIV.
+In a round of eight requests, the two groups handle 1/3/5/7 and 2/4/6/8.
+Each group starts when the current request's score shards are published
+and the previous request's four lanes have published their WQEs.
+Device events measure
 the launch, including the ready reset, through the final CQ drain.
 
 Each lane reserves room for all of its WQEs until the terminal drain. The
@@ -57,34 +62,22 @@ and the fused kernel, plus the gap between them. Graph input copies
 before the ready reset are outside that span. For kernel performance
 without extra device timestamps, omit `--post-trace` in the profiler run.
 
-Use `--topk-detail` to print the per-round breakdown of score loading
-and prefix preparation, block selection, cross-block merge, and final
-HBM writeback. This option enables post tracing and adds diagnostic
-pipeline barriers. Use a separate run without this option for
-production timing. Changing `--batch-per-round` also changes score
-worker allocation and overlap, even when BS and the generated input
-stay fixed.
+Use `--topk-detail` to write each Q's score loading, block selection,
+cross-block merge and HBM writeback ticks to the detailed log. This option
+adds diagnostic pipeline barriers.
 
-Append `--post-trace` to report per-round score scheduling spans and per-row
-TopK, LIDU, validation and URMA submission, output, and CQ times for the
-final invocation. Score spans run from the first scoring AIV entering the
-round to the last scoring AIV finishing its writes, before ready publication.
-They show when the scoring group is scheduled relative to postprocessing. `ready_to_post`
-starts after all score AIVs publish the round and stops at the row's final
-doorbell. It is the sample for the TopK + LIDU + Fetch submission target.
-`output_to_final_cq` can include subsequent rounds on the same AIV before
-it drains the Jetty. The default unit is device ticks. Supply a calibrated
-`--clock-mhz` for microseconds. Leave tracing off for uninstrumented timing.
+Use `--post-trace` for per-request milestones and phase durations up to
+the last of the four WQE publications. The detailed log also has each Q's
+raw timestamps. The score ready time is the last producer's timestamp
+after its score write. The service start is the first of the four post
+AIVs entering TopK. Their difference includes ready publication and any
+time waiting for the group to finish its previous request. After all
+groups publish their last WQEs, each active post AIV drains its Jetty
+once. The benchmark reports the span from last submission to last CQ
+separately. Raw units are ticks. Supply `--clock-mhz` to report microseconds.
 
-The two-round all-hit simulator smoke validated the trace ordering with
-no LIDU output errors. TopK records were 4,100 and 6,860 device ticks.
-LIDU records were 8,252 and 8,122 ticks. This workload skips WQE submissions,
-so these records do not cover the mixed-miss target.
-
-To check every row of the final invocation against 50 µs, append
-`--post-trace --clock-mhz "$CALIBRATED_CLOCK_MHZ" --post-limit-us 50`.
-The threshold excludes output adaptation and CQ completion, which are
-printed separately.
+`--post-limit-us` checks the worst request from score ready through WQE
+publish, including queue wait. It requires `--post-trace --clock-mhz`.
 
 The standalone WQE packing probe matched all 64 words for four WQEs
 crossing the ring boundary. It covered local and remote address carries,
@@ -98,7 +91,7 @@ KVAF runtime for Jetty allocation, memory registration, DDR Put and the
 output lease. The queue and entity field offsets were checked against
 the KVAF Direct URMA ABI.
 
-The 256-token, 102-unique-miss simulator probe found an overlap between
+An earlier single-AIV, 256-token, 102-unique-miss simulator probe found an overlap between
 the SIMD VF argument stack and the UB row scratch. With the UB reservation
 in CMake, a rerun checked the selected IDs, all output slots including
 padding, all 102 WQE address pairs, and the committed maps with zero
