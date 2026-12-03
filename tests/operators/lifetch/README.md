@@ -118,3 +118,34 @@ python tests/operators/lifetch/test_lifetch.py bench --input real \
 ```
 
 每次运行结果由唯一目录保存，失败也保留已完成 case。
+
+## LIFetchV2 versus serial
+
+Use the existing native LIDU extension and the same KVAF runtime as the
+LIFetch URMA tests. Build the V2 bridge and run from the KVIP root.
+
+```bash
+CANN_ROOT=/usr/local/Ascend/cann-9.2.0
+KVAF_ROOT=/vllm-workspace/vllm-ascend/third_party/KVAF
+source "$CANN_ROOT/set_env.sh"
+export PYTHONPATH="$KVAF_ROOT/build-npu/python${PYTHONPATH:+:$PYTHONPATH}"
+OUT=$(mktemp -d /tmp/lifetchv2-serial.XXXXXX)
+cmake -S csrc/operators/lifetchv2 -B "$OUT/build" \
+  -DCANN_ROOT="$CANN_ROOT" -DSOC_VERSION=Ascend950PR_9599 -DRUN_MODE=npu
+cmake --build "$OUT/build" --target lifetchv2_bridge -j2
+timeout 120s python -u tests/operators/lifetch/test_lifetchv2.py \
+  --library "$OUT/build/liblifetchv2_bridge.so" \
+  --kvaf-root "$KVAF_ROOT" --kvaf-server 127.0.0.1:28885 --device 4 \
+  --batch 32 --batch-per-round 8 --post-aiv-count 8 \
+  --history 131072 --resident 16384 --miss-percent 5 \
+  --graph --warmup 4 --iterations 20 --native-log "$OUT/worker.log"
+```
+
+Both paths use the same synthetic Q/K tensors, remote KV pages, initial
+resident mapping, and KVAF queue configuration (one Jetty for each configured
+post AIV). The serial path uses native LI, LIDU, and BatchGet. Each path warms
+its own graph and restores its cache state outside the measured events.
+The table reports graph event latency and actual unique miss counts for both
+paths. The paths independently check selected slots and fetched KV. TopK ties
+can cause the actual miss counts to differ. Use `--post-trace` on a separate run
+to collect V2 timing through WQE publication and CQ completion.

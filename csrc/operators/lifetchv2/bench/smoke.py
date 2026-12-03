@@ -80,7 +80,7 @@ def report_profile(path, calls, report):
                f"samples={', '.join(f'{value:.2f}' for value in values)}")
 
 
-def run(config, report):
+def run(config, report, *, serial_benchmark=None):
     import kvaf
     import torch
     import torch_npu  # noqa: F401
@@ -135,47 +135,11 @@ def run(config, report):
         addresses = (view.addresses[:pages].to(torch.int64).reshape(-1, 1) + offsets).reshape(1, history)
         addresses = addresses.expand(batch, history).contiguous()
         output = torch.zeros((batch * resident, TOKEN_BYTES), dtype=torch.uint8, device=device)
-        lease = runtime.begin_get_graph(get, output, 1, stream)
-        resources = runtime.get_graph_urma_resources(lease)
-        if resources["worker_count"] != lanes or resources["jettys_per_core"] != 1:
-            raise RuntimeError("V2 requires one exclusive Jetty per post AIV")
-
         def words(values):
             return torch.tensor(values, dtype=torch.int64, device=device)
 
         def scratch(shape, fill=-1):
             return torch.full(shape, fill, dtype=torch.int32, device=device)
-
-        entities = resources["device_channel_entity"]
-        queues = resources["device_queue_state"]
-        snapshot = ctypes.create_string_buffer(lanes * ENTITY_BYTES)
-        code = copy(snapshot, len(snapshot), entities, len(snapshot), 2)
-        if code:
-            raise RuntimeError(f"KVAF entity read failed ({code})")
-        jetty_fields, terminal_fields, template_bytes = [], [], bytearray()
-        for lane in range(lanes):
-            entity = struct.unpack_from("<24Q", snapshot, lane * ENTITY_BYTES)
-            delta = entity[17] - entity[1] if entity[17] else 0
-            entity_address = entities + lane * ENTITY_BYTES
-            queue_address = queues + lane * QUEUE_BYTES
-            jetty_fields.extend([entity_address, queue_address, delta])
-            terminal_fields.extend([entity_address, queue_address, entity[4]])
-            fields = struct.unpack_from("<48I", snapshot, lane * ENTITY_BYTES)
-            template = bytearray(128)
-            struct.pack_into("<9I", template, 4, 6 << 8,
-                             (fields[20] & 0xffffff) | 0x1000000, fields[6] & 0xfffff,
-                             *fields[22:26], fields[7], 0)
-            struct.pack_into("<QIIQ", template, 40, delta & ((1 << 64) - 1),
-                             TOKEN_BYTES, fields[12], entity[4])
-            struct.pack_into("<I", template, 68, fields[19])
-            struct.pack_into("<Q", template, 96, entity[7])
-            template_bytes.extend(template)
-        jettys = words(jetty_fields)
-        terminal_args = words(terminal_fields)
-        templates = torch.frombuffer(template_bytes, dtype=torch.int32).to(device)
-        inactive_routes = words([0] * (32 * 2))
-        routes = words([0] * 20 + [inactive_routes.data_ptr()] * 2)
-        terminal_posts = scratch((batch, QUERIES, 32))
 
         def fp8(*shape):
             raw = torch.rand(shape).to(torch.float8_e4m3fn).view(torch.uint8)
@@ -233,6 +197,50 @@ def run(config, report):
         initial_map_device = initial_map.to(device)
         initial_inverse_device = initial_inverse.to(device)
 
+        serial = None
+        if serial_benchmark is not None:
+            serial = serial_benchmark(
+                config, torch, torch_npu, runtime, view, device, payload,
+                (query, key, weights, qscale, kscale, qlength, klength, page_table),
+                initial_map_device, initial_inverse_device, max_seeded_slots, resident,
+            )
+
+        lease = runtime.begin_get_graph(get, output, 1, stream)
+        resources = runtime.get_graph_urma_resources(lease)
+        if resources["worker_count"] != lanes or resources["jettys_per_core"] != 1:
+            raise RuntimeError("V2 requires one exclusive Jetty per post AIV")
+
+        entities = resources["device_channel_entity"]
+        queues = resources["device_queue_state"]
+        snapshot = ctypes.create_string_buffer(lanes * ENTITY_BYTES)
+        code = copy(snapshot, len(snapshot), entities, len(snapshot), 2)
+        if code:
+            raise RuntimeError(f"KVAF entity read failed ({code})")
+        jetty_fields, terminal_fields, template_bytes = [], [], bytearray()
+        for lane in range(lanes):
+            entity = struct.unpack_from("<24Q", snapshot, lane * ENTITY_BYTES)
+            delta = entity[17] - entity[1] if entity[17] else 0
+            entity_address = entities + lane * ENTITY_BYTES
+            queue_address = queues + lane * QUEUE_BYTES
+            jetty_fields.extend([entity_address, queue_address, delta])
+            terminal_fields.extend([entity_address, queue_address, entity[4]])
+            fields = struct.unpack_from("<48I", snapshot, lane * ENTITY_BYTES)
+            template = bytearray(128)
+            struct.pack_into("<9I", template, 4, 6 << 8,
+                             (fields[20] & 0xffffff) | 0x1000000, fields[6] & 0xfffff,
+                             *fields[22:26], fields[7], 0)
+            struct.pack_into("<QIIQ", template, 40, delta & ((1 << 64) - 1),
+                             TOKEN_BYTES, fields[12], entity[4])
+            struct.pack_into("<I", template, 68, fields[19])
+            struct.pack_into("<Q", template, 96, entity[7])
+            template_bytes.extend(template)
+        jettys = words(jetty_fields)
+        terminal_args = words(terminal_fields)
+        templates = torch.frombuffer(template_bytes, dtype=torch.int32).to(device)
+        inactive_routes = words([0] * (32 * 2))
+        routes = words([0] * 20 + [inactive_routes.data_ptr()] * 2)
+        terminal_posts = scratch((batch, QUERIES, 32))
+
         inputs = (query, key, weights, qscale, kscale, qlength, klength, page_table, scores, ready, selected)
         work = (mapping, lru, pending, tokens, destinations, slots, status, misses, addresses, inverse, jettys)
         post_trace = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device) if config.post_trace else None
@@ -279,7 +287,7 @@ def run(config, report):
                 raise RuntimeError(f"LIFetchV2 {phase} row status={states}, misses={counts}")
             return counts
 
-        for iteration in range(config.warmup):
+        for iteration in range(1 if serial_benchmark is not None else config.warmup):
             reset()
             submit(stream)
             if iteration == 0:
@@ -290,17 +298,29 @@ def run(config, report):
         if config.graph:
             capture = torch.npu.Stream(device=device)
             graph = torch.npu.NPUGraph()
-            with torch.npu.graph(graph, stream=capture):
+            if serial_benchmark is not None:
                 reset()
+                stream.synchronize()
+            with torch.npu.graph(graph, stream=capture):
+                if serial_benchmark is None:
+                    reset()
                 submit(capture)
             capture.synchronize()
             if config.warmup:
                 check_status("graph capture")
 
+        if serial_benchmark is not None:
+            for _ in range(config.warmup):
+                reset()
+                graph.replay()
+                stream.synchronize()
+
         events = []
         for _ in range(config.iterations):
-            if graph is None:
+            if graph is None or serial_benchmark is not None:
                 reset()
+                if serial_benchmark is not None:
+                    stream.synchronize()
             begin, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
             begin.record(stream)
             if graph is None:
@@ -368,6 +388,8 @@ def run(config, report):
                f"p50={median(times):.2f} us N={len(times)} first={times[0]:.2f} us")
         if len(times) > 1:
             report(f"After first sample: mean={mean(times[1:]):.2f} us N={len(times) - 1}")
+        if serial is not None:
+            serial.report(report, times, counts)
         if post_trace is not None:
             values = post_trace.cpu().tolist()
             clock = config.clock_mhz
@@ -426,6 +448,8 @@ def run(config, report):
             )
             with profiler:
                 for _ in range(config.profile_iterations):
+                    if serial_benchmark is not None:
+                        reset()
                     graph.replay()
                 stream.synchronize()
                 if hasattr(graph, "completed"):
@@ -445,7 +469,7 @@ def run(config, report):
         runtime.shutdown()
 
 
-def main():
+def main(argv=None, *, serial_benchmark=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--kvaf-root", type=Path, required=True)
@@ -470,7 +494,7 @@ def main():
     parser.add_argument("--native-log", type=Path, help="File for KVAF, CANN and detailed trace output")
     parser.add_argument("--profile-dir", type=Path, help="Export a separate warmed graph profiler trace")
     parser.add_argument("--profile-iterations", type=int, default=3)
-    config = parser.parse_args()
+    config = parser.parse_args(argv)
     if config.topk_detail:
         config.post_trace = True
     if not (1 <= config.batch <= 32 and config.batch_per_round > 0
@@ -488,11 +512,15 @@ def main():
         parser.error("--post-limit-us requires a positive limit, --post-trace and --clock-mhz")
     if config.profile_dir is not None and (not config.graph or config.profile_iterations < 1):
         parser.error("--profile-dir requires --graph and positive --profile-iterations")
+    if serial_benchmark is not None and (
+        not config.graph or config.history < TOPK or (config.resident or config.history) % PAGE
+    ):
+        parser.error("serial comparison requires --graph, history >= 2048 and page-aligned resident capacity")
     mode = "graph" if config.graph else "eager"
     log = config.native_log or Path(f"lifetchv2-{mode}-{os.getpid()}.log")
     print(f"Detailed log: {log.resolve()}", flush=True)
     with native_log(log) as report:
-        run(config, report)
+        run(config, report, serial_benchmark=serial_benchmark)
 
 
 if __name__ == "__main__":
