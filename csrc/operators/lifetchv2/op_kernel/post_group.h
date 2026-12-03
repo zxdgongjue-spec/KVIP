@@ -151,6 +151,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     auto queue = reinterpret_cast<__gm__ UrmaQueueState*>(jetty->queue);
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
     const uint64_t initialHead = queue->sq_producer_index;
+    // V1 packs one request per Jetty. V2 owns this SQ across multiple
+    // requests. Keep its authoritative head on the submitting AIV; the
+    // packer's SIMT GM load is not ordered with scalar queue-head stores.
+    uint64_t nextHead = initialHead;
     uint32_t pendingCompletions = 0;
     uint32_t rowErrors[kMaxBatch]{}, rowMisses[kMaxBatch]{};
 
@@ -293,7 +297,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             if (!status && count) {
                 const uint32_t depth = entity->sq_depth;
-                const uint64_t used = queue->sq_producer_index - initialHead;
+                const uint64_t used = nextHead - initialHead;
                 const uint64_t outputEnd = outputBase + args->resident;
                 const auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
                 if (depth < 2 || (depth & (depth - 1)) || used >= depth ||
@@ -319,11 +323,12 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             WaitPost(state, Validated, kQueries, control);
             for (uint32_t i = 0; i < kQueries; ++i) status |= control.GetValue(i);
             if (!status && count) {
-                const uint64_t head = uint64_t(cfg.GetValue(18)) | (uint64_t(cfg.GetValue(19)) << 32);
+                cfg.SetValue(16, uint32_t(nextHead));
                 WriteReservedWqes(tokenBytes, terminalArgs->channel_entity, terminalArgs->queue_state,
                     terminalArgs->output, dest, workspace, lo, hi, cfg, count, bank,
-                    false, nullptr, 0, count, templateWords, head);
-                CommitTerminalPost(terminalArgs, head, count, terminalPosts + index);
+                    false, nullptr, 0, count, templateWords, nextHead);
+                CommitTerminalPost(terminalArgs, nextHead, count, terminalPosts + index);
+                nextHead += count;
                 ++pendingCompletions;
             }
             if (timings) timings->postDone = GetSystemCycle();
@@ -357,7 +362,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         for (uint32_t local = group; local < n; local += groups) {
             const uint32_t row = first + local, index = row * kQueries + q;
             auto state = allState + row * kStateWords;
-            PublishPost(state + q * kPostWords, Completed, rowErrors[row], rowMisses[row], completion.error != 0);
+            if (completion.error && rowMisses[row]) {
+                CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(terminalPosts + index), sizeof(FinalPost));
+            }
+            PublishPost(state + q * kPostWords, Completed, rowErrors[row], rowMisses[row], uint32_t(completion.error));
             WaitPost(state, Completed, kQueries, control);
             uint32_t status = 0, total = 0;
             for (uint32_t i = 0; i < kQueries; ++i) {

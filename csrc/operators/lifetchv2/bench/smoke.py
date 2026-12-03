@@ -255,9 +255,36 @@ def run(config, report):
             mapping.copy_(initial_map_device)
             inverse.copy_(initial_inverse_device)
 
-        for _ in range(config.warmup):
+        def check_status(phase):
+            counts = misses[:, 0].cpu().tolist()
+            states = status[:, 0].cpu().tolist()
+            if any(states):
+                lanes_state = post_state[:, :QUERIES, 1:4].cpu().tolist()
+                posts = terminal_posts[:, :, :8].cpu().tolist()
+                details = []
+                for row, value in enumerate(states):
+                    if not value:
+                        continue
+                    _, local = divmod(row, round_size)
+                    group = local % groups
+                    for q, (error, count, cq_error) in enumerate(lanes_state[row]):
+                        if error or (count and cq_error):
+                            record = posts[row][q]
+                            head = ((record[7] & 0xffffffff) << 32) | (record[6] & 0xffffffff)
+                            details.append(dict(request=row + 1, q=q + 1, jetty=group * QUERIES + q,
+                                                post_error=error, posted=count, sq_head=head if count else None,
+                                                cq_error=cq_error))
+                report(f"LIFetchV2 {phase} failure. First failed lanes: {details[:16]}")
+                print(f"LIFetchV2 {phase} failure. All failed lanes: {details}")
+                raise RuntimeError(f"LIFetchV2 {phase} row status={states}, misses={counts}")
+            return counts
+
+        for iteration in range(config.warmup):
             reset()
             submit(stream)
+            if iteration == 0:
+                stream.synchronize()
+                check_status("first warmup")
         stream.synchronize()
         graph = None
         if config.graph:
@@ -267,6 +294,8 @@ def run(config, report):
                 reset()
                 submit(capture)
             capture.synchronize()
+            if config.warmup:
+                check_status("graph capture")
 
         events = []
         for _ in range(config.iterations):
@@ -282,10 +311,7 @@ def run(config, report):
             events.append((begin, end))
         stream.synchronize()
 
-        counts = misses[:, 0].cpu().tolist()
-        states = status[:, 0].cpu().tolist()
-        if any(states):
-            raise RuntimeError(f"LIFetchV2 row status={states}, misses={counts}")
+        counts = check_status("measured replay")
         selected = selected.cpu()
         slots = slots.cpu()
         output = output.cpu().reshape(batch, resident, TOKEN_BYTES)
