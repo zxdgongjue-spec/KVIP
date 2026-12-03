@@ -15,9 +15,8 @@ namespace nextgen {
 using namespace AscendC;
 
 constexpr uint32_t kServiceThreads = 512;
-constexpr uint32_t kServiceEntityMagic = 0x4b564155U;  // KVAF Direct-URMA Entity: KVAU
-constexpr uint32_t kServiceSqDepthWqebbs = 1U << 15;
-constexpr uint32_t kServiceCqeProbeBytes = 32U;
+constexpr uint32_t kServiceSqDepthWqebbs = kvaf_device::kSqDepthWqebbs;
+constexpr uint32_t kServiceCqeProbeBytes = kvaf_device::kCqeProbeBytes;
 constexpr uint32_t kSubmitCfgWords = 256U + 80U;
 constexpr uint32_t kSubmitWorkWords = 1792U;
 constexpr uint32_t kSubmitWqeWords =
@@ -82,6 +81,26 @@ __aicore__ inline void FailRequest(
     }
 }
 
+__aicore__ inline bool CheckedMulU64U32(
+    uint64_t a,
+    uint32_t b,
+    uint64_t* result) {
+
+    const uint64_t low_product =
+        (a & 0xffffffffULL) * static_cast<uint64_t>(b);
+
+    const uint64_t high_product =
+        (a >> 32U) * static_cast<uint64_t>(b);
+
+    const uint64_t carry = low_product >> 32U;
+
+    if (high_product > 0xffffffffULL - carry) return false;
+
+    const uint64_t high = high_product + carry;
+    *result = (high << 32U) | (low_product & 0xffffffffULL);
+    return true;
+}
+
 __aicore__ inline bool ValidateServiceArgs(
     __gm__ const NextgenPrefetchArgs* args,
     __gm__ const rotating::Context* ctx,
@@ -119,6 +138,7 @@ __aicore__ inline bool ValidateServiceArgs(
         args->history < 32768U || args->history > 524288U ||
         (args->history & 255U) != 0U ||
         args->resident != 16384U ||
+        args->token_bytes == 0U ||
         args->token_bytes != ctx->shape.tokenBytes ||
         args->topk_row_stride != kPrefetchTopK ||
         args->topk_k != kPrefetchTopK ||
@@ -181,8 +201,8 @@ __aicore__ inline bool ValidateServiceArgs(
         bitmap_end > candidate_begin ||
         candidate_end > header->total_bytes ||
         header->total_bytes > args->workspace_bytes ||
-        ReadGmByPassDCache<uint32_t>(
-            &header->validation_status) != kPrefetchDeviceStatusSuccess) {
+        ReadGmBypassDCache<uint32_t>(
+            const_cast<__gm__ uint32_t*>(&header->validation_status)) != kPrefetchDeviceStatusSuccess) {
         return false;
     }
     return true;
@@ -251,13 +271,13 @@ __aicore__ inline void RunPrefetchServiceKernel(
     kvaf_device::CleanCacheLines(
         reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
     const uint32_t generation =
-        ReadGmByPassDCache<uint32_t>(&state->generation);
+        ReadGmBypassDCache<uint32_t>(&state->generation);
     const uint32_t phase =
-        ReadGmByPassDCache<uint32_t>(&state->phase);
+        ReadGmBypassDCache<uint32_t>(&state->phase);
     const uint32_t candidate_error =
-        ReadGmByPassDCache<uint32_t>(&state->error);
+        ReadGmBypassDCache<uint32_t>(&state->error);
     const uint32_t candidate_count =
-        ReadGmByPassDCache<uint32_t>(&state->candidate_count);
+        ReadGmBypassDCache<uint32_t>(&state->candidate_count);
 
     if (generation != args->expected_global_epoch ||
         phase != kPrefetchPhaseFiltered ||
@@ -267,14 +287,14 @@ __aicore__ inline void RunPrefetchServiceKernel(
         kvaf_device::CleanCacheLines(
             reinterpret_cast<__gm__ uint8_t*>(row), 64U);
         const uint32_t pending =
-            ReadGmByPassDCache<uint32_t>(&row->pending);
+            ReadGmBypassDCache<uint32_t>(&row->pending);
         FailRequest(state, row, kServiceErrorCandidateState, pending == 0U);
         return;
     }
 
     uint32_t owner = block;
     if (ctx->rowOwners) {
-        owner = ReadGmByPassDCache<uint32_t>(
+        owner = ReadGmBypassDCache<uint32_t>(
             reinterpret_cast<__gm__ uint32_t*>(ctx->rowOwners) + block);
     }
 
@@ -286,15 +306,15 @@ __aicore__ inline void RunPrefetchServiceKernel(
     kvaf_device::CleanCacheLines(
         reinterpret_cast<__gm__ uint8_t*>(row), 64U);
     const uint32_t old_slots =
-        ReadGmByPassDCache<uint32_t>(&row->slots);
+        ReadGmBypassDCache<uint32_t>(&row->slots);
     const uint32_t old_requests =
-        ReadGmByPassDCache<uint32_t>(&row->requests);
+        ReadGmBypassDCache<uint32_t>(&row->requests);
     const uint32_t old_suppressed =
-        ReadGmByPassDCache<uint32_t>(&row->suppressed);
+        ReadGmBypassDCache<uint32_t>(&row->suppressed);
     const uint32_t old_error =
-        ReadGmByPassDCache<uint32_t>(&row->error);
+        ReadGmBypassDCache<uint32_t>(&row->error);
     const uint32_t old_pending =
-        ReadGmByPassDCache<uint32_t>(&row->pending);
+        ReadGmBypassDCache<uint32_t>(&row->pending);
 
     if (old_error != 0U) {
         FailRequest(state, row, kServiceErrorRowState, false);
@@ -334,49 +354,47 @@ __aicore__ inline void RunPrefetchServiceKernel(
         reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
 
     const uint32_t entity_magic =
-        ReadGmByPassDCache<uint32_t>(&entity->magic);
+        ReadGmBypassDCache<uint32_t>(&entity->magic);
     const uint32_t entity_version =
-        ReadGmByPassDCache<uint32_t>(&entity->version);
+        ReadGmBypassDCache<uint32_t>(&entity->version);
     const uint32_t sq_depth =
-        ReadGmByPassDCache<uint32_t>(&entity->sq_depth);
+        ReadGmBypassDCache<uint32_t>(&entity->sq_depth);
     const uint32_t wqe_size =
-        ReadGmByPassDCache<uint32_t>(&entity->wqe_size);
+        ReadGmBypassDCache<uint32_t>(&entity->wqe_size);
     const uint64_t sq_va =
-        ReadGmByPassDCache<uint64_t>(&entity->sq_va);
+        ReadGmBypassDCache<uint64_t>(&entity->sq_va);
     const uint64_t sq_db_va =
-        ReadGmByPassDCache<uint64_t>(&entity->sq_db_va);
+        ReadGmBypassDCache<uint64_t>(&entity->sq_db_va);
     const uint64_t cq_va =
-        ReadGmByPassDCache<uint64_t>(&entity->cq_va);
+        ReadGmBypassDCache<uint64_t>(&entity->cq_va);
     const uint64_t cq_db_va =
-        ReadGmByPassDCache<uint64_t>(&entity->cq_db_va);
+        ReadGmBypassDCache<uint64_t>(&entity->cq_db_va);
     const uint32_t cq_depth =
-        ReadGmByPassDCache<uint32_t>(&entity->cq_depth);
+        ReadGmBypassDCache<uint32_t>(&entity->cq_depth);
     const uint32_t cqe_size =
-        ReadGmByPassDCache<uint32_t>(&entity->cqe_size);
+        ReadGmBypassDCache<uint32_t>(&entity->cqe_size);
     const uint64_t local_hbm =
-        ReadGmByPassDCache<uint64_t>(&entity->local_hbm_address);
+        ReadGmBypassDCache<uint64_t>(&entity->local_hbm_address);
     const uint64_t local_hbm_size =
-        ReadGmByPassDCache<uint64_t>(&entity->local_hbm_size);
+        ReadGmBypassDCache<uint64_t>(&entity->local_hbm_size);
     const uint64_t remote_host_ddr_address =
-        ReadGmByPassDCache<uint64_t>(&entity->remote_host_ddr_address);
+        ReadGmBypassDCache<uint64_t>(&entity->remote_host_ddr_address);
     const uint64_t remote_host_ddr_size =
-        ReadGmByPassDCache<uint64_t>(&entity->remote_host_ddr_size);
+        ReadGmBypassDCache<uint64_t>(&entity->remote_host_ddr_size);
     const uint32_t remote_token_id =
-        ReadGmByPassDCache<uint32_t>(&entity->remote_token_id);
+        ReadGmBypassDCache<uint32_t>(&entity->remote_token_id);
     const uint32_t remote_token_value =
-        ReadGmByPassDCache<uint32_t>(&entity->remote_token_value);
+        ReadGmBypassDCache<uint32_t>(&entity->remote_token_value);
     const uint32_t local_token_id =
-        ReadGmByPassDCache<uint32_t>(&entity->local_token_id);
-    const uint64_t registered_base =
-        ReadGmByPassDCache<uint64_t>(&entity->registered_base);
+        ReadGmBypassDCache<uint32_t>(&entity->local_token_id);
 
-    if (entity_magic != kServiceEntityMagic ||
-        entity_version != KVAF_AIV_DIRECT_URMA_ENTITY_VERSION ||
-        !remote_host_ddr_address || remote_host_ddr_size < args->token_bytes ||
+    if (entity_magic != kvaf_device::kEntityMagic ||
+        entity_version != kvaf_device::kEntityVersion ||
+        !remote_host_ddr_address ||
+        remote_host_ddr_size < args->token_bytes ||
+        remote_host_ddr_size > UINT64_MAX - remote_host_ddr_address ||
         !remote_token_id || !remote_token_value || !local_token_id ||
-        !registered_base ||
-        remote_host_ddr_size > UINT64_MAX - registered_base ||
-        wqe_size != 64U ||
+        wqe_size != kvaf_device::kWqeBytes ||
         sq_depth != kServiceSqDepthWqebbs ||
         !sq_va || !sq_db_va || !cq_va || !cq_db_va ||
         cq_depth < 2U || cqe_size < kServiceCqeProbeBytes ||
@@ -388,19 +406,19 @@ __aicore__ inline void RunPrefetchServiceKernel(
     }
 
     const uint32_t queue_magic =
-        ReadGmByPassDCache<uint32_t>(&queue->magic);
+        ReadGmBypassDCache<uint32_t>(&queue->magic);
     const uint32_t queue_initialized =
-        ReadGmByPassDCache<uint32_t>(&queue->initialized);
+        ReadGmBypassDCache<uint32_t>(&queue->initialized);
     const uint64_t queue_last_error =
-        ReadGmByPassDCache<uint64_t>(&queue->last_error);
+        ReadGmBypassDCache<uint64_t>(&queue->last_error);
     const uint64_t queue_poisoned =
-        ReadGmByPassDCache<uint64_t>(&queue->poisoned);
+        ReadGmBypassDCache<uint64_t>(&queue->poisoned);
     const uint64_t sq_head =
-        ReadGmByPassDCache<uint64_t>(&queue->sq_producer_index);
+        ReadGmBypassDCache<uint64_t>(&queue->sq_producer_index);
     const uint64_t cq_consumer =
-        ReadGmByPassDCache<uint64_t>(&queue->cq_consumer_index);
+        ReadGmBypassDCache<uint64_t>(&queue->cq_consumer_index);
     const uint64_t completed_batches =
-        ReadGmByPassDCache<uint64_t>(&queue->completed_batch_count);
+        ReadGmBypassDCache<uint64_t>(&queue->completed_batch_count);
 
     if (queue_initialized > 1U ||
         (queue_initialized == 1U && queue_magic != kvaf_device::kQueueMagic) ||
@@ -420,18 +438,23 @@ __aicore__ inline void RunPrefetchServiceKernel(
     if (owner >= kvaf_args->output_rows ||
         output_stride < args->resident ||
         output_stride > UINT32_MAX ||
-        output_stride > UINT64_MAX / args->token_bytes ||
-        uint64_t(owner) > UINT64_MAX /
-            (output_stride * args->token_bytes)) {
+        args->token_bytes == 0U) {
         FailRequest(state, row, kServiceErrorOutput, true);
         return;
     }
-    const uint64_t output_offset =
-        uint64_t(owner) * output_stride * args->token_bytes;
+    const uint32_t output_stride32 = static_cast<uint32_t>(output_stride);
+    const uint64_t owner_stride =
+        static_cast<uint64_t>(owner) * static_cast<uint64_t>(output_stride32);
+    uint64_t output_offset = 0U;
+    if (!CheckedMulU64U32(owner_stride, args->token_bytes, &output_offset)) {
+        FailRequest(state, row, kServiceErrorOutput, true);
+        return;
+    }
     const uint64_t required_output_bytes =
         output_offset + uint64_t(args->resident) * args->token_bytes;
     if (required_output_bytes < output_offset ||
-        required_output_bytes > local_hbm_size) {
+        required_output_bytes > local_hbm_size ||
+        required_output_bytes > UINT64_MAX - output_base) {
         FailRequest(state, row, kServiceErrorOutput, true);
         return;
     }
@@ -444,23 +467,32 @@ __aicore__ inline void RunPrefetchServiceKernel(
 
     uint64_t addresses = 0U;
     if (ctx->tokenAddresses) {
+        uint64_t owner_address_stride = 0U;
         if (ctx->addressStride < args->history ||
-            ctx->addressStride > UINT64_MAX / sizeof(uint64_t) ||
-            uint64_t(owner) > UINT64_MAX /
-                (ctx->addressStride * sizeof(uint64_t))) {
+            ctx->addressStride > (UINT64_MAX >> 3U) ||
+            !CheckedMulU64U32(ctx->addressStride, owner, &owner_address_stride) ||
+            owner_address_stride > (UINT64_MAX >> 3U)) {
             FailRequest(state, row, kServiceErrorAddressTable, true);
             return;
         }
-        addresses = ctx->tokenAddresses +
-            uint64_t(owner) * ctx->addressStride * sizeof(uint64_t);
+        const uint64_t address_offset = owner_address_stride << 3U;
+        if (address_offset > UINT64_MAX - ctx->tokenAddresses) {
+            FailRequest(state, row, kServiceErrorAddressTable, true);
+            return;
+        }
+        addresses = ctx->tokenAddresses + address_offset;
     } else if (ctx->rowAddressBase) {
         addresses = rotating::RequestAddressTable(
             reinterpret_cast<__gm__ rotating::Context*>(ctx),
             block, owner, args->history);
     } else {
-        addresses = ReadGmByPassDCache<uint64_t>(&row->addresses);
+        addresses = ReadGmBypassDCache<uint64_t>(&row->addresses);
     }
-    if (!addresses || (addresses & (alignof(uint64_t) - 1U)) != 0U) {
+    const uint64_t address_table_bytes =
+        uint64_t(args->history) * sizeof(uint64_t);
+    if (!addresses ||
+        addresses > UINT64_MAX - address_table_bytes ||
+        (addresses & (alignof(uint64_t) - 1U)) != 0U) {
         FailRequest(state, row, kServiceErrorAddressTable, true);
         return;
     }
@@ -500,7 +532,7 @@ __aicore__ inline void RunPrefetchServiceKernel(
     WaitFlag<HardEvent::V_S>(EVENT_ID0);
     kvaf_device::CleanCacheLines(
         reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
-    if (ReadGmByPassDCache<uint32_t>(&state->error) != 0U) {
+    if (ReadGmBypassDCache<uint32_t>(&state->error) != 0U) {
         FailRequest(state, row, kServiceErrorLruSnapshot, true);
         return;
     }

@@ -17,6 +17,9 @@ extern "C" uint32_t aclrtlaunch_v9_nextgen_finalize_prefetch_kernel(
     uint32_t, void*, void*, void*);
 extern "C" uint32_t aclrtlaunch_v9_nextgen_prefetch_candidate_kernel(
     uint32_t, void*, void*, void*);
+
+extern "C" uint32_t aclrtlaunch_v9_nextgen_prefetch_service_kernel(
+    uint32_t, void*, void*, void*);
 extern "C" uint32_t aclrtlaunch_v9_streaming_resolve_update(uint32_t,void*,void*);
 
 // V4-C2.2 Host/DevicePlan bridge. The output host image may be ordinary or
@@ -213,7 +216,38 @@ extern "C" uint32_t kvip_nextgen_prefetch_candidates_only(
         16, stream, device_prefetch_args, bindings);
 }
 
-// V4-B1 consumes Global TopK already written to bindings[9]. Score/Local/Global
+
+
+// C6B-2: launch the independent AIV Prefetch Submit Service.
+// Candidate must have been enqueued earlier on the same stream.
+// Args must specify batch=16 and service_blocks=16.
+// finalize_bindings must be the same device pointer encoded in Args.
+// Device-side validation remains authoritative for these fields.
+extern "C" uint32_t kvip_nextgen_prefetch_service_launch(
+    void* device_prefetch_args,
+    void* finalize_bindings,
+    void* stream) {
+
+    constexpr uint32_t kServiceBlocks = 16U;
+
+    if (!device_prefetch_args ||
+        !finalize_bindings ||
+        !stream ||
+        (reinterpret_cast<std::uintptr_t>(device_prefetch_args) %
+            alignof(nextgen::NextgenPrefetchArgs)) != 0U ||
+        (reinterpret_cast<std::uintptr_t>(finalize_bindings) %
+            alignof(uint64_t)) != 0U) {
+        return 100000;
+    }
+
+    return aclrtlaunch_v9_nextgen_prefetch_service_kernel(
+        kServiceBlocks,
+        stream,
+        device_prefetch_args,
+        finalize_bindings);
+}
+
+ // V4-B1 consumes Global TopK already written to bindings[9]. Score/Local/Global
 // are launched by the staged caller before this function on the same stream.
 // This entry never launches legacy LI or waits on native Rotation event 8.
 // P0-B validation entry: run the existing Finalize classifier, then build
