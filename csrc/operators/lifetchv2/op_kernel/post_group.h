@@ -67,7 +67,7 @@ __aicore__ inline void PublishPost(__gm__ uint32_t* state, uint32_t stage,
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PrepareV2Misses(
     __ubuf__ uint32_t* ids, uint32_t valid, uint32_t length, uint32_t resident,
-    __gm__ uint32_t* residentMap, __ubuf__ uint32_t* input,
+    __gm__ uint32_t* residentMap, __gm__ uint32_t* lruBitmap, __ubuf__ uint32_t* input,
     __ubuf__ uint32_t* counter) {
     const uint32_t thread = AscendC::Simt::GetThreadIdx();
     const uint32_t lane = thread % 32;
@@ -79,13 +79,54 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PrepareV2Misses(
         const uint32_t slot = validToken ? asc_ldcg(residentMap + token) : UINT32_MAX;
         const uint32_t invalid = asc_ballot(active && !validToken);
         if (lane == 0 && invalid) asc_atomic_or(counter + 8, 1U);
-        const bool miss = validToken && slot >= resident;
+        const bool miss = validToken && (slot >= resident ||
+            (lruBitmap && (asc_ldcg(lruBitmap + slot / 32) & (1U << (slot % 32)))));
         const uint32_t mask = asc_ballot(miss);
         uint32_t start = 0;
         if (lane == 0 && mask) start = asc_atomic_add(counter, __popc(mask));
         start = asc_shfl(start, 0);
         if (miss) input[start + __popc(mask & ((1U << lane) - 1))] = token;
         if (validToken) ids[pos] = miss ? token | lifetchv2::kMissTokenTag : slot;
+    }
+}
+
+// Adapt V1's protected-slot bitmap: keep the candidate prefix and add
+// slots that neither belong to it nor hold a selected resident token.
+__simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ExtendV2Lru(
+    __gm__ uint32_t* selected, __gm__ uint32_t* map, uint32_t history,
+    __gm__ uint32_t* lru, uint32_t capacity, uint32_t resident, uint32_t unique,
+    __gm__ uint32_t* tokens, __gm__ uint32_t* destinations, __gm__ uint32_t* pending,
+    __ubuf__ uint32_t* bitmap, __ubuf__ uint32_t* status) {
+    const uint32_t thread = AscendC::Simt::GetThreadIdx();
+    const uint32_t words = (resident + 31) / 32;
+    for (uint32_t word = thread; word < words; word += 512) bitmap[word] = 0;
+    asc_syncthreads();
+    for (uint32_t i = thread; i < capacity; i += 512) {
+        const uint32_t slot = asc_ldcg(lru + i);
+        if (slot < resident) asc_atomic_or(bitmap + slot / 32, 1U << (slot % 32));
+    }
+    for (uint32_t i = thread; i < lifetchv2::kRowTopK; i += 512) {
+        const uint32_t token = asc_ldcg(selected + i);
+        const uint32_t slot = token < history ? asc_ldcg(map + token) : UINT32_MAX;
+        if (slot < resident) asc_atomic_or(bitmap + slot / 32, 1U << (slot % 32));
+    }
+    asc_syncthreads();
+    if (thread == 0) {
+        uint32_t ordinal = capacity;
+        for (uint32_t word = 0; word < words && ordinal < unique; ++word) {
+            uint32_t available = ~bitmap[word];
+            while (available && ordinal < unique) {
+                const uint32_t slot = word * 32 + uint32_t(__ffs(int32_t(available)) - 1);
+                if (slot >= resident) break;
+                const uint32_t token = asc_ldcg(tokens + ordinal);
+                asc_stcg(destinations + ordinal, slot);
+                asc_stcg(pending + token, slot);
+                ++ordinal;
+                available &= available - 1;
+            }
+        }
+        *status = ordinal == unique ? 0U : static_cast<uint32_t>(lifetchv2::LiduStatus::InsufficientSlots);
+        asc_threadfence();
     }
 }
 
@@ -257,10 +298,13 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             const uint64_t outputBase = uint64_t(row) * args->outputStride;
             const uint32_t tokenBytes = args->tokenBytes;
             const uint32_t capacity = args->lruCount;
+            const auto bitmap = args->lruBitmap ?
+                reinterpret_cast<__gm__ uint32_t*>(args->lruBitmap) +
+                    uint64_t(row) * ((args->resident + 31) / 32) : nullptr;
             Duplicate(control, 0U, 16);
             PipeBarrier<PIPE_ALL>();
             auto workers = Simt::Dim3{512,1,1};
-            Simt::VF_CALL<PrepareV2Misses>(workers, idsUb, valid, visible, args->resident, map,
+            Simt::VF_CALL<PrepareV2Misses>(workers, idsUb, valid, visible, args->resident, map, bitmap,
                 reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), controlUb);
             PipeBarrier<PIPE_ALL>();
             uint32_t status = control.GetValue(8);
@@ -281,9 +325,19 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             // Pack published a dense row-wide list. The Q that discovered a
             // miss no longer determines which Jetty sends or commits it.
-            if (unique > capacity || unique > kQueries * kTopK) {
-                status |= static_cast<uint32_t>(LiduStatus::InsufficientSlots);
-                unique = 0;
+            if (unique > capacity) {
+                if (!q) {
+                    Simt::VF_CALL<ExtendV2Lru>(workers,
+                        reinterpret_cast<__gm__ uint32_t*>(args->selected) + rowBase, map, history,
+                        lru, capacity, args->resident, unique, tokens, destinations, pending,
+                        reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), controlUb + 8);
+                    PipeBarrier<PIPE_ALL>();
+                    PublishPost(own, SlotsExpanded, control.GetValue(8), 0);
+                } else {
+                    WaitPost(state, SlotsExpanded, 1, control);
+                    status |= control.GetValue(0);
+                }
+                if (!q) status |= control.GetValue(8);
             }
             const uint32_t begin = unique * q / kQueries;
             const uint32_t count = unique * (q + 1) / kQueries - begin;
@@ -333,9 +387,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             uint64_t firstWqe = 0, loadTicks = 0, submitTicks = 0;
             if (!status && q && count) {
                 const auto threads = Simt::Dim3{kLiduThreads,1,1};
-                Simt::VF_CALL<ClearLiduVictims>(threads, map, inverse, destinations + begin, count, history);
+                Simt::VF_CALL<ClearLiduVictims>(threads, map, inverse, destinations + begin, count, history, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
-                Simt::VF_CALL<InstallLiduSlots>(threads, map, inverse, tokens + begin, destinations + begin, count);
+                Simt::VF_CALL<InstallLiduSlots>(threads, map, inverse, tokens + begin, destinations + begin, count,
+                    args->resident, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
             }
             if (!status && !q && unique) {
@@ -389,9 +444,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             if (!status && !q && count) {
                 const auto threads = Simt::Dim3{kLiduThreads,1,1};
-                Simt::VF_CALL<ClearLiduVictims>(threads, map, inverse, destinations + begin, count, history);
+                Simt::VF_CALL<ClearLiduVictims>(threads, map, inverse, destinations + begin, count, history, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
-                Simt::VF_CALL<InstallLiduSlots>(threads, map, inverse, tokens + begin, destinations + begin, count);
+                Simt::VF_CALL<InstallLiduSlots>(threads, map, inverse, tokens + begin, destinations + begin, count,
+                    args->resident, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
             }
             rowErrors[row] = status;
