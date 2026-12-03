@@ -812,3 +812,60 @@ Candidate 现有设备测试已覆盖 `all_resolved` 与 `budget_zero` 两类零
 只有 ABI Manifest 和 Host fixture preflight 通过，才允许启动真实 Pipeline。首轮应使用隔离 NPU、超时保护和完整证据目录；不允许自动重置设备、清理未知 URMA 资源或重启现有服务。
 
 **阶段状态更新：R11 Artifact + Dynamic Load Audit PASS；C6B-3A Resolver Fixture ABI Manifest 尚待完成，尚未启动 Pipeline Device Runtime。**
+
+
+## 14. C6B-3A ABI Manifest and whole-Resolver NoWork correction (2026-12-03)
+
+### 14.1 New isolated audit branch
+
+The previous working branch reference was no longer present in the repository branch list. To preserve the last known audit commit and continue without touching production source, a new branch was created from the C6B-3A ABI probe commit:
+
+- Branch: `experiment/nextgen-prefetch-c6b3a-abi-preflight`
+- ABI probe commit: `f193d74abc339ce22f4f38302ee249ff925e1116`
+- Current branch contains only test/audit tooling and documentation additions; no production kernel or Host launch source is modified.
+
+### 14.2 Whole-Resolver NoWork semantic correction
+
+Source review of `streaming.cpp`, `staged_fetch_worker.h` and `nextgen_prefetch_service.cpp` confirms:
+
+- Service `candidate_count == 0` takes `PublishNoWork()` and submits no NextGen Prefetch WQE.
+- The Generic LI Resolver still executes four `FetchQueryGroup` workers.
+- A Q worker calls KVAF BatchGet when its derived request size is nonzero.
+- Therefore `prefetch_limit=0` alone does not establish a whole-Pipeline NoWork case.
+
+C6B-3A must prove all B16 x Q4 FinalPost counts are zero and all FetchQueryGroup lanes take the zero-size path. All-resolved is the preferred input. Budget-zero is acceptable only if the generic Q fetch work is independently proven empty.
+
+### 14.3 Host-only ABI probe added
+
+Added:
+
+- `tests/operators/lifetch/experiments/nextgen_prefetch_resolver_abi_probe.cpp`
+- `tests/operators/lifetch/experiments/run_nextgen_prefetch_resolver_abi_preflight.sh`
+- `tests/operators/lifetch/experiments/NEXTGEN_PREFETCH_C6B3A_RESOLVER_FIXTURE_ABI_MANIFEST_20261203.md`
+
+The runner reads `CMAKE_HOME_DIRECTORY` and `KVAF_INCLUDE` from the exact R11 build's `CMakeCache.txt`, then compiles a Host-only C++ probe against the matching KVIP and KVAF headers. It prints structure sizes, alignments, field offsets, B16 queue-view counts and Prefetch workspace layouts.
+
+It performs no NPU allocation, URMA operation, kernel launch or device synchronization.
+
+### 14.4 Queue-view and completion ABI
+
+For B16, `ctx->args` requires `2*B + 8*workers` KVAF argument views:
+
+| workers | total views | bytes at 112 B/view |
+|---:|---:|---:|
+| 1 | 40 | 4480 |
+| 2 | 48 | 5376 |
+| 4 | 64 | 7168 |
+
+`CompletePrefetch` reads each request's primary queue and writes its primary CoreStatus plus the odd spare CoreStatus. `FinalizeStreaming` also reads the Q3 worker QueueState and writes `ctx->finalStatus`. These objects must be valid even when `row->pending == 0`.
+
+### 14.5 Current stage
+
+- R11 Artifact + Dynamic Load Audit: PASS.
+- C6B-3A source ABI audit: documented.
+- Host ABI probe: added, not yet executed on A5.
+- Full Host Fixture Allocation Manifest: pending actual ABI probe output and selected H/workers.
+- C6B-3A All-resolved Eager: not started.
+- C6B-3B non-empty WQE/CQ: not started.
+
+**Next action:** run the Host ABI preflight script against the exact R11 `libv9_bridge.so` and return `abi-layout.txt`, `compile.log`, and `source-identity.txt`.
