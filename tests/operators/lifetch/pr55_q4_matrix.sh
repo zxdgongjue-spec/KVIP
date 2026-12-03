@@ -3,19 +3,21 @@
 set -eo pipefail
 repo=${1:?usage: pr55_q4_matrix.sh KVIP_REPO READER_SHA PHYSICAL_CARD}
 launcher=${2:?missing test revision}
-reader=$launcher
+build_rev=$launcher
 card=${3:?select a physical NPU 0..7}
 [[ $card =~ ^[0-7]$ ]] || { echo "Invalid physical NPU: $card" >&2; exit 2; }
 repo=$(cd "$repo" && pwd)
 native=4f2624d87b174312e00cb8306eb0a09da1f9ddeb
-# A dependency-only launcher fix can continue from the original worktree:
-# CMake stores absolute paths there. Reuse only for identical benchmark sources.
+# CMake caches absolute paths. Keep the built worktree for replay-only fixes;
+# the measured results and the Python driver are keyed by the launcher revision.
 previous=e8ec5d521ba7bc3961e1abee732240fe3af044e1
 if git -C "$repo" diff --quiet "$previous" "$launcher" -- . \
     ':(exclude)tests/operators/lifetch/pr55_q4_matrix.sh' \
     ':(exclude)tests/operators/lifetch/pr55_boost_headers.sh' \
+    ':(exclude)tests/operators/lifetch/support/pr55_serial.py' \
+    ':(exclude)tests/operators/lifetch/test_pr55_serial.py' \
     ':(exclude)tests/operators/lifetch/build_deps/libboost1.74-dev_1.74.0+ds1-21_arm64.deb'; then
-    reader=$previous
+    build_rev=$previous
 fi
 tools_rev=45a5521b722788907ef1856e454cd593898bb33c
 work=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
@@ -23,7 +25,7 @@ mkdir -p "$work/fused-scan-sources" "$work/peer-baseline"
 work=$(cd "$work" && pwd)
 area=$work/fused-scan-sources
 boot=$(</proc/sys/kernel/random/boot_id)
-out="$work/peer-baseline/pr55-q4-${reader:0:12}-npu$card-$boot"
+out="$work/peer-baseline/pr55-q4-${launcher:0:12}-npu$card-$boot"
 mkdir -p "$out"
 exec 9>"$area/largebs-$boot-npu$card.lock"
 flock -n 9 || { echo "NPU$card is running another replay; choose another card or resume later." >&2; exit 1; }
@@ -85,13 +87,13 @@ PY
 [[ $soc == Ascend950* ]] || { echo "Expected Ascend950, found '$soc'"; exit 1; }
 export SOC_VERSION=$soc
 abi=$("$py" -c 'import hashlib,sys,torch,torch_npu; print(hashlib.sha256(repr((sys.executable,sys.version,torch.__version__,torch_npu.__version__)).encode()).hexdigest()[:12])')
-root="$area/pr55-${reader:0:12}-$soc-$abi"
+root="$area/pr55-${build_rev:0:12}-$soc-$abi"
 exec 8>"$root.lock"
 flock 8
-if [[ ! -e $root ]]; then git -C "$repo" worktree add -q --detach "$root" "$reader"; fi
-[[ $(git -C "$root" rev-parse HEAD) == "$reader" ]]
+if [[ ! -e $root ]]; then git -C "$repo" worktree add -q --detach "$root" "$build_rev"; fi
+[[ $(git -C "$root" rev-parse HEAD) == "$build_rev" ]]
 git -C "$root" diff --exit-code "$native" -- csrc/operators python scripts
-git -C "$root" diff --exit-code "$reader" -- tests/operators/lifetch
+git -C "$root" diff --exit-code "$build_rev" -- tests/operators/lifetch
 venv=$root/build/replay-venv
 if [[ ! -x $venv/bin/python ]]; then "$py" -m venv --system-site-packages "$venv"; fi
 # A serving venv can own torch itself. Add its real site-packages and its .pth entries
@@ -150,8 +152,30 @@ flock -u 8
 exec 8>&-
 [[ $(git -C "$sdk" rev-parse HEAD) == 54b5fd0b4703ed849467f357cfaca9f499236798 ]]
 source "$root/scripts/env.sh"
-export PYTHONPATH="$root/csrc/operators/lidu/torch_extension:$PYTHONPATH"
-"$PYTHON" -B -c 'import kvaf,torch,torch_npu,nanovllm_dsa_lidu_fused_batch_get_prepare_mtp; assert hasattr(kvaf.NpuRuntime,"get_graph_urma_resources"); assert callable(torch_npu.npu_quant_lightning_indexer)'
+driver="$out/reader"
+mkdir -p "$driver"
+git -C "$repo" archive "$launcher" tests/operators/lifetch/support/{pr55_matrix,pr55_serial}.py |
+    tar -x --strip-components=4 -C "$driver"
+export PYTHONPATH="$driver:$support:$root/csrc/operators/lidu/torch_extension:$PYTHONPATH"
+"$PYTHON" -B -P - <<'PY'
+import kvaf
+import torch
+import torch_npu
+import nanovllm_dsa_lidu_fused_batch_get_prepare_mtp
+from pr55_serial import _zero_empty_slots
+
+assert hasattr(kvaf.NpuRuntime, "get_graph_urma_resources")
+assert callable(torch_npu.npu_quant_lightning_indexer)
+# Exercise the actual ACL dispatch before setting up URMA for the first case.
+seed = torch.arange(2 * 656, dtype=torch.int32).to(torch.uint8).reshape(2, 656)
+payload = seed.to("npu:0")
+inverse = torch.tensor([[0, -1]], dtype=torch.int32, device="npu:0")
+_zero_empty_slots(torch, payload, inverse)
+seed[1].zero_()
+if not torch.equal(payload.cpu(), seed):
+    raise RuntimeError("Serial KV initialization changed a resident token or left a vacancy nonzero")
+print("SERIAL_KV_INIT device_byte_check=PASS")
+PY
 cpu=("$sdk/build-cpu/runtime/kvaf_cpu_service")
 if [[ -n ${KVAF_CPU_UB_DEVICE:-} ]]; then cpu+=(--ub-device "$KVAF_CPU_UB_DEVICE"); fi
 # Bind the server to the same available memory node throughout both arms.
@@ -165,7 +189,7 @@ for nodepath in /sys/devices/system/node/node3 /sys/devices/system/node/node[0-9
         cpu=(taskset -c "$cpus" "${cpu[@]}"); break
     fi
 done
-printf 'NATIVE=%s SDK=%s CARD=%s SOC=%s READER=%s\n' "$native" "$(git -C "$sdk" rev-parse HEAD)" "$card" "$soc" "$reader"
+printf 'NATIVE=%s SDK=%s CARD=%s SOC=%s READER=%s BUILD_REV=%s\n' "$native" "$(git -C "$sdk" rev-parse HEAD)" "$card" "$soc" "$launcher" "$build_rev"
 printf 'CPU_SERVER_COMMAND='; printf '%q ' "${cpu[@]}"; echo
 for group in "${groups[@]}"; do
     for batch in "${batches[@]}"; do
@@ -181,7 +205,7 @@ for group in "${groups[@]}"; do
         done
         grep -Fq "LISTEN address=127.0.0.1 port=$port" "$dir/cpu.log" || { tail -20 "$dir/cpu.log"; exit 1; }
         echo "CASE_BEGIN G$group BS$batch physical_NPU=$card"
-        (cd "$dir" && "$PYTHON" -B "$support/pr55_matrix.py" run --trace "${traces[$group]}" \
+        (cd "$dir" && "$PYTHON" -B "$driver/pr55_matrix.py" run --trace "${traces[$group]}" \
             --group "$group" --batch "$batch" --output "$out" --kvaf-root "$sdk" \
             --kvaf-server "127.0.0.1:$port" --device 0 --card "$card") 2>&1 | tee "$dir/worker.log" | \
             awk '/^(CASE_BEGIN|REUSED |G[0-9]+ BS|REPORT=)/ {print; fflush()}' || { tail -35 "$dir/worker.log"; exit 1; }
@@ -190,6 +214,6 @@ for group in "${groups[@]}"; do
         server=
     done
 done
-"$PYTHON" -B "$support/pr55_matrix.py" report --output "$out"
+"$PYTHON" -B "$driver/pr55_matrix.py" report --output "$out"
 echo "RETURN_FILE=$out/summary.md"
 cat "$out/summary.md"

@@ -23,6 +23,13 @@ MUTABLE_FIELDS = (
 )
 
 
+def _zero_empty_slots(torch, payload, inverse):
+    # Ascend's in-place masked fill accepts int8. The signed view aliases the
+    # original byte storage, so zeroing vacancies preserves every occupied KV.
+    slots = payload.view(torch.int8).view(*inverse.shape, -1)
+    slots.masked_fill_((inverse < 0).unsqueeze(-1), 0)
+
+
 def _replica(torch, template):
     state = copy(template)
     for name in MUTABLE_FIELDS:
@@ -191,8 +198,7 @@ def run_packed_serial(config, torch, torch_npu, runtime, expanded, device, paylo
     state.reverse_initial.copy_(initial_inverse)
     # NativeMtp fills empty slots with token 0. PR55 starts those physical
     # bytes at zero; keep both arms' starting buffers byte-identical.
-    state.initial_payload.view(config.batch, resident, -1).masked_fill_(
-        (initial_inverse < 0).unsqueeze(-1), 0)
+    _zero_empty_slots(torch, state.initial_payload, initial_inverse)
     prepare_native_bitmap(torch, state)
     lru = SlotLRU()
     lru.resize(resident, resident)

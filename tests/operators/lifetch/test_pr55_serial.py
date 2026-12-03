@@ -4,7 +4,24 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from pr55_serial import CALLS, MUTABLE_FIELDS, _check_workers, _replica, _report, _verify_maps
+from pr55_serial import CALLS, MUTABLE_FIELDS, _check_workers, _replica, _report, _verify_maps, _zero_empty_slots
+
+
+def test_zero_empty_slots_preserves_occupied_bytes_with_ascend_dtype_contract(monkeypatch):
+    torch = pytest.importorskip("torch")
+    inverse = torch.tensor([[0, -1, 8, -1], [-1] * 4, [3, 2, 1, 0]], dtype=torch.int32)
+    payload = torch.arange(inverse.numel() * 656, dtype=torch.int32).to(torch.uint8).view(-1, 656)
+    expected = payload.numpy().copy().reshape(*inverse.shape, 656)
+    expected[inverse.numpy() < 0] = 0
+    masked_fill = torch.Tensor.masked_fill_
+
+    def npu_masked_fill(tensor, mask, value):
+        assert tensor.dtype == torch.int8 and tensor.data_ptr() == payload.data_ptr()
+        return masked_fill(tensor, mask, value)
+
+    monkeypatch.setattr(torch.Tensor, "masked_fill_", npu_masked_fill)
+    _zero_empty_slots(torch, payload, inverse)
+    np.testing.assert_array_equal(payload.numpy(), expected.reshape(-1, 656))
 
 
 def test_ten_serial_calls_own_their_buffers_and_count_views():
