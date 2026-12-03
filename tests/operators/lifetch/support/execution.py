@@ -244,7 +244,7 @@ def run_config(path, shared_pool=None):
     config.kvaf_root = Path(config.kvaf_root).resolve()
     config.output = path.parent
     use_pool = config.mode in ('bench', 'diagnose')
-    if use_pool and config.input == 'synthetic' and shared_pool is None:
+    if use_pool and config.input == 'synthetic' and shared_pool is None and not getattr(config, 'group16_arm', None):
         pool = BenchPool(config)
         misses = config.miss_percent if isinstance(config.miss_percent, list) else [config.miss_percent]
         failed = 0
@@ -316,7 +316,14 @@ def run_config(path, shared_pool=None):
         atomic_json(path.parent / 'worker-result.json', dict(exit_code=0))
         return 0
     if config.mode in ('bench', 'diagnose'):
-        code = run_synthetic_batch(config, path.parent, shared_pool=shared_pool)
+        directory = path.parent
+        group16_arm = getattr(config, 'group16_arm', None)
+        if group16_arm:
+            directory = directory / f'miss{config.miss_percent:g}'
+            progress(path.parent, f'BENCH START {group16_arm} miss={config.miss_percent:g} batches=[16,16]')
+        code = run_synthetic_batch(config, directory, shared_pool=shared_pool)
+        if group16_arm:
+            progress(path.parent, f'BENCH DONE {group16_arm} miss={config.miss_percent:g} rc={code}')
     elif config.transport == 'urma':
         options = runner_options(config)
         options.shared_pool = shared_pool
@@ -3258,7 +3265,8 @@ class FusedReplayState:
     state must not have live graphs or unfinished device work.
     """
     def __init__(self, torch, runtime, table, library, initial, pages, addresses,
-                 *, transport, device, aics, windows, prefetch_tokens, soc, prefetch_rank_start=1024, lease=None):
+                 *, transport, device, aics, windows, prefetch_tokens, soc, prefetch_rank_start=1024,
+                 lease=None, explicit_windows=False):
         from kvip.adapters.kvaf import KvafGetLease, KvafQueueView, UbmemLease
         from kvip.cache.index_storage import IndexCacheStorage
         from kvip.operators.lifetch.binding import LIFetchBinding
@@ -3311,7 +3319,8 @@ class FusedReplayState:
                     batch=self.batch, history=self.history, resident=self.resident,
                     prefetch_limit=prefetch_tokens,
                     prefetch_rank_start=prefetch_rank_start,
-                    aic_count=aics, token_bytes=self.token_bytes, **binding)
+                    aic_count=aics, token_bytes=self.token_bytes,
+                    **({'intermediate_fetches': windows} if explicit_windows else {}), **binding)
             update_type = UbmemIndexUpdate if ubmem else DirectIndexUpdate
             self.update = update_type(
                 torch, keys=self.storage.keys, scales=self.storage.scales,
@@ -3716,7 +3725,11 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
             pending = False
     # Multi-round validation also advances the host LRU for the next input.
     split_baseline = getattr(config, "bs32_split_baseline", None)
+    group16_arm = getattr(config, 'group16_arm', None)
     compact = config.mode == "bench" and len(sequence.rounds) == 1 and not split_baseline
+
+    def input_for(state, inputs):
+        return state.initial if group16_arm else inputs
 
     def validate_all(inputs, label):
         nonlocal pending
@@ -3725,7 +3738,7 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
             if not compact or (label == 'measured' and i in (0, len(states) - 1)):
                 check = f'{label}/input{i}/round{inputs.source_round}'
                 try:
-                    checks.check(check, lambda state=state: state.validate(inputs))
+                    checks.check(check, lambda state=state: state.validate(input_for(state, inputs)))
                 except RuntimeError as error:
                     raise RuntimeError(f'{check}: {error}') from error
             elif fused:
@@ -3747,13 +3760,21 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
             state.forward()
             stream.synchronize()
             if not compact:
-                checks.check(f'pre_capture/input{i}', lambda state=state: state.validate(initial))
+                checks.check(f'pre_capture/input{i}', lambda state=state: state.validate(input_for(state, initial)))
             elif fused:
                 state.check_completion()
             pending = False
             state.reset()
         stream.synchronize()
+        pipeline = None
+        if group16_arm == 'group_exact_overlap':
+            from group16_ab import ExactPipeline
+
+            pipeline = ExactPipeline(torch, states, capture)
+
         def forward_batch():
+            if pipeline is not None:
+                return pipeline()
             for state in states:
                 state.forward()
 
@@ -3781,7 +3802,7 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                 state.reset()
             for inputs in sequence:
                 for state in states:
-                    state.prepare(inputs)
+                    state.prepare(input_for(state, inputs))
                 stream.synchronize()
                 replay()
                 stream.synchronize()
@@ -3791,8 +3812,16 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
         if split_baseline:
             from main_split_ab import measure_split
 
+            def diagnostic_forward(state):
+                nonlocal pending
+                pending = True
+                state.forward()
+                stream.synchronize()
+                pending = False
+
             timing = measure_split(torch, states, stream, next(iter(sequence)), split_baseline,
-                                   directory, replay, TrackedGraph(), validate_all)
+                                   directory, replay, TrackedGraph(), validate_all,
+                                   arm=group16_arm, diagnostic_forward=diagnostic_forward)
             return dict(all_rounds=timing, correctness=checks.status, failures=checks.failures)
         rounds = {}
         for inputs in sequence:
@@ -3942,9 +3971,15 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
     stream = torch.npu.current_stream(device)
     cann, headers = kvaf_build_paths(build)
     soc = acl.get_soc_name()
-    aics = query_device_resources(cann, config.device)['effective_aic']
-    _, registration, _ = _load_native_operators('c8_offload')
-    registration.require_a5_dsa_registration(('lidu_fused_batch_get_prepare_mtp_out',))
+    device_resources = query_device_resources(cann, config.device)
+    aics = device_resources['effective_aic']
+    group16_arm = getattr(config, 'group16_arm', None)
+    if group16_arm:
+        if not fused or config.transport != 'urma' or (aics, device_resources['aiv']) != (32, 64):
+            raise ValueError(f'Grouped experiment requires A5 URMA with 32 AIC / 64 AIV: {device_resources}')
+    else:
+        _, registration, _ = _load_native_operators('c8_offload')
+        registration.require_a5_dsa_registration(('lidu_fused_batch_get_prepare_mtp_out',))
     g = initial.geometry
     width = g['token_bytes']
     workers = 40 if fused and config.transport == 'urma' else 2
@@ -3993,11 +4028,25 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                 shape = UbmemGeometry(g['batch'], g['history'], g['resident'], g['heads'], width,
                                       aics, config.intermediate_fetches, soc)
                 library = build_ubmem_library(cache_dir=build / 'lifetch_ubmem', cann=cann, shape=shape)
-            state = FusedReplayState(
-                torch, runtime, view, library, initial, pages, logical_addresses,
-                transport=config.transport, device=device, aics=aics, windows=config.intermediate_fetches,
-                prefetch_tokens=config.prefetch_tokens, soc=soc,
-                prefetch_rank_start=getattr(config, "prefetch_rank_start", 1024))
+            if group16_arm:
+                from group16_ab import group_bindings
+
+                bindings = group_bindings(initial, pages, logical_addresses)
+            else:
+                bindings = [(initial, pages, logical_addresses)]
+
+            def build_fused(part, lease=None):
+                group_inputs, group_pages, addresses = bindings[part % len(bindings)]
+                replica = FusedReplayState(
+                    torch, runtime, view, library, group_inputs, group_pages, addresses,
+                    transport=config.transport, device=device, aics=aics, windows=config.intermediate_fetches,
+                    prefetch_tokens=config.prefetch_tokens, soc=soc,
+                    prefetch_rank_start=getattr(config, 'prefetch_rank_start', 1024),
+                    lease=lease, explicit_windows=bool(group16_arm))
+                replica.failure_directory = directory
+                return replica
+
+            state = build_fused(0)
         else:
             state = NativeReplayState(torch, torch_npu, runtime, expanded, initial, pages, device=device)
         if config.mode in ('bench', 'diagnose') and g.get('sparse_mode') == 0 and not fused:
@@ -4020,7 +4069,7 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
         def validate(inputs):
             nonlocal pending
             try:
-                state.validate(inputs)
+                state.validate(state.initial if group16_arm else inputs)
                 if round_check is not None:
                     round_check(state, inputs)
             except AssertionError:
@@ -4037,15 +4086,9 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
         checks.check('eager', lambda: validate(initial))
         if config.mode in ('bench', 'diagnose'):
             batch_states.append(state)
-            for _ in range(1, config.iterations):
+            for slot in range(1, config.iterations):
                 if fused:
-                    replica = FusedReplayState(
-                        torch, runtime, view, library, initial, pages, logical_addresses,
-                        transport=config.transport, device=device, aics=aics, windows=config.intermediate_fetches,
-                        prefetch_tokens=config.prefetch_tokens, soc=soc,
-                        prefetch_rank_start=getattr(config, 'prefetch_rank_start', 1024),
-                        lease=state.lease)
-                    replica.failure_directory = directory
+                    replica = build_fused(slot, state.lease)
                 else:
                     replica = NativeReplayState(torch, torch_npu, runtime, expanded, initial, pages, device=device)
                 batch_states.append(replica)
@@ -4154,14 +4197,16 @@ def run_synthetic_batch(config, directory, *, shared_pool=None):
     fixture = directory / 'fixture'
     key = ('graph_batch', config.history, config.resident, config.miss_percent,
            config.index_heads, config.seed)
-    pool = shared_pool or BenchPool(config)
+    group16_arm = getattr(config, 'group16_arm', None)
+    pool = None if group16_arm else shared_pool or BenchPool(config)
     owns_pool = shared_pool is None
-    if key in pool.fixtures:
+    if pool and key in pool.fixtures:
         fixture = pool.fixtures[key]
     else:
         prepare_compact_fixture(fixture, config.history, config.resident, config.miss_percent,
                                 config.index_heads, config.seed)
-        pool.fixtures[key] = fixture
+        if pool:
+            pool.fixtures[key] = fixture
     h, r, heads = config.history, config.resident, config.index_heads
     # The previous synthetic runner treats physical fixture rows as logical
     # tokens. Preserve that identity and the exact Q/Index/scale bit patterns.
@@ -4179,7 +4224,7 @@ def run_synthetic_batch(config, directory, *, shared_pool=None):
         chain.append(slot); slot = int(policy.next[0, slot])
     failed = False
     try:
-        for batch in config.batches:
+        for batch in (32,) if group16_arm else config.batches:
             def rows(value):
                 return np.broadcast_to(value, (batch, *value.shape))
             g = dict(batch=batch, history=h, resident=r, heads=heads, token_bytes=TOKEN_BYTES,
@@ -4198,7 +4243,8 @@ def run_synthetic_batch(config, directory, *, shared_pool=None):
             pages = ReplayPagePlan(sequence)
             # Shared DDR already holds payload(request, token), as before.
             from workloads import payload
-            pages.token_payload = lambda row, ids: payload(row, np.asarray(ids))
+            if pool:
+                pages.token_payload = lambda row, ids: payload(row, np.asarray(ids))
             folder = directory / f'case-b{batch}'
             if getattr(config, 'bs32_split_baseline', None):
                 result = run_path(config, folder / 'fused', sequence, pages, fused=True, shared_pool=pool)
@@ -4221,7 +4267,7 @@ def run_synthetic_batch(config, directory, *, shared_pool=None):
             failed |= report['correctness'] != 'PASS'
         return int(failed)
     finally:
-        if owns_pool:
+        if owns_pool and pool:
             pool.close()
 
 

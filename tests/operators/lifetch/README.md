@@ -135,3 +135,31 @@ python tests/operators/lifetch/test_lifetch.py bench --input real \
 ```
 
 每次运行结果由唯一目录保存，失败也保留已完成 case。
+
+## BS32 分组预取实验
+
+`run_bs32_group16_a5.sh` 固定 BS32、Q4、H128K、resident 16K、miss 10% 和 seed 43。
+每个计时样本覆盖 32 个请求直至 KV ready。两组绑定 B0–15 和 B16–31，使用同一全批 DDR 页表的互斥切片和独立的 Index、输出及工作区。
+
+| 路线 | 执行顺序 |
+| --- | --- |
+| `native` | 现有宽批 BS32；resident 窗及三个 Cold 窗允许按预算预取 |
+| `group_window` | 两次 BS16，均显式启用 W4、预算 1,024、rank start 1,024 |
+| `group_exact` | 两次 BS16，各自完成 Hot、Threshold 和完整 Cold 扫描，Terminal 求精确 Top2048 并按需取 KV |
+| `group_exact_overlap` | 可选。组 0 Score 就绪后并发提交组 0 Terminal 和组 1 Score；两组 Terminal 均在同一 KVAF lease stream 上完成 |
+
+宽批原生队列为 32 worker × 5 jetty。分组使用主仓 BS16 的 40 worker × 2 jetty。
+两条分组串行路线使用相同队列配置，适合判断窗口预取策略的净收益。宽批与分组的耗时差包含分核、队列布局及 kernel 边界的差异。
+
+```bash
+bash tests/operators/lifetch/run_bs32_group16_a5.sh --dry-run
+bash tests/operators/lifetch/run_bs32_group16_a5.sh
+bash tests/operators/lifetch/run_bs32_group16_a5.sh --trace
+```
+
+环境变量与主仓 BS32 对照一致。设置 `KVIP_WIDE_ROOT` 为 `8b0468a3ba772c1ee2b7827533449f76b15aeea3` 的宽批 checkout。
+脚本为各臂检查完整输出、KV/Index 正确性和逐请求 Get 计数。计时使用正反序和 NPU Event。
+`summary.csv` 汇总 KV ready、各阶段耗时、分窗预取、最终 Get 和有效 KV payload 字节数。
+`--trace` 导出 msprof 和宽批业务轨迹，分组图用 `LIFETCH_BS32_GROUP_*_REPLAY` 定位。
+分组各臂的 `group16_diagnostics.json` 记录另一次独立诊断回放的提交/CQ 时间戳及 W4 预取中未入最终 Top2048 并集的 token 数。
+`--overlap` 增加双流实验臂。计时同时报告组 1 Score 和组 0 Terminal 内核区间的交集，硬件资源竞争由 A5 实测判定。

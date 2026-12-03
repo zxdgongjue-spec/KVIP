@@ -14,7 +14,8 @@ TOKEN_BYTES = 656
 TOPK = 2048
 
 
-def profile_graph_batch(torch, graph, *, calls, folder, serial=False, transport='urma', stream=None):
+def profile_graph_batch(torch, graph, *, calls, folder, serial=False, transport='urma', stream=None,
+                        invocation_parser=None):
     """Measure one already-warmed graph once, with events and profiler together.
 
     The caller owns independent mutable state for every captured invocation.
@@ -59,9 +60,11 @@ def profile_graph_batch(torch, graph, *, calls, folder, serial=False, transport=
     elif transport == 'ubmem':
         accounting = account_ubmem(events, name, elapsed)
     else:
-        accounting = account(events, name, elapsed, full=True, fused_final=True)
+        accounting = account(events, name, elapsed, full=True, fused_final=True,
+                             allow_overlap=invocation_parser is not None)
     accounting['event_us'] = elapsed
-    result = split_graph_invocations(accounting, calls, serial=serial)
+    result = (invocation_parser(accounting, calls) if invocation_parser
+              else split_graph_invocations(accounting, calls, serial=serial))
     result['trace'] = str(trace_path)
     atomic_json(folder / 'graph_profile.json', result)
     return result

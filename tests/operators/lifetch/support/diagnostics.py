@@ -877,7 +877,7 @@ def union(intervals):
     return merged
 
 
-def account(events, name, elapsed, *, full=False, fused_final=False):
+def account(events, name, elapsed, *, full=False, fused_final=False, allow_overlap=False):
     scopes = [e for e in events if e.get("name") == name and e.get("ph") == "X"]
     if len(scopes) != 1:
         return dict(error=f"Expected one CPU replay scope, found {len(scopes)}")
@@ -932,7 +932,7 @@ def account(events, name, elapsed, *, full=False, fused_final=False):
     intervals = union([interval for values in groups.values() for interval in values])
     busy = sum(b - a for a, b in intervals)
     overlap = sum(durations.values()) - busy
-    if overlap > 0.1:
+    if overlap > 0.1 and not allow_overlap:
         return dict(error="Cross-stage overlap prevents additive stage accounting", overlap_us=overlap)
     span = intervals[-1][1] - intervals[0][0]
     residual = elapsed - span if elapsed is not None else None

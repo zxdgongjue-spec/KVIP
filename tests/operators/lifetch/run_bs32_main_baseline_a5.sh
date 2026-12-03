@@ -8,33 +8,61 @@ main=d7be9215060a81410d6348fac84a30099e5fba34
 wide=8b0468a3ba772c1ee2b7827533449f76b15aeea3
 mode=timing
 dry=false
+grouped=false
+overlap=false
 for arg in "$@"; do
   case "$arg" in
     --trace) mode=trace ;;
     --dry-run) dry=true ;;
-    *) echo "Usage: $0 [--trace] [--dry-run]" >&2; exit 2 ;;
+    --group16) grouped=true ;;
+    --overlap) overlap=true ;;
+    *) echo "Usage: $0 [--trace] [--dry-run] [--group16 [--overlap]]" >&2; exit 2 ;;
   esac
 done
 arms=(serial main_split native)
-if [[ "$mode" == timing ]]; then arms+=(native main_split serial); fi
+if "$grouped"; then
+  arms=(native group_window group_exact)
+  if "$overlap"; then arms+=(group_exact_overlap); fi
+elif "$overlap"; then
+  echo '--overlap requires the group16 runner' >&2
+  exit 2
+fi
+if [[ "$mode" == timing ]]; then
+  for ((i=${#arms[@]}-1; i>=0; i--)); do arms+=("${arms[i]}"); done
+fi
 printf 'MAIN_OPERATOR=%s\nWIDE_REVISION=%s\nMODE=%s\n' "$main" "$wide" "$mode"
-printf 'BS32 Q4 H128K R16K W4 miss10 seed43 prefetch1024 rank1024\n'
+if "$grouped"; then
+  printf 'BS32 Q4 H128K R16K miss10 seed43\n'
+  printf 'REQUEST_GROUPS=0..15,16..31\nW4_PREFETCH_TOKENS=1024 rank_start=1024\nEXACT_PREFETCH_WINDOWS=0\n'
+  printf 'GET_TOPOLOGY native=32x5 grouped=40x2\n'
+else
+  printf 'BS32 Q4 H128K R16K W4 miss10 seed43 prefetch1024 rank1024\n'
+fi
 printf 'ARM=%s\n' "${arms[@]}"
 if "$dry"; then exit 0; fi
 
 : "${KVIP_A5_DEVICE:?Set the fixed container-visible A5 device}"
 : "${KVIP_WIDE_ROOT:?Set the path of the pinned wide benchmark checkout}"
 : "${KVIP_KVAF_ROOT:?Set the built KVAF checkout path}"
-: "${KVIP_LIDU_ROOT:?Set the built LIDU operator path for the serial arm}"
+if ! "$grouped"; then
+  : "${KVIP_LIDU_ROOT:?Set the built LIDU operator path for the serial arm}"
+fi
 [[ "$KVIP_A5_DEVICE" =~ ^[0-9]+$ ]]
 test "$(git -C "$KVIP_WIDE_ROOT" rev-parse HEAD)" = "$wide"
 test -z "$(git -C "$KVIP_WIDE_ROOT" status --porcelain --untracked-files=no)"
-for path in csrc python; do git -C "$repo" diff --exit-code "$main" -- "$path"; done
+if "$grouped"; then
+  git -C "$repo" diff --exit-code "$main" -- csrc python \
+    ':(exclude)csrc/operators/lightning_indexer_with_fetch/op_host/launch.cpp'
+else
+  for path in csrc python; do git -C "$repo" diff --exit-code "$main" -- "$path"; done
+fi
 python=${KVIP_PYTHON:-python3}
 timeout_seconds=${KVIP_A5_TRACE_TIMEOUT:-1800}
 results=${KVIP_A5_RESULTS:-$repo/tests/results/lifetch}
 mkdir -p "$results"
-out=$(mktemp -d "$(cd "$results" && pwd -P)/bs32-main-$mode.XXXXXX")
+label=bs32-main
+if "$grouped"; then label=bs32-group16; fi
+out=$(mktemp -d "$(cd "$results" && pwd -P)/$label-$mode.XXXXXX")
 printf 'AB_ROOT=%s\n' "$out"
 printf '%s\n' "$(git -C "$repo" rev-parse HEAD)" > "$out/revision.txt"
 export PYTHONPATH="$repo/python:$here/support:$KVIP_KVAF_ROOT/build-npu/python${PYTHONPATH:+:$PYTHONPATH}"
@@ -71,8 +99,14 @@ for i in "${!arms[@]}"; do
   arm=${arms[$i]}
   leg="$out/$((i+1))-$arm"
   mkdir "$leg"
-  if [[ "$arm" == main_split ]]; then
-    "$python" -B "$here/support/main_split_ab.py" init "$leg" "$mode" "$KVIP_A5_DEVICE" "$KVIP_KVAF_ROOT" "$KVAF_SERVER"
+  if [[ "$arm" == main_split || "$arm" == group_* ]]; then
+    if "$grouped"; then
+      "$python" -B "$here/support/group16_ab.py" init "$leg" "$mode" "$arm" \
+        "$KVIP_A5_DEVICE" "$KVIP_KVAF_ROOT" "$KVAF_SERVER"
+    else
+      "$python" -B "$here/support/main_split_ab.py" init "$leg" "$mode" \
+        "$KVIP_A5_DEVICE" "$KVIP_KVAF_ROOT" "$KVAF_SERVER"
+    fi
     command=("$python" -B -u "$here/support/execution.py" "$leg/config.json")
     if [[ "$mode" == trace ]]; then
       command=("$msprof" --output="$leg/msprof" --task-time=l1 --task-block=on --ai-core=on \
@@ -91,10 +125,15 @@ for i in "${!arms[@]}"; do
     fi
     KVIP_A5_RESULTS="$leg" KVIP_PIPE_A5_ARM="$arm" KVIP_PIPE_A5_SHORT=0 \
       KVIP_PIPE_A5_SERIAL_TRACE="$serial_trace" KVIP_WIDE_Q_RESIDENT=0 KVIP_WIDE_ASYNC_K2=0 \
+      KVIP_BS32_EARLY_CREDIT=0 \
       bash "$KVIP_WIDE_ROOT/tests/operators/lifetch/run_mr49_msprof_a5.sh" "${options[@]}" 2>&1 | tee "$leg/worker.log"
     trace_root=$(sed -n 's/^TRACE_ROOT=//p' "$leg/worker.log")
     test -d "$trace_root/bs32"
     cases+=("$trace_root/bs32")
   fi
 done
-"$python" -B "$here/support/main_split_ab.py" compare "$out/summary.json" "$mode" "${cases[@]}"
+if "$grouped"; then
+  "$python" -B "$here/support/group16_ab.py" compare "$out/summary.json" "$mode" "$overlap" "${cases[@]}"
+else
+  "$python" -B "$here/support/main_split_ab.py" compare "$out/summary.json" "$mode" "${cases[@]}"
+fi

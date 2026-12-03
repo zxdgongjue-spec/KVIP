@@ -127,15 +127,32 @@ extern "C" uint32_t kvip_parallel_tail_supported(const rotating::RuntimeShape* s
     return shape && shape->batch && shape->batch<=16 && shape->finalWorkers==4 &&
         shape->batch*4<=shape->aicCount*2 && rotating::UseSequenceSplit(*shape);
 }
-extern "C" uint32_t kvip_parallel_tail_forward(void* bindings,void* terminal,
-    void* stream,const rotating::RuntimeShape* shape) {
-    if(!bindings || !terminal || !stream || !kvip_parallel_tail_supported(shape))return 100000;
+static uint32_t LaunchParallelTailLi(void* bindings,void* terminal,void* stream,
+    const rotating::RuntimeShape* shape) {
     const uint32_t coldGroups = fixed_score_reassign::ColdGroups(*shape);
     const uint32_t hotGroups = coldGroups ? fixed_score::LaunchGroups(*shape) : shape->liCores;
     uint32_t result = aclrtlaunch_v9_li_kernel(hotGroups, stream, bindings, coldGroups ? terminal : nullptr);
     if (!result) result = aclrtlaunch_v9_li_kernel_1(shape->liCores, stream, bindings);
     if (!result) result = aclrtlaunch_v9_li_kernel_2(coldGroups ? coldGroups : shape->liCores,
                                                     stream, bindings, coldGroups ? terminal : nullptr);
-    if(!result)result=aclrtlaunch_v9_parallel_terminal(shape->batch*4,stream,terminal);
     return result;
+}
+
+extern "C" uint32_t kvip_parallel_tail_forward(void* bindings,void* terminal,
+    void* stream,const rotating::RuntimeShape* shape) {
+    if(!bindings || !terminal || !stream || !kvip_parallel_tail_supported(shape))return 100000;
+    const uint32_t result = LaunchParallelTailLi(bindings,terminal,stream,shape);
+    return result ? result : aclrtlaunch_v9_parallel_terminal(shape->batch*4,stream,terminal);
+}
+
+// The A5 grouped experiment can run the zero-window LI on a separate stream.
+// Windowed LI posts to KVAF and must use the combined lease-stream entry.
+extern "C" uint32_t kvip_group16_exact_phase(void* bindings,void* terminal,
+    void* stream,const rotating::RuntimeShape* shape,uint32_t phase) {
+    if(!bindings || !terminal || !stream || !kvip_parallel_tail_supported(shape) ||
+       shape->batch != 16 || shape->aicCount != 32 || shape->rounds != 0 ||
+       fixed_score_reassign::ColdGroups(*shape) != 0) return 100000;
+    if(phase == 0) return LaunchParallelTailLi(bindings,terminal,stream,shape);
+    if(phase == 1) return aclrtlaunch_v9_parallel_terminal(shape->batch*4,stream,terminal);
+    return 100000;
 }

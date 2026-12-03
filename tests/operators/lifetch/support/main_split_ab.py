@@ -37,12 +37,12 @@ def split_profile(samples):
     return {key: mean(row[key] for row in pairs) for key in pairs[0]}
 
 
-def split_traffic(states):
+def split_traffic(states, expected_windows=4):
     halves = []
     for state in states:
         rotating = state.rotating
-        if (state.batch, rotating.rounds) != (16, 4):
-            raise ValueError('Expected two 16-request halves with four windows per logical call')
+        if (state.batch, rotating.rounds) != (16, expected_windows):
+            raise ValueError(f'Expected BS16 with {expected_windows} actual windows per half')
         rows = rotating.rows.cpu().tolist()
         posts = rotating.final_posts[:, :, 0].cpu().tolist()
         if len(rows) != 16 or len(posts) != 16:
@@ -52,29 +52,44 @@ def split_traffic(states):
             windows, prefetch, final = row[16:20], row[9], row[247]
             if min(prefetch, final, *windows, *final_by_q) < 0 or sum(windows) != prefetch or sum(final_by_q) != final:
                 raise ValueError('Inconsistent main per-request Get counters')
+            if expected_windows == 0 and prefetch:
+                raise ValueError('Exact Get must not post a window prefetch')
             counts.append(dict(windows=windows, prefetch=prefetch, final=final))
         halves.append(counts)
     return [first + second for first, second in zip(halves[::2], halves[1::2])]
 
 
-def measure_split(torch, states, stream, inputs, mode, directory, replay, graph, validate):
+def measure_split(torch, states, stream, inputs, mode, directory, replay, graph, validate,
+                  *, arm=None, diagnostic_forward=None):
     from performance import profile_graph_batch
     from reporting import timing_summary
 
     if len(states) != (2 if mode == 'trace' else 8):
         raise ValueError('Unexpected number of independent BS16 cache states')
+    windows = 0 if arm in ('group_exact', 'group_exact_overlap') else 4
+    groups = None
+    parser = None
+    if arm:
+        from group16_ab import OVERLAP, REQUESTS, exact_overlap_invocations
+
+        groups = [[int(identity[1]) for identity in state.initial.identities] for state in states]
+        if any(tuple(rows) != REQUESTS[i % 2] for i, rows in enumerate(groups)):
+            raise ValueError('Group16 request IDs changed or were duplicated')
+        groups = groups[:2]
+        if arm == OVERLAP:
+            parser = exact_overlap_invocations
 
     def restore():
         for state in states:
             state.reset()
-            state.prepare(inputs)
+            state.prepare(state.initial if arm else inputs)
         stream.synchronize()
 
     if mode == 'trace':
         import torch_npu
 
         restore()
-        marker = 'LIFETCH_MAIN_BS16_PLUS_BS16_REPLAY'
+        marker = f'LIFETCH_BS32_{arm.upper()}_REPLAY' if arm else 'LIFETCH_MAIN_BS16_PLUS_BS16_REPLAY'
         marker_id = torch_npu.npu.mstx.range_start(marker, stream)
         if not marker_id:
             raise RuntimeError(f'Could not start {marker}')
@@ -85,8 +100,10 @@ def measure_split(torch, states, stream, inputs, mode, directory, replay, graph,
         stream.synchronize()
         graph.completed()
         validate(inputs, 'measured')
-        return dict(timing_protocol='external_msprof', replay_marker=marker,
-                    traffic=split_traffic(states), graph_calls=1)
+        traffic = split_traffic(states, windows)
+        audit = grouped_diagnostic_replay(states, diagnostic_forward, directory, windows) if arm else None
+        return dict(timing_protocol='external_msprof', replay_marker=marker, traffic=traffic, graph_calls=1,
+                    actual_windows=windows, request_groups=groups, window_membership_audit=audit)
 
     start, finish = [torch.npu.Event(enable_timing=True) for _ in range(2)]
     samples, traffic = [], []
@@ -99,13 +116,50 @@ def measure_split(torch, states, stream, inputs, mode, directory, replay, graph,
         graph.completed()
         samples.append(start.elapsed_time(finish) * 1000 / (len(states) // 2))
         validate(inputs, 'measured')
-        traffic.extend(split_traffic(states))
+        traffic.extend(split_traffic(states, windows))
     restore()
-    profile = profile_graph_batch(torch, graph, calls=len(states), folder=directory / 'stage_profile', stream=stream)
+    profile = profile_graph_batch(torch, graph, calls=len(states) // 2 if parser else len(states),
+                                  folder=directory / 'stage_profile', stream=stream, invocation_parser=parser)
     validate(inputs, 'stage_profile')
+    stages = profile['stages'] if parser else split_profile(profile['samples'])
     return dict(**timing_summary(samples), timing_protocol='event_only', graph_calls=len(states) // 2,
-                measured_graphs=len(samples), traffic=traffic, profiler_traffic=split_traffic(states),
-                stages=split_profile(profile['samples']), stage_trace=profile['trace'])
+                measured_graphs=len(samples), traffic=traffic, profiler_traffic=split_traffic(states, windows),
+                stages=stages, stage_trace=profile['trace'], actual_windows=windows, request_groups=groups)
+
+
+def grouped_diagnostic_replay(states, diagnostic_forward, directory, windows):
+    from diagnostics import algorithm_after, algorithm_before
+    from reporting import atomic_json
+
+    requests, terminal = [], []
+    for state in states:
+        state.reset()
+        state.forward.set_diagnostics(True)
+        before = algorithm_before(state.rotating) if windows else None
+        if before is not None:
+            before['logical_ids'] = state.input_layout.copy()
+        diagnostic_forward(state)
+        if before is not None:
+            result = algorithm_after(state.rotating, before, admissions=state.forward.events_src.cpu().numpy())
+            if 'error' in result:
+                raise ValueError(f'Prefetch identity audit failed: {result}')
+            for row in result['requests']:
+                row.pop('prefetch_transfers', None)
+                row['request'] = int(state.initial.identities[row['request']][1])
+                requests.append(row)
+        for identity, query_stamps in zip(state.initial.identities, state.forward.terminal.times.cpu().tolist()):
+            terminal.append(dict(request=int(identity[1]), queries=[
+                dict(query=q, count=stamp[20], get_commit_begin_tick=stamp[15],
+                     get_commit_end_tick=stamp[4], final_cq_wait_begin_tick=stamp[16],
+                     final_cq_wait_end_tick=stamp[24], prefetch_join_end_tick=stamp[17])
+                for q, stamp in enumerate(query_stamps)
+            ]))
+        state.validate(state.initial)
+        state.forward.set_diagnostics(False)
+    result = dict(requests=requests, unused=sum(row['unused_prefetch'] for row in requests),
+                  terminal=terminal, source='separate serial instrumented replay, raw device counter ticks')
+    atomic_json(directory / 'group16_diagnostics.json', result)
+    return result
 
 
 def initialize(case, mode, device, kvaf_root, server):
@@ -124,17 +178,22 @@ def initialize(case, mode, device, kvaf_root, server):
                                        for key, value in config.items()})
 
 
-def checked(case, arm, mode):
+def checked(case, arm, mode, *, grouped=False):
     config = json.loads((case / 'config.json').read_text())
-    if any(config[key] != value for key, value in FIXTURE.items()):
+    expected = FIXTURE | {'intermediate_fetches': 0} if grouped and arm != 'group_window' else FIXTURE
+    if any(config[key] != value for key, value in expected.items()):
         raise ValueError(f'Unexpected fixture settings for {arm}: {case}')
-    main = arm == 'main_split'
-    batch = 16 if main else 32
+    main = arm == 'main_split' or grouped
+    batch = 16 if arm == 'main_split' else 32
     receipt = json.loads((case / 'worker-result.json').read_text())
     report = json.loads((case / f'miss10/case-b{batch}/report.json').read_text())
     if receipt['exit_code'] or report['execution'] != 'COMPLETED' or report['correctness'] != 'PASS':
         raise ValueError(f'Incomplete or incorrect {arm} replay: {case}')
     timing = report['timing']['native_chain' if arm == 'serial' else 'prototype_with_update']
+    if grouped and (config.get('group16_arm') != arm or timing.get('request_groups') != [
+        list(range(16)), list(range(16, 32))
+    ] or timing.get('actual_windows') != expected['intermediate_fetches']):
+        raise ValueError(f'Mismatched grouped route or request coverage for {arm}: {case}')
     if not main and (config.get('qk_pipeline_arm') != arm or timing.get('qk_pipeline_arm') != arm):
         raise ValueError(f'Mismatched wide route for {arm}: {case}')
     protocol = 'external_msprof' if mode == 'trace' else 'event_only'
@@ -150,6 +209,8 @@ def checked(case, arm, mode):
         counts = counts + timing['profiler_traffic']
     if not counts or any(len(call) != 32 for call in counts):
         raise ValueError(f'Incomplete traffic vectors for {arm}')
+    if grouped and expected['intermediate_fetches'] == 0 and any(row['prefetch'] for call in counts for row in call):
+        raise ValueError(f'Exact route posted window prefetch: {arm}')
     if mode == 'trace' and len(counts) != 1:
         raise ValueError(f'Expected one 32-request trace call for {arm}')
     timelines = sorted((case / 'msprof').rglob('msprof_[0-9]*.json'))
@@ -183,21 +244,36 @@ def compare(output, mode, paths):
     if len(paths) != len(order):
         raise ValueError('Incomplete route comparison')
     legs = [checked(case, arm, mode) for case, arm in zip(paths, order)]
+    write_comparison(output, mode, legs, ORDER)
+
+
+def write_comparison(output, mode, legs, arms):
     if any(leg['fixture'] != legs[0]['fixture'] or leg['device'] != legs[0]['device'] for leg in legs):
         raise ValueError('Input fixture hashes or visible NPU differ between routes')
     rows = []
-    for arm in ORDER:
+    for arm in arms:
         group = [leg for leg in legs if leg['arm'] == arm]
         times = [leg['timing'] for leg in group]
         traffic = times[0]['traffic'][0]
         stable = all(leg['traffic_stable'] and leg['timing']['traffic'][0] == traffic for leg in group)
         prefetch, final = (sum(row[key] for row in traffic) for key in ('prefetch', 'final'))
         stages = {key: median(t['stages'][key] for t in times) for key in times[0].get('stages', {})}
+        if 'li23_us' in stages:
+            stages['threshold_cold_service_us'] = stages['li23_us']
+        elif 'threshold_us' in stages:
+            stages['threshold_cold_service_us'] = stages['threshold_us'] + stages['cold_service_us']
         samples = [value for t in times for value in t.get('samples_us', [])]
+        audit = times[0].get('window_membership_audit')
+        unused = audit['unused'] if audit else 0 if not prefetch else None
         rows.append(dict(arm=arm, kv_ready_p50_us=median(samples) if samples else None,
                          prefetch=prefetch, final_get=final, total_get=prefetch + final,
+                         get_payload_bytes=(prefetch + final) * 656, unused_prefetch_in_audit=unused,
                          traffic_stable=stable, **stages,
                          **{f'prefetch_w{w}': sum(row['windows'][w] for row in traffic) for w in range(4)}))
+    if mode == 'timing' and any(row['arm'] == 'native' for row in rows):
+        baseline = next(row['kv_ready_p50_us'] for row in rows if row['arm'] == 'native')
+        for row in rows:
+            row['delta_vs_native_us'] = row['kv_ready_p50_us'] - baseline
     output.write_text(json.dumps(dict(mode=mode, rows=rows, legs=legs), indent=2) + '\n')
     with output.with_suffix('.csv').open('w', newline='') as stream:
         fields = dict.fromkeys(key for row in rows for key in row)
