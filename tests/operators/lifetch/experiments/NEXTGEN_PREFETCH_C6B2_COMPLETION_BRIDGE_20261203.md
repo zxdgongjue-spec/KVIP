@@ -377,3 +377,106 @@ Descriptor、Generation、State、Queue 或 Row 状态校验失败时：
 不得复用旧 R10 构建目录：其 CMake 生成规则仍指向原工作树 `/tmp/KVIP-prefetch-c6b2-verify-20261203`，无法作为新修复工作树的独立构建证据。
 
 验收重点：Host Bisheng 编译不再出现 `KVIP_OUTPUT_WORKER`、`MicroAPI`、`RegTensor` 错误；AIC/AIV 原有编译及 Merge 路径继续通过。
+
+
+## 10. R11 Host Guard 修复后完整构建验收（2026-12-03）
+
+### 10.1 验证工作树与代码版本
+
+用户在 A5 环境完成全新工作树验证：
+
+- Worktree：`/tmp/KVIP-prefetch-c6b2-host-guard-20261203`
+- Branch：`experiment/nextgen-prefetch-c6b2-host-compile-guard`
+- HEAD：`f6a6cb480cc39dc02afd3bf691b40030f92e2078`
+- `git diff --check`：PASS（无输出）
+
+本次使用新建 R11 构建目录：
+
+- Build：`/tmp/nextgen-prefetch-c6b2-host-guard-r11/build`
+- Configure：`CONFIGURE_RC=0`
+- 配置使用既有 R10 初始化缓存文件 `/tmp/nextgen-prefetch-c6b2-device-r10/init-cache.cmake`，但生成目录与构建目录均为全新 R11 路径；CMake 生成规则中的源路径指向本次 Host Guard 工作树。
+
+### 10.2 契约测试
+
+在新工作树实际执行：
+
+- `nextgen_prefetch_service_contract_test.py`：28/28 PASS。
+- `nextgen_prefetch_completion_contract_test.py`：16/16 PASS。
+- 合计：44/44 PASS。
+
+最终标记：
+
+- `NEXTGEN_PREFETCH_SERVICE_CONTRACT_PASS`
+- `NEXTGEN_PREFETCH_COMPLETION_CONTRACT_PASS`
+
+### 10.3 Service Kernel 完整构建
+
+执行：
+
+`cmake --build "$R11/build" --target nextgen_prefetch_service_kernel -- -j1`
+
+结果：`SERVICE_BUILD_RC=0`。
+
+实际通过的目标：
+
+- `precompile_obj`
+- `preprocess_obj`
+- `aiv_obj` / `merge_aiv_obj_text`
+- `aic_obj` / `merge_aic_obj_text`
+- `nextgen_prefetch_service_kernel_aiv_device`
+- `nextgen_prefetch_service_kernel_aic_device`
+- `nextgen_prefetch_service_kernel_host_stub_obj`
+- `host_bisheng_obj`
+- `nextgen_prefetch_service_kernel_host`
+- `nextgen_prefetch_service_kernel`
+
+Merge Guard 对 AIV/AIC 对象均输出 `MERGE_GUARD_DEVICE_ELF_PASS`，且 `MERGE_GUARD_REL_COUNT=1`。
+
+最重要的是：原 R10-C 的 Host Bisheng 错误不再出现，`host_bisheng_obj` 与最终 Service Kernel 均成功。
+
+### 10.4 v9_bridge 完整构建
+
+执行：
+
+`cmake --build "$R11/build" --target v9_bridge -- -j1`
+
+结果：`BRIDGE_BUILD_RC=0`。
+
+日志最终目标：
+
+`[100%] Built target v9_bridge`
+
+同时，构建过程重新确认以下 NextGen Kernel 的 Host / Device 子目标成功：
+
+- NextGen Local TopK
+- NextGen Global TopK
+- NextGen Finalize
+- NextGen Prefetch Candidate
+- NextGen Prefetch Service
+
+其中 Prefetch Service 再次通过 Host Bisheng、AIC、AIV 及 Merge 子目标。
+
+### 10.5 R11 阶段结论
+
+R10-C 的 Host 编译阻塞已由 Host Guard 修复，并在全新工作树、全新 R11 构建目录中得到完整验证。
+
+当前可以确认：
+
+- Host Guard 修复：构建验证 PASS。
+- Service Kernel：完整构建 PASS。
+- v9_bridge：完整构建 PASS。
+- Service / Completion 静态契约：44/44 PASS。
+
+本节证据只证明 CANN 编译和链接目标成功；用户本次日志尚未展示最终共享库的实际路径、`file/readelf/nm` 检查结果，也没有设备运行时 WQE/CQ 完成证据。因此不得据此宣称 Eager、NoWork、CQ Error、Graph Replay 或生产端到端已经通过。
+
+### 10.6 下一阶段：R11 Artifact Audit → C6B-3 Eager
+
+下一步先做低风险产物审计，再启动设备运行：
+
+1. 定位 R11 输出的 `libv9_bridge.so` 和 Service Kernel 产物。
+2. 使用 `file`、`readelf -h`、`nm -D` 检查共享库架构、依赖和公开入口符号；确认 NextGen Pipeline API 与 NextGen Resolver Launch 符号存在。
+3. 核对构建产物与当前工作树源码/Commit 对应，记录 SHA256。
+4. 产物审计通过后，准备单请求 Eager 正常路径：Finalize/Candidate → Service WQE Submit → Generic Resolver 唯一 CQ Drain → NextGen Completed。
+5. 单请求成功后再验证 NoWork；错误注入、B16、多轮 Graph Replay 和并发隔离分阶段执行。
+
+**当前阶段状态：C6B-2 源码、契约、Service Kernel 和 v9_bridge 构建全部 PASS；进入 Artifact Audit / C6B-3 设备运行时验证，尚未生产准入。**
