@@ -73,6 +73,11 @@ checks = {
     "CMake compiles the independent Service kernel":
         "op_kernel/nextgen_prefetch_service.cpp" in service_target
         and "ascendc_compile_options(nextgen_prefetch_service_kernel PRIVATE" in service_target,
+    "AscendC CMake root is configurable for isolated CANN overlay builds":
+        'KVIP_ASCENDC_CMAKE_ROOT' in cmake
+        and 'CACHE PATH "AscendC CMake module root"' in cmake
+        and 'if(NOT EXISTS "${KVIP_ASCENDC_CMAKE_ROOT}/ascendc.cmake")' in cmake
+        and 'include("${KVIP_ASCENDC_CMAKE_ROOT}/ascendc.cmake")' in cmake,
     "Service target uses the verified B16 posting configuration":
         "-DV9_BATCH_POST=2" in service_target
         and "-mllvm -user-reserved-ub-size=223232" in service_target,
