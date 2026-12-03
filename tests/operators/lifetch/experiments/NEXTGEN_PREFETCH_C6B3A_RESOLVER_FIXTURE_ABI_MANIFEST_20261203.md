@@ -159,6 +159,22 @@ The C++ probe prints every field offset. These source-derived offsets are useful
 
 The fields occupy 192 bytes; \`alignas(128)\` rounds the object size to 256 bytes. The device pointer supplied as \`streaming_workspace\` must be 128-byte aligned.
 
+## 4.3 `KvafBatchGetDirectUrmaEntity` exact field layout
+
+The R11 build's `KVAF_INCLUDE` resolves to the AIV BatchGet ABI header at KVAF commit `1c1310387ebfb6776a07316874e924265b209ada`. Its Entity tail is:
+
+```cpp
+uint32_t jfc_id;       // offset 120
+uint32_t cq_depth;     // offset 124
+uint32_t cqe_size;     // offset 128
+uint32_t reserved0;    // offset 132
+uint64_t reserved[7];  // offset 136, 56 bytes
+```
+
+There is no `registered_base` member and no scalar `reserved` member. The array member name is `reserved`, with seven 64-bit elements. The total Entity size is 192 bytes and alignment is 8 bytes, matching KVAF's own compile-time ABI assertion.
+
+The probe reports the start offset of the `reserved[7]` array via `offsetof(KvafBatchGetDirectUrmaEntity, reserved)`; it does not invent offsets for non-existent fields.
+
 ## 5. KVAF queue-view matrix
 
 \`ctx->args\` is an array of \`KvafExecuteBatchGetKernelArgs\` views, not a single argument record.
