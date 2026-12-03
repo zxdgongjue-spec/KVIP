@@ -190,9 +190,14 @@ def configuration(argv=None):
         if args.transport != 'urma' and args.prefetch_rank_start != 1024:
             parser.error('prefetch-rank-start requires the URMA ranked prefetch path')
         if (args.warmup < 0 or args.iterations <= 0 or not 1 <= args.intermediate_fetches <= 32
-                or not 0 <= args.prefetch_tokens <= 2048
-                or args.prefetch_tokens % args.intermediate_fetches):
+                or not 0 <= args.prefetch_tokens <= 2048):
             parser.error('invalid timing or prefetch configuration')
+        # The native wide route uses a floor-divided per-window budget and
+        # also enforces the total cap. A sweep can keep that total fixed at W3.
+        wide_urma = (args.transport == 'urma' and args.input == 'synthetic'
+                     and all(batch in LARGE_BATCHES for batch in args.batches))
+        if args.prefetch_tokens % args.intermediate_fetches and not wide_urma:
+            parser.error('prefetch-tokens must divide evenly across windows for this route')
     if args.mode == 'diagnose':
         if 'all' in args.stages and len(args.stages) != 1:
             parser.error('stages all cannot be combined with individual stages')

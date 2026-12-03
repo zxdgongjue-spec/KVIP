@@ -116,3 +116,22 @@ def test_window_sweep_reports_changed_traffic_without_matched_ratio(tmp_path):
     assert result["arms"][1]["prefetch_per_window"] == [64] * 4
     assert "traffic_match" not in result
     assert result["arms"][1]["graph_pmu"]["status"] == "missing_csv"
+
+
+@pytest.mark.parametrize('windows,per_window', [(3, 341), (4, 256), (8, 128)])
+def test_window_sweep_parses_fixed_total_budget(windows, per_window):
+    from kvip.operators.lifetch.geometry import prefetch_budget
+    from support.workloads import configuration
+
+    options = configuration(['bench', '--batches', '32', '--transport', 'urma',
+                             '--intermediate-fetches', str(windows), '--prefetch-tokens', '1024'])
+    assert options.prefetch_tokens == 1024
+    assert prefetch_budget(options.prefetch_tokens, intermediate_fetches=windows) == (1024, per_window)
+
+
+def test_narrow_bench_retains_even_window_budget_check():
+    from support.workloads import configuration
+
+    with pytest.raises(SystemExit) as error:
+        configuration(['bench', '--batches', '16', '--intermediate-fetches', '3', '--prefetch-tokens', '1024'])
+    assert error.value.code == 2
