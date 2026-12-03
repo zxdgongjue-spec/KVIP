@@ -193,11 +193,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     binary_root = config.kvaf_root / "build-npu" / "bin"
 
     def create_runtime():
+        workers = 2 if getattr(config, "pr55_arm", None) == "serial" and getattr(config, "pr55_packed", False) else lanes
         return kvaf.NpuRuntime(
             batch_get_token_bytes=TOKEN_BYTES, batch_get_tokens_per_block=PAGE,
             device_id=config.device, transport_mode="urma", default_get=get, default_put=put,
             get_resources=[(get, kvaf.ExecutionResources(
-                cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o")))],
+                cores=workers, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o")))],
             put_resources=[(put, kvaf.ExecutionResources(
                 cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_put_kernels.o")))],
         )
@@ -222,6 +223,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             valid = torch.from_numpy(published).to(device=device, dtype=view.valid.dtype)
         return gather_access_table(view, page_ids, valid=valid)
 
+    packed = getattr(config, "pr55_packed", False)
+    arm = getattr(config, "pr55_arm", None) if packed else None
+    if packed and (replay is None or arm not in ("fused", "serial") or diagnostic_folder is None):
+        raise ValueError("PR55 packed replay requires a real Q4 capture, arm and output directory")
     runtime = create_runtime()
     if not callable(getattr(runtime, "get_graph_urma_resources", None)):
         raise RuntimeError("Use the KVAF build with KVIP's URMA graph-resource binding")
@@ -241,43 +246,11 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         offsets = torch.arange(PAGE, dtype=torch.int64, device=device) * TOKEN_BYTES
         page_addresses = expanded.addresses.to(torch.int64).reshape(-1, 1) + offsets
         addresses = page_addresses.masked_fill(expanded.valid.reshape(-1, 1) == 0, 0).reshape(batch, history)
-        output = torch.zeros((batch * resident, TOKEN_BYTES), dtype=torch.uint8, device=device)
-        lease = runtime.begin_get_graph(get, output, 1, stream)
-        resources = runtime.get_graph_urma_resources(lease)
-        if resources["worker_count"] != lanes or resources["jettys_per_core"] != 1:
-            raise RuntimeError("V2 requires one exclusive Jetty per post AIV")
-
         def words(values):
             return torch.tensor(values, dtype=torch.int64, device=device)
 
         def scratch(shape, fill=-1):
             return torch.full(shape, fill, dtype=torch.int32, device=device)
-
-        entities = resources["device_channel_entity"]
-        queues = resources["device_queue_state"]
-        snapshot = ctypes.create_string_buffer(lanes * ENTITY_BYTES)
-        code = copy(snapshot, len(snapshot), entities, len(snapshot), 2)
-        if code:
-            raise RuntimeError(f"KVAF entity read failed ({code})")
-        jetty_fields, template_bytes = [], bytearray()
-        for lane in range(lanes):
-            entity = struct.unpack_from("<24Q", snapshot, lane * ENTITY_BYTES)
-            delta = entity[17] - entity[1] if entity[17] else 0
-            entity_address = entities + lane * ENTITY_BYTES
-            queue_address = queues + lane * QUEUE_BYTES
-            jetty_fields.extend([entity_address, queue_address])
-            fields = struct.unpack_from("<48I", snapshot, lane * ENTITY_BYTES)
-            template = bytearray(128)
-            struct.pack_into("<9I", template, 4, 6 << 8,
-                             (fields[20] & 0xffffff) | 0x1000000, fields[6] & 0xfffff,
-                             *fields[22:26], fields[7], 0)
-            struct.pack_into("<QIIQ", template, 40, delta & ((1 << 64) - 1),
-                             TOKEN_BYTES, fields[12], entity[4])
-            struct.pack_into("<I", template, 68, fields[19])
-            struct.pack_into("<Q", template, 96, entity[7])
-            template_bytes.extend(template)
-        jettys = words(jetty_fields)
-        templates = torch.frombuffer(template_bytes, dtype=torch.int32).to(device)
 
         def fp8(*shape):
             raw = torch.rand(shape).to(torch.float8_e4m3fn).view(torch.uint8)
@@ -315,21 +288,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             query_ends = upload(visible.astype(np.int32))
             klength = upload(lengths.reshape(-1).astype(np.int32))
             page_table = torch.arange(batch * pages, dtype=torch.int32, device=device).reshape(batch, pages)
-        scores = torch.empty((batch, QUERIES, history), dtype=torch.int16, device=device)
-        ready = torch.empty((batch, 2 * config.aic_count, 16),
-                            dtype=torch.int64, device=device)
-        post_state = scratch((batch, 29, 32))
-        selected = scratch((batch, QUERIES, TOPK))
-        mapping = scratch((batch, history))
         max_seeded_slots = 0
-        pending = scratch((batch, history))
-        tokens = scratch((batch, QUERIES, TOPK))
-        destinations = scratch(tokens.shape)
-        slots = scratch(selected.shape)
-        status = scratch((batch, 32))
-        misses = scratch(status.shape)
-        inverse = scratch((batch, resident))
-
         initial_map = torch.full((batch, history), -1, dtype=torch.int32)
         initial_inverse = torch.full((batch, resident), -1, dtype=torch.int32)
         if replay is not None:
@@ -358,13 +317,78 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             initial_map[row, ids] = torch.arange(count, dtype=torch.int32)
             initial_inverse[row, :count] = ids.to(torch.int32)
             max_seeded_slots = max(max_seeded_slots, count)
-            output[row * resident:row * resident + count].copy_(payload[row, ids].to(device))
         # All rows seed a prefix of slots. Give the V1 packer the free
         # suffix directly, with no holes and no occupied slots.
         lru_count = resident - max_seeded_slots
         lru = torch.arange(max_seeded_slots, resident, dtype=torch.int32).repeat(batch, 1).to(device)
         initial_map_device = initial_map.to(device)
         initial_inverse_device = initial_inverse.to(device)
+
+        native_inputs = (query, key, weights, qscale, kscale, qlength, klength, page_table)
+        if arm == "serial":
+            from pr55_serial import run_packed_serial
+            return run_packed_serial(config, torch, torch_npu, runtime, expanded, device, payload,
+                                     native_inputs, initial_map_device, initial_inverse_device,
+                                     max_seeded_slots, resident, sparse_mode,
+                                     diagnostic_folder=diagnostic_folder, replay=replay)
+
+        calls = 10 if packed else 1
+        output = torch.zeros((calls * batch * resident, TOKEN_BYTES), dtype=torch.uint8, device=device)
+        lease = runtime.begin_get_graph(get, output, 1, stream)
+        resources = runtime.get_graph_urma_resources(lease)
+        if resources["worker_count"] != lanes or resources["jettys_per_core"] != 1:
+            raise RuntimeError("V2 requires one exclusive Jetty per post AIV")
+
+        entities = resources["device_channel_entity"]
+        queues = resources["device_queue_state"]
+        snapshot = ctypes.create_string_buffer(lanes * ENTITY_BYTES)
+        code = copy(snapshot, len(snapshot), entities, len(snapshot), 2)
+        if code:
+            raise RuntimeError(f"KVAF entity read failed ({code})")
+        jetty_fields, template_bytes = [], bytearray()
+        for lane in range(lanes):
+            entity = struct.unpack_from("<24Q", snapshot, lane * ENTITY_BYTES)
+            if packed and (entity[4] == 0 or entity[5] < output.numel()):
+                raise ValueError(f"Jetty {lane} does not cover all ten KV destinations")
+            delta = entity[17] - entity[1] if entity[17] else 0
+            entity_address = entities + lane * ENTITY_BYTES
+            queue_address = queues + lane * QUEUE_BYTES
+            jetty_fields.extend([entity_address, queue_address])
+            fields = struct.unpack_from("<48I", snapshot, lane * ENTITY_BYTES)
+            template = bytearray(128)
+            struct.pack_into("<9I", template, 4, 6 << 8,
+                             (fields[20] & 0xffffff) | 0x1000000, fields[6] & 0xfffff,
+                             *fields[22:26], fields[7], 0)
+            struct.pack_into("<QIIQ", template, 40, delta & ((1 << 64) - 1),
+                             TOKEN_BYTES, fields[12], entity[4])
+            struct.pack_into("<I", template, 68, fields[19])
+            struct.pack_into("<Q", template, 96, entity[7])
+            template_bytes.extend(template)
+        jettys = words(jetty_fields)
+        templates = torch.frombuffer(template_bytes, dtype=torch.int32).to(device)
+
+        for row, ids in enumerate(seed_ids):
+            output[row * resident:row * resident + ids.numel()].copy_(payload[row, ids].to(device))
+        if packed:
+            from pr55_fused import run_packed_v2
+            return run_packed_v2(config, torch, device, stream, launch, replay, payload,
+                                 native_inputs, query_ends, addresses, jettys, template_bytes,
+                                 output, lru, initial_map, initial_inverse, initial_map_device,
+                                 initial_inverse_device, size, lanes, diagnostic_folder)
+
+        scores = torch.empty((batch, QUERIES, history), dtype=torch.int16, device=device)
+        ready = torch.empty((batch, 2 * config.aic_count, 16),
+                            dtype=torch.int64, device=device)
+        post_state = scratch((batch, 29, 32))
+        selected = scratch((batch, QUERIES, TOPK))
+        mapping = scratch((batch, history))
+        pending = scratch((batch, history))
+        tokens = scratch((batch, QUERIES, TOPK))
+        destinations = scratch(tokens.shape)
+        slots = scratch(selected.shape)
+        status = scratch((batch, 32))
+        misses = scratch(status.shape)
+        inverse = scratch((batch, resident))
 
         inputs = (query, key, weights, qscale, kscale, qlength, klength, page_table, scores, ready, selected)
         work = (mapping, lru, pending, tokens, destinations, slots, status, misses, addresses, inverse, jettys)
