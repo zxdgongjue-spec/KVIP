@@ -1,10 +1,14 @@
 --- a/score_topk.h
 +++ b/score_topk.h
-@@ -3,6 +3,53 @@
- #include "arch35/vf/quant_lightning_indexer_topk.h"
-
- namespace lifetchv2 {
-+
+@@ -7,8 +7,17 @@
+-__simd_vf__ inline void ChunkMax(__ubuf__ uint16_t* data, __ubuf__ uint16_t* result, uint32_t length) {
+-    using namespace AscendC::Reg;
+-    auto mask = CreateMask<uint16_t, MaskPattern::ALL>();
+-    RegTensor<uint16_t> maxValue, values;
+-    Duplicate(maxValue, uint16_t{0}, mask);
+-    for (uint32_t i = 0; i < length; i += 128) {
+-        LoadAlign(values, data + i);
+-        Max(maxValue, maxValue, values, mask);
 +// The fixture retains at most 2131 entries per chunk; keep 4096 IDs.
 +__simd_vf__ inline void CompactScoreIds(__ubuf__ uint16_t* data, __ubuf__ uint32_t* mapping,
 +                                      uint32_t size, uint16_t cutoff) {
@@ -22,7 +26,9 @@
 +        Arange(indices,int32_t(i));
 +        Squeeze<uint32_t,AscendC::MicroAPI::GatherMaskMode::STORE_REG>(packed,reinterpret_cast<RegTensor<uint32_t>&>(indices),match);
 +        StoreUnAlign<uint32_t,PostLiteral::POST_MODE_UPDATE>(mapping,packed,store);
-+    }
+@@ -16,2 +25,27 @@
+-    Reduce<ReduceType::MAX>(maxValue, maxValue, mask);
+-    StoreAlign<uint16_t, StoreDist::DIST_NORM>(result, maxValue, mask);
 +    StoreUnAlignPost(mapping,store);
 +}
 +__simd_vf__ inline void CompactScoreValues(__ubuf__ uint16_t* data,uint32_t size,uint16_t cutoff,uint32_t padding) {
@@ -50,36 +56,18 @@
 +        padding -= step;
 +    }
 +    StoreUnAlignPost(out,store);
-+}
-
- // Native LI's FP16-score chunk merge. The same UB is reused for all four
- // queries on the post AIV; callers consume IDs before selecting the next Q.
-@@ -23,10 +70,11 @@
-         auto storage = scratch_.Get<uint32_t>();
-         auto indices = indices_.Get<uint32_t>();
-         topk_.InitBuffers(storage, indices);
+@@ -25 +59 @@
+-    static constexpr uint32_t kChunk = 16384;
++    static constexpr uint32_t kChunk = 32768;
+@@ -38,0 +73 @@
 +        pipe.InitBuffer(mapping_, 4096 * sizeof(uint32_t));
-     }
-
-     __aicore__ inline AscendC::LocalTensor<uint32_t> Select(
+@@ -42 +77 @@
 -        AscendC::GlobalTensor<uint16_t> input, uint32_t length, uint64_t* timing = nullptr) {
 +        AscendC::GlobalTensor<uint16_t> input, uint32_t length, uint64_t* clocks) {
-         using namespace AscendC;
-         auto indices = indices_.Get<uint32_t>();
-         if (length <= kCount) {
-@@ -48,7 +96,7 @@
-             const uint32_t size = remaining < kChunk ? remaining : kChunk;
-             const uint32_t prefix = i ? kCount : 0;
-             const uint32_t aligned = (size + kAlignment - 1) / kAlignment * kAlignment;
+@@ -64 +99 @@
 -            const uint64_t loadBegin = timing ? GetSystemCycle() : 0;
 +            auto begin = GetSystemCycle();
-             if (i) {
-                 DataCopy(merged, scores, kCount);
-             }
-@@ -63,11 +111,22 @@
-             DataCopyPad(merged[prefix], input[start], copy, pad);
-             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+@@ -79 +114,7 @@
 -            if (timing) {
 +            PipeBarrier<PIPE_ALL>();
 +            uint32_t selected = aligned;
@@ -88,73 +76,61 @@
 +                const auto cutoff = topk_.Cutoff();
 +                auto data = reinterpret_cast<__ubuf__ uint16_t*>(merged[prefix].GetPhyAddr());
 +                CompactScoreIds(data, map, size, cutoff);
-                 PipeBarrier<PIPE_ALL>();
+@@ -81 +122,4 @@
 -                timing[0] += GetSystemCycle() - loadBegin;
 +                const uint32_t count = GetSpr<SpecialPurposeReg::AR>() / sizeof(uint32_t);
 +                selected = (count + kAlignment - 1) / kAlignment * kAlignment;
 +                CompactScoreValues(data, size, cutoff, selected - count);
 +                PipeBarrier<PIPE_ALL>();
-             }
+@@ -83,12 +127,3 @@
+-            if (i) {
+-                auto maximum = indices[kCount].ReinterpretCast<uint16_t>();
+-                ChunkMax(reinterpret_cast<__ubuf__ uint16_t*>(merged[prefix].GetPhyAddr()),
+-                         reinterpret_cast<__ubuf__ uint16_t*>(maximum.GetPhyAddr()), aligned);
+-                PipeBarrier<PIPE_ALL>();
+-                // Strict comparison retains the native selection order for ties.
+-                if (maximum.GetValue(0) < topk_.Cutoff()) {
+-                    topk_.KeepPrevious(i, i + 1 == chunks);
+-                    continue;
+-                }
+-            }
 -            topk_(merged, indices, scores, prefix + aligned, i, chunks, timing ? timing + 1 : nullptr);
 +            clocks[0] += GetSystemCycle() - begin;
 +            topk_(merged, indices, scores, prefix + selected, i, chunks, clocks + 1, i ? map : nullptr);
 +
-         }
-         PipeBarrier<PIPE_ALL>();
-         return indices;
-@@ -84,7 +143,7 @@
-
-
- private:
+@@ -111 +146 @@
 -    AscendC::TBuf<AscendC::TPosition::VECCALC> merge_, indices_, scores_, scratch_;
 +    AscendC::TBuf<AscendC::TPosition::VECCALC> merge_, indices_, scores_, scratch_, mapping_;
-     topk::LITopk<uint16_t> topk_;
- };
-
 --- a/score/attention/quant_lightning_indexer/op_kernel/arch35/vf/quant_lightning_indexer_topk.h
 +++ b/score/attention/quant_lightning_indexer/op_kernel/arch35/vf/quant_lightning_indexer_topk.h
-@@ -58,51 +58,45 @@
-         tmpIndexLocal = tmpIndexLocalTmp.template ReinterpretCast<uint16_t>();
-     }
-
-+    __aicore__ inline uint16_t Cutoff() { return uint16_t(nkValueLocal.GetValue(0)); }
-+
-     __aicore__ inline void operator()(LocalTensor<uint16_t> &mrgValueLocal, LocalTensor<uint32_t> &qliIndicesOut,
-                                       LocalTensor<uint16_t> &hisValueLocal, uint32_t s2SeqLen, uint32_t loopIdx,
+@@ -63,5 +62,0 @@
+-    __aicore__ inline void KeepPrevious(uint32_t loopIdx, bool last) {
+-        if (last && loopIdx % 2 == 0) return;
+-        AscendC::DataCopy(hisIndexLocal[(loopIdx + 1) % 2], hisIndexLocal[loopIdx % 2], qliTopKCount);
+-    }
+-
+@@ -70 +65 @@
 -                                      uint32_t s2LoopNum, uint64_t* timing = nullptr)
 +                                      uint32_t s2LoopNum, uint64_t* clocks, __ubuf__ uint32_t* mapping)
-     {
+@@ -72 +66,0 @@
 -        const uint64_t selectBegin = timing ? AscendC::GetSystemCycle() : 0;
-         if (s2LoopNum == 1) {
-             topkb16gather::LiTopKVF<false>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal, idxHighLocal,
-                                            idxLowLocal, nkValueLocal, qliTopKCount, s2SeqLen);
-             PipeBarrier<PIPE_V>();
+@@ -77,4 +70,0 @@
 -            if (timing) {
 -                PipeBarrier<PIPE_ALL>();
 -                timing[0] += AscendC::GetSystemCycle() - selectBegin;
 -            }
-             Cast(qliIndicesOut, tmpIndexLocal, RoundMode::CAST_NONE, qliTopKCount);
-             return;
-         }
-
-         if (loopIdx == 0) {
+@@ -85,0 +76 @@
 +            const auto begin = GetSystemCycle();
-             topkb16gather::LiTopKVF<true>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal, idxHighLocal,
-                                           idxLowLocal, nkValueLocal, qliTopKCount, s2SeqLen);
-             PipeBarrier<PIPE_V>();
+@@ -89,4 +80,2 @@
 -            if (timing) {
 -                PipeBarrier<PIPE_ALL>();
 -                timing[0] += AscendC::GetSystemCycle() - selectBegin;
 -            }
 +            AscendC::PipeBarrier<PIPE_ALL>();
 +            clocks[0] += GetSystemCycle() - begin;
-             Cast(hisIndexLocal[(loopIdx + 1) % 2], tmpIndexLocal, RoundMode::CAST_NONE,
-                  qliTopKCount); // 2: 双缓冲的“对侧”Bank
-         } else {
+@@ -95,0 +85 @@
 +            const auto begin = GetSystemCycle();
-             topkb16gather::LiTopKVF<true>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal, idxHighLocal,
-                                           idxLowLocal, nkValueLocal, qliTopKCount, s2SeqLen);
-             PipeBarrier<PIPE_V>();
+@@ -99,5 +89,3 @@
 -            if (timing) {
 -                PipeBarrier<PIPE_ALL>();
 -                timing[0] += AscendC::GetSystemCycle() - selectBegin;
@@ -163,10 +139,7 @@
 +            AscendC::PipeBarrier<PIPE_ALL>();
 +            clocks[0] += GetSystemCycle() - begin;
 +            const auto mergeBegin = GetSystemCycle();
-             topkb16gather::LiTopKGatherVF(hisIndexLocal[(loopIdx + 1) % 2], hisValueLocal, // 2: 双缓冲的Bank
-                                           mrgValueLocal, tmpIndexLocal, hisIndexLocal[loopIdx % 2], // 2: 双缓冲的Bank
-                                           qliTopKCount,
-                                           loopIdx * qliTrunkLength - QLICommon::Align(qliTopKCount, (uint32_t)256),
+@@ -108,5 +96,4 @@
 -                                          s2SeqLen); // 256: 硬件对齐粒度
 -            if (timing) {
 -                PipeBarrier<PIPE_ALL>();
@@ -176,24 +149,12 @@
 +            PipeBarrier<PIPE_V>();
 +            AscendC::PipeBarrier<PIPE_ALL>();
 +            clocks[1] += GetSystemCycle() - mergeBegin;
-             if (loopIdx == s2LoopNum - 1) {
-                 PipeBarrier<PIPE_V>();
-                 if ((loopIdx + 1) % 2 == 1) { // 1: 直接访问 Bank 1; 2: 双缓冲总数
 --- a/score/attention/lightning_indexer/op_kernel/arch35/vf/common/vf_topk_16_gather.h
 +++ b/score/attention/lightning_indexer/op_kernel/arch35/vf/common/vf_topk_16_gather.h
-@@ -323,7 +323,7 @@
-     输出最终的Idx
-  */
- __simd_vf__ void FindRealIndexVFImpl(__ubuf__ uint32_t *outputIdxBuf, __ubuf__ uint16_t *tmpIdxBuf,
+@@ -326 +326 @@
 -                                     __ubuf__ uint32_t *hisIdxBuf, uint32_t topK, uint32_t loopIndex, uint16_t vfLoop)
 +                                     __ubuf__ uint32_t *hisIdxBuf, uint32_t topK, uint32_t loopIndex, uint16_t vfLoop, __ubuf__ uint32_t* mapping)
- {
-     Reg::MaskReg maskRegB32 = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
-
-@@ -341,7 +341,14 @@
-         Reg::Xor(pregHis, pregNow, maskRegB32, maskRegB32);
-
-         Reg::Gather(outputGatherIdx, hisIdxBuf, (Reg::RegTensor<uint32_t> &)tmpIdx, pregHis);
+@@ -344 +344,8 @@
 -        Reg::Adds(outputAddsIdx, (Reg::RegTensor<uint32_t> &)tmpIdx, loopIndex, pregNow);
 +        if (mapping) {
 +            Reg::RegTensor<uint32_t> local;
@@ -203,24 +164,9 @@
 +        } else {
 +            Reg::Adds(outputAddsIdx, (Reg::RegTensor<uint32_t> &)tmpIdx, loopIndex, pregNow);
 +        }
-
-         Reg::Add(outputGatherIdx, outputGatherIdx, outputAddsIdx, maskRegB32);
-
-@@ -426,7 +433,7 @@
-                                       const LocalTensor<uint16_t> &inputValueLocal,
-                                       const LocalTensor<uint16_t> &tmpIdxLocal,
-                                       const LocalTensor<uint32_t> &hisIdxLocal, uint32_t topK, uint32_t loopBasicIdx,
+@@ -429 +436 @@
 -                                      uint32_t validLen)
 +                                      uint32_t validLen, __ubuf__ uint32_t* mapping)
- {
-     __ubuf__ uint32_t *outputIdxBuf = (__ubuf__ uint32_t *)outputIdxLocal.GetPhyAddr();
-     __ubuf__ uint16_t *outputValueBuf = (__ubuf__ uint16_t *)outputValueLocal.GetPhyAddr();
-@@ -439,7 +446,7 @@
-     uint16_t topkLoopNum16 = (topK + repeatSize16 - 1) / repeatSize16;
-     uint16_t topkLoopNum32 = (topK + repeatSize32 - 1) / repeatSize32;
-
+@@ -442 +449 @@
 -    FindRealIndexVFImpl(outputIdxBuf, tmpIdxBuf, hisIdxBuf, topK, loopBasicIdx, topkLoopNum32);
 +    FindRealIndexVFImpl(outputIdxBuf, tmpIdxBuf, hisIdxBuf, topK, loopBasicIdx, topkLoopNum32, mapping);
- }
- } // namespace topkb16gather
- #endif

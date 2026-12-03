@@ -4,12 +4,25 @@
 
 namespace lifetchv2 {
 
+__simd_vf__ inline void ChunkMax(__ubuf__ uint16_t* data, __ubuf__ uint16_t* result, uint32_t length) {
+    using namespace AscendC::Reg;
+    auto mask = CreateMask<uint16_t, MaskPattern::ALL>();
+    RegTensor<uint16_t> maxValue, values;
+    Duplicate(maxValue, uint16_t{0}, mask);
+    for (uint32_t i = 0; i < length; i += 128) {
+        LoadAlign(values, data + i);
+        Max(maxValue, maxValue, values, mask);
+    }
+    Reduce<ReduceType::MAX>(maxValue, maxValue, mask);
+    StoreAlign<uint16_t, StoreDist::DIST_NORM>(result, maxValue, mask);
+}
+
 // Native LI's FP16-score chunk merge. The same UB is reused for all four
 // queries on the post AIV; callers consume IDs before selecting the next Q.
 class ScoreTopK {
 public:
     static constexpr uint32_t kCount = 2048;
-    static constexpr uint32_t kChunk = 32768;
+    static constexpr uint32_t kChunk = 16384;
     static constexpr uint32_t kAlignment = 256;
     static constexpr uint32_t kMaxResident = 65536;
 
@@ -66,6 +79,17 @@ public:
             if (timing) {
                 PipeBarrier<PIPE_ALL>();
                 timing[0] += GetSystemCycle() - loadBegin;
+            }
+            if (i) {
+                auto maximum = indices[kCount].ReinterpretCast<uint16_t>();
+                ChunkMax(reinterpret_cast<__ubuf__ uint16_t*>(merged[prefix].GetPhyAddr()),
+                         reinterpret_cast<__ubuf__ uint16_t*>(maximum.GetPhyAddr()), aligned);
+                PipeBarrier<PIPE_ALL>();
+                // Strict comparison retains the native selection order for ties.
+                if (maximum.GetValue(0) < topk_.Cutoff()) {
+                    topk_.KeepPrevious(i, i + 1 == chunks);
+                    continue;
+                }
             }
             topk_(merged, indices, scores, prefix + aligned, i, chunks, timing ? timing + 1 : nullptr);
         }

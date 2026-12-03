@@ -58,6 +58,13 @@ public:
         tmpIndexLocal = tmpIndexLocalTmp.template ReinterpretCast<uint16_t>();
     }
 
+    __aicore__ inline uint16_t Cutoff() { return uint16_t(nkValueLocal.GetValue(0)); }
+
+    __aicore__ inline void KeepPrevious(uint32_t loopIdx, bool last) {
+        if (last && loopIdx % 2 == 0) return;
+        AscendC::DataCopy(hisIndexLocal[(loopIdx + 1) % 2], hisIndexLocal[loopIdx % 2], qliTopKCount);
+    }
+
     __aicore__ inline void operator()(LocalTensor<uint16_t> &mrgValueLocal, LocalTensor<uint32_t> &qliIndicesOut,
                                       LocalTensor<uint16_t> &hisValueLocal, uint32_t s2SeqLen, uint32_t loopIdx,
                                       uint32_t s2LoopNum, uint64_t* timing = nullptr)

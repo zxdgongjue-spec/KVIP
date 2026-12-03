@@ -69,28 +69,33 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PrepareV2Misses(
     __ubuf__ uint32_t* ids, uint32_t valid, uint32_t length, uint32_t resident,
     __gm__ uint32_t* residentMap, __ubuf__ uint32_t* input,
     __ubuf__ uint32_t* counter) {
-    for (uint32_t pos = AscendC::Simt::GetThreadIdx(); pos < valid; pos += 512) {
-        const uint32_t token = ids[pos];
-        if (token >= length) {
-            asc_atomic_or(counter + 8, 1U);
-            continue;
-        }
-        const uint32_t slot = asc_ldcg(residentMap + token);
-        if (slot < resident) {
-            ids[pos] = slot;
-        } else {
-            input[asc_atomic_add(counter, 1U)] = token;
-            ids[pos] = token | lifetchv2::kMissTokenTag;
-        }
+    const uint32_t thread = AscendC::Simt::GetThreadIdx();
+    const uint32_t lane = thread % 32;
+    for (uint32_t base = thread - lane; base < valid; base += 512) {
+        const uint32_t pos = base + lane;
+        const bool active = pos < valid;
+        const uint32_t token = active ? ids[pos] : 0;
+        const bool validToken = active && token < length;
+        const uint32_t slot = validToken ? asc_ldcg(residentMap + token) : UINT32_MAX;
+        const uint32_t invalid = asc_ballot(active && !validToken);
+        if (lane == 0 && invalid) asc_atomic_or(counter + 8, 1U);
+        const bool miss = validToken && slot >= resident;
+        const uint32_t mask = asc_ballot(miss);
+        uint32_t start = 0;
+        if (lane == 0 && mask) start = asc_atomic_add(counter, __popc(mask));
+        start = asc_shfl(start, 0);
+        if (miss) input[start + __popc(mask & ((1U << lane) - 1))] = token;
+        if (validToken) ids[pos] = miss ? token | lifetchv2::kMissTokenTag : slot;
     }
 }
 
-// The V1 packer consumes a dense LRU prefix. Remove invalid, protected and
-// repeated slots from the V2 input, stopping at the four lists' upper bound.
+// Resolve output slots and validate the packed read addresses in one pass.
 __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
     __ubuf__ uint32_t* ids, uint32_t valid, __gm__ uint32_t* mapping,
     __ubuf__ uint32_t* packed, __ubuf__ uint32_t* packedSlots, uint32_t owned, uint32_t outputBase,
-    __gm__ uint32_t* tokens, __gm__ uint32_t* destinations) {
+    __gm__ uint32_t* tokens, __gm__ uint32_t* destinations,
+    __ubuf__ uint32_t* lo, __ubuf__ uint32_t* hi, __ubuf__ uint32_t* status,
+    uint64_t remoteBase, uint64_t maxOffset, uint32_t invalid) {
     for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < kTopK; i += 512) {
         uint32_t entry = i < valid ? ids[i] : UINT32_MAX;
         if (entry != UINT32_MAX && (entry & lifetchv2::kMissTokenTag)) {
@@ -98,6 +103,10 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
         }
         ids[i] = entry;
         if (i < owned) {
+            const uint64_t address = (uint64_t(hi[i]) << 32) | lo[i];
+            if (address < remoteBase || address - remoteBase > maxOffset) {
+                asc_atomic_or(status, invalid);
+            }
             asc_stcg(tokens + i, packed[i]);
             asc_stcg(destinations + i, packedSlots[i] - outputBase);
         }
@@ -247,14 +256,11 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             Simt::VF_CALL<PrepareV2Misses>(workers, idsUb, valid, visible, args->resident, map,
                 reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), controlUb);
             PipeBarrier<PIPE_ALL>();
-            const uint32_t misses = control.GetValue(0), classifyError = control.GetValue(8);
-            PublishPost(own, Classified, classifyError, misses);
-            WaitPost(state, Classified, kQueries, control);
-            uint32_t status = 0;
-            for (uint32_t i = 0; i < kQueries; ++i) status |= control.GetValue(i);
+            uint32_t status = control.GetValue(8);
             if (outputBase + args->resident > UINT32_MAX) status |= 1U;
+            const uint32_t misses = status ? 0 : control.GetValue(0);
             uint32_t count = 0;
-            if (!status) {
+            {
                 Duplicate(control, 0U, 16);
                 PipeBarrier<PIPE_ALL>();
                 // The V1 emitter receives inactive IDs and routes. V2 retains
@@ -275,23 +281,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     uint32_t(outputBase), routes, schedule.batch, index);
                 PipeBarrier<PIPE_ALL>();
                 count = control.GetValue(0);
-                status = control.GetValue(8);
+                status |= control.GetValue(8);
             }
-            PublishPost(own, Compacted, status, count);
-            WaitPost(state, Compacted, kQueries, control);
-            for (uint32_t i = 0; i < kQueries; ++i) status |= control.GetValue(i);
-            if (!status) {
-                Simt::VF_CALL<EmitV2Slots>(workers, idsUb, valid, pending,
-                    reinterpret_cast<__ubuf__ uint32_t*>(packed.GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ uint32_t*>(dest.GetPhyAddr()), count,
-                    uint32_t(outputBase), tokens, destinations);
-                PipeBarrier<PIPE_ALL>();
-                GlobalTensor<uint32_t> slots;
-                slots.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->outputSlots));
-                DataCopy(slots[qBase], ids, kTopK);
-                PipeBarrier<PIPE_ALL>();
-            }
-            if (timings) timings->liduDone = GetSystemCycle();
             if (!status && queue->poisoned) {
                 status = static_cast<uint32_t>(lifetchv2::LiduStatus::TransportFailure);
             }
@@ -307,16 +298,29 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                            outputEnd > entity->local_hbm_size / tokenBytes ||
                            outputEnd > UINT32_MAX / tokenBytes || entity->remote_host_ddr_size < tokenBytes) {
                     status = invalid;
-                } else {
-                    Duplicate(control[8], 0U, 8);
-                    PipeBarrier<PIPE_ALL>();
-                    Simt::VF_CALL<lifetchv2::ValidateReadSources>(Simt::Dim3{256, 1, 1},
-                        tokens, addresses, reinterpret_cast<__ubuf__ uint32_t*>(control[12].GetPhyAddr()),
-                        count, entity->remote_host_ddr_address, entity->remote_host_ddr_size - tokenBytes, invalid);
-                    PipeBarrier<PIPE_ALL>();
-                    status = control.GetValue(12);
                 }
             }
+            // PackUniqueLocal already joins mapping publication across the Q lanes.
+            // Output slots are scratch until all lanes validate and submit.
+            if (!status) {
+                Duplicate(control[8], 0U, 8);
+                PipeBarrier<PIPE_ALL>();
+                Simt::VF_CALL<EmitV2Slots>(workers, idsUb, valid, pending,
+                    reinterpret_cast<__ubuf__ uint32_t*>(packed.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint32_t*>(dest.GetPhyAddr()), count,
+                    uint32_t(outputBase), tokens, destinations,
+                    reinterpret_cast<__ubuf__ uint32_t*>(lo.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint32_t*>(hi.GetPhyAddr()), controlUb + 8,
+                    entity->remote_host_ddr_address, count ? entity->remote_host_ddr_size - tokenBytes : 0,
+                    static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress));
+                PipeBarrier<PIPE_ALL>();
+                status = control.GetValue(8);
+                GlobalTensor<uint32_t> slots;
+                slots.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->outputSlots));
+                DataCopy(slots[qBase], ids, kTopK);
+                PipeBarrier<PIPE_ALL>();
+            }
+            if (timings) timings->liduDone = GetSystemCycle();
             // Do not overwrite a victim if any of this row's queues or addresses
             // are invalid. All four lanes validate before any rings its doorbell.
             PublishPost(own, Validated, status, count);
