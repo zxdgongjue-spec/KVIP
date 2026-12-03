@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import numpy as np
@@ -145,7 +146,8 @@ def split_graph_invocations(accounting, calls, *, serial=False):
                 outside_invocations_us=event-sum(sample['us'] for sample in samples))
 
 
-def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=None, validate_each=True):
+def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=None,
+                  validate_each=True, capture_scope=None):
     """Restore outside events; preserve completed samples on numerical failures.
 
     validate must raise RuntimeError/ValueError for unsafe completion or invalid
@@ -158,6 +160,7 @@ def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=
     graph = torch.npu.NPUGraph()
     checks = CorrectnessRecorder()
     samples = []
+    resources = None
     try:
         reset()
         call()
@@ -165,8 +168,13 @@ def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=
         checks.check('eager', validate)
         reset()
         stream.synchronize()
-        with torch.npu.graph(graph, stream=capture):
-            call()
+        scope = capture_scope(capture, call) if capture_scope is not None else nullcontext()
+        with torch.npu.stream(capture), scope as resources:
+            if resources is not None:
+                # KVAF prepares its resources with a real call on this stream.
+                reset()
+            with torch.npu.graph(graph, stream=capture):
+                call()
         capture.synchronize()
         for step in range(warmup + iterations):
             reset()
@@ -187,6 +195,8 @@ def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=
                     failures=checks.failures)
     finally:
         graph.reset()
+        if resources is not None:
+            resources.close()
 
 
 def measure_ubmem_serial(torch, torch_npu, runtime, device_table, workspace, storage,

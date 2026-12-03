@@ -3,6 +3,7 @@
 """Compare graph-mode LIFetchV2 with native LI + LIDU + KVAF BatchGet."""
 
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,7 +20,9 @@ from smoke import PAGE, QUERIES, main as smoke_main  # noqa: E402
 
 def serial_benchmark(config, torch, torch_npu, runtime, view, device, payload,
                      inputs, initial_map, initial_inverse, seeded, resident):
-    from execution import NativeMtp, Registration, native_li, prepare_native_bitmap, seed_native_bitmap
+    from execution import (
+        NativeMtp, Registration, capture_native_get, native_li, prepare_native_bitmap, seed_native_bitmap,
+    )
     from kvip.cache.lru import SlotLRU
     from performance import measure_graph
 
@@ -69,7 +72,8 @@ def serial_benchmark(config, torch, torch_npu, runtime, view, device, payload,
             raise AssertionError(f"serial miss counts {counts} != unique demand {demand}")
 
     result = measure_graph(torch, call, native.reset, validate, warmup=config.warmup,
-                           iterations=config.iterations, validate_each=False)
+                           iterations=config.iterations, validate_each=False,
+                           capture_scope=partial(capture_native_get, runtime))
     if result["correctness"] != "PASS":
         raise AssertionError(f"serial correctness failed: {result['failures']}")
     return SerialResult(result["timing"], counts)
