@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build pinned KVAF, original LIDU and the complete LIFetch/Index update library."""
+"""Build pinned KVAF, native LIDU, and the LIFetch operator libraries."""
 
 import argparse
 import importlib
@@ -182,9 +182,12 @@ exec bash "$@"
         return
     from kvip.runtime.build import build_libraries, kvaf_build_paths
 
-    cann, headers = kvaf_build_paths(dependency / "build-npu")
-    print(f"BUILD universal LIFetch; logs under {ROOT / 'build/lifetch'}", flush=True)
-    paths = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, headers=headers, soc=args.soc)
+    cann, headers = kvaf_build_paths(build_dir)
+    paths = []
+    for operator in ("lifetch", "lifetchv2"):
+        print(f"BUILD {operator}; logs under {ROOT / 'build/lifetch'}", flush=True)
+        paths.extend(build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, headers=headers,
+                                     soc=args.soc, operator=operator, jobs=args.jobs))
     (ROOT / "build/dependencies.json").write_text(json.dumps(state, indent=2))
     print(f"READY: {paths}", flush=True)
     print("PASS: KVAF + LIDU + LIFetch/Index update built. Source scripts/env.sh before serving.", flush=True)

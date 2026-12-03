@@ -243,7 +243,7 @@ def run_config(path, shared_pool=None):
     config = SimpleNamespace(**json.loads(path.read_text()))
     config.kvaf_root = Path(config.kvaf_root).resolve()
     config.output = path.parent
-    use_pool = config.mode in ('bench', 'diagnose')
+    use_pool = getattr(config, 'operator', 'lifetch') == 'lifetch' and config.mode in ('bench', 'diagnose')
     if use_pool and config.input == 'synthetic' and shared_pool is None:
         pool = BenchPool(config)
         misses = config.miss_percent if isinstance(config.miss_percent, list) else [config.miss_percent]
@@ -280,8 +280,12 @@ def run_config(path, shared_pool=None):
         return failed
     operation = getattr(config, 'operation', 'pipeline')
     if operation == 'contract':
-        from correctness import check_contracts
-        checks = check_contracts(config.transport)
+        if getattr(config, 'operator', 'lifetch') == 'lifetchv2':
+            from v2_bench import v2_contract_checks
+            checks = v2_contract_checks()
+        else:
+            from correctness import check_contracts
+            checks = check_contracts(config.transport)
         code = int(any(row['correctness'] != 'PASS' for row in checks))
         atomic_json(path.parent / 'checks.json', checks)
         atomic_json(path.parent / 'worker-result.json', dict(exit_code=code))
@@ -292,6 +296,11 @@ def run_config(path, shared_pool=None):
     actual = Path(kvaf.__file__).resolve()
     if not actual.is_relative_to(expected):
         raise RuntimeError(f'Wrong KVAF module: loaded {actual}; expected {expected}')
+    if getattr(config, 'operator', 'lifetch') == 'lifetchv2':
+        from v2_bench import run_v2_bench
+        code = run_v2_bench(config, path.parent)
+        atomic_json(path.parent / 'worker-result.json', dict(exit_code=code))
+        return code
     if operation == 'real' or getattr(config, 'input', 'synthetic') == 'real':
         if operation == 'real':
             from workloads import configuration
@@ -345,7 +354,17 @@ def dispatch(config):
     run.mkdir(parents=True, exist_ok=False)
     common = {key: getattr(config, key) for key in
               ('transport', 'device', 'kvaf_root', 'kvaf_server', 'output', 'timeout_seconds')}
-    if config.mode == 'all':
+    if config.operator == 'lifetchv2' and config.mode in ('check', 'all'):
+        from v2_bench import v2_check_jobs
+        checks = configuration(['check', '--operator', 'lifetchv2']) if config.mode == 'all' else config
+        if config.mode == 'all':
+            vars(checks).update(common, post_aiv_count=config.post_aiv_count, batch_per_round=config.batch_per_round)
+        jobs = list(v2_check_jobs(checks))
+        if config.mode == 'all':
+            diagnose = configuration(['diagnose', '--operator', 'lifetchv2'])
+            vars(diagnose).update(common, post_aiv_count=config.post_aiv_count, batch_per_round=config.batch_per_round)
+            jobs.append(('bench_diagnose', diagnose))
+    elif config.mode == 'all':
         check = configuration(['check'])
         vars(check).update(common)
         diagnose = configuration(['diagnose'])
@@ -396,7 +415,7 @@ def dispatch(config):
             if job.mode == 'diagnose':
                 from diagnostics import summarize
                 diagnostic = summarize(directory, job)
-                if diagnostic['trace'] != 'COMPLETE':
+                if diagnostic['trace'] not in ('COMPLETE', 'UNAVAILABLE'):
                     rows[-1]['accepted'] = False
                     rows[-1]['trace'] = diagnostic['trace']
         except (OSError, ValueError, RuntimeError) as error:
@@ -1505,7 +1524,7 @@ class NativeMtp:
             False,
         )
 
-    def verify(self, selected):
+    def verify(self, selected, *, describe_mismatch=None):
         ids = selected.detach().cpu().reshape(self.batch, QUERIES * TOPK).long()
         # Native MTP compacts hits/misses and does not preserve query input
         # order in destinationSlots. Resolve selected tokens through its
@@ -1532,7 +1551,10 @@ class NativeMtp:
                 actual = output[row, slots]
                 expected = self.owner.session.cpu_payload[row, ids[row]]
             if not self.torch.equal(actual, expected):
-                raise ValueError(f"native_mtp_payload_mismatch:row={row}")
+                message = f"native_mtp_payload_mismatch:row={row}"
+                if describe_mismatch is not None:
+                    message += describe_mismatch(row, ids[row], slots, actual, expected)
+                raise ValueError(message)
         return counts
 
 
@@ -3583,13 +3605,12 @@ class NativeReplayState:
         self.weights = torch.empty((self.batch, 4, heads), dtype=torch.bfloat16, device=device)
         self.query_scale = torch.empty((self.batch, 4, heads), dtype=torch.float32, device=device)
         lengths = torch.full((self.batch,), self.history, dtype=torch.int32, device=device)
-        self.fixture = dict(
-            sparse_mode=g.get('sparse_mode', 3), query=self.query, key=self.keys.view(torch.float8_e4m3fn).reshape(-1, 128, 1, 128),
-            actual_query=torch.arange(1, self.batch + 1, dtype=torch.int32, device=device) * 4,
-            actual_key=lengths, li_query_lengths=torch.full((self.batch,), 4, dtype=torch.int32, device=device),
-            block_table=torch.arange(self.batch * self.history // 128, dtype=torch.int32, device=device).reshape(self.batch, -1),
-            native_inputs=dict(weights=self.weights, query_scale=self.query_scale,
-                               key_scale=self.scales.reshape(-1, 128, 1)))
+        self.fixture = native_mtp_fixture(torch, device, (
+            self.query, self.keys.view(torch.float8_e4m3fn).reshape(-1, 128, 1, 128),
+            self.weights, self.query_scale, self.scales.reshape(-1, 128, 1),
+            torch.full((self.batch,), 4, dtype=torch.int32, device=device), lengths,
+            torch.arange(self.batch * self.history // 128, dtype=torch.int32, device=device).reshape(self.batch, -1),
+        ), g.get('sparse_mode', 3))
         mapping = np.full((self.batch, self.history), -1, dtype=np.int32)
         for row in range(self.batch):
             hot = initial.captured_hot_valid[row] != 0
@@ -3917,6 +3938,33 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                 resources.close()
 
 
+def upload_kv_pages(runtime, stream, page_count, block_bytes, source_batch, *, set_pending=None):
+    for first in range(0, page_count, 128):
+        keys = list(range(first, min(first + 128, page_count)))
+        data, offsets = source_batch(keys)
+        if set_pending is not None:
+            set_pending(True)
+        runtime.batch_put(keys, data, offsets, [block_bytes] * len(keys))
+        stream.synchronize()
+        if set_pending is not None:
+            set_pending(False)
+
+
+def gather_access_table(view, page_ids, *, valid=None):
+    if valid is None:
+        valid = view.valid[page_ids].reshape(-1)
+    return SimpleNamespace(addresses=view.addresses[page_ids].reshape(-1), valid=valid)
+
+
+def native_mtp_fixture(torch, device, operands, sparse_mode):
+    query, key, weights, qscale, kscale, qlength, klength, page_table = operands
+    batch, queries = query.shape[:2]
+    return dict(sparse_mode=sparse_mode, query=query, key=key, block_table=page_table,
+                actual_key=klength, li_query_lengths=qlength,
+                actual_query=torch.arange(1, batch + 1, dtype=torch.int32, device=device) * queries,
+                native_inputs=dict(weights=weights, query_scale=qscale, key_scale=kscale))
+
+
 def run_path(config, directory, sequence, pages, *, fused, round_check=None, shared_pool=None):
     import acl
     import kvaf
@@ -3962,21 +4010,22 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
             runtime.link_to(config.kvaf_server)
             runtime.initialize((pages.page_count + 2) * slot_bytes, slot_bytes)
             # Reuse Runtime Put; bounded source buffers avoid a multi-GB staging copy.
-            for begin in range(0, pages.page_count, 128):
-                ids = list(range(begin, min(begin + 128, pages.page_count)))
-                source = torch.from_numpy(pages.page_payload(ids)).to(device)
-                pending = True
-                runtime.batch_put(ids, source, [n * block_bytes for n in range(len(ids))],
-                                  [block_bytes] * len(ids))
-                stream.synchronize()
-                pending = False
+            def source_batch(ids):
+                return torch.from_numpy(pages.page_payload(ids)).to(device), [
+                    n * block_bytes for n in range(len(ids))]
+
+            def set_pending(value):
+                nonlocal pending
+                pending = value
+
+            upload_kv_pages(runtime, stream, pages.page_count, block_bytes, source_batch,
+                            set_pending=set_pending)
             replay_stage('DDR Put completed; access table and binding')
             table = runtime.prepare_access_table(list(range(pages.page_count)))
             view = runtime.access_table_view(table, device='npu')
         indices = torch.from_numpy(pages.page_indices.reshape(-1).astype(np.int64)).to(device)
         # Native LIDU addresses logical request pages; aliases repeat addresses.
-        expanded = SimpleNamespace(addresses=view.addresses[indices].contiguous(),
-                                   valid=view.valid[indices].contiguous())
+        expanded = gather_access_table(view, indices)
         page_addresses = expanded.addresses.cpu().numpy().view(np.uint64).reshape(g['batch'], -1)
         logical_addresses = (page_addresses[:, :, None] + np.arange(128) * width).reshape(g['batch'], -1)
         if fused:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import numpy as np
@@ -145,7 +146,31 @@ def split_graph_invocations(accounting, calls, *, serial=False):
                 outside_invocations_us=event-sum(sample['us'] for sample in samples))
 
 
-def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=None, validate_each=True):
+def replay_graph_samples(torch, graph, stream, reset, steps, *, validate_step=None):
+    """Time graph replay with restoration outside the event pair."""
+    events, samples = [], []
+    for step in range(steps):
+        reset()
+        stream.synchronize()
+        start = torch.npu.Event(enable_timing=True)
+        end = torch.npu.Event(enable_timing=True)
+        start.record(stream)
+        graph.replay()
+        end.record(stream)
+        if validate_step is None:
+            events.append((start, end))
+        else:
+            end.synchronize()
+            samples.append(start.elapsed_time(end) * 1000)
+            validate_step(step)
+    if events:
+        stream.synchronize()
+        samples = [start.elapsed_time(end) * 1000 for start, end in events]
+    return samples
+
+
+def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=None,
+                  validate_each=True, capture_scope=None):
     """Restore outside events; preserve completed samples on numerical failures.
 
     validate must raise RuntimeError/ValueError for unsafe completion or invalid
@@ -157,7 +182,7 @@ def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=
     capture = torch.npu.Stream()
     graph = torch.npu.NPUGraph()
     checks = CorrectnessRecorder()
-    samples = []
+    resources = None
     try:
         reset()
         call()
@@ -165,28 +190,29 @@ def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=
         checks.check('eager', validate)
         reset()
         stream.synchronize()
-        with torch.npu.graph(graph, stream=capture):
-            call()
+        scope = capture_scope(capture, call) if capture_scope is not None else nullcontext()
+        with torch.npu.stream(capture), scope as resources:
+            if resources is not None:
+                # KVAF prepares its resources with a real call on this stream.
+                reset()
+            with torch.npu.graph(graph, stream=capture):
+                call()
         capture.synchronize()
-        for step in range(warmup + iterations):
-            reset()
-            stream.synchronize()
-            start = torch.npu.Event(enable_timing=True)
-            end = torch.npu.Event(enable_timing=True)
-            start.record(stream)
-            graph.replay()
-            end.record(stream)
-            end.synchronize()
-            if step >= warmup:
-                samples.append(start.elapsed_time(end) * 1000)
+
+        def validate_step(step):
             if validate_each or step == warmup + iterations - 1:
                 checks.check(f'replay{step}', validate)
+
+        samples = replay_graph_samples(torch, graph, stream, reset, warmup + iterations,
+                                       validate_step=validate_step)[warmup:]
         if diagnose is not None:
             diagnose(graph, reset, lambda: checks.check('diagnostic', validate))
         return dict(timing=timing_summary(samples), correctness=checks.status,
                     failures=checks.failures)
     finally:
         graph.reset()
+        if resources is not None:
+            resources.close()
 
 
 def measure_ubmem_serial(torch, torch_npu, runtime, device_table, workspace, storage,

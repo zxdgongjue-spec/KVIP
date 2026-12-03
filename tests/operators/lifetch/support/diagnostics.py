@@ -79,8 +79,75 @@ def final_transfer_scope(raw, requests, transport):
     return result
 
 
+def write_diagnostic_summary(directory, rendered, *, level=None):
+    if level is not None:
+        (directory / f'level{level}_summary.log').write_text(rendered + '\n')
+    (directory / 'diagnostic_summary.log').write_text(rendered + '\n')
+    print(rendered, flush=True)
+
+
+def summarize_v2(directory, config):
+    paths = sorted(directory.rglob('v2_timeline.json'))
+    result = dict(level=config.level, stages=list(config.stages), transport=config.transport,
+                  trace='COMPLETE' if paths else 'INCOMPLETE', captures=[], missing=[], unavailable=[])
+    lines = ['LIFetchV2 device timeline (ticks, separate instrumented invocation)']
+    if not paths:
+        result['missing'].append('V2 device timeline')
+        lines.append('No completed V2 device timeline')
+    for path in paths:
+        trace = json.loads(path.read_text())
+        case = path.parent.relative_to(directory)
+        result['captures'].append(dict(case=str(case), source=str(path), **trace))
+        lines.append(f"{case} | V2 diagnostic unique misses={sum(row['misses'] for row in trace['rows'])}")
+        report = path.parent / 'report.json'
+        if report.is_file():
+            measured = json.loads(report.read_text())
+            lines.append(f"Measured unique misses | serial={sum(measured['serial_misses'])} | "
+                         f"V2={sum(measured['v2_misses'])}")
+        lines.append('Round | Request | Service | Visible Q1/Q2/Q3/Q4 | Miss | LI span | Ready at | Start at | '
+                     'Queued behind prior WQE | Dispatch gap | TopK+write | LIDU | Validate+post | WQE at')
+        for row in trace['rows']:
+            fields = [row['round'], row['request'], row['service'], '/'.join(map(str, row['visible'])),
+                      *[row[name] for name in ('misses', 'li', 'ready_at', 'start_at', 'queue', 'dispatch',
+                                               'topk', 'lidu', 'post', 'published_at')]]
+            lines.append(' | '.join(map(str, fields)))
+        lines.append('LI rounds (start → ready): ' + ', '.join(
+            f"{row['start_at']}→{row['ready_at']}" for row in trace['rounds']))
+        lines.append(f"Last WQE at {trace['last_post']} | WQE→last CQ {trace['cq_tail']} | "
+                     f"CQ→last status {trace['commit_tail']} | Last status at {trace['last_commit']}")
+        if "first_wqe_to_last_cq" in trace:
+            lines.append(f"URMA | first WQE→last CQ {trace['first_wqe_to_last_cq']} ticks")
+        phases = ("descriptor_load_ticks", "wqe_submit_ticks")
+        if trace["rows"] and all(key in trace["rows"][0] for key in phases):
+            lines.append("Leader post phase p50/max (ticks) | " + " | ".join(
+                f"{label} {np.median(values):.0f}/{max(values)}"
+                for label, values in (
+                    (label, [row[key] for row in trace["rows"]])
+                    for label, key in zip(("descriptor load", "WQE submit"), phases))))
+        if 'topk_detail_ticks' in trace:
+            stamp = [q for row in trace['topk_detail_ticks'] for q in row]
+            lines.append('TopK separate diagnostic replay, per-Q medians (ticks): ' + ', '.join(
+                f'{name}={np.median([q[i] for q in stamp]):.0f}'
+                for i, name in enumerate(('load', 'block select', 'merge', 'write'))))
+        serial = path.parent / 'serial/graph_profile.json'
+        if serial.is_file():
+            stages = json.loads(serial.read_text())['timing']['stage_mean_us']
+            lines.append('Serial profiler (µs): ' + ', '.join(
+                f'{stage}={value:.2f}' for stage, value in stages.items()))
+        else:
+            error = path.parent / 'serial/profile_error.json'
+            note = json.loads(error.read_text())['error'] if error.is_file() else 'no serial profiler result'
+            result['unavailable'].append(f'{case}: {note}')
+            lines.append(f'Serial profiler unavailable: {note}')
+    atomic_json(directory / 'diagnostic.json', result)
+    write_diagnostic_summary(directory, '\n'.join(lines))
+    return result
+
+
 def summarize(directory, config):
     directory = Path(directory)
+    if getattr(config, 'operator', 'lifetch') == 'lifetchv2':
+        return summarize_v2(directory, config)
     paths = sorted([*directory.rglob('full_attribution.json'), *directory.rglob('attribution.json')])
     result = dict(level=config.level, stages=list(config.stages), transport=config.transport,
                   trace='COMPLETE', captures=[], missing=[], unavailable=[])
@@ -330,16 +397,9 @@ def summarize(directory, config):
             writer = csv.DictWriter(output, fieldnames=list(timeline_rows[0]))
             writer.writeheader()
             writer.writerows(timeline_rows)
-    if config.level == 1:
-        rendered = level_one_tables(result)
-        (directory / 'level1_summary.log').write_text(rendered + '\n')
-        (directory / 'diagnostic_summary.log').write_text(rendered + '\n')
-        print(rendered, flush=True)
-    elif config.level >= 2:
-        rendered = level_two_tables(result)
-        (directory / f'level{config.level}_summary.log').write_text(rendered + '\n')
-        (directory / 'diagnostic_summary.log').write_text(rendered + '\n')
-        print(rendered, flush=True)
+    if config.level >= 1:
+        render = level_one_tables if config.level == 1 else level_two_tables
+        write_diagnostic_summary(directory, render(result), level=config.level)
     else:
         print('\n'.join(lines), flush=True)
     return result
