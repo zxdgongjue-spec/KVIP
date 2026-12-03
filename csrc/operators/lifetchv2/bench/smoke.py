@@ -1,0 +1,335 @@
+"""Exercise the independent V2 score, LIDU and URMA path on an Ascend device."""
+
+import argparse
+import ctypes
+import struct
+from pathlib import Path
+from statistics import mean, median
+
+import kvaf
+import torch
+import torch_npu
+
+
+QUERIES = 4
+HEADS = 32
+DIM = 128
+TOPK = 2048
+TOKEN_BYTES = 656
+PAGE = 128
+ENTITY_BYTES = 192
+QUEUE_BYTES = 64
+
+
+def run(config):
+    torch.npu.set_device(config.device)
+    torch.manual_seed(43)
+    device = torch.device(f"npu:{config.device}")
+    stream = torch.npu.current_stream(device)
+    batch, history, size = config.batch, config.history, config.batch_per_round
+    lanes = min(batch, size)
+    resident = config.resident or history
+    pages = history // PAGE
+    block_bytes = PAGE * TOKEN_BYTES
+
+    launch = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch
+    launch.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint32] * 4
+    launch.restype = ctypes.c_int
+    copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
+    copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+                     ctypes.c_size_t, ctypes.c_int]
+    copy.restype = ctypes.c_int
+
+    get = kvaf.GetExecutionConfig("urma", "aiv", "direct")
+    put = kvaf.PutExecutionConfig("urma", "aiv")
+    binary_root = config.kvaf_root / "build-npu" / "bin"
+    runtime = kvaf.NpuRuntime(
+        batch_get_token_bytes=TOKEN_BYTES, batch_get_tokens_per_block=PAGE,
+        device_id=config.device, transport_mode="urma", default_get=get, default_put=put,
+        get_resources=[(get, kvaf.ExecutionResources(
+            cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o")))],
+        put_resources=[(put, kvaf.ExecutionResources(
+            cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_put_kernels.o")))],
+    )
+    if not callable(getattr(runtime, "get_graph_urma_resources", None)):
+        raise RuntimeError("Use the KVAF build with KVIP's URMA graph-resource binding")
+    lease = table = graph = None
+    try:
+        runtime.link_to(config.kvaf_server)
+        runtime.initialize((pages + 2) * block_bytes, block_bytes)
+        payload = torch.randint(0, 256, (history, TOKEN_BYTES), dtype=torch.uint8)
+        source = payload.to(device)
+        keys = list(range(pages))
+        for first in range(0, pages, 128):
+            chunk = keys[first:first + 128]
+            runtime.batch_put(chunk, source, [k * block_bytes for k in chunk], [block_bytes] * len(chunk))
+            stream.synchronize()
+        table = runtime.prepare_access_table(keys)
+        view = runtime.access_table_view(table, device="npu")
+        offsets = torch.arange(PAGE, dtype=torch.int64, device=device) * TOKEN_BYTES
+        addresses = (view.addresses[:pages].to(torch.int64).reshape(-1, 1) + offsets).reshape(1, history)
+        addresses = addresses.expand(batch, history).contiguous()
+        output = torch.zeros((batch * resident, TOKEN_BYTES), dtype=torch.uint8, device=device)
+        lease = runtime.begin_get_graph(get, output, 1, stream)
+        resources = runtime.get_graph_urma_resources(lease)
+        if resources["worker_count"] != lanes or resources["jettys_per_core"] != 1:
+            raise RuntimeError("V2 requires one exclusive Jetty per post AIV")
+
+        def words(values):
+            return torch.tensor(values, dtype=torch.int64, device=device)
+
+        def scratch(shape, fill=-1):
+            return torch.full(shape, fill, dtype=torch.int32, device=device)
+
+        entities = resources["device_channel_entity"]
+        queues = resources["device_queue_state"]
+        snapshot = ctypes.create_string_buffer(lanes * ENTITY_BYTES)
+        code = copy(snapshot, len(snapshot), entities, len(snapshot), 2)
+        if code:
+            raise RuntimeError(f"KVAF entity read failed ({code})")
+        jetty_fields = []
+        for lane in range(lanes):
+            entity = struct.unpack_from("<24Q", snapshot, lane * ENTITY_BYTES)
+            delta = entity[17] - entity[1] if entity[17] else 0
+            jetty_fields.extend([entities + lane * ENTITY_BYTES, queues + lane * QUEUE_BYTES, delta])
+        jettys = words(jetty_fields)
+
+        def fp8(*shape):
+            raw = torch.rand(shape).to(torch.float8_e4m3fn).view(torch.uint8)
+            return raw.to(device).view(torch.float8_e4m3fn)
+
+        query = fp8(batch, QUERIES, HEADS, DIM)
+        key = fp8(pages, PAGE, 1, DIM)
+        weights = torch.ones((batch, QUERIES, HEADS), dtype=torch.bfloat16, device=device)
+        qscale = torch.ones(weights.shape, dtype=torch.float32, device=device)
+        kscale = torch.ones((pages, PAGE, 1), dtype=torch.float32, device=device)
+        qlength = scratch((batch,), QUERIES)
+        klength = scratch((batch,), history)
+        page_table = torch.arange(pages, dtype=torch.int32, device=device).expand(batch, pages).contiguous()
+        scores = torch.empty((batch, QUERIES, history), dtype=torch.int16, device=device)
+        rounds = (batch + lanes - 1) // lanes
+        ready = words([0] * (rounds * 2 * (config.aic_count - (lanes + 1) // 2) * 16))
+        selected = scratch((batch, QUERIES, TOPK))
+        mapping = scratch((batch, history))
+        initial_lru = torch.arange(resident, dtype=torch.int32).repeat(batch, 1)
+        pending = scratch((batch, history))
+        tokens = scratch((batch, QUERIES, TOPK))
+        destinations = scratch(tokens.shape)
+        slots = scratch(selected.shape)
+        status = scratch((batch, 32))
+        misses = scratch(status.shape)
+        inverse = scratch((batch, resident))
+
+        initial_map = torch.full((batch, history), -1, dtype=torch.int32)
+        initial_inverse = torch.full((batch, resident), -1, dtype=torch.int32)
+        if config.miss_percent < 100:
+            native = torch_npu.npu_quant_lightning_indexer(
+                query=query, key=key, weights=weights,
+                query_dequant_scale=qscale, key_dequant_scale=kscale,
+                actual_seq_lengths_query=qlength, actual_seq_lengths_key=klength,
+                block_table=page_table, query_quant_mode=0, key_quant_mode=0,
+                layout_query="BSND", layout_key="PA_BSND", sparse_count=TOPK, sparse_mode=0,
+            )
+            native = native[0] if isinstance(native, (list, tuple)) else native
+            native = native.cpu().reshape(batch, QUERIES, TOPK)
+            for row in range(batch):
+                ids = native[row][native[row] >= 0].unique()
+                if ids.numel() and ids.max().item() >= history:
+                    raise RuntimeError(f"Native LI returned out-of-range IDs for row {row}")
+                count = min(resident, round(ids.numel() * (1 - config.miss_percent / 100)))
+                ids = ids[:count].long()
+                initial_map[row, ids] = torch.arange(count, dtype=torch.int32)
+                initial_inverse[row, :count] = ids.to(torch.int32)
+                # Preserve the seeded payload across replays even when a
+                # cutoff tie changes which of those tokens this call uses.
+                initial_lru[row, :count] = -1
+                output[row * resident:row * resident + count].copy_(payload[ids].to(device))
+        lru = initial_lru.to(device)
+        initial_map_device = initial_map.to(device)
+        initial_inverse_device = initial_inverse.to(device)
+
+        inputs = (query, key, weights, qscale, kscale, qlength, klength, page_table, scores, ready, selected)
+        work = (mapping, lru, pending, tokens, destinations, slots, status, misses, addresses, inverse, jettys)
+        post_trace = torch.zeros((batch, 16), dtype=torch.int64, device=device) if config.post_trace else None
+        binding = words([*(tensor.data_ptr() for tensor in inputs), 0,
+                         *(tensor.data_ptr() for tensor in work),
+                         post_trace.data_ptr() if post_trace is not None else 0,
+                         TOKEN_BYTES | (resident << 32), resident | (resident << 32)])
+
+        def submit(on_stream):
+            code = launch(on_stream.npu_stream, binding.data_ptr(), ready.data_ptr(),
+                          batch, size, history, config.aic_count)
+            if code:
+                raise RuntimeError(f"LIFetchV2 launch failed ({code})")
+
+        def reset():
+            mapping.copy_(initial_map_device)
+            inverse.copy_(initial_inverse_device)
+
+        for _ in range(config.warmup):
+            reset()
+            submit(stream)
+        stream.synchronize()
+        graph = None
+        if config.graph:
+            capture = torch.npu.Stream(device=device)
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph, stream=capture):
+                reset()
+                submit(capture)
+            capture.synchronize()
+
+        events = []
+        for _ in range(config.iterations):
+            if graph is None:
+                reset()
+            begin, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
+            begin.record(stream)
+            if graph is None:
+                submit(stream)
+            else:
+                graph.replay()
+            end.record(stream)
+            events.append((begin, end))
+        stream.synchronize()
+
+        counts = misses[:, 0].cpu().tolist()
+        states = status[:, 0].cpu().tolist()
+        if any(states):
+            raise RuntimeError(f"LIFetchV2 row status={states}, misses={counts}")
+        selected = selected.cpu()
+        slots = slots.cpu()
+        output = output.cpu().reshape(batch, resident, TOKEN_BYTES)
+        final_map = mapping.cpu()
+        final_inverse = inverse.cpu()
+        # LIv2 writes sortable unsigned keys. Compare score multisets to accept
+        # any token at a tied cutoff while rejecting duplicate or lower ranks.
+        sortable_scores = scores.cpu().to(torch.int32).bitwise_and(0xffff)
+        unique_demand = 0
+        for row in range(batch):
+            active = selected[row] >= 0
+            token = selected[row][active].long()
+            unique_demand += token.unique().numel()
+            if not torch.all((selected[row] == -1) | ((selected[row] >= 0) & (selected[row] < history))):
+                raise AssertionError(f"row {row} contains an invalid token ID")
+            for query_index, ids in enumerate(selected[row]):
+                ids = ids[ids >= 0].long()
+                expected = sortable_scores[row, query_index].topk(min(history, TOPK)).values
+                actual = sortable_scores[row, query_index][ids].sort(descending=True).values
+                if ids.unique().numel() != expected.numel() or not torch.equal(expected, actual):
+                    raise AssertionError(f"row {row}, Q{query_index + 1} did not select the top scores")
+            slot = slots[row][active].long()
+            if not torch.all(slots[row][~active] == -1):
+                raise AssertionError(f"row {row} contains a slot for a padded TopK entry")
+            if (token.numel() != QUERIES * min(history, TOPK) or not torch.all(token < history)
+                    or not torch.all((slot >= 0) & (slot < resident))
+                    or counts[row] != token[initial_map[row][token] < 0].unique().numel()
+                    or not torch.equal(output[row][slot], payload[token])
+                    or not torch.equal(final_map[row][token].long(), slot)):
+                raise AssertionError(f"row {row} failed TopK bounds, deduplication or fetched KV check")
+            unique_tokens = token.unique()
+            assigned = final_map[row][unique_tokens].long()
+            prior_slots = initial_map[row][unique_tokens]
+            hits = prior_slots >= 0
+            if assigned.unique().numel() != unique_tokens.numel() or not torch.equal(
+                    assigned[hits], prior_slots[hits].long()):
+                raise AssertionError(f"row {row} reassigned a hit or assigned one slot to multiple tokens")
+            expected_map = initial_map[row].clone()
+            expected_inverse = initial_inverse[row].clone()
+            victims = expected_inverse[assigned[~hits]]
+            expected_map[victims[victims >= 0].long()] = -1
+            expected_map[unique_tokens] = assigned.to(torch.int32)
+            expected_inverse[assigned] = unique_tokens.to(torch.int32)
+            if not torch.equal(final_map[row], expected_map) or not torch.equal(final_inverse[row], expected_inverse):
+                raise AssertionError(f"row {row} committed inconsistent token and slot maps")
+        times = [start.elapsed_time(end) * 1000 for start, end in events]
+        print(f"{'Graph' if config.graph else 'Eager'} latency mean={mean(times):.2f} us "
+              f"p50={median(times):.2f} us N={len(times)}, samples={times}")
+        if post_trace is not None:
+            names = ("topk", "lidu", "validate_and_post", "output")
+            values = post_trace.cpu().tolist()
+            ticks_per_us = config.clock_mhz
+            unit = "us" if ticks_per_us else "ticks"
+
+            def scaled(ticks):
+                return f"{ticks / ticks_per_us:.2f}" if ticks_per_us else str(ticks)
+
+            print(f"Final invocation, {unit}")
+            ready_to_post = []
+            origin = min(clocks[8] for clocks in values)
+            for row, clocks in enumerate(values):
+                ready, topk, lidu, posted, output_done, cq_done, commit, classified = clocks[:8]
+                score_begin, score_end = clocks[8:10]
+                if not 0 < score_begin <= score_end <= ready <= topk <= classified <= lidu <= posted <= output_done <= cq_done <= commit:
+                    raise AssertionError(f"row {row} has invalid score/post trace order: {clocks[:10]}")
+                if row >= lanes and values[row - lanes][4] > ready:
+                    raise AssertionError(f"row {row} started before its AIV finished the previous round")
+                if row + lanes < batch and values[row + lanes][5] != cq_done:
+                    raise AssertionError(f"row {row} does not share the terminal CQ drain of its AIV")
+                durations = [b - a for a, b in zip(clocks[:4], clocks[1:5])]
+                ready_to_post.append(posted - ready)
+                phases = " ".join(f"{name}={scaled(ticks)}" for name, ticks in zip(names, durations))
+                print(f"round={row // lanes + 1} row={row} aiv_lane={row % lanes} "
+                      f"score_begin_at={scaled(score_begin - origin)} score_end_at={scaled(score_end - origin)} "
+                      f"ready_at={scaled(ready - origin)} posted_at={scaled(posted - origin)} "
+                      f"output_at={scaled(output_done - origin)} cq_at={scaled(cq_done - origin)} "
+                      f"{phases} classify={scaled(classified - topk)} "
+                      f"pick_slots={scaled(lidu - classified)} ready_to_post={scaled(posted - ready)} "
+                      f"output_to_final_cq={scaled(cq_done - output_done)} "
+                      f"final_cq_to_commit={scaled(commit - cq_done)}")
+            worst = max(ready_to_post)
+            print(f"ready_to_post max={scaled(worst)} {unit}")
+            if config.post_limit_us is not None and worst / ticks_per_us > config.post_limit_us:
+                raise AssertionError(
+                    f"max ready_to_post {scaled(worst)} us exceeds {config.post_limit_us:.2f} us"
+                )
+        print(f"PASS BS={batch} batch_per_round={size} Jettys={lanes} misses={counts} "
+              f"unique_miss_percent={100 * sum(counts) / unique_demand:.2f}%")
+    finally:
+        stream.synchronize()
+        if graph is not None:
+            graph.reset()
+        if lease is not None:
+            runtime.end_get_graph(lease, stream, discard_result=True)
+        if table is not None:
+            runtime.release_access_table(table)
+        runtime.shutdown()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--library", type=Path, required=True)
+    parser.add_argument("--kvaf-root", type=Path, required=True)
+    parser.add_argument("--kvaf-server", required=True)
+    parser.add_argument("--device", type=int, default=4)
+    parser.add_argument("--batch", type=int, default=32)
+    parser.add_argument("--batch-per-round", type=int, default=8)
+    parser.add_argument("--aic-count", type=int, default=32)
+    parser.add_argument("--history", type=int, default=256)
+    parser.add_argument("--resident", type=int, default=0, help="Resident slot count, defaults to history")
+    parser.add_argument("--miss-percent", type=float, default=100,
+                        help="Target unique miss percentage when seeding from native LI")
+    parser.add_argument("--warmup", type=int, default=1)
+    parser.add_argument("--iterations", type=int, default=3)
+    parser.add_argument("--post-trace", action="store_true", help="Print final invocation phase timing")
+    parser.add_argument("--clock-mhz", type=float, help="Calibrated GetSystemCycle MHz for trace conversion")
+    parser.add_argument("--post-limit-us", type=float, help="Check the maximum ready-to-post time over rows")
+    parser.add_argument("--graph", action="store_true", help="Capture and replay the reset and V2 launch")
+    config = parser.parse_args()
+    if not (1 <= config.batch <= 32 and config.batch_per_round > 0
+            and (min(config.batch, config.batch_per_round) + 1) // 2 < config.aic_count <= 32
+            and PAGE <= config.history <= 524288 and config.history % PAGE == 0
+            and 1 <= (config.resident or config.history) <= min(config.history, 65536)
+            and 0 <= config.miss_percent <= 100
+            and config.warmup >= 0 and config.iterations > 0
+            and (config.clock_mhz is None or config.clock_mhz > 0)):
+        parser.error("invalid batch, device geometry, history or iteration count")
+    if config.post_limit_us is not None and (
+        config.post_limit_us <= 0 or not config.post_trace or config.clock_mhz is None
+    ):
+        parser.error("--post-limit-us requires a positive limit, --post-trace and --clock-mhz")
+    run(config)
+
+
+if __name__ == "__main__":
+    main()
