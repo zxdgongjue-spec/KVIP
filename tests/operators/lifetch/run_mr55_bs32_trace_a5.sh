@@ -54,21 +54,34 @@ printf 'AB_ROOT=%s\n' "$out"
 if [[ -z ${KVAF_SERVER:-} ]]; then
   port=$("$python" -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
   KVAF_SERVER="127.0.0.1:$port"
-  service=("$kvaf/build-cpu/runtime/kvaf_cpu_service" --listen "$KVAF_SERVER" --memory-page-mode thp)
+  service=("$kvaf/build-cpu/runtime/kvaf_cpu_service" --listen 127.0.0.1 --port "$port" --memory-page-mode thp)
   test -x "${service[0]}"
   if [[ -n ${KVIP_KVAF_UB_DEVICE:-} ]]; then service+=(--ub-device "$KVIP_KVAF_UB_DEVICE"); fi
   if [[ -n ${KVIP_KVAF_CPU_LIST:-} ]]; then service=(taskset -c "$KVIP_KVAF_CPU_LIST" "${service[@]}"); fi
-  "${service[@]}" </dev/null >"$out/kvaf_cpu.log" 2>&1 &
+  service_log="$out/kvaf_cpu.log"
+  "${service[@]}" </dev/null >"$service_log" 2>&1 &
   service_pid=$!
   trap 'kill "$service_pid" 2>/dev/null || true; wait "$service_pid" 2>/dev/null || true' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  ready="LISTEN address=127.0.0.1 port=$port"
   for ((i=0; i<20; i++)); do
-    if grep -Fq "LISTEN address=127.0.0.1 port=$port" "$out/kvaf_cpu.log"; then break; fi
-    kill -0 "$service_pid"
+    if ! kill -0 "$service_pid" 2>/dev/null; then
+      status=0
+      wait "$service_pid" || status=$?
+      printf 'KVAF service exited before readiness (exit %s): %s\n' "$status" "$service_log" >&2
+      tail -n 40 "$service_log" >&2
+      exit "$((status == 0 ? 1 : status))"
+    fi
+    if grep -Fq "$ready" "$service_log"; then break; fi
     sleep 1
   done
-  grep -Fq "LISTEN address=127.0.0.1 port=$port" "$out/kvaf_cpu.log"
+  if ! grep -Fq "$ready" "$service_log"; then
+    printf 'Timed out waiting for KVAF service %s: %s\n' "$KVAF_SERVER" "$service_log" >&2
+    tail -n 40 "$service_log" >&2
+    exit 1
+  fi
+  printf 'KVAF_READY=%s\n' "$KVAF_SERVER"
 fi
 
 capture() {
