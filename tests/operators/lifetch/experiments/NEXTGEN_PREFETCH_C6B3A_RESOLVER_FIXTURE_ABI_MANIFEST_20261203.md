@@ -177,7 +177,7 @@ For B16:
 | 2 | 32 | 16 | 48 | 5376 |
 | 4 | 32 | 32 | 64 | 7168 |
 
-All view slots must be inside the allocated array. For the zero-fetch test, all QueueState pointers used by the Resolver must refer to valid aligned memory. The primary prefetch view's CoreStatus and its odd sibling's CoreStatus must also be valid.
+All view slots must be inside the allocated array. For the zero-fetch test, all QueueState pointers used by the Resolver must refer to valid aligned memory. The primary prefetch view's CoreStatus and its odd sibling's CoreStatus must also be valid. The Service's non-empty path explicitly requires both `channel_entity` and `queue_state` pointers to be 64-byte aligned; allocate all Entity and QueueState records at 64-byte alignment even for NoWork fixtures so an unexpected nonzero Candidate cannot turn into a misalignment-only failure. CoreStatus records must be valid writable objects; 64-byte alignment is a safe fixture policy.
 
 ### 5.1 What CompletePrefetch actually touches on NoWork
 
