@@ -30,18 +30,42 @@ KVAF_INCLUDE="$(sed -n 's/^KVAF_INCLUDE:[^=]*=//p' "$CACHE" | tail -n 1)"
     echo "STOP: KVAF_DEVICE_HEADER_NOT_FOUND=$KVAF_INCLUDE/kvaf_batch_get_device.h" >&2; exit 2;
 }
 
-REPO="$(git -C "$OP_DIR" rev-parse --show-toplevel)"
-BRANCH="$(git -C "$REPO" branch --show-current)"
-COMMIT="$(git -C "$REPO" rev-parse HEAD)"
+BUILD_REPO="$(git -C "$OP_DIR" rev-parse --show-toplevel)"
+BUILD_BRANCH="$(git -C "$BUILD_REPO" branch --show-current)"
+BUILD_COMMIT="$(git -C "$BUILD_REPO" rev-parse HEAD)"
+PROBE_REPO="$(git -C "$(dirname "$(realpath "$0")")" rev-parse --show-toplevel)"
+PROBE_BRANCH="$(git -C "$PROBE_REPO" branch --show-current)"
+PROBE_COMMIT="$(git -C "$PROBE_REPO" rev-parse HEAD)"
+PROBE_OP_DIR="$PROBE_REPO/csrc/operators/lightning_indexer_with_fetch"
 PROBE="$(dirname "$(realpath "$0")")/nextgen_prefetch_resolver_abi_probe.cpp"
 [[ -f "$PROBE" ]] || { echo "STOP: PROBE_SOURCE_NOT_FOUND=$PROBE" >&2; exit 2; }
+
+# The R11 library's build tree and this audit branch may be separate worktrees.
+# Require byte-identical production ABI/Resolver sources before compiling the probe.
+for rel in \
+    include/context.h \
+    include/runtime_shape.h \
+    include/nextgen_prefetch_abi.h \
+    op_kernel/pipeline_types.h \
+    op_kernel/streaming.cpp \
+    op_kernel/staged_fetch_worker.h \
+    op_kernel/output_worker.h \
+    op_kernel/nextgen_prefetch_service.cpp \
+    op_host/nextgen_launch.cpp; do
+    cmp -s "$OP_DIR/$rel" "$PROBE_OP_DIR/$rel" || {
+        echo "STOP: BUILD_SOURCE_MISMATCH=$rel" >&2; exit 3;
+    }
+done
 
 mkdir -p "$OUT"
 exec > >(tee "$OUT/run.log") 2>&1
 
-echo "KVIP_REPO=$REPO"
-echo "KVIP_BRANCH=$BRANCH"
-echo "KVIP_COMMIT=$COMMIT"
+echo "BUILD_SOURCE_REPO=$BUILD_REPO"
+echo "BUILD_SOURCE_BRANCH=$BUILD_BRANCH"
+echo "BUILD_SOURCE_COMMIT=$BUILD_COMMIT"
+echo "PROBE_SOURCE_REPO=$PROBE_REPO"
+echo "PROBE_SOURCE_BRANCH=$PROBE_BRANCH"
+echo "PROBE_SOURCE_COMMIT=$PROBE_COMMIT"
 echo "OP_DIR=$OP_DIR"
 echo "KVAF_INCLUDE=$KVAF_INCLUDE"
 echo "KVAF_ROOT=$(git -C "$KVAF_INCLUDE" rev-parse --show-toplevel 2>/dev/null || echo NOT_A_GIT_WORKTREE)"
@@ -52,9 +76,12 @@ echo "LIB=$LIB"
 sha256sum "$LIB"
 echo
 echo "===== 2. SOURCE WORKTREE SNAPSHOT (READ ONLY) ====="
-git -C "$REPO" status --short
-git -C "$REPO" diff --check
-echo "KVIP_DIFF_CHECK_RC=$?"
+git -C "$BUILD_REPO" status --short
+git -C "$BUILD_REPO" diff --check
+echo "BUILD_SOURCE_DIFF_CHECK_RC=$?"
+git -C "$PROBE_REPO" status --short
+git -C "$PROBE_REPO" diff --check
+echo "PROBE_SOURCE_DIFF_CHECK_RC=$?"
 echo
 echo "===== 3. COMPILE HOST ABI PROBE ====="
 sha256sum "$PROBE"
@@ -72,9 +99,12 @@ grep -Fxq "ABI_HOST_PROBE_PASS (no device allocation, no kernel launch)" "$OUT/a
 echo
 echo "===== 5. EVIDENCE ====="
 {
-    echo "KVIP_REPO=$REPO"
-    echo "KVIP_BRANCH=$BRANCH"
-    echo "KVIP_COMMIT=$COMMIT"
+    echo "BUILD_SOURCE_REPO=$BUILD_REPO"
+    echo "BUILD_SOURCE_BRANCH=$BUILD_BRANCH"
+    echo "BUILD_SOURCE_COMMIT=$BUILD_COMMIT"
+    echo "PROBE_SOURCE_REPO=$PROBE_REPO"
+    echo "PROBE_SOURCE_BRANCH=$PROBE_BRANCH"
+    echo "PROBE_SOURCE_COMMIT=$PROBE_COMMIT"
     echo "KVAF_INCLUDE=$KVAF_INCLUDE"
     echo "KVAF_COMMIT=$(git -C "$KVAF_INCLUDE" rev-parse HEAD 2>/dev/null || echo UNKNOWN)"
     echo "BUILD=$BUILD"
