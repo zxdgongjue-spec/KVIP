@@ -131,7 +131,7 @@ def write_v2_core_timeline(path, detail):
                                  f'请求 #{row["request"]} · {label}'))
                 cursor = finish
     y = 54 + (core_count + group_count) * 27
-    chart.append(f'<text x="10" y="{y + 12}">CQ / 映射提交</text>')
+    chart.append(f'<text x="10" y="{y + 12}">CQ / 状态收尾</text>')
     last_post = detail["last_post"]
     last_cq = last_post + detail["cq_tail"]
     if last_post < last_cq:
@@ -139,7 +139,7 @@ def write_v2_core_timeline(path, detail):
                          "最后一条 WQE 发布到最后一个 CQ 完成"))
     if last_cq < end:
         chart.append(bar(last_cq, end, y, 14, "#505e71", "提交",
-                         "最后一个 CQ 完成到最后一次映射提交"))
+                         "最后一个 CQ 完成到最后一次状态发布"))
     chart.append("</svg>")
     path.write_text(
         '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
@@ -151,7 +151,7 @@ def write_v2_core_timeline(path, detail):
         '<p>横轴为设备 ticks，编号为请求。每个 AIC 下两条线分别使用配套 AIV '
         '的实测分片开工和分数发布时间。悬停查看精确时间。</p>'
         '<p>Post 三段依次为 TopK + 写回、LIDU、校验 + WQE。'
-        'Post 使用四个 Q 的阶段汇总。末尾单独标出 CQ 和映射提交。'
+        'Post 使用四个 Q 的阶段汇总。各核在校验通过后提交映射，末尾单独标出 CQ 和状态收尾。'
         f'中途 CQ 回收 {detail["credit"]["early_cq_reclaims"]} 次，发生在校验 + WQE 阶段。</p>'
         '<section>' + "".join(chart) + '</section></html>', encoding="utf-8")
 

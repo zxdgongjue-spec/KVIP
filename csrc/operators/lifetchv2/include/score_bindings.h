@@ -42,8 +42,8 @@ struct ScoreBindings {
     uint64_t tokenToSlot; // Resident tokens map one-to-one to slots within each row.
     uint64_t lru;
     uint64_t pendingSlots;
-    uint64_t uniqueTokens;
-    uint64_t destinations;
+    uint64_t uniqueTokens;  // Dense list per row, partitioned for mapping updates.
+    uint64_t destinations;  // Physical slots in the same row-wide order.
     uint64_t outputSlots;
     uint64_t rowStatus;
     uint64_t missCounts;

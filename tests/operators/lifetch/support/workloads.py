@@ -160,8 +160,8 @@ def configuration(argv=None):
         if not 1 <= args.batch_per_round <= 32 or not 4 <= args.post_aiv_count <= 60 or args.post_aiv_count % 4:
             parser.error('lifetchv2 requires batch-per-round in 1..32 and post-aiv-count in groups of four (4..60)')
         args.max_inflight_wqes = args.max_inflight_wqes or 0
-        if args.max_inflight_wqes and not 8 * args.post_aiv_count <= args.max_inflight_wqes <= 65536:
-            parser.error('max-inflight-wqes must be 0 or between 8 times post-aiv-count and 65536')
+        if args.max_inflight_wqes and not args.post_aiv_count // 4 <= args.max_inflight_wqes <= 65536:
+            parser.error('max-inflight-wqes must be 0 or between the number of post groups and 65536')
     elif any(value is not None for value in (args.batch_per_round, args.post_aiv_count, args.max_inflight_wqes)):
         parser.error('batch-per-round, post-aiv-count and max-inflight-wqes apply only to lifetchv2')
     if args.mode == 'check':
