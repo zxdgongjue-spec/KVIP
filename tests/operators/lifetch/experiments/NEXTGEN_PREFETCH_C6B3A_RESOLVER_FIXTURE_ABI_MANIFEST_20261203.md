@@ -209,7 +209,7 @@ Service validates:
 - Finalize bindings and `ctx->args`: 8 B;
 - `ctx->rows`, `mapping`, `locations`, `lruSlots`, `reservedHot`, `changes`, and `changeSlots`: non-null.
 
-For a non-empty Service request, it additionally requires `channel_entity` and `queue_state` pointers to be non-null and 64-byte aligned, and `output` to be non-null and 32-byte aligned. However, the `candidate_count == 0` early return occurs before these non-empty checks. The All-resolved NoWork test must not interpret a successful early return as proof that live URMA entities/queues are valid.
+For a non-empty Service request, it additionally requires `channel_entity` and `queue_state` pointers to be non-null and 64-byte aligned, and `output` to be non-null; for non-empty requests, the Entity's `local_hbm_address` must equal that output pointer and `local_hbm_size` must cover at least one token transfer. However, the `candidate_count == 0` early return occurs before these non-empty checks. The All-resolved NoWork test must not interpret a successful early return as proof that live URMA entities/queues are valid.
 
 ## 6. Other source-derived minimum allocations
 
