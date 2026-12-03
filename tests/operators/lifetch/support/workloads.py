@@ -88,8 +88,8 @@ def batch_values(value):
         batches = tuple(int(item) for item in csv_values(value))
     except ValueError as error:
         raise argparse.ArgumentTypeError('BS must be comma-separated integers') from error
-    if any(not 1 <= batch <= 16 for batch in batches):
-        raise argparse.ArgumentTypeError('LIFetch supports BS1..16')
+    if any(batch < 1 for batch in batches):
+        raise argparse.ArgumentTypeError('batch sizes must be positive')
     return batches
 
 
@@ -108,6 +108,9 @@ def configuration(argv=None):
     commands = parser.add_subparsers(dest='mode', required=True)
     for mode in ('all', 'check', 'bench', 'diagnose'):
         command = commands.add_parser(mode)
+        command.add_argument('--operator', choices=('lifetch', 'lifetchv2'), default='lifetch')
+        command.add_argument('--batch-per-round', type=int)
+        command.add_argument('--post-aiv-count', type=int)
         command.add_argument('--transport', choices=('urma', 'ubmem'), default='urma')
         command.add_argument('--device', type=int, default=0)
         command.add_argument('--kvaf-root', type=Path, default=ROOT / 'third_party/KVAF')
@@ -131,10 +134,10 @@ def configuration(argv=None):
             command.add_argument('--trace-root', type=Path)
             command.add_argument('--group', type=int)
             command.add_argument('--round-range', type=round_range)
-            command.add_argument('--prefetch-tokens', type=int, default=512)
-            command.add_argument('--prefetch-rank-start', type=int, default=1024,
+            command.add_argument('--prefetch-tokens', type=int)
+            command.add_argument('--prefetch-rank-start', type=int,
                                  help='URMA initial admission rank (1..2048); progresses to 2048 by per-Q coverage')
-            command.add_argument('--intermediate-fetches', type=int, default=8)
+            command.add_argument('--intermediate-fetches', type=int)
             command.add_argument('--warmup', type=int, default=4, help='whole-graph warmup repetitions')
             command.add_argument('--iterations', type=int, default=20, help='independent complete invocations captured in one measured graph')
         if mode == 'diagnose':
@@ -148,6 +151,15 @@ def configuration(argv=None):
         return args
     if args.device < 0 or args.timeout_seconds <= 0:
         parser.error('device must be nonnegative and timeout positive')
+    if args.operator == 'lifetchv2':
+        if args.transport != 'urma':
+            parser.error('lifetchv2 requires URMA')
+        args.batch_per_round = 8 if args.batch_per_round is None else args.batch_per_round
+        args.post_aiv_count = 8 if args.post_aiv_count is None else args.post_aiv_count
+        if not 1 <= args.batch_per_round <= 32 or not 4 <= args.post_aiv_count <= 60 or args.post_aiv_count % 4:
+            parser.error('lifetchv2 requires batch-per-round in 1..32 and post-aiv-count in groups of four (4..60)')
+    elif args.batch_per_round is not None or args.post_aiv_count is not None:
+        parser.error('batch-per-round and post-aiv-count apply only to lifetchv2')
     if args.mode == 'check':
         if 'all' in args.suite and len(args.suite) != 1:
             parser.error('suite all cannot be combined with individual suites')
@@ -177,10 +189,30 @@ def configuration(argv=None):
             misses = args.miss_percent if isinstance(args.miss_percent, tuple) else (args.miss_percent,)
             if any(not math.isfinite(miss) or not 0 <= miss <= 100 for miss in misses) or args.queries != 4:
                 parser.error('current full-chain fixture supports Q4 and miss in 0..100')
-            if (args.history % 256 or args.resident % 256 or args.resident < 2048
-                    or args.history <= args.resident + 4 or args.index_heads not in (32, 64)
-                    or args.seed < 0):
-                parser.error('invalid synthetic geometry or seed')
+            if args.operator == 'lifetchv2':
+                try:
+                    validate_v2_geometry(args.batches, args.history, args.resident, args.index_heads)
+                except ValueError as error:
+                    parser.error(str(error))
+            elif (args.history % 256 or args.resident % 256 or args.resident < 2048
+                  or args.history <= args.resident + 4 or args.index_heads not in (32, 64)):
+                parser.error('invalid lifetch synthetic geometry')
+            if args.seed < 0:
+                parser.error('seed must be nonnegative')
+        if args.operator == 'lifetchv2':
+            if any(getattr(args, name) is not None for name in
+                   ('prefetch_tokens', 'prefetch_rank_start', 'intermediate_fetches')):
+                parser.error('prefetch options apply only to lifetch')
+            if args.warmup < 0 or args.iterations <= 0:
+                parser.error('invalid timing configuration')
+            if args.mode == 'diagnose':
+                validate_diagnostic_stages(parser, args)
+            return args
+        if args.batches is not None and any(batch > 16 for batch in args.batches):
+            parser.error('lifetch supports BS1..16')
+        for name, default in (('prefetch_tokens', 512), ('prefetch_rank_start', 1024), ('intermediate_fetches', 8)):
+            if getattr(args, name) is None:
+                setattr(args, name, default)
         if not 1 <= args.prefetch_rank_start <= 2048:
             parser.error('prefetch-rank-start must be in 1..2048')
         if args.transport != 'urma' and args.prefetch_rank_start != 1024:
@@ -190,13 +222,25 @@ def configuration(argv=None):
                 or args.prefetch_tokens % args.intermediate_fetches):
             parser.error('invalid timing or prefetch configuration')
     if args.mode == 'diagnose':
-        if 'all' in args.stages and len(args.stages) != 1:
-            parser.error('stages all cannot be combined with individual stages')
-        if set(args.stages) - {*STAGES, 'all'}:
-            parser.error('unknown diagnostic stage')
-        if args.stages == ('all',):
-            args.stages = STAGES
+        validate_diagnostic_stages(parser, args)
     return args
+
+
+def validate_diagnostic_stages(parser, args):
+    if 'all' in args.stages and len(args.stages) != 1:
+        parser.error('stages all cannot be combined with individual stages')
+    if set(args.stages) - {*STAGES, 'all'}:
+        parser.error('unknown diagnostic stage')
+    if args.stages == ('all',):
+        args.stages = STAGES
+
+
+def validate_v2_geometry(batches, history, resident, heads):
+    if (any(not 1 <= batch <= 32 for batch in batches) or heads != 32
+            or not TOPK <= history <= 524288 or history % BLOCK
+            or not TOPK <= resident <= min(history, 65536) or resident % BLOCK):
+        raise ValueError('lifetchv2 comparison requires Q4, 32 heads, BS1..32, '
+                         'history 2048..524288 and resident 2048..65536 aligned to 128 tokens')
 
 
 def prepare_fixture(root, history, resident, queries, cold_scale=1.0, cold_active_tiles=None, causal=False):
@@ -558,7 +602,7 @@ class ScoreCapture:
         return keys, scales
 
 
-def load_score_capture(manifest_path, *, require_real=True):
+def load_score_capture(manifest_path, *, require_real=True, max_batch=16):
     path = Path(manifest_path).resolve()
     if path.is_dir():
         path /= 'manifest.json'
@@ -600,16 +644,16 @@ def load_score_capture(manifest_path, *, require_real=True):
         if array.dtype.hasobject or array.dtype.name != spec['dtype'] or list(array.shape) != spec['shape']:
             raise ValueError(f'Trace array differs from manifest: {name}')
     capture = ScoreCapture(path, manifest, arrays)
-    validate_inputs(capture)
+    validate_inputs(capture, max_batch=max_batch)
     return capture
 
 
-def validate_inputs(capture):
+def validate_inputs(capture, *, max_batch=16):
     """Validate executable shapes, logical identities and captured TopK evidence."""
     a, g = capture.arrays, capture.manifest['geometry']
     b, h, r, heads = (g[name] for name in ('batch', 'history', 'resident', 'heads'))
     if (not all(type(n) is int for n in (b, h, r, heads))
-            or not 1 <= b <= 16 or not TOPK <= r <= h
+            or not 1 <= b <= max_batch or not TOPK <= r <= h
             or h % BLOCK or r % BLOCK or heads <= 0):
         raise ValueError('Unsupported capture geometry')
     specs = {
@@ -802,7 +846,7 @@ class ReplayRound:
                 self.logical_address_valid[rows, layout])
 
 
-def assemble_round(references):
+def assemble_round(references, max_batch=16):
     """Merge selected DPs; retain page aliasing within DP, separate DP arenas."""
     if not references:
         raise ValueError('Cannot assemble an empty replay round')
@@ -819,7 +863,7 @@ def assemble_round(references):
         if ref.dp_rank in seen_ranks:
             raise ValueError('Duplicate DP in a replay round')
         seen_ranks.add(ref.dp_rank)
-        capture = load_score_capture(ref.manifest_path)
+        capture = load_score_capture(ref.manifest_path, max_batch=max_batch)
         arrays, source_geometry = capture.arrays, capture.manifest['geometry']
         current = {name: source_geometry[name] for name in
                    ('history', 'resident', 'heads', 'token_bytes', 'output_stride')}
@@ -865,8 +909,8 @@ def assemble_round(references):
         hot.append(arrays['pre.hot_valid'])
         lru.append(arrays['pre.lru_slots'])
         sources.append(str(ref.manifest_path))
-    if len(identities) > 16 or len(set(identities)) != len(identities):
-        raise ValueError('Replay requires distinct requests and batch <= 16')
+    if len(identities) > max_batch or len(set(identities)) != len(identities):
+        raise ValueError(f'Replay requires distinct requests and batch <= {max_batch}')
     return ReplayRound(
         source_round, scheduler_round, tuple(identities), dict(geometry, batch=len(identities)),
         np.stack(keys), np.stack(scales), np.concatenate(queries), np.concatenate(weights),
@@ -878,35 +922,37 @@ def assemble_round(references):
 
 class ReplaySequence:
     """Lazy complete-sequence loader, repeatable without retaining every Q/Index."""
-    def __init__(self, root, group, round_range):
+    def __init__(self, root, group, round_range, *, max_batch=16):
+        self.max_batch = max_batch
         snapshot = Path(root) / 'manifest.json'
         if snapshot.is_file() and json.loads(snapshot.read_text()).get('kind') == 'lifetch_legacy_replay_snapshot':
             if tuple(round_range) != (1, 1):
                 raise ValueError('Legacy snapshots are independent: use --round-range 1:1')
-            capture = load_score_capture(snapshot)
+            capture = load_score_capture(snapshot, max_batch=max_batch)
             if capture.manifest['metadata']['group'] != group:
                 raise ValueError('Requested group differs from legacy snapshot')
-            self.rounds = self.from_snapshot(snapshot).rounds
+            self.rounds = self.from_snapshot(snapshot, max_batch=max_batch).rounds
             return
         references = select_series(root, group, round_range)
         self.rounds = tuple(tuple(ref for ref in references if ref.source_round == number)
                             for number in range(round_range[0], round_range[1] + 1))
 
     @classmethod
-    def from_snapshot(cls, path):
-        capture = load_score_capture(path)
+    def from_snapshot(cls, path, *, max_batch=16):
+        capture = load_score_capture(path, max_batch=max_batch)
         metadata = capture.manifest['metadata']
         signature = tuple((item['request_id'], item['owner']) for item in metadata['requests'])
         reference = CaptureReference(metadata['dp_rank'], 1, metadata['context']['round'],
                                      metadata['group'], capture.path, signature)
         result = cls.__new__(cls)
         result.rounds = ((reference,),)
+        result.max_batch = max_batch
         return result
 
     def __iter__(self):
         previous = None
         for references in self.rounds:
-            current = assemble_round(references)
+            current = assemble_round(references, self.max_batch)
             if previous is not None:
                 if current.identities != previous.identities or current.geometry != previous.geometry:
                     raise ValueError('Request identity/geometry changed within replay sequence')
