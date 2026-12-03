@@ -18,6 +18,7 @@ HEADS = 32
 DIM = 128
 ENTITY_BYTES = 192
 QUEUE_BYTES = 64
+POST_TRACE_WORD = 23
 
 
 class ReplayPayload:
@@ -32,6 +33,43 @@ class ReplayPayload:
         return self.torch.from_numpy(self.pages.token_payload(row, ids.numpy()))
 
 
+def v2_timeline(trace, visible, counts, batch_per_round, groups):
+    """Summarize a single instrumented launch on the device counter timeline."""
+    origin = min(q[7] for row in trace for q in row)
+    previous_post = [origin] * groups
+    rows = []
+    for index, queries in enumerate(trace):
+        round_index, local = divmod(index, batch_per_round)
+        group = local % groups
+        for phase in queries:
+            ready, start, topk, lidu, post, cq, commit, score_start, score_end = phase[:9]
+            if not 0 < score_start <= score_end == ready <= start <= topk <= lidu <= post <= cq <= commit:
+                raise ValueError(f"V2 request {index + 1} invalid diagnostic timestamps: {phase[:9]}")
+        start = min(q[1] for q in queries)
+        ready, topk, lidu, post = (max(q[i] for q in queries) for i in (0, 2, 3, 4))
+        available = max(ready, previous_post[group])
+        if available > start:
+            raise ValueError(f"V2 request {index + 1} started before its score or service was ready")
+        rows.append(dict(request=index + 1, round=round_index + 1, service=group + 1,
+                         visible=visible[index], misses=counts[index],
+                         li=ready - min(q[7] for q in queries), ready_at=ready - origin,
+                         start_at=start - origin, queue=max(0, previous_post[group] - ready),
+                         dispatch=start - available, topk=topk - start, lidu=lidu - topk,
+                         post=post - lidu, published_at=post - origin))
+        previous_post[group] = post
+    rounds = []
+    for offset in range(0, len(trace), batch_per_round):
+        queries = [q for row in trace[offset:offset + batch_per_round] for q in row]
+        rounds.append(dict(start_at=min(q[7] for q in queries) - origin,
+                           ready_at=max(q[8] for q in queries) - origin))
+    last_post = max(q[4] for row in trace for q in row)
+    last_cq = max(q[5] for row in trace for q in row)
+    last_commit = max(q[6] for row in trace for q in row)
+    return dict(unit="ticks", rows=rows, rounds=rounds, last_post=last_post - origin,
+                cq_tail=last_cq - last_post, commit_tail=last_commit - last_cq,
+                last_commit=last_commit - origin, raw=trace)
+
+
 def captured_residency(inputs):
     g = inputs.geometry
     rows = []
@@ -42,7 +80,8 @@ def captured_residency(inputs):
     return rows
 
 
-def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, stateful=False):
+def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, stateful=False,
+                    diagnostic_folder=None):
     import kvaf
     import torch
     import torch_npu  # noqa: F401
@@ -385,6 +424,25 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         publish_v2(fused, counts)
         graph.reset()
         graph = None
+        if diagnostic_folder is not None:
+            trace = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device)
+            # The measured graph has been destroyed. Enable trace only for this extra replay.
+            binding[POST_TRACE_WORD] = trace.data_ptr()
+            reset()
+            submit(stream)
+            stream.synchronize()
+            trace_counts = check_status("diagnostic replay")
+            detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups)
+            if config.level == 3:
+                trace[:, :, 15].fill_(1)
+                reset()
+                submit(stream)
+                stream.synchronize()
+                check_status("TopK diagnostic replay")
+                detail["topk_detail_ticks"] = [
+                    [q[9:13] for q in row] for row in trace.cpu().tolist()
+                ]
+            atomic_json(diagnostic_folder / "v2_timeline.json", detail)
         runtime.end_get_graph(lease, stream, discard_result=True)
         lease = None
         runtime.release_access_table(table)
@@ -398,6 +456,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             config, torch, torch_npu, runtime, expanded, device, payload,
             (query, key, weights, qscale, kscale, qlength, klength, page_table),
             initial_map_device, initial_inverse_device, max_seeded_slots, resident, sparse_mode,
+            diagnostic_folder=diagnostic_folder,
         )
         return serial["timing"], serial["counts"]
     except BaseException:
@@ -423,12 +482,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
 
 def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payload,
-                     inputs, initial_map, initial_inverse, seeded, resident, sparse_mode):
+                     inputs, initial_map, initial_inverse, seeded, resident, sparse_mode, *, diagnostic_folder=None):
     from execution import (
         NativeMtp, Registration, capture_native_get, native_li, prepare_native_bitmap, seed_native_bitmap,
     )
     from kvip.cache.lru import SlotLRU
-    from performance import measure_graph
+    from performance import measure_graph, profile_graph_batch
 
     Registration.require_a5_dsa_registration(("lidu_fused_batch_get_prepare_mtp_out",))
     query, key, weights, qscale, kscale, qlength, klength, page_table = inputs
@@ -496,9 +555,20 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
         if counts != demand:
             raise AssertionError(f"serial miss counts {counts} != unique demand {demand}")
 
+    def diagnose(graph, reset, verify):
+        reset()
+        torch.npu.current_stream().synchronize()
+        folder = diagnostic_folder / "serial"
+        try:
+            profile_graph_batch(torch, graph, calls=1, folder=folder, serial=True)
+        except ValueError as error:
+            atomic_json(folder / "profile_error.json", dict(error=str(error)))
+        verify()
+
     result = measure_graph(torch, call, native.reset, validate, warmup=config.warmup,
                            iterations=config.iterations, validate_each=False,
-                           capture_scope=partial(capture_native_get, runtime))
+                           capture_scope=partial(capture_native_get, runtime),
+                           diagnose=diagnose if diagnostic_folder is not None else None)
     if result["correctness"] != "PASS":
         raise AssertionError(f"serial correctness failed: {result['failures']}")
     return dict(timing=result["timing"], counts=counts)
@@ -572,7 +642,8 @@ def run_v2_bench(config, directory):
 
         try:
             serial, counts = measure_v2_case(case, publish_v2, replay=replay, replay_pages=pages,
-                                            stateful=getattr(config, "check_suite", None) == "stateful")
+                                            stateful=getattr(config, "check_suite", None) == "stateful",
+                                            diagnostic_folder=folder if config.mode == "diagnose" else None)
         except Exception as error:
             record_case_failure(folder, error)
             raise

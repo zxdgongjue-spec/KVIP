@@ -165,5 +165,9 @@ python tests/operators/lifetch/test_lifetch.py diagnose --operator lifetchv2   -
 ```
 
 `check --suite real --snapshot PATH` runs the same captured-input check.
-V2 diagnose runs the paired graph benchmark and records stage attribution
-as unavailable until V2 device counters are wired into the diagnostic reports.
+V2 diagnose keeps the paired graph benchmark uninstrumented. An extra V2
+invocation records per-request LI, queueing, TopK, LIDU, WQE publication,
+and CQ/commit tail in device ticks. Level 3 also splits TopK using a separate
+invocation. A warmed serial profiling replay reports LI, LIDU and Fetch in
+microseconds when available. See `diagnostic_summary.log` and the raw
+`v2_timeline.json` in each case.
