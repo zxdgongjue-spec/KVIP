@@ -73,6 +73,26 @@ checks = {
     "CMake compiles the independent Service kernel":
         "op_kernel/nextgen_prefetch_service.cpp" in service_target
         and "ascendc_compile_options(nextgen_prefetch_service_kernel PRIVATE" in service_target,
+    "Service device-only headers are excluded from Host Bisheng compilation":
+        service.index('#include "kernel_operator.h"') <
+            service.index("#if defined(__CCE_AICORE__)")
+        and all(
+            service.index(f'#include "{header}"') >
+                service.index("#if defined(__CCE_AICORE__)")
+            for header in (
+                "context.h",
+                "pipeline_types.h",
+                "nextgen_prefetch_abi.h",
+                "kvaf_batch_get_device.h",
+                "simt_api/asc_simt.h",
+                "simt_api/device_atomic_functions.h",
+                "simt_api/device_sync_functions.h",
+                "simt_api/device_functions.h",
+                "prefetch.h",
+            )
+        )
+        and service.rfind("#endif  // defined(__CCE_AICORE__)") <
+            service.index('extern "C" __global__ __aicore__ void v9_nextgen_prefetch_service_kernel'),
     "AscendC CMake root is configurable for isolated CANN overlay builds":
         'KVIP_ASCENDC_CMAKE_ROOT' in cmake
         and 'CACHE PATH "AscendC CMake module root"' in cmake
