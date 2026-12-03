@@ -31,6 +31,10 @@ current device code reports a capacity error if the lane would exhaust its SQ
 or CQ. The smoke test stays below that limit. This command has been syntax
 checked and the bridge built in Docker. Hardware execution is pending.
 
+By default the console prints latency, the per-round table when traced, and
+the correctness result. KVAF and CANN messages and per-row traces go to
+`lifetchv2-{eager,graph}-PID.log`. Set `--native-log PATH` to choose the file.
+
 For longer histories, append the following options to the smoke command to
 seed resident hits from native LI and replay one graph.
 

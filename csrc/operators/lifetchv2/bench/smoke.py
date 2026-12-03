@@ -2,13 +2,13 @@
 
 import argparse
 import ctypes
+import os
 import struct
+import sys
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from statistics import mean, median
-
-import kvaf
-import torch
-import torch_npu
 
 
 QUERIES = 4
@@ -21,7 +21,33 @@ ENTITY_BYTES = 192
 QUEUE_BYTES = 64
 
 
-def run(config):
+@contextmanager
+def native_log(path):
+    """Save Python and native runtime output while keeping a console stream."""
+    libc = ctypes.CDLL(None)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    libc.fflush(None)
+    with path.open("w", buffering=1) as log, os.fdopen(os.dup(1), "w", buffering=1) as console:
+        stderr = os.dup(2)
+        try:
+            os.dup2(log.fileno(), 1)
+            os.dup2(log.fileno(), 2)
+            yield partial(print, file=console)
+        finally:
+            libc.fflush(None)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.dup2(console.fileno(), 1)
+            os.dup2(stderr, 2)
+            os.close(stderr)
+
+
+def run(config, report):
+    import kvaf
+    import torch
+    import torch_npu  # noqa: F401
+
     torch.npu.set_device(config.device)
     torch.manual_seed(43)
     device = torch.device(f"npu:{config.device}")
@@ -245,6 +271,10 @@ def run(config):
         times = [start.elapsed_time(end) * 1000 for start, end in events]
         print(f"{'Graph' if config.graph else 'Eager'} latency mean={mean(times):.2f} us "
               f"p50={median(times):.2f} us N={len(times)}, samples={times}")
+        report(f"{'Graph' if config.graph else 'Eager'} latency mean={mean(times):.2f} us "
+               f"p50={median(times):.2f} us N={len(times)} first={times[0]:.2f} us")
+        if len(times) > 1:
+            report(f"After first sample: mean={mean(times[1:]):.2f} us N={len(times) - 1}")
         if post_trace is not None:
             names = ("topk", "lidu", "validate_and_post", "output")
             values = post_trace.cpu().tolist()
@@ -252,7 +282,7 @@ def run(config):
             unit = "us" if ticks_per_us else "ticks"
 
             def scaled(ticks):
-                return f"{ticks / ticks_per_us:.2f}" if ticks_per_us else str(ticks)
+                return f"{ticks / ticks_per_us:.2f}" if ticks_per_us else f"{ticks:.0f}"
 
             print(f"Final invocation, {unit}")
             ready_to_post = []
@@ -278,12 +308,26 @@ def run(config):
                       f"output_to_final_cq={scaled(cq_done - output_done)} "
                       f"final_cq_to_commit={scaled(commit - cq_done)}")
             worst = max(ready_to_post)
-            print(f"ready_to_post max={scaled(worst)} {unit}")
+            report(f"Final invocation ({unit}); TopK, LIDU and Fetch columns are means across AIVs")
+            report("Round | Score span | TopK + writeback | LIDU | Fetch validate + submit | Ready to submit")
+            for first in range(0, batch, lanes):
+                rows = values[first:first + lanes]
+                fields = [
+                    max(row[9] for row in rows) - min(row[8] for row in rows),
+                    *(mean(row[end] - row[start] for row in rows)
+                      for start, end in ((0, 1), (1, 2), (2, 3), (0, 3))),
+                ]
+                report(f"{first // lanes + 1} | " + " | ".join(scaled(value) for value in fields))
+            last_rows = values[max(0, batch - lanes):]
+            cq = [row[5] - row[4] for row in last_rows]
+            report(f"Terminal CQ (last output to CQ done): min={scaled(min(cq))} "
+                   f"max={scaled(max(cq))} {unit}")
+            report(f"ready_to_post max={scaled(worst)} {unit}")
             if config.post_limit_us is not None and worst / ticks_per_us > config.post_limit_us:
                 raise AssertionError(
                     f"max ready_to_post {scaled(worst)} us exceeds {config.post_limit_us:.2f} us"
                 )
-        print(f"PASS BS={batch} batch_per_round={size} Jettys={lanes} misses={counts} "
+        report(f"PASS BS={batch} batch_per_round={size} Jettys={lanes} misses={counts} "
               f"unique_miss_percent={100 * sum(counts) / unique_demand:.2f}%")
     finally:
         stream.synchronize()
@@ -315,6 +359,7 @@ def main():
     parser.add_argument("--clock-mhz", type=float, help="Calibrated GetSystemCycle MHz for trace conversion")
     parser.add_argument("--post-limit-us", type=float, help="Check the maximum ready-to-post time over rows")
     parser.add_argument("--graph", action="store_true", help="Capture and replay the reset and V2 launch")
+    parser.add_argument("--native-log", type=Path, help="File for KVAF, CANN and detailed trace output")
     config = parser.parse_args()
     if not (1 <= config.batch <= 32 and config.batch_per_round > 0
             and (min(config.batch, config.batch_per_round) + 1) // 2 < config.aic_count <= 32
@@ -328,7 +373,11 @@ def main():
         config.post_limit_us <= 0 or not config.post_trace or config.clock_mhz is None
     ):
         parser.error("--post-limit-us requires a positive limit, --post-trace and --clock-mhz")
-    run(config)
+    mode = "graph" if config.graph else "eager"
+    log = config.native_log or Path(f"lifetchv2-{mode}-{os.getpid()}.log")
+    print(f"Detailed log: {log.resolve()}", flush=True)
+    with native_log(log) as report:
+        run(config, report)
 
 
 if __name__ == "__main__":
