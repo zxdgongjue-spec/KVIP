@@ -39,6 +39,11 @@ public:
     __aicore__ inline void InitParams(const ConstInfo &constInfo);
     __aicore__ inline void AllocEventID();
     __aicore__ inline void FreeEventID();
+#if KVIP_WIDE_ASYNC_K2 && KVIP_LARGE_BATCH_LI && !V9_UBMEM
+    __aicore__ inline void PrefillNextKey(uint32_t row, uint64_t start, uint64_t end);
+    __aicore__ inline void IssueSecondKey(const QLICommon::RunInfo& runInfo, uint64_t start);
+    __aicore__ inline void DrainSecondKey();
+#endif
     __aicore__ inline void ComputeMm1(const QLICommon::RunInfo &runInfo KVIP_PIPE_PARAM_DEFAULT);
 
     static constexpr uint64_t KEY_BUF_NUM = 3;
@@ -50,6 +55,9 @@ public:
     static constexpr uint32_t M_MTE1_EVENT = EVENT_ID3;
 
     static constexpr uint32_t MTE2_MTE1_EVENT = EVENT_ID2;
+#if KVIP_WIDE_ASYNC_K2 && KVIP_LARGE_BATCH_LI && !V9_UBMEM
+    static constexpr uint32_t K2_MTE2_MTE1_EVENT = EVENT_ID3;
+#endif
     static constexpr uint32_t MTE1_M_EVENT = EVENT_ID2;
     static constexpr uint32_t FIX_M_EVENT = EVENT_ID2;
     static constexpr uint32_t M_FIX_EVENT = EVENT_ID3;
@@ -105,6 +113,15 @@ protected:
     uint64_t l0BufIdx_ = 0;
 
     bool isKeyCacheValid_ = false; // L1中是否有可复用的数据
+#if KVIP_WIDE_ASYNC_K2 && KVIP_LARGE_BATCH_LI && !V9_UBMEM
+    bool secondKeyPending_ = false;
+    uint64_t secondKeyIndex_ = 0;
+    uint64_t secondKeyStart_ = 0;
+    uint32_t secondKeyRow_ = 0;
+    bool nextKeyPrefilled_ = false;
+    uint32_t nextKeyRow_ = 0;
+    uint64_t nextKeyStart_ = 0;
+#endif
     uint64_t keyGmStart_ = 0; // L1数据对应的GM S2偏移
     uint64_t keyLoadedSize_ = 0; // L1中实际加载的S2元素数量
     uint64_t s2BasicBlock_ = 128;
@@ -154,6 +171,56 @@ QLIMatmul<QLIT>::InitMm1GlobalTensor(const GlobalTensor<int32_t> &blkTableGm, co
     queryGm_ = queryGm;
 }
 
+#if KVIP_WIDE_ASYNC_K2 && KVIP_LARGE_BATCH_LI && !V9_UBMEM
+template <typename QLIT>
+__aicore__ inline void QLIMatmul<QLIT>::PrefillNextKey(uint32_t row, uint64_t start, uint64_t end)
+{
+    // Normally K2 was consumed at tile 3. Clear any unused lookahead
+    // before reserving a slot for the next window.
+    DrainSecondKey();
+    if (!PAGE_ATTENTION || s2BasicBlock_ != 256 || start >= end || end - start < 256) return;
+    const auto slot = KEY_MTE1_MTE2_EVENT + keyL1BufIdx_ % KEY_BUF_NUM;
+    QLICommon::RunInfo next;
+    next.bIdx = row;
+    WaitFlag<HardEvent::MTE1_MTE2>(slot);
+    KeyNd2NzForPA(256, start, next);
+    SetFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
+    WaitFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
+    // The original window drain still consumes every slot token. The next
+    // window claims it again before reading the prefetched L1 bytes.
+    SetFlag<HardEvent::MTE1_MTE2>(slot);
+    nextKeyPrefilled_ = true;
+    nextKeyRow_ = row;
+    nextKeyStart_ = start;
+}
+
+template <typename QLIT>
+__aicore__ inline void QLIMatmul<QLIT>::IssueSecondKey(const QLICommon::RunInfo& runInfo, uint64_t start)
+{
+    // K1 is still live in the current ring slot. Reserve the next slot
+    // independently, and restore the ring cursor before feeding the Cube.
+    const uint64_t first = keyL1BufIdx_;
+    secondKeyIndex_ = first + 1;
+    keyL1BufIdx_ = secondKeyIndex_;
+    WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + keyL1BufIdx_ % KEY_BUF_NUM);
+    KeyNd2NzForPA(s2BasicBlock_, start, runInfo);
+    SetFlag<HardEvent::MTE2_MTE1>(K2_MTE2_MTE1_EVENT);
+    keyL1BufIdx_ = first;
+    secondKeyStart_ = start;
+    secondKeyRow_ = runInfo.bIdx;
+    secondKeyPending_ = true;
+}
+
+template <typename QLIT>
+__aicore__ inline void QLIMatmul<QLIT>::DrainSecondKey()
+{
+    if (!secondKeyPending_) return;
+    WaitFlag<HardEvent::MTE2_MTE1>(K2_MTE2_MTE1_EVENT);
+    SetFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + secondKeyIndex_ % KEY_BUF_NUM);
+    secondKeyPending_ = false;
+}
+
+#endif
 template <typename QLIT>
 __aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &runInfo KVIP_PIPE_PARAM)
 {
@@ -248,16 +315,56 @@ __aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &run
             keyL1BufIdx_++;
         }
     } else if (s2BasicBlock_ == 256) {
+#if KVIP_WIDE_ASYNC_K2 && KVIP_LARGE_BATCH_LI && !V9_UBMEM
+        bool issueSecond = false;
+        if (runInfo.isFirstS2InnerLoop) {
+            isKeyCacheValid_ = nextKeyPrefilled_ && nextKeyRow_ == runInfo.bIdx &&
+                               nextKeyStart_ == s2GmBaseOffset;
+            nextKeyPrefilled_ = false;
+            if (isKeyCacheValid_) {
+                WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + keyL1BufIdx_ % KEY_BUF_NUM);
+                keyGmStart_ = s2GmBaseOffset;
+                keyLoadedSize_ = 256;
+                const uint64_t usableEnd = runInfo.validS2Len < runInfo.actS2Size
+                    ? runInfo.validS2Len : runInfo.actS2Size;
+                issueSecond = runInfo.reuseQuery && s1gProcessSize == constInfo_.mBaseSize &&
+                              s2ProcessSize == constInfo_.s2BaseSize && usableEnd >= s2GmBaseOffset + 512;
+            }
+        }
+#else
         // 第一个s2循环 keycache置为false
         if (runInfo.isFirstS2InnerLoop) {
             isKeyCacheValid_ = false;
         }
+#endif
         for (uint64_t s2GmOffset = 0; s2GmOffset < s2ProcessSize; s2GmOffset += s2BasicBlock_) {
             // 缓存命中不需要进行key的搬运
             bool keyCacheHit = isKeyCacheValid_ && (s2GmBaseOffset >= keyGmStart_) &&
                                  (s2GmBaseOffset + s2ProcessSize <= keyGmStart_ + keyLoadedSize_);
             if (!keyCacheHit) {
                 KVIP_PIPE_SAMPLE(keyScope, pipeSample, AicKeyMte2);
+#if KVIP_WIDE_ASYNC_K2 && KVIP_LARGE_BATCH_LI && !V9_UBMEM
+                uint64_t s2TotalRemainNum = runInfo.actS2Size - s2GmBaseOffset;
+                uint64_t s2L1LoadSize = (s2TotalRemainNum < s2BasicBlock_) ? s2TotalRemainNum : s2BasicBlock_;
+                const bool reserved = secondKeyPending_ && secondKeyIndex_ == keyL1BufIdx_;
+                const bool consumeSecond = reserved && secondKeyRow_ == runInfo.bIdx &&
+                                           secondKeyStart_ == s2GmBaseOffset && s2L1LoadSize == s2BasicBlock_;
+                if (consumeSecond) {
+                    // This is the first read from K2, normally tile 3.
+                    WaitFlag<HardEvent::MTE2_MTE1>(K2_MTE2_MTE1_EVENT);
+                    secondKeyPending_ = false;
+                } else {
+                    if (reserved) DrainSecondKey();
+                    WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + keyL1BufIdx_ % KEY_BUF_NUM);
+                    if (PAGE_ATTENTION) {
+                        KeyNd2NzForPA(s2L1LoadSize, s2GmBaseOffset + s2GmOffset, runInfo);
+                    } else {
+                        KeyNd2Nz(s2L1LoadSize, s2GmOffset, runInfo);
+                    }
+                    SetFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
+                    WaitFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
+                }
+#else
                 WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + keyL1BufIdx_ % KEY_BUF_NUM);
                 // 缓存未命中，需要从GM搬到L1 min（256, 剩余s2）
                 uint64_t s2TotalRemainNum = runInfo.actS2Size - s2GmBaseOffset;
@@ -270,6 +377,7 @@ __aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &run
 
                 SetFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
                 WaitFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
+#endif
                 KVIP_TRACE_END(keyScope);
 
                 isKeyCacheValid_ = true;
@@ -347,6 +455,10 @@ __aicore__ inline void QLIMatmul<QLIT>::ComputeMm1(const QLICommon::RunInfo &run
                     SetFlag<HardEvent::MTE1_MTE2>(QUERY_MTE1_MTE2_EVENT + queryL1Mte1BufIdx_ % QUERY_BUF_NUM);
                 }
             }
+#if KVIP_WIDE_ASYNC_K2 && KVIP_LARGE_BATCH_LI && !V9_UBMEM
+            // Queue K2 once tile 1's Cube and FIXP commands have been submitted.
+            if (issueSecond) IssueSecondKey(runInfo, s2GmBaseOffset + s2BasicBlock_);
+#endif
             bool l1FullyUsed = (s2GmBaseOffset + s2ProcessSize >= keyGmStart_ + keyLoadedSize_);
             if (l1FullyUsed || runInfo.isLastS2InnerLoop) {
                 SetFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + keyL1BufIdx_ % KEY_BUF_NUM);
@@ -537,6 +649,9 @@ __aicore__ inline void QLIMatmul<QLIT>::AllocEventID()
 template <typename QLIT>
 __aicore__ inline void QLIMatmul<QLIT>::FreeEventID()
 {
+#if KVIP_WIDE_ASYNC_K2 && KVIP_LARGE_BATCH_LI && !V9_UBMEM
+    DrainSecondKey();
+#endif
     SetMMLayoutTransform(false);
     WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + 0);
     WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + 1);

@@ -58,6 +58,8 @@ def test_workspace_spec_matches_all_reserved_buffers():
 def test_build_cache_reuses_and_rebuilds_current_sources(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from kvip.runtime import build
+    monkeypatch.delenv("KVIP_WIDE_Q_RESIDENT", raising=False)
+    monkeypatch.delenv("KVIP_WIDE_ASYNC_K2", raising=False)
 
     source = tmp_path / "csrc/operators/lightning_indexer_with_fetch"
     source.mkdir(parents=True)
@@ -99,8 +101,21 @@ def test_build_cache_reuses_and_rebuilds_current_sources(tmp_path, monkeypatch):
     assert len(commands) == 6
 
     selector.write_text("// updated shared LIDU selector\n")
-    assert build.build_libraries(**options) != updated
+    final = build.build_libraries(**options)
+    assert final != updated
     assert len(commands) == 8
+
+    monkeypatch.setenv("KVIP_WIDE_Q_RESIDENT", "1")
+    resident = build.build_libraries(**options)
+    monkeypatch.setenv("KVIP_WIDE_ASYNC_K2", "1")
+    async_k2 = build.build_libraries(**options)
+    assert len({final, resident, async_k2}) == 3
+    assert "-DKVIP_WIDE_Q_RESIDENT=ON" in commands[-2]
+    assert "-DKVIP_WIDE_ASYNC_K2=ON" in commands[-2]
+    monkeypatch.delenv("KVIP_WIDE_Q_RESIDENT")
+    monkeypatch.delenv("KVIP_WIDE_ASYNC_K2")
+    assert build.build_libraries(**options) == final
+    assert len(commands) == 12
 
 
 def test_actual_operator_cmake_resolves_relocated_sources(tmp_path):

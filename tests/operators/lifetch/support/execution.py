@@ -3741,7 +3741,12 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
             nonlocal pending
             pending = False
     # Multi-round validation also advances the host LRU for the next input.
-    compact = config.mode == "bench" and len(sequence.rounds) == 1
+    pipe_arm = getattr(config, 'qk_pipeline_arm', None)
+    compact = config.mode == "bench" and len(sequence.rounds) == 1 and not pipe_arm
+
+    def traffic():
+        from qk_pipeline_ab import replay_traffic
+        return [replay_traffic(state.rotating) for state in states]
 
     def validate_all(inputs, label):
         nonlocal pending
@@ -3849,8 +3854,45 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
             finally:
                 if business is not None and not pending:
                     business.detach(stream)
+            timing = dict(graph_calls=1, timing_protocol='external_msprof')
+            if pipe_arm and checks.status == 'PASS':
+                timing.update(qk_pipeline_arm=pipe_arm, traffic=traffic())
             return dict(correctness=checks.status, failures=checks.failures, replay_marker=marker,
-                        all_rounds=dict(graph_calls=1, timing_protocol='external_msprof'))
+                        all_rounds=timing)
+        if pipe_arm:
+            from qk_pipeline_ab import stage_breakdown
+
+            inputs = next(iter(sequence))
+            begin, end = [torch.npu.Event(enable_timing=True) for _ in range(2)]
+            values, requests = [], []
+
+            def restore():
+                for state in states:
+                    state.reset()
+                    state.prepare(inputs)
+                stream.synchronize()
+
+            for _ in range(5):
+                restore()
+                begin.record(stream)
+                replay()
+                end.record(stream)
+                end.synchronize()
+                pending = False
+                values.append(begin.elapsed_time(end) * 1000 / len(states))
+                validate_all(inputs, 'measured')
+                requests.extend(traffic())
+            restore()
+            profiled = profile_graph_batch(torch, TrackedGraph(), calls=len(states),
+                                           folder=directory / 'stage_profile', stream=stream)
+            validate_all(inputs, 'stage_profile')
+            return dict(correctness=checks.status, failures=checks.failures,
+                        all_rounds=dict(**timing_summary(values), graph_calls=len(states),
+                                        measured_graphs=len(values), timing_protocol='event_only',
+                                        qk_pipeline_arm=pipe_arm, traffic=requests,
+                                        profiler_traffic=traffic(),
+                                        stages=stage_breakdown(Path(profiled['trace']), len(states)),
+                                        stage_trace=profiled['trace']))
         rounds = {}
         for inputs in sequence:
             before = []
@@ -4055,6 +4097,11 @@ def run_path(config, directory, sequence, pages, *, fused, round_check=None, sha
                 (library,) = build_libraries(
                     cache_dir=build / 'lifetch', cann=cann, headers=headers, soc=soc,
                     stage_trace=bool(getattr(config, 'business_trace_output', None)))
+                pipe_arm = getattr(config, 'qk_pipeline_arm', None)
+                if pipe_arm:
+                    from qk_pipeline_ab import check_library
+                    check_library(library, pipe_arm)
+                    replay_stage(f'qk_pipeline_arm={pipe_arm} library={library}')
             else:
                 shape = UbmemGeometry(g['batch'], g['history'], g['resident'], g['heads'], width,
                                       aics, config.intermediate_fetches, soc)
@@ -4211,6 +4258,10 @@ def run_synthetic_batch(config, directory, *, shared_pool=None):
     """Keep the compact fixture; benchmark it through independent state slots."""
     from workloads import prepare_compact_fixture, ReplayRound
     from kvip.cache.lru import SlotLRU
+    pipe_arm = getattr(config, 'qk_pipeline_arm', None)
+    if pipe_arm:
+        from qk_pipeline_ab import check_config
+        check_config(config)
     directory = Path(directory)
     fixture = directory / 'fixture'
     key = ('graph_batch', config.history, config.resident, config.miss_percent,
@@ -4263,7 +4314,7 @@ def run_synthetic_batch(config, directory, *, shared_pool=None):
         results = {}
         fused_trace_only = getattr(config, 'external_msprof', False) and getattr(
             config, 'external_msprof_fused_only', False)
-        routes = ('fused',) if fused_trace_only else ('serial', 'fused')
+        routes = ('fused',) if fused_trace_only or pipe_arm else ('serial', 'fused')
         for name in routes:
             results[name] = run_path(config, folder / name, sequence, pages,
                                      fused=name == 'fused', shared_pool=shared_pool)

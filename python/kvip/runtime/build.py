@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import os
 import subprocess
 from pathlib import Path
 
@@ -49,6 +50,8 @@ def build_libraries(*, cache_dir, cann, headers, soc, stage_trace=False):
         KVAF_INCLUDE=str(headers),
         SOC_VERSION=soc,
         KVIP_STAGE_TRACE="ON" if stage_trace else "OFF",
+        KVIP_WIDE_Q_RESIDENT="ON" if os.environ.get("KVIP_WIDE_Q_RESIDENT") == "1" else "OFF",
+        KVIP_WIDE_ASYNC_K2="ON" if os.environ.get("KVIP_WIDE_ASYNC_K2") == "1" else "OFF",
     )
     digest = hashlib.sha256(json.dumps(options, sort_keys=True).encode())
     for relative in (

@@ -33,7 +33,8 @@ __aicore__ inline void PrimeLargeBanks() {
 
 template <class T>
 __aicore__ inline void QuantLightningIndexerKernel<T>::ProcessLargeScore(uint32_t begin, uint32_t end, bool cold,
-                                                                         bool loadThreshold, bool banksPrimed) {
+                                                                         bool loadThreshold, bool banksPrimed,
+                                                                         bool reuseCubeQuery, uint32_t nextKeyTile) {
     if (begin == end) {
         return;
     }
@@ -53,13 +54,20 @@ __aicore__ inline void QuantLightningIndexerKernel<T>::ProcessLargeScore(uint32_
         matmulService.AllocEventID();
     }
     uint32_t loop = 0, scaleLoop = 0;
-    ScanSequenceHalf(begin, end, cold ? 0 : 2, loop, scaleLoop, true);
+    const bool oneQueryTile = tempLoopInfo.actS1Size == 4 && constInfo.gSize == 32 &&
+                              tempLoopInfo.actMBaseSize == constInfo.mBaseSize;
+    ScanSequenceHalf(begin, end, cold ? 0 : 2, loop, scaleLoop, true, false, reuseCubeQuery && oneQueryTile);
     if ASCEND_IS_AIV {
         vectorService.FreeEventID();
         KVIP_TRACE_RECORD(returnScope, stageTrace_, traceKernel_, kvip_trace::AivBankWait, traceWindow_,
                           kvip_trace::PipeDetail(assignedRow_));
         CrossCoreWaitFlag<Flags::QLI_SYNC_MODE4, PIPE_V>(acknowledged);
     } else {
+#if KVIP_WIDE_ASYNC_K2
+        if (nextKeyTile && oneQueryTile) {
+            matmulService.PrefillNextKey(tempLoopInfo.bIdx, nextKeyTile * S2_BASE_SIZE, tempLoopInfo.actS2Size);
+        }
+#endif
         matmulService.FreeEventID();
         // Balance both return credits of both vector lanes, including an
         // untouched ping/pong bank on a one-tile job, before the next job.
@@ -204,7 +212,8 @@ struct Inputs {
 
 __aicore__ inline void RunScore(const Inputs& input, Indexer& op, uint32_t row,
                                  large_li::Slice slice, uint32_t epoch, bool cold,
-                                 bool loadThreshold = true, bool banksPrimed = false) {
+                                 bool loadThreshold = true, bool banksPrimed = false,
+                                 bool reuseCubeQuery = false, uint32_t nextKeyTile = 0) {
 #if KVIP_STAGE_TRACE
     op.stageTrace_ = input.stageTrace;
     op.traceKernel_ = cold ? kvip_trace::Cold : kvip_trace::Hot;
@@ -213,7 +222,16 @@ __aicore__ inline void RunScore(const Inputs& input, Indexer& op, uint32_t row,
     KVIP_TRACE_RECORD(scoreScope, slice.begin < slice.end ? input.stageTrace : 0, op.traceKernel_,
                       kvip_trace::ScanPhase(), epoch,
                       kvip_trace::PipeDetail(row, kvip_trace::kAllQueries, slice.begin));
-    op.ProcessLargeScore(slice.begin, slice.end, cold, loadThreshold, banksPrimed);
+    op.ProcessLargeScore(slice.begin, slice.end, cold, loadThreshold, banksPrimed, reuseCubeQuery, nextKeyTile);
+}
+
+__aicore__ inline bool ReuseColdOwnerQuery(const Inputs& input, bool scored) {
+#if KVIP_WIDE_Q_RESIDENT
+    if ASCEND_IS_AIC {
+        return scored && input.shape.batch == 32 && input.shape.indexHeads == 32 && input.helpers == 0;
+    }
+#endif
+    return false;
 }
 
 __aicore__ inline void Score(const Inputs& input, uint32_t row, large_li::Slice slice,
@@ -450,6 +468,17 @@ __aicore__ inline void CaptureLastWindowCost(const Inputs& input, uint32_t row, 
     kvaf_device::CleanCacheLines(line, 128);
 }
 
+__aicore__ inline uint32_t NextColdOwnerKeyTile(const Inputs& input, const RowPlan& plan, uint32_t epoch,
+                                               bool overlap) {
+#if KVIP_WIDE_ASYNC_K2
+    if (overlap && ReuseColdOwnerQuery(input, true) && epoch + 1 < input.shape.rounds) {
+        const auto next = large_li::Window(plan.start, plan.end, input.shape.rounds, epoch + 1);
+        if (next.end - next.begin >= 4) return next.begin;
+    }
+#endif
+    return 0;
+}
+
 template<bool DeferLastWindow, bool AutoPolicy>
 __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint32_t planCount) {
     JoinThreshold(input, plan.row, 0);
@@ -488,7 +517,9 @@ __aicore__ inline void ColdOwner(const Inputs& input, const RowPlan& plan, uint3
         const uint32_t suffix = large_li::LaterSuffix(span, plan.start, plan.tiles, plan.quota, planCount, epoch);
         const uint32_t cut = span.end - suffix;
         if (span.begin < cut) {
-            RunScore(input, op, plan.row, {span.begin, cut}, epoch, true, !thresholdLoaded, overlap);
+            // The owner keeps one request and one Indexer for this loop.
+            RunScore(input, op, plan.row, {span.begin, cut}, epoch, true, !thresholdLoaded, overlap,
+                     ReuseColdOwnerQuery(input, thresholdLoaded), NextColdOwnerKeyTile(input, plan, epoch, overlap));
             thresholdLoaded = true;
         }
         if ASCEND_IS_AIV {

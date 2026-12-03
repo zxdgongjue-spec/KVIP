@@ -103,7 +103,8 @@ public:
 #if KVIP_LARGE_BATCH_LI
     uint32_t assignedRow_ = 0;
     __aicore__ inline void ProcessLargeScore(uint32_t begin, uint32_t end, bool cold, bool loadThreshold = true,
-                                            bool banksPrimed = false);
+                                            bool banksPrimed = false, bool reuseCubeQuery = false,
+                                            uint32_t nextKeyTile = 0);
     __aicore__ inline void ProcessLargeThreshold(uint32_t query);
 #endif
 #endif
@@ -162,7 +163,8 @@ protected:
     __aicore__ inline void ProcessMain();
     __aicore__ inline void ScanSequenceHalf(uint32_t begin, uint32_t end, uint32_t shard,
 #if !V9_UBMEM
-                                           uint32_t& loop, uint32_t& scaleLoop, bool last, bool newQuery = false);
+                                           uint32_t& loop, uint32_t& scaleLoop, bool last, bool newQuery = false,
+                                           bool reuseCubeQuery = false);
     __aicore__ inline bool ScoreRecent(uint32_t& loop, uint32_t qScaleLoop,
                                       uint32_t shard = 0, uint32_t shards = 1, bool reuseRetained = false);
     __aicore__ inline void FinishBaseBlock(const QLICommon::RunInfo& runInfo);
@@ -699,7 +701,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ProcessInvalid()
 template <typename QLIT>
 __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
 #if !V9_UBMEM
-    uint32_t begin, uint32_t end, uint32_t shard, uint32_t& loop, uint32_t& scaleLoop, bool last, bool newQuery)
+    uint32_t begin, uint32_t end, uint32_t shard, uint32_t& loop, uint32_t& scaleLoop, bool last, bool newQuery,
+    bool reuseCubeQuery)
 #else
     uint32_t begin, uint32_t end, uint32_t shard, uint32_t& loop, uint32_t& scaleLoop, bool last)
 #endif
@@ -741,6 +744,14 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScanSequenceHalf(
         }
 #endif
         if ASCEND_IS_AIC {
+#if !V9_UBMEM && KVIP_LARGE_BATCH_LI && KVIP_WIDE_Q_RESIDENT
+            // Reusing the resident bytes leaves the two query event tokens
+            // from AllocEventID untouched for FreeEventID.
+            if (reuseCubeQuery) {
+                info.reuseQuery = true;
+                info.retainQuery = true;
+            }
+#endif
             matmulService.ComputeMm1(info KVIP_PIPE_ARG);
         } else {
 #if KVIP_LARGE_BATCH_LI

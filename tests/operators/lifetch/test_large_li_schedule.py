@@ -170,12 +170,16 @@ struct Service {
     void LoadSequenceSplitThresholds(uint32_t) { ++thresholdsLoaded; }
 };
 template<class T> struct QuantLightningIndexerKernel {
-    void ProcessLargeScore(uint32_t,uint32_t,bool,bool,bool);
+    void ProcessLargeScore(uint32_t,uint32_t,bool,bool,bool,bool,uint32_t);
     Service vectorService, matmulService;
     uint32_t assignedRow_=0;
+    struct { uint32_t actS1Size=4, actMBaseSize=128; } tempLoopInfo;
+    struct { uint32_t gSize=32, mBaseSize=128; } constInfo;
+    bool expectReuse=false;
     void CalcGS1LoopParams(uint32_t) {}
     void CalcS2LoopParams(uint32_t,uint32_t) {}
-    void ScanSequenceHalf(uint32_t begin,uint32_t end,uint32_t,uint32_t&,uint32_t&,bool) {
+    void ScanSequenceHalf(uint32_t begin,uint32_t end,uint32_t,uint32_t&,uint32_t&,bool,bool,bool reuseQuery) {
+        assert(reuseQuery == expectReuse);
         for (uint32_t i=begin;i<end;++i) {
             auto bank=(i-begin)%2;
             if (lane<0) {
@@ -198,10 +202,12 @@ int main() {
         QuantLightningIndexerKernel<int> op;
         for (int r=0;r<100;++r) {
             bool loaded = false;
+            op.tempLoopInfo.actS1Size = (r%2 == 0) ? 4 : 2;
             for (uint32_t n:{0,1,2,3,7,16}) {
                 const bool early = (r%2 == 0) && n != 0;
                 if (lane>=0 && early) { PrimeLargeBanks(); std::this_thread::yield(); }
-                op.ProcessLargeScore(32,32+n,true,!loaded,early);
+                op.expectReuse = loaded && (r%2 == 0);
+                op.ProcessLargeScore(32,32+n,true,!loaded,early,loaded,0);
                 loaded |= n != 0;
             }
         }
