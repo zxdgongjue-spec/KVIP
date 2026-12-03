@@ -962,3 +962,17 @@ The probe confirmed all KVIP Resolver, NextGen Prefetch and KVAF ABI record size
 This closes **C6B-3A.1 Host ABI Preflight**. It does not close C6B-3A Host Fixture Allocation Preflight, All-resolved Eager, or any device runtime gate.
 
 Next work is to derive and verify every Resolver pointer's backing allocation, size, alignment, initialization and lifetime from the R11 source ABI. In particular, do not infer whole-Resolver NoWork from Service candidate_count alone: the fixture must independently verify B16 x Q4 FinalPost counts and zero-size FetchQueryGroup paths. Do not start Pipeline launch until that Host Fixture Allocation Manifest and pointer preflight are complete.
+
+
+### 14.9 Full Resolver NoWork fixture source-audit correction
+
+Before building the next fixture, the source audit found two constraints that must be carried into implementation:
+
+1. `nextgen_prefetch_service.cpp::ValidateServiceArgs` requires non-null `ctx->reservedHot`; `streaming.cpp::Producer` also uses its non-nullness to select `streamQueries`. Do not null this pointer to force a simpler Resolver path. Allocate `B * resident` int32 values and initialize them to -1. Initialize `hotValid` to 1 for the all-resident case.
+2. The P0 Candidate-only `all_resolved` scenario manually injects Locations for TopK IDs above the resident window. The full Pipeline runs `FinalizeExternalTopK` first and recomputes Locations from Global TopK plus Context residency. Do not reuse that synthetic Location image. Use TopK IDs inside [0, resident), e.g. `q*2048+rank`, with visible length=history and all corresponding hot-valid slots set.
+
+For the first full-pipeline case use B16, H=131072, resident=16384, tokenBytes=656, finalWorkers=4, Resolver workers=4, prefetch_limit=2048. This yields 64 Resolver blocks and 64 NextGen queue views. Keep `NextgenPrefetchArgs.prefetch_limit`, `Context.prefetchLimit`, and the low 16 bits of `StreamingArgs.prefetchCount` equal; encode the worker count in bits 16..23.
+
+Service's `candidate_count==0` branch publishes NoWork before non-empty Entity/SQ/CQ/doorbell validation. Resolver still accesses QueueState and primary/spare CoreStatus; with `row.pending==0`, `DrainQueue` returns before dereferencing Entity. The first All-resolved test therefore proves NoWork orchestration and zero WQE submission, not live URMA validity or non-empty transport.
+
+The immediate next gate is a device-allocation-only fixture preflight. It must record each required pointer, capacity, alignment, owner, initialization pattern and alias relationship. It must not launch Finalize, Candidate, Service, Resolver or any other kernel. Only after that preflight passes should the full All-resolved Eager test be implemented.
