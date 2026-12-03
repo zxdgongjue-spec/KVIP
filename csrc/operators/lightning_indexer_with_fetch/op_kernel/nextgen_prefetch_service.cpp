@@ -1,4 +1,11 @@
 #include "kernel_operator.h"
+
+// The AscendC kernel body is also passed through the Host Bisheng sub-build.
+// Keep device-only headers inside the AICORE guard: pipeline_types.h requires
+// KVIP_OUTPUT_WORKER, while prefetch.h pulls in MicroAPI RegTensor declarations.
+// The host stub still sees kernel_operator.h and the exported kernel entrypoint.
+#if defined(__CCE_AICORE__)
+
 #include "context.h"
 #include "pipeline_types.h"
 #include "nextgen_prefetch_abi.h"
@@ -8,8 +15,6 @@
 #include "simt_api/device_sync_functions.h"
 #include "simt_api/device_functions.h"
 #include "prefetch.h"
-
-#if defined(__CCE_AICORE__)
 
 namespace nextgen {
 using namespace AscendC;
