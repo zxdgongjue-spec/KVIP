@@ -328,8 +328,8 @@ If the R11 build directory is elsewhere, pass its actual \`libv9_bridge.so\` pat
 
 ## 9. Remaining gates
 
-- [ ] Run Host ABI probe against the exact A5 C6B-2 build and KVAF_INCLUDE.
-- [ ] Compare actual ABI output with this manifest; investigate any mismatch.
+- [x] Run Host ABI probe against the exact A5 C6B-2 build and KVAF_INCLUDE.
+- [x] Compare actual ABI output with this manifest; investigate any mismatch.
 - [ ] Build a complete Host Fixture Allocation Manifest for the selected \`history\` and \`workers\`.
 - [ ] Reuse the real validated LI/Index update buffers where possible; do not fabricate an incomplete Context.
 - [ ] Add Host pointer/capacity/alignment preflight for every device buffer.
