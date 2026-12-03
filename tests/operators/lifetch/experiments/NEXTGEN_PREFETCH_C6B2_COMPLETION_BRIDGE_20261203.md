@@ -869,3 +869,28 @@ For B16, `ctx->args` requires `2*B + 8*workers` KVAF argument views:
 - C6B-3B non-empty WQE/CQ: not started.
 
 **Next action:** run the Host ABI preflight script against the exact R11 `libv9_bridge.so` and return `abi-layout.txt`, `compile.log`, and `source-identity.txt`.
+
+
+### 14.6 ABI preflight runner hardening
+
+The runner was hardened after review:
+
+- It compares the R11 build's production ABI/Resolver source files with the new audit worktree before compiling, preventing a mixed-source probe.
+- It reads the exact `KVAF_INCLUDE` from the R11 `CMakeCache.txt`.
+- The C++ probe has compile-time assertions for the KVIP and KVAF record sizes, including the 192-byte Direct URMA Entity.
+- It reports B16 KVAF view counts and Prefetch workspace layouts for H=32K, 64K, 128K, 256K and 512K.
+- It is Host-only and does not allocate or access an NPU.
+
+Latest continuation branch HEAD:
+
+`4dd547537d1d7c8a48c19d05cb42a868c61af82d`
+
+Run from the new branch checkout:
+
+```bash
+bash tests/operators/lifetch/experiments/run_nextgen_prefetch_resolver_abi_preflight.sh \
+  /tmp/nextgen-prefetch-c6b2-host-guard-r11/build/libv9_bridge.so \
+  /tmp/nextgen-prefetch-c6b2-r12-abi-manifest
+```
+
+The runner stops if the build source differs from the checked-out audit source. If that happens, do not bypass the guard; reconcile the source/build identity first.
