@@ -32,6 +32,7 @@ sync_checkout() {
 }
 
 original=
+li_mode=
 case ${1:-} in
     host)
         test -d "$root"
@@ -55,7 +56,16 @@ case ${1:-} in
         test "$#" -eq 2
         original=$(cd -- "$2" && pwd -P)
         ;;
-    *) echo "Usage: bash $0 {host|container|plan|serial-recapture AB_ROOT}" >&2; exit 2 ;;
+    serial-li)
+        test "$#" -ge 2 && test "$#" -le 3
+        original=$(cd -- "$2" && pwd -P)
+        li_mode=${3:-blocks}
+        case $li_mode in
+            blocks|pipes|instructions) ;;
+            *) echo 'Choose blocks, pipes or instructions.' >&2; exit 2 ;;
+        esac
+        ;;
+    *) echo "Usage: bash $0 {host|container|plan|serial-recapture AB_ROOT|serial-li AB_ROOT [blocks|pipes|instructions]}" >&2; exit 2 ;;
 esac
 
 test "$(git -C "$main" rev-parse HEAD)" = "$main_rev"
@@ -70,7 +80,9 @@ results=${KVIP_A5_RESULTS:-$root/results}
 mkdir -p "$results"
 exec 9>"$results/.bs32-main-ab-$container-device$KVIP_A5_DEVICE.lock"
 flock -n 9 || { echo 'A BS32 A/B already holds the fixed-card runner lock.' >&2; exit 1; }
-if [[ -n $original ]]; then
+if [[ -n $li_mode ]]; then
+    out=$(mktemp -d "$original/serial-li-$li_mode.XXXXXX")
+elif [[ -n $original ]]; then
     out=$(mktemp -d "$original/serial-recapture.XXXXXX")
 else
     out=$(mktemp -d "$results/bs32-main-ab-device$KVIP_A5_DEVICE.XXXXXX")
@@ -81,6 +93,9 @@ cann=$(sed -n 's/^ASCEND_CANN_PACKAGE_PATH:[^=]*=//p' "$KVIP_KVAF_ROOT/build-npu
 test -n "$cann"
 test -r "$cann/set_env.sh"
 source "$cann/set_env.sh"
+if [[ -n $li_mode ]]; then
+    exec "$KVIP_PYTHON" -B "$here/qli_profile.py" "$main" "$original" "$out" "$li_mode" "$cann" "$KVIP_A5_DEVICE"
+fi
 test -x "$KVIP_KVAF_ROOT/build-cpu/runtime/kvaf_cpu_service"
 test -f "$KVIP_KVAF_ROOT/build-npu/python/kvaf/__init__.py"
 command -v msprof >/dev/null

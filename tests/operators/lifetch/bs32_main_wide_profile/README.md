@@ -42,6 +42,44 @@ python3 -B "$(dirname "$runner")/report.py" serial "$ab"
 bash "$runner" serial-recapture "$ab"
 ```
 
+### 串行 SDK LI 逐核和指令采集
+
+以下入口读取原 A/B 的已验 fixture 和 `main@d7be921` 的 `native_li`，每次 profiler 应用回放仅调用一次 `torch_npu.npu_quant_lightning_indexer`。用 BS32、Q4、128K、32 heads 和原始 FP8/BF16/FP32 输入做逐 Q Top2048 校验。ABI、tiling 和内核由已安装的 CANN SDK 决定。
+
+```bash
+bash "$runner" serial-li "$ab" blocks
+bash "$runner" serial-li "$ab" pipes
+bash "$runner" serial-li "$ab" instructions
+```
+
+| 模式 | 采集结果 |
+| --- | --- |
+| `blocks` | 原生 msprof、task/block 和 PMU。若同次导出包含可校验的 Block Detail 锚点和 `V6BlockPmu`，输出 `qli_core_trace.json` 和 `qli_core_blocks.csv`，按实际 AIC/AIV 物理核 ID 显示每段起止时间。 |
+| `pipes` | msOpProf `PipeTimeline` 与 `PipeUtilization.csv`。用 MindStudio Insight 查看 `visualize_data.bin`。逐逻辑块的 AIC/AIV 执行时长和 pipe 指标汇总至 `qli_core_metrics.csv`。 |
+| `instructions` | msOpProf `InstrTimeline`，请求 Cube、FIXP、Vector、MTE1、MTE2、MTE3。公开工具将真机指令轨迹限制为采样核，且不展开 VF 内部指令。 |
+
+`qli_profile_summary.json` 列出实际文件、覆盖核数和采集证据。支持这些参数的 standalone msopprof 可通过 `KVIP_MSOPPROF` 指定。三个模式各自启动独立诊断回放，其时钟和端到端图计时分开分析。
+
+已有带块级采集的串行结果也可离线展开。要求采集目录保留同次的设备 MSTX、原始 timeline 和 SQLite。
+
+```bash
+serial_dir=$(cat "$ab/trace-serial.path")
+"$KVIP_PYTHON" -B "$(dirname "$runner")/qli_profile.py" extract "$serial_dir" "$ab"
+```
+
+#### SDK 源码业务标注
+
+公开 `ops-transformer@v9.2.0` 的 arch35 可作为源码核对基线。以下为诊断边界，实际 A5 OPP 构建和 tiling 尚需用采集的运行时身份及 kernel 元数据核对。
+
+| 所在核 | 建议打点 | 业务归属字段 |
+| --- | --- | --- |
+| AIC/AIV | `SplitCore` 与 `ProcessMain` 的工作域分配 | 逻辑 block、物理核、请求、Q 组、K 区间 |
+| AIC | `ComputeMm1` 的 credit 等待、Q/K MTE2、MTE1、MMAD、FIXP、结果发布 | 请求、Q 组、S2 tile、实际 K 起止 |
+| AIV | `ProcessVec1` 的 scale 搬运、等 Cube、加权规约、Score MTE3 和 credit 归还 | 请求、Q 范围、S2 tile、Score GM 区间 |
+| AIV | `ProcessTopK` 的 Score 可见性等待、分块回读、局部筛选、累计合并和索引写回 | 请求、单 Q、TopK chunk、选取数 |
+
+源码参考的 S2 tile 和 TopK chunk 是各自的循环单元。对公开 v1 arch35，`isLDOpen=false`，TopK chunk 的累积合并在同一 AIV 内完成。真实 SDK 运行的 history 分片应由实际 tiling 和设备源码打点确认。逐核生命周期、pipe 活动、带请求和 K 区间的业务阶段必须保留各自的来源。
+
 ## 实验口径
 
 - 主仓串行采用 `d7be921` 的 `NativeReplayState.forward`、原生 LI、LIDU prepare、KVAF Get。现有宽批回放工具承载串行执行，并在启动前逐方法验证与主仓 AST 一致。LIDU 直接用主仓源码构建，串行为 40 个 Get worker、每 worker 2 个 jetty，与主仓常规 bench 资源一致。
