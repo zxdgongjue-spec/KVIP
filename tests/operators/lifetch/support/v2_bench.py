@@ -308,6 +308,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             klength = scratch((batch,), length)
             page_table = torch.arange(pages, dtype=torch.int32, device=device).expand(batch, pages).contiguous()
             visible = np.full((batch, QUERIES), length, dtype=np.int32)
+            if slot_case == "short_decode":
+                # One non-tile-aligned query on a real row and an empty graph row.
+                length = PAGE + 3
+                klength = torch.tensor([length, 0], dtype=torch.int32, device=device)
+                qlength = torch.tensor([1, 0], dtype=torch.int32, device=device)
+                visible.fill(0)
+                visible[0, 0] = length
         else:
             def upload(array):
                 return torch.from_numpy(np.ascontiguousarray(array)).to(device)
@@ -347,6 +354,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         initial_inverse = torch.full((batch, resident), -1, dtype=torch.int32)
         if replay is not None:
             seed_ids = [torch.from_numpy(ids.astype(np.int64)) for ids in captured_residency(replay)]
+        elif slot_case == "short_decode":
+            seed_ids = [torch.arange(1, PAGE + 3)]
         elif config.miss_percent < 100:
             seed_ids = []
             native = torch_npu.npu_quant_lightning_indexer(
@@ -483,7 +492,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         final_inverse = inverse.cpu()
         # LIv2 writes sortable unsigned keys. Compare score multisets to accept
         # any token at a tied cutoff while rejecting duplicate or lower ranks.
-        sortable_scores = scores.cpu().to(torch.int32).bitwise_and(0xffff)
+        if np.any(visible > TOPK):
+            sortable_scores = scores.cpu().to(torch.int32).bitwise_and(0xffff)
         for row in range(batch):
             active = selected[row] >= 0
             token = selected[row][active].long()
@@ -491,7 +501,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 raise AssertionError(f"row {row} contains an invalid token ID")
             for query_index, ids in enumerate(selected[row]):
                 ids = ids[ids >= 0].long()
-                expected = sortable_scores[row, query_index, :visible[row, query_index]].topk(TOPK).values
+                length = int(visible[row, query_index])
+                if length <= TOPK:
+                    if not torch.equal(ids.sort().values, torch.arange(length)):
+                        raise AssertionError(f"row {row}, Q{query_index + 1} short selection or padding is wrong")
+                    continue
+                expected = sortable_scores[row, query_index, :length].topk(TOPK).values
                 actual = sortable_scores[row, query_index][ids].sort(descending=True).values
                 if (ids.unique().numel() != expected.numel() or bool((ids >= visible[row, query_index]).any())
                         or not torch.equal(expected, actual)):
@@ -507,7 +522,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             miss = initial_map[row][hot_tokens] < 0
             if candidate_bitmap is not None:
                 miss |= torch.isin(initial_map[row][hot_tokens], candidates)
-            if (token.numel() != QUERIES * min(history, TOPK) or not torch.all(token < history)
+            if (token.numel() != np.minimum(visible[row], TOPK).sum() or not torch.all(token < history)
                     or not torch.all((hot_slots >= 0) & (hot_slots < resident))
                     or counts[row] != hot_tokens[miss].unique().numel()
                     or not torch.equal(output[owners[row]][slot], payload[row, token])
@@ -590,7 +605,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         runtime.shutdown()
         runtime = None
         # These cases validate V2 against an explicit slot layout or candidate list.
-        if slot_case in {"candidate_hit", "extend_candidates", "owner_stride", "abc_without_ddr"}:
+        if slot_case in {"candidate_hit", "extend_candidates", "owner_stride", "abc_without_ddr", "short_decode"}:
             return None, None
         runtime = create_runtime()
         table = upload_pages(runtime)
@@ -804,7 +819,7 @@ def v2_check_jobs(config):
                  + [("basic_bs32", 32, 5.)],
         "boundary": [("all_hit", 2, 0.), ("all_miss", 2, 100.), ("boundary_regular", 2, 10.),
                      ("candidate_hit", 2, 0.), ("extend_candidates", 2, 5.),
-                     ("owner_stride", 2, 100.), ("abc_without_ddr", 2, 0.)],
+                     ("owner_stride", 2, 100.), ("abc_without_ddr", 2, 0.), ("short_decode", 2, 0.)],
         "stateful": [("stateful", 2, 100.)],
     }
     defaults = vars(configuration(["bench", "--operator", "lifetchv2"]))
