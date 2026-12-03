@@ -61,9 +61,9 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         ready.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(args->ready));
     }
 
-    uint32_t assignedTiles[lifetchv2::kMaxBatch]{};
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
         const uint32_t scoreCores = schedule.ScoreCores(round);
+        const uint32_t bias = lifetchv2::ScoreAlignmentBias(round);
         if (core >= scoreCores) break;
         uint32_t lengths[lifetchv2::kMaxBatch];
         lifetchv2::ScoreRow rows[lifetchv2::kMaxBatch];
@@ -73,12 +73,9 @@ extern "C" __global__ __aicore__ void lifetch_v2(
             lengths[i] = Shorter(keyLengths[first + i], history);
         }
         const uint64_t total = lifetchv2::OrderScoreRows(schedule, round, lengths, rows);
-        uint32_t coreToShard[lifetchv2::kMaxBatch];
-        lifetchv2::AssignScoreShards(total, count, rows, scoreCores, round, assignedTiles, coreToShard);
-        const uint32_t shard = coreToShard[core];
         for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t begin = lifetchv2::ScoreBoundary(total, scoreCores, shard, rows[i]);
-            const uint32_t end = lifetchv2::ScoreBoundary(total, scoreCores, shard + 1, rows[i]);
+            const uint32_t begin = lifetchv2::ScoreBoundary(total, scoreCores, core, rows[i], bias);
+            const uint32_t end = lifetchv2::ScoreBoundary(total, scoreCores, core + 1, rows[i], bias);
             if (begin == end) continue;
             uint64_t scoreBegin = 0;
             if ASCEND_IS_AIV {

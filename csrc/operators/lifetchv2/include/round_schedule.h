@@ -97,8 +97,15 @@ LIFETCH_V2_DEVICE inline uint64_t OrderScoreRows(const RoundSchedule& schedule,
 
 // Adapted from ScoreBoundary in 5b2c10a6. Align cuts within each row;
 // adjacent cores share the same cut and the final tile is clipped by scoring.
+// Rotate the rounding of shared cuts so repeated shapes distribute the
+// alignment remainder without sorting or accumulating per-core load.
+LIFETCH_V2_DEVICE inline uint32_t ScoreAlignmentBias(uint32_t round) {
+    const uint32_t phase = round % 3;
+    return phase == 0 ? kScoreAlignmentTiles / 2 : phase == 1 ? 0 : kScoreAlignmentTiles - 1;
+}
+
 LIFETCH_V2_DEVICE inline uint32_t ScoreBoundary(uint64_t total, uint32_t cores, uint32_t cut,
-    const ScoreRow& row) {
+    const ScoreRow& row, uint32_t bias) {
     const uint64_t target = total * cut / cores;
     if (target <= row.start) {
         return 0;
@@ -107,45 +114,8 @@ LIFETCH_V2_DEVICE inline uint32_t ScoreBoundary(uint64_t total, uint32_t cores, 
         return row.tiles;
     }
     const uint64_t snapped =
-        (target - row.start + kScoreAlignmentTiles / 2) / kScoreAlignmentTiles * kScoreAlignmentTiles;
+        (target - row.start + bias) / kScoreAlignmentTiles * kScoreAlignmentTiles;
     return snapped < row.tiles ? static_cast<uint32_t>(snapped) : row.tiles;
-}
-
-// Keep each aligned shard intact. Pair this round's longest remaining shard
-// with the least-loaded eligible physical core, breaking ties by index.
-LIFETCH_V2_DEVICE inline void AssignScoreShards(uint64_t total, uint32_t count,
-    const ScoreRow* rows, uint32_t cores, uint32_t round, uint32_t* assignedTiles,
-    uint32_t* coreToShard) {
-    uint32_t tiles[kMaxBatch]{};
-    uint32_t row = 0;
-    uint32_t previous = 0;
-    for (uint32_t shard = 0; shard < cores; ++shard) {
-        const uint64_t target = total * (shard + 1) / cores;
-        while (row + 1 < count && target >= rows[row].start + rows[row].tiles) ++row;
-        const uint32_t end = rows[row].start + ScoreBoundary(total, cores, shard + 1, rows[row]);
-        tiles[shard] = end - previous;
-        previous = end;
-        coreToShard[shard] = shard;
-    }
-    if (round) {
-        uint32_t byLoad[kMaxBatch], bySize[kMaxBatch];
-        for (uint32_t i = 0; i < cores; ++i) {
-            uint32_t rank = i;
-            while (rank && assignedTiles[byLoad[rank - 1]] > assignedTiles[i]) {
-                byLoad[rank] = byLoad[rank - 1];
-                --rank;
-            }
-            byLoad[rank] = i;
-            rank = i;
-            while (rank && tiles[bySize[rank - 1]] < tiles[i]) {
-                bySize[rank] = bySize[rank - 1];
-                --rank;
-            }
-            bySize[rank] = i;
-        }
-        for (uint32_t i = 0; i < cores; ++i) coreToShard[byLoad[i]] = bySize[i];
-    }
-    for (uint32_t core = 0; core < cores; ++core) assignedTiles[core] += tiles[coreToShard[core]];
 }
 
 }  // namespace lifetchv2
