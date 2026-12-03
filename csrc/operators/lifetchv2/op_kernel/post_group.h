@@ -130,7 +130,6 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const uint32_t group = lane / kQueries, q = lane % kQueries;
     const uint32_t groups = schedule.postAivs / kQueries;
     if (group >= schedule.batchPerRound) return;
-    constexpr uint32_t bank = 256;
     constexpr uint32_t tile = kScoreTileTokens;
     const uint64_t stride = uint64_t((history + tile - 1) / tile) * tile;
 
@@ -364,9 +363,14 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             if (!status && !q && unique) {
                 const uint32_t limit = budget ? Shorter(budget, entity->sq_depth - 1) : unique;
+                // Leave room for a second batch when this request needs to
+                // reclaim credits. A request that fits still posts together.
+                const bool needsWindow = budget && unique > limit - outstanding;
+                const uint32_t window = needsWindow && limit > 1 ? limit / 2 : limit;
+                const uint32_t batchLimit = Shorter(window, kTopK);
                 uint32_t sent = 0;
                 while (sent < unique) {
-                    const uint32_t chunk = Shorter(Shorter(unique - sent, limit), kTopK);
+                    const uint32_t chunk = Shorter(unique - sent, batchLimit);
                     if (budget) {
                         while (outstanding + chunk > limit || pendingCompletions == creditSlots ||
                                pendingCompletions + 1 >= entity->cq_depth) {
@@ -391,12 +395,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                         reinterpret_cast<__ubuf__ uint32_t*>(lo.GetPhyAddr()),
                         reinterpret_cast<__ubuf__ uint32_t*>(hi.GetPhyAddr()));
                     PipeBarrier<PIPE_ALL>();
-                    cfg.SetValue(16, uint32_t(nextHead));
-                    WriteReservedWqes(tokenBytes, terminalArgs->channel_entity, terminalArgs->queue_state,
-                        terminalArgs->output, dest, workspace, lo, hi, cfg, chunk, bank,
-                        false, nullptr, 0, chunk, templateWords, nextHead);
-                    CommitTerminalPost(terminalArgs, nextHead, chunk, terminalPosts + index);
-                    if (timings && !sent) firstWqe = GetSystemCycle();
+                    SubmitTerminalWqes(terminalArgs, tokenBytes, dest, workspace, lo, hi,
+                        cfg, nextHead, chunk, terminalPosts + index, timings ? &firstWqe : nullptr);
                     if (budget) credits[(oldestCredit + pendingCompletions) % creditSlots] = chunk;
                     nextHead += chunk;
                     ++pendingCompletions;

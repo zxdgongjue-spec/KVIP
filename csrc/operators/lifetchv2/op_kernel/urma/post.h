@@ -131,82 +131,83 @@ struct alignas(128) FinalPost {
     uint32_t count, pending, error, deferred, descriptor, nonconflicting;
     uint64_t head;
 };
-namespace kvaf_device {
-struct PendingPost {
-    uint64_t doorbell, queueAddress, nextHead;
-    uint32_t event;
-};
-__aicore__ inline void CommitPostScalarStage(const PendingPost* pending) {
-    WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
-    auto queue = reinterpret_cast<__gm__ UrmaQueueState*>(pending->queueAddress);
-    queue->sq_producer_index = pending->nextHead;
-    st_dev(uint32_t(pending->nextHead), reinterpret_cast<__gm__ uint32_t*>(pending->doorbell), 0);
-}
+// KVAF's two-bank vector -> MTE3 -> scalar pipeline. Each group rings
+// at most 128 WQEs per doorbell and requests just one CQE, at its end.
+constexpr uint32_t kWqesPerDoorbell = 128;
+constexpr uint32_t kWqeWords = 16;
+
+__aicore__ inline void CopyPostBank(GlobalTensor<uint32_t> sq, LocalTensor<uint32_t> bank,
+    uint64_t head, uint32_t depth, uint32_t count, event_t event, bool reuse) {
+    wait_flag(PIPE_V, PIPE_MTE3, event);
+    const uint32_t start = uint32_t(head) & (depth - 1);
+    const uint32_t first = count < depth - start ? count : depth - start;
+    DataCopy(sq[start * kWqeWords], bank, first * kWqeWords);
+    if (first != count) DataCopy(sq, bank[first * kWqeWords], (count - first) * kWqeWords);
+    set_flag(PIPE_MTE3, PIPE_S, event);
+    if (reuse) set_flag(PIPE_MTE3, PIPE_V, event);
 }
 
-__aicore__ inline bool WriteReservedWqes(uint32_t rt_tokenBytes,uint64_t entityAddress,uint64_t queueAddress,uint64_t output,LocalTensor<uint32_t> slots,LocalTensor<uint32_t> words,
-    LocalTensor<uint32_t> remoteLow,LocalTensor<uint32_t> remoteHigh,LocalTensor<uint32_t> cfg,uint32_t count,uint32_t bankSize,bool final,__gm__ Row* row,uint32_t offset,uint32_t total,__gm__ uint32_t* boundTemplate,uint64_t originalHead) {
-    if(!count)return false;
-    auto cfg64=cfg.ReinterpretCast<uint64_t>();uint64_t head=originalHead+offset;
+__aicore__ inline void RingPostBank(__gm__ UrmaQueueState* queue, __gm__ uint32_t* doorbell,
+    uint64_t nextHead, event_t event, uint64_t* firstWqe) {
+    wait_flag(PIPE_MTE3, PIPE_S, event);
+    queue->sq_producer_index = nextHead;
+    st_dev(uint32_t(nextHead), doorbell, 0);
+    if (firstWqe && !*firstWqe) *firstWqe = GetSystemCycle();
+}
+
+__aicore__ inline void SubmitTerminalWqes(const __gm__ KvafExecuteBatchGetKernelArgs* args,
+    uint32_t tokenBytes, LocalTensor<uint32_t> slots, LocalTensor<uint32_t> words,
+    LocalTensor<uint32_t> remoteLow, LocalTensor<uint32_t> remoteHigh, LocalTensor<uint32_t> cfg,
+    uint64_t head, uint32_t count, __gm__ FinalPost* post, uint64_t* firstWqe) {
+    const auto entity = reinterpret_cast<__gm__ const UrmaEntity*>(args->channel_entity);
+    auto queue = reinterpret_cast<__gm__ UrmaQueueState*>(args->queue_state);
+    auto doorbell = reinterpret_cast<__gm__ uint32_t*>(entity->sq_db_va);
+    auto cfg64 = cfg.ReinterpretCast<uint64_t>();
 #ifdef KVIP_KVAF_URMA_REGISTERED_BASE
-    auto entity=reinterpret_cast<__gm__ const KvafBatchGetDirectUrmaEntity*>(entityAddress);
-    cfg64.SetValue(5,entity->registered_base-entity->remote_host_ddr_address);
+    cfg64.SetValue(5, entity->registered_base - entity->remote_host_ddr_address);
 #endif
-    uint32_t sqDepth=cfg.GetValue(17);uint64_t sqAddress=cfg64.GetValue(12);
-    if(final && (head>UINT64_MAX-count || count>=sqDepth))return false;
-    SetFlag<HardEvent::S_V>(EVENT_ID0);WaitFlag<HardEvent::S_V>(EVENT_ID0);
-    GlobalTensor<uint32_t> sq;sq.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(sqAddress));
-    // selected and locations are both dead: their contiguous 64KiB holds
-    // 1024 WQEs, halving the dispatch/DMA fences for the usual final batch.
-    if(count<=bankSize){
-        FinalBuild(rt_tokenBytes,reinterpret_cast<__ubuf__ uint32_t*>(remoteLow.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t*>(remoteHigh.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t*>(slots.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t*>(words.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()),0,count,total-offset);
-        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-        uint32_t start=uint32_t(head)&(sqDepth-1),first=count<sqDepth-start?count:sqDepth-start;
-        DataCopy(sq[start*16],words,first*16);
-        if(first!=count)DataCopy(sq,words[first*16],(count-first)*16);
-        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-    }else{
-    for(uint32_t begin=0;begin<count;begin+=bankSize) {
-        uint32_t n=count-begin<bankSize?count-begin:bankSize;
-        FinalBuild(rt_tokenBytes,reinterpret_cast<__ubuf__ uint32_t*>(remoteLow.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t*>(remoteHigh.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t*>(slots.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t*>(words.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()),begin,n,total-offset);
-        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-        uint32_t start=uint32_t(head+begin)&(sqDepth-1),first=n<sqDepth-start?n:sqDepth-start;
-        DataCopy(sq[start*16],words,first*16);
-        if(first!=n)DataCopy(sq,words[first*16],(n-first)*16);
-        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    cfg.SetValue(16, uint32_t(head));
+    SetFlag<HardEvent::S_V>(EVENT_ID0);
+    WaitFlag<HardEvent::S_V>(EVENT_ID0);
+    GlobalTensor<uint32_t> sq;
+    sq.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(cfg64.GetValue(12)));
+    const uint32_t depth = cfg.GetValue(17);
+    const uint32_t posts = (count + kWqesPerDoorbell - 1) / kWqesPerDoorbell;
+    const uint32_t finalCount = count - (posts - 1) * kWqesPerDoorbell;
+    constexpr uint32_t bankWords = kWqesPerDoorbell * kWqeWords;
+    for (uint32_t i = 0; i < posts; ++i) {
+        const uint32_t bank = i % 2;
+        const uint32_t previous = (i + 1) % 2;
+        const uint32_t offset = i * kWqesPerDoorbell;
+        if (i) {
+            CopyPostBank(sq, words[previous * bankWords], head + offset - kWqesPerDoorbell,
+                         depth, kWqesPerDoorbell, static_cast<event_t>(previous), i + 1 < posts);
+        }
+        if (i >= 2) wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(bank));
+        const uint32_t size = i + 1 == posts ? finalCount : kWqesPerDoorbell;
+        FinalBuild(tokenBytes, reinterpret_cast<__ubuf__ uint32_t*>(remoteLow.GetPhyAddr()),
+                   reinterpret_cast<__ubuf__ uint32_t*>(remoteHigh.GetPhyAddr()),
+                   reinterpret_cast<__ubuf__ uint32_t*>(slots.GetPhyAddr()),
+                   reinterpret_cast<__ubuf__ uint32_t*>(words[bank * bankWords].GetPhyAddr()),
+                   reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()), offset, size, count);
+        set_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(bank));
+        if (i >= 2) {
+            RingPostBank(queue, doorbell, head + offset - kWqesPerDoorbell,
+                         static_cast<event_t>(bank), firstWqe);
+        }
     }
+    const uint32_t finalBank = (posts - 1) % 2;
+    CopyPostBank(sq, words[finalBank * bankWords], head + count - finalCount, depth,
+                 finalCount, static_cast<event_t>(finalBank), false);
+    if (posts > 1) {
+        RingPostBank(queue, doorbell, head + count - finalCount,
+                     static_cast<event_t>(1 - finalBank), firstWqe);
     }
-    SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
-    return true;
-}
-
-__aicore__ inline void PublishTerminalPrefix(
-    const __gm__ KvafExecuteBatchGetKernelArgs* args, const __gm__ KvafBatchGetDirectUrmaEntity* entity,
-    uint64_t head) {
-    SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
-    kvaf_device::PendingPost pending{entity->sq_db_va, args->queue_state, head, 0U};
-    kvaf_device::CommitPostScalarStage(&pending);
-}
-
-__aicore__ inline void CommitTerminalPost(
-    const __gm__ KvafExecuteBatchGetKernelArgs* args, uint64_t head, uint32_t first,
-    __gm__ FinalPost* post) {
+    RingPostBank(queue, doorbell, head + count, static_cast<event_t>(finalBank), firstWqe);
     post->head = head;
-    post->count = first;
+    post->count = count;
     post->error = 0;
-    post->pending = first != 0;
-    if (first != 0) {
-        auto entity = reinterpret_cast<const __gm__ KvafBatchGetDirectUrmaEntity*>(args->channel_entity);
-        PublishTerminalPrefix(args, entity, head + first);
-    }
+    post->pending = 1;
 }
 
 // Check the entire row before modifying SQ state, so a bad table entry
