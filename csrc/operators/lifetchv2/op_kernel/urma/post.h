@@ -222,17 +222,4 @@ __aicore__ inline void SubmitTerminalWqes(const __gm__ KvafExecuteBatchGetKernel
 
 }
 
-// Check the entire row before modifying SQ state, so a bad table entry
-// cannot leave an already submitted prefix with unpublished cache mappings.
-__simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void ValidateReadSources(
-    __gm__ uint32_t* tokens, __gm__ uint64_t* addresses, __ubuf__ uint32_t* status,
-    uint32_t count, uint64_t remoteBase, uint64_t maxOffset, uint32_t error) {
-    for (uint32_t i = Simt::GetThreadIdx(); i < count; i += Simt::GetThreadNum()) {
-        const uint64_t address = asc_ldcg(addresses + asc_ldcg(tokens + i));
-        if (address < remoteBase || address - remoteBase > maxOffset) {
-            asc_atomic_or(status, error);
-        }
-    }
-}
-
 }  // namespace lifetchv2

@@ -47,9 +47,6 @@ struct RoundSchedule {
         return (row * (ScoreCores(0) * kVectorsPerCube) + scoreVector) * kReadyWords;
     }
 
-    LIFETCH_V2_DEVICE uint32_t ReadyStorageWords() const {
-        return ReadyWord(batch, 0);
-    }
 };
 
 LIFETCH_V2_DEVICE inline bool MakeRoundSchedule(uint32_t batch, uint32_t requestedBatchPerRound,

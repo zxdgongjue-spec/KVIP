@@ -146,12 +146,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     auto lo = post, hi = post[kTopK], dest = post[2 * kTopK], cfg = post[3 * kTopK];
     auto packed = post[3 * kTopK + 32];
     auto workspace = select.MissBitmap();
-    auto unusedV1Ids = select.HitTags().ReinterpretCast<uint32_t>();
-    auto unusedV1Slots = workspace[kTopK];
     auto terminalArgs = reinterpret_cast<__gm__ KvafExecuteBatchGetKernelArgs*>(args->terminalArgs) + lane;
     auto templateWords = reinterpret_cast<__gm__ uint32_t*>(args->templates) + lane * 32;
     auto terminalPosts = reinterpret_cast<__gm__ FinalPost*>(args->terminalPosts);
-    auto routes = reinterpret_cast<__gm__ uint64_t*>(args->routes);
 
     GlobalTensor<uint16_t> scores;
     scores.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(args->scores));
@@ -262,9 +259,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             const uint64_t outputBase = uint64_t(row) * args->outputStride;
             const uint32_t tokenBytes = args->tokenBytes;
             const uint32_t capacity = args->lruCount;
-            auto outputSlots = reinterpret_cast<__gm__ uint32_t*>(args->outputSlots) + qBase;
             Duplicate(control, 0U, 16);
-            Duplicate(unusedV1Ids, UINT32_MAX, kTopK);
             PipeBarrier<PIPE_ALL>();
             auto workers = Simt::Dim3{512,1,1};
             Simt::VF_CALL<PrepareV2Misses>(workers, idsUb, valid, visible, args->resident, map,
@@ -277,22 +272,11 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             {
                 Duplicate(control, 0U, 16);
                 PipeBarrier<PIPE_ALL>();
-                // The V1 emitter receives inactive IDs and routes. V2 retains
-                // its original IDs and fills its own output after the pack.
                 Simt::VF_CALL<PackUniqueLocal>(workers,
-                    reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), misses,
-                    misses, misses, misses, misses, q, pending,
-                    reinterpret_cast<__ubuf__ uint32_t*>(packed.GetPhyAddr()), controlUb, nullptr,
-                    reinterpret_cast<__gm__ rotating::Row*>(state + kCursorLine * kPostWords), addresses,
-                    reinterpret_cast<__ubuf__ uint32_t*>(lo.GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ uint32_t*>(hi.GetPhyAddr()), args->resident,
-                    reinterpret_cast<__ubuf__ uint32_t*>(dest.GetPhyAddr()), lru, capacity,
-                    false, false, nullptr, 0, tokens, destinations,
-                    0, 0, templateWords, terminalArgs,
-                    reinterpret_cast<__ubuf__ uint32_t*>(unusedV1Ids.GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ uint32_t*>(unusedV1Slots.GetPhyAddr()),
-                    controlUb + 8, nullptr, state, 1, history, outputSlots,
-                    uint32_t(outputBase), routes, schedule.batch, index);
+                    reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), misses, q, pending,
+                    reinterpret_cast<__ubuf__ uint32_t*>(packed.GetPhyAddr()), controlUb,
+                    state + kCursorLine * kPostWords, lru, capacity, tokens, destinations,
+                    templateWords, reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()), state);
                 PipeBarrier<PIPE_ALL>();
                 unique = control.GetValue(13);
                 status |= control.GetValue(8);
@@ -445,8 +429,6 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     countOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->missCounts));
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
-        const uint32_t scoreCores = schedule.ScoreCores(round);
-        const uint32_t producers = scoreCores * lifetchv2::kVectorsPerCube;
         for (uint32_t local = group; local < n; local += groups) {
             const uint32_t row = first + local, index = row * kQueries + q;
             auto state = allState + row * kStateWords;

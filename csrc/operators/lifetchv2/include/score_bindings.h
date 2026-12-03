@@ -55,13 +55,12 @@ struct ScoreBindings {
     uint64_t terminalArgs;  // Per-AIV V1 queue arguments.
     uint64_t templates;     // Per-AIV V1 WQE templates.
     uint64_t terminalPosts; // Per-row/Q V1 publish records.
-    uint64_t routes;        // V1 output routing descriptor with inactive routes for V2.
     uint32_t tokenBytes;
     uint32_t outputStride;
     uint32_t resident;    // At most 65,536 slots per request.
     uint32_t lruCount;
 };
 
-static_assert(sizeof(ScoreBindings) == 31 * sizeof(uint64_t));
+static_assert(sizeof(ScoreBindings) == 30 * sizeof(uint64_t));
 
 }  // namespace lifetchv2

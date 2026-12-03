@@ -283,8 +283,6 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         jettys = words(jetty_fields)
         terminal_args = words(terminal_fields)
         templates = torch.frombuffer(template_bytes, dtype=torch.int32).to(device)
-        inactive_routes = words([0] * (32 * 2))
-        routes = words([0] * 20 + [inactive_routes.data_ptr()] * 2)
         terminal_posts = scratch((batch, QUERIES, 32))
 
         def fp8(*shape):
@@ -380,7 +378,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                          *(tensor.data_ptr() for tensor in work),
                          0,
                          post_state.data_ptr(), terminal_args.data_ptr(), templates.data_ptr(),
-                         terminal_posts.data_ptr(), routes.data_ptr(),
+                         terminal_posts.data_ptr(),
                          TOKEN_BYTES | (resident << 32), resident | (lru_count << 32)])
 
         def submit(on_stream):

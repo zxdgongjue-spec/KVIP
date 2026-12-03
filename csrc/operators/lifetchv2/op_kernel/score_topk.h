@@ -24,7 +24,6 @@ public:
     static constexpr uint32_t kCount = 2048;
     static constexpr uint32_t kChunk = 16384;
     static constexpr uint32_t kAlignment = 256;
-    static constexpr uint32_t kMaxResident = 65536;
 
     __aicore__ inline void Init(AscendC::TPipe& pipe) {
         using namespace AscendC;
@@ -104,11 +103,6 @@ public:
     __aicore__ inline AscendC::LocalTensor<uint32_t> MissBitmap() {
         return merge_.Get<uint32_t>();
     }
-
-    __aicore__ inline AscendC::LocalTensor<uint16_t> HitTags() {
-        return scratch_.Get<uint16_t>();
-    }
-
 
 private:
     __aicore__ inline void SubmitCopy(AscendC::GlobalTensor<uint16_t> input, uint32_t length,
