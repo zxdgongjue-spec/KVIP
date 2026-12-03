@@ -8,9 +8,8 @@
 namespace lifetchv2 {
 using namespace AscendC;
 
-// WQE packing from the production LIFetch terminal. Address-table values are
-// canonical DDR addresses, translated to the selected Jetty registration.
-__simd_vf__ inline void BuildReadWqes(uint32_t rt_tokenBytes,__ubuf__ uint32_t* remoteLow, __ubuf__ uint32_t* remoteHigh, __ubuf__ uint32_t* slots, __ubuf__ uint32_t* words,
+// V1 terminal descriptor construction and SQ writes from op_kernel/prefetch.h.
+__simd_vf__ inline void FinalBuild(uint32_t rt_tokenBytes,__ubuf__ uint32_t* remoteLow, __ubuf__ uint32_t* remoteHigh, __ubuf__ uint32_t* slots, __ubuf__ uint32_t* words,
     __ubuf__ uint32_t* config, uint32_t begin, uint32_t count, uint32_t total) {
     using namespace MicroAPI;
     auto all = CreateMask<uint32_t, MaskPattern::ALL>();
@@ -29,8 +28,8 @@ __simd_vf__ inline void BuildReadWqes(uint32_t rt_tokenBytes,__ubuf__ uint32_t* 
         Arange(sequenceSigned, int32_t(j));
         Adds(index, sequence, begin, mask);
         RegTensor<uint32_t> slot;
-        LoadAlign(slot, slots + j);
-        LoadAlign(remoteLo,remoteLow+j);LoadAlign(remoteHi,remoteHigh+j);
+        LoadAlign(slot, slots + begin + j);
+        LoadAlign(remoteLo,remoteLow+begin+j);LoadAlign(remoteHi,remoteHigh+begin+j);
         RegTensor<uint32_t> remoteDeltaLo, remoteDeltaHi, translatedLo;
         LoadAlign<uint32_t, LoadDist::DIST_BRC_B32>(remoteDeltaLo, config + 10);
         LoadAlign<uint32_t, LoadDist::DIST_BRC_B32>(remoteDeltaHi, config + 11);
@@ -122,19 +121,53 @@ __simd_vf__ inline void BuildReadWqes(uint32_t rt_tokenBytes,__ubuf__ uint32_t* 
     }
 }
 
-constexpr uint32_t kWqeBank = 64;
-constexpr uint32_t kWordsPerWqe = 16;
+__aicore__ inline bool WriteReservedWqes(uint32_t rt_tokenBytes, LocalTensor<uint32_t> slots, LocalTensor<uint32_t> words,
+    LocalTensor<uint32_t> remoteLow, LocalTensor<uint32_t> remoteHigh, LocalTensor<uint32_t> cfg,
+    uint32_t count, uint32_t bankSize, uint64_t originalHead) {
+    if(!count)return false;
+    auto cfg64=cfg.ReinterpretCast<uint64_t>();uint64_t head=originalHead;
+    uint32_t sqDepth=cfg.GetValue(17);uint64_t sqAddress=cfg64.GetValue(12);
+    SetFlag<HardEvent::S_V>(EVENT_ID0);WaitFlag<HardEvent::S_V>(EVENT_ID0);
+    GlobalTensor<uint32_t> sq;sq.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(sqAddress));
+    if(count<=bankSize){
+        FinalBuild(rt_tokenBytes,reinterpret_cast<__ubuf__ uint32_t*>(remoteLow.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint32_t*>(remoteHigh.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint32_t*>(slots.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint32_t*>(words.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()),0,count,count);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        uint32_t start=uint32_t(head)&(sqDepth-1),first=count<sqDepth-start?count:sqDepth-start;
+        DataCopy(sq[start*16],words,first*16);
+        if(first!=count)DataCopy(sq,words[first*16],(count-first)*16);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    }else{
+    for(uint32_t begin=0;begin<count;begin+=bankSize) {
+        uint32_t n=count-begin<bankSize?count-begin:bankSize;
+        FinalBuild(rt_tokenBytes,reinterpret_cast<__ubuf__ uint32_t*>(remoteLow.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint32_t*>(remoteHigh.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint32_t*>(slots.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint32_t*>(words.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()),begin,n,count);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        uint32_t start=uint32_t(head+begin)&(sqDepth-1),first=n<sqDepth-start?n:sqDepth-start;
+        DataCopy(sq[start*16],words,first*16);
+        if(first!=n)DataCopy(sq,words[first*16],(n-first)*16);
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    }
+    }
+    SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+    return true;
+}
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(kWqeBank) inline void GatherReadBank(
-    __gm__ uint32_t* tokens, __gm__ uint32_t* destinations, __gm__ uint64_t* addresses,
-    __ubuf__ uint32_t* low, __ubuf__ uint32_t* high, __ubuf__ uint32_t* slots,
-    uint32_t outputBase, uint32_t size) {
-    const uint32_t i = Simt::GetThreadIdx();
-    if (i < size) {
-        const uint64_t address = asc_ldcg(addresses + asc_ldcg(tokens + i));
-        low[i] = uint32_t(address);
-        high[i] = uint32_t(address >> 32);
-        slots[i] = outputBase + asc_ldcg(destinations + i);
+// V1 CommitTerminalPost publishes a single prefix. The V2 caller keeps the
+// pending count in its lane and drains the Jetty after the last request.
+__aicore__ inline void CommitTerminalPost(const __gm__ UrmaEntity* entity,
+    __gm__ UrmaQueueState* queue, uint64_t head, uint32_t first) {
+    if (first != 0) {
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        queue->sq_producer_index = head + first;
+        st_dev(uint32_t(head + first), reinterpret_cast<__gm__ uint32_t*>(entity->sq_db_va), 0);
     }
 }
 
@@ -149,71 +182,6 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void ValidateReadSources(
             asc_atomic_or(status, error);
         }
     }
-}
-
-// Post one row on its AIV's Jetty. The caller keeps enough SQ and CQ space
-// for the whole launch and drains the accumulated row completions at the end.
-// The final WQE of the row is the only WQE that requests a completion.
-__aicore__ inline void PostReadBatch(
-    const __gm__ UrmaEntity* entity, __gm__ UrmaQueueState* queue,
-    uint64_t registeredAddressDelta, uint64_t output, uint32_t tokenBytes,
-    __gm__ uint32_t* tokens, __gm__ uint32_t* destinations, __gm__ uint64_t* addresses,
-    uint32_t outputBase, LocalTensor<uint32_t> remoteLow, LocalTensor<uint32_t> remoteHigh,
-    LocalTensor<uint32_t> slots, LocalTensor<uint32_t> words, LocalTensor<uint32_t> config,
-    uint32_t count) {
-    const uint64_t head = queue->sq_producer_index;
-    const uint32_t depth = entity->sq_depth;
-    config.SetValue(1, 6U << 8);
-    config.SetValue(2, (entity->tp_id & 0xffffffU) | 0x1000000U);
-    config.SetValue(3, entity->remote_token_id & 0xfffffU);
-    const auto eid = reinterpret_cast<__gm__ const uint32_t*>(entity->remote_eid);
-    for (uint32_t i = 0; i < 4; ++i) {
-        config.SetValue(4 + i, eid[i]);
-    }
-    config.SetValue(8, entity->remote_token_value);
-    config.SetValue(9, 0);
-    auto config64 = config.ReinterpretCast<uint64_t>();
-    config64.SetValue(5, registeredAddressDelta);
-    config.SetValue(12, tokenBytes);
-    config.SetValue(13, entity->local_token_id);
-    config64.SetValue(7, output);
-    config.SetValue(16, uint32_t(head));
-    config.SetValue(17, depth);
-    SetFlag<HardEvent::S_V>(EVENT_ID0);
-    WaitFlag<HardEvent::S_V>(EVENT_ID0);
-
-    GlobalTensor<uint32_t> sq;
-    sq.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(entity->sq_va));
-    for (uint32_t begin = 0; begin < count; begin += kWqeBank) {
-        const uint32_t remaining = count - begin;
-        const uint32_t size = remaining < kWqeBank ? remaining : kWqeBank;
-        Simt::VF_CALL<GatherReadBank>(Simt::Dim3{kWqeBank, 1, 1},
-            tokens + begin, destinations + begin, addresses,
-            reinterpret_cast<__ubuf__ uint32_t*>(remoteLow.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t*>(remoteHigh.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t*>(slots.GetPhyAddr()), outputBase, size);
-        PipeBarrier<PIPE_V>();
-        BuildReadWqes(tokenBytes, reinterpret_cast<__ubuf__ uint32_t*>(remoteLow.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t*>(remoteHigh.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t*>(slots.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t*>(words.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint32_t*>(config.GetPhyAddr()), begin, size, count);
-        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-        const uint32_t start = uint32_t(head + begin) & (depth - 1);
-        const uint32_t first = size < depth - start ? size : depth - start;
-        DataCopy(sq[start * kWordsPerWqe], words, first * kWordsPerWqe);
-        if (first != size) {
-            DataCopy(sq, words[first * kWordsPerWqe], (size - first) * kWordsPerWqe);
-        }
-        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
-        WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-    }
-
-    SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
-    WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
-    queue->sq_producer_index = head + count;
-    st_dev(uint32_t(head + count), reinterpret_cast<__gm__ uint32_t*>(entity->sq_db_va), 0);
 }
 
 }  // namespace lifetchv2

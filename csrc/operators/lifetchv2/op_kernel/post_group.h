@@ -63,100 +63,72 @@ __aicore__ inline void PublishPost(__gm__ uint32_t* state, uint32_t stage,
     DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(line[0]);
 }
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void MarkHits(
-    __ubuf__ uint32_t* ids, uint32_t valid, uint32_t length, uint32_t resident, __gm__ uint32_t* map,
-    __gm__ uint32_t* claims, __gm__ uint32_t* hitSlots, __ubuf__ uint32_t* error) {
-    for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < valid; i += 512) {
-        const uint32_t token = ids[i];
-        if (token == lifetchv2::kUnmapped) continue;
+#include "terminal_pack.h"
+
+__simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PrepareV2Misses(
+    __ubuf__ uint32_t* ids, uint32_t valid, uint32_t length, uint32_t resident,
+    __gm__ uint32_t* residentMap, __ubuf__ uint32_t* input, __ubuf__ uint32_t* hits,
+    __ubuf__ uint32_t* counter) {
+    for (uint32_t pos = AscendC::Simt::GetThreadIdx(); pos < valid; pos += 512) {
+        const uint32_t token = ids[pos];
         if (token >= length) {
-            asc_atomic_or(error, 1U);
+            asc_atomic_or(counter + 8, 1U);
             continue;
         }
-        const uint32_t slot = lifetchv2::ResidentHit(asc_ldcg(map + token), resident);
+        const uint32_t slot = asc_ldcg(residentMap + token);
         if (slot < resident) {
-            asc_atomic_or(hitSlots + slot / 32, 1U << (slot % 32));
-            ids[i] = slot;
+            asc_atomic_or(hits + slot / 32, 1U << (slot % 32));
+            ids[pos] = slot;
         } else {
-            asc_atomic_max(claims + token, UINT32_MAX);
-            ids[i] = token | lifetchv2::kMissTokenTag;
+            input[asc_atomic_add(counter, 1U)] = token;
+            ids[pos] = token | lifetchv2::kMissTokenTag;
         }
     }
-    asc_threadfence();
 }
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ClaimMisses(
-    __ubuf__ uint32_t* ids, uint32_t valid, uint32_t q, __gm__ uint32_t* claims) {
-    for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < valid; i += 512) {
-        const uint32_t id = ids[i];
-        if (id != lifetchv2::kUnmapped && (id & lifetchv2::kMissTokenTag)) {
-            asc_atomic_min(claims + (id & ~lifetchv2::kMissTokenTag), q);
-        }
-    }
-    asc_threadfence();
-}
-
-__simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void CompactOwnedMisses(
-    __ubuf__ uint32_t* ids, uint32_t valid, uint32_t q, __gm__ uint32_t* claims,
-    __gm__ uint32_t* tokens, __ubuf__ uint32_t* count) {
-    for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < valid; i += 512) {
-        const uint32_t id = ids[i];
-        if (id == lifetchv2::kUnmapped || !(id & lifetchv2::kMissTokenTag)) continue;
-        const uint32_t token = id & ~lifetchv2::kMissTokenTag;
-        if (asc_ldcg(claims + token) == q) {
-            asc_stcg(tokens + asc_atomic_add(count, 1U), token);
-        }
-    }
-    asc_threadfence();
-}
-
-// One ordered LRU traversal assigns disjoint slots to the four compact lists.
-__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void AssignGroupSlots(
-    __gm__ uint32_t* lru, uint32_t lruCount, uint32_t resident, __gm__ uint32_t* hitSlots,
-    __gm__ uint32_t* tokens, __gm__ uint32_t* destinations, __gm__ uint32_t* claims,
-    __ubuf__ uint32_t* control) {
+// The V1 packer consumes a dense LRU prefix. Remove invalid, protected and
+// repeated slots from the V2 input, stopping at the four lists' upper bound.
+__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void PrepareV2Lru(
+    __gm__ uint32_t* source, uint32_t size, uint32_t resident, __ubuf__ uint32_t* protectedSlots,
+    __gm__ uint32_t* lru, uint32_t limit, __ubuf__ uint32_t* result) {
     const uint32_t lane = AscendC::Simt::GetThreadIdx();
-    uint32_t counts[4];
-    uint32_t total = 0, assigned = 0;
-    for (uint32_t q = 0; q < 4; ++q) {
-        counts[q] = control[4 + q];
-        total += counts[q];
-    }
-    for (uint32_t first = 0; first < lruCount && assigned < total; first += 32) {
+    uint32_t written = 0;
+    for (uint32_t first = 0; first < size && written < limit; first += 32) {
         const uint32_t i = first + lane;
-        const uint32_t slot = i < lruCount ? asc_ldcg(lru + i) : lifetchv2::kUnmapped;
-        bool available = slot < resident && !(asc_ldcg(hitSlots + slot / 32) & (1U << (slot % 32)));
+        const uint32_t slot = i < size ? asc_ldcg(source + i) : UINT32_MAX;
+        bool available = slot < resident && !(protectedSlots[slot / 32] & (1U << (slot % 32)));
         if (!asc_ballot(available)) continue;
         for (uint32_t earlier = 0; earlier < 32; ++earlier) {
-            const uint32_t previous = asc_shfl(slot, earlier);
-            available &= earlier >= lane || slot != previous;
+            const uint32_t prior = asc_shfl(slot, earlier);
+            available &= earlier >= lane || prior != slot;
         }
         const uint32_t mask = asc_ballot(available);
-        uint32_t ordinal = assigned + __popc(mask & ((1U << lane) - 1));
-        if (available && ordinal < total) {
-            uint32_t owner = 0;
-            while (ordinal >= counts[owner]) ordinal -= counts[owner++];
-            const uint32_t index = owner * kTopK + ordinal;
-            asc_atomic_or(hitSlots + slot / 32, 1U << (slot % 32));
-            asc_stcg(destinations + index, slot);
-            asc_stcg(claims + asc_ldcg(tokens + index), slot);
+        const uint32_t index = written + __popc(mask & ((1U << lane) - 1));
+        if (available && index < limit) {
+            asc_atomic_or(protectedSlots + slot / 32, 1U << (slot % 32));
+            asc_stcg(lru + index, slot);
         }
         asc_syncthreads();
-        asc_threadfence();
-        assigned += __popc(mask);
+        written += __popc(mask);
     }
-    if (!lane) control[0] = assigned < total ?
-        static_cast<uint32_t>(lifetchv2::LiduStatus::InsufficientSlots) : 0;
+    asc_threadfence();
+    if (!lane) result[0] = written < limit ? written : limit;
 }
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitQuerySlots(
-    __ubuf__ uint32_t* ids, uint32_t valid, __gm__ uint32_t* slots, __gm__ uint32_t* claims) {
+__simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
+    __ubuf__ uint32_t* ids, uint32_t valid, __gm__ uint32_t* mapping,
+    __ubuf__ uint32_t* packed, __ubuf__ uint32_t* packedSlots, uint32_t owned, uint32_t outputBase,
+    __gm__ uint32_t* tokens, __gm__ uint32_t* destinations) {
     for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < kTopK; i += 512) {
-        uint32_t entry = i < valid ? ids[i] : lifetchv2::kUnmapped;
-        if (entry != lifetchv2::kUnmapped && (entry & lifetchv2::kMissTokenTag)) {
-            entry = asc_ldcg(claims + (entry & ~lifetchv2::kMissTokenTag));
+        uint32_t entry = i < valid ? ids[i] : UINT32_MAX;
+        if (entry != UINT32_MAX && (entry & lifetchv2::kMissTokenTag)) {
+            entry = asc_ldcg(mapping + (entry & ~lifetchv2::kMissTokenTag));
         }
-        asc_stcg(slots + i, entry);
+        ids[i] = entry;
+        if (i < owned) {
+            asc_stcg(tokens + i, packed[i]);
+            asc_stcg(destinations + i, packedSlots[i] - outputBase);
+        }
     }
     asc_threadfence();
 }
@@ -168,7 +140,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const uint32_t group = lane / kQueries, q = lane % kQueries;
     const uint32_t groups = schedule.postAivs / kQueries;
     if (group >= schedule.batchPerRound) return;
-    constexpr uint32_t bank = kWqeBank;
+    constexpr uint32_t bank = 256;
+    const uint32_t hitWords = (args->resident + 255) / 256 * 8;
     constexpr uint32_t tile = kScoreTileTokens;
     const uint64_t stride = uint64_t((history + tile - 1) / tile) * tile;
 
@@ -177,11 +150,15 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     select.Init(pipe);
     TBuf<TPosition::VECCALC> work, postBuffer;
     pipe.InitBuffer(work, (2 * kReadyThreads + 2) * sizeof(uint64_t));
-    pipe.InitBuffer(postBuffer, (3 * bank + bank * kWordsPerWqe + 32) * sizeof(uint32_t));
+    pipe.InitBuffer(postBuffer, (4 * kTopK + 32) * sizeof(uint32_t));
     auto control = work.Get<uint32_t>();
     auto controlUb = reinterpret_cast<__ubuf__ uint32_t*>(control.GetPhyAddr());
     auto clocks = work.Get<uint64_t>();
     auto post = postBuffer.Get<uint32_t>();
+    auto lo = post[kTopK], hi = post[2 * kTopK], dest = post[3 * kTopK], cfg = post[4 * kTopK];
+    auto workspace = select.MissBitmap();
+    auto hits = select.HitTags().ReinterpretCast<uint32_t>();
+    auto hitUb = reinterpret_cast<__ubuf__ uint32_t*>(hits.GetPhyAddr());
 
     GlobalTensor<uint16_t> scores;
     scores.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(args->scores));
@@ -210,7 +187,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         for (uint32_t local = group; local < n; local += groups) {
             const uint32_t row = first + local, index = row * kQueries + q;
             const uint32_t length = lengths[local];
-            auto state = allState + row * kQueries * kPostWords;
+            auto state = allState + row * kStateWords;
             auto own = state + q * kPostWords;
             auto timings = trace ? trace + index : nullptr;
             uint32_t rank = 0;
@@ -274,62 +251,94 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             if (timings) timings->topkDone = GetSystemCycle();
 
             auto map = reinterpret_cast<__gm__ uint32_t*>(args->tokenToSlot) + mapBase;
-            auto claims = reinterpret_cast<__gm__ uint32_t*>(args->pendingSlots) + mapBase;
-            auto hits = reinterpret_cast<__gm__ uint32_t*>(args->hitSlots) + uint64_t(row) * ((args->resident + 255) / 256 * 8);
-            auto tokens = reinterpret_cast<__gm__ uint32_t*>(args->uniqueTokens);
-            auto destinations = reinterpret_cast<__gm__ uint32_t*>(args->destinations);
+            auto pending = reinterpret_cast<__gm__ uint32_t*>(args->pendingSlots) + mapBase;
+            auto tokens = reinterpret_cast<__gm__ uint32_t*>(args->uniqueTokens) + qBase;
+            auto destinations = reinterpret_cast<__gm__ uint32_t*>(args->destinations) + qBase;
+            auto denseLru = reinterpret_cast<__gm__ uint32_t*>(args->packedLru) + uint64_t(row) * args->resident;
+            auto addresses = reinterpret_cast<__gm__ uint64_t*>(args->addresses) + mapBase;
+            const uint64_t outputBase = uint64_t(row) * args->outputStride;
+            const uint32_t tokenBytes = args->tokenBytes;
+            GlobalTensor<uint32_t> hitGm;
+            hitGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->hitSlots) + uint64_t(row) * kQueries * hitWords);
             Duplicate(control, 0U, 16);
+            Duplicate(hits, 0U, hitWords);
             PipeBarrier<PIPE_ALL>();
             auto workers = Simt::Dim3{512,1,1};
-            Simt::VF_CALL<MarkHits>(workers, idsUb, valid, visible, args->resident, map, claims, hits, controlUb);
+            Simt::VF_CALL<PrepareV2Misses>(workers, idsUb, valid, visible, args->resident, map,
+                reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), hitUb, controlUb);
             PipeBarrier<PIPE_ALL>();
-            const uint32_t classifyError = control.GetValue(0);
-            PublishPost(own, Classified, classifyError, 0);
-            WaitPost(state, Classified, kQueries, control);
-            uint32_t status = 0;
+            const uint32_t misses = control.GetValue(0), classifyError = control.GetValue(8);
+            DataCopy(hitGm[q * hitWords], hits, hitWords);
+            PipeBarrier<PIPE_ALL>();
+            PublishPost(own, Classified, classifyError, misses);
+
+            uint32_t status = 0, capacity = 0;
+            auto cursor = state + kCursorLine * kPostWords;
+            if (!q) {
+                WaitPost(state, Classified, kQueries, control);
+                uint32_t limit = 0;
+                for (uint32_t i = 0; i < kQueries; ++i) {
+                    status |= control.GetValue(i);
+                    limit += control.GetValue(4 + i);
+                }
+                if (!status && limit) {
+                    auto temporaryHits = workspace[kTopK];
+                    for (uint32_t i = 1; i < kQueries; ++i) {
+                        DataCopy(temporaryHits, hitGm[i * hitWords], hitWords);
+                        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                        Or(hits.ReinterpretCast<uint16_t>(), hits.ReinterpretCast<uint16_t>(),
+                            temporaryHits.ReinterpretCast<uint16_t>(), 2 * hitWords);
+                        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+                        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+                    }
+                    PipeBarrier<PIPE_ALL>();
+                    auto lru = reinterpret_cast<__gm__ uint32_t*>(args->lru) + uint64_t(row) * args->lruCount;
+                    Simt::VF_CALL<PrepareV2Lru>(Simt::Dim3{32,1,1}, lru, args->lruCount, args->resident,
+                        hitUb, denseLru, limit, controlUb);
+                    PipeBarrier<PIPE_ALL>();
+                    capacity = control.GetValue(0);
+                }
+                if (outputBase + args->resident > UINT32_MAX) status |= 1U;
+                PublishPost(own, LruReady, status, capacity);
+            } else {
+                WaitPost(state, LruReady, 1, control);
+                status = control.GetValue(0);
+                capacity = control.GetValue(4);
+            }
+            uint32_t count = 0;
+            if (!status) {
+                Duplicate(control, 0U, 16);
+                PipeBarrier<PIPE_ALL>();
+                Simt::VF_CALL<PackUniqueLocal>(workers,
+                    reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), misses, q, pending,
+                    reinterpret_cast<__ubuf__ uint32_t*>(post.GetPhyAddr()), controlUb, cursor,
+                    addresses, reinterpret_cast<__ubuf__ uint32_t*>(lo.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint32_t*>(hi.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint32_t*>(dest.GetPhyAddr()), denseLru, capacity,
+                    controlUb + 8, state, uint32_t(outputBase));
+                PipeBarrier<PIPE_ALL>();
+                count = control.GetValue(0);
+                status = control.GetValue(8);
+            }
+            PublishPost(own, Compacted, status, count);
+            WaitPost(state, Compacted, kQueries, control);
             for (uint32_t i = 0; i < kQueries; ++i) status |= control.GetValue(i);
             if (!status) {
-                Simt::VF_CALL<ClaimMisses>(workers, idsUb, valid, q, claims);
+                Simt::VF_CALL<EmitV2Slots>(workers, idsUb, valid, pending,
+                    reinterpret_cast<__ubuf__ uint32_t*>(post.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint32_t*>(dest.GetPhyAddr()), count,
+                    uint32_t(outputBase), tokens, destinations);
                 PipeBarrier<PIPE_ALL>();
-            }
-            PublishPost(own, Claimed, status, 0);
-            WaitPost(state, Claimed, kQueries, control);
-            if (!status) {
-                Duplicate(control, 0U, 8);
-                PipeBarrier<PIPE_ALL>();
-                Simt::VF_CALL<CompactOwnedMisses>(workers, idsUb, valid, q, claims, tokens + qBase, controlUb);
-                PipeBarrier<PIPE_ALL>();
-            }
-            const uint32_t count = status ? 0 : control.GetValue(0);
-            PublishPost(own, Compacted, status, count);
-            if (q == 0) {
-                WaitPost(state, Compacted, kQueries, control);
-                if (!status) {
-                    auto lru = reinterpret_cast<__gm__ uint32_t*>(args->lru) + uint64_t(row) * args->lruCount;
-                    Simt::VF_CALL<AssignGroupSlots>(Simt::Dim3{32,1,1}, lru, args->lruCount, args->resident,
-                        hits, tokens + rowBase, destinations + rowBase, claims, controlUb);
-                    PipeBarrier<PIPE_ALL>();
-                    status = control.GetValue(0);
-                }
-                PublishPost(own, Assigned, status, count);
-            } else {
-                WaitPost(state, Assigned, 1, control);
-                status = control.GetValue(0);
-            }
-            if (!status) {
-                auto slots = reinterpret_cast<__gm__ uint32_t*>(args->outputSlots) + qBase;
-                Simt::VF_CALL<EmitQuerySlots>(workers, idsUb, valid, slots, claims);
+                GlobalTensor<uint32_t> slots;
+                slots.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->outputSlots));
+                DataCopy(slots[qBase], ids, kTopK);
                 PipeBarrier<PIPE_ALL>();
             }
             if (timings) timings->liduDone = GetSystemCycle();
-            tokens += qBase;
-            destinations += qBase;
             if (!status && queue->poisoned) {
                 status = static_cast<uint32_t>(lifetchv2::LiduStatus::TransportFailure);
             }
-            const uint64_t outputBase = uint64_t(row) * args->outputStride;
-            const uint32_t tokenBytes = args->tokenBytes;
-            auto addresses = reinterpret_cast<__gm__ uint64_t*>(args->addresses) + mapBase;
             if (!status && count) {
                 const uint32_t depth = entity->sq_depth;
                 const uint64_t used = queue->sq_producer_index - initialHead;
@@ -358,10 +367,24 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             WaitPost(state, Validated, kQueries, control);
             for (uint32_t i = 0; i < kQueries; ++i) status |= control.GetValue(i);
             if (!status && count) {
-                PostReadBatch(entity, queue, jetty->registeredAddressDelta,
-                    entity->local_hbm_address, tokenBytes, tokens, destinations, addresses,
-                    uint32_t(outputBase), post, post[bank], post[2 * bank], post[3 * bank],
-                    post[3 * bank + bank * kWordsPerWqe], count);
+                const uint64_t head = queue->sq_producer_index;
+                cfg.SetValue(1, 6U << 8);
+                cfg.SetValue(2, (entity->tp_id & 0xffffffU) | 0x1000000U);
+                cfg.SetValue(3, entity->remote_token_id & 0xfffffU);
+                const auto eid = reinterpret_cast<__gm__ const uint32_t*>(entity->remote_eid);
+                for (uint32_t i = 0; i < 4; ++i) cfg.SetValue(4 + i, eid[i]);
+                cfg.SetValue(8, entity->remote_token_value);
+                cfg.SetValue(9, 0);
+                auto cfg64 = cfg.ReinterpretCast<uint64_t>();
+                cfg64.SetValue(5, jetty->registeredAddressDelta);
+                cfg.SetValue(12, tokenBytes);
+                cfg.SetValue(13, entity->local_token_id);
+                cfg64.SetValue(7, entity->local_hbm_address);
+                cfg.SetValue(16, uint32_t(head));
+                cfg.SetValue(17, entity->sq_depth);
+                cfg64.SetValue(12, entity->sq_va);
+                WriteReservedWqes(tokenBytes, dest, workspace, lo, hi, cfg, count, bank, head);
+                CommitTerminalPost(entity, queue, head, count);
                 ++pendingCompletions;
             }
             if (timings) timings->postDone = GetSystemCycle();
@@ -378,7 +401,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         if (g >= schedule.RowCount(round)) --round;
         const uint32_t last = g + (schedule.RowCount(round) - 1 - g) / groups * groups;
         const uint32_t row = schedule.FirstRow(round) + last;
-        WaitPost(allState + row * kQueries * kPostWords, Posted, kQueries, control);
+        WaitPost(allState + row * kStateWords, Posted, kQueries, control);
     }
     const auto completion = DrainQueue(entity, queue, pendingCompletions);
     const uint64_t cqDone = trace ? GetSystemCycle() : 0;
@@ -394,7 +417,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
         for (uint32_t local = group; local < n; local += groups) {
             const uint32_t row = first + local, index = row * kQueries + q;
-            auto state = allState + row * kQueries * kPostWords;
+            auto state = allState + row * kStateWords;
             PublishPost(state + q * kPostWords, Completed, rowErrors[row], rowMisses[row], completion.error != 0);
             WaitPost(state, Completed, kQueries, control);
             uint32_t status = 0, total = 0;

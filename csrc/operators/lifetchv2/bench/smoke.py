@@ -174,8 +174,9 @@ def run(config, report):
         scores = torch.empty((batch, QUERIES, history), dtype=torch.int16, device=device)
         ready = torch.empty((batch, 2 * (config.aic_count - lanes // 2), 16),
                             dtype=torch.int64, device=device)
-        post_state = scratch((batch, QUERIES, 32))
-        hit_slots = scratch((batch, (resident + 255) // 256 * 8))
+        post_state = scratch((batch, 13, 32))
+        hit_slots = scratch((batch, QUERIES, (resident + 255) // 256 * 8))
+        packed_lru = scratch((batch, resident))
         selected = scratch((batch, QUERIES, TOPK))
         mapping = scratch((batch, history))
         initial_lru = torch.arange(resident, dtype=torch.int32).repeat(batch, 1)
@@ -223,7 +224,7 @@ def run(config, report):
         binding = words([*(tensor.data_ptr() for tensor in inputs), 0,
                          *(tensor.data_ptr() for tensor in work),
                          post_trace.data_ptr() if post_trace is not None else 0,
-                         post_state.data_ptr(), hit_slots.data_ptr(),
+                         post_state.data_ptr(), hit_slots.data_ptr(), packed_lru.data_ptr(),
                          TOKEN_BYTES | (resident << 32), resident | (resident << 32)])
 
         def submit(on_stream):

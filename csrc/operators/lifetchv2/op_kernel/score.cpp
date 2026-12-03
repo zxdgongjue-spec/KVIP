@@ -104,7 +104,7 @@ extern "C" __global__ __aicore__ void lifetch_v2(
 }
 
 extern "C" __global__ __aicore__ void lifetch_v2_reset_ready(
-    GM_ADDR bindings, uint32_t wordsPerRow, uint32_t rows) {
+    GM_ADDR bindings, uint32_t wordsPerRow, uint32_t rows, uint32_t history) {
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     if ASCEND_IS_AIV {
@@ -112,11 +112,10 @@ extern "C" __global__ __aicore__ void lifetch_v2_reset_ready(
         const uint32_t row = GetBlockIdx();
         if (row >= rows) return;
         const auto args = reinterpret_cast<__gm__ const lifetchv2::ScoreBindings*>(bindings);
-        const uint32_t hitWords = (args->resident + 255) / 256 * 8;
         TPipe pipe;
         TBuf<TPosition::VECCALC> buffer;
-        constexpr uint32_t stateWords = lifetchv2::kPostQueries * lifetchv2::kPostLineWords;
-        const uint32_t zeroWords = wordsPerRow < stateWords ? stateWords : wordsPerRow;
+        constexpr uint32_t stateWords = kStateWords;
+        constexpr uint32_t zeroWords = 4096;
         pipe.InitBuffer(buffer, zeroWords * sizeof(uint32_t));
         auto zeros = buffer.Get<uint32_t>();
         Duplicate(zeros, 0U, zeroWords);
@@ -127,9 +126,14 @@ extern "C" __global__ __aicore__ void lifetch_v2_reset_ready(
         DataCopy(output[row * wordsPerRow], zeros, wordsPerRow);
         output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->postState));
         DataCopy(output[row * stateWords], zeros, stateWords);
-        output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->hitSlots));
-        for (uint32_t offset = 0; offset < hitWords; offset += wordsPerRow) {
-            DataCopy(output[row * hitWords + offset], zeros, Shorter(hitWords - offset, wordsPerRow));
+        PipeBarrier<PIPE_ALL>();
+        Duplicate(zeros, UINT32_MAX, zeroWords);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->pendingSlots));
+        for (uint32_t offset = 0; offset < history; offset += zeroWords) {
+            const uint32_t count = Shorter(history - offset, zeroWords);
+            DataCopy(output[uint64_t(row) * history + offset], zeros, count);
         }
         PipeBarrier<PIPE_ALL>();
         pipe.Destroy();
