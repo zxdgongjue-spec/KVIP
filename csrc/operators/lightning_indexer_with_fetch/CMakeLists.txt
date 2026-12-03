@@ -10,7 +10,17 @@ if(NOT EXISTS "${KVAF_INCLUDE}/kvaf_batch_get_device.h")
   message(FATAL_ERROR "Set KVAF_INCLUDE to the patched KVAF aiv_batch_get/include directory")
 endif()
 set(KVIP_FUSE_QUERY_WORK ON)
-include(${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake)
+set(KVIP_ASCENDC_CMAKE_ROOT
+    "${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake"
+    CACHE PATH "AscendC CMake module root")
+
+if(NOT EXISTS "${KVIP_ASCENDC_CMAKE_ROOT}/ascendc.cmake")
+    message(FATAL_ERROR
+        "Invalid KVIP_ASCENDC_CMAKE_ROOT: "
+        "${KVIP_ASCENDC_CMAKE_ROOT}")
+endif()
+
+include("${KVIP_ASCENDC_CMAKE_ROOT}/ascendc.cmake")
 set(KVIP_OUTPUT_WORKER ON)
 if(KVIP_OUTPUT_WORKER AND NOT KVIP_FUSE_QUERY_WORK)
   message(FATAL_ERROR "KVIP_OUTPUT_WORKER requires KVIP_FUSE_QUERY_WORK")
