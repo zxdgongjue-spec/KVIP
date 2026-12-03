@@ -31,6 +31,8 @@ int main() {
                   "KVAF Queue ABI");
     static_assert(sizeof(KvafBatchGetCoreStatus) == KVAF_AIV_BATCH_GET_STATUS_BYTES,
                   "KVAF CoreStatus ABI");
+    static_assert(sizeof(KvafBatchGetDirectUrmaEntity) == 192,
+                  "KVAF Entity ABI");
 
     std::puts("=== ABI TYPE SIZES / ALIGNMENTS ===");
     TYPE(rotating::RuntimeShape);
