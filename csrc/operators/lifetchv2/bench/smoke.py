@@ -214,6 +214,8 @@ def run(config, report):
         inputs = (query, key, weights, qscale, kscale, qlength, klength, page_table, scores, ready, selected)
         work = (mapping, lru, pending, tokens, destinations, slots, status, misses, addresses, inverse, jettys)
         post_trace = torch.zeros((batch, 16), dtype=torch.int64, device=device) if config.post_trace else None
+        if config.topk_detail:
+            post_trace[:, 15].fill_(1)
         binding = words([*(tensor.data_ptr() for tensor in inputs), 0,
                          *(tensor.data_ptr() for tensor in work),
                          post_trace.data_ptr() if post_trace is not None else 0,
@@ -355,6 +357,13 @@ def run(config, report):
                       for start, end in ((0, 1), (1, 2), (2, 3), (0, 3))),
                 ]
                 report(f"{first // lanes + 1} | " + " | ".join(scaled(value) for value in fields))
+            if config.topk_detail:
+                report("Round | Load + prefix | Block TopK | Cross-block merge | HBM write | Other")
+                for first in range(0, batch, lanes):
+                    rows = values[first:first + lanes]
+                    totals = [mean(row[index] for row in rows) for index in range(10, 14)]
+                    remaining = mean(row[1] - row[0] for row in rows) - sum(totals)
+                    report(f"{first // lanes + 1} | " + " | ".join(scaled(v) for v in (*totals, remaining)))
             last_rows = values[max(0, batch - lanes):]
             cq = [row[5] - row[4] for row in last_rows]
             report(f"Terminal CQ (last output to CQ done): min={scaled(min(cq))} "
@@ -409,6 +418,7 @@ def main():
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--iterations", type=int, default=3)
     parser.add_argument("--post-trace", action="store_true", help="Print final invocation phase timing")
+    parser.add_argument("--topk-detail", action="store_true", help="Synchronize and time internal TopK stages")
     parser.add_argument("--clock-mhz", type=float, help="Calibrated GetSystemCycle MHz for trace conversion")
     parser.add_argument("--post-limit-us", type=float, help="Check the maximum ready-to-post time over rows")
     parser.add_argument("--graph", action="store_true", help="Capture and replay the reset and V2 launch")
@@ -430,6 +440,8 @@ def main():
         parser.error("--post-limit-us requires a positive limit, --post-trace and --clock-mhz")
     if config.profile_dir is not None and (not config.graph or config.profile_iterations < 1):
         parser.error("--profile-dir requires --graph and positive --profile-iterations")
+    if config.topk_detail:
+        config.post_trace = True
     mode = "graph" if config.graph else "eager"
     log = config.native_log or Path(f"lifetchv2-{mode}-{os.getpid()}.log")
     print(f"Detailed log: {log.resolve()}", flush=True)

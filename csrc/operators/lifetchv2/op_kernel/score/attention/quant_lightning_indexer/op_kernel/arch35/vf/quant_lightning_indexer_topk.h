@@ -60,12 +60,17 @@ public:
 
     __aicore__ inline void operator()(LocalTensor<uint16_t> &mrgValueLocal, LocalTensor<uint32_t> &qliIndicesOut,
                                       LocalTensor<uint16_t> &hisValueLocal, uint32_t s2SeqLen, uint32_t loopIdx,
-                                      uint32_t s2LoopNum)
+                                      uint32_t s2LoopNum, uint64_t* timing = nullptr)
     {
+        const uint64_t selectBegin = timing ? AscendC::GetSystemCycle() : 0;
         if (s2LoopNum == 1) {
             topkb16gather::LiTopKVF<false>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal, idxHighLocal,
                                            idxLowLocal, nkValueLocal, qliTopKCount, s2SeqLen);
             PipeBarrier<PIPE_V>();
+            if (timing) {
+                PipeBarrier<PIPE_ALL>();
+                timing[0] += AscendC::GetSystemCycle() - selectBegin;
+            }
             Cast(qliIndicesOut, tmpIndexLocal, RoundMode::CAST_NONE, qliTopKCount);
             return;
         }
@@ -74,17 +79,30 @@ public:
             topkb16gather::LiTopKVF<true>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal, idxHighLocal,
                                           idxLowLocal, nkValueLocal, qliTopKCount, s2SeqLen);
             PipeBarrier<PIPE_V>();
+            if (timing) {
+                PipeBarrier<PIPE_ALL>();
+                timing[0] += AscendC::GetSystemCycle() - selectBegin;
+            }
             Cast(hisIndexLocal[(loopIdx + 1) % 2], tmpIndexLocal, RoundMode::CAST_NONE,
                  qliTopKCount); // 2: 双缓冲的“对侧”Bank
         } else {
             topkb16gather::LiTopKVF<true>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal, idxHighLocal,
                                           idxLowLocal, nkValueLocal, qliTopKCount, s2SeqLen);
             PipeBarrier<PIPE_V>();
+            if (timing) {
+                PipeBarrier<PIPE_ALL>();
+                timing[0] += AscendC::GetSystemCycle() - selectBegin;
+            }
+            const uint64_t mergeBegin = timing ? AscendC::GetSystemCycle() : 0;
             topkb16gather::LiTopKGatherVF(hisIndexLocal[(loopIdx + 1) % 2], hisValueLocal, // 2: 双缓冲的Bank
                                           mrgValueLocal, tmpIndexLocal, hisIndexLocal[loopIdx % 2], // 2: 双缓冲的Bank
                                           qliTopKCount,
                                           loopIdx * qliTrunkLength - QLICommon::Align(qliTopKCount, (uint32_t)256),
                                           s2SeqLen); // 256: 硬件对齐粒度
+            if (timing) {
+                PipeBarrier<PIPE_ALL>();
+                timing[1] += AscendC::GetSystemCycle() - mergeBegin;
+            }
             if (loopIdx == s2LoopNum - 1) {
                 PipeBarrier<PIPE_V>();
                 if ((loopIdx + 1) % 2 == 1) { // 1: 直接访问 Bank 1; 2: 双缓冲总数

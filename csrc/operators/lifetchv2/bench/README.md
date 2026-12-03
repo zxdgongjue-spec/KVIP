@@ -57,6 +57,14 @@ and the fused kernel, plus the gap between them. Graph input copies
 before the ready reset are outside that span. For kernel performance
 without extra device timestamps, omit `--post-trace` in the profiler run.
 
+Use `--topk-detail` to print the per-round breakdown of score loading
+and prefix preparation, block selection, cross-block merge, and final
+HBM writeback. This option enables post tracing and adds diagnostic
+pipeline barriers. Use a separate run without this option for
+production timing. Changing `--batch-per-round` also changes score
+worker allocation and overlap, even when BS and the generated input
+stay fixed.
+
 Append `--post-trace` to report per-round score scheduling spans and per-row
 TopK, LIDU, validation and URMA submission, output, and CQ times for the
 final invocation. Score spans run from the first scoring AIV entering the

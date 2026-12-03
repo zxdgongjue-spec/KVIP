@@ -26,7 +26,7 @@ public:
     }
 
     __aicore__ inline AscendC::LocalTensor<uint32_t> Select(
-        AscendC::GlobalTensor<uint16_t> input, uint32_t length) {
+        AscendC::GlobalTensor<uint16_t> input, uint32_t length, uint64_t* timing = nullptr) {
         using namespace AscendC;
         auto indices = indices_.Get<uint32_t>();
         if (length <= kCount) {
@@ -48,6 +48,7 @@ public:
             const uint32_t size = remaining < kChunk ? remaining : kChunk;
             const uint32_t prefix = i ? kCount : 0;
             const uint32_t aligned = (size + kAlignment - 1) / kAlignment * kAlignment;
+            const uint64_t loadBegin = timing ? GetSystemCycle() : 0;
             if (i) {
                 DataCopy(merged, scores, kCount);
             }
@@ -62,7 +63,11 @@ public:
             DataCopyPad(merged[prefix], input[start], copy, pad);
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            topk_(merged, indices, scores, prefix + aligned, i, chunks);
+            if (timing) {
+                PipeBarrier<PIPE_ALL>();
+                timing[0] += GetSystemCycle() - loadBegin;
+            }
+            topk_(merged, indices, scores, prefix + aligned, i, chunks, timing ? timing + 1 : nullptr);
         }
         PipeBarrier<PIPE_ALL>();
         return indices;

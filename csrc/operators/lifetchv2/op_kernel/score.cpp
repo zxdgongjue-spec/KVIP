@@ -108,6 +108,8 @@ __aicore__ inline void RunPost(
             trace[row].scoreEnd = scoreEnd;
         }
         const uint32_t length = Shorter(keyLengths[row], history);
+        const bool topkDetail = trace && trace[row].topkDetail;
+        uint64_t topkTicks[3]{};
         uint32_t validCounts[kQueries]{};
         bool hasVisible = false;
         for (uint32_t query = 0; query < kQueries; ++query) {
@@ -116,7 +118,7 @@ __aicore__ inline void RunPost(
                 (queryEnds ? Shorter(length, queryEnds[index]) : length) : 0;
             validCounts[query] = Shorter(valid, topk);
             hasVisible |= valid != 0;
-            auto indices = select.Select(scores[uint64_t(index) * scoreStride], valid);
+            auto indices = select.Select(scores[uint64_t(index) * scoreStride], valid, topkDetail ? topkTicks : nullptr);
             // Retain all four selections in UB. The GM copy is the public
             // token output, and LIDU consumes the same UB row in place.
             DataCopy(selected[query * topk], indices, topk);
@@ -126,9 +128,17 @@ __aicore__ inline void RunPost(
         const uint64_t mapBase = uint64_t(row) * history;
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        const uint64_t writeBegin = topkDetail ? GetSystemCycle() : 0;
         DataCopy(output[selectedBase], selected, lifetchv2::kRowTopK);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        if (topkDetail) {
+            PipeBarrier<PIPE_ALL>();
+            trace[row].topkLoad = topkTicks[0];
+            trace[row].topkSelect = topkTicks[1];
+            trace[row].topkMerge = topkTicks[2];
+            trace[row].topkWrite = GetSystemCycle() - writeBegin;
+        }
         if (trace) trace[row].topkDone = GetSystemCycle();
         auto map = reinterpret_cast<__gm__ uint32_t*>(args->tokenToSlot) + mapBase;
         auto tokens = reinterpret_cast<__gm__ uint32_t*>(args->uniqueTokens) + selectedBase;

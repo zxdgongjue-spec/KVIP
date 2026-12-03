@@ -16,6 +16,9 @@ struct JettyBinding {
 struct alignas(128) PostTrace {
     uint64_t ready, topkDone, liduDone, postDone, outputDone, cqDone, commitDone, classifyDone;
     uint64_t scoreBegin, scoreEnd;
+    uint64_t topkLoad, topkSelect, topkMerge, topkWrite;
+    uint64_t reserved;
+    uint64_t topkDetail;  // Caller-owned diagnostic switch.
 };
 static_assert(sizeof(PostTrace) == 128);
 
