@@ -183,3 +183,20 @@ bash tests/operators/lifetch/run_bs32_group16_a5.sh --trace
 `--trace` 导出 msprof 和宽批业务轨迹，分组图用 `LIFETCH_BS32_GROUP_*_REPLAY` 定位。
 分组各臂的 `group16_diagnostics.json` 记录另一次独立诊断回放的提交/CQ 时间戳及 W4 预取中未入最终 Top2048 并集的 token 数。
 `--overlap` 增加双流实验臂。计时同时报告组 1 Score 和组 0 Terminal 内核区间的交集，硬件资源竞争由 A5 实测判定。
+
+## MR55 LIFetchV2 BS32 业务轨迹对照
+
+`run_mr55_bs32_trace_a5.sh` 对比 `fcfd921` 与 `4cf47e9`。两臂使用同一 V2 夹具。前者早于 MR55 的 TopK 双缓冲、评分调度和 URMA Post/CQ 优化，后者固定为本轮核验的 MR55 提交。每臂的 `native_chain` 另行给出同数据的原生串行参考。固定 BS32、Q4、H128K、R16K、32 heads、miss 10%、seed 43、每轮 4 请求和 16 个 Post AIV。
+
+在宿主机准备并共享两个干净 checkout。`KVIP_MR55_ROOT` 指向 `4cf47e9`；`KVIP_MR55_BEFORE_ROOT` 指向 `fcfd921`，默认取 `${KVIP_MR55_ROOT}-before`。在 A5 容器加载 CANN，设置 `KVIP_A5_DEVICE`、`KVIP_KVAF_ROOT` 和 `KVIP_LIDU_ROOT`，后两项指向已构建的 KVAF 根目录和 LIDU 算子目录。设置 `KVAF_SERVER` 会复用指定服务，省略则启动临时服务。
+
+```bash
+bash tests/operators/lifetch/run_mr55_bs32_trace_a5.sh --dry-run
+bash tests/operators/lifetch/run_mr55_bs32_trace_a5.sh
+```
+
+每臂只跑一个场景，两次 Event 采样，一次诊断和一次 TopK 细分回放。共用的测试侧采集适配器保留两棵算子源码。它在诊断发射处写入 MSTX，读取已有的 AIV 分片时间戳，并核对 Q/K、权重、scale、页表及初始 cache 映射的指纹。两臂均完成 KV/Index 校验且输入指纹一致后才导出对照。
+
+- `AB_ROOT/lifetch_business_comparison.json` 可在 Perfetto 对齐到各臂首个 Score。`before/`、`after/` 下另有独立 `lifetch_business_trace.json`，覆盖 AIV 评分发布、逐 Q TopK/LIDU/Post/CQ 和状态提交。
+- `before/msprof/`、`after/msprof/` 保留原始设备轨迹和 PMU。搜索 `LIFETCH_MR55_V2_DIAGNOSTIC` 识别业务诊断对应的回放，`LIFETCH_MR55_V2_TOPK_DETAIL` 属于第二次回放。逐核业务轨迹对 AIC 只标出与 AIV 的逻辑配对。Cube/FixPipe 硬件活动以各臂实际导出的 msprof 为准。
+- `summary.json` 包含 Get、阶段诊断耗时和外层 profiler 下采得的 NPU Event p50。业务图横轴按 `KVIP_A5_TRACE_TICKS_PER_US` 换算，默认使用 A5 的 1,000 ticks/µs 名义值。原始 `v2_timeline.json` 保留设备 ticks。最终性能收益用独立的无打点计时确认。
