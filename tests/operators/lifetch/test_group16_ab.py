@@ -8,7 +8,7 @@ from support.group16_ab import exact_overlap_invocations, group_bindings, initia
 from support.workloads import ReplayPagePlan, ReplayRound
 
 
-@pytest.mark.parametrize('arm,windows', [('group_window', 4), ('group_exact', 0), ('group_exact_overlap', 0)])
+@pytest.mark.parametrize('arm,windows', [('group_window', 4), ('group_window_w0', 4), ('group_exact', 0), ('group_exact_overlap', 0)])
 def test_config_uses_explicit_windows_and_full_graph(tmp_path, arm, windows):
     initialize(tmp_path, 'timing', arm, '0', '/kvaf', '127.0.0.1:28885')
     config = json.loads((tmp_path / 'config.json').read_text())
@@ -43,7 +43,8 @@ def test_overlap_uses_kernel_intersection_and_checks_post_dependencies():
                  'topk_resolve_update': [(16, 27), (34, 40)]}
     result = exact_overlap_invocations({'intervals_us': intervals}, 1)
     assert result['stages'] == dict(hot_us=5, threshold_us=5, cold_service_us=16,
-                                    terminal_us=17, group1_score_overlaps_group0_terminal_us=8)
+                                    terminal_us=17, group0_terminal_us=11, group1_li_us=13,
+                                    group1_score_overlaps_group0_terminal_us=8)
     intervals['topk_resolve_update'][-1] = (28, 40)
     with pytest.raises(ValueError, match='stream dependency order'):
         exact_overlap_invocations({'intervals_us': intervals}, 1)

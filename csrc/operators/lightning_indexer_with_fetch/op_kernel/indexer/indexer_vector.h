@@ -439,6 +439,15 @@ private:
         DataCopy(windowScores,scoreOutLocal_,2048);DataCopy(windowIds,indicesOutLocal_,2048);
         SetFlag<HardEvent::MTE3_S>(EVENT_ID5);WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
 #endif
+#if KVIP_GROUP16_W0_PROGRESS && !V9_UBMEM
+        // Per-query threshold lanes own separate progress cache lines.
+        // W0 can consume the resident prefix before Cold publishes either shard.
+        const bool group16W0 = !publishProgress && runtimeShape_.batch == 16 &&
+            runtimeShape_.aicCount == 32 && runtimeShape_.indexHeads == 32 &&
+            runtimeShape_.history == 131072 && runtimeShape_.resident == 16384 &&
+            runtimeShape_.rounds == 4 && rotating::UseSequenceSplit(runtimeShape_);
+        publishProgress = publishProgress || group16W0;
+#endif
         if (publishProgress) {
             SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
             auto ready = reinterpret_cast<__gm__ uint32_t*>(context->progress)+query*32;

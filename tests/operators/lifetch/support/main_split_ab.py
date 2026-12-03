@@ -25,7 +25,9 @@ def split_profile(samples):
         gap = second['start_us'] - first['end_us']
         if gap < 0:
             raise ValueError('The pair of BS16 invocations must share ordered graph execution')
-        stages = dict(between_halves_us=gap)
+        stages = dict(between_halves_us=gap, group1_score_overlaps_group0_terminal_us=0.0,
+                      group0_terminal_us=first['stages_us']['topk_resolve_update'],
+                      group1_li_us=sum(end - start for start, end in second['intervals_us']['li']))
         for item in (first, second):
             li = item['intervals_us']['li']
             if len(li) != 3:
@@ -69,8 +71,16 @@ def measure_split(torch, states, stream, inputs, mode, directory, replay, graph,
     windows = 0 if arm in ('group_exact', 'group_exact_overlap') else 4
     groups = None
     parser = None
+    w0_progress = False
     if arm:
-        from group16_ab import OVERLAP, REQUESTS, exact_overlap_invocations
+        from group16_ab import OVERLAP, REQUESTS, W0, WINDOW_ARMS, exact_overlap_invocations
+
+        if arm in WINDOW_ARMS:
+            library = Path(states[0].rotating.library._name)
+            receipt = json.loads(library.with_name('complete.json').read_text())
+            w0_progress = receipt.get('KVIP_GROUP16_W0_PROGRESS') == 'ON'
+            if w0_progress != (arm == W0):
+                raise ValueError(f'W0 build option does not match {arm}: {library}')
 
         groups = [[int(identity[1]) for identity in state.initial.identities] for state in states]
         if any(tuple(rows) != REQUESTS[i % 2] for i, rows in enumerate(groups)):
@@ -103,7 +113,8 @@ def measure_split(torch, states, stream, inputs, mode, directory, replay, graph,
         traffic = split_traffic(states, windows)
         audit = grouped_diagnostic_replay(states, diagnostic_forward, directory, windows) if arm else None
         return dict(timing_protocol='external_msprof', replay_marker=marker, traffic=traffic, graph_calls=1,
-                    actual_windows=windows, request_groups=groups, window_membership_audit=audit)
+                    actual_windows=windows, request_groups=groups, window_membership_audit=audit,
+                    group16_w0_progress=w0_progress)
 
     start, finish = [torch.npu.Event(enable_timing=True) for _ in range(2)]
     samples, traffic = [], []
@@ -124,15 +135,16 @@ def measure_split(torch, states, stream, inputs, mode, directory, replay, graph,
     stages = profile['stages'] if parser else split_profile(profile['samples'])
     return dict(**timing_summary(samples), timing_protocol='event_only', graph_calls=len(states) // 2,
                 measured_graphs=len(samples), traffic=traffic, profiler_traffic=split_traffic(states, windows),
-                stages=stages, stage_trace=profile['trace'], actual_windows=windows, request_groups=groups)
+                stages=stages, stage_trace=profile['trace'], actual_windows=windows,
+                request_groups=groups, group16_w0_progress=w0_progress)
 
 
 def grouped_diagnostic_replay(states, diagnostic_forward, directory, windows):
     from diagnostics import algorithm_after, algorithm_before
     from reporting import atomic_json
 
-    requests, terminal = [], []
-    for state in states:
+    requests, terminal, service = [], [], []
+    for group, state in enumerate(states):
         state.reset()
         state.forward.set_diagnostics(True)
         before = algorithm_before(state.rotating) if windows else None
@@ -143,6 +155,18 @@ def grouped_diagnostic_replay(states, diagnostic_forward, directory, windows):
             result = algorithm_after(state.rotating, before, admissions=state.forward.events_src.cpu().numpy())
             if 'error' in result:
                 raise ValueError(f'Prefetch identity audit failed: {result}')
+            events = state.rotating.events.cpu().numpy().reshape(-1, 128).view('<u8')
+            lanes = state.rotating.service_lanes
+            for window in range(windows):
+                for lane in range(lanes):
+                    event = events[window * lanes + lane]
+                    service.append(dict(group=group, window=window, lane=lane,
+                                        posted_count=int(event[10]),
+                                        predecessor_begin_tick=int(event[4]),
+                                        advance_begin_tick=int(event[13]), advance_end_tick=int(event[14]),
+                                        post_ticks=int(event[7]),
+                                        first_doorbell_tick=int(event[11]) or None,
+                                        last_doorbell_tick=int(event[12]) or None))
             for row in result['requests']:
                 row.pop('prefetch_transfers', None)
                 row['request'] = int(state.initial.identities[row['request']][1])
@@ -157,7 +181,7 @@ def grouped_diagnostic_replay(states, diagnostic_forward, directory, windows):
         state.validate(state.initial)
         state.forward.set_diagnostics(False)
     result = dict(requests=requests, unused=sum(row['unused_prefetch'] for row in requests),
-                  terminal=terminal, source='separate serial instrumented replay, raw device counter ticks')
+                  terminal=terminal, service=service, source='separate serial instrumented replay, raw device counter ticks')
     atomic_json(directory / 'group16_diagnostics.json', result)
     return result
 
@@ -180,7 +204,8 @@ def initialize(case, mode, device, kvaf_root, server):
 
 def checked(case, arm, mode, *, grouped=False):
     config = json.loads((case / 'config.json').read_text())
-    expected = FIXTURE | {'intermediate_fetches': 0} if grouped and arm != 'group_window' else FIXTURE
+    exact = arm in ('group_exact', 'group_exact_overlap')
+    expected = FIXTURE | {'intermediate_fetches': 0} if grouped and exact else FIXTURE
     if any(config[key] != value for key, value in expected.items()):
         raise ValueError(f'Unexpected fixture settings for {arm}: {case}')
     main = arm == 'main_split' or grouped
@@ -230,6 +255,10 @@ def checked(case, arm, mode, *, grouped=False):
             if not any(re.fullmatch(kernel + suffix, name.lower()) for name in names):
                 raise ValueError(f'msprof is missing {kernel}: {case}')
     fixture = case / 'miss10/fixture'
+    if grouped and arm in ('group_window', 'group_window_w0'):
+        expected_w0 = arm == 'group_window_w0'
+        if timing.get('group16_w0_progress', False) is not expected_w0:
+            raise ValueError(f'Unexpected compiled W0 switch for {arm}: {case}')
     return dict(arm=arm, case=str(case), timing=timing, device=config['device'],
                 fixture={name: sha256((fixture / name).read_bytes()).hexdigest() for name in FILES},
                 traffic_stable=all(call == counts[0] for call in counts),
@@ -247,7 +276,7 @@ def compare(output, mode, paths):
     write_comparison(output, mode, legs, ORDER)
 
 
-def write_comparison(output, mode, legs, arms):
+def write_comparison(output, mode, legs, arms, *, baseline_arm='native'):
     if any(leg['fixture'] != legs[0]['fixture'] or leg['device'] != legs[0]['device'] for leg in legs):
         raise ValueError('Input fixture hashes or visible NPU differ between routes')
     rows = []
@@ -265,16 +294,40 @@ def write_comparison(output, mode, legs, arms):
         samples = [value for t in times for value in t.get('samples_us', [])]
         audit = times[0].get('window_membership_audit')
         unused = audit['unused'] if audit else 0 if not prefetch else None
-        rows.append(dict(arm=arm, kv_ready_p50_us=median(samples) if samples else None,
+        row = dict(arm=arm, kv_ready_p50_us=median(samples) if samples else None,
                          prefetch=prefetch, final_get=final, total_get=prefetch + final,
                          get_payload_bytes=(prefetch + final) * 656, unused_prefetch_in_audit=unused,
                          traffic_stable=stable, **stages,
-                         **{f'prefetch_w{w}': sum(row['windows'][w] for row in traffic) for w in range(4)}))
-    if mode == 'timing' and any(row['arm'] == 'native' for row in rows):
-        baseline = next(row['kv_ready_p50_us'] for row in rows if row['arm'] == 'native')
+                         **{f'prefetch_w{w}': sum(row['windows'][w] for row in traffic) for w in range(4)})
+        if len(arms) == 2:
+            calls = [call for t in times for call in t['traffic']]
+            for name, getter in (
+                ('prefetch_w0', lambda request: request['windows'][0]),
+                ('final_get', lambda request: request['final']),
+                ('total_get', lambda request: request['prefetch'] + request['final']),
+            ):
+                per_call = [sum(map(getter, call)) for call in calls]
+                row[f'{name}_min'] = min(per_call)
+                row[f'{name}_max'] = max(per_call)
+        rows.append(row)
+    ratios = []
+    if mode == 'timing' and any(row['arm'] == baseline_arm for row in rows):
+        baseline = next(row['kv_ready_p50_us'] for row in rows if row['arm'] == baseline_arm)
+        delta = 'delta_vs_native_us' if baseline_arm == 'native' else 'delta_vs_baseline_us'
         for row in rows:
-            row['delta_vs_native_us'] = row['kv_ready_p50_us'] - baseline
-    output.write_text(json.dumps(dict(mode=mode, rows=rows, legs=legs), indent=2) + '\n')
+            row[delta] = row['kv_ready_p50_us'] - baseline
+        if len(arms) == 2:
+            for block in (legs[:2], legs[2:]):
+                medians = {leg['arm']: median(leg['timing']['samples_us']) for leg in block}
+                ratios.append(medians[arms[1]] / medians[arms[0]])
+    result = dict(mode=mode, baseline_arm=baseline_arm, rows=rows, legs=legs)
+    if len(arms) == 2:
+        result['forward_reverse_ratios'] = ratios
+        result['traffic_match'] = all(
+            call == legs[0]['timing']['traffic'][0]
+            for leg in legs for call in leg['timing']['traffic']
+        )
+    output.write_text(json.dumps(result, indent=2) + '\n')
     with output.with_suffix('.csv').open('w', newline='') as stream:
         fields = dict.fromkeys(key for row in rows for key in row)
         writer = csv.DictWriter(stream, fieldnames=fields)

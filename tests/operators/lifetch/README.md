@@ -141,6 +141,26 @@ python tests/operators/lifetch/test_lifetch.py bench --input real \
 `run_bs32_group16_a5.sh` 固定 BS32、Q4、H128K、resident 16K、miss 10% 和 seed 43。
 每个计时样本覆盖 32 个请求直至 KV ready。两组绑定 B0–15 和 B16–31，使用同一全批 DDR 页表的互斥切片和独立的 Index、输出及工作区。
 
+### W0 与双流对照
+
+两组对照在固定 32 AIC／64 AIV 的同一张 A5 卡上运行，复用分组的 40 worker × 2 Jetty。设置 `KVIP_A5_DEVICE`、`KVIP_KVAF_ROOT`、`KVIP_A5_RESULTS`，并加载 KVAF 构建使用的 CANN 环境。未设置 `KVAF_SERVER` 时，脚本启动单独的本地服务。
+
+```bash
+runner=tests/operators/lifetch/run_bs32_group16_a5.sh
+bash "$runner" --w0-ab
+bash "$runner" --w0-ab --trace
+bash "$runner" --overlap-ab
+bash "$runner" --overlap-ab --trace
+```
+
+- `--w0-ab` 对照四窗分组的 resident 就绪发布。两臂保持原窗口顺序、rank 起点和预取预算，逐窗记录 Get 提交数。
+- `--overlap-ab` 对照关闭窗口预取的 Exact 串行和双流，测量第二组 LI 与第一组 Terminal 的时间交集。
+- `summary.json` 保存正反序比值和 msprof 路径。Trace 臂的 `group16_diagnostics.json` 保存独立诊断回放的逐组、逐窗门铃和 Terminal CQ 时间戳。
+
+### 原三臂对照
+
+用固定提交 `6c538a9b2997eb01cc26373b98f83665d769cee6` 运行原三臂及可选双流实验。
+
 | 路线 | 执行顺序 |
 | --- | --- |
 | `native` | 现有宽批 BS32；resident 窗及三个 Cold 窗允许按预算预取 |

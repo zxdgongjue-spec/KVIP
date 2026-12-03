@@ -10,13 +10,17 @@ mode=timing
 dry=false
 grouped=false
 overlap=false
+pair=""
 for arg in "$@"; do
   case "$arg" in
     --trace) mode=trace ;;
     --dry-run) dry=true ;;
     --group16) grouped=true ;;
     --overlap) overlap=true ;;
-    *) echo "Usage: $0 [--trace] [--dry-run] [--group16 [--overlap]]" >&2; exit 2 ;;
+    --w0-ab|--overlap-ab)
+      if [[ -n "$pair" ]]; then echo 'Choose one Group16 pair' >&2; exit 2; fi
+      pair=${arg#--}; pair=${pair%-ab} ;;
+    *) echo "Usage: $0 [--trace] [--dry-run] [--group16 [--overlap|--w0-ab|--overlap-ab]]" >&2; exit 2 ;;
   esac
 done
 arms=(serial main_split native)
@@ -27,6 +31,16 @@ elif "$overlap"; then
   echo '--overlap requires the group16 runner' >&2
   exit 2
 fi
+if [[ -n "$pair" ]]; then
+  if ! "$grouped" || "$overlap"; then
+    echo 'Pair mode requires --group16 and cannot be combined with --overlap' >&2
+    exit 2
+  fi
+  case "$pair" in
+    w0) arms=(group_window group_window_w0) ;;
+    overlap) arms=(group_exact group_exact_overlap) ;;
+  esac
+fi
 if [[ "$mode" == timing ]]; then
   for ((i=${#arms[@]}-1; i>=0; i--)); do arms+=("${arms[i]}"); done
 fi
@@ -34,7 +48,11 @@ printf 'MAIN_OPERATOR=%s\nWIDE_REVISION=%s\nMODE=%s\n' "$main" "$wide" "$mode"
 if "$grouped"; then
   printf 'BS32 Q4 H128K R16K miss10 seed43\n'
   printf 'REQUEST_GROUPS=0..15,16..31\nW4_PREFETCH_TOKENS=1024 rank_start=1024\nEXACT_PREFETCH_WINDOWS=0\n'
-  printf 'GET_TOPOLOGY native=32x5 grouped=40x2\n'
+  if [[ -z "$pair" ]]; then
+    printf 'GET_TOPOLOGY native=32x5 grouped=40x2\n'
+  else
+    printf 'PAIR=%s\nGET_TOPOLOGY grouped=40x2\n' "$pair"
+  fi
 else
   printf 'BS32 Q4 H128K R16K W4 miss10 seed43 prefetch1024 rank1024\n'
 fi
@@ -42,19 +60,27 @@ printf 'ARM=%s\n' "${arms[@]}"
 if "$dry"; then exit 0; fi
 
 : "${KVIP_A5_DEVICE:?Set the fixed container-visible A5 device}"
-: "${KVIP_WIDE_ROOT:?Set the path of the pinned wide benchmark checkout}"
 : "${KVIP_KVAF_ROOT:?Set the built KVAF checkout path}"
 if ! "$grouped"; then
   : "${KVIP_LIDU_ROOT:?Set the built LIDU operator path for the serial arm}"
 fi
 [[ "$KVIP_A5_DEVICE" =~ ^[0-9]+$ ]]
-test "$(git -C "$KVIP_WIDE_ROOT" rev-parse HEAD)" = "$wide"
-test -z "$(git -C "$KVIP_WIDE_ROOT" status --porcelain --untracked-files=no)"
-if "$grouped"; then
-  git -C "$repo" diff --exit-code "$main" -- csrc python \
-    ':(exclude)csrc/operators/lightning_indexer_with_fetch/op_host/launch.cpp'
+if [[ -z "$pair" ]]; then
+  : "${KVIP_WIDE_ROOT:?Set the path of the pinned wide benchmark checkout}"
+  test "$(git -C "$KVIP_WIDE_ROOT" rev-parse HEAD)" = "$wide"
+  test -z "$(git -C "$KVIP_WIDE_ROOT" status --porcelain --untracked-files=no)"
+  if "$grouped"; then
+    git -C "$repo" diff --exit-code "$main" -- csrc python \
+      ':(exclude)csrc/operators/lightning_indexer_with_fetch/op_host/launch.cpp'
+  else
+    for path in csrc python; do git -C "$repo" diff --exit-code "$main" -- "$path"; done
+  fi
+fi
+if [[ -f "$repo/.kvip-source-revision" ]]; then
+  revision_file="$repo/.kvip-source-revision"
 else
-  for path in csrc python; do git -C "$repo" diff --exit-code "$main" -- "$path"; done
+  revision=$(git -C "$repo" rev-parse HEAD)
+  revision_file=""
 fi
 python=${KVIP_PYTHON:-python3}
 timeout_seconds=${KVIP_A5_TRACE_TIMEOUT:-1800}
@@ -62,9 +88,14 @@ results=${KVIP_A5_RESULTS:-$repo/tests/results/lifetch}
 mkdir -p "$results"
 label=bs32-main
 if "$grouped"; then label=bs32-group16; fi
+if [[ -n "$pair" ]]; then label="$label-$pair"; fi
 out=$(mktemp -d "$(cd "$results" && pwd -P)/$label-$mode.XXXXXX")
 printf 'AB_ROOT=%s\n' "$out"
-printf '%s\n' "$(git -C "$repo" rev-parse HEAD)" > "$out/revision.txt"
+if [[ -n "$revision_file" ]]; then
+  cp "$revision_file" "$out/revision.txt"
+else
+  printf '%s\n' "$revision" > "$out/revision.txt"
+fi
 export PYTHONPATH="$repo/python:$here/support:$KVIP_KVAF_ROOT/build-npu/python${PYTHONPATH:+:$PYTHONPATH}"
 
 if [[ -z ${KVAF_SERVER:-} ]]; then
@@ -132,7 +163,9 @@ for i in "${!arms[@]}"; do
     cases+=("$trace_root/bs32")
   fi
 done
-if "$grouped"; then
+if [[ -n "$pair" ]]; then
+  "$python" -B "$here/support/group16_ab.py" compare-pair "$out/summary.json" "$mode" "$pair" "${cases[@]}"
+elif "$grouped"; then
   "$python" -B "$here/support/group16_ab.py" compare "$out/summary.json" "$mode" "$overlap" "${cases[@]}"
 else
   "$python" -B "$here/support/main_split_ab.py" compare "$out/summary.json" "$mode" "${cases[@]}"

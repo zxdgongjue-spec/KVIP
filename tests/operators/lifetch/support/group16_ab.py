@@ -12,6 +12,9 @@ from main_split_ab import FIXTURE, checked, write_comparison
 
 ARMS = ('native', 'group_window', 'group_exact')
 OVERLAP = 'group_exact_overlap'
+W0 = 'group_window_w0'
+WINDOW_ARMS = ('group_window', W0)
+PAIRS = {'w0': WINDOW_ARMS, 'overlap': ('group_exact', OVERLAP)}
 REQUESTS = (tuple(range(16)), tuple(range(16, 32)))
 
 
@@ -93,7 +96,9 @@ def exact_overlap_invocations(accounting, calls):
             max(second[-1][1], tail0[1]) > tail1[0]
         ):
             raise ValueError('Group16 profile violates the stream dependency order')
-        stages = {'terminal_us': sum(b - a for a, b in (tail0, tail1))}
+        stages = dict(terminal_us=sum(b - a for a, b in (tail0, tail1)),
+                      group0_terminal_us=tail0[1] - tail0[0],
+                      group1_li_us=sum(b - a for a, b in second))
         for key, (a, b), (c, d) in zip(('hot_us', 'threshold_us', 'cold_service_us'), first, second):
             stages[key] = (b - a) + (d - c)
         stages['group1_score_overlaps_group0_terminal_us'] = sum(
@@ -108,7 +113,7 @@ def initialize(case, mode, arm, device, kvaf_root, server):
     from workloads import configuration
     from reporting import atomic_json
 
-    if arm not in (*ARMS[1:], OVERLAP) or mode not in ('trace', 'timing'):
+    if arm not in (*ARMS[1:], OVERLAP, W0) or mode not in ('trace', 'timing'):
         raise ValueError(f'Unexpected grouped mode or route: {mode} {arm}')
     args = ['bench', '--batches', '16', '--device', device, '--kvaf-root', kvaf_root,
             '--kvaf-server', server, '--output', str(case),
@@ -116,7 +121,7 @@ def initialize(case, mode, arm, device, kvaf_root, server):
     for key, value in FIXTURE.items():
         args.extend(('--' + key.replace('_', '-'), str(value)))
     config = vars(configuration(args)) | dict(bs32_split_baseline=mode, group16_arm=arm)
-    if arm != 'group_window':
+    if arm not in WINDOW_ARMS:
         config['intermediate_fetches'] = 0
     atomic_json(case / 'config.json', {key: str(value) if isinstance(value, Path) else value
                                        for key, value in config.items()})
@@ -131,6 +136,15 @@ def compare(output, mode, overlap, paths):
     write_comparison(output, mode, legs, arms)
 
 
+def compare_pair(output, mode, pair, paths):
+    arms = PAIRS[pair]
+    order = arms if mode == 'trace' else (*arms, *reversed(arms))
+    if len(paths) != len(order):
+        raise ValueError('Missing one or more Group16 pair measurements')
+    legs = [checked(case, arm, mode, grouped=True) for case, arm in zip(paths, order)]
+    write_comparison(output, mode, legs, arms, baseline_arm=arms[0])
+
+
 if __name__ == '__main__':
     command, *args = sys.argv[1:]
     if command == 'init':
@@ -139,5 +153,8 @@ if __name__ == '__main__':
     elif command == 'compare':
         output, mode, overlap, *cases = args
         compare(Path(output), mode, overlap, list(map(Path, cases)))
+    elif command == 'compare-pair':
+        output, mode, pair, *cases = args
+        compare_pair(Path(output), mode, pair, list(map(Path, cases)))
     else:
         raise SystemExit(f'Unknown command {command}')
