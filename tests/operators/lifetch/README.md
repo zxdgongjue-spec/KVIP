@@ -100,7 +100,7 @@ bash "$runner" --trace
 
 固定 Q4、H128K、resident 16K、W4、miss 10%、seed 43。预取预算和起始 rank 均为 1024。计时正反序，每图四组 32 请求，主仓每组在同一流顺序提交两个 BS16。开始和结束事件覆盖两次调用及其交接。主仓两半使用相互独立的输出和 Index、同一个 16 行合成输入 DDR 表。宽批为一批 32 行 DDR 表，两条路线的队列拓扑也不同。报告校验同一合成 Q/K、权重和分数夹具文件哈希。每条路线按实际场景核对 TopK、KV、Index 和 Get。
 
-`AB_ROOT/summary.csv` 区分串行 LI/LIDU/Get，主仓两次 Hot/Threshold/Cold＋Service/Terminal 及批间空档，宽批 Hot/LI23/Terminal。Get 按整组 32 请求统计。`--trace` 单独抓原始 msprof，主仓定位 `LIFETCH_MAIN_BS16_PLUS_BS16_REPLAY`，宽批和串行定位 `LIFETCH_BS32_*_REPLAY`。只有宽批原生融合导出业务 trace。`summary.json` 记录每臂原始时间线、PMU CSV 和业务 trace 路径。
+计时模式的 `AB_ROOT/summary.csv` 区分串行 LI/LIDU/Get，主仓两次 Hot/Threshold/Cold＋Service/Terminal 及批间空档，宽批 Hot/LI23/Terminal。Get 按整组 32 请求统计。`--trace` 单独抓原始 msprof，主仓定位 `LIFETCH_MAIN_BS16_PLUS_BS16_REPLAY`，宽批和串行定位 `LIFETCH_BS32_*_REPLAY`。只有宽批原生融合导出业务 trace。`summary.json` 记录每臂原始时间线、PMU CSV 和业务 trace 路径。
 
 ## 真实回放与旧 trace 转换
 

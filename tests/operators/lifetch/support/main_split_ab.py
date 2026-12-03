@@ -4,6 +4,7 @@ import csv
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 from statistics import mean, median
 import sys
 
@@ -146,7 +147,7 @@ def checked(case, arm, mode):
     if mode == 'timing':
         if len(counts) != 20 or len(timing['samples_us']) != 5 or len(timing['profiler_traffic']) != 4:
             raise ValueError(f'Incomplete event or profiler samples for {arm}')
-        counts += timing['profiler_traffic']
+        counts = counts + timing['profiler_traffic']
     if not counts or any(len(call) != 32 for call in counts):
         raise ValueError(f'Incomplete traffic vectors for {arm}')
     if mode == 'trace' and len(counts) != 1:
@@ -156,13 +157,17 @@ def checked(case, arm, mode):
         raise ValueError(f'msprof did not export a timeline for {arm}')
     if mode == 'trace' and main:
         marker = timing['replay_marker']
+        names = set()
         for path in timelines:
             trace = json.loads(path.read_text())
             events = trace['traceEvents'] if isinstance(trace, dict) else trace
-            if any(event.get('name') == marker for event in events):
-                break
-        else:
+            names.update(event.get('name') or '' for event in events if event.get('ph') != 'M')
+        if marker not in names:
             raise ValueError(f'msprof is missing {marker}: {case}')
+        suffix = r'(?:_(?:mix_ai[cv]|ai[cv]|[0-9]+))*'
+        for kernel in ('v9_li_kernel', 'v9_li_kernel_1', 'v9_li_kernel_2', 'v9_parallel_terminal'):
+            if not any(re.fullmatch(kernel + suffix, name.lower()) for name in names):
+                raise ValueError(f'msprof is missing {kernel}: {case}')
     fixture = case / 'miss10/fixture'
     return dict(arm=arm, case=str(case), timing=timing, device=config['device'],
                 fixture={name: sha256((fixture / name).read_bytes()).hexdigest() for name in FILES},
