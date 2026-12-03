@@ -222,17 +222,22 @@ def csv_rows(filename):
             yield from reader
 
 
+def decimal_time(value):
+    try:
+        stamp = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return stamp if stamp.is_finite() else None
+
+
 def device_scopes(directory):
     bounds = set()
     for filename in directory.glob('msprof_tx_*.csv'):
         for row in csv_rows(filename):
             if (row.get('message') or '').strip() != SERIAL_MARKER:
                 continue
-            try:
-                begin, end = (Decimal(row[key].strip()) for key in ('devicestarttimeus', 'deviceendtimeus'))
-            except (InvalidOperation, KeyError, AttributeError):
-                continue
-            if begin.is_finite() and end.is_finite() and 0 < begin < end:
+            begin, end = (decimal_time(row.get(key)) for key in ('devicestarttimeus', 'deviceendtimeus'))
+            if begin is not None and end is not None and 0 < begin < end:
                 bounds.add((begin, end))
     return bounds
 
@@ -249,14 +254,16 @@ def serial_trace(timelines, pmu_csv, destination):
         bounds = device_scopes(Path(filename).parent)
         if not bounds and len(scopes) == 1:
             scope = scopes[0]
-            bounds.add((scope['ts'], scope['ts'] + scope['dur']))
+            start, duration = (decimal_time(scope.get(key)) for key in ('ts', 'dur'))
+            if start is not None and duration is not None and duration > 0:
+                bounds.add((start, start + duration))
         hardware = {event['pid'] for event in events if event.get('ph') == 'M'
                     and event.get('name') == 'process_name'
                     and 'ascend hardware' in str(event.get('args', {}).get('name', '')).lower()}
         for begin, finish in bounds:
             matches = {}
             for event in events:
-                if event.get('ph') != 'X' or not begin <= event['ts'] < finish:
+                if event.get('ph') != 'X':
                     continue
                 category = str(event.get('cat', '')).lower()
                 if any(token in category for token in ('cpu', 'runtime', 'python', 'host')):
@@ -265,13 +272,15 @@ def serial_trace(timelines, pmu_csv, destination):
                     token in category for token in ('kernel', 'device task', 'ascend hardware')
                 ):
                     continue
-                if event['ts'] + event.get('dur', 0) > finish or event.get('dur', 0) <= 0:
-                    continue
                 raw = event.get('name') or ''
                 label = serial_label(raw)
-                if label:
-                    key = (event.get('pid'), event.get('tid'), label, event['ts'], event['dur'])
-                    matches[key] = raw
+                if not label:
+                    continue
+                start, duration = (decimal_time(event.get(key)) for key in ('ts', 'dur'))
+                if start is None or duration is None or duration <= 0:
+                    continue
+                if begin <= start < finish and start + duration <= finish:
+                    matches[event.get('pid'), event.get('tid'), label, start, duration] = raw
             found = ordered_serial([(*key[2:], raw) for key, raw in matches.items()])
             if found:
                 marker_candidates[tuple(found)] = str(filename)
@@ -293,11 +302,8 @@ def serial_trace(timelines, pmu_csv, destination):
                 continue
             if int(model) >= (1 << 32) - 1:
                 continue
-            try:
-                start, duration = (Decimal(row[key].strip()) for key in ('taskstarttimeus', 'taskdurationus'))
-            except (InvalidOperation, KeyError, AttributeError):
-                continue
-            if start.is_finite() and duration.is_finite() and duration > 0:
+            start, duration = (decimal_time(row.get(key)) for key in ('taskstarttimeus', 'taskdurationus'))
+            if start is not None and duration is not None and duration > 0:
                 # The same stream/task identity may recur in separate replays.
                 # Preserve all distinct starts so repeated rounds stay ambiguous.
                 tasks = models[device, model]
