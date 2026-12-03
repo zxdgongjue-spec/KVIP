@@ -70,6 +70,72 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups):
                 last_commit=last_commit - origin, raw=trace)
 
 
+def write_v2_core_timeline(path, detail):
+    """Draw individual score producers and the four-Q post service intervals."""
+    rows = detail["rows"]
+    producers = detail["score_producers"]
+    core_count = detail["score_aics"]
+    group_count = max(row["service"] for row in rows)
+    width, left, track = 1420, 170, 1230
+    end = detail["last_commit"]
+    height = 90 + (core_count + group_count) * 27
+
+    def x(tick):
+        return left + tick * track / end
+
+    def bar(start, finish, y, height, color, label, title):
+        size = x(finish) - x(start)
+        text = (f'<text x="{x(start) + 4:.2f}" y="{y + 10}" fill="white">{label}</text>'
+                if size > 28 and label else "")
+        return (f'<g><title>{title} · {start:,} → {finish:,} · {finish - start:,} ticks</title>'
+                f'<rect x="{x(start):.2f}" y="{y}" width="{size:.2f}" height="{height}" '
+                f'fill="{color}" rx="2"/>{text}</g>')
+
+    chart = [f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="逐核设备时间线">']
+    for tick in range(0, end + 1, 50_000):
+        chart.append(f'<path d="M {x(tick):.2f} 32 V {height - 10}" stroke="#dce4ef"/>'
+                     f'<text x="{x(tick):.2f}" y="23">{tick // 1000}K</text>')
+    for core in range(core_count):
+        y = 42 + core * 27
+        chart.append(f'<text x="10" y="{y + 14}">AIC {core:02d} / 2 AIV</text>')
+        for task in producers:
+            lane = task["aiv"]
+            if lane // 2 != core:
+                continue
+            request = task["request"]
+            chart.append(bar(task["start_at"], task["published_at"], y + 11 * (lane % 2),
+                             10, "#255db0" if lane % 2 == 0 else "#287e76",
+                             str(request), f'AIV {lane} · 请求 #{request} · 分片开工到分数发布'))
+    for group in range(1, group_count + 1):
+        y = 54 + (core_count + group - 1) * 27
+        chart.append(f'<text x="10" y="{y + 12}">Post 组 {group}</text>')
+        for row in rows:
+            if row["service"] != group:
+                continue
+            cursor = row["start_at"]
+            for key, color, label in (("topk", "#5946a8", "TopK + 写回"),
+                                      ("lidu", "#057367", "LIDU"),
+                                      ("post", "#9a5410", "校验 + WQE")):
+                finish = cursor + row[key]
+                chart.append(bar(cursor, finish, y, 14, color,
+                                 str(row["request"]) if key == "topk" else "",
+                                 f'请求 #{row["request"]} · {label}'))
+                cursor = finish
+    chart.append("</svg>")
+    path.write_text(
+        '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<title>LIFetchV2 逐核时间线</title>'
+        '<style>body{font:15px system-ui;color:#192b42;margin:24px}section{overflow:auto}'
+        'svg{min-width:1100px;width:100%;font:11px system-ui}g:hover rect{opacity:.7}</style>'
+        '<h1>LIFetchV2 逐核时间线</h1>'
+        '<p>横轴为设备 ticks，编号为请求。每个 AIC 下两条线分别使用配套 AIV '
+        '的实测分片开工和分数发布时间。悬停查看精确时间。</p>'
+        '<p>Post 三段依次为 TopK + 写回、LIDU、校验 + WQE。'
+        'Post 使用四个 Q 的阶段汇总。右侧留白包含最后 WQE 后的 CQ 和提交。</p>'
+        '<section>' + "".join(chart) + '</section></html>', encoding="utf-8")
+
+
 def captured_residency(inputs):
     g = inputs.geometry
     rows = []
@@ -434,6 +500,20 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             trace_counts = check_status("diagnostic replay")
             detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups)
             if config.level == 3:
+                # Read the same replay as the post timeline, before reset replaces the flags.
+                origin = min(q[7] for row in detail["raw"] for q in row)
+                flags = ready[:, :, :3].cpu().tolist()
+                detail["score_aics"] = config.aic_count
+                detail["score_producers"] = [
+                    dict(request=row + 1, aiv=lane, start_at=begin - origin,
+                         published_at=end - origin)
+                    for row, values in enumerate(flags)
+                    for lane, (published, begin, end) in enumerate(values)
+                    if published and origin <= begin <= end
+                ]
+                timeline = diagnostic_folder / "v2_core_timeline.html"
+                write_v2_core_timeline(timeline, detail)
+                print(f"V2 per-core timeline: {timeline}", flush=True)
                 trace[:, :, 15].fill_(1)
                 reset()
                 submit(stream)
