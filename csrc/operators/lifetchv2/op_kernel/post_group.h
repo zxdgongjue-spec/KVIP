@@ -165,6 +165,14 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     // packer's SIMT GM load is not ordered with scalar queue-head stores.
     uint64_t nextHead = initialHead;
     uint32_t pendingCompletions = 0;
+    const uint32_t budget = args->maxInflightWqes
+        ? uint32_t(args->maxInflightWqes / schedule.postAivs +
+                   (lane < args->maxInflightWqes % schedule.postAivs)) : 0;
+    constexpr uint32_t creditSlots = kMaxBatch;
+    constexpr uint32_t vectorAlignment = 8; // 32-byte UB addresses for WQE inputs.
+    uint16_t credits[creditSlots];
+    uint32_t oldestCredit = 0, outstanding = 0, peak = 0, reclaimed = 0;
+    uint64_t creditError = 0;
     uint32_t rowErrors[kMaxBatch]{}, rowMisses[kMaxBatch]{};
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
@@ -293,8 +301,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 const uint64_t used = nextHead - initialHead;
                 const uint64_t outputEnd = outputBase + args->resident;
                 const auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
-                if (depth < 2 || (depth & (depth - 1)) || used >= depth ||
-                    count >= depth - used || pendingCompletions + 1 >= entity->cq_depth) {
+                if (depth < 2 || (depth & (depth - 1)) || entity->cq_depth < 2 ||
+                    (budget ? (budget < vectorAlignment || depth <= vectorAlignment)
+                            : (used >= depth || count >= depth - used ||
+                               pendingCompletions + 1 >= entity->cq_depth))) {
                     status = static_cast<uint32_t>(lifetchv2::LiduStatus::QueueCapacity);
                 } else if (!tokenBytes || args->resident > args->outputStride ||
                            outputEnd > entity->local_hbm_size / tokenBytes ||
@@ -328,16 +338,53 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             PublishPost(own, Validated, status, count);
             WaitPost(state, Validated, kQueries, control);
             for (uint32_t i = 0; i < kQueries; ++i) status |= control.GetValue(i);
+            uint64_t firstWqe = 0;
             if (!status && count) {
-                cfg.SetValue(16, uint32_t(nextHead));
-                WriteReservedWqes(tokenBytes, terminalArgs->channel_entity, terminalArgs->queue_state,
-                    terminalArgs->output, dest, workspace, lo, hi, cfg, count, bank,
-                    false, nullptr, 0, count, templateWords, nextHead);
-                CommitTerminalPost(terminalArgs, nextHead, count, terminalPosts + index);
-                nextHead += count;
-                ++pendingCompletions;
+                // Use SQ capacity and the software cap together. Large requests
+                // split at aligned offsets so native vector loads remain aligned.
+                const uint32_t limit = budget ? Shorter(budget, entity->sq_depth - 1) : count;
+                uint32_t sent = 0;
+                while (sent < count) {
+                    const uint32_t remaining = count - sent;
+                    const uint32_t chunk = remaining <= limit ? remaining :
+                        limit / vectorAlignment * vectorAlignment;
+                    if (budget) {
+                        while (outstanding + chunk > limit || pendingCompletions == creditSlots ||
+                               pendingCompletions + 1 >= entity->cq_depth) {
+                            const auto result = DrainQueue(entity, queue, 1);
+                            if (result.error) {
+                                creditError = result.error;
+                                queue->poisoned = 1;
+                                queue->last_error = creditError;
+                                status = static_cast<uint32_t>(LiduStatus::TransportFailure);
+                                break;
+                            }
+                            outstanding -= credits[oldestCredit];
+                            oldestCredit = (oldestCredit + 1) % creditSlots;
+                            --pendingCompletions;
+                            ++reclaimed;
+                        }
+                        if (creditError) break;
+                    }
+                    cfg.SetValue(16, uint32_t(nextHead));
+                    WriteReservedWqes(tokenBytes, terminalArgs->channel_entity, terminalArgs->queue_state,
+                        terminalArgs->output, dest[sent], workspace, lo[sent], hi[sent], cfg, chunk, bank,
+                        false, nullptr, 0, chunk, templateWords, nextHead);
+                    CommitTerminalPost(terminalArgs, nextHead, chunk, terminalPosts + index);
+                    if (timings && !sent) firstWqe = GetSystemCycle();
+                    if (budget) credits[(oldestCredit + pendingCompletions) % creditSlots] = chunk;
+                    nextHead += chunk;
+                    ++pendingCompletions;
+                    outstanding += chunk;
+                    if (outstanding > peak) peak = outstanding;
+                    sent += chunk;
+                }
             }
-            if (timings) timings->postDone = GetSystemCycle();
+            if (timings) {
+                timings->postDone = GetSystemCycle();
+                timings->firstWqe = firstWqe;
+                timings->creditStats = (uint64_t(peak) << 32) | reclaimed;
+            }
             rowErrors[row] = status;
             rowMisses[row] = status ? 0 : count;
             PublishPost(own, Posted, status, rowMisses[row]);
@@ -353,7 +400,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         const uint32_t row = schedule.FirstRow(round) + last;
         WaitPost(allState + row * kStateWords, Posted, kQueries, control);
     }
-    const auto completion = DrainQueue(entity, queue, pendingCompletions);
+    const auto completion = creditError ? CqDrainResult{creditError, 0, 0} :
+        DrainQueue(entity, queue, pendingCompletions);
     const uint64_t cqDone = trace ? GetSystemCycle() : 0;
     if (completion.error) {
         queue->poisoned = 1;

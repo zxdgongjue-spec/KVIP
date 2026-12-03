@@ -65,9 +65,18 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups):
     last_post = max(q[4] for row in trace for q in row)
     last_cq = max(q[5] for row in trace for q in row)
     last_commit = max(q[6] for row in trace for q in row)
+    first_wqes = [q[13] for row in trace for q in row if q[13]]
+    jetty_stats = {}
+    for row, phases in zip(rows, trace):
+        for lane, q in enumerate(phases):
+            jetty_stats[4 * (row["service"] - 1) + lane] = q[14]
+    credit = dict(first_wqe_to_last_cq=last_cq - min(first_wqes) if first_wqes else 0,
+                  max_jetty_inflight=max((stat >> 32 for stat in jetty_stats.values()), default=0),
+                  inflight_upper_bound=sum(stat >> 32 for stat in jetty_stats.values()),
+                  early_cq_reclaims=sum(stat & 0xffffffff for stat in jetty_stats.values()))
     return dict(unit="ticks", rows=rows, rounds=rounds, last_post=last_post - origin,
                 cq_tail=last_cq - last_post, commit_tail=last_commit - last_cq,
-                last_commit=last_commit - origin, raw=trace)
+                last_commit=last_commit - origin, raw=trace, credit=credit)
 
 
 def write_v2_core_timeline(path, detail):
@@ -78,7 +87,7 @@ def write_v2_core_timeline(path, detail):
     group_count = max(row["service"] for row in rows)
     width, left, track = 1420, 170, 1230
     end = detail["last_commit"]
-    height = 90 + (core_count + group_count) * 27
+    height = 117 + (core_count + group_count) * 27
 
     def x(tick):
         return left + tick * track / end
@@ -121,6 +130,16 @@ def write_v2_core_timeline(path, detail):
                                  str(row["request"]) if key == "topk" else "",
                                  f'请求 #{row["request"]} · {label}'))
                 cursor = finish
+    y = 54 + (core_count + group_count) * 27
+    chart.append(f'<text x="10" y="{y + 12}">CQ / 映射提交</text>')
+    last_post = detail["last_post"]
+    last_cq = last_post + detail["cq_tail"]
+    if last_post < last_cq:
+        chart.append(bar(last_post, last_cq, y, 14, "#376786", "等 CQ",
+                         "最后一条 WQE 发布到最后一个 CQ 完成"))
+    if last_cq < end:
+        chart.append(bar(last_cq, end, y, 14, "#505e71", "提交",
+                         "最后一个 CQ 完成到最后一次映射提交"))
     chart.append("</svg>")
     path.write_text(
         '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
@@ -132,7 +151,8 @@ def write_v2_core_timeline(path, detail):
         '<p>横轴为设备 ticks，编号为请求。每个 AIC 下两条线分别使用配套 AIV '
         '的实测分片开工和分数发布时间。悬停查看精确时间。</p>'
         '<p>Post 三段依次为 TopK + 写回、LIDU、校验 + WQE。'
-        'Post 使用四个 Q 的阶段汇总。右侧留白包含最后 WQE 后的 CQ 和提交。</p>'
+        'Post 使用四个 Q 的阶段汇总。末尾单独标出 CQ 和映射提交。'
+        f'中途 CQ 回收 {detail["credit"]["early_cq_reclaims"]} 次，发生在校验 + WQE 阶段。</p>'
         '<section>' + "".join(chart) + '</section></html>', encoding="utf-8")
 
 
@@ -369,7 +389,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                          0,
                          post_state.data_ptr(), terminal_args.data_ptr(), templates.data_ptr(),
                          terminal_posts.data_ptr(), routes.data_ptr(),
-                         TOKEN_BYTES | (resident << 32), resident | (lru_count << 32)])
+                         TOKEN_BYTES | (resident << 32), resident | (lru_count << 32), config.max_inflight_wqes])
 
         def submit(on_stream):
             code = launch(on_stream.npu_stream, binding.data_ptr(),
@@ -708,6 +728,7 @@ def run_v2_bench(config, directory):
         case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library})
         report = dict(batch=case.batch, miss_percent=case.miss_percent, operator="lifetchv2", input=case.input,
                       history=case.history, resident=case.resident, post_aiv_count=case.post_aiv_count,
+                      max_inflight_wqes=case.max_inflight_wqes,
                       batch_per_round=case.batch_per_round, execution="INCOMPLETE", correctness="NOT_RUN", timing={})
         if replay is not None:
             report.update(source_round=replay.source_round, source_paths=list(replay.source_paths),

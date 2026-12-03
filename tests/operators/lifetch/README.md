@@ -146,6 +146,15 @@ score AICs left after reserving the requested post AIVs in groups of four.
 V2 rejects UBmem and V1 prefetch options. The default build produces both
 URMA bridges in the same cache.
 
+For V2 URMA flow-control experiments, use `--max-inflight-wqes` to set a
+total READ budget across the post AIVs. The default, 0, keeps the queue-only
+submission limit. A positive budget must provide at least eight READ credits
+per post AIV. Level 3 diagnose reports first-WQE-to-last-CQ ticks, per-Jetty
+peak credits, their summed upper bound, and early CQ reclaims. To measure
+submission overhead without early CQ waits, compare the baseline with a
+positive budget high enough that the diagnostic reports zero early reclaims.
+
+
 Use the existing real trace arguments for V2 replay:
 
 ```bash

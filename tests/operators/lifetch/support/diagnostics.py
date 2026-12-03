@@ -108,6 +108,11 @@ def summarize_v2(directory, config):
             f"{row['start_at']}→{row['ready_at']}" for row in trace['rounds']))
         lines.append(f"Last WQE at {trace['last_post']} | WQE→last CQ {trace['cq_tail']} | "
                      f"CQ→last commit {trace['commit_tail']} | Last commit at {trace['last_commit']}")
+        if credit := trace.get("credit"):
+            lines.append(f"URMA credits | first WQE→last CQ {credit['first_wqe_to_last_cq']} ticks | "
+                         f"max Jetty inflight {credit['max_jetty_inflight']} | "
+                         f"sum of Jetty peaks {credit['inflight_upper_bound']} | "
+                         f"early CQ reclaims {credit['early_cq_reclaims']}")
         if 'topk_detail_ticks' in trace:
             stamp = [q for row in trace['topk_detail_ticks'] for q in row]
             lines.append('TopK separate diagnostic replay, per-Q medians (ticks): ' + ', '.join(
