@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build pinned KVAF, original LIDU and the complete LIFetch/Index update library."""
+"""Build pinned KVAF, native LIDU, and the LIFetch operator libraries."""
 
 import argparse
 import importlib
@@ -91,10 +91,7 @@ def main():
     parser.add_argument("--soc", default="Ascend950PR_9599", help="compile target architecture")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--transport", choices=("urma", "ubmem"), default="urma")
-    parser.add_argument("--operator", choices=("lifetch", "lifetchv2"), default="lifetch")
     args = parser.parse_args()
-    if args.operator == "lifetchv2" and args.transport != "urma":
-        parser.error("lifetchv2 requires URMA")
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     if not args.prepare_only:
@@ -186,9 +183,11 @@ exec bash "$@"
     from kvip.runtime.build import build_libraries, kvaf_build_paths
 
     cann, headers = kvaf_build_paths(build_dir)
-    print(f"BUILD {args.operator}; logs under {ROOT / 'build/lifetch'}", flush=True)
-    paths = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, headers=headers,
-                            soc=args.soc, operator=args.operator, jobs=args.jobs)
+    paths = []
+    for operator in ("lifetch", "lifetchv2"):
+        print(f"BUILD {operator}; logs under {ROOT / 'build/lifetch'}", flush=True)
+        paths.extend(build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, headers=headers,
+                                     soc=args.soc, operator=operator, jobs=args.jobs))
     (ROOT / "build/dependencies.json").write_text(json.dumps(state, indent=2))
     print(f"READY: {paths}", flush=True)
     print("PASS: KVAF + LIDU + LIFetch/Index update built. Source scripts/env.sh before serving.", flush=True)

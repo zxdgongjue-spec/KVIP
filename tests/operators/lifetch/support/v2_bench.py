@@ -5,11 +5,14 @@ import ctypes
 import hashlib
 import struct
 import sys
+
+import numpy as np
 from functools import partial
 from types import SimpleNamespace
 
 from reporting import atomic_json, record_case_failure, timing_summary
 from workloads import BLOCK as PAGE, QUERIES, ROOT, TOKEN_BYTES, TOPK
+from workloads import ReplayPagePlan, ReplaySequence, configuration, validate_v2_geometry
 
 HEADS = 32
 DIM = 128
@@ -17,13 +20,36 @@ ENTITY_BYTES = 192
 QUEUE_BYTES = 64
 
 
-def measure_v2_case(config, publish_v2):
+class ReplayPayload:
+    """Generate deterministic C8 payloads only for the requested logical IDs."""
+
+    def __init__(self, torch, pages):
+        self.torch = torch
+        self.pages = pages
+
+    def __getitem__(self, index):
+        row, ids = index
+        return self.torch.from_numpy(self.pages.token_payload(row, ids.numpy()))
+
+
+def captured_residency(inputs):
+    g = inputs.geometry
+    rows = []
+    for row in range(g["batch"]):
+        hot = inputs.captured_layout[row, :g["resident"]][inputs.captured_hot_valid[row] != 0]
+        start, end = inputs.tail_bounds[row]
+        rows.append(np.unique(np.concatenate((hot, np.arange(start, end, dtype=np.int32)))))
+    return rows
+
+
+def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, stateful=False):
     import kvaf
     import torch
     import torch_npu  # noqa: F401
 
     torch.npu.set_device(config.device)
-    torch.manual_seed(config.seed)
+    if replay is None:
+        torch.manual_seed(config.seed)
     device = torch.device(f"npu:{config.device}")
     stream = torch.npu.current_stream(device)
     batch, history, size = config.batch, config.history, config.batch_per_round
@@ -33,6 +59,7 @@ def measure_v2_case(config, publish_v2):
     resident = config.resident
     pages = history // PAGE
     block_bytes = PAGE * TOKEN_BYTES
+    page_count = pages if replay is None else replay_pages.page_count
 
     launch = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch
     launch.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_uint32] * 5
@@ -56,14 +83,30 @@ def measure_v2_case(config, publish_v2):
                 cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_put_kernels.o")))],
         )
 
-    def upload_pages(runtime, source, keys):
+    def upload_pages(runtime):
         runtime.link_to(config.kvaf_server)
-        runtime.initialize((pages + 2) * block_bytes, block_bytes)
-        for first in range(0, pages, 128):
+        runtime.initialize((page_count + 2) * block_bytes, block_bytes)
+        keys = list(range(page_count))
+        for first in range(0, page_count, 128):
             chunk = keys[first:first + 128]
-            runtime.batch_put(chunk, source, [k * block_bytes for k in chunk], [block_bytes] * len(chunk))
+            if replay is None:
+                data = source
+                offsets = [k * block_bytes for k in chunk]
+            else:
+                data = torch.from_numpy(replay_pages.page_payload(chunk)).to(device)
+                offsets = [i * block_bytes for i in range(len(chunk))]
+            runtime.batch_put(chunk, data, offsets, [block_bytes] * len(chunk))
             stream.synchronize()
-        return runtime.prepare_access_table(keys)
+        table = runtime.prepare_access_table(keys)
+        return table
+
+    def request_table(runtime, table):
+        view = runtime.access_table_view(table, device="npu")
+        valid = view.valid[page_ids].reshape(-1)
+        if replay is not None:
+            published = replay.logical_address_valid[:, ::PAGE].reshape(-1)
+            valid = torch.from_numpy(published).to(device=device, dtype=valid.dtype)
+        return SimpleNamespace(addresses=view.addresses[page_ids].reshape(-1), valid=valid)
 
     runtime = create_runtime()
     if not callable(getattr(runtime, "get_graph_urma_resources", None)):
@@ -71,14 +114,19 @@ def measure_v2_case(config, publish_v2):
     lease = table = graph = None
     cleanup_safe = True
     try:
-        payload = torch.randint(0, 256, (history, TOKEN_BYTES), dtype=torch.uint8)
-        source = payload.to(device)
-        keys = list(range(pages))
-        table = upload_pages(runtime, source, keys)
-        view = runtime.access_table_view(table, device="npu")
+        if replay is None:
+            raw_payload = torch.randint(0, 256, (history, TOKEN_BYTES), dtype=torch.uint8)
+            source = raw_payload.to(device)
+            payload = raw_payload.unsqueeze(0).expand(batch, -1, -1)
+            page_ids = torch.arange(pages, device=device).expand(batch, pages)
+        else:
+            payload = ReplayPayload(torch, replay_pages)
+            page_ids = torch.from_numpy(replay_pages.page_indices.astype(np.int64)).to(device)
+        table = upload_pages(runtime)
+        expanded = request_table(runtime, table)
         offsets = torch.arange(PAGE, dtype=torch.int64, device=device) * TOKEN_BYTES
-        addresses = (view.addresses[:pages].to(torch.int64).reshape(-1, 1) + offsets).reshape(1, history)
-        addresses = addresses.expand(batch, history).contiguous()
+        page_addresses = expanded.addresses.to(torch.int64).reshape(-1, 1) + offsets
+        addresses = page_addresses.masked_fill(expanded.valid.reshape(-1, 1) == 0, 0).reshape(batch, history)
         output = torch.zeros((batch * resident, TOKEN_BYTES), dtype=torch.uint8, device=device)
         lease = runtime.begin_get_graph(get, output, 1, stream)
         resources = runtime.get_graph_urma_resources(lease)
@@ -126,14 +174,38 @@ def measure_v2_case(config, publish_v2):
             raw = torch.rand(shape).to(torch.float8_e4m3fn).view(torch.uint8)
             return raw.to(device).view(torch.float8_e4m3fn)
 
-        query = fp8(batch, QUERIES, HEADS, DIM)
-        key = fp8(pages, PAGE, 1, DIM)
-        weights = torch.ones((batch, QUERIES, HEADS), dtype=torch.bfloat16, device=device)
-        qscale = torch.ones(weights.shape, dtype=torch.float32, device=device)
-        kscale = torch.ones((pages, PAGE, 1), dtype=torch.float32, device=device)
         qlength = scratch((batch,), QUERIES)
-        klength = scratch((batch,), history)
-        page_table = torch.arange(pages, dtype=torch.int32, device=device).expand(batch, pages).contiguous()
+        query_ends = None
+        sparse_mode = 0
+        if replay is None:
+            query = fp8(batch, QUERIES, HEADS, DIM)
+            key = fp8(pages, PAGE, 1, DIM)
+            weights = torch.ones((batch, QUERIES, HEADS), dtype=torch.bfloat16, device=device)
+            qscale = torch.ones(weights.shape, dtype=torch.float32, device=device)
+            kscale = torch.ones((pages, PAGE, 1), dtype=torch.float32, device=device)
+            klength = scratch((batch,), history)
+            page_table = torch.arange(pages, dtype=torch.int32, device=device).expand(batch, pages).contiguous()
+            visible = np.full((batch, QUERIES), history, dtype=np.int32)
+        else:
+            def upload(array):
+                return torch.from_numpy(np.ascontiguousarray(array)).to(device)
+
+            query = upload(replay.query).view(torch.float8_e4m3fn)
+            key = upload(replay.logical_keys).view(torch.float8_e4m3fn).reshape(-1, PAGE, 1, DIM)
+            weights = upload(replay.weights.view(np.int16)).view(torch.bfloat16)
+            qscale = upload(replay.query_scale)
+            kscale = upload(replay.logical_scales).reshape(-1, PAGE, 1)
+            visible = replay.query_ends
+            lengths = visible[:, -1:]
+            if np.array_equal(visible, lengths + np.arange(1 - QUERIES, 1)):
+                sparse_mode = 3
+            elif not np.all(visible == lengths):
+                raise ValueError("Captured Q4 bounds must be equal or consecutive for the serial native LI reference")
+            if np.any(visible < TOPK) or np.any(visible > history):
+                raise ValueError("Captured Q4 visibility is outside the comparison geometry")
+            query_ends = upload(visible.astype(np.int32))
+            klength = upload(lengths.reshape(-1).astype(np.int32))
+            page_table = torch.arange(batch * pages, dtype=torch.int32, device=device).reshape(batch, pages)
         scores = torch.empty((batch, QUERIES, history), dtype=torch.int16, device=device)
         ready = torch.empty((batch, 2 * (config.aic_count - lanes // 2), 16),
                             dtype=torch.int64, device=device)
@@ -151,7 +223,10 @@ def measure_v2_case(config, publish_v2):
 
         initial_map = torch.full((batch, history), -1, dtype=torch.int32)
         initial_inverse = torch.full((batch, resident), -1, dtype=torch.int32)
-        if config.miss_percent < 100:
+        if replay is not None:
+            seed_ids = [torch.from_numpy(ids.astype(np.int64)) for ids in captured_residency(replay)]
+        elif config.miss_percent < 100:
+            seed_ids = []
             native = torch_npu.npu_quant_lightning_indexer(
                 query=query, key=key, weights=weights,
                 query_dequant_scale=qscale, key_dequant_scale=kscale,
@@ -166,11 +241,15 @@ def measure_v2_case(config, publish_v2):
                 if ids.numel() and ids.max().item() >= history:
                     raise RuntimeError(f"Native LI returned out-of-range IDs for row {row}")
                 count = min(resident, round(ids.numel() * (1 - config.miss_percent / 100)))
-                ids = ids[:count].long()
-                initial_map[row, ids] = torch.arange(count, dtype=torch.int32)
-                initial_inverse[row, :count] = ids.to(torch.int32)
-                max_seeded_slots = max(max_seeded_slots, count)
-                output[row * resident:row * resident + count].copy_(payload[ids].to(device))
+                seed_ids.append(ids[:count].long())
+        else:
+            seed_ids = []
+        for row, ids in enumerate(seed_ids):
+            count = ids.numel()
+            initial_map[row, ids] = torch.arange(count, dtype=torch.int32)
+            initial_inverse[row, :count] = ids.to(torch.int32)
+            max_seeded_slots = max(max_seeded_slots, count)
+            output[row * resident:row * resident + count].copy_(payload[row, ids].to(device))
         # All rows seed a prefix of slots. Give the V1 packer the free
         # suffix directly, with no holes and no occupied slots.
         lru_count = resident - max_seeded_slots
@@ -180,7 +259,7 @@ def measure_v2_case(config, publish_v2):
 
         inputs = (query, key, weights, qscale, kscale, qlength, klength, page_table, scores, ready, selected)
         work = (mapping, lru, pending, tokens, destinations, slots, status, misses, addresses, inverse, jettys)
-        binding = words([*(tensor.data_ptr() for tensor in inputs), 0,
+        binding = words([*(tensor.data_ptr() for tensor in inputs), query_ends.data_ptr() if query_ends is not None else 0,
                          *(tensor.data_ptr() for tensor in work),
                          0,
                          post_state.data_ptr(), terminal_args.data_ptr(), templates.data_ptr(),
@@ -252,6 +331,11 @@ def measure_v2_case(config, publish_v2):
         stream.synchronize()
 
         counts = check_status("measured replay")
+        if stateful:
+            graph.replay()
+            stream.synchronize()
+            if any(check_status("retained-cache replay")):
+                raise AssertionError("V2 fetched tokens again after committing the first replay")
         selected = selected.cpu()
         slots = slots.cpu()
         output = output.cpu().reshape(batch, resident, TOKEN_BYTES)
@@ -267,9 +351,10 @@ def measure_v2_case(config, publish_v2):
                 raise AssertionError(f"row {row} contains an invalid token ID")
             for query_index, ids in enumerate(selected[row]):
                 ids = ids[ids >= 0].long()
-                expected = sortable_scores[row, query_index].topk(min(history, TOPK)).values
+                expected = sortable_scores[row, query_index, :visible[row, query_index]].topk(TOPK).values
                 actual = sortable_scores[row, query_index][ids].sort(descending=True).values
-                if ids.unique().numel() != expected.numel() or not torch.equal(expected, actual):
+                if (ids.unique().numel() != expected.numel() or bool((ids >= visible[row, query_index]).any())
+                        or not torch.equal(expected, actual)):
                     raise AssertionError(f"row {row}, Q{query_index + 1} did not select the top scores")
             slot = slots[row][active].long()
             if not torch.all(slots[row][~active] == -1):
@@ -277,7 +362,7 @@ def measure_v2_case(config, publish_v2):
             if (token.numel() != QUERIES * min(history, TOPK) or not torch.all(token < history)
                     or not torch.all((slot >= 0) & (slot < resident))
                     or counts[row] != token[initial_map[row][token] < 0].unique().numel()
-                    or not torch.equal(output[row][slot], payload[token])
+                    or not torch.equal(output[row][slot], payload[row, token])
                     or not torch.equal(final_map[row][token].long(), slot)):
                 raise AssertionError(f"row {row} failed TopK bounds, deduplication or fetched KV check")
             unique_tokens = token.unique()
@@ -307,12 +392,12 @@ def measure_v2_case(config, publish_v2):
         runtime.shutdown()
         runtime = None
         runtime = create_runtime()
-        table = upload_pages(runtime, source, keys)
-        view = runtime.access_table_view(table, device="npu")
+        table = upload_pages(runtime)
+        expanded = request_table(runtime, table)
         serial = serial_benchmark(
-            config, torch, torch_npu, runtime, view, device, payload,
+            config, torch, torch_npu, runtime, expanded, device, payload,
             (query, key, weights, qscale, kscale, qlength, klength, page_table),
-            initial_map_device, initial_inverse_device, max_seeded_slots, resident,
+            initial_map_device, initial_inverse_device, max_seeded_slots, resident, sparse_mode,
         )
         return serial["timing"], serial["counts"]
     except BaseException:
@@ -337,8 +422,8 @@ def measure_v2_case(config, publish_v2):
                 runtime.shutdown()
 
 
-def serial_benchmark(config, torch, torch_npu, runtime, view, device, payload,
-                     inputs, initial_map, initial_inverse, seeded, resident):
+def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payload,
+                     inputs, initial_map, initial_inverse, seeded, resident, sparse_mode):
     from execution import (
         NativeMtp, Registration, capture_native_get, native_li, prepare_native_bitmap, seed_native_bitmap,
     )
@@ -348,17 +433,15 @@ def serial_benchmark(config, torch, torch_npu, runtime, view, device, payload,
     Registration.require_a5_dsa_registration(("lidu_fused_batch_get_prepare_mtp_out",))
     query, key, weights, qscale, kscale, qlength, klength, page_table = inputs
     fixture = dict(
-        query=query, key=key, block_table=page_table, actual_key=klength, li_query_lengths=qlength,
+        sparse_mode=sparse_mode, query=query, key=key, block_table=page_table, actual_key=klength, li_query_lengths=qlength,
         actual_query=torch.arange(1, config.batch + 1, dtype=torch.int32, device=device) * QUERIES,
         native_inputs=dict(weights=weights, query_scale=qscale, key_scale=kscale),
     )
     # Native LIDU indexes request-major logical pages. Every request in this
     # fixture references the same registered physical pages as V2.
     pages = config.history // PAGE
-    table = SimpleNamespace(addresses=view.addresses[:pages].repeat(config.batch),
-                            valid=view.valid[:pages].repeat(config.batch))
-    session = SimpleNamespace(runtime=runtime, device_table=table, batch_get_attempted=False,
-                              cpu_payload=payload.unsqueeze(0).expand(config.batch, -1, -1))
+    session = SimpleNamespace(runtime=runtime, device_table=expanded, batch_get_attempted=False,
+                              cpu_payload=payload)
     owner = SimpleNamespace(batch=config.batch, resident_budget=resident,
                             cache_map=initial_map, lease=None, session=session)
     native = NativeMtp(torch, device, owner, fixture, source_tokens=config.history,
@@ -394,7 +477,7 @@ def serial_benchmark(config, torch, torch_npu, runtime, view, device, payload,
             forward = native.forward[row].cpu().long()
             ids = selected.reshape(config.batch, -1)[row].cpu().long().unique()
             output = native.output.reshape(config.batch, resident, TOKEN_BYTES)[row].cpu()
-            mismatched = ids[(output[forward[ids]] != payload[ids]).any(dim=1)][:4]
+            mismatched = ids[(output[forward[ids]] != payload[row, ids]).any(dim=1)][:4]
             destinations = native.outputs[:total].cpu()
             indices = native.indices[:total].cpu()
             offsets = native.offsets[:total].cpu()
@@ -406,7 +489,7 @@ def serial_benchmark(config, torch, torch_npu, runtime, view, device, payload,
                 details.append(dict(token=token, slot=slot, initial_slot=int(initial_cpu[row, token]),
                                     expected_source=(row * pages + token // PAGE, token % PAGE * TOKEN_BYTES),
                                     descriptors=descriptors, actual_first_bytes=output[slot, :8].tolist(),
-                                    expected_first_bytes=payload[token, :8].tolist()))
+                                    expected_first_bytes=payload[row, torch.tensor([token])][0, :8].tolist()))
             raise ValueError(f"{error}; total={total}; first mismatches={details}") from error
         rows = selected.cpu().reshape(config.batch, -1).long()
         demand = [ids[initial_cpu[row, ids] < 0].unique().numel() for row, ids in enumerate(rows)]
@@ -436,28 +519,113 @@ def run_v2_bench(config, directory):
         raise ValueError(f"lifetchv2 needs score AICs after reserving {config.post_aiv_count} post AIVs; device has {aics} AICs")
     (library,) = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, soc=acl.get_soc_name(),
                                  operator="lifetchv2")
-    misses = config.miss_percent if isinstance(config.miss_percent, list) else [config.miss_percent]
-    for miss in misses:
-        for batch in config.batches:
-            folder = directory / f"miss{miss:g}" / f"case-b{batch}"
-            progress(directory, f"LIFetchV2 BS{batch} miss={miss:g}")
-            case = SimpleNamespace(**{**vars(config), "batch": batch, "miss_percent": miss,
-                                      "aic_count": aics, "library": library})
-            report = dict(batch=batch, miss_percent=miss, operator="lifetchv2", input="synthetic",
-                          post_aiv_count=config.post_aiv_count, batch_per_round=config.batch_per_round,
-                          execution="INCOMPLETE", correctness="NOT_RUN", timing={})
+    if config.mode == "check" and config.operation == "real":
+        sequence = ReplaySequence.from_snapshot(config.snapshot, max_batch=32)
+    elif config.input == "real":
+        sequence = ReplaySequence(config.trace_root, config.group, config.round_range, max_batch=32)
+    else:
+        sequence = None
 
-            def publish_v2(timing, counts):
-                report["timing"]["prototype_with_update"] = timing
-                report["v2_misses"] = counts
-                atomic_json(folder / "completed_timings.json", report)
+    def cases():
+        if sequence is None:
+            misses = config.miss_percent if isinstance(config.miss_percent, list) else [config.miss_percent]
+            for miss in misses:
+                for batch in config.batches:
+                    yield f"miss{miss:g}/case-b{batch}", dict(batch=batch, miss_percent=miss), None, None
+            return
+        pages = ReplayPagePlan(sequence)
+        for replay in sequence:
+            geometry = replay.geometry
+            if geometry["token_bytes"] != TOKEN_BYTES:
+                raise ValueError("lifetchv2 real replay requires 656-byte KV slots")
+            batch, history = geometry["batch"], geometry["history"]
+            validate_v2_geometry((batch,), history, geometry["resident"], geometry["heads"])
+            # V2 consumes a free-slot suffix. Preserve captured resident token
+            # membership and provision room for this round's four TopK lists.
+            seeded = max(map(len, captured_residency(replay)))
+            capacity = min(history, 65536, max(geometry["output_stride"], seeded + QUERIES * TOPK))
+            if capacity < seeded:
+                raise ValueError("Captured resident tokens exceed V2 slot capacity")
+            resident = (capacity + PAGE - 1) // PAGE * PAGE
+            validate_v2_geometry((batch,), history, resident, geometry["heads"])
+            yield f"round-{replay.source_round}", dict(batch=batch, history=history,
+                                                      resident=resident, miss_percent=None), replay, pages
 
-            try:
-                serial, counts = measure_v2_case(case, publish_v2)
-            except Exception as error:
-                record_case_failure(folder, error)
-                raise
-            report["timing"]["native_chain"] = serial
-            report.update(execution="COMPLETED", correctness="PASS", serial_misses=counts)
-            atomic_json(folder / "report.json", report)
+    checks = []
+    for name, values, replay, pages in cases():
+        folder = directory / name
+        progress(directory, f"LIFetchV2 {name}")
+        case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library})
+        report = dict(batch=case.batch, miss_percent=case.miss_percent, operator="lifetchv2", input=case.input,
+                      history=case.history, resident=case.resident, post_aiv_count=case.post_aiv_count,
+                      batch_per_round=case.batch_per_round, execution="INCOMPLETE", correctness="NOT_RUN", timing={})
+        if replay is not None:
+            report.update(source_round=replay.source_round, source_paths=list(replay.source_paths),
+                          captured_resident=replay.geometry["resident"],
+                          replay_protocol="independent captured residency per round",
+                          kv_payload="deterministic C8 KV for captured logical pages")
+
+        def publish_v2(timing, counts):
+            report["timing"]["prototype_with_update"] = timing
+            report["v2_misses"] = counts
+            atomic_json(folder / "completed_timings.json", report)
+
+        try:
+            serial, counts = measure_v2_case(case, publish_v2, replay=replay, replay_pages=pages,
+                                            stateful=getattr(config, "check_suite", None) == "stateful")
+        except Exception as error:
+            record_case_failure(folder, error)
+            raise
+        report["timing"]["native_chain"] = serial
+        report.update(execution="COMPLETED", correctness="PASS", serial_misses=counts)
+        atomic_json(folder / "report.json", report)
+        checks.append(dict(case=name, correctness="PASS"))
+    if config.mode == "check":
+        atomic_json(directory / "checks.json", checks)
     return 0
+
+
+def v2_check_jobs(config):
+    from correctness import FIXED_CASES
+
+    cases = {
+        "init": [("init", 1, 5.)],
+        "contract": [("contract", 1, 0.)],
+        "real": [("real", 1, 0.)],
+        "basic": [(name, batch, miss) for name, batch, miss, _ in FIXED_CASES["basic"]]
+                 + [("basic_bs32", 32, 5.)],
+        "boundary": [("all_hit", 2, 0.), ("all_miss", 2, 100.), ("boundary_regular", 2, 10.)],
+        "stateful": [("stateful", 2, 100.)],
+    }
+    defaults = vars(configuration(["bench", "--operator", "lifetchv2"]))
+    available = {name for suite in config.suite for name, _, _ in cases[suite]}
+    selected = set(config.cases or available)
+    if selected - available:
+        raise ValueError(f"Unknown lifetchv2 check cases: {sorted(selected - available)}")
+    for suite in config.suite:
+        for name, batch, miss in cases[suite]:
+            if name in selected:
+                yield name, SimpleNamespace(**{
+                    **defaults, **vars(config), "operation": suite, "check_suite": suite,
+                    "batches": (batch,), "miss_percent": miss, "warmup": 0, "iterations": 1,
+                    "input": "real" if suite == "real" else "synthetic",
+                    **({"history": TOPK, "resident": TOPK} if name == "all_hit" else {}),
+                })
+
+
+def v2_contract_checks():
+    configurations = {
+        "reject_bs33": ((33,), 131072, 16384, 32),
+        "reject_heads64": ((1,), 131072, 16384, 64),
+        "reject_unaligned_history": ((1,), 131073, 16384, 32),
+        "reject_unaligned_resident": ((1,), 131072, 16385, 32),
+    }
+    rows = []
+    for name, geometry in configurations.items():
+        try:
+            validate_v2_geometry(*geometry)
+        except ValueError as error:
+            rows.append(dict(case=name, correctness="PASS", detail=str(error)))
+        else:
+            rows.append(dict(case=name, correctness="FAIL"))
+    return rows

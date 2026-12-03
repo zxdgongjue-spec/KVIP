@@ -280,8 +280,12 @@ def run_config(path, shared_pool=None):
         return failed
     operation = getattr(config, 'operation', 'pipeline')
     if operation == 'contract':
-        from correctness import check_contracts
-        checks = check_contracts(config.transport)
+        if getattr(config, 'operator', 'lifetch') == 'lifetchv2':
+            from v2_bench import v2_contract_checks
+            checks = v2_contract_checks()
+        else:
+            from correctness import check_contracts
+            checks = check_contracts(config.transport)
         code = int(any(row['correctness'] != 'PASS' for row in checks))
         atomic_json(path.parent / 'checks.json', checks)
         atomic_json(path.parent / 'worker-result.json', dict(exit_code=code))
@@ -350,7 +354,17 @@ def dispatch(config):
     run.mkdir(parents=True, exist_ok=False)
     common = {key: getattr(config, key) for key in
               ('transport', 'device', 'kvaf_root', 'kvaf_server', 'output', 'timeout_seconds')}
-    if config.mode == 'all':
+    if config.operator == 'lifetchv2' and config.mode in ('check', 'all'):
+        from v2_bench import v2_check_jobs
+        checks = configuration(['check', '--operator', 'lifetchv2']) if config.mode == 'all' else config
+        if config.mode == 'all':
+            vars(checks).update(common, post_aiv_count=config.post_aiv_count, batch_per_round=config.batch_per_round)
+        jobs = list(v2_check_jobs(checks))
+        if config.mode == 'all':
+            diagnose = configuration(['diagnose', '--operator', 'lifetchv2'])
+            vars(diagnose).update(common, post_aiv_count=config.post_aiv_count, batch_per_round=config.batch_per_round)
+            jobs.append(('bench_diagnose', diagnose))
+    elif config.mode == 'all':
         check = configuration(['check'])
         vars(check).update(common)
         diagnose = configuration(['diagnose'])
@@ -401,7 +415,7 @@ def dispatch(config):
             if job.mode == 'diagnose':
                 from diagnostics import summarize
                 diagnostic = summarize(directory, job)
-                if diagnostic['trace'] != 'COMPLETE':
+                if diagnostic['trace'] not in ('COMPLETE', 'UNAVAILABLE'):
                     rows[-1]['accepted'] = False
                     rows[-1]['trace'] = diagnostic['trace']
         except (OSError, ValueError, RuntimeError) as error:

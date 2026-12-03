@@ -81,6 +81,11 @@ def final_transfer_scope(raw, requests, transport):
 
 def summarize(directory, config):
     directory = Path(directory)
+    if getattr(config, 'operator', 'lifetch') == 'lifetchv2':
+        result = dict(level=config.level, stages=list(config.stages), transport=config.transport,
+                      trace='UNAVAILABLE', captures=[], missing=[], unavailable=['V2 stage attribution'])
+        atomic_json(directory / 'diagnostic.json', result)
+        return result
     paths = sorted([*directory.rglob('full_attribution.json'), *directory.rglob('attribution.json')])
     result = dict(level=config.level, stages=list(config.stages), transport=config.transport,
                   trace='COMPLETE', captures=[], missing=[], unavailable=[])
