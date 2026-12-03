@@ -894,3 +894,46 @@ bash tests/operators/lifetch/experiments/run_nextgen_prefetch_resolver_abi_prefl
 ```
 
 The runner stops if the build source differs from the checked-out audit source. If that happens, do not bypass the guard; reconcile the source/build identity first.
+
+
+### 14.7 First A5 Host ABI probe result and correction (2026-12-03)
+
+The first A5 run reached the C++ compile stage after all of the following passed:
+
+- Clone and exact audit HEAD check.
+- R11 KVIP production-source byte comparisons.
+- KVIP build and probe worktree `diff --check`.
+- Exact CMakeCache extraction of `KVAF_INCLUDE`.
+
+The compiler then rejected `registered_base` in the probe's `KvafBatchGetDirectUrmaEntity` field list. This was a test-probe assumption error, not a production source or runtime failure.
+
+The exact AIV BatchGet header from the R11 build's KVAF commit `1c1310387ebfb6776a07316874e924265b209ada` declares:
+
+```cpp
+uint32_t jfc_id;
+uint32_t cq_depth;
+uint32_t cqe_size;
+uint32_t reserved0;
+uint64_t reserved[7];
+```
+
+The Entity has no `registered_base` member. The probe was corrected to print `reserved` (the start of the seven-element array) and retain the 192-byte compile-time size assertion. No production code or KVAF header was changed.
+
+The runner was also hardened to:
+- resolve the exact `batch_get_abi.h` path from the R11 build's `KVAF_INCLUDE`;
+- require that header to be tracked by the KVAF Git worktree;
+- compare the actual header bytes with `HEAD:<relative-path>`;
+- record the header path, Git commit and SHA-256.
+
+The initial failing output directory must be preserved as evidence; do not delete or overwrite it. Re-run with a new output directory.
+
+Next run:
+
+```bash
+WT=/tmp/KVIP-prefetch-c6b3a-abi-preflight
+bash "$WT/tests/operators/lifetch/experiments/run_nextgen_prefetch_resolver_abi_preflight.sh" \
+  /tmp/nextgen-prefetch-c6b2-host-guard-r11/build/libv9_bridge.so \
+  /tmp/nextgen-prefetch-c6b2-r12-abi-manifest-r2
+```
+
+Expected to proceed beyond the previous missing-member error. This is a new attempt; Host ABI PASS is not yet established.
