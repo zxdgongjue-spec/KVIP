@@ -50,6 +50,13 @@ events include the reset copies captured in the graph so every iteration
 starts with the same resident membership. Both modes include the device
 ready reset and the final CQ drain.
 
+Append `--profile-dir /tmp/lifetchv2-profile --profile-iterations 3` to
+a graph run to export a Chrome device timeline from additional warmed
+replays. The console reports the device durations of the ready reset
+and the fused kernel, plus the gap between them. Graph input copies
+before the ready reset are outside that span. For kernel performance
+without extra device timestamps, omit `--post-trace` in the profiler run.
+
 Append `--post-trace` to report per-round score scheduling spans and per-row
 TopK, LIDU, validation and URMA submission, output, and CQ times for the
 final invocation. Score spans run from the first scoring AIV entering the

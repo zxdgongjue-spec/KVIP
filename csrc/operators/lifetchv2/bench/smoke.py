@@ -2,7 +2,9 @@
 
 import argparse
 import ctypes
+import json
 import os
+import re
 import struct
 import sys
 from contextlib import contextmanager
@@ -41,6 +43,41 @@ def native_log(path):
             os.dup2(console.fileno(), 1)
             os.dup2(stderr, 2)
             os.close(stderr)
+
+
+def report_profile(path, calls, report):
+    trace = json.loads(path.read_text())
+    events = trace["traceEvents"] if isinstance(trace, dict) else trace
+    kernels = {"lifetch_v2_reset_ready": [], "lifetch_v2": []}
+    for event in events:
+        if event.get("ph") != "X" or not isinstance(event.get("dur"), (int, float)):
+            continue
+        category = (event.get("cat") or "").lower()
+        if category and "kernel" not in category:
+            continue
+        name = re.fullmatch(r"(lifetch_v2_reset_ready|lifetch_v2)(?:_[0-9]+)*", event.get("name", ""))
+        if name is None or not isinstance(event.get("ts"), (int, float)):
+            continue
+        kernels[name[1]].append((event["ts"], event["ts"] + event["dur"]))
+
+    resets, fused = (sorted(kernels[name]) for name in kernels)
+    if len(resets) != calls or len(fused) != calls:
+        raise RuntimeError(f"Profiler expected {calls} reset and fused kernels, found "
+                           f"{len(resets)} and {len(fused)}; inspect {path}")
+
+    samples = []
+    for index, ((reset_start, reset_end), (fused_start, fused_end)) in enumerate(zip(resets, fused)):
+        if not reset_start <= reset_end <= fused_start <= fused_end or (
+            index and reset_start < fused[index - 1][1]
+        ):
+            raise RuntimeError(f"Profiler found unexpected kernel order; inspect {path}")
+        samples.append((reset_end - reset_start, fused_end - fused_start,
+                        fused_start - reset_end, fused_end - reset_start))
+    report(f"Device profiler (us), N={calls}: {path}")
+    for label, values in zip(("Ready reset", "LIFetchV2 kernel", "Reset-to-V2 gap",
+                              "Reset start to V2 end"), zip(*samples)):
+        report(f"{label}: mean={mean(values):.2f} p50={median(values):.2f} "
+               f"samples={', '.join(f'{value:.2f}' for value in values)}")
 
 
 def run(config, report):
@@ -327,6 +364,22 @@ def run(config, report):
                 raise AssertionError(
                     f"max ready_to_post {scaled(worst)} us exceeds {config.post_limit_us:.2f} us"
                 )
+        if config.profile_dir is not None:
+            config.profile_dir.mkdir(parents=True, exist_ok=True)
+            path = (config.profile_dir / "trace.json").resolve()
+            profiler = torch_npu.profiler.profile(
+                activities=[torch_npu.profiler.ProfilerActivity.CPU,
+                            torch_npu.profiler.ProfilerActivity.NPU],
+                record_shapes=False, profile_memory=False, with_stack=False,
+            )
+            with profiler:
+                for _ in range(config.profile_iterations):
+                    graph.replay()
+                stream.synchronize()
+                if hasattr(graph, "completed"):
+                    graph.completed()
+            profiler.export_chrome_trace(str(path))
+            report_profile(path, config.profile_iterations, report)
         report(f"PASS BS={batch} batch_per_round={size} Jettys={lanes} misses={counts} "
               f"unique_miss_percent={100 * sum(counts) / unique_demand:.2f}%")
     finally:
@@ -360,6 +413,8 @@ def main():
     parser.add_argument("--post-limit-us", type=float, help="Check the maximum ready-to-post time over rows")
     parser.add_argument("--graph", action="store_true", help="Capture and replay the reset and V2 launch")
     parser.add_argument("--native-log", type=Path, help="File for KVAF, CANN and detailed trace output")
+    parser.add_argument("--profile-dir", type=Path, help="Export a separate warmed graph profiler trace")
+    parser.add_argument("--profile-iterations", type=int, default=3)
     config = parser.parse_args()
     if not (1 <= config.batch <= 32 and config.batch_per_round > 0
             and (min(config.batch, config.batch_per_round) + 1) // 2 < config.aic_count <= 32
@@ -373,6 +428,8 @@ def main():
         config.post_limit_us <= 0 or not config.post_trace or config.clock_mhz is None
     ):
         parser.error("--post-limit-us requires a positive limit, --post-trace and --clock-mhz")
+    if config.profile_dir is not None and (not config.graph or config.profile_iterations < 1):
+        parser.error("--profile-dir requires --graph and positive --profile-iterations")
     mode = "graph" if config.graph else "eager"
     log = config.native_log or Path(f"lifetchv2-{mode}-{os.getpid()}.log")
     print(f"Detailed log: {log.resolve()}", flush=True)
