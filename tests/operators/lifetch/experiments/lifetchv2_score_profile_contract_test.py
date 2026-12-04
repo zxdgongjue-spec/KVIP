@@ -65,7 +65,8 @@ def main():
     require(second["aic_mmad_m"] == 128, "Q3 Cube M must be padded to 128")
     require(second["aiv_query_rows"] == [2, 1], "Q3 AIV split mismatch")
     require(second["s2_tiles"] == 2, "Q3 S2 tile count mismatch")
-    require(len(detail["score_aic_intervals"]) == 4, "AIC intervals missing")\n    require(detail["score_aic_intervals"][0]["tile_count"] == 1, "AIC tile range missing")
+    require(len(detail["score_aic_intervals"]) == 4, "AIC intervals missing")
+    require(detail["score_aic_intervals"][0]["tile_count"] == 1, "AIC tile range missing")
 
     detail["score_producers"] = [
         dict(request=1, aiv=0, start_at=0, published_at=10),
@@ -73,7 +74,8 @@ def main():
     ]
     summary = score_profile_summary(detail)
     require(len(summary) == 2, "Q/S2 profile groups mismatch")
-    require(summary[0]["aic_score_range"]["samples"] == 2, "Q1 AIC samples missing")\n    require(summary[0]["aic_ticks_per_tile"]["samples"] == 2, "AIC per-tile samples missing")
+    require(summary[0]["aic_score_range"]["samples"] == 2, "Q1 AIC samples missing")
+    require(summary[0]["aic_ticks_per_tile"]["samples"] == 2, "AIC per-tile samples missing")
     require(summary[1]["aiv_score_range"]["samples"] == 1, "Q3 AIV samples missing")
 
     print("LIFETCHV2_SCORE_PROFILE_CONTRACT_PASS")
