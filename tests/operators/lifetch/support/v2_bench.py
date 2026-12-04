@@ -33,9 +33,58 @@ class ReplayPayload:
         return self.torch.from_numpy(self.pages.token_payload(row, ids.numpy()))
 
 
-def v2_timeline(trace, visible, counts, batch_per_round, groups):
-    """Summarize a single instrumented launch on the device counter timeline."""
-    origin = min(q[7] for row in trace for q in row)
+def resolve_active_q_counts(batch, pattern):
+    """Broadcast one active-Q count or validate one explicit count per request."""
+    values = tuple(int(value) for value in (pattern or (QUERIES,)))
+    if not values or any(value < 1 or value > QUERIES for value in values):
+        raise ValueError("active-Q values must be in 1..4")
+    if len(values) == 1:
+        return np.full(batch, values[0], dtype=np.int32)
+    if len(values) != batch:
+        raise ValueError(f"active-Q vector has {len(values)} entries; expected one or batch={batch}")
+    return np.asarray(values, dtype=np.int32)
+
+
+def _tick_stats(values):
+    if not values:
+        return dict(samples=0)
+    data = np.asarray(values, dtype=np.float64)
+    return dict(samples=int(data.size), p50_ticks=float(np.percentile(data, 50)),
+                p90_ticks=float(np.percentile(data, 90)), p99_ticks=float(np.percentile(data, 99)),
+                max_ticks=int(data.max()))
+
+
+def score_profile_summary(detail):
+    """Aggregate measured AIC/AIV ScoreRange durations by active Q and S2 tiles."""
+    groups = {}
+    aic_by_request = {}
+    aiv_by_request = {}
+    for item in detail.get("score_aic_intervals", []):
+        aic_by_request.setdefault(item["request"], []).append(item["ticks"])
+    for item in detail.get("score_producers", []):
+        aiv_by_request.setdefault(item["request"], []).append(item["published_at"] - item["start_at"])
+    for row in detail["rows"]:
+        key = (row["active_q"], row["s2_tiles"])
+        bucket = groups.setdefault(key, dict(requests=0, aic=[], aiv=[]))
+        bucket["requests"] += 1
+        bucket["aic"].extend(aic_by_request.get(row["request"], []))
+        bucket["aiv"].extend(aiv_by_request.get(row["request"], []))
+    return [
+        dict(active_q=q, s2_tiles=tiles, requests=values["requests"],
+             aic_score_range=_tick_stats(values["aic"]),
+             aiv_score_range=_tick_stats(values["aiv"]))
+        for (q, tiles), values in sorted(groups.items())
+    ]
+
+
+def v2_timeline(trace, visible, counts, batch_per_round, groups, *,
+                aic_trace=None, active_q=None, key_lengths=None, history=None,
+                total_aics=None, post_aiv_count=0):
+    """Summarize one instrumented launch, preserving independent AIC/AIV clocks."""
+    starts = [q[7] for row in trace for q in row]
+    if aic_trace is not None:
+        starts.extend(begin for row in aic_trace for begin, end in row if begin)
+    origin = min(starts)
     previous_post = [origin] * groups
     rows = []
     for index, queries in enumerate(trace):
@@ -62,11 +111,37 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups):
         queries = [q for row in trace[offset:offset + batch_per_round] for q in row]
         rounds.append(dict(start_at=min(q[7] for q in queries) - origin,
                            ready_at=max(q[8] for q in queries) - origin))
+    aic_intervals = []
+    if aic_trace is not None:
+        for row_index, cores in enumerate(aic_trace):
+            round_index = row_index // batch_per_round
+            score_cores = total_aics if round_index == 0 else total_aics - post_aiv_count // 2
+            for core, (begin, end) in enumerate(cores[:score_cores]):
+                if begin and end >= begin:
+                    aic_intervals.append(dict(request=row_index + 1, core=core,
+                                              start_at=begin - origin, end_at=end - origin,
+                                              ticks=end - begin))
+    if active_q is not None and key_lengths is not None:
+        for index, row in enumerate(rows):
+            q = int(active_q[index])
+            key_length = min(int(key_lengths[index]), int(history))
+            tiles = (key_length + PAGE - 1) // PAGE
+            raw_m = q * 32
+            cube_m = min(128, ((raw_m + 63) // 64) * 64)
+            row.update(active_q=q, key_length=key_length, s2_tiles=tiles,
+                       raw_m=q * 32, aic_mmad_m=cube_m,
+                       aiv_query_rows=[(q + 1) // 2, q // 2])
+            intervals = [item for item in aic_intervals if item["request"] == row["request"]]
+            if intervals:
+                row["aic_score_span_ticks"] = (
+                    max(item["end_at"] for item in intervals) -
+                    min(item["start_at"] for item in intervals))
     last_post = max(q[4] for row in trace for q in row)
     last_cq = max(q[5] for row in trace for q in row)
     last_commit = max(q[6] for row in trace for q in row)
     first_wqes = [q[13] for row in trace for q in row if q[13]]
-    return dict(unit="ticks", rows=rows, rounds=rounds, last_post=last_post - origin,
+    return dict(unit="ticks", origin_tick=origin, rows=rows, rounds=rounds,
+                score_aic_intervals=aic_intervals, last_post=last_post - origin,
                 cq_tail=last_cq - last_post, commit_tail=last_commit - last_cq,
                 last_commit=last_commit - origin, raw=trace,
                 first_wqe_to_last_cq=last_cq - min(first_wqes) if first_wqes else 0)
@@ -97,17 +172,23 @@ def write_v2_core_timeline(path, detail):
     for tick in range(0, end + 1, 50_000):
         chart.append(f'<path d="M {x(tick):.2f} 32 V {height - 10}" stroke="#dce4ef"/>'
                      f'<text x="{x(tick):.2f}" y="23">{tick // 1000}K</text>')
+    aic_intervals = detail.get("score_aic_intervals", [])
     for core in range(core_count):
         y = 42 + core * 27
         chart.append(f'<text x="10" y="{y + 14}">AIC {core:02d} / 2 AIV</text>')
+        for task in aic_intervals:
+            if task["core"] == core:
+                chart.append(bar(task["start_at"], task["end_at"], y, 7, "#56616f",
+                                 str(task["request"]),
+                                 f'AIC {core} · 请求 #{task["request"]} · ScoreRange'))
         for task in producers:
             lane = task["aiv"]
             if lane // 2 != core:
                 continue
             request = task["request"]
-            chart.append(bar(task["start_at"], task["published_at"], y + 11 * (lane % 2),
-                             10, "#255db0" if lane % 2 == 0 else "#287e76",
-                             str(request), f'AIV {lane} · 请求 #{request} · 分片开工到分数发布'))
+            chart.append(bar(task["start_at"], task["published_at"], y + 9 + 9 * (lane % 2),
+                             7, "#255db0" if lane % 2 == 0 else "#287e76",
+                             str(request), f'AIV {lane} · 请求 #{request} · ScoreRange'))
     for group in range(1, group_count + 1):
         y = 54 + (core_count + group - 1) * 27
         chart.append(f'<text x="10" y="{y + 12}">Post 组 {group}</text>')
@@ -141,8 +222,8 @@ def write_v2_core_timeline(path, detail):
         '<style>body{font:15px system-ui;color:#192b42;margin:24px}section{overflow:auto}'
         'svg{min-width:1100px;width:100%;font:11px system-ui}g:hover rect{opacity:.7}</style>'
         '<h1>LIFetchV2 逐核时间线</h1>'
-        '<p>横轴为设备 ticks，编号为请求。每个 AIC 下两条线分别使用配套 AIV '
-        '的实测分片开工和分数发布时间。悬停查看精确时间。</p>'
+        '<p>横轴为设备 ticks，编号为请求。每个 AIC 行显示 AIC ScoreRange 区间及其两个配套 AIV 的实测区间。'
+        'AIC/AIV 区间均包含各自 ScoreRange 内部的跨核同步等待。悬停查看精确时间。</p>'
         '<p>Post 三段依次为 TopK + 写回、LIDU、校验 + WQE。'
         'Post 使用四个 Q 的阶段汇总。各核在校验通过后提交映射，末尾单独标出 CQ 和状态收尾。</p>'
         '<section>' + "".join(chart) + '</section></html>', encoding="utf-8")
@@ -283,7 +364,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             raw = torch.rand(shape).to(torch.float8_e4m3fn).view(torch.uint8)
             return raw.to(device).view(torch.float8_e4m3fn)
 
-        qlength = scratch((batch,), QUERIES)
+        if replay is None:
+            active_q_counts = resolve_active_q_counts(
+                batch, getattr(config, "active_q", (QUERIES,)))
+            qlength = torch.from_numpy(active_q_counts).to(device=device, dtype=torch.int32)
+        else:
+            active_q_counts = np.full(batch, QUERIES, dtype=np.int32)
+            qlength = scratch((batch,), QUERIES)
         query_ends = None
         sparse_mode = 0
         if replay is None:
@@ -294,7 +381,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             kscale = torch.ones((pages, PAGE, 1), dtype=torch.float32, device=device)
             klength = scratch((batch,), history)
             page_table = torch.arange(pages, dtype=torch.int32, device=device).expand(batch, pages).contiguous()
-            visible = np.full((batch, QUERIES), history, dtype=np.int32)
+            visible = np.zeros((batch, QUERIES), dtype=np.int32)
+            for row, active_q in enumerate(active_q_counts):
+                visible[row, :int(active_q)] = history
         else:
             def upload(array):
                 return torch.from_numpy(np.ascontiguousarray(array)).to(device)
@@ -316,7 +405,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             klength = upload(lengths.reshape(-1).astype(np.int32))
             page_table = torch.arange(batch * pages, dtype=torch.int32, device=device).reshape(batch, pages)
         scores = torch.empty((batch, QUERIES, history), dtype=torch.int16, device=device)
-        ready = torch.empty((batch, 2 * config.aic_count, 16),
+        # Each AIV record has a 128B ready/AIV-trace line and a separate
+        # 128B paired-AIC trace line (32 int64 words total).
+        ready = torch.empty((batch, 2 * config.aic_count, 32),
                             dtype=torch.int64, device=device)
         post_state = scratch((batch, 29, 32))
         selected = scratch((batch, QUERIES, TOPK))
@@ -454,6 +545,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 raise AssertionError(f"row {row} contains an invalid token ID")
             for query_index, ids in enumerate(selected[row]):
                 ids = ids[ids >= 0].long()
+                if visible[row, query_index] == 0:
+                    if ids.numel():
+                        raise AssertionError(f"row {row}, inactive Q{query_index + 1} produced TopK IDs")
+                    continue
                 expected = sortable_scores[row, query_index, :visible[row, query_index]].topk(TOPK).values
                 actual = sortable_scores[row, query_index][ids].sort(descending=True).values
                 if (ids.unique().numel() != expected.numel() or bool((ids >= visible[row, query_index]).any())
@@ -462,7 +557,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             slot = slots[row][active].long()
             if not torch.all(slots[row][~active] == -1):
                 raise AssertionError(f"row {row} contains a slot for a padded TopK entry")
-            if (token.numel() != QUERIES * min(history, TOPK) or not torch.all(token < history)
+            if (token.numel() != int(active_q_counts[row]) * min(history, TOPK) or not torch.all(token < history)
                     or not torch.all((slot >= 0) & (slot < resident))
                     or counts[row] != token[initial_map[row][token] < 0].unique().numel()
                     or not torch.equal(output[row][slot], payload[row, token])
@@ -495,26 +590,33 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             submit(stream)
             stream.synchronize()
             trace_counts = check_status("diagnostic replay")
-            detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups)
+            aic_trace = ready[:, ::2, 16:18].cpu().tolist()
+            detail = v2_timeline(
+                trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups,
+                aic_trace=aic_trace, active_q=active_q_counts.tolist(),
+                key_lengths=klength.cpu().tolist(), history=history,
+                total_aics=config.aic_count, post_aiv_count=lanes)
+            # Read the same replay as the post timeline, before reset replaces the flags.
+            origin = detail["origin_tick"]
+            flags = ready[:, :, :3].cpu().tolist()
+            detail["score_aics"] = config.aic_count
+            detail["score_producers"] = [
+                dict(request=row + 1, aiv=lane, start_at=begin - origin,
+                     published_at=end - origin)
+                for row, values in enumerate(flags)
+                for lane, (published, begin, end) in enumerate(values)
+                if published and origin <= begin <= end
+            ]
+            detail["score_profile_summary"] = score_profile_summary(detail)
             if config.level == 3:
                 # Only the leader posts WQEs. Save counters from this replay.
                 post_breakdown = post_state[:, 0, 4:6].cpu().tolist()
                 for row, (load, submit_ticks) in zip(detail["rows"], post_breakdown):
                     row.update(descriptor_load_ticks=load, wqe_submit_ticks=submit_ticks)
-                # Read the same replay as the post timeline, before reset replaces the flags.
-                origin = min(q[7] for row in detail["raw"] for q in row)
-                flags = ready[:, :, :3].cpu().tolist()
-                detail["score_aics"] = config.aic_count
-                detail["score_producers"] = [
-                    dict(request=row + 1, aiv=lane, start_at=begin - origin,
-                         published_at=end - origin)
-                    for row, values in enumerate(flags)
-                    for lane, (published, begin, end) in enumerate(values)
-                    if published and origin <= begin <= end
-                ]
-                timeline = diagnostic_folder / "v2_core_timeline.html"
-                write_v2_core_timeline(timeline, detail)
-                print(f"V2 per-core timeline: {timeline}", flush=True)
+            timeline = diagnostic_folder / "v2_core_timeline.html"
+            write_v2_core_timeline(timeline, detail)
+            print(f"V2 per-core timeline: {timeline}", flush=True)
+            if config.level == 3:
                 trace[:, :, 15].fill_(1)
                 reset()
                 submit(stream)
@@ -530,6 +632,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         table = None
         runtime.shutdown()
         runtime = None
+        if getattr(config, "skip_serial_reference", False):
+            return None, counts
         runtime = create_runtime()
         table = upload_pages(runtime)
         expanded = request_table(runtime, table)
@@ -701,7 +805,10 @@ def run_v2_bench(config, directory):
         case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library})
         report = dict(batch=case.batch, miss_percent=case.miss_percent, operator="lifetchv2", input=case.input,
                       history=case.history, resident=case.resident, post_aiv_count=case.post_aiv_count,
-                      batch_per_round=case.batch_per_round, execution="INCOMPLETE", correctness="NOT_RUN", timing={})
+                      batch_per_round=case.batch_per_round,
+                      active_q_pattern=list(getattr(case, "active_q", (QUERIES,))),
+                      skip_serial_reference=getattr(case, "skip_serial_reference", False),
+                      execution="INCOMPLETE", correctness="NOT_RUN", timing={})
         if replay is not None:
             report.update(source_round=replay.source_round, source_paths=list(replay.source_paths),
                           captured_resident=replay.geometry["resident"],
@@ -720,8 +827,13 @@ def run_v2_bench(config, directory):
         except Exception as error:
             record_case_failure(folder, error)
             raise
-        report["timing"]["native_chain"] = serial
-        report.update(execution="COMPLETED", correctness="PASS", serial_misses=counts)
+        if serial is not None:
+            report["timing"]["native_chain"] = serial
+            report["serial_misses"] = counts
+        else:
+            report["serial_reference"] = "SKIPPED_BY_REQUEST"
+            report["v2_misses"] = counts
+        report.update(execution="COMPLETED", correctness="PASS")
         atomic_json(folder / "report.json", report)
         checks.append(dict(case=name, correctness="PASS"))
     if config.mode == "check":
