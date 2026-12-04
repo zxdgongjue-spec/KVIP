@@ -177,7 +177,7 @@ def verify_abi_evidence(directory: Path, kvaf_include: Path) -> dict:
 
     identity = parse_key_values(identity_path)
     if identity.get("KVAF_COMMIT") != EXPECTED_KVAF_COMMIT:
-        raise RuntimeError("ABI manifest KVAF commit differs from the accepted R11 ABI")
+        raise RuntimeError("ABI manifest KVAF commit differs from the accepted KVAF c44b0d15 ABI")
     if identity.get("KVAF_ABI_HEADER_SHA256") != EXPECTED_KVAF_HEADER_SHA256:
         raise RuntimeError("ABI manifest KVAF header hash differs from the accepted R11 ABI")
     recorded_include = identity.get("KVAF_INCLUDE")
@@ -186,7 +186,7 @@ def verify_abi_evidence(directory: Path, kvaf_include: Path) -> dict:
 
     header = kvaf_include / "batch_get_abi.h"
     if not header.is_file() or sha256_file(header) != EXPECTED_KVAF_HEADER_SHA256:
-        raise RuntimeError("Current KVAF batch_get_abi.h hash mismatch")
+        raise RuntimeError("Current KVAF c44b0d15 batch_get_abi.h hash mismatch")
     recorded_library = identity.get("LIB")
     recorded_library_sha256 = identity.get("LIB_SHA256")
     if not recorded_library or not recorded_library_sha256:
