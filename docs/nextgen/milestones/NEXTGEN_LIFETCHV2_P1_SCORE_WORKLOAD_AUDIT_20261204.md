@@ -323,7 +323,16 @@ Commits `2db284721d5308a443c2431ae7070c2a1f8e9757` and `c6581f04238f28e0c03eae07
 
 The CPU-only contract test is `tests/operators/lifetch/experiments/lifetchv2_score_profile_contract_test.py`. It validates active-Q vector handling, QLI padded-M geometry, AIV row splitting, AIC interval extraction, per-core tile attribution, and summary grouping.
 
-### 11.4 P1-C acceptance gate
+### 11.4 Current source revision and validation status
+
+- Branch: `experiment/lifetchv2-nextgen-dynamic-integration`
+- Current P1-C source HEAD: `b56f1145d729f88928208db9e6fa834b32d79901`
+- The earlier P1-B A5 result at `1db22b492b83f1708732ddf627f173e5ecc911cc` remains valid for that source revision.
+- The CPU oracle has since gained a Ready/ScoreBindings layout assertion and must be rerun at the current HEAD; do not reuse the earlier P1-B PASS as evidence for this added assertion.
+- P1-C Python contract, CANN build, native QLI parity, and A5 Q1/Q2/Q3/Q4 profiling are not yet reported as executed.
+- No weighted Score scheduling has been integrated. The production scheduling policy remains Tile-only; this milestone measures the existing path to calibrate a future candidate.
+
+### 11.5 P1-C acceptance gate
 
 P1-C source is committed but still requires validation on the A5 host:
 1. Re-run the strict host C++ oracle build and execution; it now asserts the original 16-word Ready stride, unchanged PostTrace offset, and appended optional AIC trace pointer offset. Expected summary: `PASS tests=6 random_cases=2000 uniform_q_cases=512 ready_mask_cases=2000`.
