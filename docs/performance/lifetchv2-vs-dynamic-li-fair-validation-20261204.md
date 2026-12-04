@@ -1,0 +1,319 @@
+# LIFetchV2 vs Dynamic LI：变长序列公平对比阶段记录（2026-12-04）
+
+> 状态：阶段性交接记录，不是最终性能结论。  
+> 目标：在相同输入、相同 TopK 需求、相同缓存前态、相同 Fetch 语义下，对比 LIFetchV2 与 NextGen Dynamic LI。  
+> 范围：本阶段只处理测试公平性、Harness 和运行环境诊断；没有批准生产算子迁移或生产 Kernel 修改。
+
+## 1. 比较目标与口径边界
+
+当前真正要回答的问题是：在相同变长序列负载下，LIFetchV2 与 NextGen Dynamic LI 谁的端到端执行更快，差异来自哪里？
+
+必须区分两种比较：
+
+1. **LIFetchV2 vs Serial Native Chain**：V2 现有 Harness 的串行参考路径，主要是原生 LI + LIDU + KVAF BatchGet。
+2. **LIFetchV2 vs NextGen Dynamic LI**：本阶段真正要建立的算法对比。
+
+V2 对 Serial Native Chain 的收益不能写成 V2 对 Dynamic LI 的收益。
+
+## 2. 仓库、分支与基线
+
+### 2.1 LIFetchV2
+
+| 项目 | 当前记录 |
+|---|---|
+| 仓库 | zxdgongjue-spec/KVIP |
+| 本地工作区 | /home/z00945955/Fuse/lifetchv2-validation-20261204/KVIP |
+| 本地分支 | validation/lifetchv2-perf-20261204 |
+| 基线 HEAD | 4f2624d87b174312e00cb8306eb0a09da1f9ddeb |
+| 当前源码修改 | tests/operators/lifetch/support/v2_bench.py |
+| 当前未跟踪文件 | Python 扩展 _C.cpython-312-aarch64-linux-gnu.so |
+
+远端已建立同名验证分支，起点为上述基线提交。本次阶段文档提交在该分支上；本地工作区已有的 Python 修改和未跟踪 SO 不包含在文档提交中。
+
+### 2.2 NextGen Dynamic LI
+
+| 项目 | 当前记录 |
+|---|---|
+| 仓库 | zxdgongjue-spec/KVIP |
+| 本地工作区 | /home/z00945955/Fuse/KVIP-nextgen-dynamic-p2 |
+| 分支 | experiment/nextgen-dynamic-planner-opt-p2 |
+| HEAD | 25b019be776c98c5465a1c7c6a96e13fcd96382b |
+| 上次检查状态 | 工作区干净 |
+| 编译产物 | 上次扫描未发现匹配的 NextGen .so/.o 或 build/build-npu 目录 |
+
+P2 的 CMake 存在 KVIP_ENABLE_NEXTGEN_DYNAMIC 选项，默认 OFF；构建脚本中有启用该选项的配置。正式比较前必须明确构建入口、宏定义、产物路径和产物 SHA，不能仅凭源码分支存在就认为 Dynamic LI 已可运行。
+
+## 3. 环境与运行参数
+
+| 项目 | 值/状态 |
+|---|---|
+| OS | openEuler 24.03 LTS SP4 |
+| CPU 架构 | AArch64 |
+| CANN | /usr/local/Ascend/cann-9.2.1 |
+| Python | /usr/local/python3.12.13/bin/python |
+| SoC | 运行时报错指向 ascend950；需用 acl.get_soc_name() 重新确认 |
+| NPU | 本轮 V2 测试使用物理 Device 4 |
+| KVAF 服务 | 127.0.0.1:28885 |
+| KVAF TCP 检查 | 本轮 PASS |
+
+每份结果必须记录 ASCEND_RT_VISIBLE_DEVICES、逻辑 Device、物理 Device 和 SoC。不要混用进程内逻辑 Device ID 与物理 NPU ID。
+
+## 4. 已有 V2 性能基线及边界
+
+2026-12-04 的 V2 R2 结果经过严格文件检查：
+
+- reports：24
+- completed timing 文件：24
+- 预期 case：24
+- 检查错误：0
+- 24/24 case 为 COMPLETED 且 correctness PASS
+
+B16 的 P50（单位 µs）：
+
+| Miss 参数 | P50 | Mean | 样本数 |
+|---:|---:|---:|---:|
+| 5% | 251.9425 | 262.1648 | 50 |
+| 10% | 275.3655 | 281.3100 | 50 |
+| 20% | 299.1685 | 300.4321 | 50 |
+
+**口径限制：**这些数值来自 V2 当前 Harness 的比较对象，不是 Dynamic LI。V2 现有串行参考是 Serial Native Chain（原生 LI + LIDU + KVAF BatchGet）。这些数值可作为 V2 自身性能基线，不可用于宣称 V2 胜过或落后 Dynamic LI。
+
+此前 All-Miss、Boundary-Regular、Stateful 检查曾返回 correctness PASS；这些属于旧版 Harness 检查，不等同于本轮新增 F1 严格断言通过。
+
+## 5. 公平比较必须统一的条件
+
+此前已明确存在两个主要不匹配，必须在测试前解决。
+
+### 5.1 每个 Query 的可见长度
+
+两条路径必须使用完全相同的：
+
+- Batch 中每个请求的有效 Query 数量；
+- 每个 Query 的 visible length；
+- Query 有效行、padding 和 causal/alignment 约束；
+- Index heads、Key/Query 数据类型、Scale、TopK K；
+- history、resident 容量及 Token/Page 映射。
+
+对于变长测试，不能只比较 Batch 最大 history，也不能只比较平均长度。必须逐请求、逐 Query 输出实际 visible length 与有效行 mask，并进行逐项相等校验。
+
+### 5.2 Miss Ratio 与实际 Fetch 工作量
+
+配置参数 miss-percent 不应被当作两条路径已经具有相同 Fetch 工作量的证明。至少分别记录：
+
+1. selected_topk_count：各 Query 的 TopK 数量；
+2. selected_unique_demand：跨 Query 去重后的唯一 Token 需求；
+3. initial_cold_unique：初始缓存中不存在的唯一需求 Token；
+4. actual_fetch_descriptors：实际提交的 Fetch 描述符数量；
+5. actual_fetch_unique_tokens：实际传输覆盖的唯一 Token 数；
+6. actual_fetch_bytes：实际 KV 传输字节数；
+7. prefetch_tokens、useful_prefetch、unused_prefetch、refetched_tokens（适用路径）。
+
+报告中必须同时展示绝对数量与比例，明确分母。不能把初始 cold miss、最终补拉、预取及实际传输混成一个 Miss Ratio。
+
+### 5.3 必须一致的实验条件
+
+| 类别 | 对齐要求 |
+|---|---|
+| 算法输入 | Query、Key、Weight、Scale、visible length、有效 Q mask 完全一致 |
+| TopK | K 值、排序方向、数值精度与平局规则明确 |
+| 缓存前态 | 每请求 Resident Token 集合、Slot 映射、有效位、Payload 完全一致 |
+| Fetch | KV Page/Token 地址映射、Payload 字节、传输后校验一致 |
+| 资源 | 相同物理 NPU、可用 AIC/AIV 预算及并发干扰记录 |
+| 执行 | Eager/Graph 分开报告，warmup、iterations、重置策略一致 |
+| 计时 | Device span、Host launch、H2D、Fetch、完整 Forward 端到端分开报告 |
+| 统计 | 每 case 样本数、P50/P95/P99、失败/未完成样本单独记录 |
+
+## 6. TopK 平局与 Tie-Free Fixture
+
+当前 P2 测试 Fixture 使用少量离散 FP8 band、离散数值和少量 Scale 档位，存在 TopK 截断处大量同分候选的风险。
+
+不同实现可能在分数相同的候选中选择不同 Token。即使两边 TopK 分数正确，Token Membership 也可能不同，继而改变跨 Query 去重、Miss 数量和 Fetch 流量。因此，当前 Fixture 不足以单独证明两条路径的 Fetch 工作量相同。
+
+拟新增独立 Tie-Free Fixture，不覆盖原有回归 Fixture。验收条件：
+
+- 每个 Query 的 TopK 边界无平局；
+- 每个 Query 的 TopK Token 集合可确定；
+- 两条路径输出的 Token Membership 完全相同；
+- 跨 Query 交集/并集完全相同；
+- 初始 Resident 集合及最终 Fetch Token 集合可逐项比较。
+
+此前讨论过 B16、2 长 + 14 短、Q4、最大 history 524288 的候选变长场景。每个请求、每个 Query 的实际 visible length 尚需冻结。此前提出的 One-Hot/Scale 构造仅为方案草案，尚未经过当前算子数据类型、量化公式及真实输入接口验证，不得视为已实现或已验证 Fixture。
+
+## 7. F1：V2 All-Hit 映射严格性审计
+
+### 7.1 修改范围
+
+仅修改 V2 测试 Harness：tests/operators/lifetch/support/v2_bench.py。
+
+当前本地 diff：115 insertions、2 deletions。主要内容：
+
+1. 在构造 NativeMtp 前检查 initial_map 和 initial_inverse 的 shape、slot 范围、唯一性及正反向映射一致性；
+2. 仅当 history=TOPK、resident=TOPK 且每行 Forward Map 恰好覆盖 0..TOPK-1 时识别 All-Hit；
+3. All-Hit 时清零 Native Bitmap；普通 Miss 场景保留原 seed_native_bitmap() 行为；
+4. 运行时增加零 Miss、零 Fetch Descriptor、Forward/Reverse Map 不变及 Payload 不变断言。
+
+### 7.2 本地备份及二进制保护
+
+| 项目 | 记录 |
+|---|---|
+| F1 修改前备份 | /tmp/v2_bench.py.pre-map-invariant.4f2624d.r1 |
+| 原始 SO | csrc/operators/lidu/torch_extension/nanovllm_dsa_lidu_fused_batch_get_prepare_mtp/_C.cpython-312-aarch64-linux-gnu.so |
+| SO SHA256 | 199655d706d124be66ca4760e7efcda94f70127f559951c9cef864e73883edf5 |
+| SO Build ID | dbecc99bd8e662f6f14c472f38721b26908d8716 |
+| SO 备份目录 | /tmp/lifetchv2-so-preservation-20261204-r1/ |
+| 备份校验 | 原文件与备份 cmp 通过，SHA256 一致 |
+| Git 状态 | Python Harness 为 modified；SO 为 untracked |
+
+SO 是 AArch64 ELF Python 扩展，包含 PyInit__C 入口。它此前可被 Python import，但这不代表自定义 Kernel 已成功注册。禁止执行会清理 untracked 文件的操作，禁止覆盖原 SO。
+
+### 7.3 F1 静态验收
+
+已通过：
+
+- 补丁精确匹配并应用；
+- Python AST 语法检查；
+- git diff --check；
+- 原始 SO 与备份 SHA256 一致。
+
+静态检查不能证明运行时断言正确执行。
+
+### 7.4 F1 运行时结果：BLOCKED
+
+运行目录：
+
+/tmp/lifetchv2-f1-allhit-20261204-r3
+
+已知：
+
+- KVAF TCP：127.0.0.1:28885 连接 PASS；
+- 测试 Device：4；
+- case：boundary/all_hit/miss0/case-b2；
+- worker 未到达 checked completion；
+- 测试返回码：1；
+- 新增的 V2_ALL_HIT_MAP_BIJECTION_PASS 与 V2_ALL_HIT_RUNTIME_INVARIANTS_PASS 均未出现。
+
+核心错误：
+
+    Execution_Error(EZ1009)
+    call aclnnA5LiduFusedBatchGetPrepareMtpGetWorkspaceSize failed
+    SoC version ascend950 verification failed
+    binary_info_config.json ... damaged or does not exist or insufficient permissions
+    operator package ... is not installed
+    Check nnopExecutor != nullptr failed
+
+因此当前结论是：
+
+**F1 运行时 BLOCKED，不能判为 All-Hit 代码 FAIL，也不能判为 F1 PASS。** 错误发生在 A5 自定义算子 Executor 获取阶段，新增映射/Bitmap 断言尚未获得运行时验证。
+
+## 8. A5 自定义算子注册诊断：待回传输出
+
+已准备只读诊断目录：
+
+/tmp/lifetchv2-opp-registration-audit-20261204-r1
+
+检查项包括：
+
+- CANN 9.2.1 环境变量；
+- ASCEND_CUSTOM_OPP_PATH、ASCEND_OPP_PATH；
+- V2 私有 _custom_opp/vendors/customize 目录；
+- libcust_opapi.so；
+- binary_info_config.json 的存在、大小、可读性和 JSON 解析；
+- CANN 安装目录中的 OPP 文件；
+- OPAPI ELF 动态依赖；
+- acl.get_soc_name()；
+- Python 扩展 import 与 Torch Op 注册状态；
+- 原始 SO SHA256。
+
+**截至本记录，用户只提交了诊断命令文本，没有提交该诊断命令的实际 stdout/stderr。** 因此不能推断 JSON 缺失、路径错误或 OPP 安装失败中的哪一种是真因。
+
+此前已记录 Python 扩展 import PASS，以及 libcust_opapi.so 的 SHA256：
+
+05bdc9755f150f20ea56150fb5587e0c294c677f945cf04f826426b4d6df014d
+
+但 Python import PASS 不等于 A5 Kernel 注册 PASS。
+
+## 9. 当前问题清单
+
+| ID | 问题 | 状态 | 下一步 |
+|---|---|---|---|
+| B1 | A5 LIDU Executor 注册失败（EZ1009） | BLOCKED | 读取 OPP/JSON/SoC 诊断输出，定位真实原因 |
+| B2 | F1 新增映射与运行时断言尚未执行 | BLOCKED | B1 修复后重跑 All-Hit |
+| B3 | P2 Dynamic LI 尚无已确认的本机编译产物 | NOT READY | 单独建立 P2 构建和注册检查 |
+| B4 | V2 与 Dynamic LI 的 visible length 尚未完全统一 | OPEN | 冻结逐请求/逐 Query Shape Manifest |
+| B5 | Miss Ratio/Fetch 口径不同 | OPEN | 同时报告 cold unique、Fetch descriptors、unique tokens、bytes |
+| B6 | TopK 平局影响 Membership 与 Fetch | OPEN | 完成 Tie-Free Fixture 并做 Token 集合交叉校验 |
+| B7 | 非等长序列组合性能矩阵尚未完成 | NOT STARTED | 先固定同条件输入，再测 Eager/Graph |
+
+## 10. 后续执行顺序
+
+### F1-A：定位自定义算子注册失败
+
+1. 获取 lifetchv2-opp-registration-audit-20261204-r1 实际诊断输出；
+2. 确认 vendor 路径和 SoC 子目录；
+3. 检查 binary_info_config.json、Kernel 二进制和权限；
+4. 确认 CANN 9.2.1、SoC ascend950 与该私有算子包匹配；
+5. 只修复已证实的问题，不盲目重编译整个 KVIP。
+
+### F1-B：All-Hit 正确性
+
+注册问题解决后：
+
+1. 重跑 boundary/all_hit；
+2. 检查双向映射断言；
+3. 检查零 Miss、零 Fetch；
+4. 检查 Forward/Reverse Map 与 Resident Payload 不变；
+5. 确认报告完整、worker checked completion、返回码为 0。
+
+### F2：Tie-Free Fixture 与统一输入
+
+1. 先确认 V2 与 Dynamic LI 实际算子输入 dtype、shape、量化和 score 公式；
+2. 生成 Tie-Free 输入并分别用两条生产路径计算；
+3. 校验逐 Query TopK Token Membership；
+4. 校验跨 Query union/intersection；
+5. 冻结每请求 visible length、初始 Resident Map、KV Payload 和 Fetch 目标；
+6. 输出可复用的 Canonical Shape/State Manifest。
+
+### F3：同条件性能对比
+
+按固定输入逐级执行：
+
+1. 单一固定 Shape、Eager correctness；
+2. 单一固定 Shape、Graph Replay；
+3. 多 Miss Ratio、Batch 矩阵；
+4. 2 长 + 14 短等混合变长场景；
+5. 更大 Batch 与目标线上长度分布。
+
+每次同时报告 Device、Host Launch、H2D、Fetch、完整 Forward 的 P50/P95/P99、吞吐和显存/资源占用。正确性未通过或输入不一致的性能数据不得作为算法优劣结论。
+
+## 11. 研发与操作约束
+
+1. **永久禁止使用** set -euo pipefail、set -e。统一使用显式非退出模式：
+   
+       set +e
+       set +u
+       set +o pipefail
+
+2. 管道命令使用 PIPESTATUS[0] 单独记录主命令返回码；逐阶段检查，不依赖 Shell 自动退出。
+3. 不执行 git clean -fd 或 git clean -fdx；V2 的 untracked SO 必须保留。
+4. 未完成 A5 注册诊断前，不重编译整个 KVIP，不覆盖原始 Python SO。
+5. V2 和 P2 使用独立工作区；不得把旧机器或另一工作区的 HEAD 当成本机实际状态。
+6. 测试失败必须区分 BUILD、IMPORT、REGISTRATION、KERNEL EXECUTION、CORRECTNESS、TIMING 六个阶段，不将上游阻塞误报成算法失败。
+7. 不以 V2 对 Serial Native Chain 的收益替代 V2 对 Dynamic LI 的直接对比。
+8. 每次性能结果记录仓库 HEAD、dirty diff、编译选项、二进制 SHA、SoC、NPU、KVAF 地址、完整 Shape Manifest、初始状态、结果目录及报告校验。
+
+## 12. 阶段性文档更新机制
+
+本文件作为本轮 LIFetchV2 vs Dynamic LI 公平对比的持续交接文档。每次完成以下任一节点时更新并提交：
+
+- 新的源码审计结论或接口契约；
+- 构建/注册阻塞定位与修复；
+- F1/F2/F3 等里程碑验收；
+- 新的性能矩阵或 profiling 结果；
+- 分支、HEAD、依赖、编译产物变化；
+- 会话交接或工作流切换。
+
+每次更新必须附：更新时间、变更摘要、对应分支/HEAD、测试命令、结果目录、PASS/FAIL/BLOCKED 状态和下一步。未实际执行的验证必须标记 NOT RUN，不得根据计划或命令文本写成 PASS。
+
+---
+
+**当前总状态：公平对比准备阶段；V2 基线已建立；F1 静态检查通过但运行时被 A5 自定义算子注册错误阻塞；Tie-Free Fixture 与 Dynamic LI 同条件性能对比尚未完成。**
