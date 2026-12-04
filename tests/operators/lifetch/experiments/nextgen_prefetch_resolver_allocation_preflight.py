@@ -238,6 +238,12 @@ def verify_abi_evidence(directory: Path, kvaf_include: Path) -> dict:
         offset = offsets.get(field)
         if offset is None or offset % 8 or offset + 8 > 112:
             raise RuntimeError(f"Invalid KVAF Args field offset: {field}={offset}")
+    budget_offset = offsets.get("batch_get_max_inflight_total")
+    if budget_offset != 108 or budget_offset + 4 > 112:
+        raise RuntimeError(
+            "Invalid KVAF Args batch_get_max_inflight_total offset: "
+            f"{budget_offset}"
+        )
     for field, expected_offset in (
         ("local_hbm_address", 32),
         ("local_hbm_size", 40),
@@ -256,7 +262,10 @@ def verify_abi_evidence(directory: Path, kvaf_include: Path) -> dict:
         "entity_size": 192,
         "queue_state_size": 64,
         "core_status_size": 1216,
-        "args_offsets": {field: offsets[field] for field in required},
+        "args_offsets": {
+            **{field: offsets[field] for field in required},
+            "batch_get_max_inflight_total": budget_offset,
+        },
         "entity_offsets": {field: entity_offsets[field] for field in ("local_hbm_address", "local_hbm_size", "registered_base", "reserved")},
         "library_path": str(recorded_library_path),
         "library_sha256": recorded_library_sha256,
