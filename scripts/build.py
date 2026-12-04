@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REVISION = "54b5fd0b4703ed849467f357cfaca9f499236798"
+REVISION = "c44b0d15f79114f8f7f7855f28d78836b9fbda87"
 
 
 def call(command, cwd=None, env=None):
