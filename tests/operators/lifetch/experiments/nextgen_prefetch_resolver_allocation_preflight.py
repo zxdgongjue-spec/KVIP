@@ -376,8 +376,6 @@ class Fixture:
     def run(self, output: Path, library: Path, abi_directory: Path):
         np, torch = self.np, self.torch
         B, H, R, K, W = BATCH, HISTORY, RESIDENT, TOPK, WORKERS
-        u32 = np.dtype("<u4")
-
         # Prepare the exact opt-in NextGen RuntimeShape using the host-only API.
         shape = RuntimeShape()
         shape.batch, shape.history, shape.resident = B, H, R
@@ -388,6 +386,8 @@ class Fixture:
             raise RuntimeError(f"kvip_nextgen_prepare_shape failed: {rc}")
         if (shape.liCores, shape.serviceLanes, shape.finalWorkers, shape.finalCores) != (32, 64, 4, 64):
             raise RuntimeError("Prepared RuntimeShape differs from the accepted B16/Q4 geometry")
+        if (shape.finalPostOffset, shape.finalOwnerBytes) != (75776, 83968):
+            raise RuntimeError("Prepared FinalPost/Owners offsets differ from the accepted R11 ABI")
         if shape.finalOwnerBytes > B * (32 + 4 * 320) * 4:
             raise RuntimeError("Owners allocation formula is smaller than finalOwnerBytes")
         shape_image = ct.string_at(ct.addressof(shape), ct.sizeof(shape))
@@ -399,6 +399,19 @@ class Fixture:
         if (ct.sizeof(RuntimeShape), ct.sizeof(RotatingContext), ct.sizeof(StreamingArgs),
             ct.sizeof(NextgenPrefetchArgs), ct.sizeof(PrefetchWorkspaceHeader)) != (80, 352, 256, 192, 128):
             raise RuntimeError("KVIP host-side ctypes ABI size mismatch")
+        offsets = (
+            (RotatingContext.shape.offset, 224),
+            (RotatingContext.changeSlots.offset, 304),
+            (RotatingContext.rowAddressBase.offset, 344),
+            (StreamingArgs.updateBindings.offset, 120),
+            (StreamingArgs.denseShadow.offset, 128),
+            (StreamingArgs.packedFetch.offset, 136),
+            (NextgenPrefetchArgs.workspace_bytes.offset, 104),
+            (NextgenPrefetchArgs.global_stage_status.offset, 112),
+            (NextgenPrefetchArgs.visible_lengths.offset, 160),
+        )
+        if any(observed != expected for observed, expected in offsets):
+            raise RuntimeError(f"KVIP ctypes field-offset mismatch: {offsets}")
         if (int(self.api["args_bytes"]()), int(self.api["header_bytes"]()),
             int(self.api["stage_status_bytes"]())) != (192, 128, 4096):
             raise RuntimeError("R11 library exported ABI byte sizes differ")
@@ -519,12 +532,13 @@ class Fixture:
                         "64-view-pointer-table; synthetic-NoWork-only")
 
         # Host-side initial images. These are H2D copies, not device kernels.
-        zeros = np.zeros
         workspace_image = bytearray(header.total_bytes)
         workspace_image[:128] = ct.string_at(host_header.data_ptr(), 128)
         self.stage_blob("prefetch_workspace", self.raw["prefetch_workspace"],
                         bytes(workspace_image), 128,
                         "zero-payload; header-layout-valid; validation-status-NotRun")
+        self.stage_zeros("prefix_storage", self.raw["prefix_storage"],
+                         "zeroed-LIFetchWorkspace-prefix-storage")
 
         self.stage_array("actual_query_lengths", self.raw["actual_query_lengths"],
                          np.full((B,), 4, dtype="<i4"))
@@ -570,6 +584,8 @@ class Fixture:
                          np.ones((B, R), dtype="<i4"))
         self.stage_array("row_owners", self.raw["row_owners"],
                          np.arange(B, dtype="<i4"))
+        self.stage_zeros("update_status", self.raw["update_status"],
+                         "zeroed-DirectIndexUpdate-status")
         self.stage_zeros("incremental_storage", self.raw["incremental_storage"])
         self.stage_zeros("mapping_journal", self.raw["mapping_journal"])
         self.stage_zeros("kvaf_entities", self.raw["kvaf_entities"])
