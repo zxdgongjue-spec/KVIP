@@ -220,15 +220,22 @@ def verify_abi_evidence(directory: Path, kvaf_include: Path) -> dict:
             raise RuntimeError(f"KVAF ABI type mismatch: {name}: {observed}")
 
     offsets = {}
+    entity_offsets = {}
     for line in text.splitlines():
         fields = line.split()
         if len(fields) == 4 and fields[0] == "OFF" and fields[1] == "KvafExecuteBatchGetKernelArgs":
             offsets[fields[2]] = int(fields[3])
+        if len(fields) == 4 and fields[0] == "OFF" and fields[1] == "KvafBatchGetDirectUrmaEntity":
+            entity_offsets[fields[2]] = int(fields[3])
     required = ("channel_entity", "queue_state", "output", "core_status")
     for field in required:
         offset = offsets.get(field)
         if offset is None or offset % 8 or offset + 8 > 112:
             raise RuntimeError(f"Invalid KVAF Args field offset: {field}={offset}")
+    for field in ("local_hbm_address", "local_hbm_size"):
+        offset = entity_offsets.get(field)
+        if offset is None or offset % 8 or offset + 8 > 192:
+            raise RuntimeError(f"Invalid KVAF Entity field offset: {field}={offset}")
     return {
         "kvaf_commit": git_head,
         "kvaf_header_sha256": sha256_file(header),
@@ -237,6 +244,7 @@ def verify_abi_evidence(directory: Path, kvaf_include: Path) -> dict:
         "queue_state_size": 64,
         "core_status_size": 1216,
         "args_offsets": {field: offsets[field] for field in required},
+        "entity_offsets": {field: entity_offsets[field] for field in ("local_hbm_address", "local_hbm_size")},
         "abi_layout_sha256": sha256_file(layout),
     }
 
@@ -490,7 +498,8 @@ class Fixture:
         self.alloc("kvaf_entities", 64 * self.kvaf_abi["entity_size"], 64)
         self.alloc("kvaf_queue_states", 64 * 2 * self.kvaf_abi["queue_state_size"], 64)
         self.alloc("kvaf_core_status", 64 * self.kvaf_abi["core_status_size"], 64)
-        self.alloc("kvaf_outputs", 64 * 64, 64)
+        output_stride = (TOKEN_BYTES + 63) & ~63
+        self.alloc("kvaf_outputs", 64 * output_stride, 64)
         self.alloc("flags", B * 16 * 128, 128)
         self.alloc("events_src", B * MAX_EVENTS * 4, 128)
         self.alloc("events_dst", B * MAX_EVENTS * 4, 128)
@@ -529,7 +538,7 @@ class Fixture:
             fields = {
                 "channel_entity": self.ptr("kvaf_entities") + view * self.kvaf_abi["entity_size"],
                 "queue_state": self.ptr("kvaf_queue_states") + view * 2 * self.kvaf_abi["queue_state_size"],
-                "output": self.ptr("kvaf_outputs") + view * 64,
+                "output": self.ptr("kvaf_outputs") + view * output_stride,
                 "core_status": self.ptr("kvaf_core_status") + view * self.kvaf_abi["core_status_size"],
             }
             base = view * self.kvaf_abi["args_size"]
@@ -596,7 +605,19 @@ class Fixture:
                          "zeroed-DirectIndexUpdate-status")
         self.stage_zeros("incremental_storage", self.raw["incremental_storage"])
         self.stage_zeros("mapping_journal", self.raw["mapping_journal"])
-        self.stage_zeros("kvaf_entities", self.raw["kvaf_entities"])
+        entity_image = bytearray(self.raw["kvaf_entities"].numel())
+        for view in range(64):
+            base = view * self.kvaf_abi["entity_size"]
+            entity_image[
+                base + self.kvaf_abi["entity_offsets"]["local_hbm_address"]:
+                base + self.kvaf_abi["entity_offsets"]["local_hbm_address"] + 8
+            ] = (self.ptr("kvaf_outputs") + view * output_stride).to_bytes(8, "little")
+            entity_image[
+                base + self.kvaf_abi["entity_offsets"]["local_hbm_size"]:
+                base + self.kvaf_abi["entity_offsets"]["local_hbm_size"] + 8
+            ] = TOKEN_BYTES.to_bytes(8, "little")
+        self.stage_blob("kvaf_entities", self.raw["kvaf_entities"], bytes(entity_image), 64,
+                        "synthetic-Entity;local-output-pointer-and-size-only;no-live-URMA")
         self.stage_zeros("kvaf_queue_states", self.raw["kvaf_queue_states"])
         self.stage_zeros("kvaf_core_status", self.raw["kvaf_core_status"])
         self.stage_zeros("kvaf_outputs", self.raw["kvaf_outputs"])
@@ -816,7 +837,7 @@ class Fixture:
         check("KVAF Entity table", "kvaf_entities", 64 * 192, 64)
         check("KVAF QueueState table", "kvaf_queue_states", 64 * 2 * 64, 64)
         check("KVAF CoreStatus table", "kvaf_core_status", 64 * 1216, 64)
-        check("KVAF Output table", "kvaf_outputs", 64 * 64, 64)
+        check("KVAF Output table", "kvaf_outputs", 64 * output_stride, 64)
 
         # FinalPost records live at shape.finalPostOffset, not Owners base.
         final_post_bytes = B * 4 * 128
@@ -918,7 +939,7 @@ class Fixture:
             ))
             view_checks.append(self.require(
                 f"KVAF view[{view}].Output",
-                self.ptr("kvaf_outputs") + view * 64, 64, 64
+                self.ptr("kvaf_outputs") + view * output_stride, TOKEN_BYTES, 64
             ))
         if len(view_checks) != 256:
             raise RuntimeError("KVAF view capacity audit incomplete")
@@ -953,6 +974,8 @@ class Fixture:
                 "prefetch_views": 32, "fetch_views": 32,
                 "total_views": 64, "args_bytes": 64 * 112,
                 "queue_states_per_view": 2,
+                "output_stride_bytes": output_stride,
+                "output_capacity_bytes": TOKEN_BYTES,
                 "finalize_q3_pairs": [56, 58, 60, 62],
             },
             "prefetch_budget": {
@@ -973,7 +996,7 @@ class Fixture:
                 "change_count": "zero; Resolver producer initializes its per-request count",
                 "stage_status": "expected_epoch=1; published_epoch=0; code=NotRun",
                 "workspace_validation_status": "zero; Candidate has not run",
-                "kvaf_entities": "synthetic zero records; not live URMA entities",
+                "kvaf_entities": "synthetic records with local_hbm_address/output and local_hbm_size=656; remote URMA fields remain zero",
                 "queue_states": "zeroed; no SQ/CQ work has been submitted",
                 "core_status": "zeroed",
                 "topk_ids": "q*2048+rank; every ID is inside resident window",
