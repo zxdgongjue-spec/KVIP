@@ -1,5 +1,35 @@
 # MR55 BS32 逐波分核实验
 
+## 固定 24／W4 五组／W8 七组
+
+```bash
+bash run_a5.sh --post-groups-ab --trace
+```
+
+该入口固定 BS32、Q4、H128K、R16K、miss 10%、seed 43，三路沿用相同请求顺序。每路默认预热 4 次、计时 20 次。可加 `--reverse` 反序执行。
+
+| 路线 | Score AIC 核表 | 最终 Post AIV |
+| --- | --- | ---: |
+| `main` | `32,24,24,24,24,24,24,24` | 16 |
+| `g5_w4` | `32,28,28,22,22,22,22,22` | 20 |
+| `g7_w8` | `32,28,28,24,24,24,24,18` | 28 |
+
+`AB_ROOT/summary.json` 包含 KV-ready、Score 结束时的 Post 积压和 CQ 尾部。逐组及逐波 KV 字节统计在 `AB_ROOT/transport_payload.csv`。`AB_ROOT/v2_business_trace.json` 可以用 Perfetto 打开，搜索 `All Score ready` 对齐三路。每个唯一 Get 为 656 B。逐组有效吞吐使用首个 q0 门铃到该组 CQ 观察的窗口。该区间包含等待与链路空档。每个 Score 波次展示搬运字节和 WQE 提交窗口。
+
+可直接用同一脚本重导已有三路结果，原目录中的报告会保留。
+
+```bash
+python3 -B report.py "$AB_ROOT" --require-trace --output-dir "$AB_ROOT/post_transport"
+```
+
+有 CANN 的 `ub_*.csv` 时可加 `--ub-csv <文件>`。它生成一条独立时基的端口 RX/TX 时间轴。UB 采样最高 100 Hz，适合观察持续回放的链路吞吐。逐组的短时间区间由设备 WQE/CQ 打点计算。
+
+复现 4–8 组离线扫描和两个中段扩组区间。
+
+```bash
+python3 -B sweep_post_groups.py --calibration post_curve_a5_snapshot.json
+```
+
 ## Score 与 Post 联合规划
 
 用 `--late-release --trace` 运行三路验证。基线、原 staged、联合候选分别编译，使用相同的 BS32／Q4／H128K／miss 10% 输入和校验。
