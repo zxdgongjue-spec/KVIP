@@ -97,6 +97,8 @@ extern "C" __global__ __aicore__ void lifetch_v2(
                         const uint32_t word = schedule.ReadyWord(rows[i].row, firstVector + vector);
                         ready.SetValue(word + 16, scoreAicBegin);
                         ready.SetValue(word + 17, scoreAicEnd);
+                        ready.SetValue(word + 18, begin);
+                        ready.SetValue(word + 19, end);
                         DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE,
                             DcciDst::CACHELINE_OUT>(ready[word + 16]);
                     }
