@@ -561,3 +561,97 @@ CANN 安装目录的 OPP_ROOT 扫描只看到 vendors/batch_invariant 的自定�
 - V2 vs Dynamic LI 公平性能对比：NOT RUN
 
 **阶段结论：F1 Boundary 指定的三个 correctness case 已全部分别通过；当前可以转入 Basic correctness 矩阵准备，但在审阅结构化报告前，不将其扩展解释为完整生产级缓存/Fetch 协议验收。**
+
+
+## 16. 2026-12-04：F1 结构化报告审计与 Check Timing 语义澄清
+
+### 16.1 All-Hit 运行时断言
+
+用户提供的 `worker.log` 明确包含：
+
+- `V2_ALL_HIT_MAP_BIJECTION_PASS batch=2 slots=2048`
+- `V2_ALL_HIT_RUNTIME_INVARIANTS_PASS batch=2 misses=0 fetch=0`（出现两次）
+
+All-Hit `checks.json`、All-Miss `checks.json`、Boundary-Regular `checks.json` 均各包含一个 `correctness=PASS` case。
+
+因此，All-Hit 的新增映射双射和运行时不变量断言确实被执行，不只是测试框架打印 PASS。
+
+### 16.2 三份 report.json 的实际几何与 Miss 计数
+
+| Case | Batch | History | Resident | Miss Ratio | V2 Misses | Serial Misses |
+|---|---:|---:|---:|---:|---|---|
+| All-Hit | 2 | 2,048 | 2,048 | 0% | [0,0] | [0,0] |
+| All-Miss | 2 | 131,072 | 16,384 | 100% | [2648,2702] | [2648,2702] |
+| Boundary-Regular | 2 | 131,072 | 16,384 | 10% | [265,270] | [265,270] |
+
+三份报告中的 V2 与 Serial Miss 数组逐项相等。这支持“当前三个 case 的唯一未命中 Token 计数一致”，但不能单独证明两个实现选择了完全相同的 Token 集合、URMA descriptor 序列、传输字节数或完成时序；后续公平对比仍需审计实际 Fetch 工作量。
+
+特别注意：All-Hit 是 history=2048/resident=2048；另外两个 case 是 history=131072/resident=16384。三者不是相同长度的工作负载，不能横向比较时延。
+
+### 16.3 Check 报告中的 Timing 样本：纠正前一轮汇总
+
+用户贴出的三个 `report.json` 均包含：
+
+- `timing.prototype_with_update.samples = 1`
+- `timing.native_chain.samples = 1`
+
+因此每个 case 实际保留了两条路径各一个 Timing 样本。此前依据顶层 `summary.log` 的 `N=0` 将其概括为“没有任何 Timing 样本”不准确，现予以纠正。
+
+但这不是有效的正式性能测量。源码 `v2_check_jobs()` 为 Check case 强制设置 `warmup=0`、`iterations=1`。一次采样不具备稳定的统计意义。
+
+顶层汇总显示 `N=0` 的原因也已从源码路径解释：`dispatch()` 发现 worker 生成 `checks.json` 时，使用 `comparison_row(..., None, None, ...)` 生成 Check 汇总，并标记 `timing=NOT_REQUESTED`；它不会把 `report.json` 中的单样本 Timing 纳入正式对比表。因此顶层 Check 汇总与 case report 的用途不同，并非 report 数据缺失。
+
+### 16.4 单样本数值仅作诊断记录
+
+| Case | V2 `prototype_with_update` | `native_chain` | 样本数/路径 |
+|---|---:|---:|---:|
+| All-Hit | 2199.60 μs | 2369.25 μs | 1 |
+| All-Miss | 3346.89 μs | 1862.60 μs | 1 |
+| Boundary-Regular | 2229.59 μs | 4175.02 μs | 1 |
+
+这些值来自 Check 的单次 graph replay，warmup=0。方向在三个 case 中不一致，且 All-Hit 与其他 case 的 history/resident 不同。**不得将其用作 V2 优于/劣于 Native Chain 的结论，也不得写入正式性能收益。**
+
+### 16.5 对比路径含义
+
+按该版本源码调用链：
+
+- `prototype_with_update`：LIFetchV2 prototype 路径，通过 `lifetch_v2_launch` 执行；
+- `native_chain`：Native LI（`torch_npu.npu_quant_lightning_indexer`）产生 TopK，随后 `NativeMtp.launch()` 执行 `kvip.lidu` 准备/更新，并通过 KVAF `runtime.batch_get()` 获取 KV。
+
+所以 V2 不是与一个“纯 Serial Python 实现”比较，而是与 Native LI + LIDU + KVAF 的 Native Chain 参考路径比较。源码入口：
+
+- `tests/operators/lifetch/support/v2_bench.py`：`measure_v2_case()`、`serial_benchmark()`、`run_v2_bench()`；
+- `tests/operators/lifetch/support/execution.py`：`native_li()`、`NativeMtp.launch/prepare/fetch()`；
+- `tests/operators/lifetch/support/performance.py`：graph replay 计时。
+
+注意：以上是 Check 路径的计时结构说明，不代表这 1 个样本可作为性能结论。
+
+### 16.6 本轮参数默认值发现
+
+三个 F1 命令均未显式传入 `--batch-per-round` 和 `--post-aiv-count`。报告记录的实际值为：
+
+- `batch_per_round=8`
+- `post_aiv_count=8`
+
+这是 CLI 默认值，而不是此前性能计划中讨论的 4/16 配置。后续 Basic 和正式 Bench 若要沿用计划基线，必须显式传入：
+
+`--batch-per-round 4 --post-aiv-count 16`
+
+### 16.7 下一步
+
+进入 F2 Basic correctness 矩阵时，显式固定 `batch_per_round=4`、`post_aiv_count=16`，避免默认参数造成基线漂移。Basic suite 为固定 visible length 的 correctness 基线，不是变长性能测试。
+
+F2 通过后，再构造/选择同一份 Q4 visible-length、TopK 与初始缓存状态的变长输入，确保 V2 和 Dynamic LI 使用相同工作量，并分别审计实际 Fetch Unique Tokens、descriptor 数量和 Fetch Bytes；最后才进入多轮 warmup + 足量 iterations 的性能对比。
+
+### 16.8 当前状态更新
+
+- F1 三个指定 case correctness：PASS（分别执行）
+- All-Hit map bijection / runtime invariants：PASS
+- 三个 case 的 V2/Serial miss count 数组一致：PASS
+- Check Timing report 单样本存在：确认
+- Check Timing 可用于性能结论：NO
+- F1 三个 case 几何完全一致：NO（All-Hit history/resident 不同）
+- 实际 Fetch Token 集合/descriptor/bytes 完全一致：尚未证明
+- F1 参数 4/16：未执行；实际为 8/8
+- F2 Basic correctness：待执行
+- V2 vs Dynamic LI 变长公平性能对比：待执行
