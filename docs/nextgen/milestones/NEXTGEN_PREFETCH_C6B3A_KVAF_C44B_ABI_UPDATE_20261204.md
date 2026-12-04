@@ -84,12 +84,13 @@ Entity V2 关键字段偏移：
 | `local_hbm_size` | 40 |
 | `registered_base` | 136 |
 | `reserved[6]` | 144 |
+| `KvafExecuteBatchGetKernelArgs.batch_get_max_inflight_total` | 108 |
 
 必须注意：历史 KVAF `1c131038` 的 Entity 尾部是 `reserved[7]`，没有 `registered_base`。不能继续使用旧 R11 ABI Manifest、旧 Header SHA 或旧 Entity 解释来验证 c44b0d15。
 
 KVIP 已更新：
-- `nextgen_prefetch_resolver_abi_probe.cpp`：增加 `registered_base` offset 输出。
-- `nextgen_prefetch_resolver_allocation_preflight.py`：固定 KVAF commit/header SHA，并校验 Entity V2 offsets。
+- `nextgen_prefetch_resolver_abi_probe.cpp`：输出 Entity V2 的 `registered_base` 和 Args 的 `batch_get_max_inflight_total` offset。
+- `nextgen_prefetch_resolver_allocation_preflight.py`：固定 KVAF commit/header SHA，并校验 Entity V2 offsets 与 Args budget offset=108。
 - `run_nextgen_prefetch_resolver_abi_preflight.sh`：将实际重建的 `libv9_bridge.so` 路径和 SHA256 写入 source identity 与 evidence 文件；不再绑定旧 R11 library SHA。
 
 ## 5. KVAF 新资源预算的接入检查
@@ -109,7 +110,14 @@ Fixture 已增加 `runtime.get_execution_resources(execution)` 检查，并记�
 - effective `max_inflight_total`；
 - request capacity。
 
-当前只验证 KVAF 返回的有效预算与 QueueView 形状一致；**尚未将全局 `max_inflight_total` 直接复制到每个 KVIP QueueView**。80 个 QueueView 是独立单核/单 Jetty 视图，若将 1280/2432 直接写入每个视图，会把总预算乘以 QueueView 数量。每视图预算如何安全分配，应在设备性能阶段单独验证，不能在本轮 ABI 迁移中猜测。
+KVIP 已在 `python/kvip/adapters/kvaf.py` 接入该预算：
+- 通过 KVAF 正式 API `runtime.get_execution_resources(execution)` 读取有效 `max_inflight_total`。
+- 校验 Runtime 返回的 cores/jettys 与 Graph Resource Lease 的 worker_count/jettys_per_core 一致。
+- 对 80 个单核、单 Jetty QueueView 按 `per_view = floor(global_budget / queue_view_count)` 分配预算。
+- 当前 B16/80 views：本机默认 1280 → 每 view 16；远端默认 2432 → 每 view 30。
+- `prepare_get()` 不再硬编码旧的 2048，而是默认使用 KVAF main 返回的有效预算。
+
+不能把 1280/2432 直接复制到每个 QueueView，否则会把全局预算乘以 80。C6B-3A.3 fixture 已增加对每个 QueueView Args 的 budget 字段检查；该运行时检查仍待 A5 执行。
 
 ## 6. A5 设备端下一步
 
