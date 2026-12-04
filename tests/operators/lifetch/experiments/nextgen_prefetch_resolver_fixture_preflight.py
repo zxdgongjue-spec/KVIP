@@ -7,7 +7,7 @@ LIFetchBinding, DirectIndexUpdate and StreamingLIFetchForward objects. It then
 checks their actual device pointer images and permitted aliases.
 
 It does not call any KVIP/AscendC kernel entrypoint, submit WQEs, consume CQEs,
-or execute Resolver. A one-block remote pool and a zero-valid placeholder
+or execute Resolver. A four-block remote pool and a zero-valid placeholder
 address table are sufficient because this stage only closes the Host/Device
 object graph; the later NoWork Eager test must retain the candidate_count=0
 guard before any address-table access.
@@ -193,6 +193,9 @@ def main() -> None:
     import torch_npu  # noqa: F401
     import acl
     import kvaf
+    kvaf_origin = Path(kvaf.__file__).resolve()
+    require(kvaf_origin.is_relative_to(kvaf_python.resolve()),
+            f"KVAF imported from unexpected package: {kvaf_origin}")
 
     if torch.npu.device_count() != 1:
         raise RuntimeError(f"Expected one visible NPU, got {torch.npu.device_count()}")
@@ -447,6 +450,40 @@ def main() -> None:
         device_prefetch_args, host_prefetch_args, prefetch_image = stage_ctypes_struct(
             torch, np, abi_helper, prefetch, device, 64
         )
+
+        # Check ABI-critical buffers for their required device, contiguity and alignment.
+        aligned_tensors = [
+            ("KVAF output", output, 128),
+            ("KVAF address table", address_table, 128),
+            ("KVAF address validity", address_valid, 128),
+            ("KVAF Args", queue_args, 64),
+            ("KVAF CoreStatus", queue_view.core_status, 128),
+            ("KVAF descriptors", queue_view.descriptors, 128),
+            ("Context", streaming._context, 128),
+            ("Rows", rotating.rows, 128),
+            ("Mapping", rotating.mapping, 128),
+            ("LruSlots", rotating.lru_slots, 128),
+            ("FinalStatus", rotating.final_status, 128),
+            ("FinalPosts", rotating.final_posts, 128),
+            ("PrefetchStatus", rotating.prefetch_status, 128),
+            ("Streaming Args", streaming.workspace, 128),
+            ("Streaming bindings", streaming.bindings, 8),
+            ("IndexUpdate bindings", update.bindings, 8),
+            ("Prefetch Workspace", prefetch_workspace, 128),
+            ("Prefetch Args", device_prefetch_args, 64),
+            ("Global StageStatus", global_stage_status, 64),
+            ("Score StageStatus", score_stage_status, 64),
+            ("Local StageStatus", local_stage_status, 64),
+            ("Global TopK IDs", global_topk_ids, 128),
+            ("Visible lengths", visible_lengths, 4),
+        ]
+        for label, tensor, alignment in aligned_tensors:
+            check_tensor(label, tensor, alignment=alignment)
+
+        check_disjoint_group("PrefixAndWindowStorage", {
+            "prefix_storage": workspace.prefix_storage,
+            "window_topk_storage": rotating.window_topk_storage,
+        })
 
         # Fence all H2D setup before reading back pointer images.
         torch.npu.synchronize(device)
