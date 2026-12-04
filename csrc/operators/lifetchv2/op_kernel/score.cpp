@@ -60,7 +60,15 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     // The paired AIC writes timing into the second cache line, avoiding
     // cross-core write sharing while keeping the Ready ABI invocation-local.
     GlobalTensor<uint64_t> ready;
-    ready.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(args->ready));
+    if ASCEND_IS_AIV {
+        ready.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(args->ready));
+    }
+    GlobalTensor<uint64_t> scoreTrace;
+    if ASCEND_IS_AIC {
+        if (args->postTrace && args->scoreTrace) {
+            scoreTrace.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(args->scoreTrace));
+        }
+    }
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
         const uint32_t scoreCores = schedule.ScoreCores(round);
@@ -90,18 +98,18 @@ extern "C" __global__ __aicore__ void lifetch_v2(
             score.ScoreRange(rows[i].row, begin, end);
 
             if ASCEND_IS_AIC {
-                if (args->postTrace) {
+                if (args->postTrace && args->scoreTrace) {
                     const uint64_t scoreAicEnd = GetSystemCycle();
-                    const uint32_t firstVector = core * lifetchv2::kVectorsPerCube;
-                    for (uint32_t vector = 0; vector < lifetchv2::kVectorsPerCube; ++vector) {
-                        const uint32_t word = schedule.ReadyWord(rows[i].row, firstVector + vector);
-                        ready.SetValue(word + 16, scoreAicBegin);
-                        ready.SetValue(word + 17, scoreAicEnd);
-                        ready.SetValue(word + 18, begin);
-                        ready.SetValue(word + 19, end);
-                        DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE,
-                            DcciDst::CACHELINE_OUT>(ready[word + 16]);
-                    }
+                    // One 128-byte cache line per AIC: no sharing with AIV Ready writes
+                    // or with another AIC's diagnostic record.
+                    const uint32_t word =
+                        (rows[i].row * schedule.ScoreCores(0) + core) * 16;
+                    scoreTrace.SetValue(word, scoreAicBegin);
+                    scoreTrace.SetValue(word + 1, scoreAicEnd);
+                    scoreTrace.SetValue(word + 2, begin);
+                    scoreTrace.SetValue(word + 3, end);
+                    DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE,
+                        DcciDst::CACHELINE_OUT>(scoreTrace[word]);
                 }
             }
 
