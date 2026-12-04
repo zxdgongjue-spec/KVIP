@@ -341,6 +341,7 @@ P1-C source is committed but still requires validation on the A5 host:
 4. Run B16, one round, History=131072, Resident=16384, PostAIV=16 for uniform Q1, Q2, Q3, and Q4. Use the native serial reference for Q4.
 5. For every run, require V2 end-to-end internal checks and `native_qli_topk_parity=PASS`; inspect `v2_timeline.json`.
 6. Require nonempty `score_aic_intervals`, `score_producers`, and `score_profile_summary`; verify the AIC/AIV lane counts and request identities.
-7. Compare AIC and AIV P50/P90/P99 independently. Repeat selected cases before fitting a cost model.
+7. Compare AIC, AIV lane 0, and AIV lane 1 P50/P90/P99 independently. Repeat selected cases before fitting a cost model.
+8. Compare the uninstrumented Q4 Graph Replay path at baseline commit `1db22b492b83f1708732ddf627f173e5ecc911cc` and the P1-C revision, using separate worktrees/build caches and identical inputs. Both runs must keep `postTrace=0` and `scoreTrace=0`. Require no repeatable regression beyond run-to-run noise; otherwise move the instrumentation into a separate diagnostic build or compile-time variant before accepting it.
 
 No weighted Producer/Consumer production scheduling change is included in P1-C. The production kernel still uses the native Tile-only partition. P1-C is measurement instrumentation and fixture support only.
