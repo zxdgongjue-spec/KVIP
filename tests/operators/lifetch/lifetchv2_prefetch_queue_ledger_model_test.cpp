@@ -2,6 +2,7 @@
 #include <stdint.h>
 
 #include "prefetch_contract.h"
+#include "urma/queue_ledger.h"
 
 namespace {
 
@@ -115,6 +116,32 @@ struct QueueModel {
     }
 };
 
+void TestQueueLedgerCursor() {
+    lifetchv2::QueueLedgerCursor cursor{};
+    cursor.Init(10);
+    assert(cursor.nextSq == 10 && cursor.retiredSq == 10);
+    assert(cursor.pendingCount == 0 && !cursor.ShouldStage());
+
+    cursor.CommitBatch(13);
+    cursor.CommitBatch(16);
+    assert(cursor.nextSq == 16);
+    assert(cursor.OutstandingSq() == 6);
+    assert(cursor.pendingCount == 2 && cursor.ShouldStage());
+
+    cursor.RetireOldest();
+    assert(cursor.retiredSq == 13);
+    assert(cursor.oldestPending == 1);
+    assert(cursor.pendingCount == 1 && !cursor.ShouldStage());
+
+    cursor.CommitBatch(20);
+    assert(cursor.pendingCount == 2 && cursor.ShouldStage());
+    cursor.RetireOldest();
+    cursor.RetireOldest();
+    assert(cursor.pendingCount == 0);
+    assert(cursor.retiredSq == 20);
+    assert(cursor.OutstandingSq() == 0);
+}
+
 void TestOneCqePerBatchAndMixedOperations() {
     QueueModel q{8, 4, 3, 1};
     assert(q.Valid());
@@ -184,6 +211,7 @@ void TestInvalidQueueGeometry() {
 }  // namespace
 
 int main() {
+    TestQueueLedgerCursor();
     TestOneCqePerBatchAndMixedOperations();
     TestFinalFetchReserve();
     TestSqRingWrapUsesMonotonicIndices();
