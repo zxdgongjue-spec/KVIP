@@ -86,9 +86,9 @@ The V2 Post path separately computes per-query visibility:
 `visible = q < queryLengths[row] ? min(keyLength, queryEnds[row, q]) : 0`,
 then uses this value for TopK selection.
 
-The current Score row-order/partition estimate is based on key length (S2 tiles), not an explicit active-Q weighted work estimate. Per-query `queryEnds` are consumed by Post TopK but are not passed as a separate tensor into QLI `Init()`. This is a concrete Planner investigation point: measure whether rows with different active Q counts have systematically different Score time, and whether a first-order estimate such as
+The current Score row-order/partition estimate is based on key length (S2 tiles), not an explicit active-Q weighted work estimate. `score.cpp` also constructs QLI tiling with `sparseMode = 0`; per-query `queryEnds` are consumed by Post TopK but are not passed into QLI `Init()`. The current Score work is therefore driven by active S1/query count and the row's physical S2 length, while query-specific visibility clips the later TopK selection. This is a concrete Planner investigation point: measure whether rows with different active Q counts have systematically different Score time, and whether a first-order estimate such as
 `work[row] ~= ceil(keyLength[row] / 128) * activeQueryCount[row]`
-predicts Score time better than S2 tiles alone. This is a candidate model, not yet a validated cost formula.
+predicts Score time better than S2 tiles alone. This is a candidate model, not yet a validated cost formula. Query-end-aware Score pruning would be a separate kernel change and must not be assumed to exist in the current V2 path.
 
 ### 3.3 Post, LIDU, WQE and CQ ownership
 
