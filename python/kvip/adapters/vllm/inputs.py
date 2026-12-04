@@ -44,7 +44,9 @@ class QueryInputs:
         self.gather_indices, self.query_valid, self.unpack_indices, self.output_valid = self.metadata[:4].unbind(0)
         # The kernel owner ABI is packed int32, while Torch gather indices are
         # int64. Reserve the last row as bytes so both share the same H2D copy.
-        self.row_owners = self.metadata[4].view(torch.int32)[:batch]
+        metadata_words = self.metadata[4].view(torch.int32)
+        self.row_owners = metadata_words[:batch]
+        self.model_output_rows = metadata_words[batch:batch + capacity]
         self.query = torch.empty((capacity, self.index_heads, INDEX_WIDTH), dtype=torch.float8_e4m3fn, device=device)
         self.weights = torch.empty((capacity, self.index_heads), dtype=torch.bfloat16, device=device)
         self.scale = torch.empty((capacity, self.index_heads), dtype=torch.float32, device=device)
@@ -106,6 +108,12 @@ class QueryInputs:
             values[2, begin : begin + count] = np.arange(start, start + count)
             values[3, begin : begin + count] = 1
             begin += count
+        # Invert the packed output order. Unused Qs own the padding suffix.
+        output_rows = self.host[ring][4].view(self.torch.int32)[self.batch:].numpy()
+        active = values[2, :begin]
+        output_rows[active] = np.arange(begin)
+        padding = np.flatnonzero(values[1] == 0)
+        output_rows[padding] = np.arange(begin, begin + padding.size)
         self.token_count = begin
         self.metadata.copy_(self.host[ring], non_blocking=True)
         if self.block_offsets.numel():
