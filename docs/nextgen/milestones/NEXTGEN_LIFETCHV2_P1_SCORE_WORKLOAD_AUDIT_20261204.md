@@ -299,13 +299,15 @@ With `gSize=32`, `mBaseSize=128`, and 16-row Cube alignment, Q1/Q2 have MMAD M=6
 
 ### 11.2 Optional device trace layout
 
-Commit `c4fa38b4e27c735edb91c58895b447c50186a0d4` changes the per-AIV Ready record from 16 to 32 uint64 words:
-- words 0..15: AIV Ready flag, AIV timing, and assigned S2 tile range;
-- words 16..31: a separate cache line for the paired AIC timing and assigned tile range;
-- AIV words 1/2 and 3/4: AIV `ScoreRange` begin/end ticks and tile begin/end;
-- AIC words 16/17 and 18/19: AIC `ScoreRange` begin/end ticks and tile begin/end, duplicated to the two AIV records owned by that AIC.
+The first instrumentation draft expanded each per-AIV Ready record from 16 to 32 uint64 words. That was rejected during migration-isolation review because it increased the existing Ready reset footprint for every invocation.
 
-Commit `cd15a20590ad2a0db0cd85dca065ce625a959188` adds optional AIC timing around `score.ScoreRange()`; the existing AIV timing remains around the AIV call. Both are gated by `args->postTrace`. The normal graph measurement uses `postTrace=0`; the separate diagnostic replay enables it. AIC and AIV write separate 128-byte cache lines to avoid false sharing.
+The corrected implementation preserves the original 16-word Ready record and adds an optional `scoreTrace` sidecar pointer at the end of `ScoreBindings`:
+- Ready words 0..15 retain the original one-cache-line-per-AIV layout;
+- AIV words 1/2 and 3/4 record AIV `ScoreRange` begin/end ticks and assigned S2 tile begin/end;
+- `scoreTrace` is an optional `uint64[batch][aic_count][16]` buffer, with one isolated 128-byte cache line per AIC;
+- AIC words 0/1 and 2/3 record AIC `ScoreRange` begin/end ticks and assigned S2 tile begin/end.
+
+The sidecar is allocated only for an instrumented diagnostic replay. Normal graph runs pass a null `scoreTrace` pointer and keep `postTrace=0`; no AIC timestamp reads/writes or sidecar allocation occur. The Ready record size, ReadyWord stride, and reset footprint remain unchanged. Existing ScoreBindings fields retain their offsets; the optional pointer is appended after the existing packed scalar fields.
 
 These intervals include each side's QLI cross-core synchronization and pipeline waits. They are ScoreRange-side elapsed intervals, not isolated MMAD or vector instruction times. Device ticks are retained without converting to microseconds until the counter frequency is verified.
 
