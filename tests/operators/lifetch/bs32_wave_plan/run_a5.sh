@@ -9,12 +9,16 @@ dry=false
 diagnose=false
 reverse=false
 late_heavy=false
+joint=false
+late_release=false
 for option in "$@"; do
     case "$option" in
         --dry-run) dry=true ;;
         --trace) diagnose=true ;;
         --reverse) reverse=true ;;
         --late-heavy) late_heavy=true ;;
+        --joint) joint=true ;;
+        --late-release) joint=true; late_release=true ;;
         *) printf 'Unknown option %s\n' "$option" >&2; exit 2 ;;
     esac
 done
@@ -56,11 +60,52 @@ if "$reverse"; then
     else arms=(staged fixed main)
     fi
 fi
+if "$joint"; then
+    if "$late_heavy" || [[ -n "$row_order" ]]; then
+        printf '%s\n' '--joint compares the same request order. Use a separate --late-heavy run.' >&2
+        exit 2
+    fi
+    if [[ -n ${KVIP_WAVE_JOINT_PLAN:-} ]]; then
+        joint_json=$(cat -- "$KVIP_WAVE_JOINT_PLAN")
+    else
+        if [[ "$miss" != 10 ]]; then
+            printf '%s\n' 'Built-in calibration is for miss 10%. Set KVIP_WAVE_JOINT_PLAN for another fixture.' >&2
+            exit 2
+        fi
+        if "$late_release"; then
+            joint_json=$("$python" -B "$here/joint_plan.py" --experimental-late)
+        else
+            joint_json=$("$python" -B "$here/joint_plan.py")
+        fi
+    fi
+    joint_fields=$(printf '%s\n' "$joint_json" | "$python" -B -c '
+import json, sys
+plan = json.load(sys.stdin)
+widths, owners = plan["score_aics"], plan["post_owners"]
+if (len(widths) != 8 or widths[0] != 32 or any(type(width) is not int or width not in range(16, 29, 2)
+                                                for width in widths[1:])
+        or any(a < b for a, b in zip(widths, widths[1:]))):
+    raise ValueError("Expected eight nonincreasing Score widths starting at 32")
+post_aivs = 64 - 2 * widths[-1]
+if (len(owners) != 32 or any(type(owner) is not int or not 0 <= owner < post_aivs // 4 for owner in owners)
+        or plan.get("post_aivs", post_aivs) != post_aivs
+        or plan.get("row_order", list(range(32))) != list(range(32))):
+    raise ValueError("Expected 32 Post owners within the final Post pool and identity request order")
+print(",".join(map(str, widths)))
+print(",".join(map(str, owners)))
+print(post_aivs)
+')
+    joint_widths=$(sed -n '1p' <<<"$joint_fields")
+    joint_owners=$(sed -n '2p' <<<"$joint_fields")
+    joint_aivs=$(sed -n '3p' <<<"$joint_fields")
+    arms=(main staged joint)
+    if "$reverse"; then arms=(joint staged main); fi
+fi
 
 mode=bench
 if "$diagnose"; then mode=diagnose; fi
 fixture=("$mode" --operator lifetchv2 --transport urma --input synthetic --device "$device"
-    --batches 32 --batch-per-round 4 --post-aiv-count 16 --queries 4 --index-heads 32
+    --batches 32 --batch-per-round 4 --queries 4 --index-heads 32
     --history 131072 --resident 16384 --seed 43 --miss-percent "$miss"
     --warmup 4 --iterations "${KVIP_WAVE_ITERATIONS:-20}"
     --timeout-seconds "${KVIP_WAVE_TIMEOUT_SECONDS:-900}")
@@ -69,9 +114,17 @@ if "$diagnose"; then fixture+=(--level 3); fi
 printf 'BASE=%s\nARMS=%s\nFIXED=%s\nSTAGED=%s\nSTAGED_ROW_ORDER=%s\n' \
     "$base" "${arms[*]}" "$fixed_plan" "$stage_plan" "${row_order:-identity}"
 if "$late_heavy"; then printf 'CANONICAL_NOMINAL_MISS=%s\n' "$row_misses"; fi
+if "$joint"; then
+    printf 'JOINT=%s\nJOINT_POST_AIVS=%s\nJOINT_POST_OWNERS=%s\n' "$joint_widths" "$joint_aivs" "$joint_owners"
+fi
 if "$dry"; then
-    printf '%q ' "$python" tests/operators/lifetch/test_lifetch.py "${fixture[@]}"
-    printf '\n'
+    for name in "${arms[@]}"; do
+        post_aivs=16
+        if [[ $name == joint ]]; then post_aivs=$joint_aivs; fi
+        printf '%s ' "$name"
+        printf '%q ' "$python" tests/operators/lifetch/test_lifetch.py "${fixture[@]}" --post-aiv-count "$post_aivs"
+        printf '\n'
+    done
     exit 0
 fi
 
@@ -111,20 +164,31 @@ out=$(mktemp -d "$result_root/mr55-wave-plan.XXXXXX")
 printf 'AB_ROOT=%s\n' "$out"
 source_main="$out/source/main"
 source_candidate="$out/source/candidate"
-mkdir -p "$source_main" "$source_candidate"
-git -C "$repo" archive "$base" | tar -xf - -C "$source_main"
-git -C "$repo" archive "$base" | tar -xf - -C "$source_candidate"
-git -C "$source_candidate" init --quiet
-git -C "$source_candidate" apply --check "$here/wave-plan.patch"
-git -C "$source_candidate" apply "$here/wave-plan.patch"
+source_joint="$out/source/joint"
+materialize() {
+    local target=$1
+    shift
+    mkdir -p "$target"
+    git -C "$repo" archive "$base" | tar -xf - -C "$target"
+    if (( $# )); then
+        git -C "$target" init --quiet
+        for delta in "$@"; do git -C "$target" apply "$delta"; done
+    fi
+    ln -s "$lidu/_custom_opp" "$target/csrc/operators/lidu/_custom_opp"
+}
+materialize "$source_main"
+materialize "$source_candidate" "$here/wave-plan.patch"
 
-# Both arms use the same fixture/fingerprint instrumentation. Build original
-# main device sources on the main arm and the amended kernel on candidate arms.
+# Build pristine main and staged binaries. All arms share the fixture,
+# reporting and correctness instrumentation for the selected experiment.
 test_support=tests/operators/lifetch/support/v2_bench.py
+if "$joint"; then
+    materialize "$source_joint" "$here/wave-plan.patch" "$here/joint-plan.patch"
+    cp "$source_joint/$test_support" "$source_candidate/$test_support"
+    cp "$here/joint-plan.patch" "$out/applied-joint.patch"
+    printf '%s\n' "$joint_json" > "$out/joint_plan.json"
+fi
 cp "$source_candidate/$test_support" "$source_main/$test_support"
-for checkout in "$source_main" "$source_candidate"; do
-    ln -s "$lidu/_custom_opp" "$checkout/csrc/operators/lidu/_custom_opp"
-done
 printf '%s\n' "$base" > "$out/base.txt"
 git -C "$repo" rev-parse HEAD > "$out/experiment-revision.txt"
 cp "$here/wave-plan.patch" "$out/applied.patch"
@@ -165,23 +229,28 @@ fi
 for name in "${arms[@]}"; do
     plan=''
     order=''
+    owners=''
+    post_aivs=16
     stage=$source_candidate
     case "$name" in
         main) stage=$source_main ;;
         fixed) plan=$fixed_plan ;;
         staged) plan=$stage_plan ;;
         bucket) plan=$stage_plan; order=$row_order ;;
+        joint) stage=$source_joint; plan=$joint_widths; owners=$joint_owners; post_aivs=$joint_aivs ;;
     esac
     run="$out/$name"
     mkdir "$run"
-    printf 'arm=%s plan=%s row_order=%s\n' "$name" "${plan:-main}" "${order:-identity}" | tee "$run/arm.txt"
+    printf 'arm=%s plan=%s row_order=%s post_aivs=%s owners=%s\n' \
+        "$name" "${plan:-main}" "${order:-identity}" "$post_aivs" "${owners:-implicit}" | tee "$run/arm.txt"
     (
-        unset KVIP_V2_WAVE_PLAN KVIP_V2_ROW_ORDER KVIP_V2_ROW_MISSES
+        unset KVIP_V2_WAVE_PLAN KVIP_V2_ROW_ORDER KVIP_V2_ROW_MISSES KVIP_V2_POST_OWNERS
         if [[ -n "$plan" ]]; then export KVIP_V2_WAVE_PLAN="$plan"; fi
         if [[ -n "$order" ]]; then export KVIP_V2_ROW_ORDER="$order"; fi
         if [[ -n "$row_misses" ]]; then export KVIP_V2_ROW_MISSES="$row_misses"; fi
+        if [[ -n "$owners" ]]; then export KVIP_V2_POST_OWNERS="$owners"; fi
         exec "$python" -B "$stage/tests/operators/lifetch/test_lifetch.py" "${fixture[@]}" \
-            --kvaf-root "$kvaf" --kvaf-server "$KVAF_SERVER" --output "$run"
+            --post-aiv-count "$post_aivs" --kvaf-root "$kvaf" --kvaf-server "$KVAF_SERVER" --output "$run"
     ) 2>&1 | tee "$run/runner.log"
 done
 report_args=("$out")

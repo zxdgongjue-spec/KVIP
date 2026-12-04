@@ -1,5 +1,42 @@
 # MR55 BS32 逐波分核实验
 
+## Score 与 Post 联合规划
+
+用 `--late-release --trace` 运行三路验证。基线、原 staged、联合候选分别编译，使用相同的 BS32／Q4／H128K／miss 10% 输入和校验。
+
+| 路线 | Score AIC 配额 | Post 归属 |
+| --- | --- | --- |
+| `main` | `32,24,24,24,24,24,24,24` | 原 MR55 |
+| `staged` | `32,28,28,24,24,24,24,24` | 原逐波取模归属 |
+| `joint` | 内置标定数据当前选 `32,28,28,24,24,24,24,18` | 调用前按预计 CQ 完成时间分派 |
+
+联合规划枚举 1,716 张核表，按 Score 发布时刻、每组启用时刻、Post 排队、两条 Jetty 信用及共享链路服务量估计整批完成时间。一个请求始终由同一组的四个 AIV 处理。后启用组可以处理已经就绪并预先分给它的请求。已提交的 Get 继续由原 Jetty 收尾。最低 Score 档为 16 AIC／32 AIV，对应 32 Post AIV。
+
+使用你在 A5 提供的 BS32 诊断数据做拟合回放。24 和 28 AIC 档来自原两臂，26 用插值，16～22 用外推。共享链路速率基于拟合。结果为设备 tick 模型预测。
+
+| 指标 | `main` | `staged` | `joint` 晚让核 |
+| --- | ---: | ---: | ---: |
+| 最后 Score | 330,395 | 322,399 | 336,065 |
+| Score 结束时尚未 Post 的请求 | 8 | 12 | 7 |
+| Score 结束 → 最后 Post | 62,670 | 159,088 | 44,688 |
+| 最后 Post → CQ | 16,300 | 16,250 | 16,300 |
+| 最终状态 | 424,722 | 513,094 | 412,410 |
+
+三路使用 8,499 个唯一 Get。联合候选预测约比固定基线少 2.90%。18 AIC 档、28 Post AIV 以及约 2.90% 的收益待 A5 实测。只使用已标定区间时，模型的最佳收益只有 18 ticks，小于 6,000 ticks 的选择门槛，`--joint` 保留固定 24 AIC。
+
+```bash
+python3 -B joint_plan.py --experimental-late > joint-decision.json
+bash run_a5.sh --late-release --dry-run --trace
+KVIP_WAVE_ITERATIONS=4 bash run_a5.sh --late-release --trace
+bash run_a5.sh --late-release --trace --reverse
+```
+
+可用 `KVIP_WAVE_JOINT_PLAN=/path/to/decision.json` 指定调用前生成的核表和归属。为重新标定，给 `joint_plan.py --calibration` 传入新版 JSON。可选的 `score_scale_by_aics` 接收各 AIC 档相对 24 AIC 的 `span`、`period` 实测比率，`path_get_per_ktick_by_active` 接收 1～8 个活跃组的聚合搬运速率。末轮调整既看 Score 时长，也看所有 Post 组的预计 CQ。
+
+`AB_ROOT/joint_plan.json` 保存决策和模型结果，`summary.json` 保存 A5 实际计时、Score 结束时总积压、各组未开工数及最终 CQ。打开 `v2_business_trace.json`，用 `All Score ready` 对齐三路。联合候选的逐核标号来自设备实际 AIV 打点，Score 侧同时标出逻辑配对的 AIC。
+
+## 原逐波分核对照
+
 基线是 main 中 MR55 合入提交 `4f2624d87b174312e00cb8306eb0a09da1f9ddeb`。实验固定 BS32、Q4、H128K、32 heads、每波 4 请求、32 AIC／64 AIV。设备以一张不可变的八波计划执行，Score 核从高号向低号单向退出。每释放两组 MIX，启用一组 4 AIV Post。该组获得固定的逻辑 lane 和独占 Jetty。请求按确定规则绑定到下一波可用的 Post 组，最后一波使用最终组数。
 
 首版通过外部曲线和上一步请求先验**在调用前**选择计划。调用内按表单向切换。首轮全量 Score，后续保留原有跨 Q 去重、WQE 信用、精确 Get 和完成语义。
