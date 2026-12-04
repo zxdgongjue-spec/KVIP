@@ -133,6 +133,54 @@ c++ -std=c++17 -Wall -Wextra -Werror \
 
 因此该修复属于源码层修复，不能标记为完整编译 PASS。
 
+## 3.4 当前分支 Host Contract 的准确编译命令
+
+`lifetchv2_prefetch_queue_ledger_model_test.cpp` 使用：
+
+`#include "urma/queue_ledger.h"`
+
+该头文件位于 `csrc/operators/lifetchv2/op_kernel/urma`，因此编译时必须同时加入 `include` 和 `op_kernel` 两个搜索路径。仅加入 `csrc/operators/lifetchv2/include` 不足以解析该头文件。
+
+在仓库根目录执行：
+
+```bash
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+OUT="$(mktemp -d /tmp/lifetchv2-prefetch-p1.XXXXXX)"
+CXX="${CXX:-c++}"
+
+echo "ROOT=$ROOT"
+echo "BRANCH=$(git -C "$ROOT" branch --show-current)"
+echo "HEAD=$(git -C "$ROOT" rev-parse HEAD)"
+git -C "$ROOT" status --short
+
+"$CXX" -std=c++17 -Wall -Wextra -Werror \
+  -I "$ROOT/csrc/operators/lifetchv2/include" \
+  "$ROOT/tests/operators/lifetch/lifetchv2_prefetch_contract_test.cpp" \
+  -o "$OUT/prefetch_contract"
+
+"$CXX" -std=c++17 -Wall -Wextra -Werror \
+  -I "$ROOT/csrc/operators/lifetchv2/include" \
+  -I "$ROOT/csrc/operators/lifetchv2/op_kernel" \
+  "$ROOT/tests/operators/lifetch/lifetchv2_prefetch_queue_ledger_model_test.cpp" \
+  -o "$OUT/prefetch_queue_model"
+
+"$CXX" -std=c++17 -Wall -Wextra -Werror \
+  -I "$ROOT/csrc/operators/lifetchv2/op_kernel" \
+  "$ROOT/tests/operators/lifetch/lifetchv2_queue_ledger_namespace_test.cpp" \
+  -o "$OUT/queue_ledger_namespace"
+
+"$OUT/prefetch_contract"
+"$OUT/prefetch_queue_model"
+"$OUT/queue_ledger_namespace"
+
+echo "PREFETCH_P1_HOST_CONTRACT_ALL_PASS"
+echo "OUTPUT_DIR=$OUT"
+```
+
+这三个测试分别验证 Legacy / URMA ABI、Queue Ledger Host Model 和匿名命名空间 include 回归。它们不能代替 CANN Device 编译或 A5 真机 Native OFF 回归。
+
 ## 4. P1 当前通过与未通过的边界
 
 ### 已完成的源码工作
