@@ -70,3 +70,39 @@ jobs:
           echo "KVAF_C44B_DIRECT_DEVICE_HEADER_PASS"
           echo "KVAF_C44B_ENTITY_V2_ABI_PASS"
           echo "KVAF_C44B_OVERLAY_PREFLIGHT_PASS"
+
+      - name: Compile the Host ABI probe against exact KVAF c44b headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          KVAF=/tmp/KVAF
+          KVAF_INCLUDE="$KVAF/access_operator/algorithms/get/direct/urma_aiv/include"
+          KVIP_INCLUDE="$GITHUB_WORKSPACE/csrc/operators/lightning_indexer_with_fetch/include"
+          KVIP_KERNEL="$GITHUB_WORKSPACE/csrc/operators/lightning_indexer_with_fetch/op_kernel"
+          PROBE="$GITHUB_WORKSPACE/tests/operators/lifetch/experiments/nextgen_prefetch_resolver_abi_probe.cpp"
+          g++ -std=c++17 -O0 -DKVIP_OUTPUT_WORKER=1 \
+            -I"$KVIP_INCLUDE" -I"$KVIP_KERNEL" -I"$KVAF_INCLUDE" \
+            "$PROBE" -o /tmp/kvaf-c44b-abi-probe
+          /tmp/kvaf-c44b-abi-probe | tee /tmp/kvaf-c44b-abi-layout.txt
+          grep -Eq '^TYPE KvafBatchGetDirectUrmaEntity[ ]+size=192 align=8 /tmp/kvaf-c44b-abi-layout.txt
+          grep -Eq '^OFF  KvafBatchGetDirectUrmaEntity[ ]+local_hbm_address[ ]+32 /tmp/kvaf-c44b-abi-layout.txt
+          grep -Eq '^OFF  KvafBatchGetDirectUrmaEntity[ ]+local_hbm_size[ ]+40 /tmp/kvaf-c44b-abi-layout.txt
+          grep -Eq '^OFF  KvafBatchGetDirectUrmaEntity[ ]+registered_base[ ]+136 /tmp/kvaf-c44b-abi-layout.txt
+          grep -Eq '^OFF  KvafBatchGetDirectUrmaEntity[ ]+reserved[ ]+144 /tmp/kvaf-c44b-abi-layout.txt
+          sha256sum "$KVAF_INCLUDE/batch_get_abi.h"
+          echo "KVAF_C44B_HOST_ABI_PROBE_PASS"
+
+      - name: Check Python preflight syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          paths = [
+              Path("tests/operators/lifetch/experiments/nextgen_prefetch_resolver_allocation_preflight.py"),
+              Path("tests/operators/lifetch/experiments/nextgen_prefetch_resolver_fixture_preflight.py"),
+          ]
+          for path in paths:
+              compile(path.read_text(encoding="utf-8"), str(path), "exec")
+              print(f"PYTHON_SYNTAX_PASS {path}")
+          PY
