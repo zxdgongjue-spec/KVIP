@@ -4,7 +4,7 @@
 - 仓库：`zxdgongjue-spec/KVIP`
 - 分支：`experiment/lifetchv2-prefetch-dualpath-p0`
 - 审计基线：`main @ 4f2624d87b174312e00cb8306eb0a09da1f9ddeb`
-- 本文档审计时分支 HEAD：`b9661c3fa322327e803232ba60d86adffa0458ed`
+- 本文档更新时分支 HEAD：`e9a1bb30547156866a5ec3ef536f41eea645579a`
 - 状态：Queue Cursor 重构已进入分支；命名空间遮蔽问题已修复；尚待完整 Host 编译复测和 A5/CANN Device 编译、Native OFF 回归。
 
 ## 1. 当前分支状态
@@ -102,6 +102,27 @@ lifetchv2_queue_detail::QueueLedgerCursor queueLedger{};
 Host Model Test 同步使用相同命名空间。
 
 这样不需要修改 `score.cpp`，避免与 NextGen 会话的 Score Producer 改动产生文件冲突。
+
+### 3.3 命名空间回归测试
+
+新增测试：
+
+`tests/operators/lifetch/lifetchv2_queue_ledger_namespace_test.cpp`
+
+该测试在模拟的 `score.cpp` 匿名命名空间中 include `urma/queue_ledger.h`，并同时引用全局 `lifetchv2::ScoreBindings` / `lifetchv2::ScoreTopK` 与 `lifetchv2_queue_detail::QueueLedgerCursor`，防止未来再次引入同名命名空间遮蔽。
+
+建议在仓库根目录执行：
+
+```bash
+c++ -std=c++17 -Wall -Wextra -Werror \
+  -I csrc/operators/lifetchv2/op_kernel \
+  tests/operators/lifetch/lifetchv2_queue_ledger_namespace_test.cpp \
+  -o /tmp/lifetchv2_queue_ledger_namespace_test
+
+/tmp/lifetchv2_queue_ledger_namespace_test
+```
+
+本轮使用匹配的 Queue Ledger 定义和相同匿名命名空间 include 结构执行了独立 C++ 编译及运行，结果：`LIFETCHV2_QUEUE_LEDGER_NAMESPACE_PASS`。这验证了命名空间修复方向，但不等同于当前仓库的完整 Host Test 或 CANN Device 编译。
 
 ### 3.3 当前验证边界
 
