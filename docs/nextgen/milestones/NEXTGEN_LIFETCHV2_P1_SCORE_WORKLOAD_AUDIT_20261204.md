@@ -307,7 +307,7 @@ The corrected implementation preserves the original 16-word Ready record and add
 - `scoreTrace` is an optional `uint64[batch][aic_count][16]` buffer, with one isolated 128-byte cache line per AIC;
 - AIC words 0/1 and 2/3 record AIC `ScoreRange` begin/end ticks and assigned S2 tile begin/end.
 
-The sidecar is allocated only for an instrumented diagnostic replay. Normal graph runs pass a null `scoreTrace` pointer and keep `postTrace=0`; no AIC timestamp reads/writes or sidecar allocation occur. The Ready record size, ReadyWord stride, and reset footprint remain unchanged. Existing ScoreBindings fields retain their offsets; the optional pointer is appended after the existing packed scalar fields. This is an internal binding extension only; the exported `lifetch_v2_launch` function signature and normal-run bindings remain otherwise unchanged.
+The sidecar is allocated only for an instrumented diagnostic replay. Normal graph runs pass a null `scoreTrace` pointer and keep `postTrace=0`; no AIC timestamp reads/writes or sidecar allocation occur. The Ready record size, ReadyWord stride, and reset footprint remain unchanged. Existing ScoreBindings fields retain their offsets; the optional pointer is appended after the existing packed scalar fields. This is an internal binding extension only: the exported `lifetch_v2_launch` signature and all pre-existing field offsets remain unchanged; the binding payload appends one optional pointer, set to zero for normal runs.
 
 These intervals include each side's QLI cross-core synchronization and pipeline waits. They are ScoreRange-side elapsed intervals, not isolated MMAD or vector instruction times. Device ticks are retained without converting to microseconds until the counter frequency is verified.
 
