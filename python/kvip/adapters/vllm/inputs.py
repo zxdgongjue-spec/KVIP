@@ -12,22 +12,6 @@ QUERIES_PER_REQUEST = 4
 INDEX_WIDTH = 128
 
 
-def committed_candidates(candidates, committed, resident):
-    """Keep Index permutations inside the committed prefix, before forward.
-
-    The v9 allocator consumes candidates sequentially. With fewer than TOPK
-    committed rows it can fetch at most that many distinct rows: remaining
-    entries only retain the fixed ABI shape and cannot become destinations.
-    ABC and future Index rows must stay at their logical positions.
-    """
-    limit = min(committed, resident)
-    if limit == resident:
-        return candidates
-    eligible = candidates[candidates < limit]
-    missing = np.setdiff1d(np.arange(limit, dtype=np.int32), eligible, assume_unique=True)
-    return np.concatenate((eligible, missing, candidates[candidates >= limit]))[: len(candidates)]
-
-
 class QueryInputs:
     def __init__(self, torch, batch, device, *, pin_memory=True, history=0, index_heads=64, model_layout=False):
         if index_heads not in (32, 64):

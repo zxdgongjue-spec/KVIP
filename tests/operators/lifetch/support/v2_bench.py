@@ -399,12 +399,17 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             # Put the occupied candidate last so its token must move and its
             # old inverse entry must be cleared without overwriting that slot.
             candidates = torch.tensor([max_seeded_slots, 0], dtype=torch.int32)
+        elif slot_case in {"abc_without_ddr", "short_decode"}:
+            # Exercise the unmodified LRU order. The first free physical slot
+            # is above the committed logical prefix, with one real DDR miss.
+            candidates = torch.tensor([resident - 1], dtype=torch.int32)
+        elif slot_case == "extend_candidates":
+            candidates = candidates[:1]
+        if slot_case in {"candidate_hit", "abc_without_ddr", "short_decode"}:
             bitmap_words = torch.zeros((batch, (resident + 31) // 32), dtype=torch.int32)
             for slot in candidates.tolist():
                 bitmap_words[:, slot // 32] |= int(np.array(1 << (slot % 32), dtype=np.uint32).view(np.int32))
             candidate_bitmap = bitmap_words.to(device)
-        elif slot_case == "extend_candidates":
-            candidates = candidates[:1]
         lru_count = candidates.numel()
         lru = candidates.repeat(batch, 1).to(device)
         initial_map_device = initial_map.to(device)
@@ -659,6 +664,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     raise AssertionError("candidate-hit case must refetch exactly the occupied candidate")
                 if int(final_map[row, candidate_token]) != int(candidates[0]):
                     raise AssertionError("refetched token did not use the first candidate")
+            if slot_case in {"abc_without_ddr", "short_decode"} and row == 0:
+                if counts[row] != 1 or int(final_map[row, 0]) != resident - 1:
+                    raise AssertionError("short prefix must fetch token zero into the original high LRU slot")
             if slot_case == "extend_candidates" and counts[row] <= lru_count:
                 raise AssertionError("extension case did not exceed the supplied candidate count")
             if slot_case and not torch.isin(candidates[:min(counts[row], lru_count)], assigned[~hits]).all():
