@@ -2,7 +2,7 @@
 
 - 日期：2026-12-04
 - 仓库：zxdgongjue-spec/KVIP
-- 分支：experiment/nextgen-dynamic-planner-opt-p2
+- 分支：experiment/lifetchv2-nextgen-dynamic-integration
 - 本轮验证源码 HEAD：655f29a9ad19abbf7ef5b84cd267805913f6c731
 - 配套审计文档：docs/nextgen/milestones/NEXTGEN_LIFETCHV2_P1_SCORE_WORKLOAD_AUDIT_20261204.md
 - 当前结论：CPU 侧 P1-C 前置检查通过；A5 CANN 环境初始化失败，Q1～Q4 真机 Profiling 尚未形成有效结果。
