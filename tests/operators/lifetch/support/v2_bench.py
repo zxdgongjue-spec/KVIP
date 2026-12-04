@@ -75,6 +75,7 @@ def score_profile_summary(detail):
     return [
         dict(active_q=q, s2_tiles=tiles, requests=values["requests"],
              aic_score_range=_tick_stats(values["aic"]),
+             aic_ticks_per_tile=_tick_stats(values["aic_per_tile"]),
              aiv_score_range=_tick_stats(values["aiv"]))
         for (q, tiles), values in sorted(groups.items())
     ]
@@ -86,7 +87,7 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups, *,
     """Summarize one instrumented launch, preserving independent AIC/AIV clocks."""
     starts = [q[7] for row in trace for q in row]
     if aic_trace is not None:
-        starts.extend(begin for row in aic_trace for begin, end in row if begin)
+        starts.extend(begin for row in aic_trace for values in row for begin in (values[0],) if begin)
     origin = min(starts)
     previous_post = [origin] * groups
     rows = []
@@ -595,7 +596,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             submit(stream)
             stream.synchronize()
             trace_counts = check_status("diagnostic replay")
-            aic_trace = ready[:, ::2, 16:18].cpu().tolist()
+            aic_trace = ready[:, ::2, 16:20].cpu().tolist()
             detail = v2_timeline(
                 trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups,
                 aic_trace=aic_trace, active_q=active_q_counts.tolist(),
