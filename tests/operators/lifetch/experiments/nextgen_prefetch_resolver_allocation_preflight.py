@@ -790,6 +790,7 @@ class Fixture:
     def finish(self, output, shape, header, context, streaming, prefetch,
                binding_pointers, update_pointers, args_offsets, library, abi_directory):
         B, H, R, K = BATCH, HISTORY, RESIDENT, TOPK
+        output_stride = (TOKEN_BYTES + 63) & ~63
         checked = []
         def check(label, name, size, alignment=1, offset=0):
             checked.append(self.require(
