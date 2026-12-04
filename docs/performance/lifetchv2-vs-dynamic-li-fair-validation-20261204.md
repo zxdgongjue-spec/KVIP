@@ -930,3 +930,72 @@ fi
 - 设备 ABI/内存安全/错误恢复 Contract：当前 V2 suite 未覆盖
 - 正式性能 Benchmark：未开始
 - V2 vs Dynamic LI 变长序列公平对比：未开始
+
+
+## 19. 2026-12-04：F3 LIFetchV2 Host Geometry Contract 通过
+
+### 19.1 执行证据
+
+- 输出根目录：`/tmp/lifetchv2-f3-contract-20261204-r1`
+- Run：`20261204_153201_25857_827110`
+- Worker 目录：`cases/contract`
+- Worker Exit Code：0
+- 总执行时间：0.3s
+- Summary：`Completed: 4/4; correctness PASS: 4/4`
+- 证据文件：`checks.json`、`worker-result.json`、`worker.log`、`summary.log` 均已生成
+- 最终判定：**F3 Contract PASS 4/4**
+
+### 19.2 通过项目
+
+| Case | 输入 | 结果 |
+|---|---|---|
+| reject_bs33 | Batch=33 | PASS |
+| reject_heads64 | Index Heads=64 | PASS |
+| reject_unaligned_history | History=131073 | PASS |
+| reject_unaligned_resident | Resident=16385 | PASS |
+
+本阶段验证的是 LIFetchV2 Host Geometry Validator 能拒绝上述四种非法配置。它不覆盖设备 Kernel 的非法 ABI、指针、内存越界或运行时错误恢复。
+
+### 19.3 Shell 输出注意事项
+
+本次执行脚本使用了：
+
+```bash
+CONTRACT_RC=$?
+echo "CONTRACT_RC=$?"
+```
+
+第二行打印的是 `echo` 自身的退出状态，不是变量值。正确写法为：
+
+```bash
+CONTRACT_RC=$?
+echo "CONTRACT_RC=$CONTRACT_RC"
+```
+
+该显示问题不影响本次结果：Worker Summary 已报告 PASS，且 Worker Exit Code 为 0。
+
+### 19.4 当前验收进度
+
+- F1 Boundary：PASS 3/3
+- F2 Basic：PASS 6/6
+- F2 结构化报告审计：PASS 6/6
+- F3 Host Geometry Contract：PASS 4/4
+- F4 Statefulness：待执行
+- F5 正式性能 Benchmark：未开始
+- F6 变长序列公平对比：未开始
+
+### 19.5 下一阶段：F4 Statefulness
+
+当前 V2 Statefulness 实现的检查语义是：首次执行完成 Fetch 并提交映射后，不重置映射，使用同一个已捕获 Graph 再执行一次；第二次执行的 Miss Count 必须全部为 0。该测试是重复请求缓存保留验证，不等同于多阶段缓存驱逐/重载状态机测试。
+
+已确认的验证环境：
+
+- KVIP：`/home/z00945955/Fuse/lifetchv2-validation-20261204/KVIP`
+- CANN：`/usr/local/Ascend/cann-9.2.1`
+- KVAF Root：`$V2/third_party/KVAF`
+- KVAF URMA endpoint：`127.0.0.1:28885`
+- Device：4
+- `batch_per_round=4`
+- `post_aiv_count=16`
+
+建议使用独立输出目录 `/tmp/lifetchv2-f4-stateful-20261204-r1`。先检查 Contract 证据 JSON 和 KVAF TCP 端口，再启动 F4。不得覆盖已有输出目录；命令不得使用 `set -e` 或 `set -euo pipefail`。
