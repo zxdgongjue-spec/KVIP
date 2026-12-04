@@ -56,9 +56,8 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         reinterpret_cast<GM_ADDR>(args->scores), &tiling, &pipe);
 
     // Publish each nonempty row shard after ScoreRange drains its HBM writes.
-    // Each scoring AIV owns the first cache line of its Ready record.
-    // The paired AIC writes timing into the second cache line, avoiding
-    // cross-core write sharing while keeping the Ready ABI invocation-local.
+    // AIV Ready records retain their original one-cache-line layout.
+    // Optional AIC timing uses a separate per-core trace sidecar.
     GlobalTensor<uint64_t> ready;
     if ASCEND_IS_AIV {
         ready.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(args->ready));
