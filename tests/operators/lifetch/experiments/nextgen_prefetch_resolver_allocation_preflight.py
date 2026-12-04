@@ -785,10 +785,12 @@ class Fixture:
         # path must not read them.
         self.verify_no_overlap()
         return self.finish(output, shape, header, context, streaming, prefetch,
-                           binding_pointers, pointers, args_offsets, library, abi_directory)
+                           binding_pointers, pointers, args_offsets, bytes(args_image),
+                           library, abi_directory)
 
     def finish(self, output, shape, header, context, streaming, prefetch,
-               binding_pointers, update_pointers, args_offsets, library, abi_directory):
+               binding_pointers, update_pointers, args_offsets, args_image,
+               library, abi_directory):
         B, H, R, K = BATCH, HISTORY, RESIDENT, TOPK
         output_stride = (TOKEN_BYTES + 63) & ~63
         checked = []
@@ -928,6 +930,26 @@ class Fixture:
             raise RuntimeError("Row owner/status alias contract failed")
         if context.finalStatus != update_pointers[13] or context.owners + shape.finalPostOffset != update_pointers[11]:
             raise RuntimeError("FinalStatus/FinalPost alias contract failed")
+        context_expected = {
+            "progress": "progress", "rows": "rows", "mapping": "mapping",
+            "locations": "locations", "events": "events", "owners": "owners",
+            "args": "kvaf_args", "sourceBlocks": "source_blocks",
+            "sourceOffsets": "source_offsets", "destinations": "destinations",
+            "count": "count", "rowStatus": "row_status",
+            "finalStatus": "final_status", "lruSlots": "lru_slots",
+            "reservedHot": "reserved_hot", "changes": "changes",
+            "fallbackAddresses": "fallback_addresses", "fallbackValid": "fallback_valid",
+            "hotValid": "hot_valid", "rowOwners": "row_owners",
+            "changeSlots": "change_slots", "changeCount": "change_count",
+            "incremental": "incremental_storage", "mappingJournal": "mapping_journal",
+        }
+        for field, allocation_name in context_expected.items():
+            if int(getattr(context, field)) != self.ptr(allocation_name):
+                raise RuntimeError(f"Context.{field} pointer image mismatch")
+        if context.hits != self.ptr("prefix_storage") + B * (4 * K * 6 + 1024):
+            raise RuntimeError("Context.hits interior pointer mismatch")
+        if context.queryEnds != self.ptr("visible_lengths") or context.selected != self.ptr("global_topk_ids"):
+            raise RuntimeError("Context queryEnds/selected pointer mismatch")
         if context.args != self.ptr("kvaf_args"):
             raise RuntimeError("Context Args pointer mismatch")
         if streaming.context != self.ptr("context") or streaming.updateBindings != self.ptr("update_bindings"):
@@ -936,6 +958,16 @@ class Fixture:
             raise RuntimeError("NextGen Args pointer mismatch")
         if prefetch.finalize_bindings != self.ptr("finalize_bindings"):
             raise RuntimeError("NextGen Finalize binding pointer mismatch")
+        if prefetch.workspace != self.ptr("prefetch_workspace") or prefetch.workspace_bytes != header.total_bytes:
+            raise RuntimeError("NextGen Workspace pointer/capacity mismatch")
+        if prefetch.global_stage_status != self.ptr("global_stage_status"):
+            raise RuntimeError("NextGen Global status pointer mismatch")
+        if prefetch.score_stage_status != self.ptr("score_stage_status"):
+            raise RuntimeError("NextGen Score status pointer mismatch")
+        if prefetch.local_stage_status != self.ptr("local_stage_status"):
+            raise RuntimeError("NextGen Local status pointer mismatch")
+        if prefetch.visible_lengths != self.ptr("visible_lengths"):
+            raise RuntimeError("NextGen visible-length pointer mismatch")
         if not (prefetch.prefetch_limit == context.prefetchLimit ==
                 (streaming.prefetchCount & 0xFFFF) == PREFETCH_LIMIT):
             raise RuntimeError("Three-way prefetch budget contract failed")
@@ -944,9 +976,22 @@ class Fixture:
         if prefetch.expected_global_epoch != EPOCH or prefetch.flags != PREFETCH_FLAGS:
             raise RuntimeError("NextGen Prefetch descriptor epoch/flags mismatch")
 
-        # Validate all 64 Args pointer fields against their backing allocations.
+        # Validate that the actual host Args image contains the pointers
+        # derived from the exact KVAF ABI offsets, then prove each target range.
         view_checks = []
         for view in range(64):
+            expected_fields = {
+                "channel_entity": self.ptr("kvaf_entities") + view * 192,
+                "queue_state": self.ptr("kvaf_queue_states") + view * 128,
+                "output": self.ptr("kvaf_outputs") + view * output_stride,
+                "core_status": self.ptr("kvaf_core_status") + view * 1216,
+            }
+            base = view * 112
+            for field, expected_pointer in expected_fields.items():
+                offset = args_offsets[field]
+                observed_pointer = int.from_bytes(args_image[base + offset:base + offset + 8], "little")
+                if observed_pointer != expected_pointer:
+                    raise RuntimeError(f"KVAF Args[{view}].{field} pointer image mismatch")
             view_checks.append(self.require(
                 f"KVAF view[{view}].Entity",
                 self.ptr("kvaf_entities") + view * 192, 192, 64
