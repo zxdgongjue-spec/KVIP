@@ -520,11 +520,6 @@ class Fixture:
 
         # Host-side initial images. These are H2D copies, not device kernels.
         zeros = np.zeros
-        self.stage_zeros("context", self.raw["context"])
-        self.stage_zeros("streaming_args", self.raw["streaming_args"])
-        self.stage_zeros("prefetch_args", self.raw["prefetch_args"])
-        self.stage_zeros("finalize_bindings", self.raw["finalize_bindings"])
-        self.stage_zeros("update_bindings", self.raw["update_bindings"])
         workspace_image = bytearray(header.total_bytes)
         workspace_image[:128] = ct.string_at(host_header.data_ptr(), 128)
         self.stage_blob("prefetch_workspace", self.raw["prefetch_workspace"],
@@ -606,6 +601,14 @@ class Fixture:
                          64, "expected-epoch-set;published-epoch-zero;NotRun")
         self.stage_array("local_stage_status", self.raw["local_stage_status"], stage_status,
                          64, "expected-epoch-set;published-epoch-zero;NotRun")
+
+        # Full Index tensors are allocated even though the NoWork path must
+        # not dereference their payloads. This matches DirectIndexUpdate shapes.
+        self.alloc("index_keys", B * H * 128, 128, "DirectIndexUpdate keys [owner,H,128]")
+        self.alloc("index_scales", B * H * 4, 128, "DirectIndexUpdate scales [owner,H]")
+        self.alloc("index_addresses", B * H * 8, 128, "DirectIndexUpdate addresses [owner,H]")
+        self.alloc("index_logical_ids", B * H * 8, 128, "DirectIndexUpdate logical IDs [owner,H]")
+        self.alloc("update_status", B * 4, 128, "DirectIndexUpdate status [B]")
 
         # Construct the exact 28-word DirectIndexUpdate ABI.
         pointers = [
@@ -738,18 +741,9 @@ class Fixture:
         prefetch.visible_lengths_bytes = B * 4 * 4
         self.stage_struct("prefetch_args", self.raw["prefetch_args"], prefetch, 64)
 
-        # Input and ABI pointer checks. The index arrays are deliberately
-        # allocated at full DirectIndexUpdate shape, but their contents are
-        # not initialized because the zero-miss path must not read them.
-        self.alloc("index_keys", B * H * 128, 128, "DirectIndexUpdate keys [owner,H,128]")
-        self.alloc("index_scales", B * H * 4, 128, "DirectIndexUpdate scales [owner,H]")
-        self.alloc("index_addresses", B * H * 8, 128, "DirectIndexUpdate addresses [owner,H]")
-        self.alloc("index_logical_ids", B * H * 8, 128, "DirectIndexUpdate logical IDs [owner,H]")
-        self.alloc("update_status", B * 4, 128, "DirectIndexUpdate status [B]")
-
-        # The five ABI images above were built before the large Index allocations
-        # were inserted into the allocation registry. Their pointer values are
-        # already stable; now validate all root allocations and intended aliases.
+        # The Index arrays are deliberately allocated at full DirectIndexUpdate
+        # shape, but their contents remain uninitialized because the zero-miss
+        # path must not read them.
         self.verify_no_overlap()
         return self.finish(output, shape, header, context, streaming, prefetch,
                            binding_pointers, pointers, args_offsets, library, abi_directory)
@@ -984,7 +978,7 @@ class Fixture:
                 "Synthetic Entity/QueueState memory is valid for allocation inspection only; "
                 "it is not a live URMA transport validation."
             ),
-            "library_sha256": hashlib.sha256(library.read_bytes()).hexdigest(),
+            "library_sha256": sha256_file(library),
             "abi_manifest_dir": str(abi_directory),
             "kernel_launches": 0,
             "h2d_staging_copies": self.staging_count,
@@ -1042,23 +1036,6 @@ def main():
     lib, api = bind_library(library)
 
     fixture = Fixture(torch, np, device, stream, api, kvaf_abi)
-
-    # Allocate the five control descriptors and all backing arrays before
-    # constructing the descriptor images. Keep every allocation in one owner.
-    fixture.alloc("context", ct.sizeof(RotatingContext), 128)
-    fixture.alloc("streaming_args", ct.sizeof(StreamingArgs), 128)
-    fixture.alloc("prefetch_args", ct.sizeof(NextgenPrefetchArgs), 64)
-    fixture.alloc("finalize_bindings", 16 * 8, 64)
-    fixture.alloc("update_bindings", 28 * 8, 64)
-    # The complete allocation and staging implementation is in Fixture.run.
-    # run() uses alloc() for the remaining arrays after deriving RuntimeShape.
-    # Avoid a second allocation for the five descriptors.
-    del fixture.raw["context"], fixture.raw["streaming_args"], fixture.raw["prefetch_args"]
-    del fixture.raw["finalize_bindings"], fixture.raw["update_bindings"]
-    fixture.allocations = []
-    fixture.objects = {}
-    fixture.raw = {}
-
     report = fixture.run(args.output.resolve(), library, abi_directory)
     print(json.dumps({
         "status": report["status"],
