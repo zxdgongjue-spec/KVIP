@@ -2,6 +2,8 @@
 """One stream-ordered KVAF lease for fused decode and ordinary Get graphs."""
 
 import ctypes
+import struct
+
 from kvip.runtime.loader import load_lifetch_library, load_native_get
 from contextlib import contextmanager
 
@@ -229,14 +231,18 @@ class KvafQueueView:
     construct another Runtime, allocate DDR, reset queues, or import a fixture.
     """
 
-    def __init__(self, lease, output, addresses, valid):
+    def __init__(self, lease, output, addresses, valid, *, jettys_per_core=2):
         lease.check_stream()
         self.lease, self.output = lease, output
         self.addresses, self.valid = addresses, valid
         self.device, self.abi_sizes = lease.device, lease.sizes
         self.context = lease.register_output(output)
-        if self.context["jettys_per_core"] != 2:
-            raise ValueError("LIFetch requires two jettys per KVAF worker")
+        self.jettys_per_core = jettys_per_core
+        if self.context["jettys_per_core"] != jettys_per_core:
+            raise ValueError(
+                f"LIFetch requires {jettys_per_core} jettys per KVAF worker; "
+                f"runtime reported {self.context['jettys_per_core']}"
+            )
         if addresses.device != self.device or valid.device != self.device:
             raise ValueError("Fused queue address tables must be on the Runtime device")
         if not addresses.is_contiguous() or not valid.is_contiguous() or addresses.numel() != valid.numel():
@@ -248,6 +254,7 @@ class KvafQueueView:
         self.core_status = torch.zeros((queues, self.abi_sizes["status"]), dtype=torch.uint8, device=self.device)
         self.descriptors = torch.zeros((4, 8192), dtype=torch.int32, device=self.device)
         self.device_args = None
+        self.v2_args = None
         lease.plans.append(self)
 
     def build_device_args(self, library):
@@ -279,6 +286,72 @@ class KvafQueueView:
             blobs.append(list(self.lease.serialize(fields)))
         self.device_args = self.lease.torch.tensor(blobs, dtype=self.lease.torch.uint8, device=self.device)
         return self.device_args
+
+    def build_v2_args(self):
+        """Build one JettyBinding and WQE template per V2 post AIV."""
+        self.lease.check_stream()
+        if self.v2_args is not None:
+            return self.v2_args
+        context, sizes = self.context, self.abi_sizes
+        lanes = context["worker_count"]
+        if lanes <= 0 or lanes % 4:
+            raise ValueError("LIFetchV2 post AIV count must be a positive multiple of four")
+        entity_bytes, queue_bytes = sizes["entity"], sizes["queue"]
+        snapshot = ctypes.create_string_buffer(lanes * entity_bytes)
+        copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
+        copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        copy.restype = ctypes.c_int
+        code = copy(
+            snapshot,
+            len(snapshot),
+            ctypes.c_void_p(context["device_channel_entity"]),
+            len(snapshot),
+            2,
+        )
+        if code:
+            raise RuntimeError(f"LIFetchV2 entity read failed ({code})")
+        token_bytes = context["token_bytes"]
+        jetty_fields, template_bytes = [], bytearray()
+        for lane in range(lanes):
+            offset = lane * entity_bytes
+            entity = struct.unpack_from("<24Q", snapshot, offset)
+            fields = struct.unpack_from("<48I", snapshot, offset)
+            delta = entity[17] - entity[1] if entity[17] else 0
+            template = bytearray(128)
+            struct.pack_into(
+                "<9I",
+                template,
+                4,
+                6 << 8,
+                (fields[20] & 0xFFFFFF) | 0x1000000,
+                fields[6] & 0xFFFFF,
+                *fields[22:26],
+                fields[7],
+                0,
+            )
+            struct.pack_into(
+                "<QIIQ",
+                template,
+                40,
+                delta & ((1 << 64) - 1),
+                token_bytes,
+                fields[12],
+                entity[4],
+            )
+            struct.pack_into("<I", template, 68, fields[19])
+            struct.pack_into("<Q", template, 96, entity[7])
+            template_bytes.extend(template)
+            jetty_fields.extend(
+                [
+                    context["device_channel_entity"] + offset,
+                    context["device_queue_state"] + lane * queue_bytes,
+                ]
+            )
+        torch = self.lease.torch
+        jettys = torch.tensor(jetty_fields, dtype=torch.int64, device=self.device)
+        templates = torch.frombuffer(template_bytes, dtype=torch.int32).to(self.device)
+        self.v2_args = (jettys, templates, lanes)
+        return self.v2_args
 
 
 class UbmemLease(StreamLease):

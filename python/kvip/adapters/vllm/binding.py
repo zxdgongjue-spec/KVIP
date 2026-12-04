@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 from kvip.runtime.build import build_libraries
 from kvip.operators.lifetch.binding import LIFetchBinding
+from kvip.operators.lifetchv2.binding import LIFetchV2Binding, LIFetchV2Forward
 from kvip.adapters.vllm.selector import bind_group_selector, group_scratch, index_update_arguments
 from kvip.operators.lifetch.index_update import DirectIndexUpdate
 from kvip.adapters.kvaf import KvafGetLease, KvafQueueView, LeasedRuntime, UbmemLease, UbmemLeasedRuntime
@@ -51,7 +52,8 @@ def bind_selectors(torch, policy, config, *, batch=None):
 
 def _bind_selectors(torch, policy, config, setup, workspace):
     writer = policy.writer
-    launch_type = LIFetchBinding
+    v2 = getattr(config, "lifetch_version", "v1") == "v2"
+    launch_type = LIFetchV2Binding if v2 else LIFetchBinding
     libraries = {}
     selectors = {}
     for group, layer in enumerate(writer.groups):
@@ -59,10 +61,11 @@ def _bind_selectors(torch, policy, config, setup, workspace):
         token_bytes = layer.geometry[0]
         if token_bytes not in libraries:
             libraries[token_bytes] = build_libraries(
-                cache_dir=Path(config.build_dir) / "lifetch",
+                cache_dir=Path(config.build_dir) / ("lifetch_v2" if v2 else "lifetch"),
                 cann=setup.cann,
                 headers=setup.headers,
                 soc=setup.soc,
+                operator="lifetchv2" if v2 else "lifetch",
             )
         (library,) = libraries[token_bytes]
         runtime = writer.runtimes[layer.geometry]
@@ -74,14 +77,14 @@ def _bind_selectors(torch, policy, config, setup, workspace):
             # Replace immediately so adapter shutdown owns partial startup too.
             writer.runtimes[layer.geometry] = runtime
         owner = KvafQueueView(
-            runtime.lease, policy.bytes_outputs[group], policy.addresses.view(-1), policy.valid.view(-1)
+            runtime.lease,
+            policy.bytes_outputs[group],
+            policy.addresses.view(-1),
+            policy.valid.view(-1),
+            jettys_per_core=1 if v2 else 2,
         )
         scratch = group_scratch(policy, workspace, setup.batch, group)
-        rotating = launch_type(
-            torch,
-            library,
-            workspace.arguments(storage),
-            owner,
+        common = dict(
             batch=setup.batch,
             history=storage.history,
             resident=policy.history_capacity,
@@ -97,11 +100,36 @@ def _bind_selectors(torch, policy, config, setup, workspace):
             output_stride=policy.slot_capacity,
             scratch=scratch,
         )
-        update = DirectIndexUpdate(
-            torch,
-            **index_update_arguments(policy, workspace, storage, rotating, group),
-        )
-        selectors[group] = bind_group_selector(torch, policy, workspace, setup, group, storage, rotating, update)
+        if v2:
+            outputs = policy.fused_outputs[group]
+            rotating = launch_type(
+                torch,
+                library,
+                workspace.arguments(storage),
+                owner,
+                selected=outputs[0],
+                output_slots=outputs[1],
+                addresses=storage.addresses,
+                **common,
+            )
+            update = SimpleNamespace(logical_output=outputs[0], slot_output=outputs[1])
+            selectors[group] = bind_group_selector(
+                torch, policy, workspace, setup, group, storage, rotating, update,
+                forward_factory=LIFetchV2Forward,
+            )
+        else:
+            rotating = launch_type(
+                torch,
+                library,
+                workspace.arguments(storage),
+                owner,
+                **common,
+            )
+            update = DirectIndexUpdate(
+                torch,
+                **index_update_arguments(policy, workspace, storage, rotating, group),
+            )
+            selectors[group] = bind_group_selector(torch, policy, workspace, setup, group, storage, rotating, update)
     logging.getLogger("vllm").info(
         "KVAF decode backend=li_fetch groups=%s batch_capacity=%s history_capacity=%s hot_tokens=%s "
         "requested_windows=%s; shared Runtime queues and original LRU candidates",

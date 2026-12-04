@@ -31,7 +31,7 @@ def index_update_arguments(policy, workspace, storage, rotating, group):
     )
 
 
-def bind_group_selector(torch, policy, workspace, setup, group, storage, rotating, update, *, ubmem=False):
+def bind_group_selector(torch, policy, workspace, setup, group, storage, rotating, update, *, ubmem=False, forward_factory=None):
     """Bind the shared selector to one group's persistent storage."""
     if not hasattr(workspace, "streaming_scratch"):
         workspace.streaming_scratch = {}
@@ -40,6 +40,7 @@ def bind_group_selector(torch, policy, workspace, setup, group, storage, rotatin
         torch, inputs=workspace.inputs, rotating=rotating, update=update,
         logical_ids=storage.logical_ids, row_owners=workspace.inputs.row_owners,
         prefix_workspace=workspace.prefix_reset, storage=storage, unique_active_owners=ubmem,
+        forward_factory=forward_factory or LIFetchForward,
     )
     selector.tail_source = policy.abc_descriptors[group, : setup.batch, 2:4]
     return selector
@@ -96,6 +97,8 @@ class VllmIndexSelector:
                 raise ValueError("UBmem active decode rows must have distinct stable owners")
         if self.storage is not None:
             self.storage.prepare(self.plans)
+        if hasattr(self.rotating, "prepare_plans"):
+            self.rotating.prepare_plans(self.plans)
         if prepare_inputs:
             self.inputs.prepare(
                 [int(p.stop - p.begin) for p in self.decodes],
