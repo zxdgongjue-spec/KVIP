@@ -70,14 +70,20 @@ def main():
 
     detail["score_producers"] = [
         dict(request=1, aiv=0, start_at=0, published_at=10, tile_count=1),
-        dict(request=2, aiv=0, start_at=0, published_at=12, tile_count=1),
+        dict(request=1, aiv=1, start_at=0, published_at=8, tile_count=1),
+        dict(request=2, aiv=2, start_at=0, published_at=12, tile_count=1),
+        dict(request=2, aiv=3, start_at=0, published_at=6, tile_count=1),
     ]
     summary = score_profile_summary(detail)
     require(len(summary) == 2, "Q/S2 profile groups mismatch")
     require(summary[0]["aic_score_range"]["samples"] == 2, "Q1 AIC samples missing")
     require(summary[0]["aic_ticks_per_tile"]["samples"] == 2, "AIC per-tile samples missing")
     require(summary[1]["aiv_score_range"]["samples"] == 1, "Q3 AIV samples missing")
-    require(summary[1]["aiv_ticks_per_tile"]["samples"] == 1, "AIV per-tile samples missing")
+    require(summary[1]["aiv_ticks_per_tile"]["samples"] == 2, "AIV per-tile samples missing")
+    require(summary[0]["aiv_lane0_score_range"]["samples"] == 1, "AIV lane0 samples missing")
+    require(summary[0]["aiv_lane1_score_range"]["samples"] == 1, "AIV lane1 samples missing")
+    require(summary[1]["aiv_lane0_ticks_per_tile"]["samples"] == 1, "Q3 AIV lane0 tile samples missing")
+    require(summary[1]["aiv_lane1_ticks_per_tile"]["samples"] == 1, "Q3 AIV lane1 tile samples missing")
 
     print("LIFETCHV2_SCORE_PROFILE_CONTRACT_PASS")
     print("PASS active_q_broadcast=1 active_q_vector=1 aic_geometry=2 aiv_geometry=2")
