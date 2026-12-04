@@ -8,7 +8,7 @@
 #define LIFETCH_V2_QUEUE_DEVICE
 #endif
 
-namespace lifetchv2 {
+namespace lifetchv2_queue_detail {
 
 constexpr uint32_t kQueueRequestWindow = 2;
 
@@ -57,6 +57,6 @@ struct QueueLedgerCursor {
     }
 };
 
-}  // namespace lifetchv2
+}  // namespace lifetchv2_queue_detail
 
 #undef LIFETCH_V2_QUEUE_DEVICE
