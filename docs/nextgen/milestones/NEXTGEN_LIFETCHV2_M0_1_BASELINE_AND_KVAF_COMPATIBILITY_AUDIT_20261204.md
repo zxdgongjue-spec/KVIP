@@ -112,6 +112,7 @@ At this KVIP main commit:
 - there is no `python/kvip/operators/lifetchv2/` package;
 - V2 is built through `python/kvip/runtime/build.py` and exercised through `tests/operators/lifetch/support/v2_bench.py`;
 - `python/kvip/adapters/vllm/binding.py` still imports the V1 `LIFetchBinding`, `LIFetchForward`, `KvafGetLease` and `KvafQueueView` path.
+- The V1 `KvafGetLease` implementation in `python/kvip/adapters/kvaf.py` explicitly requires `runtime.get_graph_urma_resources()` and consumes its raw device Entity/Queue references. This means the current KVAF main API mismatch also affects the existing V1 URMA fused adapter, not only the V2 benchmark.
 
 Consequently, V2 source/benchmark presence does not establish vLLM production integration. A separate V2 binding, lifecycle, graph-capture and adapter migration remains required.
 
@@ -146,7 +147,7 @@ KVAF main exposes `runtime.graph_resources()`, returning a `GetGraphResources` o
 
 KVIP `kvaf_build_paths()` also requires `kvaf_batch_get_device.h` under the selected KVAF source include directory. The inspected KVAF main tree does not contain this header; its Direct URMA ABI header is `access_operator/algorithms/get/direct/urma_aiv/include/batch_get_abi.h`.
 
-Thus the audited KVIP V2 benchmark and KVAF main are not currently API-compatible, despite the matching Entity/Queue structure sizes and offsets.
+Thus the audited KVIP V2 benchmark and KVAF main are not currently API-compatible, despite the matching Entity/Queue structure sizes and offsets. The same removed method is required by KVIP's V1 URMA fused adapter, so this is a repository-wide URMA fused-integration compatibility gap rather than a V2-only test issue.
 
 ### 5.3 Required architecture decision — do not patch either repository yet
 
