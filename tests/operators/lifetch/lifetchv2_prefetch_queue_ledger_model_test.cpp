@@ -117,7 +117,7 @@ struct QueueModel {
 };
 
 void TestQueueLedgerCursor() {
-    lifetchv2::QueueLedgerCursor cursor{};
+    lifetchv2_queue_detail::QueueLedgerCursor cursor{};
     cursor.Init(10);
     assert(cursor.nextSq == 10 && cursor.retiredSq == 10);
     assert(cursor.pendingCount == 0 && !cursor.ShouldStage());
