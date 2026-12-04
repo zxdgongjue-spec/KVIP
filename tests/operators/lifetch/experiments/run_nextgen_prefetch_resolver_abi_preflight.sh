@@ -13,6 +13,9 @@ CXX=c++
 
 echo "===== 1. INPUTS ====="
 [[ -f "$LIB" ]] || { echo "STOP: LIB_NOT_FOUND=$LIB" >&2; exit 2; }
+LIB="$(realpath "$LIB")"
+BUILD="$(dirname "$LIB")"
+CACHE="$BUILD/CMakeCache.txt"
 [[ -f "$CACHE" ]] || { echo "STOP: CMAKE_CACHE_NOT_FOUND=$CACHE" >&2; exit 2; }
 [[ ! -e "$OUT" ]] || { echo "STOP: OUTPUT_ALREADY_EXISTS=$OUT" >&2; exit 2; }
 command -v "$CXX" >/dev/null 2>&1 || { echo "STOP: CXX_NOT_FOUND=$CXX" >&2; exit 2; }
@@ -23,6 +26,7 @@ KVAF_INCLUDE="$(sed -n 's/^KVAF_INCLUDE:[^=]*=//p' "$CACHE" | tail -n 1)"
     echo "STOP: INVALID_CMAKE_HOME_DIRECTORY=$OP_DIR" >&2; exit 2;
 }
 [[ -n "$KVAF_INCLUDE" ]] || { echo "STOP: KVAF_INCLUDE_MISSING_IN_CMAKE_CACHE" >&2; exit 2; }
+KVAF_INCLUDE="$(realpath "$KVAF_INCLUDE")"
 [[ -f "$KVAF_INCLUDE/batch_get_abi.h" ]] || {
     echo "STOP: KVAF_BATCH_GET_ABI_HEADER_NOT_FOUND=$KVAF_INCLUDE/batch_get_abi.h" >&2; exit 2;
 }
