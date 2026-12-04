@@ -213,3 +213,18 @@ The next calibration must use mixed-Q inputs and the existing V2 per-AIV Score t
 - CPU oracle source: committed on the integration branch; local compile/run still pending.
 - Production Score scheduling: unchanged.
 - KVAF main graph-resource API compatibility: remains a separate unresolved integration item from M0.1.
+
+
+## 9. Strict host-build warning cleanup
+
+The first GCC 12.3.1 host build with `-Wall -Wextra -Werror` correctly rejected two source warnings:
+- `-Wcomment`: a backslash at the end of a `//` comment line triggered translation-phase line splicing.
+- `-Wunused-function`: the helper `MakeRequests()` was defined but never used.
+
+Both were fixed without weakening compiler flags or changing the scheduling model:
+- replace the multi-line commented shell command with a documentation reference;
+- remove the unused helper.
+
+Fix commit: `d11f2c57c1f9ff9986558e91f5350b244ed0a267`.
+
+The source was re-fetched from the branch and verified to contain neither issue. A clean strict compile and execution are still pending on the A5 host; do not mark P1-A PASS until the executable prints `LIFETCHV2_WEIGHTED_SCORE_ORACLE_PASS` and exits with status 0.
