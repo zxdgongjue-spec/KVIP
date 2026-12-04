@@ -359,6 +359,22 @@ void TestScheduleContract()
     Require(schedule.FirstPostVector() == 48, "Post vector start mismatch");
 }
 
+void TestReadyTraceLayout()
+{
+    RoundSchedule schedule{};
+    Require(lifetchv2::MakeRoundSchedule(16, 16, 32, 16, schedule),
+            "ready trace layout schedule rejected");
+    Require(lifetchv2::kReadyWords == 32,
+            "ready records must reserve two isolated cache lines");
+    Require(schedule.ReadyWord(0, 1) - schedule.ReadyWord(0, 0) == 32,
+            "AIV ready records must use 32 uint64 words");
+    Require(schedule.ReadyWord(1, 0) - schedule.ReadyWord(0, 0) ==
+                schedule.ScoreCores(0) * lifetchv2::kVectorsPerCube * 32,
+            "per-request Ready record stride mismatch");
+    Require(16 + 2 <= lifetchv2::kReadyWords,
+            "paired AIC timing fields exceed the Ready record");
+}
+
 void TestUniformQParity()
 {
     const uint32_t history = 524288;
@@ -660,6 +676,7 @@ int main()
 {
     try {
         TestScheduleContract();
+        TestReadyTraceLayout();
         TestUniformQParity();
         TestMixedQReadyMaskParity();
         TestZeroQFastSkip();
@@ -694,7 +711,7 @@ int main()
         std::cout << "modeled_max_core_work_reduction_pct="
                   << std::fixed << std::setprecision(2) << reduction << '\n';
         std::cout << "NOTE: This is an integer scheduling oracle, not measured NPU latency.\n";
-        std::cout << "PASS tests=5 random_cases=2000 uniform_q_cases=512 ready_mask_cases=2000\n";
+        std::cout << "PASS tests=6 random_cases=2000 uniform_q_cases=512 ready_mask_cases=2000\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "LIFETCHV2_WEIGHTED_SCORE_ORACLE_FAIL: "
