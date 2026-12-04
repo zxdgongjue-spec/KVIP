@@ -69,14 +69,15 @@ def main():
     require(detail["score_aic_intervals"][0]["tile_count"] == 1, "AIC tile range missing")
 
     detail["score_producers"] = [
-        dict(request=1, aiv=0, start_at=0, published_at=10),
-        dict(request=2, aiv=0, start_at=0, published_at=12),
+        dict(request=1, aiv=0, start_at=0, published_at=10, tile_count=1),
+        dict(request=2, aiv=0, start_at=0, published_at=12, tile_count=1),
     ]
     summary = score_profile_summary(detail)
     require(len(summary) == 2, "Q/S2 profile groups mismatch")
     require(summary[0]["aic_score_range"]["samples"] == 2, "Q1 AIC samples missing")
     require(summary[0]["aic_ticks_per_tile"]["samples"] == 2, "AIC per-tile samples missing")
     require(summary[1]["aiv_score_range"]["samples"] == 1, "Q3 AIV samples missing")
+    require(summary[1]["aiv_ticks_per_tile"]["samples"] == 1, "AIV per-tile samples missing")
 
     print("LIFETCHV2_SCORE_PROFILE_CONTRACT_PASS")
     print("PASS active_q_broadcast=1 active_q_vector=1 aic_geometry=2 aiv_geometry=2")
