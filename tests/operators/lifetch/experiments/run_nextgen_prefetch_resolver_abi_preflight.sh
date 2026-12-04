@@ -30,7 +30,7 @@ KVAF_INCLUDE="$(sed -n 's/^KVAF_INCLUDE:[^=]*=//p' "$CACHE" | tail -n 1)"
     echo "STOP: KVAF_DEVICE_HEADER_NOT_FOUND=$KVAF_INCLUDE/kvaf_batch_get_device.h" >&2; exit 2;
 }
 
-# The ABI probe must use the exact tracked KVAF header from the R11 build.
+# The ABI probe must use the exact tracked KVAF header from the KVAF c44b0d15 build.
 KVAF_ROOT="$(git -C "$KVAF_INCLUDE" rev-parse --show-toplevel)"
 KVAF_COMMIT="$(git -C "$KVAF_ROOT" rev-parse HEAD)"
 KVAF_ABI_HEADER="$(realpath "$KVAF_INCLUDE/batch_get_abi.h")"
@@ -54,7 +54,7 @@ PROBE_OP_DIR="$PROBE_REPO/csrc/operators/lightning_indexer_with_fetch"
 PROBE="$(dirname "$(realpath "$0")")/nextgen_prefetch_resolver_abi_probe.cpp"
 [[ -f "$PROBE" ]] || { echo "STOP: PROBE_SOURCE_NOT_FOUND=$PROBE" >&2; exit 2; }
 
-# The R11 library's build tree and this audit branch may be separate worktrees.
+# The rebuilt c44b0d15 library's build tree and this audit branch may be separate worktrees.
 # Require byte-identical production ABI/Resolver sources before compiling the probe.
 for rel in \
     include/context.h \
