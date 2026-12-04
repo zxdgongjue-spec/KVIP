@@ -1,0 +1,61 @@
+name: NextGen Prefetch C6B-3A Fixture Syntax
+
+on:
+  push:
+    branches:
+      - experiment/nextgen-prefetch-c6b3a-abi-preflight
+    paths:
+      - tests/operators/lifetch/experiments/nextgen_prefetch_resolver_fixture_preflight.py
+      - tests/operators/lifetch/experiments/nextgen_prefetch_resolver_allocation_preflight.py
+      - .github/workflows/nextgen-prefetch-c6b3a-fixture-syntax.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nextgen-prefetch-c6b3a-fixture-syntax
+  cancel-in-progress: false
+
+jobs:
+  syntax:
+    name: Python Syntax and Fixture Contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile fixture sources and validate contract
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          paths = [
+              Path("tests/operators/lifetch/experiments/nextgen_prefetch_resolver_fixture_preflight.py"),
+              Path("tests/operators/lifetch/experiments/nextgen_prefetch_resolver_allocation_preflight.py"),
+          ]
+          for path in paths:
+              compile(path.read_text(encoding="utf-8"), str(path), "exec")
+              print(f"PYTHON_SYNTAX_PASS {path}")
+
+          source = paths[0].read_text(encoding="utf-8")
+          required = (
+              "required_queue_views == QUEUE_VIEWS == 80",
+              "LIFetchBinding(",
+              "DirectIndexUpdate(",
+              "StreamingLIFetchForward(",
+              "C6B3A_NO_KVIP_KERNEL_ENTRYPOINT=1",
+          )
+          missing = [item for item in required if item not in source]
+          if missing:
+              raise SystemExit(f"FIXTURE_CONTRACT_MISSING {missing}")
+          print("C6B3A_FIXTURE_STATIC_CONTRACT_PASS")
+          PY
