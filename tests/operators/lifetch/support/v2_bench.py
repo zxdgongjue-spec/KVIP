@@ -62,21 +62,26 @@ def score_profile_summary(detail):
     for item in detail.get("score_aic_intervals", []):
         aic_by_request.setdefault(item["request"], []).append((item["ticks"], item["tile_count"]))
     for item in detail.get("score_producers", []):
-        aiv_by_request.setdefault(item["request"], []).append(item["published_at"] - item["start_at"])
+        aiv_by_request.setdefault(item["request"], []).append(
+            (item["published_at"] - item["start_at"], item["tile_count"]))
     for row in detail["rows"]:
         key = (row["active_q"], row["s2_tiles"])
-        bucket = groups.setdefault(key, dict(requests=0, aic=[], aic_per_tile=[], aiv=[]))
+        bucket = groups.setdefault(key, dict(requests=0, aic=[], aic_per_tile=[], aiv=[], aiv_per_tile=[]))
         bucket["requests"] += 1
         for ticks, tile_count in aic_by_request.get(row["request"], []):
             bucket["aic"].append(ticks)
             if tile_count:
                 bucket["aic_per_tile"].append(ticks / tile_count)
-        bucket["aiv"].extend(aiv_by_request.get(row["request"], []))
+        for ticks, tile_count in aiv_by_request.get(row["request"], []):
+            bucket["aiv"].append(ticks)
+            if tile_count:
+                bucket["aiv_per_tile"].append(ticks / tile_count)
     return [
         dict(active_q=q, s2_tiles=tiles, requests=values["requests"],
              aic_score_range=_tick_stats(values["aic"]),
              aic_ticks_per_tile=_tick_stats(values["aic_per_tile"]),
-             aiv_score_range=_tick_stats(values["aiv"]))
+             aiv_score_range=_tick_stats(values["aiv"]),
+             aiv_ticks_per_tile=_tick_stats(values["aiv_per_tile"]))
         for (q, tiles), values in sorted(groups.items())
     ]
 
@@ -604,14 +609,15 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 total_aics=config.aic_count, post_aiv_count=lanes)
             # Read the same replay as the post timeline, before reset replaces the flags.
             origin = detail["origin_tick"]
-            flags = ready[:, :, :3].cpu().tolist()
+            flags = ready[:, :, :5].cpu().tolist()
             detail["score_aics"] = config.aic_count
             detail["score_producers"] = [
                 dict(request=row + 1, aiv=lane, start_at=begin - origin,
-                     published_at=end - origin)
+                     published_at=end - origin, tile_begin=tile_begin,
+                     tile_end=tile_end, tile_count=tile_end - tile_begin)
                 for row, values in enumerate(flags)
-                for lane, (published, begin, end) in enumerate(values)
-                if published and origin <= begin <= end
+                for lane, (published, begin, end, tile_begin, tile_end) in enumerate(values)
+                if published and origin <= begin <= end and tile_end >= tile_begin
             ]
             detail["score_profile_summary"] = score_profile_summary(detail)
             if config.level == 3:
