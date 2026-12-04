@@ -15,15 +15,16 @@ from standard_trial_plan import manifest
 
 
 def write_report(root, arm, plan):
-    case = root / arm / "run/cases/diagnose/miss5/case-b32"
+    miss = plan["fixture_miss_percent"]
+    case = root / arm / f"run/cases/diagnose/miss{miss:g}/case-b32"
     case.mkdir(parents=True)
     owners = plan["post_owners"]
     report = dict(execution="COMPLETED", correctness="PASS", v2_output_reference="PASS",
                   wave_plan_enabled=owners is not None, wave_score_aics=plan["score_aics"],
                   post_aiv_count=plan["post_aivs"], post_owners=owners,
                   row_order=plan["row_order"], terminal_mode=0,
-                  batch=32, history=131072, resident=16384, miss_percent=5,
-                  batch_per_round=plan["batch_per_round"], row_miss_percent=[5] * 32,
+                  batch=32, history=131072, resident=16384, miss_percent=miss,
+                  batch_per_round=plan["batch_per_round"], row_miss_percent=[miss] * 32,
                   fixture_sha256="fixture", v2_score_keys_sha256="score", topk_set_sha256="topk",
                   v2_get_token_sha256="get", v2_misses=[0] * 32,
                   timing=dict(prototype_with_update=dict(samples_us=[640., 642.], p50_us=641.)))
@@ -60,16 +61,32 @@ class StandardTrialTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Expected documented P8/16"):
                 load_terminal_manifest(path)
 
+    def test_uniform_override_is_shared_across_arms(self):
+        plan = manifest(10)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "terminal_ab_plans.json"
+            path.write_text(json.dumps(plan))
+            arms, _ = load_terminal_manifest(path)
+            self.assertEqual({arm["fixture_miss_percent"] for arm in arms.values()}, {10})
+            plan["arms"]["standard_w8"]["fixture_miss_percent"] = 5
+            path.write_text(json.dumps(plan))
+            with self.assertRaisesRegex(ValueError, "same uniform miss rate"):
+                load_terminal_manifest(path)
+        for invalid in (float("nan"), -1, 101):
+            with self.assertRaisesRegex(ValueError, "uniform miss percentage"):
+                manifest(invalid)
+
     def test_business_report_checks_workload_across_tilings_before_msprof(self):
         with TemporaryDirectory() as directory, redirect_stdout(StringIO()):
             root = Path(directory)
-            plan = manifest()
+            plan = manifest(10)
             (root / "terminal_ab_plans.json").write_text(json.dumps(plan))
             (root / "msprof_arms.txt").write_text("main\nstandard_p4\nstandard_w8\n")
             paths = {arm: write_report(root, arm, decision) for arm, decision in plan["arms"].items()}
             self.assertEqual(main(root, require_trace=True, business_only=True), 0)
             output = json.loads((root / "summary.json").read_text())
             self.assertEqual(output["arms"]["main"]["batch_per_round"], 8)
+            self.assertEqual(output["arms"]["standard_w8"]["miss_percent"], 10)
             self.assertTrue(output["comparisons"]["main_vs_standard_p4"]["workload_match"])
             self.assertTrue(output["comparisons"]["main_vs_standard_w8"]["workload_match"])
             self.assertNotIn("hardware_profiles", output)

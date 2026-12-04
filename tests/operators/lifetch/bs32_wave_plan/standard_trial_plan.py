@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pin the documented BS32 LIFetchV2 smoke and its scheduler comparisons."""
 
+import argparse
 import json
 from pathlib import Path
 
 
-def manifest():
+def manifest(miss_percent=5):
+    if type(miss_percent) not in (int, float) or not 0 <= miss_percent <= 100:
+        raise ValueError("Expected a uniform miss percentage in [0, 100]")
     config = json.loads(Path(__file__).with_name("post_group_ab_plans.json").read_text())
-    fixture = dict(row_order=list(range(32)), row_misses=None, fixture_miss_percent=5, terminal_mode=0)
+    fixture = dict(row_order=list(range(32)), row_misses=None,
+                   fixture_miss_percent=miss_percent, terminal_mode=0)
 
     def stock(batch_per_round):
         return dict(fixture, batch_per_round=batch_per_round, post_aivs=16, post_owners=None,
@@ -24,4 +28,10 @@ def manifest():
 
 
 if __name__ == "__main__":
-    print(json.dumps(manifest(), indent=2))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("miss_percent", nargs="?", type=float, default=5)
+    args = parser.parse_args()
+    try:
+        print(json.dumps(manifest(args.miss_percent), indent=2))
+    except ValueError as error:
+        parser.error(str(error))

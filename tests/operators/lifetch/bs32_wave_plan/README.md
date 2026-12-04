@@ -2,7 +2,7 @@
 
 ## 库上标准 BS32 与物理核采集
 
-`--standard-ab` 采用主仓 `4f2624d` 的 LIFetchV2 文档用例中的 BS32 档。固定 Q4、H128K、R16K、32 heads、seed 43、URMA synthetic 和全请求统一 miss 5%。三臂沿用生成顺序以及同一缓存播种规则。计时沿用预热 4 次、20 次独立图内样本。
+`--standard-ab` 采用主仓 `4f2624d` 的 LIFetchV2 文档用例中的 BS32 档。固定 Q4、H128K、R16K、32 heads、seed 43 和 URMA synthetic。全请求统一 miss 默认 5%，可用 `KVIP_WAVE_MISS_PERCENT` 指定。三臂沿用生成顺序以及同一缓存播种规则。计时沿用预热 4 次、20 次独立图内样本。
 
 | 路线 | 一波请求数 | Post AIV | 验证目的 |
 | --- | ---: | ---: | --- |
@@ -18,6 +18,11 @@ bash run_a5.sh --standard-ab
 ```
 
 默认三臂都采集物理 AIC/AIV。可用 `--profile-arm main --profile-arm standard_w8` 只抓库上与优化两路的硬件轨，三臂计时仍完整输出。用 `KVIP_WAVE_ITERATIONS=4` 可缩短冒烟。
+
+```bash
+KVIP_WAVE_MISS_PERCENT=10 KVIP_WAVE_ITERATIONS=4 bash run_a5.sh \
+    --standard-ab --profile-arm standard_w8
+```
 
 - `BUSINESS_REPORT` 表示业务计时、校验和逻辑 AIV 轨可读。msprof 在独立回放中采集。
 - 每臂原始采集在 `AB_ROOT/<arm>/msprof/`，采集和导出状态在 `msprof.log` 和 `msprof_export.json`。

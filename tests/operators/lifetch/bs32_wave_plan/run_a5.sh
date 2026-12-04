@@ -59,7 +59,7 @@ if "$standard_ab"; then
         printf '%s\n' '--standard-ab uses the pinned stock and W8 plans' >&2
         exit 2
     fi
-    miss=5
+    miss=${KVIP_WAVE_MISS_PERCENT:-5}
 fi
 if { "$post_groups_ab" || "$terminal_ab"; } &&
    { "$joint" || "$late_heavy" || [[ "$miss" != 10 || -n ${KVIP_WAVE_DECISION:-} || -n ${KVIP_WAVE_JOINT_PLAN:-} ]]; }; then
@@ -168,7 +168,7 @@ if "$terminal_ab"; then
     fi
 fi
 if "$standard_ab"; then
-    standard_json=$("$python" -B "$here/standard_trial_plan.py")
+    standard_json=$("$python" -B "$here/standard_trial_plan.py" -- "$miss")
     arms=(main standard_p4 standard_w8)
     if "$reverse"; then arms=(standard_w8 standard_p4 main); fi
 fi
@@ -211,7 +211,7 @@ arm = json.load(sys.stdin)["arms"][sys.argv[1]]
 owners = arm["post_owners"]
 csv = lambda seq: ",".join(map(str, seq))
 print("|".join((str(arm["batch_per_round"]), str(arm["post_aivs"]),
-                str(arm["fixture_miss_percent"]), csv(arm["score_aics"]) if owners else "",
+                format(arm["fixture_miss_percent"], "g"), csv(arm["score_aics"]) if owners else "",
                 csv(owners) if owners else "")))
 ' "$1" <<<"$standard_json")
         IFS='|' read -r batch_per_round post_aivs arm_miss plan owners <<<"$settings"
@@ -259,7 +259,7 @@ if "$diagnose"; then fixture+=(--level 3); fi
 
 printf 'BASE=%s\nARMS=%s\n' "$base" "${arms[*]}"
 if "$standard_ab"; then
-    printf '%s\n' 'FIXTURE=BS32 Q4 H128K R16K heads32 seed43 uniform miss5'
+    printf 'FIXTURE=BS32 Q4 H128K R16K heads32 seed43 uniform miss=%s%%\n' "$miss"
 else
     printf 'FIXED=%s\n' "$fixed_plan"
 fi

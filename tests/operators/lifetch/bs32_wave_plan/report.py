@@ -365,9 +365,9 @@ def load_terminal_manifest(path):
     if STANDARD_ARMS & plans.keys():
         from standard_trial_plan import manifest as standard_manifest
 
-        expected = standard_manifest()
+        expected = standard_manifest(plans.get("main", {}).get("fixture_miss_percent"))
         if plans != expected["arms"] or comparisons != expected["comparisons"]:
-            raise ValueError("Expected documented P8/16, stock P4/16 and seven-group W8 with uniform miss 5%")
+            raise ValueError("Expected documented P8/16, stock P4/16 and seven-group W8 with the same uniform miss rate")
     if {"heavy_balanced", "heavy_combined"} & plans.keys():
         if (plans.keys() != POST_TAIL_ARMS
                 or comparisons != [["heavy_first", "heavy_balanced"], ["heavy_balanced", "heavy_combined"]]):
