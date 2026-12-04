@@ -169,8 +169,8 @@ def main() -> None:
     require(library.is_file(), f"KVIP bridge library missing: {library}")
     require(kvaf_root.is_dir(), f"KVAF root missing: {kvaf_root}")
 
-    # Reuse the accepted R11 ABI evidence and ctypes definitions. This keeps
-    # the fixture's ABI interpretation tied to the same audited header.
+    # Reuse the accepted KVAF c44b0d15 ABI evidence and ctypes definitions.
+    # This keeps the fixture's ABI interpretation tied to the exact build header.
     import nextgen_prefetch_resolver_allocation_preflight as abi_helper
 
     kvaf_abi = abi_helper.verify_abi_evidence(abi_directory, kvaf_include)
