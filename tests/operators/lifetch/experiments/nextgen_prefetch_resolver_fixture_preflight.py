@@ -871,14 +871,6 @@ def main() -> None:
         }
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2) + "\n")
-        print("C6B3A_LIVE_KVAF_OWNER_PASS", flush=True)
-        print("C6B3A_PRODUCTION_LIFETCH_BINDING_PASS", flush=True)
-        print("C6B3A_STREAMING_WORKSPACE_POINTER_PASS", flush=True)
-        print("C6B3A_CONTEXT_ALIAS_AUDIT_PASS", flush=True)
-        print("C6B3A_NO_KVIP_KERNEL_ENTRYPOINT=1", flush=True)
-        print("NEXTGEN_PREFETCH_C6B3A3_LIVE_OBJECT_GRAPH_PASS", flush=True)
-        print(f"REPORT={args.output.resolve()}", flush=True)
-
     finally:
         # No WQE is submitted by this script. Close the output lease before
         # shutting down the Runtime so its registered HBM and queue resources
@@ -887,6 +879,15 @@ def main() -> None:
             lease.close()
         if runtime is not None:
             runtime.shutdown()
+
+    # Emit PASS markers only after the KVAF lease and Runtime close cleanly.
+    print("C6B3A_LIVE_KVAF_OWNER_PASS", flush=True)
+    print("C6B3A_PRODUCTION_LIFETCH_BINDING_PASS", flush=True)
+    print("C6B3A_STREAMING_WORKSPACE_POINTER_PASS", flush=True)
+    print("C6B3A_CONTEXT_ALIAS_AUDIT_PASS", flush=True)
+    print("C6B3A_NO_KVIP_KERNEL_ENTRYPOINT=1", flush=True)
+    print("NEXTGEN_PREFETCH_C6B3A3_LIVE_OBJECT_GRAPH_PASS", flush=True)
+    print(f"REPORT={args.output.resolve()}", flush=True)
 
 
 if __name__ == "__main__":
