@@ -143,6 +143,25 @@ Python 导入输出：
 6. 先验证 LIFetchV2 Native/原有路径，再验证 NextGen Dynamic Planner 路径；保持 Producer/Consumer、Round 资源预算、Ready Mask 与同步契约一致。
 7. Eager、Graph Replay、BS4 回归和 BS16 性能测试通过后，再进行 Dynamic LI vs LIFetchV2 同条件对比。
 
+## 8.1 KVIP Build Script 安全审计（新增）
+
+在进入 KVIP 统一构建前，发现两个脚本具有不符合当前现场保护要求的行为：
+
+1. `scripts/build.sh` 第 4 行使用 `set -euo pipefail`。后续本轮不通过该 wrapper 启动构建，而是直接调用指定 Python 解释器执行 `scripts/build.py`。
+2. `scripts/build.py` 默认会调用 `csrc/operators/lidu/build_lidu_fused_batch_get_prepare_mtp.sh`。该脚本：
+   - 使用 `set -euo pipefail`；
+   - 执行 `rm -rf` 删除 `csrc/operators/lidu/build/custom_op`、`build/op_dev_staging`、`_custom_opp`；
+   - 删除 Torch Extension 的 `build` 目录及已有 `_C*.so`；
+   - 重新安装本地 OPP 并写入 site-packages 的 `.pth` 文件。
+
+**因此，禁止直接运行默认 KVIP build 流程。** 先检查是否已有唯一、完整的 LIDU vendor library 和 Python extension。如果二者都存在且确认可复用，使用 `--skip-lidu-build`；如果缺少任一产物，先制定隔离构建/备份恢复方案，禁止直接触发上述清理操作。
+
+后续构建命令必须：
+- 不调用包含 `set -euo pipefail` 的 `scripts/build.sh` wrapper；
+- 不触发未经审计的 LIDU 清理/重建脚本；
+- 使用 `scripts/build.py --skip-kvaf-build --skip-lidu-build`（仅在 LIDU 产物检查通过后）；
+- 保留原始工作树、产物、日志，所有修改前先记录 Git 状态与产物路径。
+
 ## 8. 操作约束
 
 - 所有后续 Shell 脚本禁止使用 `set -Eeuo pipefail`、`set -euo pipefail`、`set -e`。
