@@ -14,7 +14,7 @@ constexpr uint32_t kMaxBatch = 32;
 constexpr uint32_t kScoreTileTokens = 128;
 constexpr uint32_t kScoreAlignmentTiles = 16;
 constexpr uint32_t kVectorsPerCube = 2;
-constexpr uint32_t kReadyWords = 32;  // AIV ready/trace line + paired AIC trace line.
+constexpr uint32_t kReadyWords = 16;  // Preserve the original one-cache-line AIV Ready ABI.
 
 struct RoundSchedule {
     uint32_t batch;
