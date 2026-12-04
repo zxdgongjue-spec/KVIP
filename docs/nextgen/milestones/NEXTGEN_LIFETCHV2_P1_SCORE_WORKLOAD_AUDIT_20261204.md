@@ -266,7 +266,11 @@ Commit `111789d471ad6873c767b45d06e3ff0801b4d761` extends the CPU oracle:
 Expected output after strict host build/run:
 `PASS tests=5 random_cases=2000 uniform_q_cases=512 ready_mask_cases=2000`.
 
-This P1-B source extension has been committed but has not yet been compiled or executed on the A5 host. Do not mark P1-B PASS until the user reports strict build and execution success.
+The P1-B source extension was first compiled on the A5 host with `-std=c++17 -O2 -Wall -Wextra -Werror`. The first attempt failed at the uniform-Q random fixture because `std::mt19937::result_type` was list-initialized into the `uint32_t` request length without an explicit cast (`-Werror=narrowing`). This was a host C++ test-source issue, not a device-kernel or algorithm failure.
+
+Fix commit: `e820465a4a391fd8b686b4c64eea94914465cd6e`. The random expression is now explicitly cast to `uint32_t`; the generated range and test logic are unchanged.
+
+The fixed source still requires a fresh strict build and execution on the A5 host. Do not mark P1-B PASS until the expected PASS summary is printed and the process exits with status 0.
 
 ### 10.4 Scope
 
