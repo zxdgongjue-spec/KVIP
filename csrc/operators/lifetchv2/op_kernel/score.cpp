@@ -62,9 +62,10 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     if ASCEND_IS_AIV {
         ready.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(args->ready));
     }
+    const bool traceAic = args->postTrace && args->scoreTrace;
     GlobalTensor<uint64_t> scoreTrace;
     if ASCEND_IS_AIC {
-        if (args->postTrace && args->scoreTrace) {
+        if (traceAic) {
             scoreTrace.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(args->scoreTrace));
         }
     }
@@ -91,13 +92,13 @@ extern "C" __global__ __aicore__ void lifetch_v2(
                 if (args->postTrace) scoreBegin = GetSystemCycle();
             }
             if ASCEND_IS_AIC {
-                if (args->postTrace) scoreAicBegin = GetSystemCycle();
+                if (traceAic) scoreAicBegin = GetSystemCycle();
             }
 
             score.ScoreRange(rows[i].row, begin, end);
 
             if ASCEND_IS_AIC {
-                if (args->postTrace && args->scoreTrace) {
+                if (traceAic) {
                     const uint64_t scoreAicEnd = GetSystemCycle();
                     // One 128-byte cache line per AIC: no sharing with AIV Ready writes
                     // or with another AIC's diagnostic record.
