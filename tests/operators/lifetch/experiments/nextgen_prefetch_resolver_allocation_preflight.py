@@ -806,6 +806,27 @@ class Fixture:
         check("Prefetch Workspace", "prefetch_workspace", header.total_bytes, 128)
         check("KVAF Args[64]", "kvaf_args", 64 * 112, 64)
 
+        # Finalize and DirectIndexUpdate backing capacities.
+        for name, size in (
+            ("query_input", B * 4 * 32 * 128),
+            ("key_input", H * 128),
+            ("weights_input", B * 4 * 32 * 2),
+            ("query_scale_input", B * 4 * 32 * 4),
+            ("key_scale_input", H * 4),
+            ("actual_query_lengths", B * 4),
+            ("actual_key_lengths", B * 4),
+            ("block_table", B * (H // 128) * 4),
+            ("unused_binding_dummy", 256),
+            ("compute_workspace", self.raw["compute_workspace"].numel()),
+            ("prefix_storage", self.raw["prefix_storage"].numel()),
+            ("index_keys", B * H * 128),
+            ("index_scales", B * H * 4),
+            ("index_addresses", B * H * 8),
+            ("index_logical_ids", B * H * 8),
+            ("update_status", B * 4),
+        ):
+            check(name, name, size, 128)
+
         # Context and Resolver arrays.
         for name, size in (
             ("progress", B * 4 * 128), ("rows", B * 1024),
