@@ -164,27 +164,6 @@ python tests/operators/lifetch/test_lifetch.py bench \
   --device 0 --kvaf-root "$KVIP_KVAF_ROOT" --kvaf-server "$KVAF_SERVER"
 ```
 
-#### A5-20 全量运行
-
-在宿主机的 MR 固定提交 checkout 中运行下方命令。
-
-```bash
-KVIP_MR59_REVISION="$(git rev-parse HEAD)" KVIP_A5_DEVICE=0 \
-  bash tests/operators/lifetch/run_a5_full.sh --host both
-```
-
-宿主机模式使用 `/home/w00568585/li-aligned-a5/KVIP-mr59` 作为共享 checkout，验证
-提交后进入 `lifetch-aligned-a5` 容器。容器侧复用已编译的 KVAF 和原生 LIDU。设置
-`KVIP_MR59_REPO`、`KVIP_A5_CONTAINER`、`KVIP_KVAF_ROOT` 或 `KVIP_LIDU_ROOT` 可指定已有路径。
-`--sync-only` 只执行宿主机同步。容器内可从同步后的 checkout 直接运行
-`bash tests/operators/lifetch/run_a5_full.sh both`。
-
-每条路线执行 BS 1、2、4、8、16、24、32 和 miss 3%、5%、10%、15%、20%、50% 的
-42 个组合，固定 Q4、128K history、16K resident、32 heads、seed 43。可选
-`stock` 只跑库上 P4，`w8` 只跑候选。全量结果写入 `RESULT_ROOT` 下的
-`full-results.csv`。双路运行生成 `comparison.csv`，在 BS32 实际启用 W8 且逐请求
-Get 数量与 TopK／Get token 集合匹配时计算收益。
-
 The four lanes may update mapping state before the leader checks CQ. Use
 output slots and retained mappings only after successful status. A transport
 failure requires discarding affected cache state and rebuilding the transport
