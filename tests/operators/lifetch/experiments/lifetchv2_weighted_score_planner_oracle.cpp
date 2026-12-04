@@ -359,38 +359,62 @@ void TestScheduleContract()
     Require(schedule.FirstPostVector() == 48, "Post vector start mismatch");
 }
 
-void TestQ4Parity()
+void TestUniformQParity()
 {
     const uint32_t history = 524288;
-    std::vector<Request> requests;
-    for (uint32_t i = 0; i < 16; ++i) {
-        requests.push_back({i, (i + 1) * 4096, 4});
-    }
+    std::mt19937 rng(0x51c0ffee);
 
-    RoundSchedule schedule{};
-    Require(lifetchv2::MakeRoundSchedule(16, 8, 32, 16, schedule),
-            "Q4 parity schedule rejected");
+    // A uniform Q factor must cancel from the weighted partition. This is
+    // stronger than checking Q4 alone and covers Q1/Q2/Q3/Q4 geometries.
+    for (uint32_t q = 1; q <= kQueries; ++q) {
+        for (uint32_t test = 0; test < 128; ++test) {
+            const uint32_t batch = 1 + (rng() % lifetchv2::kMaxBatch);
+            const uint32_t batchPerRound = 1 + (rng() % lifetchv2::kMaxBatch);
+            const uint32_t cubeCores = 4 + (rng() % 29);
+            const uint32_t maxPostGroups = (2 * cubeCores - 1) / 4;
+            const uint32_t postAivs = 4 * (1 + (rng() % maxPostGroups));
 
-    for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
-        const uint32_t first = schedule.FirstRow(round);
-        const uint32_t count = schedule.RowCount(round);
-        uint32_t lengths[lifetchv2::kMaxBatch]{};
-        uint32_t activeQ[lifetchv2::kMaxBatch]{};
-        for (uint32_t i = 0; i < count; ++i) {
-            lengths[i] = requests[first + i].keyLength;
-            activeQ[i] = 4;
-        }
-        const auto baseline =
-            PartitionBaseline(schedule, round, lengths, activeQ, history);
-        const auto weighted =
-            PartitionWeighted(schedule, round, lengths, activeQ, history);
-        const uint32_t cores = schedule.ScoreCores(round);
-        for (uint32_t row = 0; row < count; ++row) {
-            for (uint32_t core = 0; core < cores; ++core) {
-                const auto a = baseline.rowRanges[row][core];
-                const auto b = weighted.rowRanges[row][core];
-                Require(a.begin == b.begin && a.end == b.end,
-                        "uniform Q4 must exactly preserve baseline ranges");
+            std::vector<Request> requests;
+            requests.reserve(batch);
+            for (uint32_t row = 0; row < batch; ++row) {
+                requests.push_back({row, rng() % (history + 1), q});
+            }
+
+            RoundSchedule schedule{};
+            Require(lifetchv2::MakeRoundSchedule(
+                        batch, batchPerRound, cubeCores, postAivs, schedule),
+                    "uniform-Q schedule rejected");
+
+            for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
+                const uint32_t first = schedule.FirstRow(round);
+                const uint32_t count = schedule.RowCount(round);
+                uint32_t lengths[lifetchv2::kMaxBatch]{};
+                uint32_t activeQ[lifetchv2::kMaxBatch]{};
+                for (uint32_t i = 0; i < count; ++i) {
+                    lengths[i] = requests[first + i].keyLength;
+                    activeQ[i] = q;
+                }
+
+                const auto baseline =
+                    PartitionBaseline(schedule, round, lengths, activeQ, history);
+                const auto weighted =
+                    PartitionWeighted(schedule, round, lengths, activeQ, history);
+                const uint32_t cores = schedule.ScoreCores(round);
+
+                Require(baseline.totalWork == weighted.totalWork,
+                        "uniform-Q total work mismatch");
+                for (uint32_t row = 0; row < count; ++row) {
+                    for (uint32_t core = 0; core < cores; ++core) {
+                        const auto a = baseline.rowRanges[row][core];
+                        const auto b = weighted.rowRanges[row][core];
+                        Require(a.begin == b.begin && a.end == b.end,
+                                "uniform Q1/Q2/Q3/Q4 must preserve baseline ranges");
+                    }
+                }
+                for (uint32_t core = 0; core < cores; ++core) {
+                    Require(baseline.coreWork[core] == weighted.coreWork[core],
+                            "uniform-Q per-core work mismatch");
+                }
             }
         }
     }
@@ -411,6 +435,158 @@ void TestZeroQFastSkip()
             "weighted Q=0 rows must not create ScoreRange calls");
     Require(baseline.rounds[0].totalScoreCalls > 0,
             "baseline fixture must expose no-op ScoreRange calls");
+}
+
+uint64_t ProducerMaskFromPartition(const Partition& partition,
+                                     uint32_t local, uint32_t cores)
+{
+    uint64_t mask = 0;
+    for (uint32_t core = 0; core < cores; ++core) {
+        const auto range = partition.rowRanges[local][core];
+        if (range.begin != range.end) {
+            mask |= uint64_t{3} << (2 * core);
+        }
+    }
+    return mask;
+}
+
+uint64_t WeightedConsumerMask(const RoundSchedule& schedule, uint32_t round,
+                              const uint32_t* lengths, const uint32_t* activeQ,
+                              uint32_t history, uint32_t local)
+{
+    WeightedScoreRow ordered[lifetchv2::kMaxBatch]{};
+    const uint32_t count = schedule.RowCount(round);
+    const uint32_t cores = schedule.ScoreCores(round);
+    const uint32_t row = schedule.FirstRow(round) + local;
+    const uint32_t bias = AlignmentBias(round);
+    const uint64_t total =
+        OrderWeightedRows(schedule, round, lengths, activeQ, history, ordered);
+
+    uint32_t rank = 0;
+    while (rank < count && ordered[rank].row != row) ++rank;
+    Require(rank < count, "weighted consumer could not find row");
+
+    uint64_t active = 0;
+    uint32_t previous = 0;
+    for (uint32_t core = 0; core < cores; ++core) {
+        const uint32_t next = WeightedScoreBoundary(
+            total, cores, core + 1, ordered[rank], bias);
+        if (previous != next) active |= uint64_t{3} << (2 * core);
+        previous = next;
+    }
+    return active;
+}
+
+// Model the currently deployed Tile-only consumer to catch an asymmetric
+// Producer-only integration before it can become a device-side deadlock.
+uint64_t LegacyConsumerMask(const RoundSchedule& schedule, uint32_t round,
+                            const uint32_t* lengths, uint32_t history,
+                            uint32_t local)
+{
+    ScoreRow ordered[lifetchv2::kMaxBatch]{};
+    uint32_t clipped[lifetchv2::kMaxBatch]{};
+    const uint32_t count = schedule.RowCount(round);
+    const uint32_t cores = schedule.ScoreCores(round);
+    const uint32_t row = schedule.FirstRow(round) + local;
+    const uint32_t bias = AlignmentBias(round);
+
+    for (uint32_t i = 0; i < count; ++i) {
+        clipped[i] = ClipLength(lengths[i], history);
+    }
+    const uint64_t total =
+        lifetchv2::OrderScoreRows(schedule, round, clipped, ordered);
+
+    uint32_t rank = 0;
+    while (rank < count && ordered[rank].row != row) ++rank;
+    Require(rank < count, "legacy consumer could not find row");
+
+    uint64_t active = 0;
+    uint32_t previous = 0;
+    for (uint32_t core = 0; core < cores; ++core) {
+        const uint32_t next = lifetchv2::ScoreBoundary(
+            total, cores, core + 1, ordered[rank], bias);
+        if (previous != next) active |= uint64_t{3} << (2 * core);
+        previous = next;
+    }
+    return active;
+}
+
+void TestMixedQReadyMaskParity()
+{
+    const uint32_t history = 524288;
+
+    // Deterministic Q0 regression: the weighted Producer has no shard, while
+    // the legacy Tile-only Consumer still waits for the old producer mask.
+    {
+        const std::vector<uint32_t> lengths{32768, 65536, 8192, 262144};
+        const std::vector<uint32_t> activeQ{0, 2, 1, 0};
+        RoundSchedule schedule{};
+        Require(lifetchv2::MakeRoundSchedule(4, 4, 8, 4, schedule),
+                "ready-mask regression schedule rejected");
+
+        const auto partition = PartitionWeighted(
+            schedule, 0, lengths.data(), activeQ.data(), history);
+        const uint64_t producer =
+            ProducerMaskFromPartition(partition, 0, schedule.ScoreCores(0));
+        const uint64_t weightedConsumer = WeightedConsumerMask(
+            schedule, 0, lengths.data(), activeQ.data(), history, 0);
+        const uint64_t legacyConsumer = LegacyConsumerMask(
+            schedule, 0, lengths.data(), history, 0);
+
+        Require(producer == 0, "Q0 weighted Producer must publish no Score-ready bits");
+        Require(weightedConsumer == producer,
+                "weighted Producer/Consumer mask mismatch for Q0 row");
+        Require(legacyConsumer != producer,
+                "fixture failed to expose the stale legacy Consumer mask");
+    }
+
+    std::mt19937 rng(0x7ead1234);
+    const std::array<uint32_t, 3> histories{2048, 131072, 524288};
+    for (uint32_t test = 0; test < 2000; ++test) {
+        const uint32_t batch = 1 + (rng() % lifetchv2::kMaxBatch);
+        const uint32_t batchPerRound = 1 + (rng() % lifetchv2::kMaxBatch);
+        const uint32_t cubeCores = 4 + (rng() % 29);
+        const uint32_t maxPostGroups = (2 * cubeCores - 1) / 4;
+        const uint32_t postAivs = 4 * (1 + (rng() % maxPostGroups));
+        const uint32_t selectedHistory = histories[rng() % histories.size()];
+
+        std::vector<uint32_t> lengths(batch);
+        std::vector<uint32_t> activeQ(batch);
+        for (uint32_t row = 0; row < batch; ++row) {
+            lengths[row] = rng() % (selectedHistory + 1);
+            activeQ[row] = rng() % (kQueries + 1);
+        }
+
+        RoundSchedule schedule{};
+        Require(lifetchv2::MakeRoundSchedule(
+                    batch, batchPerRound, cubeCores, postAivs, schedule),
+                "mixed-Q ready-mask schedule rejected");
+
+        for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
+            const uint32_t first = schedule.FirstRow(round);
+            const uint32_t count = schedule.RowCount(round);
+            const uint32_t cores = schedule.ScoreCores(round);
+            const auto partition = PartitionWeighted(
+                schedule, round, lengths.data() + first,
+                activeQ.data() + first, selectedHistory);
+
+            for (uint32_t local = 0; local < count; ++local) {
+                const uint64_t producer =
+                    ProducerMaskFromPartition(partition, local, cores);
+                const uint64_t consumer = WeightedConsumerMask(
+                    schedule, round, lengths.data() + first,
+                    activeQ.data() + first, selectedHistory, local);
+                Require(producer == consumer,
+                        "mixed-Q weighted Producer/Consumer mask mismatch");
+
+                if (activeQ[first + local] == 0 ||
+                    TileCount(lengths[first + local], selectedHistory) == 0) {
+                    Require(producer == 0,
+                            "empty-work row must not wait on Score producers");
+                }
+            }
+        }
+    }
 }
 
 void TestRandomCoverage()
@@ -484,7 +660,8 @@ int main()
 {
     try {
         TestScheduleContract();
-        TestQ4Parity();
+        TestUniformQParity();
+        TestMixedQReadyMaskParity();
         TestZeroQFastSkip();
         TestRandomCoverage();
 
@@ -517,7 +694,7 @@ int main()
         std::cout << "modeled_max_core_work_reduction_pct="
                   << std::fixed << std::setprecision(2) << reduction << '\n';
         std::cout << "NOTE: This is an integer scheduling oracle, not measured NPU latency.\n";
-        std::cout << "PASS tests=4 random_cases=2000\n";
+        std::cout << "PASS tests=5 random_cases=2000 uniform_q_cases=512 ready_mask_cases=2000\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "LIFETCHV2_WEIGHTED_SCORE_ORACLE_FAIL: "
