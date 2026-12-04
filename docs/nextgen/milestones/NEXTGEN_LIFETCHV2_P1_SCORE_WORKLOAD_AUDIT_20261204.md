@@ -300,9 +300,10 @@ With `gSize=32`, `mBaseSize=128`, and 16-row Cube alignment, Q1/Q2 have MMAD M=6
 ### 11.2 Optional device trace layout
 
 Commit `c4fa38b4e27c735edb91c58895b447c50186a0d4` changes the per-AIV Ready record from 16 to 32 uint64 words:
-- words 0..15: the existing AIV Ready flag and AIV timing cache line;
-- words 16..31: a separate cache line for the paired AIC timing;
-- words 16/17: AIC `ScoreRange` begin/end ticks, duplicated to the two AIV records owned by that AIC.
+- words 0..15: AIV Ready flag, AIV timing, and assigned S2 tile range;
+- words 16..31: a separate cache line for the paired AIC timing and assigned tile range;
+- AIV words 1/2 and 3/4: AIV `ScoreRange` begin/end ticks and tile begin/end;
+- AIC words 16/17 and 18/19: AIC `ScoreRange` begin/end ticks and tile begin/end, duplicated to the two AIV records owned by that AIC.
 
 Commit `cd15a20590ad2a0db0cd85dca065ce625a959188` adds optional AIC timing around `score.ScoreRange()`; the existing AIV timing remains around the AIV call. Both are gated by `args->postTrace`. The normal graph measurement uses `postTrace=0`; the separate diagnostic replay enables it. AIC and AIV write separate 128-byte cache lines to avoid false sharing.
 
@@ -314,10 +315,10 @@ Commits `2db284721d5308a443c2431ae7070c2a1f8e9757` and `c6581f04238f28e0c03eae07
 - synthetic active-Q broadcast or one explicit active-Q value per request;
 - inactive Q lanes with zero visible length and correctness checks that require no TopK IDs;
 - a profile option that skips the current Q4-only native serial comparison while retaining V2 end-to-end correctness checks;
-- extraction of per-AIC and per-AIV intervals and P50/P90/P99/max summaries grouped by active Q and S2 tile count;
+- extraction of per-AIC and per-AIV intervals, assigned tile ranges, P50/P90/P99/max durations, and ticks-per-tile summaries grouped by active Q and S2 tile count;
 - an HTML per-core timeline with AIC and its two AIV intervals.
 
-The CPU-only contract test is `tests/operators/lifetch/experiments/lifetchv2_score_profile_contract_test.py`. It validates active-Q vector handling, QLI padded-M geometry, AIV row splitting, AIC interval extraction, and summary grouping.
+The CPU-only contract test is `tests/operators/lifetch/experiments/lifetchv2_score_profile_contract_test.py`. It validates active-Q vector handling, QLI padded-M geometry, AIV row splitting, AIC interval extraction, per-core tile attribution, and summary grouping.
 
 ### 11.4 P1-C acceptance gate
 
