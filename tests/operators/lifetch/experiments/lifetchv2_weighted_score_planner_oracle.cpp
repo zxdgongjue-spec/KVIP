@@ -5,12 +5,7 @@
 // the exact helpers in round_schedule.h. The candidate is isolated here until
 // its workload model and boundary invariants have been reviewed.
 //
-// Build/run:
-//   c++ -std=c++17 -O2 -Wall -Wextra -Werror \
-//     -I csrc/operators/lifetchv2/include \
-//     tests/operators/lifetch/experiments/lifetchv2_weighted_score_planner_oracle.cpp \
-//     -o /tmp/lifetchv2_weighted_score_planner_oracle
-//   /tmp/lifetchv2_weighted_score_planner_oracle
+// Build/run: see docs/nextgen/milestones/NEXTGEN_LIFETCHV2_P1_SCORE_WORKLOAD_AUDIT_20261204.md
 
 #include "round_schedule.h"
 
@@ -110,21 +105,6 @@ uint32_t ActiveQueries(uint32_t value)
 uint32_t AlignmentBias(uint32_t round)
 {
     return lifetchv2::ScoreAlignmentBias(round);
-}
-
-std::vector<Request> MakeRequests(const std::vector<uint32_t>& lengths,
-                                  const std::vector<uint32_t>& activeQ)
-{
-    Require(lengths.size() == activeQ.size(), "length/Q vector size mismatch");
-    Require(!lengths.empty() && lengths.size() <= lifetchv2::kMaxBatch,
-            "batch must be in 1..32");
-    std::vector<Request> requests;
-    requests.reserve(lengths.size());
-    for (uint32_t i = 0; i < lengths.size(); ++i) {
-        Require(activeQ[i] <= kQueries, "active Q must be in 0..4");
-        requests.push_back({i, lengths[i], activeQ[i]});
-    }
-    return requests;
 }
 
 // Candidate row ordering: stable shortest-first by Q-weighted tile work.
