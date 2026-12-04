@@ -60,14 +60,17 @@ def score_profile_summary(detail):
     aic_by_request = {}
     aiv_by_request = {}
     for item in detail.get("score_aic_intervals", []):
-        aic_by_request.setdefault(item["request"], []).append(item["ticks"])
+        aic_by_request.setdefault(item["request"], []).append((item["ticks"], item["tile_count"]))
     for item in detail.get("score_producers", []):
         aiv_by_request.setdefault(item["request"], []).append(item["published_at"] - item["start_at"])
     for row in detail["rows"]:
         key = (row["active_q"], row["s2_tiles"])
-        bucket = groups.setdefault(key, dict(requests=0, aic=[], aiv=[]))
+        bucket = groups.setdefault(key, dict(requests=0, aic=[], aic_per_tile=[], aiv=[]))
         bucket["requests"] += 1
-        bucket["aic"].extend(aic_by_request.get(row["request"], []))
+        for ticks, tile_count in aic_by_request.get(row["request"], []):
+            bucket["aic"].append(ticks)
+            if tile_count:
+                bucket["aic_per_tile"].append(ticks / tile_count)
         bucket["aiv"].extend(aiv_by_request.get(row["request"], []))
     return [
         dict(active_q=q, s2_tiles=tiles, requests=values["requests"],
@@ -116,11 +119,13 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups, *,
         for row_index, cores in enumerate(aic_trace):
             round_index = row_index // batch_per_round
             score_cores = total_aics if round_index == 0 else total_aics - post_aiv_count // 2
-            for core, (begin, end) in enumerate(cores[:score_cores]):
-                if begin and end >= begin:
+            for core, values in enumerate(cores[:score_cores]):
+                begin, end, tile_begin, tile_end = values
+                if begin and end >= begin and tile_end >= tile_begin:
                     aic_intervals.append(dict(request=row_index + 1, core=core,
                                               start_at=begin - origin, end_at=end - origin,
-                                              ticks=end - begin))
+                                              ticks=end - begin, tile_begin=tile_begin,
+                                              tile_end=tile_end, tile_count=tile_end - tile_begin))
     if active_q is not None and key_lengths is not None:
         for index, row in enumerate(rows):
             q = int(active_q[index])
