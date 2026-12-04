@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REVISION = "87e261ae4d07d4868cfdbb306d15f3f137edfc3d"
+REVISION = "c44b0d15f79114f8f7f7855f28d78836b9fbda87"
 
 
 def call(command, cwd=None, env=None):
@@ -55,8 +55,9 @@ def prepare_dependency(root, transport):
     head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
     if head != REVISION:
         raise RuntimeError(f"Expected KVAF main revision {REVISION}, found {head}")
+    # KVAF c44b0d15 already provides a configurable 300s execution timeout.
+    # Do not reapply the obsolete KVIP DDR-timeout patch.
     patches = [
-        (ROOT / "scripts/patches/kvaf-ddr-create-timeout.patch", ()),
         (ROOT / "scripts/patches/kvaf-main-fused-device.patch", ()),
     ]
     lease_fix = ROOT / "scripts/patches/kvaf-prepared-get-lease.patch"
