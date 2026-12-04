@@ -155,7 +155,7 @@ The example workload is B16, history 512K, batchPerRound 16, cubeCores 32, postA
 No production scheduling change is included. P1-C adds opt-in ScoreRange timing instrumentation only; normal graph runs leave the sidecar null and retain the original Ready layout.
 
 If the candidate survives CPU validation, the first production experiment must:
-- add the active-Q input to the schedule calculation using the existing `queryLengths` binding (no ABI expansion);
+- add the active-Q input to the schedule calculation using the existing `queryLengths` binding (no new active-Q ABI field);
 - preserve null-pointer semantics: a null query-length pointer means static Q4, matching QLI;
 - clamp the active Q count exactly as QLI does;
 - use the same weighted row order and weighted boundary in `score.cpp` and `post_group.h`;
@@ -307,7 +307,7 @@ The corrected implementation preserves the original 16-word Ready record and add
 - `scoreTrace` is an optional `uint64[batch][aic_count][16]` buffer, with one isolated 128-byte cache line per AIC;
 - AIC words 0/1 and 2/3 record AIC `ScoreRange` begin/end ticks and assigned S2 tile begin/end.
 
-The sidecar is allocated only for an instrumented diagnostic replay. Normal graph runs pass a null `scoreTrace` pointer and keep `postTrace=0`; no AIC timestamp reads/writes or sidecar allocation occur. The Ready record size, ReadyWord stride, and reset footprint remain unchanged. Existing ScoreBindings fields retain their offsets; the optional pointer is appended after the existing packed scalar fields.
+The sidecar is allocated only for an instrumented diagnostic replay. Normal graph runs pass a null `scoreTrace` pointer and keep `postTrace=0`; no AIC timestamp reads/writes or sidecar allocation occur. The Ready record size, ReadyWord stride, and reset footprint remain unchanged. Existing ScoreBindings fields retain their offsets; the optional pointer is appended after the existing packed scalar fields. This is an internal binding extension only; the exported `lifetch_v2_launch` function signature and normal-run bindings remain otherwise unchanged.
 
 These intervals include each side's QLI cross-core synchronization and pipeline waits. They are ScoreRange-side elapsed intervals, not isolated MMAD or vector instruction times. Device ticks are retained without converting to microseconds until the counter frequency is verified.
 
@@ -316,7 +316,8 @@ These intervals include each side's QLI cross-core synchronization and pipeline 
 Commits `2db284721d5308a443c2431ae7070c2a1f8e9757` and `c6581f04238f28e0c03eae07b9670d8efc261cf9` add:
 - synthetic active-Q broadcast or one explicit active-Q value per request;
 - inactive Q lanes with zero visible length and correctness checks that require no TopK IDs;
-- a profile option that skips the current Q4-only native serial comparison while retaining V2 end-to-end correctness checks;
+- a profile option that skips the current Q4-only native LIDU/Fetch serial comparison;
+- a diagnostic native QLI TopK reference for Q1/Q2/Q3/Q4, comparing score multisets rather than exact IDs so tied cutoffs remain valid;
 - extraction of per-AIC and per-AIV intervals, assigned tile ranges, P50/P90/P99/max durations, and ticks-per-tile summaries grouped by active Q and S2 tile count;
 - an HTML per-core timeline with AIC and its two AIV intervals.
 
@@ -325,11 +326,12 @@ The CPU-only contract test is `tests/operators/lifetch/experiments/lifetchv2_sco
 ### 11.4 P1-C acceptance gate
 
 P1-C source is committed but still requires validation on the A5 host:
-1. `py_compile` all changed Python files and run the CPU profile contract test.
-2. Build the LIFetchV2 CANN library with the current CANN 9.2.1 toolchain.
-3. Run B16, one round, History=131072, Resident=16384, PostAIV=16 for uniform Q1, Q2, Q3, and Q4.
-4. Verify V2 correctness for every run and inspect `v2_timeline.json`.
-5. Require nonempty `score_aic_intervals`, `score_producers`, and `score_profile_summary`; verify the AIC/AIV lane counts and request identities.
-6. Compare AIC and AIV P50/P90/P99 independently. Repeat selected cases before fitting a cost model.
+1. Re-run the strict host C++ oracle build and execution; it now asserts the original 16-word Ready stride and the appended optional AIC trace pointer offset.
+2. `py_compile` all changed Python files and run the CPU profile contract test.
+3. Build the LIFetchV2 CANN library with the current CANN 9.2.1 toolchain.
+4. Run B16, one round, History=131072, Resident=16384, PostAIV=16 for uniform Q1, Q2, Q3, and Q4. Use the native serial reference for Q4.
+5. For every run, require V2 end-to-end internal checks and `native_qli_topk_parity=PASS`; inspect `v2_timeline.json`.
+6. Require nonempty `score_aic_intervals`, `score_producers`, and `score_profile_summary`; verify the AIC/AIV lane counts and request identities.
+7. Compare AIC and AIV P50/P90/P99 independently. Repeat selected cases before fitting a cost model.
 
 No weighted Producer/Consumer production scheduling change is included in P1-C. The production kernel still uses the native Tile-only partition. P1-C is measurement instrumentation and fixture support only.
