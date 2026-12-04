@@ -26,7 +26,7 @@ __aicore__ inline uint32_t Shorter(uint32_t a, uint32_t b) {
 #endif
 
 extern "C" __global__ __aicore__ void lifetch_v2(
-    GM_ADDR bindings, uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t postAivs) {
+    GM_ADDR bindings, GM_ADDR gather, GM_ADDR ownerState, uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t postAivs) {
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     using namespace AscendC;
@@ -96,7 +96,9 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     pipe.Destroy();
     if ASCEND_IS_AIV {
         if (block >= schedule.FirstPostVector()) {
-            RunPost(args, schedule, block - schedule.FirstPostVector(), history);
+            RunPost(args, reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather),
+                    reinterpret_cast<__gm__ const lifetchv2::OwnerStateLayout*>(ownerState),
+                    schedule, block - schedule.FirstPostVector(), history);
         }
     }
 #endif

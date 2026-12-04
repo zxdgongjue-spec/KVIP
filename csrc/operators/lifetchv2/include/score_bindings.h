@@ -24,6 +24,29 @@ constexpr uint32_t kPostLineWords = 32;
 enum PostWord : uint32_t { Stage, Error, MissCount, CqError, TraceLoadTicks, TraceSubmitTicks };
 enum PostStage : uint32_t { SlotsExpanded = 1, Validated = 3, Posted, Completed };
 
+// Device pointers. Each output column is int32[capacity], count is int32[1].
+// The compact count is published once conversion finishes. Consumers must
+// also observe the invocation's final row statuses before using the plan.
+struct GatherBindings {
+    uint64_t indices, offsets, outputIndices, count;
+    uint32_t capacity, layerGroups, ownerGroup, qcap;
+};
+static_assert(sizeof(GatherBindings) == 6 * sizeof(uint64_t));
+
+// Strides in elements. These three persistent tables use rowOwners.
+// If modelRows is set, it maps every packed Q, including padding, to a unique
+// model row. logicalOutput and lruOutput replace ScoreBindings::selected and
+// ScoreBindings::outputSlots. Each holds batch * 4 rows of 2048 int32 values.
+// If sfaOutput is null, SFA and LRU share lruOutput. Otherwise, SFA stores the
+// interleaved slot numbers and LRU stores request-local slots. statusOutput
+// is a compact int32[batch] with final statuses in graph-row order.
+struct OwnerStateLayout {
+    uint32_t tokenStride, slotStride, addressStride, tokenCapacity;
+    uint64_t modelRows, logicalOutput, lruOutput, sfaOutput, statusOutput;
+    uint32_t sfaWidth, sfaLane;
+};
+static_assert(sizeof(OwnerStateLayout) == 64);
+
 struct ScoreBindings {
     uint64_t query;
     uint64_t key;
@@ -58,8 +81,9 @@ struct ScoreBindings {
     uint64_t lruBitmap;  // Optional per-row uint32 bitmap of occupied eviction candidates.
     uint64_t rowOwners;   // Optional uint32[batch]: output pool owner, defaults to graph row.
     uint64_t tailBounds;  // Optional uint32[batch][2]: [committed, writeEnd) per graph row.
+    uint64_t outputSlotStep;  // 0/1 for dense KV; 4 for one layer in interleaved HBM.
 };
 
-static_assert(sizeof(ScoreBindings) == 31 * sizeof(uint64_t));
+static_assert(sizeof(ScoreBindings) == 32 * sizeof(uint64_t));
 
 }  // namespace lifetchv2

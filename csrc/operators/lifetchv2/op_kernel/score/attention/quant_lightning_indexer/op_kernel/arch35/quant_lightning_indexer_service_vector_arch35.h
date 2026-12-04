@@ -193,7 +193,7 @@ __aicore__ inline void QLIVector<QLIT>::GetKeyScale(const QLICommon::RunInfo &ru
 {
     // startS2一定能整除kCacheBlockSize_
     AscendC::DataCopyPadExtParams<SCALE_T> v1PadParams{false, 0, 0, 0};
-    AscendC::DataCopyExtParams v1CopyInParams;
+    AscendC::DataCopyExtParams v1CopyInParams{1, 0, 0, 0, 0};
     // V2 schedules tile-aligned starts with one 128-token tile per page.
     // Group consecutive scale pages into one DMA, retaining original page
     // order for arbitrary block tables.

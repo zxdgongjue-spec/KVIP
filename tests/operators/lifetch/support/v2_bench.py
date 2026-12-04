@@ -179,7 +179,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     slot_case = getattr(config, "slot_case", None)
     tail_capacity = PAGE if slot_case == "abc_without_ddr" else 0
     output_stride = resident + tail_capacity
-    owners = [2, 0] if slot_case == "owner_stride" else list(range(batch))
+    owner_addressed = slot_case in {"owner_stride", "owner_interleaved"}
+    service_output = slot_case in {"owner_interleaved", "abc_without_ddr", "short_decode"} or getattr(config, "service_output", False)
+    slot_step = 4 if slot_case == "owner_interleaved" else 1
+    owners = [2, 0] if owner_addressed else list(range(batch))
     tail_begin, tail_end = (TOPK - PAGE, TOPK) if tail_capacity else (0, 0)
     pages = history // PAGE
     block_bytes = PAGE * TOKEN_BYTES
@@ -248,10 +251,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         addresses = page_addresses.masked_fill(expanded.valid.reshape(-1, 1) == 0, 0).reshape(batch, history)
         if tail_capacity:
             addresses[:, tail_begin:tail_end].zero_()
-        output = torch.zeros(((max(owners) + 1) * output_stride, TOKEN_BYTES),
+        output = torch.zeros(((max(owners) + 1) * output_stride * slot_step, TOKEN_BYTES),
                              dtype=torch.uint8, device=device)
         row_owners = (torch.tensor(owners, dtype=torch.int32, device=device)
-                      if slot_case == "owner_stride" else None)
+                      if owner_addressed or service_output else None)
         tail_bounds = (torch.tensor([[tail_begin, tail_end]] * batch, dtype=torch.int32, device=device)
                        if tail_capacity else None)
         lease = runtime.begin_get_graph(get, output, 1, stream)
@@ -383,11 +386,11 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             initial_inverse[row, :count] = ids.to(torch.int32)
             max_seeded_slots = max(max_seeded_slots, count)
             base = owners[row] * output_stride
-            output[base:base + count].copy_(payload[row, ids].to(device))
+            output[base * slot_step:(base + count) * slot_step:slot_step].copy_(payload[row, ids].to(device))
             if tail_capacity:
                 tail_tokens = torch.arange(tail_begin, tail_end)
                 tail_slots = (base + resident + tail_tokens % tail_capacity).to(device)
-                output[tail_slots] = payload[row, tail_tokens].to(device)
+                output[tail_slots * slot_step] = payload[row, tail_tokens].to(device)
         # All rows seed a prefix of slots. Give the V1 packer the free
         # suffix directly, with no holes and no occupied slots.
         candidates = torch.arange(max_seeded_slots, resident, dtype=torch.int32)
@@ -407,6 +410,33 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         initial_map_device = initial_map.to(device)
         initial_inverse_device = initial_inverse.to(device)
 
+        owner_state = None
+        if service_output:
+            owner_count = max(owners) + 1
+            mapping = scratch((owner_count, history + PAGE))
+            inverse = scratch((owner_count, resident + 2 * PAGE))
+            owner_addresses = torch.zeros((owner_count, history + 3 * PAGE),
+                                           dtype=torch.int64, device=device)
+            for row, owner in enumerate(owners):
+                owner_addresses[owner, :history].copy_(addresses[row])
+            addresses = owner_addresses
+            output_rows = torch.arange(batch * QUERIES - 1, -1, -1, dtype=torch.int32)
+            model_rows = output_rows.to(device)
+            logical_out = scratch((batch * QUERIES, TOPK))
+            lru_out = scratch(logical_out.shape)
+            sfa_out = scratch(logical_out.shape) if slot_step > 1 else lru_out
+            service_status = scratch((batch,))
+            sfa_lane = slot_step - 1
+            owner_state = words([
+                mapping.stride(0) | (inverse.stride(0) << 32),
+                addresses.stride(0) | (history << 32), model_rows.data_ptr(),
+                logical_out.data_ptr(), lru_out.data_ptr(), sfa_out.data_ptr() if slot_step > 1 else 0,
+                service_status.data_ptr(), slot_step | (sfa_lane << 32),
+            ])
+            launch_service = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch_service
+            launch_service.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_uint32] * 5
+            launch_service.restype = ctypes.c_int
+
         inputs = (query, key, weights, qscale, kscale, qlength, klength, page_table, scores, ready, selected)
         work = (mapping, lru, pending, tokens, destinations, slots, status, misses, addresses, inverse, jettys)
         binding = words([*(tensor.data_ptr() for tensor in inputs), query_ends.data_ptr() if query_ends is not None else 0,
@@ -416,17 +446,41 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                          TOKEN_BYTES | (output_stride << 32), resident | (lru_count << 32),
                          candidate_bitmap.data_ptr() if candidate_bitmap is not None else 0,
                          row_owners.data_ptr() if row_owners is not None else 0,
-                         tail_bounds.data_ptr() if tail_bounds is not None else 0])
+                         tail_bounds.data_ptr() if tail_bounds is not None else 0, slot_step])
+
+        gather_output = None
+        if slot_case in {"owner_interleaved", "abc_without_ddr"} or getattr(config, "follower_gather", False):
+            capacity = batch * QUERIES * TOPK
+            layer_groups, owner_group = 8, 2
+            gather_output = (scratch((capacity,)), scratch((capacity,)),
+                             scratch((capacity,)), scratch((1,)))
+            gather_binding = words([*(column.data_ptr() for column in gather_output),
+                                    capacity | (layer_groups << 32), owner_group | (pages << 32)])
+            launch_gather = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch_with_gather
+            launch_gather.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint32] * 5
+            launch_gather.restype = ctypes.c_int
 
         def submit(on_stream):
-            code = launch(on_stream.npu_stream, binding.data_ptr(),
-                          batch, size, history, config.aic_count, lanes)
+            stream_ptr, binding_ptr = on_stream.npu_stream, binding.data_ptr()
+            geometry = (batch, size, history, config.aic_count, lanes)
+            if owner_state is not None:
+                code = launch_service(stream_ptr, binding_ptr, gather_binding.data_ptr() if gather_output is not None else None,
+                                      owner_state.data_ptr(), *geometry)
+            elif gather_output is None:
+                code = launch(stream_ptr, binding_ptr, *geometry)
+            else:
+                code = launch_gather(stream_ptr, binding_ptr, gather_binding.data_ptr(), *geometry)
             if code:
                 raise RuntimeError(f"LIFetchV2 launch failed ({code})")
 
         def reset():
-            mapping.copy_(initial_map_device)
-            inverse.copy_(initial_inverse_device)
+            if owner_state is None:
+                mapping.copy_(initial_map_device)
+                inverse.copy_(initial_inverse_device)
+            else:
+                for row, owner in enumerate(owners):
+                    mapping[owner, :history].copy_(initial_map_device[row])
+                    inverse[owner, :resident].copy_(initial_inverse_device[row])
 
         def check_status(phase):
             counts = misses[:, 0].cpu().tolist()
@@ -455,6 +509,30 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 raise RuntimeError(f"LIFetchV2 {phase} row status={states}, misses={counts}")
             return counts
 
+        def validate_gather(counts, *, fresh=False):
+            if gather_output is None:
+                return
+            indices, offsets, outputs, total = (column.cpu() for column in gather_output)
+            if int(total[0]) != sum(counts):
+                raise AssertionError("incorrect follower descriptor count")
+            if fresh and any(bool((column[int(total[0]):] != -1).any()) for column in (indices, offsets, outputs)):
+                raise AssertionError("follower Gather modified entries beyond its effective count")
+            at = 0
+            logical_tokens = tokens.cpu().reshape(batch, -1)
+            local_slots = destinations.cpu().reshape(batch, -1)
+            for row, count in enumerate(counts):
+                active = slice(at, at + count)
+                token = logical_tokens[row, :count]
+                slot = local_slots[row, :count]
+                owner = owners[row]
+                expected = ((owner * layer_groups + owner_group) * pages + token // PAGE,
+                            (token % PAGE) * TOKEN_BYTES,
+                            (owner * output_stride + slot) * slot_step)
+                if any(not torch.equal(values[active], want)
+                       for values, want in zip((indices, offsets, outputs), expected)):
+                    raise AssertionError(f"row {row} has incorrect follower Gather descriptors")
+                at += count
+
         with config.library.open("rb") as library:
             digest = hashlib.file_digest(library, "sha256").hexdigest()
         print(f"Running LIFetchV2, library={config.library.resolve()}, sha256={digest}, "
@@ -462,7 +540,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         reset()
         submit(stream)
         stream.synchronize()
-        check_status("first warmup")
+        validate_gather(check_status("first warmup"), fresh=True)
         capture = torch.npu.Stream(device=device)
         graph = torch.npu.NPUGraph()
         reset()
@@ -478,18 +556,43 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         times = replay_graph_samples(torch, graph, stream, reset, config.iterations)
 
         counts = check_status("measured replay")
+        validate_gather(counts)
         if stateful:
             graph.replay()
             stream.synchronize()
-            if any(check_status("retained-cache replay")):
+            retained = check_status("retained-cache replay")
+            if any(retained):
                 raise AssertionError("V2 fetched tokens again after committing the first replay")
-        selected = selected.cpu()
-        slots = slots.cpu()
-        output = output.cpu().reshape(-1, output_stride, TOKEN_BYTES)
-        if slot_case == "owner_stride" and bool(output[1].any()):
+            validate_gather(retained)
+        if service_output:
+            output_order = output_rows.long()
+            selected = logical_out.cpu()[output_order].reshape(batch, QUERIES, TOPK)
+            slots = lru_out.cpu()[output_order].reshape(batch, QUERIES, TOPK)
+        else:
+            selected = selected.cpu()
+            slots = slots.cpu()
+        raw_output = output.cpu().reshape(-1, output_stride, slot_step, TOKEN_BYTES)
+        if slot_step > 1 and bool(raw_output[:, :, 1:].any()):
+            raise AssertionError("V2 wrote another layer's HBM lane")
+        output = raw_output[:, :, 0]
+        if owner_addressed and bool(output[1].any()):
             raise AssertionError("URMA wrote into an unowned output partition")
         final_map = mapping.cpu()
         final_inverse = inverse.cpu()
+        if owner_state is not None:
+            raw_slots = slots.reshape(-1, TOPK)
+            expected_sfa = torch.where(raw_slots >= 0, raw_slots * slot_step + sfa_lane, raw_slots)
+            if not torch.equal(sfa_out.cpu()[output_order], expected_sfa):
+                raise AssertionError("V2 interleaved model-order SFA slots mismatch")
+            if not torch.equal(service_status.cpu(), status[:, 0].cpu()):
+                raise AssertionError("V2 compact service status mismatch")
+            if owner_addressed and (bool((final_map[1] != -1).any()) or bool((final_inverse[1] != -1).any())):
+                raise AssertionError("owner table writes touched an unowned row")
+            if (bool((final_map[:, history:] != -1).any())
+                    or bool((final_inverse[:, resident:] != -1).any())):
+                raise AssertionError("owner table writes crossed a row or touched stride padding")
+            final_map = final_map[owners, :history]
+            final_inverse = final_inverse[owners, :resident]
         # LIv2 writes sortable unsigned keys. Compare score multisets to accept
         # any token at a tied cutoff while rejecting duplicate or lower ranks.
         if np.any(visible > TOPK):
@@ -570,6 +673,27 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             stream.synchronize()
             trace_counts = check_status("diagnostic replay")
             detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups)
+            if gather_output is not None:
+                stamps = post_state[:, 1, 8:12].cpu().numpy()
+                stamps = np.ascontiguousarray(stamps).view(np.int64)
+                last_wqe = max((row[0][4] for row in detail["raw"] if row[0][13]), default=None)
+                last_cq = max(row[0][5] for row in detail["raw"])
+                per_request = [
+                    dict(request=row + 1, ticks=int(end - start), wqe_delta_ticks=int(end) - detail["raw"][row][0][4])
+                    for row, (start, end) in enumerate(stamps)
+                    if end > start and detail["raw"][row][0][13]
+                ]
+                detail["follower_gather"] = dict(
+                    per_request=per_request,
+                    group_ticks=[
+                        sum(int(end - start) for row, (start, end) in enumerate(stamps)
+                            if (row % size) % groups == group)
+                        for group in range(min(groups, batch, size))
+                    ],
+                    wqe_to_gather_done_ticks=(int(stamps[:, 1].max()) - last_wqe
+                                              if last_wqe is not None else None),
+                    cq_to_gather_done_ticks=int(stamps[:, 1].max()) - last_cq,
+                )
             if config.level == 3:
                 # Only the leader posts WQEs. Save counters from this replay.
                 post_breakdown = post_state[:, 0, 4:6].cpu().tolist()
@@ -605,7 +729,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         runtime.shutdown()
         runtime = None
         # These cases validate V2 against an explicit slot layout or candidate list.
-        if slot_case in {"candidate_hit", "extend_candidates", "owner_stride", "abc_without_ddr", "short_decode"}:
+        if slot_case in {"candidate_hit", "extend_candidates", "owner_stride", "owner_interleaved", "abc_without_ddr", "short_decode"}:
             return None, None
         runtime = create_runtime()
         table = upload_pages(runtime)
@@ -819,7 +943,7 @@ def v2_check_jobs(config):
                  + [("basic_bs32", 32, 5.)],
         "boundary": [("all_hit", 2, 0.), ("all_miss", 2, 100.), ("boundary_regular", 2, 10.),
                      ("candidate_hit", 2, 0.), ("extend_candidates", 2, 5.),
-                     ("owner_stride", 2, 100.), ("abc_without_ddr", 2, 0.), ("short_decode", 2, 0.)],
+                     ("owner_stride", 2, 100.), ("owner_interleaved", 2, 100.), ("abc_without_ddr", 2, 0.), ("short_decode", 2, 0.)],
         "stateful": [("stateful", 2, 100.)],
     }
     defaults = vars(configuration(["bench", "--operator", "lifetchv2"]))
