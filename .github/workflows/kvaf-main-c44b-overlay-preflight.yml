@@ -5,7 +5,6 @@ on:
     branches:
       - experiment/nextgen-prefetch-kvaf-main-c44b-preflight
     paths:
-      - scripts/patches/kvaf-ddr-create-timeout.patch
       - scripts/patches/kvaf-main-fused-device.patch
       - scripts/patches/kvaf-main-fused-resources.patch
       - scripts/patches/kvaf-prepared-get-lease.patch
@@ -41,8 +40,9 @@ jobs:
         run: |
           set -euo pipefail
           KVAF=/tmp/KVAF
+          # KVAF c44b0d15 already uses a configurable 300s execution timeout;
+          # the old KVIP DDR-timeout patch is obsolete and must not be applied.
           PATCHES=(
-            scripts/patches/kvaf-ddr-create-timeout.patch
             scripts/patches/kvaf-main-fused-device.patch
             scripts/patches/kvaf-main-fused-resources.patch
             scripts/patches/kvaf-prepared-get-lease.patch
