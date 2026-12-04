@@ -1,0 +1,516 @@
+diff --git a/csrc/operators/lifetchv2/include/terminal_policy.h b/csrc/operators/lifetchv2/include/terminal_policy.h
+new file mode 100644
+index 0000000..ae5eaed
+--- /dev/null
++++ b/csrc/operators/lifetchv2/include/terminal_policy.h
+@@ -0,0 +1,59 @@
++#pragma once
++
++#include <stdint.h>
++
++#if defined(__CCE_AICORE__)
++#define LIFETCH_V2_TERMINAL_DEVICE __aicore__
++#else
++#define LIFETCH_V2_TERMINAL_DEVICE
++#endif
++
++namespace lifetchv2 {
++
++constexpr uint32_t kTerminalEarlyCq = 1;
++constexpr uint32_t kTerminalPacketShift = 16;
++constexpr uint32_t kTerminalSenderCount = 4;
++
++LIFETCH_V2_TERMINAL_DEVICE inline bool ValidTerminalTrial(uint32_t mode) {
++    const uint32_t cap = mode >> kTerminalPacketShift;
++    return mode && (mode & 0xffffU) == (mode & kTerminalEarlyCq) &&
++        (cap == 0 || cap == 1024 || cap == 2048);
++}
++
++struct TerminalPacket {
++    uint32_t begin;
++    uint32_t count;
++    uint32_t sender;
++};
++
++// The dense list remains row-wide. All senders traverse this same partition,
++// using their private SQ only for packets assigned to their lane.
++struct TerminalPacketIterator {
++    uint32_t total;
++    uint32_t cap;
++    uint32_t offset = 0;
++    uint32_t packets = 0;
++
++    LIFETCH_V2_TERMINAL_DEVICE bool HasNext() const {
++        return offset < total;
++    }
++
++    LIFETCH_V2_TERMINAL_DEVICE TerminalPacket Next() {
++        uint32_t count = cap;
++        while (count > total - offset) count >>= 1;
++        const TerminalPacket packet{offset, count, packets % kTerminalSenderCount};
++        offset += count;
++        ++packets;
++        return packet;
++    }
++};
++
++LIFETCH_V2_TERMINAL_DEVICE inline uint64_t TerminalTraceWord(
++    uint32_t aiv, uint32_t sent, uint32_t largestPacket, uint32_t packets) {
++    return (uint64_t{packets} << 48) | (uint64_t{largestPacket} << 32) |
++        (uint64_t{sent} << 16) | (uint64_t{aiv} + 1);
++}
++
++}  // namespace lifetchv2
++
++#undef LIFETCH_V2_TERMINAL_DEVICE
+diff --git a/csrc/operators/lifetchv2/op_host/launch.cpp b/csrc/operators/lifetchv2/op_host/launch.cpp
+index 1857ae3..23b5127 100644
+--- a/csrc/operators/lifetchv2/op_host/launch.cpp
++++ b/csrc/operators/lifetchv2/op_host/launch.cpp
+@@ -1,6 +1,7 @@
+ #include <acl/acl.h>
+ 
+ #include "round_schedule.h"
++#include "terminal_policy.h"
+ 
+ extern "C" uint32_t aclrtlaunch_lifetch_v2(
+     uint32_t blockDim, void* stream, void* bindings, uint32_t batch,
+@@ -15,6 +16,11 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2_joint_plan(
+     uint32_t batchPerRound, uint32_t history, uint32_t postAivs,
+     uint64_t packedPlan, uint64_t owners0, uint64_t owners1);
+ 
++extern "C" uint32_t aclrtlaunch_lifetch_v2_terminal_trial(
++    uint32_t blockDim, void* stream, void* bindings, uint32_t batch,
++    uint32_t batchPerRound, uint32_t history, uint32_t postAivs,
++    uint64_t packedPlan, uint64_t owners0, uint64_t owners1, uint32_t mode);
++
+ extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_ready(
+     uint32_t blockDim, void* stream, void* bindings, uint32_t wordsPerRow, uint32_t rows, uint32_t history);
+ 
+@@ -25,7 +31,8 @@ namespace {
+ int Launch(
+     void* stream, void* bindings, uint32_t batch,
+     uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs,
+-    uint64_t packedPlan, bool explicitOwners, uint64_t owners0, uint64_t owners1) {
++    uint64_t packedPlan, bool explicitOwners, uint64_t owners0, uint64_t owners1,
++    uint32_t terminalMode = 0) {
+     lifetchv2::RoundSchedule schedule;
+     if (!bindings || !history || history % 128 || history > 524288 || cubeCores > 32) {
+         return ACL_ERROR_INVALID_PARAM;
+@@ -43,6 +50,11 @@ int Launch(
+     if (result != ACL_SUCCESS) {
+         return result;
+     }
++    if (terminalMode) {
++        return static_cast<int>(aclrtlaunch_lifetch_v2_terminal_trial(
++            cubeCores, stream, bindings, batch, batchPerRound, history, postAivs,
++            packedPlan, owners0, owners1, terminalMode));
++    }
+     if (explicitOwners) {
+         return static_cast<int>(aclrtlaunch_lifetch_v2_joint_plan(
+             cubeCores, stream, bindings, batch, batchPerRound, history, postAivs, packedPlan, owners0, owners1));
+@@ -76,3 +88,12 @@ extern "C" int lifetch_v2_launch_joint_plan(
+     return Launch(stream, bindings, batch, batchPerRound, history, cubeCores, postAivs,
+         packedPlan, true, owners0, owners1);
+ }
++
++extern "C" int lifetch_v2_launch_terminal_trial(
++    void* stream, void* bindings, uint32_t batch, uint32_t batchPerRound,
++    uint32_t history, uint32_t cubeCores, uint32_t postAivs,
++    uint64_t packedPlan, uint64_t owners0, uint64_t owners1, uint32_t mode) {
++    if (history != 131072 || !lifetchv2::ValidTerminalTrial(mode)) return ACL_ERROR_INVALID_PARAM;
++    return Launch(stream, bindings, batch, batchPerRound, history, cubeCores, postAivs,
++        packedPlan, true, owners0, owners1, mode);
++}
+diff --git a/csrc/operators/lifetchv2/op_kernel/post_group.h b/csrc/operators/lifetchv2/op_kernel/post_group.h
+index 29d248a..cb57e2f 100644
+--- a/csrc/operators/lifetchv2/op_kernel/post_group.h
++++ b/csrc/operators/lifetchv2/op_kernel/post_group.h
+@@ -123,11 +123,54 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void LoadPostChunk(
+     }
+ }
+ 
++__simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void ValidatePostPacket(
++    __gm__ uint32_t* tokens, __gm__ uint64_t* addresses, uint32_t count,
++    __ubuf__ uint32_t* status, uint64_t remoteBase, uint64_t maxOffset, uint32_t invalid) {
++    for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < count; i += 256) {
++        const uint64_t address = asc_ldcg(addresses + asc_ldcg(tokens + i));
++        if (address < remoteBase || address - remoteBase > maxOffset) {
++            asc_atomic_or(status, invalid);
++        }
++    }
++}
++
++__aicore__ inline void PreparePostPacket(const __gm__ lifetchv2::JettyBinding* jetty,
++    __gm__ uint32_t* tokens, __gm__ uint32_t* destinations, __gm__ uint64_t* addresses,
++    uint32_t tokenBytes, uint32_t count, uint32_t outputBase, LocalTensor<uint32_t> dest,
++    LocalTensor<uint32_t> workspace, LocalTensor<uint32_t> lo, LocalTensor<uint32_t> hi,
++    LocalTensor<uint32_t> cfg, uint64_t head, bool complete, bool publish, bool trace,
++    uint64_t& firstWqe, uint64_t& loadTicks, uint64_t& submitTicks) {
++    const uint64_t loadBegin = trace ? GetSystemCycle() : 0;
++    Simt::VF_CALL<LoadPostChunk>(Simt::Dim3{256,1,1}, tokens, destinations, addresses, count, outputBase,
++        reinterpret_cast<__ubuf__ uint32_t*>(dest.GetPhyAddr()),
++        reinterpret_cast<__ubuf__ uint32_t*>(lo.GetPhyAddr()),
++        reinterpret_cast<__ubuf__ uint32_t*>(hi.GetPhyAddr()));
++    PipeBarrier<PIPE_ALL>();
++    const uint64_t submitBegin = trace ? GetSystemCycle() : 0;
++    if (trace) loadTicks += submitBegin - loadBegin;
++    lifetchv2::SubmitTerminalWqes(jetty, tokenBytes, dest, workspace, lo, hi, cfg, head,
++        count, complete, publish, trace ? &firstWqe : nullptr);
++    if (trace) submitTicks += GetSystemCycle() - submitBegin;
++}
++
+ template<bool ExplicitOwners>
++__aicore__ inline void WaitAllPosted(const lifetchv2::RoundSchedule& schedule, uint32_t finalGroups,
++    __gm__ uint32_t* allState, LocalTensor<uint32_t> control) {
++    for (uint32_t g = 0; g < finalGroups && (ExplicitOwners || g < schedule.batchPerRound); ++g) {
++        const uint32_t row = schedule.LastPostRow(g, ExplicitOwners);
++        if (row < schedule.batch) {
++            WaitPost(allState + row * kStateWords, lifetchv2::Posted, kQueries, control);
++        }
++    }
++}
++
++template<bool ExplicitOwners, bool TerminalTrial>
+ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+-    const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history) {
++    const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history,
++    uint32_t terminalMode) {
+     using namespace AscendC;
+     using namespace lifetchv2;
++    static_assert(kQueries == kTerminalSenderCount);
+     const uint32_t group = lane / kQueries, q = lane % kQueries;
+     const uint32_t finalGroups = schedule.PostGroups(schedule.RoundCount() - 1);
+     if (group >= finalGroups || (!ExplicitOwners && group >= schedule.batchPerRound)) return;
+@@ -175,12 +218,15 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+     uint64_t retiredHead = initialHead, windowError = 0;
+     uint32_t pendingCompletions = 0, oldestRequest = 0;
+     uint32_t rowErrors[kMaxBatch]{}, rowMisses[kMaxBatch]{};
++    const bool earlyCq = TerminalTrial && (terminalMode & kTerminalEarlyCq);
++    const uint32_t packetCap = TerminalTrial ? (terminalMode >> kTerminalPacketShift) : 0;
+ 
+     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
+         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
+         const uint32_t groups = schedule.PostGroups(round);
+         if (!ExplicitOwners && group >= groups) continue;
+         const uint32_t scoreCores = schedule.ScoreCores(round);
++        const bool splitPackets = packetCap && round + 1 == schedule.RoundCount();
+         const uint32_t bias = ScoreAlignmentBias(round);
+         const uint32_t producers = scoreCores * lifetchv2::kVectorsPerCube;
+         uint32_t lengths[kMaxBatch];
+@@ -296,21 +342,33 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+             }
+             const uint32_t begin = unique * q / kQueries;
+             const uint32_t count = unique * (q + 1) / kQueries - begin;
+-            if (!status && !q && queue->poisoned) {
++            uint32_t sendCount = !q ? unique : 0;
++            uint32_t largestPacket = 0, packetCount = 0;
++            if (splitPackets) {
++                sendCount = 0;
++                for (TerminalPacketIterator packets{unique, packetCap}; packets.HasNext();) {
++                    const auto packet = packets.Next();
++                    if (packet.sender != q) continue;
++                    sendCount += packet.count;
++                    if (packet.count > largestPacket) largestPacket = packet.count;
++                    ++packetCount;
++                }
++            }
++            if (!status && (sendCount || (!splitPackets && !q)) && queue->poisoned) {
+                 status = static_cast<uint32_t>(lifetchv2::LiduStatus::TransportFailure);
+             }
+-            if (!status && !q && unique) {
++            const auto invalidAddress = static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
++            if (!status && sendCount) {
+                 const uint32_t depth = entity->sq_depth;
+                 const uint64_t used = nextHead - retiredHead;
+                 const uint64_t outputEnd = outputBase + args->resident;
+-                const auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
+                 if (depth < 2 || (depth & (depth - 1)) || entity->cq_depth <= requestWindow ||
+-                    used >= depth || unique >= depth - used) {
++                    used >= depth || sendCount >= depth - used) {
+                     status = static_cast<uint32_t>(lifetchv2::LiduStatus::QueueCapacity);
+                 } else if (!tokenBytes || args->resident > args->outputStride ||
+                            outputEnd > entity->local_hbm_size / tokenBytes ||
+                            outputEnd > UINT32_MAX / tokenBytes || entity->remote_host_ddr_size < tokenBytes) {
+-                    status = invalid;
++                    status = invalidAddress;
+                 }
+             }
+             // PackUniqueLocal already joins mapping publication across the Q lanes.
+@@ -319,11 +377,29 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+                 Duplicate(control[8], 0U, 8);
+                 PipeBarrier<PIPE_ALL>();
+                 Simt::VF_CALL<EmitV2Slots>(workers, idsUb, valid, pending,
+-                    count, tokens + begin, addresses, controlUb + 8,
++                    splitPackets ? 0 : count, tokens + begin, addresses, controlUb + 8,
+                     leaderEntity->remote_host_ddr_address,
+                     leaderEntity->remote_host_ddr_size >= tokenBytes ? leaderEntity->remote_host_ddr_size - tokenBytes : 0,
+-                    static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress));
++                    invalidAddress);
+                 PipeBarrier<PIPE_ALL>();
++                if (splitPackets && sendCount) {
++                    if (q) {
++                        // The original packer only prepares the leader's
++                        // template. Other senders load their own bound SQ.
++                        GlobalTensor<uint32_t> boundTemplate;
++                        boundTemplate.SetGlobalBuffer(templateWords);
++                        DataCopy(cfg, boundTemplate, 32);
++                        PipeBarrier<PIPE_ALL>();
++                    }
++                    for (TerminalPacketIterator packets{unique, packetCap}; packets.HasNext();) {
++                        const auto packet = packets.Next();
++                        if (packet.sender != q) continue;
++                        Simt::VF_CALL<ValidatePostPacket>(Simt::Dim3{256,1,1}, tokens + packet.begin,
++                            addresses, packet.count, controlUb + 8, entity->remote_host_ddr_address,
++                            entity->remote_host_ddr_size - tokenBytes, invalidAddress);
++                        PipeBarrier<PIPE_ALL>();
++                    }
++                }
+                 status = control.GetValue(8);
+                 GlobalTensor<uint32_t> slots;
+                 slots.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->outputSlots));
+@@ -347,26 +423,33 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+                 Simt::VF_CALL<InstallLiduSlots>(threads, map, inverse, tokens + begin, destinations + begin, count);
+                 PipeBarrier<PIPE_ALL>();
+             }
+-            if (!status && !q && unique) {
++            if (!status && sendCount) {
+                 const bool stageOnly = pendingCompletions == requestWindow;
+                 const uint64_t requestHead = nextHead;
+                 uint32_t sent = 0;
+-                while (sent < unique) {
+-                    const uint32_t chunk = Shorter(unique - sent, kTopK);
+-                    const uint64_t loadBegin = timings ? GetSystemCycle() : 0;
+-                    Simt::VF_CALL<LoadPostChunk>(Simt::Dim3{256,1,1}, tokens + sent, destinations + sent,
+-                        addresses, chunk, uint32_t(outputBase),
+-                        reinterpret_cast<__ubuf__ uint32_t*>(dest.GetPhyAddr()),
+-                        reinterpret_cast<__ubuf__ uint32_t*>(lo.GetPhyAddr()),
+-                        reinterpret_cast<__ubuf__ uint32_t*>(hi.GetPhyAddr()));
+-                    PipeBarrier<PIPE_ALL>();
+-                    const uint64_t submitBegin = timings ? GetSystemCycle() : 0;
+-                    if (timings) loadTicks += submitBegin - loadBegin;
+-                    SubmitTerminalWqes(jetty, tokenBytes, dest, workspace, lo, hi,
+-                        cfg, requestHead + sent, chunk, sent + chunk == unique,
+-                        !stageOnly, timings ? &firstWqe : nullptr);
+-                    if (timings) submitTicks += GetSystemCycle() - submitBegin;
+-                    sent += chunk;
++                auto doorbell = reinterpret_cast<__gm__ uint32_t*>(entity->sq_db_va);
++                if (splitPackets) {
++                    for (TerminalPacketIterator packets{unique, packetCap}; packets.HasNext();) {
++                        const auto packet = packets.Next();
++                        if (packet.sender != q) continue;
++                        PreparePostPacket(jetty, tokens + packet.begin, destinations + packet.begin,
++                            addresses, tokenBytes, packet.count, uint32_t(outputBase), dest, workspace,
++                            lo, hi, cfg, requestHead + sent, sent + packet.count == sendCount,
++                            false, timings != nullptr, firstWqe, loadTicks, submitTicks);
++                        sent += packet.count;
++                        if (!stageOnly) {
++                            RingPost(queue, doorbell, requestHead + sent, timings ? &firstWqe : nullptr);
++                        }
++                    }
++                } else {
++                    while (sent < sendCount) {
++                        const uint32_t chunk = Shorter(sendCount - sent, kTopK);
++                        PreparePostPacket(jetty, tokens + sent, destinations + sent, addresses,
++                            tokenBytes, chunk, uint32_t(outputBase), dest, workspace, lo, hi,
++                            cfg, requestHead + sent, sent + chunk == sendCount,
++                            !stageOnly, timings != nullptr, firstWqe, loadTicks, submitTicks);
++                        sent += chunk;
++                    }
+                 }
+                 if (stageOnly) {
+                     const auto completion = DrainQueue(entity, queue, 1);
+@@ -379,11 +462,21 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+                         retiredHead = completionHeads[oldestRequest];
+                         oldestRequest = (oldestRequest + 1) % requestWindow;
+                         --pendingCompletions;
+-                        PublishStagedWqes(entity, queue, requestHead, unique, timings ? &firstWqe : nullptr);
++                        if (splitPackets) {
++                            uint64_t tail = requestHead;
++                            for (TerminalPacketIterator packets{unique, packetCap}; packets.HasNext();) {
++                                const auto packet = packets.Next();
++                                if (packet.sender != q) continue;
++                                tail += packet.count;
++                                RingPost(queue, doorbell, tail, timings ? &firstWqe : nullptr);
++                            }
++                        } else {
++                            PublishStagedWqes(entity, queue, requestHead, sendCount, timings ? &firstWqe : nullptr);
++                        }
+                     }
+                 }
+                 if (!status) {
+-                    nextHead = requestHead + unique;
++                    nextHead = requestHead + sendCount;
+                     completionHeads[(oldestRequest + pendingCompletions) % requestWindow] = nextHead;
+                     ++pendingCompletions;
+                 }
+@@ -391,6 +484,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+             if (timings) {
+                 timings->postDone = GetSystemCycle();
+                 timings->firstWqe = firstWqe;
++                if (TerminalTrial && !topkDetail) {
++                    timings->reserved = TerminalTraceWord(GetBlockIdx(), status ? 0 : sendCount,
++                        status ? 0 : largestPacket, status ? 0 : packetCount);
++                }
+                 GlobalTensor<uint32_t> line;
+                 line.SetGlobalBuffer(own);
+                 line.SetValue(TraceLoadTicks, uint32_t(loadTicks));
+@@ -404,19 +501,15 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+                 PipeBarrier<PIPE_ALL>();
+             }
+             rowErrors[row] = status;
+-            rowMisses[row] = !q && !status ? unique : 0;
++            rowMisses[row] = status ? 0 : sendCount;
+             PublishPost(own, Posted, status, rowMisses[row]);
+             WaitPost(state, Posted, kQueries, control);
+         }
+     }
+ 
+-    // All groups finish submission before the single terminal drain per Jetty.
+-    for (uint32_t g = 0; g < finalGroups && (ExplicitOwners || g < schedule.batchPerRound); ++g) {
+-        const uint32_t row = schedule.LastPostRow(g, ExplicitOwners);
+-        if (row < schedule.batch) {
+-            WaitPost(allState + row * kStateWords, Posted, kQueries, control);
+-        }
+-    }
++    // A trial group has finished its own Posted rendezvous and can drain its
++    // private SQ immediately. Keep the all-groups fence before final status.
++    if (!earlyCq) WaitAllPosted<ExplicitOwners>(schedule, finalGroups, allState, control);
+     const auto completion = windowError ? CqDrainResult{windowError, 0, 0} :
+         DrainQueue(entity, queue, pendingCompletions);
+     const uint64_t cqDone = trace ? GetSystemCycle() : 0;
+@@ -425,6 +518,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+         queue->last_error = completion.error;
+     }
+     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
++    if (earlyCq) WaitAllPosted<ExplicitOwners>(schedule, finalGroups, allState, control);
+     GlobalTensor<uint32_t> statusOut, countOut;
+     statusOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->rowStatus));
+     countOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->missCounts));
+diff --git a/csrc/operators/lifetchv2/op_kernel/score.cpp b/csrc/operators/lifetchv2/op_kernel/score.cpp
+index f829a0a..1e5f9d8 100644
+--- a/csrc/operators/lifetchv2/op_kernel/score.cpp
++++ b/csrc/operators/lifetchv2/op_kernel/score.cpp
+@@ -3,6 +3,7 @@
+ #if defined(__CCE_AICORE__)
+ #include "round_schedule.h"
+ #include "score_bindings.h"
++#include "terminal_policy.h"
+ 
+ struct QLITilingData {
+     uint32_t bSize, tSize, gSize, s1Size, s2Size, blockSize;
+@@ -23,10 +24,10 @@ __aicore__ inline uint32_t Shorter(uint32_t a, uint32_t b) {
+ 
+ #include "post_group.h"
+ 
+-template<bool ExplicitOwners = false>
++template<bool ExplicitOwners = false, bool TerminalTrial = false>
+ __aicore__ inline void RunScoreAndPost(GM_ADDR bindings, uint32_t batch,
+     uint32_t batchPerRound, uint32_t history, uint32_t postAivs, uint64_t packedPlan,
+-    uint64_t owners0 = 0, uint64_t owners1 = 0) {
++    uint64_t owners0 = 0, uint64_t owners1 = 0, uint32_t terminalMode = 0) {
+     using namespace AscendC;
+     lifetchv2::RoundSchedule schedule;
+     const bool valid = ExplicitOwners
+@@ -98,7 +99,8 @@ __aicore__ inline void RunScoreAndPost(GM_ADDR bindings, uint32_t batch,
+     pipe.Destroy();
+     if ASCEND_IS_AIV {
+         if (block >= schedule.FirstPostVector()) {
+-            RunPost<ExplicitOwners>(args, schedule, schedule.PostLane(block), history);
++            RunPost<ExplicitOwners, TerminalTrial>(args, schedule, schedule.PostLane(block), history,
++                terminalMode);
+         }
+     }
+ }
+@@ -131,6 +133,17 @@ extern "C" __global__ __aicore__ void lifetch_v2_joint_plan(
+ #endif
+ }
+ 
++extern "C" __global__ __aicore__ void lifetch_v2_terminal_trial(
++    GM_ADDR bindings, uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t postAivs,
++    uint64_t packedPlan, uint64_t owners0, uint64_t owners1, uint32_t mode) {
++#if defined(__CCE_AICORE__)
++    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
++    if (!lifetchv2::ValidTerminalTrial(mode)) return;
++    RunScoreAndPost<true, true>(bindings, batch, batchPerRound, history, postAivs, packedPlan,
++        owners0, owners1, mode);
++#endif
++}
++
+ extern "C" __global__ __aicore__ void lifetch_v2_reset_ready(
+     GM_ADDR bindings, uint32_t wordsPerRow, uint32_t rows, uint32_t history) {
+ #if defined(__CCE_AICORE__)
+diff --git a/tests/operators/lifetch/support/v2_bench.py b/tests/operators/lifetch/support/v2_bench.py
+index e9ec535..8136b30 100644
+--- a/tests/operators/lifetch/support/v2_bench.py
++++ b/tests/operators/lifetch/support/v2_bench.py
+@@ -55,6 +55,15 @@ def wave_experiment():
+     return widths, row_order, row_misses, post_owners
+ 
+ 
++def terminal_experiment(wave_plan, post_owners):
++    mode = int(os.environ.get("KVIP_V2_TERMINAL_MODE", "0"))
++    if mode not in (0, 1, 1 | (1024 << 16), 1 | (2048 << 16)):
++        raise ValueError("Terminal trial expects mode 0, independent CQ, or independent CQ with cap 1024/2048")
++    if mode and (wave_plan != (32, 28, 28, 24, 24, 24, 24, 18) or post_owners is None):
++        raise ValueError("Terminal trial requires the W8 seven-group Score plan and explicit owners")
++    return mode
++
++
+ def update_digest(digest, values, dtype):
+     digest.update(memoryview(np.ascontiguousarray(values, dtype=dtype)).cast("B"))
+ 
+@@ -100,7 +109,7 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups, wave_score_aics
+         round_index = index // batch_per_round
+         group = post_owner(index, batch_per_round, groups, wave_score_aics, post_owners)
+         if post_owners is not None:
+-            actual = [q[14] - 1 for q in queries]
++            actual = [(q[14] & 0xFFFF) - 1 for q in queries]
+             first_aiv = 60 - 4 * group
+             if actual != list(range(first_aiv, first_aiv + QUERIES)):
+                 raise ValueError(f"V2 request {index + 1} ran on {actual}, expected Post group {group}")
+@@ -260,6 +269,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
+             launch_args += [ctypes.c_uint64, ctypes.c_uint64]
+             wave_args += tuple(sum(owner << (3 * row) for row, owner in enumerate(config.post_owners[start:start + 16]))
+                                for start in (0, 16))
++            if config.terminal_mode:
++                launch = library.lifetch_v2_launch_terminal_trial
++                launch_args.append(ctypes.c_uint32)
++                wave_args += (config.terminal_mode,)
+     launch.argtypes = launch_args
+     launch.restype = ctypes.c_int
+     copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
+@@ -625,7 +638,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
+                                  config.wave_plan, config.post_owners)
+             detail.update(wave_score_aics=config.wave_score_aics,
+                           wave_plan_enabled=config.wave_plan is not None, row_order=row_order,
+-                          post_owners=config.post_owners)
++                          post_owners=config.post_owners, terminal_mode=config.terminal_mode)
+             if config.level == 3:
+                 # Only the leader posts WQEs. Save counters from this replay.
+                 post_breakdown = post_state[:, 0, 4:6].cpu().tolist()
+@@ -786,6 +799,7 @@ def run_v2_bench(config, directory):
+     from kvip.runtime.device import query_device_resources
+ 
+     wave_plan, row_order, row_misses, post_owners = wave_experiment()
++    terminal_mode = terminal_experiment(wave_plan, post_owners)
+     experimental = any(value is not None for value in (wave_plan, row_order, row_misses, post_owners))
+     if (row_order is not None or row_misses is not None) and config.input != "synthetic":
+         raise ValueError("KVIP_V2_ROW_ORDER and KVIP_V2_ROW_MISSES require synthetic input")
+@@ -849,13 +863,15 @@ def run_v2_bench(config, directory):
+         case.row_order = row_order
+         case.row_misses = row_misses
+         case.post_owners = post_owners
++        case.terminal_mode = terminal_mode
+         rounds = (case.batch + case.batch_per_round - 1) // case.batch_per_round
+         case.wave_score_aics = wave_plan or (aics,) + (aics - case.post_aiv_count // 2,) * (rounds - 1)
+         report = dict(batch=case.batch, miss_percent=case.miss_percent, operator="lifetchv2", input=case.input,
+                       history=case.history, resident=case.resident, post_aiv_count=case.post_aiv_count,
+                       batch_per_round=case.batch_per_round, execution="INCOMPLETE", correctness="NOT_RUN", timing={},
+                       wave_plan_enabled=wave_plan is not None, wave_score_aics=case.wave_score_aics,
+-                      row_order=row_order or tuple(range(case.batch)), post_owners=post_owners)
++                      row_order=row_order or tuple(range(case.batch)), post_owners=post_owners,
++                      terminal_mode=terminal_mode)
+         if case.input == "synthetic":
+             report["row_miss_percent"] = row_misses or (case.miss_percent,) * case.batch
+         if replay is not None:

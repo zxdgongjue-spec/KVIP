@@ -13,6 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from mr55_business_trace import BusinessTrace
 
 KV_BYTES_PER_GET = 656
+TRACE_WORD_MASK = 0xffff
+TERMINAL_ARMS = {"global_posted", "independent_cq", "late_heavy", "heavy_first",
+                 "packet_1024", "packet_2048"}
 
 
 def percentile(values, p):
@@ -44,6 +47,8 @@ def load(root, arm, expect_owners):
                   kv_ready_p50_us=observation["p50_us"],
                   kv_ready_p95_us=percentile(observation["samples_us"], 0.95),
                   unique_get=sum(report["v2_misses"]))
+    if "terminal_mode" in report:
+        result["terminal_mode"] = report["terminal_mode"]
     if owners is not None:
         result.update(post_owners=owners, post_aivs=report["post_aiv_count"])
     trace_file = path.with_name("v2_timeline.json")
@@ -91,44 +96,93 @@ def load(root, arm, expect_owners):
     return report, result, trace
 
 
-def transport_diagnostics(stamps, total_get, ticks_per_us):
+def aiv_lanes(row, wave_plan_enabled):
+    group = row["service"] - 1
+    first_aiv = 60 - 4 * group if wave_plan_enabled else 48 + 4 * group
+    return row.get("post_aivs", range(first_aiv, first_aiv + 4))
+
+
+def sender_fields(queries, row_get, terminal_mode):
+    if not terminal_mode:
+        return [(row_get, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)]
+    return [tuple((q[14] >> shift) & TRACE_WORD_MASK for shift in (16, 32, 48))
+            for q in queries]
+
+
+def payload_metric():
+    return dict(requests=0, unique_get=0, kv_bytes=0,
+                get_bytes_without_doorbell_at_score_end=0, first_wqe_tick=None,
+                last_post_tick=0, last_payload_post_tick=None, cq_observed_tick=None)
+
+
+def extend_payload(metric, get, start, posted, done, score_end):
+    metric["unique_get"] += get
+    metric["kv_bytes"] += get * KV_BYTES_PER_GET
+    metric["last_post_tick"] = max(metric["last_post_tick"], posted)
+    if get:
+        previous = metric["first_wqe_tick"]
+        metric["first_wqe_tick"] = start if previous is None else min(previous, start)
+        previous = metric["last_payload_post_tick"]
+        metric["last_payload_post_tick"] = posted if previous is None else max(previous, posted)
+        if start > score_end:
+            metric["get_bytes_without_doorbell_at_score_end"] += get * KV_BYTES_PER_GET
+        if done is not None:
+            metric["cq_observed_tick"] = max(metric["cq_observed_tick"] or 0, done)
+
+
+def transport_diagnostics(stamps, total_get, ticks_per_us, terminal_mode=0, wave_plan_enabled=False,
+                          terminal_trial=False):
     """Rebuild payload and the device-observed Jetty drain envelope from V2 stamps."""
     rows = stamps["rows"]
     origin = min(q[7] for row in stamps["raw"] for q in row)
     score_end = max(row["ready_at"] for row in rows)
-    scopes = {"post_group": {}, "score_wave": {}}
+    final_wave = max(row["round"] for row in rows)
+    scopes = {"post_group": {}, "score_wave": {}, "post_lane": {}}
+    if terminal_trial:
+        scopes["final_wave_lane"] = {}
     payload_events = []
     for row, queries in zip(rows, stamps["raw"]):
         get = row["misses"]
-        if not isinstance(get, int) or get < 0:
+        if not isinstance(get, int) or get < 0 or len(queries) != 4:
             raise ValueError("Invalid trace Get count")
-        payload = get * KV_BYTES_PER_GET
-        q0 = queries[0]
-        # Q0 submits to the group's Jetty and observes its CQ drain. There is
-        # a whole-batch Posted barrier before that drain; the stamp is an
-        # observation of completion and can be later than the wire completion.
-        start = q0[13] - origin if get else None
-        done = q0[5] - origin if get else None
-        posted = row["published_at"]
-        if get and (not q0[13] or not 0 <= start <= posted <= done or done == start):
-            raise ValueError(f"Invalid WQE/CQ span for request {row['request']}")
-        if get:
-            payload_events.append((posted, row["service"], payload))
-        for scope, key in (("post_group", row["service"]), ("score_wave", row["round"])):
-            group = scopes[scope].setdefault(key, dict(requests=0, unique_get=0, kv_bytes=0,
-                get_bytes_without_doorbell_at_score_end=0, first_wqe_tick=None,
-                last_post_tick=0, cq_observed_tick=None))
-            group["requests"] += 1
-            group["unique_get"] += get
-            group["kv_bytes"] += payload
-            group["last_post_tick"] = max(group["last_post_tick"], posted)
-            if get:
-                before = group["first_wqe_tick"]
-                group["first_wqe_tick"] = start if before is None else min(before, start)
-                if start > score_end:
-                    group["get_bytes_without_doorbell_at_score_end"] += payload
-                if scope == "post_group":
-                    group["cq_observed_tick"] = max(group["cq_observed_tick"] or 0, done)
+        group_id, wave_id = row["service"], row["round"]
+        group = scopes["post_group"].setdefault(group_id, payload_metric())
+        wave = scopes["score_wave"].setdefault(wave_id, payload_metric())
+        for scope in (group, wave):
+            scope["requests"] += 1
+            scope["last_post_tick"] = max(scope["last_post_tick"], row["published_at"])
+
+        # Legacy traces have Q0 as the sole sender. Terminal trials may use
+        # multiple Jettys on W8 and observe a CQ before another group Posts.
+        senders = sender_fields(queries, get, terminal_mode)
+        if sum(count for count, _, _ in senders) != get:
+            raise ValueError(f"Sender WQE counts disagree with request {row['request']} Get count")
+        for aiv, phase, (count, max_packet, packets) in zip(aiv_lanes(row, wave_plan_enabled), queries, senders):
+            if not count:
+                continue
+            start, posted, done = (phase[i] - origin for i in (13, 4, 5))
+            if not phase[13] or not 0 <= start <= posted <= done or done == start:
+                raise ValueError(f"Invalid WQE/CQ span for request {row['request']} AIV {aiv}")
+            payload_events.append((posted, group_id, count * KV_BYTES_PER_GET))
+            extend_payload(group, count, start, posted, done, score_end)
+            extend_payload(wave, count, start, posted,
+                           done if terminal_trial and wave_id == final_wave else None, score_end)
+            lane = scopes["post_lane"].setdefault(aiv, dict(post_group=group_id, **payload_metric()))
+            lane["requests"] += 1
+            extend_payload(lane, count, start, posted, done, score_end)
+            if terminal_trial and wave_id == final_wave:
+                tail_lane = scopes["final_wave_lane"].setdefault(aiv, dict(post_group=group_id, **payload_metric()))
+                tail_lane["requests"] += 1
+                extend_payload(tail_lane, count, start, posted, done, score_end)
+            cap = terminal_mode >> 16
+            if terminal_trial and cap and wave_id == final_wave:
+                if (not 0 < max_packet <= min(cap, count) or not packets
+                        or max_packet & (max_packet - 1)
+                        or not packets <= count <= packets * max_packet):
+                    raise ValueError(f"Invalid WQE packet metadata for request {row['request']} AIV {aiv}")
+                for metric in (group, wave, lane, tail_lane):
+                    metric["packet_count"] = metric.get("packet_count", 0) + packets
+                    metric["max_packet_wqes"] = max(metric.get("max_packet_wqes", 0), max_packet)
 
     groups = scopes["post_group"].values()
     total_bytes = sum(g["kv_bytes"] for g in groups)
@@ -138,11 +192,15 @@ def transport_diagnostics(stamps, total_get, ticks_per_us):
     batch = dict(unique_get=total_get, kv_bytes=total_bytes,
                  first_wqe_tick=min((g["first_wqe_tick"] for g in active), default=None),
                  cq_observed_tick=max((g["cq_observed_tick"] for g in active), default=None))
-    for metric in [batch, *groups]:
+    if active:
+        batch["last_payload_post_tick"] = max(g["last_payload_post_tick"] for g in active)
+    for metric in [batch, *(metric for scope in scopes.values() for metric in scope.values())]:
         start, done = metric["first_wqe_tick"], metric["cq_observed_tick"]
-        duration = (done - start) / ticks_per_us if start is not None else None
+        duration = (done - start) / ticks_per_us if done is not None else None
         metric["wqe_to_observed_cq_us"] = duration
         metric["effective_payload_gb_per_s"] = metric["kv_bytes"] / (duration * 1000) if duration else None
+        metric["payload_post_to_observed_cq_us"] = (
+            (done - metric["last_payload_post_tick"]) / ticks_per_us if done is not None else None)
     return dict(batch=batch, **scopes), sorted(payload_events)
 
 
@@ -161,12 +219,10 @@ def business_trace(arm, pid, report, stamps, ticks_per_us, transport, payload_ev
     origin = min(q[7] for row in stamps["raw"] for q in row)
     terminal = {}
     for index, (row, queries) in enumerate(zip(stamps["rows"], stamps["raw"])):
-        group = row["service"] - 1
-        first_aiv = 60 - 4 * group if report["wave_plan_enabled"] else 48 + 4 * group
-        lanes = row.get("post_aivs", range(first_aiv, first_aiv + 4))
-        for query, phase in enumerate(queries):
-            aiv = lanes[query]
-            track = f"AIV {aiv:02d} Post group {group + 1} Q{query}"
+        lanes = aiv_lanes(row, report["wave_plan_enabled"])
+        senders = sender_fields(queries, row["misses"], report.get("terminal_mode", 0))
+        for query, (aiv, phase, sender) in enumerate(zip(lanes, queries, senders)):
+            track = f"AIV {aiv:02d} Post group {row['service']} Q{query}"
             args = dict(request_id=order[index], wave=row["round"], query=query,
                         aiv=aiv, unique_get=row["misses"])
             for name, begin, end in (
@@ -175,7 +231,9 @@ def business_trace(arm, pid, report, stamps, ticks_per_us, transport, payload_ev
                 view.span(track, name, phase[begin] - origin, phase[end] - origin, **args)
             if phase[13]:
                 tick = phase[13] - origin
-                view.span(track, "First WQE", tick, tick, **args)
+                count, max_packet, packets = sender
+                view.span(track, "First WQE", tick, tick, sender_get=count,
+                          max_packet_wqes=max_packet, packet_count=packets, **args)
             terminal.setdefault(aiv, []).append(phase)
     for aiv, phases in sorted(terminal.items()):
         post, cq, commit = (max(phase[i] for phase in phases) - origin for i in (4, 5, 6))
@@ -185,6 +243,7 @@ def business_trace(arm, pid, report, stamps, ticks_per_us, transport, payload_ev
     batch = transport["batch"]
     traffic = [("Batch KV payload", batch)]
     traffic.extend((f"Post G{group} KV payload", metric) for group, metric in transport["post_group"].items())
+    traffic.extend((f"AIV {lane:02d} KV payload", metric) for lane, metric in transport["post_lane"].items())
     for track, metric in traffic:
         if metric["kv_bytes"]:
             rate = metric["effective_payload_gb_per_s"]
@@ -237,12 +296,50 @@ def export_ub_ports(path, destination):
     return str(trace_path)
 
 
+def load_terminal_manifest(path):
+    manifest = json.loads(path.read_text())
+    plans = manifest["arms"]
+    comparisons = manifest["comparisons"]
+    if (not isinstance(plans, dict) or len(plans) < 2 or set(plans) - TERMINAL_ARMS
+            or not isinstance(comparisons, list) or not comparisons):
+        raise ValueError("Invalid terminal A/B arm manifest")
+    for pair in comparisons:
+        if (not isinstance(pair, list) or len(pair) != 2 or pair[0] == pair[1]
+                or any(arm not in plans for arm in pair)):
+            raise ValueError("Invalid terminal A/B comparison")
+    if set(arm for pair in comparisons for arm in pair) != set(plans):
+        raise ValueError("Each terminal arm must belong to an explicit comparison")
+    return plans, [tuple(pair) for pair in comparisons]
+
+
+def check_terminal_trial(arm, report, decision):
+    if (report["batch"], report["history"], report["resident"], report["batch_per_round"]) != (
+            32, 131072, 16384, 4):
+        raise ValueError(f"{arm} did not use the BS32 H128K terminal fixture")
+    row_misses = decision["row_misses"]
+    miss_percent = decision.get("fixture_miss_percent", 10 if row_misses is None else
+                                sum(row_misses) / len(row_misses))
+    if row_misses is None:
+        row_misses = [miss_percent] * 32
+    if (report["row_order"] != decision["row_order"] or report["miss_percent"] != miss_percent
+            or report["row_miss_percent"] != row_misses
+            or report.get("terminal_mode", 0) != decision["terminal_mode"]):
+        raise ValueError(f"{arm} worker did not use the prescribed terminal fixture/mode")
+
+
 def main(root, require_trace=False, output_dir=None, ub_csv=None):
     destination = output_dir or root
     decision_path = root / "joint_plan.json"
     grouped_path = root / "post_group_ab_plans.json"
+    terminal_path = root / "terminal_ab_plans.json"
+    terminal_trial = terminal_path.is_file()
     planned = {}
-    if grouped_path.is_file():
+    if terminal_trial:
+        if grouped_path.exists() or decision_path.exists() or (root / "bucket").exists():
+            raise ValueError("Terminal A/B manifest conflicts with another experiment")
+        planned, comparisons = load_terminal_manifest(terminal_path)
+        arms = list(planned)
+    elif grouped_path.is_file():
         planned = json.loads(grouped_path.read_text())
         if set(planned) != {"g5_w4", "g7_w8"} or decision_path.exists():
             raise ValueError("Expected the two pinned Post group plans")
@@ -255,25 +352,30 @@ def main(root, require_trace=False, output_dir=None, ub_csv=None):
     if (root / "bucket").is_dir():
         arms.append("bucket")
     reports = {arm: load(root, arm, arm in planned) for arm in arms}
-    if (reports["main"][0]["wave_score_aics"] != [32] + [24] * 7 or
-            ("fixed" in reports and reports["fixed"][0]["wave_score_aics"] != [32] + [24] * 7)):
-        raise ValueError("Fixed control must use 32 followed by 24")
-    if any(reports[arm][0]["row_order"] != list(range(32)) for arm in arms if arm != "bucket"):
-        raise ValueError("Reordered requests are reserved for the separate bucket contrast")
+    if not terminal_trial:
+        if (reports["main"][0]["wave_score_aics"] != [32] + [24] * 7 or
+                ("fixed" in reports and reports["fixed"][0]["wave_score_aics"] != [32] + [24] * 7)):
+            raise ValueError("Fixed control must use 32 followed by 24")
+        if any(reports[arm][0]["row_order"] != list(range(32)) for arm in arms if arm != "bucket"):
+            raise ValueError("Reordered requests are reserved for the separate bucket contrast")
+        primary, other = arms[1:3]
+        comparisons = [("main", primary), (primary, other), ("main", other)]
+        if "bucket" in reports:
+            comparisons.append(("staged", "bucket"))
     for arm, decision in planned.items():
         report = reports[arm][0]
         if (report["wave_score_aics"], report["post_owners"], report["post_aiv_count"]) != (
                 decision["score_aics"], decision["post_owners"], 64 - 2 * decision["score_aics"][-1]):
             raise ValueError(f"{arm} worker did not use the persisted Score and Post plan")
+        if terminal_trial:
+            check_terminal_trial(arm, report, decision)
     if "bucket" in reports and reports["bucket"][0]["wave_score_aics"] != reports["staged"][0]["wave_score_aics"]:
         raise ValueError("Bucket must use the staged arm's Score plan")
     fields = ("batch", "history", "resident", "miss_percent", "batch_per_round",
               "fixture_sha256", "v2_score_keys_sha256", "topk_set_sha256",
               "v2_get_token_sha256", "v2_misses")
-    primary, other = arms[1:3]
-    comparisons = [("main", primary), (primary, other), ("main", other)]
-    if "bucket" in reports:
-        comparisons.append(("staged", "bucket"))
+    if terminal_trial:
+        fields += ("row_miss_percent",)
     comparisons_results = {}
     for before, after in comparisons:
         left, reference, _ = reports[before]
@@ -298,10 +400,21 @@ def main(root, require_trace=False, output_dir=None, ub_csv=None):
         csv_rows = []
         for pid, arm in enumerate(arms, 1):
             report, result, stamps = reports[arm]
-            transport, payload_events = transport_diagnostics(stamps, result["unique_get"], ticks)
+            transport, payload_events = transport_diagnostics(
+                stamps, result["unique_get"], ticks, report.get("terminal_mode", 0),
+                report["wave_plan_enabled"], terminal_trial=terminal_trial)
             result["transport"] = transport
+            if terminal_trial:
+                waves = transport["score_wave"]
+                result["final_wave_transport"] = waves[max(waves)]
+                groups = transport["post_group"].values()
+                last_post = result["trace_ticks"]["last_post_done"]
+                result["trace_ticks"]["groups_with_cq_before_batch_last_post"] = sum(
+                    g["cq_observed_tick"] is not None and g["cq_observed_tick"] < last_post for g in groups)
             events.extend(business_trace(arm, pid, report, stamps, ticks, transport, payload_events))
-            for scope in ("post_group", "score_wave"):
+            for scope in ("post_group", "score_wave", "post_lane", "final_wave_lane"):
+                if scope not in transport:
+                    continue
                 for key, metric in transport[scope].items():
                     csv_rows.append(dict(arm=arm, scope=scope, id=key, **metric))
         trace_path = destination / "v2_business_trace.json"

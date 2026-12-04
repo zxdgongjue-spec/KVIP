@@ -12,6 +12,7 @@ late_heavy=false
 joint=false
 late_release=false
 post_groups_ab=false
+terminal_ab=false
 for option in "$@"; do
     case "$option" in
         --dry-run) dry=true ;;
@@ -21,6 +22,7 @@ for option in "$@"; do
         --joint) joint=true ;;
         --late-release) joint=true; late_release=true ;;
         --post-groups-ab) post_groups_ab=true ;;
+        --terminal-ab) terminal_ab=true ;;
         *) printf 'Unknown option %s\n' "$option" >&2; exit 2 ;;
     esac
 done
@@ -28,8 +30,13 @@ done
 python=${KVIP_PYTHON:-python3}
 device=${KVIP_A5_DEVICE:-0}
 miss=${KVIP_WAVE_MISS_PERCENT:-10}
-if "$post_groups_ab" && { "$joint" || "$late_heavy" || [[ "$miss" != 10 || -n ${KVIP_WAVE_DECISION:-} || -n ${KVIP_WAVE_JOINT_PLAN:-} ]]; }; then
-    printf '%s\n' '--post-groups-ab uses the pinned miss 10% fixture and plans' >&2
+if { "$post_groups_ab" || "$terminal_ab"; } &&
+   { "$joint" || "$late_heavy" || [[ "$miss" != 10 || -n ${KVIP_WAVE_DECISION:-} || -n ${KVIP_WAVE_JOINT_PLAN:-} ]]; }; then
+    printf '%s\n' 'Pinned A/B trials provide their own miss fixtures and plans' >&2
+    exit 2
+fi
+if "$post_groups_ab" && "$terminal_ab"; then
+    printf '%s\n' 'Choose one pinned A/B trial' >&2
     exit 2
 fi
 row_misses=''
@@ -109,12 +116,21 @@ if "$joint"; then
     arms=(main staged joint)
     if "$reverse"; then arms=(joint staged main); fi
 fi
-if "$post_groups_ab"; then
+if "$post_groups_ab" || "$terminal_ab"; then
     group_plans="$here/post_group_ab_plans.json"
-    g5_fields=$(joint_plan_fields g5_w4 <"$group_plans")
     g7_fields=$(joint_plan_fields g7_w8 <"$group_plans")
+fi
+if "$post_groups_ab"; then
+    g5_fields=$(joint_plan_fields g5_w4 <"$group_plans")
     arms=(main g5_w4 g7_w8)
     if "$reverse"; then arms=(g7_w8 g5_w4 main); fi
+fi
+if "$terminal_ab"; then
+    terminal_json=$("$python" -B "$here/terminal_trial_plan.py")
+    arms=(global_posted independent_cq late_heavy heavy_first packet_1024 packet_2048)
+    if "$reverse"; then
+        arms=(packet_2048 packet_1024 heavy_first late_heavy independent_cq global_posted)
+    fi
 fi
 
 select_arm() {
@@ -122,6 +138,9 @@ select_arm() {
     order=''
     owners=''
     post_aivs=16
+    arm_miss=$miss
+    arm_row_misses=$row_misses
+    terminal_mode=0
     local fields=''
     case "$1" in
         fixed) plan=$fixed_plan ;;
@@ -130,6 +149,18 @@ select_arm() {
         joint) fields=$joint_fields ;;
         g5_w4) fields=$g5_fields ;;
         g7_w8) fields=$g7_fields ;;
+        global_posted|independent_cq|late_heavy|heavy_first|packet_1024|packet_2048)
+            fields=$g7_fields
+            local settings
+            settings=$("$python" -B -c '
+import json, sys
+arm = json.load(sys.stdin)["arms"][sys.argv[1]]
+csv = lambda seq: ",".join(map(str, seq))
+print("|".join((csv(arm["row_order"]), csv(arm["row_misses"] or ()),
+                str(arm["fixture_miss_percent"]), str(arm["terminal_mode"]))))
+' "$1" <<<"$terminal_json")
+            IFS='|' read -r order arm_row_misses arm_miss terminal_mode <<<"$settings"
+            ;;
     esac
     if [[ -n "$fields" ]]; then
         { read -r plan; read -r owners; read -r post_aivs; } <<<"$fields"
@@ -140,24 +171,25 @@ mode=bench
 if "$diagnose"; then mode=diagnose; fi
 fixture=("$mode" --operator lifetchv2 --transport urma --input synthetic --device "$device"
     --batches 32 --batch-per-round 4 --queries 4 --index-heads 32
-    --history 131072 --resident 16384 --seed 43 --miss-percent "$miss"
+    --history 131072 --resident 16384 --seed 43
     --warmup 4 --iterations "${KVIP_WAVE_ITERATIONS:-20}"
     --timeout-seconds "${KVIP_WAVE_TIMEOUT_SECONDS:-900}")
 if "$diagnose"; then fixture+=(--level 3); fi
 
 printf 'BASE=%s\nARMS=%s\nFIXED=%s\n' "$base" "${arms[*]}" "$fixed_plan"
-if ! "$post_groups_ab"; then
+if ! "$post_groups_ab" && ! "$terminal_ab"; then
     printf 'STAGED=%s\nSTAGED_ROW_ORDER=%s\n' "$stage_plan" "${row_order:-identity}"
 fi
 if "$late_heavy"; then printf 'CANONICAL_NOMINAL_MISS=%s\n' "$row_misses"; fi
 if "$joint"; then
     select_arm joint
     printf 'JOINT=%s\nJOINT_POST_AIVS=%s\nJOINT_POST_OWNERS=%s\n' "$plan" "$post_aivs" "$owners"
-elif "$post_groups_ab"; then
+elif "$post_groups_ab" || "$terminal_ab"; then
     for name in "${arms[@]}"; do
         select_arm "$name"
         if [[ -n "$owners" ]]; then
-            printf 'PLAN arm=%s score_aics=%s post_aivs=%s owners=%s\n' "$name" "$plan" "$post_aivs" "$owners"
+            printf 'PLAN arm=%s score_aics=%s post_aivs=%s terminal_mode=%s owners=%s\n' \
+                "$name" "$plan" "$post_aivs" "$terminal_mode" "$owners"
         fi
     done
 fi
@@ -165,7 +197,8 @@ if "$dry"; then
     for name in "${arms[@]}"; do
         select_arm "$name"
         printf '%s ' "$name"
-        printf '%q ' "$python" tests/operators/lifetch/test_lifetch.py "${fixture[@]}" --post-aiv-count "$post_aivs"
+        printf '%q ' "$python" tests/operators/lifetch/test_lifetch.py "${fixture[@]}" \
+            --miss-percent "$arm_miss" --post-aiv-count "$post_aivs"
         printf '\n'
     done
     exit 0
@@ -208,6 +241,7 @@ printf 'AB_ROOT=%s\n' "$out"
 source_main="$out/source/main"
 source_candidate="$out/source/candidate"
 source_joint="$out/source/joint"
+source_terminal="$out/source/terminal"
 materialize() {
     local target=$1
     shift
@@ -219,27 +253,34 @@ materialize() {
     fi
     ln -s "$lidu/_custom_opp" "$target/csrc/operators/lidu/_custom_opp"
 }
-materialize "$source_main"
-if ! "$post_groups_ab"; then
-    materialize "$source_candidate" "$here/wave-plan.patch"
-fi
-
 # Build pristine main and staged binaries. All arms share the fixture,
 # reporting and correctness instrumentation for the selected experiment.
 test_support=tests/operators/lifetch/support/v2_bench.py
-fixture_source=$source_candidate
-if "$joint" || "$post_groups_ab"; then
+if "$terminal_ab"; then
     materialize "$source_joint" "$here/wave-plan.patch" "$here/joint-plan.patch"
-    fixture_source=$source_joint
-    cp "$here/joint-plan.patch" "$out/applied-joint.patch"
-    if "$post_groups_ab"; then
-        cp "$group_plans" "$out/post_group_ab_plans.json"
-    else
-        cp "$source_joint/$test_support" "$source_candidate/$test_support"
-        printf '%s\n' "$joint_json" > "$out/joint_plan.json"
+    materialize "$source_terminal" "$here/wave-plan.patch" "$here/joint-plan.patch" "$here/terminal-trial.patch"
+    cp "$source_terminal/$test_support" "$source_joint/$test_support"
+    printf '%s\n' "$terminal_json" > "$out/terminal_ab_plans.json"
+    cp "$here/joint-plan.patch" "$here/terminal-trial.patch" "$out/"
+else
+    materialize "$source_main"
+    if ! "$post_groups_ab"; then
+        materialize "$source_candidate" "$here/wave-plan.patch"
     fi
+    fixture_source=$source_candidate
+    if "$joint" || "$post_groups_ab"; then
+        materialize "$source_joint" "$here/wave-plan.patch" "$here/joint-plan.patch"
+        fixture_source=$source_joint
+        cp "$here/joint-plan.patch" "$out/applied-joint.patch"
+        if "$post_groups_ab"; then
+            cp "$group_plans" "$out/post_group_ab_plans.json"
+        else
+            cp "$source_joint/$test_support" "$source_candidate/$test_support"
+            printf '%s\n' "$joint_json" > "$out/joint_plan.json"
+        fi
+    fi
+    cp "$fixture_source/$test_support" "$source_main/$test_support"
 fi
-cp "$fixture_source/$test_support" "$source_main/$test_support"
 printf '%s\n' "$base" > "$out/base.txt"
 git -C "$repo" rev-parse HEAD > "$out/experiment-revision.txt"
 cp "$here/wave-plan.patch" "$out/applied.patch"
@@ -282,20 +323,24 @@ for name in "${arms[@]}"; do
     stage=$source_candidate
     case "$name" in
         main) stage=$source_main ;;
-        joint|g5_w4|g7_w8) stage=$source_joint ;;
+        joint|g5_w4|g7_w8|global_posted) stage=$source_joint ;;
+        independent_cq|late_heavy|heavy_first|packet_1024|packet_2048) stage=$source_terminal ;;
     esac
     run="$out/$name"
     mkdir "$run"
-    printf 'arm=%s plan=%s row_order=%s post_aivs=%s owners=%s\n' \
-        "$name" "${plan:-main}" "${order:-identity}" "$post_aivs" "${owners:-implicit}" | tee "$run/arm.txt"
+    printf 'arm=%s plan=%s row_order=%s post_aivs=%s owners=%s miss=%s terminal_mode=%s\n' \
+        "$name" "${plan:-main}" "${order:-identity}" "$post_aivs" "${owners:-implicit}" \
+        "$arm_miss" "$terminal_mode" | tee "$run/arm.txt"
     (
-        unset KVIP_V2_WAVE_PLAN KVIP_V2_ROW_ORDER KVIP_V2_ROW_MISSES KVIP_V2_POST_OWNERS
+        unset KVIP_V2_WAVE_PLAN KVIP_V2_ROW_ORDER KVIP_V2_ROW_MISSES KVIP_V2_POST_OWNERS KVIP_V2_TERMINAL_MODE
         if [[ -n "$plan" ]]; then export KVIP_V2_WAVE_PLAN="$plan"; fi
         if [[ -n "$order" ]]; then export KVIP_V2_ROW_ORDER="$order"; fi
-        if [[ -n "$row_misses" ]]; then export KVIP_V2_ROW_MISSES="$row_misses"; fi
+        if [[ -n "$arm_row_misses" ]]; then export KVIP_V2_ROW_MISSES="$arm_row_misses"; fi
         if [[ -n "$owners" ]]; then export KVIP_V2_POST_OWNERS="$owners"; fi
+        if (( terminal_mode )); then export KVIP_V2_TERMINAL_MODE="$terminal_mode"; fi
         exec "$python" -B "$stage/tests/operators/lifetch/test_lifetch.py" "${fixture[@]}" \
-            --post-aiv-count "$post_aivs" --kvaf-root "$kvaf" --kvaf-server "$KVAF_SERVER" --output "$run"
+            --miss-percent "$arm_miss" --post-aiv-count "$post_aivs" \
+            --kvaf-root "$kvaf" --kvaf-server "$KVAF_SERVER" --output "$run"
     ) 2>&1 | tee "$run/runner.log"
 done
 report_args=("$out")

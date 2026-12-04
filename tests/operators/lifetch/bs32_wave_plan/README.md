@@ -1,5 +1,25 @@
 # MR55 BS32 逐波分核实验
 
+## W8 独立排 CQ、异质重排和 WQE 组包
+
+```bash
+bash run_a5.sh --terminal-ab --trace
+```
+
+六臂共用 W8 七组核表 `32,28,28,24,24,24,24,18`，BS32、Q4、H128K、R16K、seed 43。每臂默认预热 4 次、计时 20 次。每个对比只使用对应的同工作量臂。
+
+| 对比 | 固定负载 | 变量 |
+| --- | --- | --- |
+| `global_posted` / `independent_cq` | 全请求名义 miss 10% | 终止 CQ 排空顺序 |
+| `late_heavy` / `heavy_first` | 28 个请求 miss 5%，4 个请求 miss 85% | 重请求从 W8 移到 W4 |
+| `late_heavy` / `packet_1024` / `packet_2048` | 同一异质请求顺序，重请求留 W8 | W8 去重后 WQE 门铃批量和 AIV 分发 |
+
+独立 CQ 臂在一个 Post 组完成本组最后一次 `Posted` 汇合后排空本组 Jetty，并保留全组 `Posted` 汇合和组内全部 CQ 状态校验后才发布最终结果。各组沿用自己的队列信用和传输错误传播。
+
+包实验每个发送 AIV 继续使用一个独占 Jetty。W1–W7 沿用 q0 单发送。W8 先得到相同的跨 Q 去重列表，从剩余 Get 中按不超过 1024 或 2048 的最大 2 的幂取块，按 Q0–Q3 轮分。每一块的全部 WQE 写齐后敲一次门铃。每条发送队列仍按请求完成回收 CQ。每臂输出实际包长和 WQE 数，可核验是否达到配置档位。
+
+`summary.json` 含 KV-ready、整批最终 CQ、末波字节和 CQ 窗口；`transport_payload.csv` 含逐 Post 组、逐波和末波发送 AIV 的 WQE 数、最大包长、包数和 KV 字节。Perfetto 用 `v2_business_trace.json`，搜索 `All Score ready` 对齐后，查看 `First WQE` 和收尾 CQ。CQ 使用软件观察时标，有效吞吐包含提交和等待。
+
 ## 固定 24／W4 五组／W8 七组
 
 ```bash
