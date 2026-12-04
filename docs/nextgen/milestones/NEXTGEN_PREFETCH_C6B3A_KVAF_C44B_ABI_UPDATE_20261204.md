@@ -38,12 +38,14 @@ KVIP `scripts/build.py` 已更新：
 
 `.github/workflows/kvaf-main-c44b-overlay-preflight.yml`
 
-成功运行：
+最新成功运行：
 
-- Workflow run: `47254935100`
-- Run number: `4`
-- 验证提交: `d2a3d24d184c320b09e6da182cd2210d1373c766`
+- Workflow run: `47256256577`
+- Run number: `11`
+- 验证提交: `d17bed8f99c28e333cda31a6895e9ab0549611c1`
 - 结果：PASS
+
+该运行覆盖了当前 KVIP Adapter 的 `get_execution_resources()` 接入、per-QueueView READ 预算分配、KVAF Args budget offset=108 和更新后的 Python 语法检查。此前 run 4 的结果已被本次 run 11 覆盖。
 
 通过项目：
 
@@ -54,6 +56,8 @@ KVIP `scripts/build.py` 已更新：
 5. KVAF Entity V2 ABI 可识别。
 6. KVIP Host ABI Probe 使用当前 KVAF 头文件编译成功。
 7. Python preflight 脚本语法检查通过。
+8. KVIP Adapter 使用 KVAF public `get_execution_resources()`。
+9. 全局 READ 预算按 80 个 QueueView 分配；Host ABI Probe 确认 Args budget 字段 offset=108。
 
 该 CI 只执行源码补丁、Host C++ ABI Probe 和 Python 语法检查；不包含 CANN 编译、不分配 A5 NPU 内存、不建立真实 URMA、不提交 WQE、不消费 CQ，也不代表设备运行时 PASS。
 
