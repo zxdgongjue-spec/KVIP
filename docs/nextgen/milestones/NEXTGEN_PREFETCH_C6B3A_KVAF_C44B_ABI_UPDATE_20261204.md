@@ -84,7 +84,12 @@ Entity V2 关键字段偏移：
 | `local_hbm_size` | 40 |
 | `registered_base` | 136 |
 | `reserved[6]` | 144 |
-| `KvafExecuteBatchGetKernelArgs.batch_get_max_inflight_total` | 108 |
+
+Args V2 budget 字段偏移：
+
+| Field | Offset |
+|---|---:|
+| `batch_get_max_inflight_total` | 108 |
 
 必须注意：历史 KVAF `1c131038` 的 Entity 尾部是 `reserved[7]`，没有 `registered_base`。不能继续使用旧 R11 ABI Manifest、旧 Header SHA 或旧 Entity 解释来验证 c44b0d15。
 
