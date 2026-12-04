@@ -95,6 +95,8 @@ FinalStatus 容量直接使用 lease.sizes["status"]，不得在 Fixture 中硬�
 
 Address Table/Validity 使用与生产形状一致的全零占位数据。其原因是本阶段只验证对象图，不执行 Service；后续 NoWork Eager 必须先由 Candidate 产生 candidate_count=0，Service 才会在地址表读取前进入 NoWork 分支。
 
+本阶段不调用 KVIP/AscendC Operator Kernel EntryPoint。注意：生产 Python 构造器中的 Tensor 初始化、zero/fill、copy 和 QueryInputs 准备可能触发 PyTorch NPU Runtime Kernel；本阶段的零 Kernel 统计仅指 KVIP/AscendC Operator EntryPoint，不代表设备上完全没有 NPU Runtime Kernel。
+
 本阶段不调用：
 
 - Finalize
@@ -166,7 +168,7 @@ python3 -u \
 - C6B3A_PRODUCTION_LIFETCH_BINDING_PASS
 - C6B3A_STREAMING_WORKSPACE_POINTER_PASS
 - C6B3A_CONTEXT_ALIAS_AUDIT_PASS
-- C6B3A_NO_KERNEL_LAUNCH=1
+- C6B3A_NO_KVIP_KERNEL_ENTRYPOINT=1
 - NEXTGEN_PREFETCH_C6B3A3_LIVE_OBJECT_GRAPH_PASS
 
 同时检查 JSON 报告：
@@ -176,7 +178,8 @@ python3 -u \
 - kvaf.queue_args_pointer_images_checked == 320
 - abi.update_binding_words == 28
 - abi.finalize_binding_words == 16
-- kernel_launches == 0
+- kvip_operator_kernel_launches == 0
+- torch_npu_tensor_ops_may_launch_runtime_kernels == true
 - wqe_submissions == 0
 - cq_consumptions == 0
 

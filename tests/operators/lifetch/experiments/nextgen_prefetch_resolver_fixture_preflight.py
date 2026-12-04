@@ -846,7 +846,8 @@ def main() -> None:
             "kernel_entrypoints_invoked": [],
             "wqe_submissions": 0,
             "cq_consumptions": 0,
-            "kernel_launches": 0,
+            "kvip_operator_kernel_launches": 0,
+            "torch_npu_tensor_ops_may_launch_runtime_kernels": True,
             "device_actions": [
                 "real KVAF Runtime link/initialize",
                 "real KVAF Get lease and output registration",
@@ -854,12 +855,15 @@ def main() -> None:
                 "production LIFetchBinding/DirectIndexUpdate/StreamingLIFetchForward construction",
                 "NPU allocations and tensor initialization",
                 "pinned-host-to-device ABI header/Args copies",
+                "PyTorch NPU tensor initialization may dispatch runtime kernels",
                 "stream synchronization and pointer-image readback",
             ],
             "scope": (
                 "Production Host/Device object graph preflight only. No KVIP or AscendC "
-                "kernel entrypoint, Finalize, Candidate, Prefetch Service, Resolver, WQE "
-                "submission or CQ consumption was invoked. The remote address table is "
+                "operator kernel entrypoint, Finalize, Candidate, Prefetch Service, Resolver, WQE "
+                "submission or CQ consumption was invoked. PyTorch tensor initialization "
+                "and copies may dispatch NPU runtime kernels; no KVIP operator entrypoint "
+                "was invoked. The remote address table is "
                 "intentionally all-invalid because this fixture must take candidate_count=0. "
                 "This is not a NoWork Resolver Eager PASS or real transport PASS."
             ),
@@ -871,7 +875,7 @@ def main() -> None:
         print("C6B3A_PRODUCTION_LIFETCH_BINDING_PASS", flush=True)
         print("C6B3A_STREAMING_WORKSPACE_POINTER_PASS", flush=True)
         print("C6B3A_CONTEXT_ALIAS_AUDIT_PASS", flush=True)
-        print("C6B3A_NO_KERNEL_LAUNCH=1", flush=True)
+        print("C6B3A_NO_KVIP_KERNEL_ENTRYPOINT=1", flush=True)
         print("NEXTGEN_PREFETCH_C6B3A3_LIVE_OBJECT_GRAPH_PASS", flush=True)
         print(f"REPORT={args.output.resolve()}", flush=True)
 
