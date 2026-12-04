@@ -309,7 +309,7 @@ The corrected implementation preserves the original 16-word Ready record and add
 
 The sidecar is allocated only for an instrumented diagnostic replay. Normal graph runs pass a null `scoreTrace` pointer and keep `postTrace=0`; no AIC timestamp reads/writes or sidecar allocation occur. The Ready record size, ReadyWord stride, and reset footprint remain unchanged. Existing ScoreBindings fields retain their offsets; the optional pointer is appended after the existing packed scalar fields. This is an internal binding extension only: the exported `lifetch_v2_launch` signature and all pre-existing field offsets remain unchanged; the binding payload appends one optional pointer, set to zero for normal runs.
 
-These intervals include each side's QLI cross-core synchronization and pipeline waits. They are ScoreRange-side elapsed intervals, not isolated MMAD or vector instruction times. Device ticks are retained without converting to microseconds until the counter frequency is verified.
+These intervals include each side's QLI cross-core synchronization and pipeline waits. They are ScoreRange-side elapsed intervals, not isolated MMAD or vector instruction times. Device ticks are retained without converting to microseconds until the counter frequency is verified. The current report does not claim that AIC and AIV absolute timestamps share a verified epoch/frequency; compare durations within each engine and do not infer cross-engine overlap from the HTML timeline until that alignment is checked.
 
 ### 11.3 Active-Q diagnostic fixture
 
@@ -318,8 +318,8 @@ Commits `2db284721d5308a443c2431ae7070c2a1f8e9757` and `c6581f04238f28e0c03eae07
 - inactive Q lanes with zero visible length and correctness checks that require no TopK IDs;
 - a profile option that skips the current Q4-only native LIDU/Fetch serial comparison;
 - a diagnostic native QLI TopK reference for Q1/Q2/Q3/Q4, comparing score multisets rather than exact IDs so tied cutoffs remain valid;
-- extraction of per-AIC and per-AIV intervals, assigned tile ranges, P50/P90/P99/max durations, and ticks-per-tile summaries grouped by active Q and S2 tile count;
-- an HTML per-core timeline with AIC and its two AIV intervals.
+- extraction of per-AIC and per-AIV intervals, assigned tile ranges, P50/P90/P99/max durations, and ticks-per-tile summaries grouped by active Q and S2 tile count; AIV lane 0 and lane 1 are summarized separately;
+- an HTML per-core timeline with AIC and its two AIV intervals; the JSON marks cross-engine clock alignment as unverified.
 
 The CPU-only contract test is `tests/operators/lifetch/experiments/lifetchv2_score_profile_contract_test.py`. It validates active-Q vector handling, QLI padded-M geometry, AIV row splitting, AIC interval extraction, per-core tile attribution, and summary grouping.
 
