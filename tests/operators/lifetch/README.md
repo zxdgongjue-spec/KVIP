@@ -205,9 +205,9 @@ done
 
 Each completed case writes **v2_timeline.json** and **v2_core_timeline.html**. The JSON includes:
 
-- **score_aic_intervals**: per-request/per-AIC ScoreRange intervals;
-- **score_producers**: per-request/per-AIV intervals;
-- **score_profile_summary**: P50/P90/P99/max ticks grouped by active Q and S2 tile count;
+- **score_aic_intervals**: per-request/per-AIC ScoreRange intervals with assigned S2 tile ranges;
+- **score_producers**: per-request/per-AIV intervals with assigned S2 tile ranges;
+- **score_profile_summary**: P50/P90/P99/max ticks and ticks-per-tile, grouped by active Q and S2 tile count;
 - **aic_mmad_m** and **aiv_query_rows**: source-derived QLI geometry for each request.
 
 Run the CPU-only profile contract before using the NPU:
