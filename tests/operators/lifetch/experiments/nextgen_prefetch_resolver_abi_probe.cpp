@@ -160,7 +160,7 @@ int main() {
     ENTITY(local_token_value); ENTITY(sq_va); ENTITY(sq_db_va); ENTITY(jetty_id);
     ENTITY(sq_depth); ENTITY(tp_id); ENTITY(wqe_size); ENTITY(remote_eid);
     ENTITY(cq_va); ENTITY(cq_db_va); ENTITY(jfc_id); ENTITY(cq_depth);
-    ENTITY(cqe_size); ENTITY(reserved0); ENTITY(reserved);
+    ENTITY(cqe_size); ENTITY(reserved0); ENTITY(registered_base); ENTITY(reserved);
 #undef ENTITY
     OFF(KvafBatchGetCoreStatus, magic);
     OFF(KvafBatchGetCoreStatus, processed_request_count);
