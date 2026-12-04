@@ -12,6 +12,7 @@ namespace lifetchv2 {
 
 constexpr uint32_t kMaxBatch = 32;
 constexpr uint32_t kScoreTileTokens = 128;
+constexpr uint32_t kLifetchTopK = 2048;
 constexpr uint32_t kScoreAlignmentTiles = 16;
 constexpr uint32_t kVectorsPerCube = 2;
 constexpr uint32_t kReadyWords = 16;  // One cache line per scoring AIV.
@@ -76,7 +77,10 @@ LIFETCH_V2_DEVICE inline uint64_t OrderScoreRows(const RoundSchedule& schedule,
     const uint32_t count = schedule.RowCount(round);
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t length = lengths[i];
-        const uint32_t tiles = length / kScoreTileTokens + (length % kScoreTileTokens != 0);
+        // Every visible token is selected for short rows. Both the score
+        // producer and Post use this plan, so Post won't wait for a score.
+        const uint32_t tiles = length <= kLifetchTopK ? 0 :
+            length / kScoreTileTokens + (length % kScoreTileTokens != 0);
         uint32_t rank = i;
         while (rank && ordered[rank - 1].tiles > tiles) {
             ordered[rank] = ordered[rank - 1];

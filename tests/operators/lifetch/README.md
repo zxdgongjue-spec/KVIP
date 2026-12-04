@@ -133,7 +133,7 @@ source scripts/env.sh
 python tests/operators/lifetch/test_lifetch.py bench \
   --operator lifetchv2 --transport urma --input synthetic \
   --kvaf-server 127.0.0.1:28885 --device 4 \
-  --batches 16,32 --batch-per-round 8 --post-aiv-count 16 \
+  --batches 16,32 --batch-per-round 4 --post-aiv-count 16 \
   --queries 4 --index-heads 32 --history 131072 --resident 16384 \
   --miss-percent 5 --warmup 4 --iterations 20 --timeout-seconds 300
 ```

@@ -328,7 +328,7 @@ __aicore__ inline void QLIMatmul<QLIT>::KeyNd2NzForPA(uint64_t s2L1RealSize, uin
         uint64_t s2BlkId = (s2L1Offset + qliS2GmOffset) / qliCubeConstInfo.kCacheBlockSize;
         uint64_t s2BlkOffset = (s2L1Offset + qliS2GmOffset) % qliCubeConstInfo.kCacheBlockSize;
         uint64_t keyGmOffset =
-            blkTableGm_.GetValue(qliCubeRunInfo.bIdx * qliCubeConstInfo.maxBlockNumPerBatch + s2BlkId) *
+            blkTableGm_.GetValue(qliCubeRunInfo.pageTableOffset + s2BlkId) *
                 qliCubeConstInfo.keyStride0 +
             s2BlkOffset * qliCubeConstInfo.headDim;
 

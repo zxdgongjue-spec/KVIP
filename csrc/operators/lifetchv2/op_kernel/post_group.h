@@ -64,10 +64,23 @@ __aicore__ inline void PublishPost(__gm__ uint32_t* state, uint32_t stage,
 }
 
 #include "terminal_pack.h"
+#include "follower_gather.h"
+
+// Same ABC ring addressing as V1's DirectTailSlot.
+struct TailRange {
+    uint32_t begin, end, capacity;
+};
+
+__simt_callee__ inline uint32_t V2TailSlot(uint32_t token, uint32_t resident, TailRange tail) {
+    if (token >= tail.begin && token < tail.end && token - tail.begin < tail.capacity) {
+        return resident + token % tail.capacity;
+    }
+    return UINT32_MAX;
+}
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PrepareV2Misses(
-    __ubuf__ uint32_t* ids, uint32_t valid, uint32_t length, uint32_t resident,
-    __gm__ uint32_t* residentMap, __ubuf__ uint32_t* input,
+    __ubuf__ uint32_t* ids, uint32_t valid, uint32_t length, uint32_t resident, uint32_t mapLength,
+    __gm__ uint32_t* residentMap, __gm__ uint32_t* lruBitmap, TailRange tail, __ubuf__ uint32_t* input,
     __ubuf__ uint32_t* counter) {
     const uint32_t thread = AscendC::Simt::GetThreadIdx();
     const uint32_t lane = thread % 32;
@@ -75,11 +88,13 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PrepareV2Misses(
         const uint32_t pos = base + lane;
         const bool active = pos < valid;
         const uint32_t token = active ? ids[pos] : 0;
-        const bool validToken = active && token < length;
-        const uint32_t slot = validToken ? asc_ldcg(residentMap + token) : UINT32_MAX;
+        const uint32_t abcSlot = active && token < length ? V2TailSlot(token, resident, tail) : UINT32_MAX;
+        const bool validToken = active && token < length && (token < mapLength || abcSlot != UINT32_MAX);
+        const uint32_t slot = validToken && abcSlot == UINT32_MAX ? asc_ldcg(residentMap + token) : abcSlot;
         const uint32_t invalid = asc_ballot(active && !validToken);
         if (lane == 0 && invalid) asc_atomic_or(counter + 8, 1U);
-        const bool miss = validToken && slot >= resident;
+        const bool miss = validToken && abcSlot == UINT32_MAX && (slot >= resident ||
+            (lruBitmap && (asc_ldcg(lruBitmap + slot / 32) & (1U << (slot % 32)))));
         const uint32_t mask = asc_ballot(miss);
         uint32_t start = 0;
         if (lane == 0 && mask) start = asc_atomic_add(counter, __popc(mask));
@@ -89,17 +104,64 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PrepareV2Misses(
     }
 }
 
+// Adapt V1's protected-slot bitmap: keep the candidate prefix and add
+// slots that neither belong to it nor hold a selected resident token.
+__simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ExtendV2Lru(
+    __gm__ uint32_t* selected, const __gm__ uint32_t* modelRows, uint32_t row,
+    __gm__ uint32_t* map, uint32_t history,
+    __gm__ uint32_t* lru, uint32_t capacity, uint32_t resident, uint32_t unique, TailRange tail,
+    __gm__ uint32_t* tokens, __gm__ uint32_t* destinations, __gm__ uint32_t* pending,
+    __ubuf__ uint32_t* bitmap, __ubuf__ uint32_t* status) {
+    const uint32_t thread = AscendC::Simt::GetThreadIdx();
+    const uint32_t words = (resident + 31) / 32;
+    for (uint32_t word = thread; word < words; word += 512) bitmap[word] = 0;
+    asc_syncthreads();
+    for (uint32_t i = thread; i < capacity; i += 512) {
+        const uint32_t slot = asc_ldcg(lru + i);
+        if (slot < resident) asc_atomic_or(bitmap + slot / 32, 1U << (slot % 32));
+    }
+    for (uint32_t i = thread; i < lifetchv2::kRowTopK; i += 512) {
+        const uint64_t index = modelRows ? uint64_t(modelRows[row * 4 + i / kTopK]) * kTopK + i % kTopK :
+            uint64_t(row) * lifetchv2::kRowTopK + i;
+        const uint32_t token = asc_ldcg(selected + index);
+        const uint32_t slot = token < history && V2TailSlot(token, resident, tail) == UINT32_MAX ?
+            asc_ldcg(map + token) : UINT32_MAX;
+        if (slot < resident) asc_atomic_or(bitmap + slot / 32, 1U << (slot % 32));
+    }
+    asc_syncthreads();
+    if (thread == 0) {
+        uint32_t ordinal = capacity;
+        for (uint32_t word = 0; word < words && ordinal < unique; ++word) {
+            uint32_t available = ~bitmap[word];
+            while (available && ordinal < unique) {
+                const uint32_t slot = word * 32 + uint32_t(__ffs(int32_t(available)) - 1);
+                if (slot >= resident) break;
+                const uint32_t token = asc_ldcg(tokens + ordinal);
+                asc_stcg(destinations + ordinal, slot);
+                asc_stcg(pending + token, slot);
+                ++ordinal;
+                available &= available - 1;
+            }
+        }
+        *status = ordinal == unique ? 0U : static_cast<uint32_t>(lifetchv2::LiduStatus::InsufficientSlots);
+        asc_threadfence();
+    }
+}
+
 // Resolve output slots and validate the packed read addresses in one pass.
+template<bool Interleaved>
 __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
     __ubuf__ uint32_t* ids, uint32_t valid, __gm__ uint32_t* mapping,
     uint32_t owned, __gm__ uint32_t* tokens, __gm__ uint64_t* addresses, __ubuf__ uint32_t* status,
-    uint64_t remoteBase, uint64_t maxOffset, uint32_t invalid) {
+    uint64_t remoteBase, uint64_t maxOffset, uint32_t invalid,
+    __ubuf__ uint32_t* sfa, uint32_t width, uint32_t lane) {
     for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < kTopK; i += 512) {
         uint32_t entry = i < valid ? ids[i] : UINT32_MAX;
         if (entry != UINT32_MAX && (entry & lifetchv2::kMissTokenTag)) {
             entry = asc_ldcg(mapping + (entry & ~lifetchv2::kMissTokenTag));
         }
         ids[i] = entry;
+        if constexpr (Interleaved) sfa[i] = entry == UINT32_MAX ? entry : entry * width + lane;
         if (i < owned) {
             const uint32_t token = asc_ldcg(tokens + i);
             const uint64_t address = asc_ldcg(addresses + token);
@@ -113,23 +175,52 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void LoadPostChunk(
     __gm__ uint32_t* tokens, __gm__ uint32_t* destinations, __gm__ uint64_t* addresses,
-    uint32_t count, uint32_t outputBase, __ubuf__ uint32_t* slots,
+    uint32_t count, uint32_t outputBase, uint32_t slotStep, __ubuf__ uint32_t* slots,
     __ubuf__ uint32_t* lo, __ubuf__ uint32_t* hi) {
     for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < count; i += 256) {
         const uint64_t address = asc_ldcg(addresses + asc_ldcg(tokens + i));
-        slots[i] = outputBase + asc_ldcg(destinations + i);
+        slots[i] = outputBase + asc_ldcg(destinations + i) * slotStep;
         lo[i] = uint32_t(address);
         hi[i] = uint32_t(address >> 32);
     }
 }
 
+__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void PublishServiceStatus(
+    __gm__ uint32_t* status, uint32_t value) {
+    if (!AscendC::Simt::GetThreadIdx()) asc_stcg(status, value);
+}
+
+__aicore__ inline void WriteServiceSlots(const __gm__ lifetchv2::OwnerStateLayout* layout,
+    uint64_t base, AscendC::LocalTensor<uint32_t> slots, AscendC::LocalTensor<uint32_t> converted) {
+    AscendC::GlobalTensor<uint32_t> dst;
+    dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(layout->lruOutput) + base);
+    AscendC::DataCopy(dst, slots, kTopK);
+    if (layout->sfaOutput) {
+        dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(layout->sfaOutput) + base);
+        AscendC::DataCopy(dst, converted, kTopK);
+    }
+}
+
 __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
-    const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history) {
+    const __gm__ lifetchv2::GatherBindings* gather,
+    const __gm__ lifetchv2::OwnerStateLayout* ownerState,
+    const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history, uint32_t tailStride = 2) {
     using namespace AscendC;
     using namespace lifetchv2;
     const uint32_t group = lane / kQueries, q = lane % kQueries;
     const uint32_t groups = schedule.postAivs / kQueries;
     if (group >= schedule.batchPerRound) return;
+    lifetchv2::GatherBindings gatherConfig{};
+    uint32_t localGatherPrefix = 0;
+    const uint32_t activeGroups = Shorter(groups, schedule.batchPerRound);
+    if (gather && q == 1) {
+        gatherConfig = {gather->indices, gather->offsets, gather->outputIndices, gather->count,
+            gather->capacity, gather->layerGroups, gather->ownerGroup, gather->qcap};
+    }
+    const uint32_t mapStride = ownerState ? ownerState->tokenStride : history;
+    const uint32_t mapLength = ownerState ? ownerState->tokenCapacity : history;
+    const uint32_t inverseStride = ownerState ? ownerState->slotStride : args->resident;
+    const uint32_t addressStride = ownerState ? ownerState->addressStride : history;
     constexpr uint32_t tile = kScoreTileTokens;
     const uint64_t stride = uint64_t((history + tile - 1) / tile) * tile;
 
@@ -150,11 +241,18 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
 
     GlobalTensor<uint16_t> scores;
     scores.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(args->scores));
+    const auto modelRows = ownerState ?
+        reinterpret_cast<__gm__ const uint32_t*>(ownerState->modelRows) : nullptr;
+    auto selectedBase = reinterpret_cast<__gm__ uint32_t*>(modelRows ?
+        ownerState->logicalOutput : args->selected);
     GlobalTensor<uint32_t> selected;
-    selected.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->selected));
+    selected.SetGlobalBuffer(selectedBase);
+    uint64_t modelBases[kMaxBatch]{};
     auto queryLengths = reinterpret_cast<__gm__ const uint32_t*>(args->queryLengths);
     auto keyLengths = reinterpret_cast<__gm__ const uint32_t*>(args->keyLengths);
     auto queryEnds = reinterpret_cast<__gm__ const uint32_t*>(args->queryEnds);
+    const auto rowOwners = reinterpret_cast<__gm__ const uint32_t*>(args->rowOwners);
+    const auto tailBounds = reinterpret_cast<__gm__ const uint32_t*>(args->tailBounds);
     auto readyFlags = reinterpret_cast<__gm__ uint64_t*>(args->ready);
     auto allState = reinterpret_cast<__gm__ uint32_t*>(args->postState);
     auto trace = reinterpret_cast<__gm__ PostTrace*>(args->postTrace);
@@ -226,17 +324,19 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             const uint32_t visible = q < queryLengths[row] ?
                 (queryEnds ? Shorter(length, queryEnds[index]) : length) : 0;
             const uint32_t valid = Shorter(visible, kTopK);
+            const uint64_t qBase = uint64_t(index) * kTopK;
+            const uint64_t selectedBaseOffset = modelRows ? uint64_t(modelRows[index]) * kTopK : qBase;
+            if (modelRows) modelBases[row] = selectedBaseOffset;
             const bool topkDetail = timings && timings->topkDetail;
             uint64_t topkTicks[3]{};
             auto ids = select.Select(scores[uint64_t(index) * stride], visible, topkDetail ? topkTicks : nullptr, post.ReinterpretCast<uint16_t>());
             const auto writeBegin = topkDetail ? GetSystemCycle() : 0;
             const auto idsUb = reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr());
             const uint64_t rowBase = uint64_t(row) * kRowTopK;
-            const uint64_t qBase = uint64_t(index) * kTopK;
             const uint64_t mapBase = uint64_t(row) * history;
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            DataCopy(selected[qBase], ids, kTopK);
+            DataCopy(selected[selectedBaseOffset], ids, kTopK);
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
             if (topkDetail) {
@@ -248,23 +348,39 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             if (timings) timings->topkDone = GetSystemCycle();
 
-            auto map = reinterpret_cast<__gm__ uint32_t*>(args->tokenToSlot) + mapBase;
+            const uint32_t owner = rowOwners ? rowOwners[row] : row;
+            const uint32_t tableRow = ownerState ? owner : row;
+            auto map = reinterpret_cast<__gm__ uint32_t*>(args->tokenToSlot) + uint64_t(tableRow) * mapStride;
             auto pending = reinterpret_cast<__gm__ uint32_t*>(args->pendingSlots) + mapBase;
             auto tokens = reinterpret_cast<__gm__ uint32_t*>(args->uniqueTokens) + rowBase;
             auto destinations = reinterpret_cast<__gm__ uint32_t*>(args->destinations) + rowBase;
             auto lru = reinterpret_cast<__gm__ uint32_t*>(args->lru) + uint64_t(row) * args->lruCount;
-            auto addresses = reinterpret_cast<__gm__ uint64_t*>(args->addresses) + mapBase;
-            const uint64_t outputBase = uint64_t(row) * args->outputStride;
+            auto addresses = reinterpret_cast<__gm__ uint64_t*>(args->addresses) +
+                uint64_t(tableRow) * addressStride;
+            const uint32_t slotStep = args->outputSlotStep ? uint32_t(args->outputSlotStep) : 1U;
+            const uint64_t outputBase = uint64_t(owner) * args->outputStride * slotStep;
+            TailRange tail{};
+            if (tailBounds && queryLengths[row]) {
+                tail = {tailBounds[row * tailStride], tailBounds[row * tailStride + 1],
+                        args->outputStride > args->resident ? args->outputStride - args->resident : 0U};
+            }
             const uint32_t tokenBytes = args->tokenBytes;
             const uint32_t capacity = args->lruCount;
+            const auto bitmap = args->lruBitmap ?
+                reinterpret_cast<__gm__ uint32_t*>(args->lruBitmap) +
+                    uint64_t(row) * ((args->resident + 31) / 32) : nullptr;
             Duplicate(control, 0U, 16);
             PipeBarrier<PIPE_ALL>();
             auto workers = Simt::Dim3{512,1,1};
-            Simt::VF_CALL<PrepareV2Misses>(workers, idsUb, valid, visible, args->resident, map,
+            Simt::VF_CALL<PrepareV2Misses>(workers, idsUb, valid, visible, args->resident, mapLength, map, bitmap, tail,
                 reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), controlUb);
             PipeBarrier<PIPE_ALL>();
             uint32_t status = control.GetValue(8);
-            if (outputBase + args->resident > UINT32_MAX) status |= 1U;
+            const uint64_t outputEnd = outputBase + uint64_t(tail.begin < tail.end ? args->outputStride : args->resident) * slotStep;
+            if (outputEnd > UINT32_MAX || (tail.begin < tail.end &&
+                    (!tail.capacity || !tokenBytes || outputEnd > leaderEntity->local_hbm_size / tokenBytes))) {
+                status |= static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
+            }
             const uint32_t misses = status ? 0 : control.GetValue(0);
             uint32_t unique = 0;
             {
@@ -273,7 +389,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 Simt::VF_CALL<PackUniqueLocal>(workers,
                     reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), misses, q, pending,
                     reinterpret_cast<__ubuf__ uint32_t*>(packed.GetPhyAddr()), controlUb,
-                    state + kCursorLine * kPostWords, lru, capacity, tokens, destinations,
+                    state + kCursorLine * kPostWords, lru, capacity, args->resident, tokens, destinations,
                     templateWords, reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()), state);
                 PipeBarrier<PIPE_ALL>();
                 unique = control.GetValue(13);
@@ -281,9 +397,19 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             // Pack published a dense row-wide list. The Q that discovered a
             // miss no longer determines which Jetty sends or commits it.
-            if (unique > capacity || unique > kQueries * kTopK) {
-                status |= static_cast<uint32_t>(LiduStatus::InsufficientSlots);
-                unique = 0;
+            if (unique > capacity) {
+                if (!q) {
+                    Simt::VF_CALL<ExtendV2Lru>(workers,
+                        selectedBase, modelRows, row, map, mapLength,
+                        lru, capacity, args->resident, unique, tail, tokens, destinations, pending,
+                        reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), controlUb + 8);
+                    PipeBarrier<PIPE_ALL>();
+                    PublishPost(own, SlotsExpanded, control.GetValue(8), 0);
+                } else {
+                    WaitPost(state, SlotsExpanded, 1, control);
+                    status |= control.GetValue(0);
+                }
+                if (!q) status |= control.GetValue(8);
             }
             const uint32_t begin = unique * q / kQueries;
             const uint32_t count = unique * (q + 1) / kQueries - begin;
@@ -293,7 +419,6 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             if (!status && !q && unique) {
                 const uint32_t depth = entity->sq_depth;
                 const uint64_t used = nextHead - retiredHead;
-                const uint64_t outputEnd = outputBase + args->resident;
                 const auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
                 if (depth < 2 || (depth & (depth - 1)) || entity->cq_depth <= requestWindow ||
                     used >= depth || unique >= depth - used) {
@@ -309,17 +434,30 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             if (!status) {
                 Duplicate(control[8], 0U, 8);
                 PipeBarrier<PIPE_ALL>();
-                Simt::VF_CALL<EmitV2Slots>(workers, idsUb, valid, pending,
-                    count, tokens + begin, addresses, controlUb + 8,
-                    leaderEntity->remote_host_ddr_address,
-                    leaderEntity->remote_host_ddr_size >= tokenBytes ? leaderEntity->remote_host_ddr_size - tokenBytes : 0,
-                    static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress));
+                const uint64_t remoteBase = leaderEntity->remote_host_ddr_address;
+                const uint64_t remoteSize = leaderEntity->remote_host_ddr_size;
+                const uint64_t maxOffset = remoteSize >= tokenBytes ? remoteSize - tokenBytes : 0;
+                constexpr auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
+                if (modelRows && ownerState->sfaOutput) {
+                    Simt::VF_CALL<EmitV2Slots<true>>(workers, idsUb, valid, pending,
+                        count, tokens + begin, addresses, controlUb + 8, remoteBase, maxOffset, invalid,
+                        reinterpret_cast<__ubuf__ uint32_t*>(post.GetPhyAddr()), ownerState->sfaWidth, ownerState->sfaLane);
+                } else {
+                    Simt::VF_CALL<EmitV2Slots<false>>(workers, idsUb, valid, pending,
+                        count, tokens + begin, addresses, controlUb + 8, remoteBase, maxOffset, invalid,
+                        nullptr, 0U, 0U);
+                }
                 PipeBarrier<PIPE_ALL>();
                 status = control.GetValue(8);
-                GlobalTensor<uint32_t> slots;
-                slots.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->outputSlots));
-                DataCopy(slots[qBase], ids, kTopK);
-                PipeBarrier<PIPE_ALL>();
+                if (modelRows) {
+                    // WaitPost drains these stores before this lane reuses UB.
+                    WriteServiceSlots(ownerState, selectedBaseOffset, ids, post);
+                } else {
+                    GlobalTensor<uint32_t> slots;
+                    slots.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->outputSlots));
+                    DataCopy(slots[qBase], ids, kTopK);
+                    PipeBarrier<PIPE_ALL>();
+                }
             }
             if (timings) timings->liduDone = GetSystemCycle();
             // Do not overwrite a victim if any of this row's queues or addresses
@@ -329,13 +467,34 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             for (uint32_t i = 0; i < kQueries; ++i) status |= control.GetValue(i);
             // The leader sends the dense list. Each lane installs its own
             // slice after validation; final status is gated on leader CQ.
-            auto inverse = reinterpret_cast<__gm__ uint32_t*>(args->slotToToken) + uint64_t(row) * args->resident;
+            auto inverse = reinterpret_cast<__gm__ uint32_t*>(args->slotToToken) + uint64_t(tableRow) * inverseStride;
             uint64_t firstWqe = 0, loadTicks = 0, submitTicks = 0;
-            if (!status && q && count) {
+            const bool installFollowerSlots = !status && q && count;
+            // Descriptor conversion reads the validated plan. Start it alongside
+            // the leader's WQE construction before installing this lane's map slice.
+            if (gather && q == 1) {
+                const auto start = trace ? GetSystemCycle() : 0;
+                const bool finalRow = local + groups >= n &&
+                    (round + 1 == schedule.RoundCount() || group >= schedule.RowCount(round + 1));
+                const uint32_t finalGroups = finalRow ? activeGroups : 0U;
+                if (BuildFollowerRow(gatherConfig, allState, tokens, destinations, row, schedule.batch,
+                    owner, uint32_t(outputBase), slotStep, unique, status, finalGroups,
+                    activeGroups == 1 ? &localGatherPrefix : nullptr, control)) {
+                    status |= static_cast<uint32_t>(LiduStatus::GatherCapacity);
+                }
+                if (trace) {
+                    GlobalTensor<uint64_t> phase;
+                    phase.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(own));
+                    phase.SetValue(4, start);
+                    phase.SetValue(5, GetSystemCycle());
+                }
+            }
+            if (installFollowerSlots) {
                 const auto threads = Simt::Dim3{kLiduThreads,1,1};
-                Simt::VF_CALL<ClearLiduVictims>(threads, map, inverse, destinations + begin, count, history);
+                Simt::VF_CALL<ClearLiduVictims>(threads, map, inverse, destinations + begin, count, mapLength, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
-                Simt::VF_CALL<InstallLiduSlots>(threads, map, inverse, tokens + begin, destinations + begin, count);
+                Simt::VF_CALL<InstallLiduSlots>(threads, map, inverse, tokens + begin, destinations + begin, count,
+                    args->resident, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
             }
             if (!status && !q && unique) {
@@ -346,7 +505,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     const uint32_t chunk = Shorter(unique - sent, kTopK);
                     const uint64_t loadBegin = timings ? GetSystemCycle() : 0;
                     Simt::VF_CALL<LoadPostChunk>(Simt::Dim3{256,1,1}, tokens + sent, destinations + sent,
-                        addresses, chunk, uint32_t(outputBase),
+                        addresses, chunk, uint32_t(outputBase), slotStep,
                         reinterpret_cast<__ubuf__ uint32_t*>(dest.GetPhyAddr()),
                         reinterpret_cast<__ubuf__ uint32_t*>(lo.GetPhyAddr()),
                         reinterpret_cast<__ubuf__ uint32_t*>(hi.GetPhyAddr()));
@@ -389,15 +548,18 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             if (!status && !q && count) {
                 const auto threads = Simt::Dim3{kLiduThreads,1,1};
-                Simt::VF_CALL<ClearLiduVictims>(threads, map, inverse, destinations + begin, count, history);
+                Simt::VF_CALL<ClearLiduVictims>(threads, map, inverse, destinations + begin, count, mapLength, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
-                Simt::VF_CALL<InstallLiduSlots>(threads, map, inverse, tokens + begin, destinations + begin, count);
+                Simt::VF_CALL<InstallLiduSlots>(threads, map, inverse, tokens + begin, destinations + begin, count,
+                    args->resident, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
             }
-            rowErrors[row] = status;
-            rowMisses[row] = !q && !status ? unique : 0;
-            PublishPost(own, Posted, status, rowMisses[row]);
+            PublishPost(own, Posted, status, !q && !status ? unique : 0);
             WaitPost(state, Posted, kQueries, control);
+            rowErrors[row] = control.GetValue(0) | control.GetValue(1) |
+                control.GetValue(2) | control.GetValue(3);
+            // The leader owns all WQEs for this request.
+            rowMisses[row] = control.GetValue(4);
         }
     }
 
@@ -417,6 +579,14 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         queue->last_error = completion.error;
     }
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
+    auto groupCompletion = allState + group * kStateWords;
+    uint32_t cqError = uint32_t(completion.error);
+    if (!q) {
+        PublishPost(groupCompletion, Completed, rowErrors[group], rowMisses[group], cqError);
+    } else {
+        WaitPost(groupCompletion, Completed, 1, control);
+        cqError = control.GetValue(8);
+    }
     GlobalTensor<uint32_t> statusOut, countOut;
     statusOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->rowStatus));
     countOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->missCounts));
@@ -424,15 +594,24 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
         for (uint32_t local = group; local < n; local += groups) {
             const uint32_t row = first + local, index = row * kQueries + q;
-            auto state = allState + row * kStateWords;
-            PublishPost(state + q * kPostWords, Completed, rowErrors[row], rowMisses[row], uint32_t(completion.error));
-            WaitPost(state, Completed, kQueries, control);
-            uint32_t status = 0, total = 0;
-            for (uint32_t i = 0; i < kQueries; ++i) {
-                status |= control.GetValue(i);
-                const uint32_t count = control.GetValue(4 + i);
-                total += count;
-                if (count && control.GetValue(8 + i)) status |= static_cast<uint32_t>(LiduStatus::TransportFailure);
+            const uint32_t total = rowMisses[row];
+            uint32_t status = rowErrors[row];
+            if (total && cqError) status |= static_cast<uint32_t>(LiduStatus::TransportFailure);
+            if (!q && row != group) {
+                PublishPost(allState + row * kStateWords, Completed, rowErrors[row], total, cqError);
+            }
+            if (modelRows) {
+                if (status) {
+                    Duplicate(post, UINT32_MAX, kTopK);
+                    PipeBarrier<PIPE_ALL>();
+                    WriteServiceSlots(ownerState, modelBases[row], post, post);
+                    PipeBarrier<PIPE_ALL>();
+                }
+                if (!q) {
+                    Simt::VF_CALL<PublishServiceStatus>(Simt::Dim3{32,1,1},
+                        reinterpret_cast<__gm__ uint32_t*>(ownerState->statusOutput) + row, status);
+                    PipeBarrier<PIPE_ALL>();
+                }
             }
             if (trace) {
                 trace[index].cqDone = cqDone;

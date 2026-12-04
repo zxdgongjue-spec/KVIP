@@ -1,5 +1,7 @@
 #pragma once
 
+#include "round_schedule.h"
+
 #include "arch35/vf/quant_lightning_indexer_topk.h"
 
 namespace lifetchv2 {
@@ -21,7 +23,7 @@ __simd_vf__ inline void ChunkMax(__ubuf__ uint16_t* data, __ubuf__ uint16_t* res
 // queries on the post AIV; callers consume IDs before selecting the next Q.
 class ScoreTopK {
 public:
-    static constexpr uint32_t kCount = 2048;
+    static constexpr uint32_t kCount = kLifetchTopK;
     static constexpr uint32_t kChunk = 16384;
     static constexpr uint32_t kAlignment = 256;
 
