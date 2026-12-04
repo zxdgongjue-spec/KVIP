@@ -90,7 +90,7 @@ def main():
     parser.add_argument("--skip-kvaf-build", action="store_true", help="use an already rebuilt KVAF")
     parser.add_argument("--skip-lidu-build", action="store_true", help="reuse existing LIDU vendor/Python libraries")
     parser.add_argument("--cann", type=Path, default=Path("/usr/local/Ascend/cann"))
-    parser.add_argument("--soc", default="Ascend950PR_9599", help="compile target architecture")
+    parser.add_argument("--soc", default="Ascend950DT_9582", help="compile target architecture")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--transport", choices=("urma", "ubmem"), default="urma")
     parser.add_argument("--enable-nextgen-dynamic", action="store_true",
