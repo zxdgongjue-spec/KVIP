@@ -176,9 +176,9 @@ python tests/operators/lifetch/test_lifetch.py diagnose --operator lifetchv2   -
 
 P1-C adds optional per-core timing to the existing V2 diagnostic replay:
 
-- Ready record words 1/2 retain the AIV ScoreRange begin/end ticks.
-- Ready record words 16/17 hold the paired AIC ScoreRange begin/end ticks in a separate 128-byte cache line.
-- The uninstrumented graph measurement keeps postTrace=0; AIC/AIV timestamps are collected only by the extra diagnostic invocation.
+- The original 16-word Ready record is preserved. Words 1/2 and 3/4 hold AIV ScoreRange begin/end ticks and its assigned S2 tile range.
+- AIC ScoreRange begin/end ticks and assigned tile range use an optional `scoreTrace` sidecar with one isolated 128-byte cache line per AIC.
+- The sidecar is allocated only for a diagnostic replay. The normal graph measurement keeps `postTrace=0` and passes a null scoreTrace pointer.
 - Both intervals include their respective QLI cross-core synchronization and pipeline waits. They are not isolated MMAD/vector instruction times and remain in device ticks.
 
 For synthetic profiling, **--active-q** selects the active query count (1..4). One value is broadcast to every request; a comma-separated vector must contain exactly one value per request. Active Q rows form a contiguous prefix of the four query slots. Use **--skip-serial-reference** for Q1/Q2/Q3 because the paired native serial comparison is currently Q4-only. The V2 end-to-end correctness checks remain enabled.
