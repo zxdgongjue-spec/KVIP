@@ -170,6 +170,59 @@ python tests/operators/lifetch/test_lifetch.py check --operator lifetchv2   --su
 python tests/operators/lifetch/test_lifetch.py diagnose --operator lifetchv2   --batches 32 --miss-percent 5 --level 3 --device 4 --kvaf-server 127.0.0.1:28885
 ```
 
+
+
+## LIFetchV2 AIC/AIV ScoreRange profiling (P1-C)
+
+P1-C adds optional per-core timing to the existing V2 diagnostic replay:
+
+- Ready record words 1/2 retain the AIV ScoreRange begin/end ticks.
+- Ready record words 16/17 hold the paired AIC ScoreRange begin/end ticks in a separate 128-byte cache line.
+- The uninstrumented graph measurement keeps postTrace=0; AIC/AIV timestamps are collected only by the extra diagnostic invocation.
+- Both intervals include their respective QLI cross-core synchronization and pipeline waits. They are not isolated MMAD/vector instruction times and remain in device ticks.
+
+For synthetic profiling, **--active-q** selects the active query count (1..4). One value is broadcast to every request; a comma-separated vector must contain exactly one value per request. Active Q rows form a contiguous prefix of the four query slots. Use **--skip-serial-reference** for Q1/Q2/Q3 because the paired native serial comparison is currently Q4-only. The V2 end-to-end correctness checks remain enabled.
+
+On an A5 container where physical NPU 7 is exposed as visible device 0, run:
+
+~~~bash
+set +e
+set +u
+
+for Q in 1 2 3 4
+do
+  echo "===== ACTIVE_Q=$Q ====="
+  python tests/operators/lifetch/test_lifetch.py diagnose \
+    --operator lifetchv2 --transport urma --input synthetic \
+    --kvaf-server 127.0.0.1:28999 --device 0 \
+    --batches 16 --batch-per-round 16 --post-aiv-count 16 \
+    --queries 4 --index-heads 32 --history 131072 --resident 16384 \
+    --miss-percent 100 --active-q "$Q" --skip-serial-reference \
+    --level 2 --warmup 2 --iterations 5
+  echo "ACTIVE_Q=$Q RC=$?"
+done
+~~~
+
+Each completed case writes **v2_timeline.json** and **v2_core_timeline.html**. The JSON includes:
+
+- **score_aic_intervals**: per-request/per-AIC ScoreRange intervals;
+- **score_producers**: per-request/per-AIV intervals;
+- **score_profile_summary**: P50/P90/P99/max ticks grouped by active Q and S2 tile count;
+- **aic_mmad_m** and **aiv_query_rows**: source-derived QLI geometry for each request.
+
+Run the CPU-only profile contract before using the NPU:
+
+~~~bash
+python3 -m py_compile \
+  tests/operators/lifetch/support/v2_bench.py \
+  tests/operators/lifetch/support/workloads.py \
+  tests/operators/lifetch/experiments/lifetchv2_score_profile_contract_test.py
+
+python3 tests/operators/lifetch/experiments/lifetchv2_score_profile_contract_test.py
+~~~
+
+The measured P50/P90/P99 values must be compared separately for AIC and AIV. Do not convert ticks to microseconds without a verified device-counter frequency, and do not interpret either interval as pure arithmetic time.
+
 `check --suite real --snapshot PATH` runs the same captured-input check.
 V2 diagnose keeps the paired graph benchmark uninstrumented. An extra V2
 invocation records per-request LI, queueing, TopK, LIDU, WQE publication,
