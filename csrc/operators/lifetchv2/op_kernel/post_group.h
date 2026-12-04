@@ -201,6 +201,7 @@ __aicore__ inline void WriteServiceSlots(const __gm__ lifetchv2::OwnerStateLayou
     }
 }
 
+template<bool Bs32W8>
 __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const __gm__ lifetchv2::GatherBindings* gather,
     const __gm__ lifetchv2::OwnerStateLayout* ownerState,
@@ -209,7 +210,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     using namespace lifetchv2;
     const uint32_t group = lane / kQueries, q = lane % kQueries;
     const uint32_t groups = schedule.postAivs / kQueries;
-    if (group >= schedule.batchPerRound) return;
+    if (!Bs32W8 && group >= schedule.batchPerRound) return;
+    const uint32_t localStart = Bs32W8 ? 0 : group;
+    const uint32_t localStep = Bs32W8 ? 1 : groups;
     lifetchv2::GatherBindings gatherConfig{};
     uint32_t localGatherPrefix = 0;
     const uint32_t activeGroups = Shorter(groups, schedule.batchPerRound);
@@ -274,15 +277,18 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
-        const uint32_t scoreCores = schedule.ScoreCores(round);
+        const uint32_t scoreCores = schedule.ScoreCores<Bs32W8>(round);
         const uint32_t bias = ScoreAlignmentBias(round);
         const uint32_t producers = scoreCores * lifetchv2::kVectorsPerCube;
         uint32_t lengths[kMaxBatch];
         ScoreRow ordered[kMaxBatch];
         for (uint32_t i = 0; i < n; ++i) lengths[i] = Shorter(keyLengths[first + i], history);
         const uint64_t total = OrderScoreRows(schedule, round, lengths, ordered);
-        for (uint32_t local = group; local < n; local += groups) {
+        for (uint32_t local = localStart; local < n; local += localStep) {
             const uint32_t row = first + local, index = row * kQueries + q;
+            if constexpr (Bs32W8) {
+                if (Bs32W8PostOwner(row) != group) continue;
+            }
             const uint32_t length = lengths[local];
             auto state = allState + row * kStateWords;
             auto own = state + q * kPostWords;
@@ -319,6 +325,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 timings->ready = end ? end : now;
                 timings->scoreBegin = start;
                 timings->scoreEnd = timings->ready;
+                if constexpr (Bs32W8) {
+                    timings->reserved = uint64_t(GetBlockIdx()) + 1;
+                }
                 timings->start = GetSystemCycle();
             }
             const uint32_t visible = q < queryLengths[row] ?
@@ -564,11 +573,16 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     }
 
     // All groups finish submission before the single terminal drain per Jetty.
-    for (uint32_t g = 0; g < groups && g < schedule.batchPerRound; ++g) {
-        uint32_t round = schedule.RoundCount() - 1;
-        if (g >= schedule.RowCount(round)) --round;
-        const uint32_t last = g + (schedule.RowCount(round) - 1 - g) / groups * groups;
-        const uint32_t row = schedule.FirstRow(round) + last;
+    for (uint32_t g = 0; g < groups && (Bs32W8 || g < schedule.batchPerRound); ++g) {
+        uint32_t row;
+        if constexpr (Bs32W8) {
+            row = Bs32W8PostEnd<true>(g);
+        } else {
+            uint32_t round = schedule.RoundCount() - 1;
+            if (g >= schedule.RowCount(round)) --round;
+            const uint32_t last = g + (schedule.RowCount(round) - 1 - g) / groups * groups;
+            row = schedule.FirstRow(round) + last;
+        }
         WaitPost(allState + row * kStateWords, Posted, kQueries, control);
     }
     const auto completion = windowError ? CqDrainResult{windowError, 0, 0} :
@@ -579,10 +593,12 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         queue->last_error = completion.error;
     }
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
-    auto groupCompletion = allState + group * kStateWords;
+    // Only the group that owns this row may publish its Completed cache line.
+    const uint32_t completionRow = Bs32W8 ? Bs32W8PostEnd<false>(group) : group;
+    auto groupCompletion = allState + completionRow * kStateWords;
     uint32_t cqError = uint32_t(completion.error);
     if (!q) {
-        PublishPost(groupCompletion, Completed, rowErrors[group], rowMisses[group], cqError);
+        PublishPost(groupCompletion, Completed, rowErrors[completionRow], rowMisses[completionRow], cqError);
     } else {
         WaitPost(groupCompletion, Completed, 1, control);
         cqError = control.GetValue(8);
@@ -592,12 +608,15 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     countOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->missCounts));
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
-        for (uint32_t local = group; local < n; local += groups) {
+        for (uint32_t local = localStart; local < n; local += localStep) {
             const uint32_t row = first + local, index = row * kQueries + q;
+            if constexpr (Bs32W8) {
+                if (Bs32W8PostOwner(row) != group) continue;
+            }
             const uint32_t total = rowMisses[row];
             uint32_t status = rowErrors[row];
             if (total && cqError) status |= static_cast<uint32_t>(LiduStatus::TransportFailure);
-            if (!q && row != group) {
+            if (!q && row != completionRow) {
                 PublishPost(allState + row * kStateWords, Completed, rowErrors[row], total, cqError);
             }
             if (modelRows) {

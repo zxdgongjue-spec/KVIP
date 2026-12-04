@@ -124,6 +124,8 @@ def configuration(argv=None):
             command.add_argument('--cases', type=csv_values)
             command.add_argument('--snapshot', type=Path)
         if mode in ('bench', 'diagnose'):
+            command.add_argument('--v2-schedule', choices=('stock', 'bs32-w8'), default='stock',
+                                 help='use the BS32 W8 schedule on eligible LIFetchV2 synthetic cases')
             command.add_argument('--input', choices=('synthetic', 'real'), default='synthetic')
             # None distinguishes absent arguments from explicitly supplied defaults on real input.
             command.add_argument('--miss-percent', type=miss_values if mode == 'bench' else float)
@@ -174,6 +176,8 @@ def configuration(argv=None):
         if args.suite == ('all',):
             args.suite = CHECK_SUITES if args.snapshot else CHECK_SUITES[:-1]
     if args.mode in ('bench', 'diagnose'):
+        if args.v2_schedule != 'stock' and args.operator != 'lifetchv2':
+            parser.error('v2-schedule applies only to lifetchv2')
         synthetic = dict(miss_percent=10., queries=4, batches=DEFAULT_BATCHES, seed=43,
                          history=131072, resident=16384, index_heads=32)
         real = ('trace_root', 'group', 'round_range')

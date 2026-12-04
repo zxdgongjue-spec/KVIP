@@ -10,6 +10,9 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2(
 extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_ready(
     uint32_t blockDim, void* stream, void* bindings, uint32_t wordsPerRow, uint32_t rows, uint32_t history);
 
+extern "C" uint32_t aclrtlaunch_lifetch_v2_bs32_w8(
+    uint32_t blockDim, void* stream, void* bindings);
+
 extern "C" uint32_t lifetch_v2_binding_words() {
     return 32;
 }
@@ -56,4 +59,22 @@ extern "C" int lifetch_v2_launch(
     uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs) {
     return lifetch_v2_launch_with_gather(stream, bindings, nullptr, batch,
         batchPerRound, history, cubeCores, postAivs);
+}
+
+// Dense standalone launch with one Jetty and one template per Post lane.
+extern "C" int lifetch_v2_launch_bs32_w8(
+    void* stream, void* bindings, uint32_t batch,
+    uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs) {
+    lifetchv2::RoundSchedule schedule;
+    if (!bindings || !lifetchv2::IsBs32W8Geometry(batch, batchPerRound, history, cubeCores, postAivs) ||
+        !lifetchv2::MakeRoundSchedule(batch, batchPerRound, cubeCores, postAivs, schedule)) {
+        return ACL_ERROR_INVALID_PARAM;
+    }
+    constexpr uint32_t wordsPerFlag = sizeof(uint64_t) / sizeof(uint32_t);
+    const uint32_t result = aclrtlaunch_lifetch_v2_reset_ready(
+        batch, stream, bindings, schedule.ReadyWord(1, 0) * wordsPerFlag, batch, history);
+    if (result != ACL_SUCCESS) {
+        return result;
+    }
+    return static_cast<int>(aclrtlaunch_lifetch_v2_bs32_w8(cubeCores, stream, bindings));
 }

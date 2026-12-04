@@ -146,6 +146,24 @@ score AICs left after reserving the requested post AIVs in groups of four.
 V2 rejects UBmem and V1 prefetch options. The default build produces both
 URMA bridges in the same cache.
 
+### BS32 八波分核
+
+通过 `test_lifetch.py bench --operator lifetchv2 --v2-schedule bs32-w8` 显式选用优化。适用合成的 BS32、Q4、128K history、16K resident、32 heads，以及 32 AIC／64 AIV 设备。报告记录每例实际调度及 Post 分配。
+
+当前主仓的 P4 路线每波 4 个请求，首波使用全部 Score 核，后续使用 24 AIC／48 AIV 打分和 16 AIV 做 Post。优化沿用八波和同一请求顺序，Score AIC 按 `32,28,28,24,24,24,24,18` 分配。已经完成 Score 的 AIV 按四核一组接入 Post，末波最多 7 组（28 AIV）。请求使用固定的 Post 归属，组在接手后可以消费分配给它的较早请求。Top2048、去重、双请求 CQ 信用和全批 Posted 汇合沿用库上数据通路。
+
+同一输入可用下面的配置做 A/B。库上对照执行相同命令，省略 `--v2-schedule`。其他几何和服务输入走原调度。
+
+```bash
+python tests/operators/lifetch/test_lifetch.py bench \
+  --operator lifetchv2 --transport urma --input synthetic \
+  --batches 32 --batch-per-round 4 --post-aiv-count 16 \
+  --queries 4 --index-heads 32 --history 131072 --resident 16384 \
+  --miss-percent 10 --seed 43 --warmup 4 --iterations 20 \
+  --v2-schedule bs32-w8 \
+  --device 0 --kvaf-root "$KVIP_KVAF_ROOT" --kvaf-server "$KVAF_SERVER"
+```
+
 The four lanes may update mapping state before the leader checks CQ. Use
 output slots and retained mappings only after successful status. A transport
 failure requires discarding affected cache state and rebuilding the transport

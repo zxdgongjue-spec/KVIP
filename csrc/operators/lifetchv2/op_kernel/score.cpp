@@ -22,14 +22,11 @@ __aicore__ inline uint32_t Shorter(uint32_t a, uint32_t b) {
 }
 
 #include "post_group.h"
-}  // namespace
-#endif
 
-extern "C" __global__ __aicore__ void lifetch_v2(
+template<bool Bs32W8>
+__aicore__ inline void RunScoreAndPost(
     GM_ADDR bindings, GM_ADDR gather, GM_ADDR ownerState, uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t postAivs, GM_ADDR modelQuery,
     GM_ADDR modelWeights, GM_ADDR modelScale, GM_ADDR modelPages, GM_ADDR rowSources, uint32_t weightStride, uint32_t pageStride, uint32_t tailStride) {
-#if defined(__CCE_AICORE__)
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     using namespace AscendC;
     lifetchv2::RoundSchedule schedule;
     if (!lifetchv2::MakeRoundSchedule(batch, batchPerRound, GetBlockNum(), postAivs, schedule)) {
@@ -66,7 +63,7 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     }
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
-        const uint32_t scoreCores = schedule.ScoreCores(round);
+        const uint32_t scoreCores = schedule.ScoreCores<Bs32W8>(round);
         const uint32_t bias = lifetchv2::ScoreAlignmentBias(round);
         if (core >= scoreCores) break;
         uint32_t lengths[lifetchv2::kMaxBatch];
@@ -104,11 +101,33 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     pipe.Destroy();
     if ASCEND_IS_AIV {
         if (block >= schedule.FirstPostVector()) {
-            RunPost(args, reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather),
+            const uint32_t lane = Bs32W8 ? lifetchv2::Bs32W8PostLane(block) : block - schedule.FirstPostVector();
+            RunPost<Bs32W8>(args, reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather),
                     reinterpret_cast<__gm__ const lifetchv2::OwnerStateLayout*>(ownerState),
-                    schedule, block - schedule.FirstPostVector(), history, tailStride);
+                    schedule, lane, history, tailStride);
         }
     }
+}
+}  // namespace
+#endif
+
+extern "C" __global__ __aicore__ void lifetch_v2(
+    GM_ADDR bindings, GM_ADDR gather, GM_ADDR ownerState, uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t postAivs, GM_ADDR modelQuery,
+    GM_ADDR modelWeights, GM_ADDR modelScale, GM_ADDR modelPages, GM_ADDR rowSources, uint32_t weightStride, uint32_t pageStride, uint32_t tailStride) {
+#if defined(__CCE_AICORE__)
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    RunScoreAndPost<false>(bindings, gather, ownerState, batch, batchPerRound, history, postAivs,
+        modelQuery, modelWeights, modelScale, modelPages, rowSources, weightStride, pageStride, tailStride);
+#endif
+}
+
+extern "C" __global__ __aicore__ void lifetch_v2_bs32_w8(GM_ADDR bindings) {
+#if defined(__CCE_AICORE__)
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    if (AscendC::GetBlockNum() != lifetchv2::kBs32W8Cubes) return;
+    RunScoreAndPost<true>(bindings, nullptr, nullptr, lifetchv2::kBs32W8Batch,
+        lifetchv2::kBs32W8RowsPerWave, lifetchv2::kBs32W8History, lifetchv2::kBs32W8PostAivs,
+        nullptr, nullptr, nullptr, nullptr, nullptr, 32, 0, 2);
 #endif
 }
 

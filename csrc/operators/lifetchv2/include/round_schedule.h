@@ -17,6 +17,73 @@ constexpr uint32_t kScoreAlignmentTiles = 16;
 constexpr uint32_t kVectorsPerCube = 2;
 constexpr uint32_t kReadyWords = 16;  // One cache line per scoring AIV.
 
+constexpr uint32_t kBs32W8Batch = 32;
+constexpr uint32_t kBs32W8RowsPerWave = 4;
+constexpr uint32_t kBs32W8History = 131072;
+constexpr uint32_t kBs32W8Cubes = 32;
+constexpr uint32_t kBs32W8PostAivs = 28;
+constexpr uint32_t kBs32W8PostWidth = 4;
+
+// Fixed plan validated for the dense BS32 standalone launch.
+constexpr uint8_t kBs32W8ScoreWidths[]{32, 28, 28, 24, 24, 24, 24, 18};
+constexpr uint8_t kBs32W8Owners[]{
+    0, 1, 1, 0, 2, 3, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0,
+    2, 3, 1, 0, 4, 5, 6, 2, 3, 1, 0, 4, 2, 3, 5, 6,
+};
+
+constexpr uint64_t PackBs32W8(const uint8_t* values, uint32_t count, uint32_t width) {
+    uint64_t packed = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        packed |= uint64_t(values[i]) << (i * width);
+    }
+    return packed;
+}
+
+constexpr uint64_t PackBs32W8Ends(bool last) {
+    uint64_t packed = 0;
+    for (uint32_t group = 0; group < kBs32W8PostAivs / kBs32W8PostWidth; ++group) {
+        for (uint32_t i = 0; i < kBs32W8Batch; ++i) {
+            const uint32_t row = last ? kBs32W8Batch - 1 - i : i;
+            if (kBs32W8Owners[row] == group) {
+                packed |= uint64_t(row) << (5 * group);
+                break;
+            }
+        }
+    }
+    return packed;
+}
+
+// Materialize the tables in scalar constants for the device compiler.
+constexpr uint64_t kBs32W8OwnersFirst = PackBs32W8(kBs32W8Owners, 16, 3);
+constexpr uint64_t kBs32W8OwnersSecond = PackBs32W8(kBs32W8Owners + 16, 16, 3);
+constexpr uint64_t kBs32W8FirstRows = PackBs32W8Ends(false);
+constexpr uint64_t kBs32W8LastRows = PackBs32W8Ends(true);
+constexpr uint64_t kBs32W8PackedScoreWidths = PackBs32W8(kBs32W8ScoreWidths, 8, 8);
+
+LIFETCH_V2_DEVICE inline bool IsBs32W8Geometry(uint32_t batch, uint32_t batchPerRound,
+    uint32_t history, uint32_t cubes, uint32_t postAivs) {
+    return batch == kBs32W8Batch && batchPerRound == kBs32W8RowsPerWave &&
+        history == kBs32W8History && cubes == kBs32W8Cubes && postAivs == kBs32W8PostAivs;
+}
+
+LIFETCH_V2_DEVICE inline uint32_t Bs32W8PostOwner(uint32_t row) {
+    const uint64_t owners = row < 16 ? kBs32W8OwnersFirst : kBs32W8OwnersSecond;
+    return static_cast<uint32_t>((owners >> (3 * (row % 16))) & 7U);
+}
+
+template<bool Last>
+LIFETCH_V2_DEVICE inline uint32_t Bs32W8PostEnd(uint32_t group) {
+    constexpr uint64_t packed = Last ? kBs32W8LastRows : kBs32W8FirstRows;
+    return static_cast<uint32_t>((packed >> (5 * group)) & 31U);
+}
+
+LIFETCH_V2_DEVICE inline uint32_t Bs32W8PostLane(uint32_t vector) {
+    // The highest four physical vectors leave Score first and own group zero.
+    constexpr uint32_t vectors = kBs32W8Cubes * kVectorsPerCube;
+    return ((vectors - 1 - vector) / kBs32W8PostWidth) * kBs32W8PostWidth +
+        vector % kBs32W8PostWidth;
+}
+
 struct RoundSchedule {
     uint32_t batch;
     uint32_t batchPerRound;
@@ -40,7 +107,11 @@ struct RoundSchedule {
         return scoreCores * kVectorsPerCube;
     }
 
+    template<bool Bs32W8 = false>
     LIFETCH_V2_DEVICE uint32_t ScoreCores(uint32_t round) const {
+        if constexpr (Bs32W8) {
+            return static_cast<uint32_t>((kBs32W8PackedScoreWidths >> (8 * round)) & 255U);
+        }
         return round == 0 ? scoreCores + postAivs / kVectorsPerCube : scoreCores;
     }
 
