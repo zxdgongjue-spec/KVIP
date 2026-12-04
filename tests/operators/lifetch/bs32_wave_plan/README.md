@@ -20,6 +20,53 @@ bash run_a5.sh --terminal-ab --trace
 
 `summary.json` 含 KV-ready、整批最终 CQ、末波字节和 CQ 窗口；`transport_payload.csv` 含逐 Post 组、逐波和末波发送 AIV 的 WQE 数、最大包长、包数和 KV 字节。Perfetto 用 `v2_business_trace.json`，搜索 `All Score ready` 对齐后，查看 `First WQE` 和收尾 CQ。CQ 使用软件观察时标，有效吞吐包含提交和等待。
 
+## 业务与 msprof 物理核轨迹
+
+`v2_business_trace.json` 中每个逻辑 AIV 有一条轨道，跨波复用。展开同一 AIV 可查看 Score、Top2048、LIDU、WQE 和最后 CQ 观察。事件参数保留波次、原请求 ID、Post 组和 Q；`Top2048 active AIVs` 一条计数轨显示整个调用的并行度。
+
+在已配置 KVAF、LIDU 和固定可见卡的 A5 容器中运行以下命令。终止 A/B 仍照常计时，额外的 msprof 回放默认只采 `independent_cq`。可重复指定 `--profile-arm`。
+
+```bash
+KVIP_WAVE_ITERATIONS=4 bash run_a5.sh --terminal-ab --msprof \
+    --profile-arm global_posted --profile-arm independent_cq
+```
+
+- `AB_ROOT/v2_business_trace.json` 保存原计时用例的独立业务回放。
+- `AB_ROOT/<arm>/v2_profiled_business_trace.json` 保存同一次 MSTX 诊断回放的业务轨迹。
+- `AB_ROOT/<arm>/v2_hardware_trace.json` 和 `v2_hardware_blocks.csv` 使用 CANN Block Detail 和 `V6BlockPmu` 的物理核 ID 与 block 执行时间。硬件轨以首个 block 开始为零，业务轨以首个 Score 打点为零。
+- `AB_ROOT/<arm>/msprof/` 保留原生 `msprof_*.json` 和 PipeUtilization 汇总。`summary.json` 记录每臂实测 AIC/AIV 覆盖。采集入口要求 AIC 32／AIV 64 完整覆盖，覆盖不足时保留部分轨迹并返回失败。
+
+物理核轨显示 MIX block 生命周期。窗口级 MMAD、VF、MTE 指令区间依赖单独的指令采集。
+
+已有业务结果可以原地读取并输出到独立目录。
+
+```bash
+python3 -B report.py "$AB_ROOT" --require-trace --output-dir "$AB_ROOT/trace-v2"
+```
+
+## W8 Post 尾部优化实验
+
+保持 BS32、每波 4 请求、Score 核表 `32,28,28,24,24,24,24,18`、七个 Post 组、每 Jetty 两个在途请求信用。用此前 A5 的重请求前置场景做同口径消融，28 个轻请求名义 miss 5%，4 个重请求名义 miss 85%，重请求均位于 W4。
+
+| 路线 | Post 归属 | 描述符准备 |
+| --- | --- | --- |
+| `heavy_first` | 原归属表 | 原路径 |
+| `heavy_balanced` | 预测最后 CQ 的归属表 | 原路径 |
+| `heavy_combined` | 与 `heavy_balanced` 一致 | Q0 提前加载首块描述符 |
+
+规划器复用两条信用、每组 FIFO 和共享链路的模拟器。历史日志中的每请求 Get 数用于本实验的先验，运行时仍使用实际 Top2048 和去重结果。每个组按物理请求顺序处理，完成门槛和最终状态发布保持一致。观察最后 CQ、Score 结束积压和最长排队，分别核算归属和预加载的收益。
+
+原路径在信用已满时本来就会先构建 WQE，再等旧 CQ。预加载路线将首块描述符从 GM 读入 Q0 的私有 UB，利用等待其他 Q 完成本地校验的机会。全组校验成功后才复用这块 UB 数据构建 WQE，CQ 信用回收和门铃仍走原路径。业务轨中 `WQE preparation envelope` 可能包含同组校验等待，`Wait in-flight CQ credit` 单列；首个门铃继续用 `First WQE` 标记。
+
+```bash
+python3 -B post_tail_plan.py
+KVIP_WAVE_ITERATIONS=4 bash run_a5.sh --post-tail-ab --trace
+KVIP_WAVE_ITERATIONS=4 bash run_a5.sh --post-tail-ab --msprof \
+    --profile-arm heavy_first --profile-arm heavy_balanced --profile-arm heavy_combined
+```
+
+同卡稳定性验证可用默认 20 次迭代，再以 `--reverse` 反序执行。归属预测时长在 `summary.json` 的 `post_tail_model`，实测时长在各实验臂对应的 `kv_ready_p50_us`、`kv_ready_p95_us`。两类阶段时标及最后提交 sender 的明细在 `post_phase_diagnostics`。
+
 ## 固定 24／W4 五组／W8 七组
 
 ```bash

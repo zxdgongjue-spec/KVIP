@@ -13,8 +13,11 @@ joint=false
 late_release=false
 post_groups_ab=false
 terminal_ab=false
-for option in "$@"; do
-    case "$option" in
+post_tail_ab=false
+profile=false
+requested_profiles=()
+while (( $# )); do
+    case "$1" in
         --dry-run) dry=true ;;
         --trace) diagnose=true ;;
         --reverse) reverse=true ;;
@@ -23,9 +26,27 @@ for option in "$@"; do
         --late-release) joint=true; late_release=true ;;
         --post-groups-ab) post_groups_ab=true ;;
         --terminal-ab) terminal_ab=true ;;
-        *) printf 'Unknown option %s\n' "$option" >&2; exit 2 ;;
+        --post-tail-ab) post_tail_ab=true ;;
+        --msprof) profile=true; diagnose=true ;;
+        --profile-arm)
+            if (( $# < 2 )) || [[ -z $2 || $2 == --* ]]; then
+                printf '%s\n' '--profile-arm requires an A/B arm name' >&2
+                exit 2
+            fi
+            requested_profiles+=("$2")
+            shift
+            ;;
+        *) printf 'Unknown option %s\n' "$1" >&2; exit 2 ;;
     esac
+    shift
 done
+if "$post_tail_ab"; then
+    if "$terminal_ab"; then
+        printf '%s\n' 'Choose --post-tail-ab or --terminal-ab' >&2
+        exit 2
+    fi
+    terminal_ab=true
+fi
 
 python=${KVIP_PYTHON:-python3}
 device=${KVIP_A5_DEVICE:-0}
@@ -116,20 +137,45 @@ if "$joint"; then
     arms=(main staged joint)
     if "$reverse"; then arms=(joint staged main); fi
 fi
-if "$post_groups_ab" || "$terminal_ab"; then
+if "$post_groups_ab"; then
     group_plans="$here/post_group_ab_plans.json"
     g7_fields=$(joint_plan_fields g7_w8 <"$group_plans")
-fi
-if "$post_groups_ab"; then
     g5_fields=$(joint_plan_fields g5_w4 <"$group_plans")
     arms=(main g5_w4 g7_w8)
     if "$reverse"; then arms=(g7_w8 g5_w4 main); fi
 fi
 if "$terminal_ab"; then
-    terminal_json=$("$python" -B "$here/terminal_trial_plan.py")
-    arms=(global_posted independent_cq late_heavy heavy_first packet_1024 packet_2048)
-    if "$reverse"; then
-        arms=(packet_2048 packet_1024 heavy_first late_heavy independent_cq global_posted)
+    if "$post_tail_ab"; then
+        terminal_json=$("$python" -B "$here/post_tail_plan.py")
+        arms=(heavy_first heavy_balanced heavy_combined)
+        if "$reverse"; then arms=(heavy_combined heavy_balanced heavy_first); fi
+    else
+        terminal_json=$("$python" -B "$here/terminal_trial_plan.py")
+        arms=(global_posted independent_cq late_heavy heavy_first packet_1024 packet_2048)
+        if "$reverse"; then
+            arms=(packet_2048 packet_1024 heavy_first late_heavy independent_cq global_posted)
+        fi
+    fi
+fi
+profile_arms=()
+if [[ -n ${requested_profiles[0]:-} ]]; then
+    if ! "$profile"; then
+        printf '%s\n' '--profile-arm requires --msprof' >&2
+        exit 2
+    fi
+    for name in "${requested_profiles[@]}"; do
+        if [[ ! $name =~ ^[a-z0-9_]+$ || " ${arms[*]} " != *" $name "* ]]; then
+            printf 'Unknown MSProf arm %s for selected A/B experiment\n' "$name" >&2
+            exit 2
+        fi
+    done
+    for name in "${arms[@]}"; do
+        if [[ " ${requested_profiles[*]} " == *" $name "* ]]; then profile_arms+=("$name"); fi
+    done
+elif "$profile"; then
+    if "$post_tail_ab"; then profile_arms=(heavy_combined)
+    elif "$terminal_ab"; then profile_arms=(independent_cq)
+    else profile_arms=("${arms[@]}")
     fi
 fi
 
@@ -149,17 +195,22 @@ select_arm() {
         joint) fields=$joint_fields ;;
         g5_w4) fields=$g5_fields ;;
         g7_w8) fields=$g7_fields ;;
-        global_posted|independent_cq|late_heavy|heavy_first|packet_1024|packet_2048)
-            fields=$g7_fields
+        global_posted|independent_cq|late_heavy|heavy_first|packet_1024|packet_2048|heavy_balanced|heavy_combined)
             local settings
             settings=$("$python" -B -c '
 import json, sys
 arm = json.load(sys.stdin)["arms"][sys.argv[1]]
+widths, owners, order = (arm[key] for key in ("score_aics", "post_owners", "row_order"))
+if (widths != [32, 28, 28, 24, 24, 24, 24, 18] or sorted(order) != list(range(32))
+        or len(owners) != 32 or any(type(owner) is not int or not 0 <= owner < 7 for owner in owners)):
+    raise ValueError("Expected the fixed W8 seven-group template and a valid assignment")
 csv = lambda seq: ",".join(map(str, seq))
-print("|".join((csv(arm["row_order"]), csv(arm["row_misses"] or ()),
+print("|".join((csv(order), csv(arm["row_misses"] or ()),
                 str(arm["fixture_miss_percent"]), str(arm["terminal_mode"]))))
+print(csv(widths) + "\n" + csv(owners) + "\n28")
 ' "$1" <<<"$terminal_json")
-            IFS='|' read -r order arm_row_misses arm_miss terminal_mode <<<"$settings"
+            IFS='|' read -r order arm_row_misses arm_miss terminal_mode <<<"${settings%%$'\n'*}"
+            fields=${settings#*$'\n'}
             ;;
     esac
     if [[ -n "$fields" ]]; then
@@ -177,6 +228,7 @@ fixture=("$mode" --operator lifetchv2 --transport urma --input synthetic --devic
 if "$diagnose"; then fixture+=(--level 3); fi
 
 printf 'BASE=%s\nARMS=%s\nFIXED=%s\n' "$base" "${arms[*]}" "$fixed_plan"
+if "$profile"; then printf 'MSPROF_ARMS=%s\n' "${profile_arms[*]}"; fi
 if ! "$post_groups_ab" && ! "$terminal_ab"; then
     printf 'STAGED=%s\nSTAGED_ROW_ORDER=%s\n' "$stage_plan" "${row_order:-identity}"
 fi
@@ -233,11 +285,22 @@ source "$cann/set_env.sh"
 set -u
 export ASCEND_CUSTOM_OPP_PATH="$lidu/_custom_opp/vendors/customize${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
 export PYTHONPATH="$lidu/torch_extension${PYTHONPATH:+:$PYTHONPATH}"
+if "$profile"; then
+    msprof=$(command -v msprof) || { printf '%s\n' 'msprof is missing from the CANN environment' >&2; exit 2; }
+    msprof_help=$("$msprof" --help 2>&1 || true)
+    if ! grep -Eq -- '--task-block([=[:space:],]|$)' <<<"$msprof_help"; then
+        printf '%s\n' 'The installed msprof does not advertise block-level collection (--task-block)' >&2
+        exit 2
+    fi
+    mstx=--mstx=on
+    if grep -Eq -- '--msproftx([=[:space:],]|$)' <<<"$msprof_help"; then mstx=--msproftx=on; fi
+fi
 
 mkdir -p -- "$KVIP_A5_RESULTS"
 result_root=$(cd -- "$KVIP_A5_RESULTS" && pwd -P)
 out=$(mktemp -d "$result_root/mr55-wave-plan.XXXXXX")
 printf 'AB_ROOT=%s\n' "$out"
+if "$profile"; then printf '%s\n' "${profile_arms[@]}" >"$out/msprof_arms.txt"; fi
 source_main="$out/source/main"
 source_candidate="$out/source/candidate"
 source_joint="$out/source/joint"
@@ -257,9 +320,16 @@ materialize() {
 # reporting and correctness instrumentation for the selected experiment.
 test_support=tests/operators/lifetch/support/v2_bench.py
 if "$terminal_ab"; then
-    materialize "$source_joint" "$here/wave-plan.patch" "$here/joint-plan.patch"
-    materialize "$source_terminal" "$here/wave-plan.patch" "$here/joint-plan.patch" "$here/terminal-trial.patch"
-    cp "$source_terminal/$test_support" "$source_joint/$test_support"
+    terminal_patches=("$here/wave-plan.patch" "$here/joint-plan.patch" "$here/terminal-trial.patch")
+    if "$post_tail_ab"; then
+        terminal_patches+=("$here/post-tail.patch")
+        cp "$here/post-tail.patch" "$out/"
+    fi
+    materialize "$source_terminal" "${terminal_patches[@]}"
+    if ! "$post_tail_ab"; then
+        materialize "$source_joint" "$here/wave-plan.patch" "$here/joint-plan.patch"
+        cp "$source_terminal/$test_support" "$source_joint/$test_support"
+    fi
     printf '%s\n' "$terminal_json" > "$out/terminal_ab_plans.json"
     cp "$here/joint-plan.patch" "$here/terminal-trial.patch" "$out/"
 else
@@ -318,31 +388,55 @@ if [[ -z ${KVAF_SERVER:-} ]]; then
   printf 'KVAF_READY=%s\n' "$KVAF_SERVER"
 fi
 
-for name in "${arms[@]}"; do
-    select_arm "$name"
+run_arm_command() (
+    unset KVIP_V2_WAVE_PLAN KVIP_V2_ROW_ORDER KVIP_V2_ROW_MISSES KVIP_V2_POST_OWNERS KVIP_V2_TERMINAL_MODE
+    if [[ -n "$plan" ]]; then export KVIP_V2_WAVE_PLAN="$plan"; fi
+    if [[ -n "$order" ]]; then export KVIP_V2_ROW_ORDER="$order"; fi
+    if [[ -n "$arm_row_misses" ]]; then export KVIP_V2_ROW_MISSES="$arm_row_misses"; fi
+    if [[ -n "$owners" ]]; then export KVIP_V2_POST_OWNERS="$owners"; fi
+    if (( terminal_mode )); then export KVIP_V2_TERMINAL_MODE="$terminal_mode"; fi
+    exec "$@"
+)
+
+select_run_arm() {
+    local arm=$1
+    select_arm "$arm"
     stage=$source_candidate
-    case "$name" in
+    case "$arm" in
         main) stage=$source_main ;;
         joint|g5_w4|g7_w8|global_posted) stage=$source_joint ;;
-        independent_cq|late_heavy|heavy_first|packet_1024|packet_2048) stage=$source_terminal ;;
+        independent_cq|late_heavy|heavy_first|packet_1024|packet_2048|heavy_balanced|heavy_combined)
+            stage=$source_terminal ;;
     esac
-    run="$out/$name"
+    run="$out/$arm"
+    common=(--miss-percent "$arm_miss" --post-aiv-count "$post_aivs" --kvaf-root "$kvaf" --kvaf-server "$KVAF_SERVER")
+}
+
+for name in "${arms[@]}"; do
+    select_run_arm "$name"
     mkdir "$run"
     printf 'arm=%s plan=%s row_order=%s post_aivs=%s owners=%s miss=%s terminal_mode=%s\n' \
         "$name" "${plan:-main}" "${order:-identity}" "$post_aivs" "${owners:-implicit}" \
         "$arm_miss" "$terminal_mode" | tee "$run/arm.txt"
-    (
-        unset KVIP_V2_WAVE_PLAN KVIP_V2_ROW_ORDER KVIP_V2_ROW_MISSES KVIP_V2_POST_OWNERS KVIP_V2_TERMINAL_MODE
-        if [[ -n "$plan" ]]; then export KVIP_V2_WAVE_PLAN="$plan"; fi
-        if [[ -n "$order" ]]; then export KVIP_V2_ROW_ORDER="$order"; fi
-        if [[ -n "$arm_row_misses" ]]; then export KVIP_V2_ROW_MISSES="$arm_row_misses"; fi
-        if [[ -n "$owners" ]]; then export KVIP_V2_POST_OWNERS="$owners"; fi
-        if (( terminal_mode )); then export KVIP_V2_TERMINAL_MODE="$terminal_mode"; fi
-        exec "$python" -B "$stage/tests/operators/lifetch/test_lifetch.py" "${fixture[@]}" \
-            --miss-percent "$arm_miss" --post-aiv-count "$post_aivs" \
-            --kvaf-root "$kvaf" --kvaf-server "$KVAF_SERVER" --output "$run"
-    ) 2>&1 | tee "$run/runner.log"
+    run_arm_command "$python" -B "$stage/tests/operators/lifetch/test_lifetch.py" "${fixture[@]}" \
+        "${common[@]}" --output "$run" 2>&1 | tee "$run/runner.log"
 done
+if "$profile"; then
+    for name in "${profile_arms[@]}"; do
+        select_run_arm "$name"
+        printf 'MSPROF arm=%s output=%s\n' "$name" "$run/msprof"
+        if ! PYTHONPATH="$kvaf/build-npu/python${PYTHONPATH:+:$PYTHONPATH}" \
+            run_arm_command timeout --kill-after=30s "${KVIP_WAVE_TIMEOUT_SECONDS:-900}" "$msprof" \
+                --output="$run/msprof" --task-time=l1 --task-block=on --ai-core=on \
+                --aic-mode=task-based --aic-metrics=PipeUtilization "$mstx" \
+                "$python" -B -u "$here/capture.py" "$stage" "${fixture[@]}" "${common[@]}" \
+                --warmup 0 --iterations 1 --output "$run/msprof_capture" 2>&1 | tee "$run/msprof.log"; then
+            printf 'MSProf capture failed for %s. See %s\n' "$name" "$run/msprof.log" >&2
+            printf '%s\n' 'Capture process failed; see msprof.log' >"$run/msprof_capture_error.txt"
+        fi
+    done
+fi
 report_args=("$out")
 if "$diagnose"; then report_args+=(--require-trace); fi
+if "$profile"; then report_args+=(--require-msprof); fi
 "$python" -B "$here/report.py" "${report_args[@]}"

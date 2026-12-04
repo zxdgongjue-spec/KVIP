@@ -1,0 +1,159 @@
+diff --git a/csrc/operators/lifetchv2/include/terminal_policy.h b/csrc/operators/lifetchv2/include/terminal_policy.h
+index ae5eaed..fccb429 100644
+--- a/csrc/operators/lifetchv2/include/terminal_policy.h
++++ b/csrc/operators/lifetchv2/include/terminal_policy.h
+@@ -11,10 +11,12 @@
+ namespace lifetchv2 {
+ 
+ constexpr uint32_t kTerminalEarlyCq = 1;
++constexpr uint32_t kTerminalPreloadDescriptors = 2;
+ constexpr uint32_t kTerminalPacketShift = 16;
+ constexpr uint32_t kTerminalSenderCount = 4;
+ 
+ LIFETCH_V2_TERMINAL_DEVICE inline bool ValidTerminalTrial(uint32_t mode) {
++    if (mode == (kTerminalEarlyCq | kTerminalPreloadDescriptors)) return true;
+     const uint32_t cap = mode >> kTerminalPacketShift;
+     return mode && (mode & 0xffffU) == (mode & kTerminalEarlyCq) &&
+         (cap == 0 || cap == 1024 || cap == 2048);
+diff --git a/csrc/operators/lifetchv2/op_kernel/post_group.h b/csrc/operators/lifetchv2/op_kernel/post_group.h
+index 780d927..def5c06 100644
+--- a/csrc/operators/lifetchv2/op_kernel/post_group.h
++++ b/csrc/operators/lifetchv2/op_kernel/post_group.h
+@@ -134,20 +134,29 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void ValidatePostPacket(
+     }
+ }
+ 
+-__aicore__ inline void PreparePostPacket(const __gm__ lifetchv2::JettyBinding* jetty,
++__aicore__ inline void LoadPostDescriptors(
+     __gm__ uint32_t* tokens, __gm__ uint32_t* destinations, __gm__ uint64_t* addresses,
+-    uint32_t tokenBytes, uint32_t count, uint32_t outputBase, LocalTensor<uint32_t> dest,
+-    LocalTensor<uint32_t> workspace, LocalTensor<uint32_t> lo, LocalTensor<uint32_t> hi,
+-    LocalTensor<uint32_t> cfg, uint64_t head, bool complete, bool publish, bool trace,
+-    uint64_t& firstWqe, uint64_t& loadTicks, uint64_t& submitTicks) {
++    uint32_t count, uint32_t outputBase, LocalTensor<uint32_t> dest,
++    LocalTensor<uint32_t> lo, LocalTensor<uint32_t> hi, bool trace, uint64_t& loadTicks) {
+     const uint64_t loadBegin = trace ? GetSystemCycle() : 0;
+     Simt::VF_CALL<LoadPostChunk>(Simt::Dim3{256,1,1}, tokens, destinations, addresses, count, outputBase,
+         reinterpret_cast<__ubuf__ uint32_t*>(dest.GetPhyAddr()),
+         reinterpret_cast<__ubuf__ uint32_t*>(lo.GetPhyAddr()),
+         reinterpret_cast<__ubuf__ uint32_t*>(hi.GetPhyAddr()));
+     PipeBarrier<PIPE_ALL>();
++    if (trace) loadTicks += GetSystemCycle() - loadBegin;
++}
++
++__aicore__ inline void PreparePostPacket(const __gm__ lifetchv2::JettyBinding* jetty,
++    __gm__ uint32_t* tokens, __gm__ uint32_t* destinations, __gm__ uint64_t* addresses,
++    uint32_t tokenBytes, uint32_t count, uint32_t outputBase, LocalTensor<uint32_t> dest,
++    LocalTensor<uint32_t> workspace, LocalTensor<uint32_t> lo, LocalTensor<uint32_t> hi,
++    LocalTensor<uint32_t> cfg, uint64_t head, bool complete, bool publish, bool trace,
++    uint64_t& firstWqe, uint64_t& loadTicks, uint64_t& submitTicks, bool preloaded = false) {
++    if (!preloaded) {
++        LoadPostDescriptors(tokens, destinations, addresses, count, outputBase, dest, lo, hi, trace, loadTicks);
++    }
+     const uint64_t submitBegin = trace ? GetSystemCycle() : 0;
+-    if (trace) loadTicks += submitBegin - loadBegin;
+     lifetchv2::SubmitTerminalWqes(jetty, tokenBytes, dest, workspace, lo, hi, cfg, head,
+         count, complete, publish, trace ? &firstWqe : nullptr);
+     if (trace) submitTicks += GetSystemCycle() - submitBegin;
+@@ -219,6 +228,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+     uint32_t pendingCompletions = 0, oldestRequest = 0;
+     uint32_t rowErrors[kMaxBatch]{}, rowMisses[kMaxBatch]{};
+     const bool earlyCq = TerminalTrial && (terminalMode & kTerminalEarlyCq);
++    const bool preloadDescriptors = TerminalTrial && (terminalMode & kTerminalPreloadDescriptors);
+     const uint32_t packetCap = TerminalTrial ? (terminalMode >> kTerminalPacketShift) : 0;
+ 
+     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
+@@ -407,15 +417,26 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+                 PipeBarrier<PIPE_ALL>();
+             }
+             if (timings) timings->liduDone = GetSystemCycle();
++            uint64_t firstWqe = 0, loadTicks = 0, submitTicks = 0;
++            uint64_t prepareBegin = 0, prepareEnd = 0, creditBegin = 0, creditEnd = 0;
++            const bool postPhaseStamps = TerminalTrial && timings && !topkDetail;
+             // Do not overwrite a victim if any of this row's queues or addresses
+             // are invalid. All four lanes validate before any rings its doorbell.
+             PublishPost(own, Validated, status, count);
++            const bool preloaded = preloadDescriptors && !splitPackets && !q && !status && sendCount;
++            if (preloaded) {
++                // PackUniqueLocal published the dense list. These reads only
++                // populate private UB; SQ writes remain behind group validation.
++                if (postPhaseStamps) prepareBegin = GetSystemCycle();
++                LoadPostDescriptors(tokens, destinations, addresses, Shorter(sendCount, kTopK),
++                    uint32_t(outputBase), dest, lo, hi, timings != nullptr, loadTicks);
++                if (postPhaseStamps) prepareEnd = GetSystemCycle();
++            }
+             WaitPost(state, Validated, kQueries, control);
+             for (uint32_t i = 0; i < kQueries; ++i) status |= control.GetValue(i);
+             // The leader sends the dense list. Each lane installs its own
+             // slice after validation; final status is gated on leader CQ.
+             auto inverse = reinterpret_cast<__gm__ uint32_t*>(args->slotToToken) + uint64_t(row) * args->resident;
+-            uint64_t firstWqe = 0, loadTicks = 0, submitTicks = 0;
+             if (!status && q && count) {
+                 const auto threads = Simt::Dim3{kLiduThreads,1,1};
+                 Simt::VF_CALL<ClearLiduVictims>(threads, map, inverse, destinations + begin, count, history);
+@@ -424,6 +445,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+                 PipeBarrier<PIPE_ALL>();
+             }
+             if (!status && sendCount) {
++                if (postPhaseStamps && !preloaded) prepareBegin = GetSystemCycle();
+                 const bool stageOnly = pendingCompletions == requestWindow;
+                 const uint64_t requestHead = nextHead;
+                 uint32_t sent = 0;
+@@ -447,12 +469,16 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+                         PreparePostPacket(jetty, tokens + sent, destinations + sent, addresses,
+                             tokenBytes, chunk, uint32_t(outputBase), dest, workspace, lo, hi,
+                             cfg, requestHead + sent, sent + chunk == sendCount,
+-                            !stageOnly, timings != nullptr, firstWqe, loadTicks, submitTicks);
++                            !stageOnly, timings != nullptr, firstWqe, loadTicks, submitTicks,
++                            preloaded && !sent);
+                         sent += chunk;
+                     }
+                 }
++                if (postPhaseStamps) prepareEnd = GetSystemCycle();
+                 if (stageOnly) {
++                    if (postPhaseStamps) creditBegin = GetSystemCycle();
+                     const auto completion = DrainQueue(entity, queue, 1);
++                    if (postPhaseStamps) creditEnd = GetSystemCycle();
+                     if (completion.error) {
+                         windowError = completion.error;
+                         queue->poisoned = 1;
+@@ -484,7 +510,13 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+             if (timings) {
+                 timings->postDone = GetSystemCycle();
+                 timings->firstWqe = firstWqe;
+-                if (TerminalTrial && !topkDetail) {
++                if (postPhaseStamps) {
++                    // In the separate TopK-detail replay these words retain
++                    // their original meanings as TopK phase durations.
++                    timings->topkLoad = prepareBegin;
++                    timings->topkSelect = prepareEnd;
++                    timings->topkMerge = creditBegin;
++                    timings->topkWrite = creditEnd;
+                     timings->reserved = TerminalTraceWord(GetBlockIdx(), status ? 0 : sendCount,
+                         status ? 0 : largestPacket, status ? 0 : packetCount);
+                 }
+diff --git a/tests/operators/lifetch/support/v2_bench.py b/tests/operators/lifetch/support/v2_bench.py
+index 8136b30..63b12d3 100644
+--- a/tests/operators/lifetch/support/v2_bench.py
++++ b/tests/operators/lifetch/support/v2_bench.py
+@@ -57,8 +57,9 @@ def wave_experiment():
+ 
+ def terminal_experiment(wave_plan, post_owners):
+     mode = int(os.environ.get("KVIP_V2_TERMINAL_MODE", "0"))
+-    if mode not in (0, 1, 1 | (1024 << 16), 1 | (2048 << 16)):
+-        raise ValueError("Terminal trial expects mode 0, independent CQ, or independent CQ with cap 1024/2048")
++    if mode not in (0, 1, 3, 1 | (1024 << 16), 1 | (2048 << 16)):
++        raise ValueError("Terminal trial expects mode 0, independent CQ, independent CQ with descriptor preload, "
++                         "or independent CQ with cap 1024/2048")
+     if mode and (wave_plan != (32, 28, 28, 24, 24, 24, 24, 18) or post_owners is None):
+         raise ValueError("Terminal trial requires the W8 seven-group Score plan and explicit owners")
+     return mode
+@@ -639,6 +640,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
+             detail.update(wave_score_aics=config.wave_score_aics,
+                           wave_plan_enabled=config.wave_plan is not None, row_order=row_order,
+                           post_owners=config.post_owners, terminal_mode=config.terminal_mode)
++            if config.terminal_mode:
++                detail["terminal_post_phase_stamps"] = True
+             if config.level == 3:
+                 # Only the leader posts WQEs. Save counters from this replay.
+                 post_breakdown = post_state[:, 0, 4:6].cpu().tolist()

@@ -7,15 +7,19 @@ import json
 import math
 import os
 import sys
+from collections import Counter
 from pathlib import Path
+from statistics import median
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from mr55_business_trace import BusinessTrace
+from msprof_blocks import export_hardware
 
 KV_BYTES_PER_GET = 656
 TRACE_WORD_MASK = 0xffff
 TERMINAL_ARMS = {"global_posted", "independent_cq", "late_heavy", "heavy_first",
-                 "packet_1024", "packet_2048"}
+                 "packet_1024", "packet_2048", "heavy_balanced", "heavy_combined"}
+POST_TAIL_ARMS = {"heavy_first", "heavy_balanced", "heavy_combined"}
 
 
 def percentile(values, p):
@@ -107,6 +111,37 @@ def sender_fields(queries, row_get, terminal_mode):
         return [(row_get, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)]
     return [tuple((q[14] >> shift) & TRACE_WORD_MASK for shift in (16, 32, 48))
             for q in queries]
+
+
+def post_phases(phase):
+    if phase[11] and not 0 < phase[10] <= phase[11]:
+        raise ValueError("Credit wait must follow WQE preparation")
+    for name, begin, end in (("WQE preparation envelope", 9, 10), ("Wait in-flight CQ credit", 11, 12)):
+        start, stop = phase[begin], phase[end]
+        if start or stop:
+            if not 0 < phase[3] <= start <= stop <= phase[4]:
+                raise ValueError(f"Invalid {name} stamps: {start} → {stop}")
+            yield name, start, stop
+
+
+def post_phase_summary(stamps, ticks):
+    durations = {"WQE preparation envelope": [], "Wait in-flight CQ credit": []}
+    latest = None
+    latest_sender = None
+    for row, phases in zip(stamps["rows"], stamps["raw"]):
+        for query, phase in enumerate(phases):
+            measured = {name: (end - begin) / ticks for name, begin, end in post_phases(phase)}
+            for name, duration in measured.items():
+                durations[name].append(duration)
+            item = dict(request=row["request"], wave=row["round"], post_group=row["service"],
+                        query=query, post_done_tick=phase[4], duration_us=measured)
+            if latest is None or phase[4] > latest["post_done_tick"]:
+                latest = item
+            if phase[13] and (latest_sender is None or phase[4] > latest_sender["post_done_tick"]):
+                latest_sender = item
+    return dict(last_post_lane=latest, last_sender_post=latest_sender, phases={
+        name: dict(count=len(values), p50_us=median(values) if values else None,
+                   max_us=max(values) if values else None) for name, values in durations.items()})
 
 
 def payload_metric():
@@ -213,22 +248,29 @@ def business_trace(arm, pid, report, stamps, ticks_per_us, transport, payload_ev
     for shard in stamps["score_producers"]:
         index = shard["request"] - 1
         aiv = shard["aiv"]
-        view.span(f"AIV {aiv:02d} Score (paired AIC {aiv // 2:02d})", "Score shard",
+        view.span(f"AIV {aiv:02d}", "Score shard",
                   shard["start_at"], shard["published_at"], request_id=order[index],
-                  wave=index // report["batch_per_round"] + 1, aiv=aiv)
+                  wave=index // report["batch_per_round"] + 1, aiv=aiv, paired_aic_inferred=aiv // 2)
     origin = min(q[7] for row in stamps["raw"] for q in row)
     terminal = {}
+    topk_activity = Counter()
     for index, (row, queries) in enumerate(zip(stamps["rows"], stamps["raw"])):
         lanes = aiv_lanes(row, report["wave_plan_enabled"])
         senders = sender_fields(queries, row["misses"], report.get("terminal_mode", 0))
         for query, (aiv, phase, sender) in enumerate(zip(lanes, queries, senders)):
-            track = f"AIV {aiv:02d} Post group {row['service']} Q{query}"
+            track = f"AIV {aiv:02d}"
             args = dict(request_id=order[index], wave=row["round"], query=query,
-                        aiv=aiv, unique_get=row["misses"])
+                        aiv=aiv, post_group=row["service"], unique_get=row["misses"],
+                        queue_us=row["queue"] / ticks_per_us, dispatch_us=row["dispatch"] / ticks_per_us)
             for name, begin, end in (
                 ("Top2048", 1, 2), ("LIDU", 2, 3), ("Validate and Post", 3, 4),
             ):
                 view.span(track, name, phase[begin] - origin, phase[end] - origin, **args)
+            if stamps.get("terminal_post_phase_stamps"):
+                for name, start, stop in post_phases(phase):
+                    view.span(track, name, start - origin, stop - origin, **args)
+            topk_activity[phase[1] - origin] += 1
+            topk_activity[phase[2] - origin] -= 1
             if phase[13]:
                 tick = phase[13] - origin
                 count, max_packet, packets = sender
@@ -237,9 +279,16 @@ def business_trace(arm, pid, report, stamps, ticks_per_us, transport, payload_ev
             terminal.setdefault(aiv, []).append(phase)
     for aiv, phases in sorted(terminal.items()):
         post, cq, commit = (max(phase[i] for phase in phases) - origin for i in (4, 5, 6))
-        track = f"AIV {aiv:02d} terminal stamps"
-        view.span(track, "Last Post timestamp to CQ done", post, cq, aiv=aiv)
+        track = f"AIV {aiv:02d}"
+        view.span(track, "Last Post timestamp to CQ done", post, cq, aiv=aiv,
+                  scope="completion observation envelope")
         view.span(track, "CQ done to last commit timestamp", cq, commit, aiv=aiv)
+    active = 0
+    for tick, change in sorted(topk_activity.items()):
+        if change:
+            active += change
+            view.events.append(dict(ph="C", name="Top2048 active AIVs", pid=pid, tid=0,
+                                    ts=tick / ticks_per_us, args=dict(cores=active)))
     batch = transport["batch"]
     traffic = [("Batch KV payload", batch)]
     traffic.extend((f"Post G{group} KV payload", metric) for group, metric in transport["post_group"].items())
@@ -309,6 +358,15 @@ def load_terminal_manifest(path):
             raise ValueError("Invalid terminal A/B comparison")
     if set(arm for pair in comparisons for arm in pair) != set(plans):
         raise ValueError("Each terminal arm must belong to an explicit comparison")
+    if {"heavy_balanced", "heavy_combined"} & plans.keys():
+        if (plans.keys() != POST_TAIL_ARMS
+                or comparisons != [["heavy_first", "heavy_balanced"], ["heavy_balanced", "heavy_combined"]]):
+            raise ValueError("Expected the isolated W8 Post tail comparisons")
+        baseline, balanced, combined = (plans[name] for name in
+                                        ("heavy_first", "heavy_balanced", "heavy_combined"))
+        if (baseline["terminal_mode"] != 1 or balanced != {**baseline, "post_owners": balanced["post_owners"]}
+                or combined != {**balanced, "terminal_mode": 3}):
+            raise ValueError("Post tail comparisons must isolate owner mapping and then descriptor preload")
     return plans, [tuple(pair) for pair in comparisons]
 
 
@@ -327,7 +385,61 @@ def check_terminal_trial(arm, report, decision):
         raise ValueError(f"{arm} worker did not use the prescribed terminal fixture/mode")
 
 
-def main(root, require_trace=False, output_dir=None, ub_csv=None):
+def hardware_profiles(root, destination, reports, require_msprof, ticks):
+    manifest = root / "msprof_arms.txt"
+    if not manifest.is_file():
+        if require_msprof:
+            raise ValueError("Missing msprof arm manifest. Capture with run_a5.sh --msprof.")
+        return {}
+    selected = manifest.read_text().split()
+    if not selected or len(set(selected)) != len(selected) or set(selected) - reports.keys():
+        raise ValueError("Invalid msprof arm manifest")
+    results = {}
+    for arm in selected:
+        try:
+            failed = root / arm / "msprof_capture_error.txt"
+            if failed.is_file():
+                raise ValueError(failed.read_text().strip())
+            paths = list((root / arm / "msprof_capture").glob("miss*/case-b32/report.json"))
+            if len(paths) != 1 or not paths[0].with_name("v2_timeline.json").is_file():
+                raise ValueError("No unique completed diagnostic report under msprof_capture")
+            profile_path, = paths
+            timeline = profile_path.with_name("v2_timeline.json")
+            profiled = json.loads(profile_path.read_text())
+            fields = ("execution", "correctness", "v2_output_reference", "batch", "history", "resident",
+                      "batch_per_round", "wave_score_aics", "post_aiv_count", "row_order", "miss_percent",
+                      "fixture_sha256",
+                      "v2_score_keys_sha256", "topk_set_sha256", "v2_get_token_sha256", "v2_misses")
+            reference = reports[arm][0]
+            mismatch = [key for key in fields if key not in profiled or profiled[key] != reference.get(key)]
+            mismatch.extend(key for key in ("post_owners", "terminal_mode", "row_miss_percent")
+                            if profiled.get(key) != reference.get(key))
+            if mismatch:
+                raise ValueError(f"Profiled replay differs from timing fixture: {', '.join(mismatch)}")
+            stamps = json.loads(timeline.read_text())
+            transport, payload = transport_diagnostics(
+                stamps, sum(profiled["v2_misses"]), ticks, profiled.get("terminal_mode", 0),
+                profiled["wave_plan_enabled"], terminal_trial=arm in TERMINAL_ARMS)
+            events = business_trace(arm, 1, profiled, stamps, ticks, transport, payload)
+            arm_output = destination / arm
+            arm_output.mkdir(parents=True, exist_ok=True)
+            profiled_business = arm_output / "v2_profiled_business_trace.json"
+            profiled_business.write_text(json.dumps(dict(traceEvents=events, displayTimeUnit="us",
+                metadata=dict(time_zero="first business Score stamp in the marked replay")),
+                separators=(",", ":")) + "\n")
+            result = export_hardware(root / arm / "msprof", arm_output, timeline)
+            result["profiled_business_trace"] = str(profiled_business)
+            if not result["coverage_complete"]:
+                print(f"{arm}: hardware core coverage {result['observed_cores']}, "
+                      f"expected {result['expected_cores']}", file=sys.stderr)
+            results[arm] = result
+        except (KeyError, OSError, ValueError) as error:
+            results[arm] = dict(error=str(error))
+            print(f"{arm}: {error}", file=sys.stderr)
+    return results
+
+
+def main(root, require_trace=False, output_dir=None, ub_csv=None, require_msprof=False):
     destination = output_dir or root
     decision_path = root / "joint_plan.json"
     grouped_path = root / "post_group_ab_plans.json"
@@ -388,14 +500,16 @@ def main(root, require_trace=False, output_dir=None, ub_csv=None):
         comparisons_results[f"{before}_vs_{after}"] = comparison
     summary = dict(arms={arm: value for arm, (_, value, _) in reports.items()},
                    comparisons=comparisons_results)
+    if planned.keys() == POST_TAIL_ARMS:
+        summary["post_tail_model"] = json.loads(terminal_path.read_text()).get("model")
     destination.mkdir(parents=True, exist_ok=True)
+    ticks = float(os.environ.get("KVIP_A5_TRACE_TICKS_PER_US", "1000"))
+    if not math.isfinite(ticks) or ticks <= 0:
+        raise ValueError("Expected a positive trace clock rate")
     traces = [arm for arm in arms if reports[arm][2] is not None]
     if traces or require_trace:
         if traces != arms:
             raise ValueError("Per-core traces must be collected on every arm")
-        ticks = float(os.environ.get("KVIP_A5_TRACE_TICKS_PER_US", "1000"))
-        if not math.isfinite(ticks) or ticks <= 0:
-            raise ValueError("Expected a positive trace clock rate")
         events = []
         csv_rows = []
         for pid, arm in enumerate(arms, 1):
@@ -411,6 +525,8 @@ def main(root, require_trace=False, output_dir=None, ub_csv=None):
                 last_post = result["trace_ticks"]["last_post_done"]
                 result["trace_ticks"]["groups_with_cq_before_batch_last_post"] = sum(
                     g["cq_observed_tick"] is not None and g["cq_observed_tick"] < last_post for g in groups)
+            if stamps.get("terminal_post_phase_stamps"):
+                result["post_phase_diagnostics"] = post_phase_summary(stamps, ticks)
             events.extend(business_trace(arm, pid, report, stamps, ticks, transport, payload_events))
             for scope in ("post_group", "score_wave", "post_lane", "final_wave_lane"):
                 if scope not in transport:
@@ -429,9 +545,15 @@ def main(root, require_trace=False, output_dir=None, ub_csv=None):
         summary.update(business_trace=str(trace_path), transport_payload=str(transport_path), ticks_per_us=ticks)
     if ub_csv is not None:
         summary["ub_port_trace"] = export_ub_ports(ub_csv, destination)
+    hardware = hardware_profiles(root, destination, reports, require_msprof, ticks)
+    if hardware:
+        summary["hardware_profiles"] = hardware
     (destination / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
-    return 0 if all(arm["workload_match"] for arm in comparisons_results.values()) else 1
+    success = all(arm["workload_match"] for arm in comparisons_results.values())
+    hardware_ok = all("error" not in result and (result["coverage_complete"] or not require_msprof)
+                      for result in hardware.values())
+    return 0 if success and hardware_ok else 1
 
 
 if __name__ == "__main__":
@@ -440,5 +562,6 @@ if __name__ == "__main__":
     parser.add_argument("--require-trace", action="store_true")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--ub-csv", type=Path, help="Optional CANN port-bandwidth CSV on a separate clock")
+    parser.add_argument("--require-msprof", action="store_true")
     args = parser.parse_args()
-    raise SystemExit(main(args.root, args.require_trace, args.output_dir, args.ub_csv))
+    raise SystemExit(main(args.root, args.require_trace, args.output_dir, args.ub_csv, args.require_msprof))
