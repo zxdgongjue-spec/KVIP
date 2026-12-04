@@ -244,7 +244,8 @@ def write_v2_core_timeline(path, detail):
         'svg{min-width:1100px;width:100%;font:11px system-ui}g:hover rect{opacity:.7}</style>'
         '<h1>LIFetchV2 逐核时间线</h1>'
         '<p>横轴为设备 ticks，编号为请求。每个 AIC 行显示 AIC ScoreRange 区间及其两个配套 AIV 的实测区间。'
-        'AIC/AIV 区间均包含各自 ScoreRange 内部的跨核同步等待。悬停查看精确时间。</p>'
+        'AIC/AIV 区间均包含各自 ScoreRange 内部的跨核同步等待；跨引擎绝对偏移尚未验证，不可据此推断重叠。'
+        '悬停查看精确时间。</p>'
         '<p>Post 三段依次为 TopK + 写回、LIDU、校验 + WQE。'
         'Post 使用四个 Q 的阶段汇总。各核在校验通过后提交映射，末尾单独标出 CQ 和状态收尾。</p>'
         '<section>' + "".join(chart) + '</section></html>', encoding="utf-8")
