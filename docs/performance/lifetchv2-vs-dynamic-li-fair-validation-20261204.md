@@ -406,3 +406,75 @@ CANN 安装目录的 OPP_ROOT 扫描只看到 vendors/batch_invariant 的自定�
 - 环境初始化时序修正：NOT RUN
 - 修正后 All-Hit 重测：NOT RUN
 
+
+
+## 14. 2026-12-04：F1 All-Hit 在完整环境初始化后通过
+
+### 14.1 执行结果
+
+本次执行目录：
+
+`/tmp/lifetchv2-f1-allhit-20261204-r4/20261204_151603_25020_997080`
+
+执行前明确完成：
+
+- `source /usr/local/Ascend/cann-9.2.1/set_env.sh`，返回码 0；
+- `source "$V2/scripts/env.sh"`，返回码 0；
+- 检查 `ASCEND_CUSTOM_OPP_PATH` 包含本工作区的 `csrc/operators/lidu/_custom_opp/vendors/customize`；
+- 在独立 Python 进程中检查 OPP 环境，再导入 Torch、Torch-NPU、ACL 和 LIDU 包；
+- SoC 识别为 `Ascend950DT_9582`；
+- Python 包导入成功，`LIDU_OP_REGISTERED=True`。
+
+测试命令仍为单个 boundary/all_hit 用例：
+
+- operator：lifetchv2
+- suite：boundary
+- cases：all_hit
+- transport：urma
+- device：4
+- KVAF server：127.0.0.1:28885
+- shape：BS=2，miss=0
+- 测试结果：`PASS: exit_code=0`
+- worker stage：`LIFetchV2 miss0/case-b2`
+- 汇总：`Completed: 1/1; correctness PASS: 1/1`
+
+### 14.2 根因判断更新
+
+此前 r3 在未显式 source KVIP 环境脚本的启动流程下出现 EZ1009；r4 在启动 Python 进程前 source CANN 和 KVIP 环境脚本后，同一个 All-Hit 用例通过。
+
+该对照强烈支持“测试进程缺少 KVIP 环境初始化”是此前 EZ1009 的主要原因。现在可以把问题从“Kernel/OPAPI 可能损坏”收敛到“启动环境未按 KVIP 约定初始化”。
+
+但本次 source scripts/env.sh 同时设置了 Custom OPP、PYTHONPATH 和 KVAF Kernel 路径等变量，故不能声称已通过单变量实验严格证明仅 ASCEND_CUSTOM_OPP_PATH 导致故障。后续所有 V2 正式测试都应在全新进程启动前加载 CANN 与 KVIP 环境；不再使用未初始化的 Shell 启动 V2 worker。
+
+### 14.3 性能数据边界
+
+本次为 check/all_hit correctness 验证，不是性能测量：
+
+- Serial invocation：N=0；
+- Fused invocation：N=0；
+- Serial/Fused mean、P50、P90、P99：均无有效样本；
+- 不得将本次输出写成性能收益或零耗时。
+
+本次通过只证明该 All-Hit 用例完整执行并通过正确性检查。更广泛的边界矩阵和其他 Miss Ratio 仍待验证。
+
+### 14.4 下一步
+
+1. 读取本次 `report.json`、`checks.json`、`worker.log` 和 `summary.log`，确认 All-Hit 具体断言与报告字段；
+2. 在相同启动环境下执行 boundary 剩余用例：all_miss、boundary_regular；
+3. 检查每个用例的 correctness、miss count、Fetch descriptor count 和 worker 完成状态；
+4. boundary 全部通过后，再进入 basic BS 矩阵；
+5. 最后再进行公平性能对比与 Dynamic LI 对比。
+
+### 14.5 当前验收状态
+
+- A5 Custom OPP 完整环境初始化：PASS
+- Python / Torch-NPU / LIDU 导入：PASS
+- F1 All-Hit BS2：PASS
+- F1 All-Hit 详细断言文件审阅：PENDING
+- F1 All-Miss：NOT RUN
+- F1 Boundary-Regular：NOT RUN
+- Boundary suite 全量：NOT RUN
+- 性能测量：NOT RUN
+- V2 vs Dynamic LI 公平对比：NOT RUN
+
+**阶段结论：A5 环境注册阻塞已解除到可执行 All-Hit 用例的程度；F1 单用例通过，但不能据此宣布整个 F1 boundary suite 或 V2 验收完成。**
