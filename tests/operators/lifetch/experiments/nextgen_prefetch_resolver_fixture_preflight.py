@@ -283,6 +283,13 @@ def main() -> None:
                 f"KVAF worker count mismatch: {queue_view.context['worker_count']}")
         require(int(queue_view.context["jettys_per_core"]) == 2,
                 f"KVAF jetty count mismatch: {queue_view.context['jettys_per_core']}")
+        require(queue_view.total_inflight_budget == effective_inflight,
+                "KVAF QueueView budget differs from get_execution_resources()")
+        expected_per_view = effective_inflight // QUEUE_VIEWS if effective_inflight else 0
+        require(queue_view.per_view_max_inflight == expected_per_view,
+                f"KVAF per-QueueView budget mismatch: {queue_view.per_view_max_inflight}")
+        require(queue_view.per_view_max_inflight * QUEUE_VIEWS <= effective_inflight,
+                "KVIP per-QueueView budgets exceed the KVAF global READ budget")
         require(tuple(queue_args.shape) == (QUEUE_VIEWS, kvaf_abi["args_size"]),
                 f"KVAF Args shape mismatch: {tuple(queue_args.shape)}")
         require(queue_args.dtype == torch.uint8, f"Unexpected KVAF Args dtype: {queue_args.dtype}")
@@ -335,6 +342,15 @@ def main() -> None:
                         f"KVAF Args[{queue}].{field} pointer mismatch: "
                         f"0x{observed:x} != 0x{expected:x}"
                     )
+            budget_offset = int(args_offsets["batch_get_max_inflight_total"])
+            observed_budget = int.from_bytes(
+                row[budget_offset:budget_offset + 4].tobytes(), "little"
+            )
+            if observed_budget != queue_view.per_view_max_inflight:
+                raise RuntimeError(
+                    f"KVAF Args[{queue}].max_inflight_total mismatch: "
+                    f"{observed_budget} != {queue_view.per_view_max_inflight}"
+                )
 
         # Reuse the production LIFetch workspace, Index storage, rotating
         # binding and 28-word DirectIndexUpdate ABI.
@@ -823,6 +839,14 @@ def main() -> None:
                 "output_rows": int(lease.context["output_bytes"]) // TOKEN_BYTES,
                 "remote_pool_blocks": 4,
                 "queue_args_pointer_images_checked": QUEUE_VIEWS * 4,
+                "queue_view_inflight_budget": {
+                    "global_max_inflight_total": effective_inflight,
+                    "per_view_max_inflight": int(queue_view.per_view_max_inflight),
+                    "queue_views": QUEUE_VIEWS,
+                    "aggregate_max_inflight_total": (
+                        QUEUE_VIEWS * int(queue_view.per_view_max_inflight)
+                    ),
+                },
                 "address_table": "full-shape zero-valid placeholder; not dereferenced by this preflight",
             },
             "abi": {
