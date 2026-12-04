@@ -34,7 +34,7 @@ struct ScoreBindings {
     uint64_t keyLengths;
     uint64_t blockTable;
     uint64_t scores;
-    uint64_t ready;  // uint64[batch][score_aiv_count][32]: AIV line + paired AIC timing/tile-range line.
+    uint64_t ready;  // uint64[batch][score_aiv_count][16]: original one-cache-line AIV Ready records.
     uint64_t selected;
     uint64_t queryEnds;  // Optional exclusive visibility limit for each query.
     uint64_t tokenToSlot; // Resident tokens map one-to-one to slots within each row.
@@ -55,8 +55,9 @@ struct ScoreBindings {
     uint32_t outputStride;
     uint32_t resident;    // At most 65,536 slots per request.
     uint32_t lruCount;
+    uint64_t scoreTrace;  // Optional uint64[batch][aic_count][16], one isolated cache line per AIC.
 };
 
-static_assert(sizeof(ScoreBindings) == 28 * sizeof(uint64_t));
+static_assert(sizeof(ScoreBindings) == 29 * sizeof(uint64_t));
 
 }  // namespace lifetchv2
