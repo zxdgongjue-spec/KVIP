@@ -197,7 +197,7 @@ __aicore__ inline void QLIVector<QLIT>::GetKeyScale(const QLICommon::RunInfo &ru
     // V2 schedules tile-aligned starts with one 128-token tile per page.
     // Group consecutive scale pages into one DMA, retaining original page
     // order for arbitrary block tables.
-    const uint32_t first = batchId * maxBlockNumPerBatch_ + startS2 / kCacheBlockSize_;
+    const uint64_t first = runInfo.pageTableOffset + startS2 / kCacheBlockSize_;
     const uint32_t pages = CeilDiv(getLen, kCacheBlockSize_);
     const uint32_t bank = kScaleTiles * (runInfo.kScaleLoop % 2) * s2BaseSize_;
     uint32_t begin = 0;
@@ -245,12 +245,13 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
     if (info.isFirstS2InnerLoop) {
         WaitFlag<HardEvent::V_MTE2>(VEC1_V_MTE2_EVENT_QSCALE + qliQScalePingpong);
         // weightsGm --> weightUB_
-        int64_t weightGmOffset = info.tensorWeightsOffset + curAivS1Idx * kHeadNum_ * gSize_;
+        const uint64_t scaleGmOffset = info.tensorWeightsOffset + curAivS1Idx * kHeadNum_ * gSize_;
+        const uint64_t weightGmOffset = (scaleGmOffset / 32) * info.weightStride;
         DataCopyPadExtParams<W_T> padWeightsParams{false, 0, 0, 0};
         DataCopyExtParams wDataCopyExtParams;
         wDataCopyExtParams.blockCount = curAivS1ProcNum;
         wDataCopyExtParams.blockLen = gSize_ * sizeof(W_T);
-        wDataCopyExtParams.srcStride = 0;
+        wDataCopyExtParams.srcStride = (info.weightStride - gSize_) * sizeof(W_T);
         wDataCopyExtParams.dstStride = (UB_BANK_DEPTH_STRIDE - wDataCopyExtParams.blockLen) / 32;
         DataCopyPad(weightUB_[qliQScalePingpong * (UB_BANK_STRIDE / sizeof(W_T))], weightsGm[weightGmOffset],
                     wDataCopyExtParams, padWeightsParams);
@@ -262,7 +263,7 @@ __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo &in
         qDataCopyExtParams.blockLen = gSize_ * sizeof(SCALE_T);
         qDataCopyExtParams.srcStride = 0;
         qDataCopyExtParams.dstStride = (UB_BANK_DEPTH_STRIDE - qDataCopyExtParams.blockLen) / 32;
-        DataCopyPad(qScaleUB_[qliQScalePingpong * (UB_BANK_STRIDE / sizeof(SCALE_T))], qScaleGm[weightGmOffset],
+        DataCopyPad(qScaleUB_[qliQScalePingpong * (UB_BANK_STRIDE / sizeof(SCALE_T))], qScaleGm[scaleGmOffset],
                     qDataCopyExtParams, padQScaleParams);
         SetFlag<HardEvent::MTE2_V>(VEC1_MTE2_V_EVENT_QSCALE + qliQScalePingpong);
         WaitFlag<HardEvent::MTE2_V>(VEC1_MTE2_V_EVENT_QSCALE + qliQScalePingpong);

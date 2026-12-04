@@ -204,7 +204,7 @@ __aicore__ inline void WriteServiceSlots(const __gm__ lifetchv2::OwnerStateLayou
 __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const __gm__ lifetchv2::GatherBindings* gather,
     const __gm__ lifetchv2::OwnerStateLayout* ownerState,
-    const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history) {
+    const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history, uint32_t tailStride = 2) {
     using namespace AscendC;
     using namespace lifetchv2;
     const uint32_t group = lane / kQueries, q = lane % kQueries;
@@ -360,8 +360,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             const uint32_t slotStep = args->outputSlotStep ? uint32_t(args->outputSlotStep) : 1U;
             const uint64_t outputBase = uint64_t(owner) * args->outputStride * slotStep;
             TailRange tail{};
-            if (tailBounds) {
-                tail = {tailBounds[row * 2], tailBounds[row * 2 + 1],
+            if (tailBounds && queryLengths[row]) {
+                tail = {tailBounds[row * tailStride], tailBounds[row * tailStride + 1],
                         args->outputStride > args->resident ? args->outputStride - args->resident : 0U};
             }
             const uint32_t tokenBytes = args->tokenBytes;

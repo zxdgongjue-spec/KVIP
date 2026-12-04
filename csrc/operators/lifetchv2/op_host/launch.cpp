@@ -4,7 +4,8 @@
 
 extern "C" uint32_t aclrtlaunch_lifetch_v2(
     uint32_t blockDim, void* stream, void* bindings, void* gather, void* ownerState, uint32_t batch,
-    uint32_t batchPerRound, uint32_t history, uint32_t postAivs);
+    uint32_t batchPerRound, uint32_t history, uint32_t postAivs, void* query, void* weights,
+    void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride, uint32_t tailStride);
 
 extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_ready(
     uint32_t blockDim, void* stream, void* bindings, uint32_t wordsPerRow, uint32_t rows, uint32_t history);
@@ -16,11 +17,12 @@ extern "C" uint32_t lifetch_v2_binding_words() {
 // Bindings and workspaces remain at fixed addresses during captured replay.
 // The reset kernel is captured on the same stream, giving each invocation fresh
 // ready flags on the same stream.
-extern "C" int lifetch_v2_launch_service(
-    void* stream, void* bindings, void* gather, void* ownerState, uint32_t batch,
+extern "C" int lifetch_v2_launch_model(
+    void* stream, void* bindings, void* gather, void* ownerState, void* query, void* weights,
+    void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride, uint32_t tailStride, uint32_t batch,
     uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs) {
     lifetchv2::RoundSchedule schedule;
-    if (!bindings || !history || history % 128 || history > 524288 || cubeCores > 32 ||
+    if ((rowSources && (!query || !weights || !scale || !pages || weightStride < 32 || !pageStride)) || tailStride < 2 || !bindings || !history || history % 128 || history > 524288 || cubeCores > 32 ||
         !lifetchv2::MakeRoundSchedule(batch, batchPerRound, cubeCores, postAivs, schedule)) {
         return ACL_ERROR_INVALID_PARAM;
     }
@@ -31,7 +33,15 @@ extern "C" int lifetch_v2_launch_service(
         return result;
     }
     return static_cast<int>(aclrtlaunch_lifetch_v2(
-        cubeCores, stream, bindings, gather, ownerState, batch, batchPerRound, history, postAivs));
+        cubeCores, stream, bindings, gather, ownerState, batch, batchPerRound, history, postAivs,
+        query, weights, scale, pages, rowSources, weightStride, pageStride, tailStride));
+}
+
+extern "C" int lifetch_v2_launch_service(
+    void* stream, void* bindings, void* gather, void* ownerState, uint32_t batch,
+    uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs) {
+    return lifetch_v2_launch_model(stream, bindings, gather, ownerState, nullptr, nullptr, nullptr,
+        nullptr, nullptr, 32, 0, 2, batch, batchPerRound, history, cubeCores, postAivs);
 }
 
 extern "C" int lifetch_v2_launch_with_gather(

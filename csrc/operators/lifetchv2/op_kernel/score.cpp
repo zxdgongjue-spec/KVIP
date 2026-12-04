@@ -26,7 +26,8 @@ __aicore__ inline uint32_t Shorter(uint32_t a, uint32_t b) {
 #endif
 
 extern "C" __global__ __aicore__ void lifetch_v2(
-    GM_ADDR bindings, GM_ADDR gather, GM_ADDR ownerState, uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t postAivs) {
+    GM_ADDR bindings, GM_ADDR gather, GM_ADDR ownerState, uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t postAivs, GM_ADDR modelQuery,
+    GM_ADDR modelWeights, GM_ADDR modelScale, GM_ADDR modelPages, GM_ADDR rowSources, uint32_t weightStride, uint32_t pageStride, uint32_t tailStride) {
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     using namespace AscendC;
@@ -41,6 +42,7 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     }
     auto args = reinterpret_cast<__gm__ const lifetchv2::ScoreBindings*>(bindings);
     const auto keyLengths = reinterpret_cast<__gm__ const uint32_t*>(args->keyLengths);
+    const auto sources = reinterpret_cast<__gm__ const uint32_t*>(rowSources);
     constexpr uint32_t heads = 32;
     constexpr uint32_t tile = lifetchv2::kScoreTileTokens;
     const QLITilingData tiling{batch, batch * kQueries, heads, kQueries, history, tile,
@@ -49,10 +51,12 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         QLICommon::LI_LAYOUT::BSND, QLICommon::LI_LAYOUT::PA_BSND, bfloat16_t, float, float, uint16_t>;
     TPipe pipe;
     QLIKernel::QuantLightningIndexerKernel<Type> score;
-    score.Init(reinterpret_cast<GM_ADDR>(args->query), reinterpret_cast<GM_ADDR>(args->key),
-        reinterpret_cast<GM_ADDR>(args->weights), reinterpret_cast<GM_ADDR>(args->queryScale),
+    score.Init(sources ? modelQuery : reinterpret_cast<GM_ADDR>(args->query), reinterpret_cast<GM_ADDR>(args->key),
+        sources ? modelWeights : reinterpret_cast<GM_ADDR>(args->weights),
+        sources ? modelScale : reinterpret_cast<GM_ADDR>(args->queryScale),
         reinterpret_cast<GM_ADDR>(args->keyScale), reinterpret_cast<GM_ADDR>(args->queryLengths),
-        reinterpret_cast<GM_ADDR>(args->keyLengths), reinterpret_cast<GM_ADDR>(args->blockTable),
+        reinterpret_cast<GM_ADDR>(args->keyLengths),
+        sources ? modelPages : reinterpret_cast<GM_ADDR>(args->blockTable),
         reinterpret_cast<GM_ADDR>(args->scores), &tiling, &pipe);
 
     // Publish each nonempty row shard after ScoreRange drains its HBM writes.
@@ -81,7 +85,11 @@ extern "C" __global__ __aicore__ void lifetch_v2(
             if ASCEND_IS_AIV {
                 if (args->postTrace) scoreBegin = GetSystemCycle();
             }
-            score.ScoreRange(rows[i].row, begin, end);
+            const uint32_t row = rows[i].row;
+            const uint32_t queryStart = sources ? sources[row] : row * kQueries;
+            const uint64_t pageBase = sources ? uint64_t(sources[batch + row]) * pageStride :
+                uint64_t(row) * tiling.maxBlockNumPerBatch;
+            score.ScoreRange(row, begin, end, queryStart, pageBase, weightStride);
             if ASCEND_IS_AIV {
                 const uint32_t word = schedule.ReadyWord(rows[i].row, block);
                 if (args->postTrace) {
@@ -98,7 +106,7 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         if (block >= schedule.FirstPostVector()) {
             RunPost(args, reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather),
                     reinterpret_cast<__gm__ const lifetchv2::OwnerStateLayout*>(ownerState),
-                    schedule, block - schedule.FirstPostVector(), history);
+                    schedule, block - schedule.FirstPostVector(), history, tailStride);
         }
     }
 #endif

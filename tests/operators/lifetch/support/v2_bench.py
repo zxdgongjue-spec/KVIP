@@ -433,9 +433,22 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 logical_out.data_ptr(), lru_out.data_ptr(), sfa_out.data_ptr() if slot_step > 1 else 0,
                 service_status.data_ptr(), slot_step | (sfa_lane << 32),
             ])
-            launch_service = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch_service
-            launch_service.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_uint32] * 5
-            launch_service.restype = ctypes.c_int
+            # Exercise the service ABI with model rows in a different order
+            # from graph rows and projection/page views with real row strides.
+            model_row_order = torch.arange(batch - 1, -1, -1, device=device)
+            query_bytes = query.view(torch.uint8).reshape(batch, QUERIES, HEADS, DIM)
+            model_query = query_bytes[model_row_order].contiguous().view(query.dtype)
+            model_scale = qscale.reshape(batch, QUERIES, HEADS)[model_row_order].contiguous()
+            model_weights = torch.empty((batch * QUERIES, DIM + HEADS),
+                                        dtype=weights.dtype, device=device)[:, DIM:]
+            model_weights.copy_(weights.reshape(batch, QUERIES, HEADS)[model_row_order].reshape(-1, HEADS))
+            model_pages = torch.empty((batch, pages + PAGE), dtype=torch.int32, device=device)[:, :pages]
+            model_pages.copy_(page_table[model_row_order])
+            source_rows = model_row_order.to(torch.int32)
+            model_sources = torch.cat((source_rows * QUERIES, source_rows))
+            launch_model = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch_model
+            launch_model.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_uint32] * 8
+            launch_model.restype = ctypes.c_int
 
         inputs = (query, key, weights, qscale, kscale, qlength, klength, page_table, scores, ready, selected)
         work = (mapping, lru, pending, tokens, destinations, slots, status, misses, addresses, inverse, jettys)
@@ -464,8 +477,11 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             stream_ptr, binding_ptr = on_stream.npu_stream, binding.data_ptr()
             geometry = (batch, size, history, config.aic_count, lanes)
             if owner_state is not None:
-                code = launch_service(stream_ptr, binding_ptr, gather_binding.data_ptr() if gather_output is not None else None,
-                                      owner_state.data_ptr(), *geometry)
+                code = launch_model(stream_ptr, binding_ptr,
+                                    gather_binding.data_ptr() if gather_output is not None else None,
+                                    owner_state.data_ptr(), model_query.data_ptr(), model_weights.data_ptr(),
+                                    model_scale.data_ptr(), model_pages.data_ptr(), model_sources.data_ptr(),
+                                    model_weights.stride(0), model_pages.stride(0), 2, *geometry)
             elif gather_output is None:
                 code = launch(stream_ptr, binding_ptr, *geometry)
             else:
