@@ -34,7 +34,7 @@ struct ScoreBindings {
     uint64_t keyLengths;
     uint64_t blockTable;
     uint64_t scores;
-    uint64_t ready;
+    uint64_t ready;  // uint64[batch][score_aiv_count][32]: AIV line + paired AIC trace line.
     uint64_t selected;
     uint64_t queryEnds;  // Optional exclusive visibility limit for each query.
     uint64_t tokenToSlot; // Resident tokens map one-to-one to slots within each row.
