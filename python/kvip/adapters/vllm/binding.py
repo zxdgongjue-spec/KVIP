@@ -131,8 +131,9 @@ def _bind_selectors(torch, policy, config, setup, workspace):
             )
             selectors[group] = bind_group_selector(torch, policy, workspace, setup, group, storage, rotating, update)
     logging.getLogger("vllm").info(
-        "KVAF decode backend=li_fetch groups=%s batch_capacity=%s history_capacity=%s hot_tokens=%s "
+        "KVAF decode backend=li_fetch version=%s groups=%s batch_capacity=%s history_capacity=%s hot_tokens=%s "
         "requested_windows=%s; shared Runtime queues and original LRU candidates",
+        "v2" if v2 else "v1",
         len(selectors),
         setup.batch,
         policy.fused_index_storage[0].history,
