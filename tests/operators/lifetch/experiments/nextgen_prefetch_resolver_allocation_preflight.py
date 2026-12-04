@@ -513,6 +513,14 @@ class Fixture:
         self.alloc("score_stage_status", 4096, 64)
         self.alloc("local_stage_status", 4096, 64)
 
+        # Full Index tensors are allocated even though the NoWork path must
+        # not dereference their payloads. This matches DirectIndexUpdate shapes.
+        self.alloc("index_keys", B * H * 128, 128, "DirectIndexUpdate keys [owner,H,128]")
+        self.alloc("index_scales", B * H * 4, 128, "DirectIndexUpdate scales [owner,H]")
+        self.alloc("index_addresses", B * H * 8, 128, "DirectIndexUpdate addresses [owner,H]")
+        self.alloc("index_logical_ids", B * H * 8, 128, "DirectIndexUpdate logical IDs [owner,H]")
+        self.alloc("update_status", B * 4, 128, "DirectIndexUpdate status [B]")
+
         # KVAF pointers are unique per view. Each QueueState view reserves two
         # 64-byte queue records; CoreStatus and Entity are independent objects.
         args_offsets = self.kvaf_abi["args_offsets"]
@@ -620,12 +628,6 @@ class Fixture:
 
         # Full Index tensors are allocated even though the NoWork path must
         # not dereference their payloads. This matches DirectIndexUpdate shapes.
-        self.alloc("index_keys", B * H * 128, 128, "DirectIndexUpdate keys [owner,H,128]")
-        self.alloc("index_scales", B * H * 4, 128, "DirectIndexUpdate scales [owner,H]")
-        self.alloc("index_addresses", B * H * 8, 128, "DirectIndexUpdate addresses [owner,H]")
-        self.alloc("index_logical_ids", B * H * 8, 128, "DirectIndexUpdate logical IDs [owner,H]")
-        self.alloc("update_status", B * 4, 128, "DirectIndexUpdate status [B]")
-
         # Construct the exact 28-word DirectIndexUpdate ABI.
         pointers = [
             self.ptr("index_keys"), self.ptr("index_scales"),
