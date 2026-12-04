@@ -241,6 +241,24 @@ def main() -> None:
         block_bytes = BLOCK_TOKENS * TOKEN_BYTES
         runtime.initialize(4 * block_bytes, block_bytes)
 
+        # Read back the effective KVAF main resource budget. The configured
+        # 40-core / 2-Jetty layout is required by the 80-view KVIP resolver;
+        # max_inflight_total remains KVAF's topology-selected default.
+        execution = kvaf.GetExecutionConfig("urma", "aiv", "direct")
+        effective_resources = runtime.get_execution_resources(execution)
+        effective_cores = int(effective_resources.cores)
+        effective_jettys = int(effective_resources.jettys)
+        effective_inflight = effective_resources.max_inflight_total
+        if effective_inflight is None:
+            raise RuntimeError("KVAF main did not resolve max_inflight_total")
+        effective_inflight = int(effective_inflight)
+        require(effective_cores == KVAF_WORKERS,
+                f"KVAF effective core count mismatch: {effective_cores}")
+        require(effective_jettys == 2,
+                f"KVAF effective Jetty count mismatch: {effective_jettys}")
+        require(effective_inflight >= 2 * effective_cores,
+                f"KVAF effective in-flight budget is too small: {effective_inflight}")
+
         # The registered output has the production [request, resident] stride.
         # It is real HBM registered with KVAF, not a synthetic Entity image.
         output = torch.empty((BATCH * RESIDENT, TOKEN_BYTES),
@@ -788,6 +806,12 @@ def main() -> None:
             "kvaf": {
                 "worker_count": int(queue_view.context["worker_count"]),
                 "jettys_per_core": int(queue_view.context["jettys_per_core"]),
+                "effective_resources": {
+                    "cores": effective_cores,
+                    "jettys": effective_jettys,
+                    "max_inflight_total": effective_inflight,
+                    "request_capacity": int(effective_resources.request_capacity),
+                },
                 "required_queue_views": required_queue_views,
                 "actual_queue_views": int(queue_args.shape[0]),
                 "args_size": int(lease.sizes["args"]),
