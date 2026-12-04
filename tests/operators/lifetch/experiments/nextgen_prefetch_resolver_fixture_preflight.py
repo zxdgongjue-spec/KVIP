@@ -838,7 +838,7 @@ def main() -> None:
                 "output_bytes": tensor_bytes(output),
                 "output_rows": int(lease.context["output_bytes"]) // TOKEN_BYTES,
                 "remote_pool_blocks": 4,
-                "queue_args_pointer_images_checked": QUEUE_VIEWS * 5,
+                "queue_args_field_images_checked": QUEUE_VIEWS * 5,
                 "queue_view_inflight_budget": {
                     "global_max_inflight_total": effective_inflight,
                     "per_view_max_inflight": int(queue_view.per_view_max_inflight),
