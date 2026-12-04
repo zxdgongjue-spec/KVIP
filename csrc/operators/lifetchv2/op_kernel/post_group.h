@@ -169,7 +169,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     // V1 packs one request per Jetty. V2 owns this SQ across multiple
     // requests. Keep its authoritative head on the submitting AIV; the
     // packer's SIMT GM load is not ordered with scalar queue-head stores.
-    QueueLedgerCursor queueLedger{};
+    lifetchv2_queue_detail::QueueLedgerCursor queueLedger{};
     queueLedger.Init(initialHead);
     uint64_t windowError = 0;
     uint32_t rowErrors[kMaxBatch]{}, rowMisses[kMaxBatch]{};
