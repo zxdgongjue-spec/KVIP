@@ -78,7 +78,7 @@ def main():
     require(len(summary) == 2, "Q/S2 profile groups mismatch")
     require(summary[0]["aic_score_range"]["samples"] == 2, "Q1 AIC samples missing")
     require(summary[0]["aic_ticks_per_tile"]["samples"] == 2, "AIC per-tile samples missing")
-    require(summary[1]["aiv_score_range"]["samples"] == 1, "Q3 AIV samples missing")
+    require(summary[1]["aiv_score_range"]["samples"] == 2, "Q3 AIV samples missing")
     require(summary[1]["aiv_ticks_per_tile"]["samples"] == 2, "AIV per-tile samples missing")
     require(summary[0]["aiv_lane0_score_range"]["samples"] == 1, "AIV lane0 samples missing")
     require(summary[0]["aiv_lane1_score_range"]["samples"] == 1, "AIV lane1 samples missing")
