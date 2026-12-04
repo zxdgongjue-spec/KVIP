@@ -545,6 +545,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             stream.synchronize()
             if any(check_status("retained-cache replay")):
                 raise AssertionError("V2 fetched tokens again after committing the first replay")
+        # Keep the device allocation alive for the additional diagnostic replay.
+        selected_device = selected
         selected = selected.cpu()
         slots = slots.cpu()
         output = output.cpu().reshape(batch, resident, TOKEN_BYTES)
@@ -605,6 +607,42 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             submit(stream)
             stream.synchronize()
             trace_counts = check_status("diagnostic replay")
+
+            # Q1/Q2/Q3 skip the native LIDU/Fetch serial fixture, but still
+            # compare the V2 TopK score multiset with native QLI indices.
+            native_reference = torch_npu.npu_quant_lightning_indexer(
+                query=query, key=key, weights=weights,
+                query_dequant_scale=qscale, key_dequant_scale=kscale,
+                actual_seq_lengths_query=qlength, actual_seq_lengths_key=klength,
+                block_table=page_table, query_quant_mode=0, key_quant_mode=0,
+                layout_query="BSND", layout_key="PA_BSND", sparse_count=TOPK, sparse_mode=0,
+            )
+            native_reference = (native_reference[0]
+                                if isinstance(native_reference, (list, tuple))
+                                else native_reference)
+            native_reference = native_reference.cpu().reshape(batch, QUERIES, TOPK).long()
+            diagnostic_selected = selected_device.cpu().reshape(batch, QUERIES, TOPK).long()
+            diagnostic_scores = scores.cpu().to(torch.int32).bitwise_and(0xffff)
+            for row, active_q in enumerate(active_q_counts):
+                for query_index in range(int(active_q)):
+                    expected_values = diagnostic_scores[row, query_index, :visible[row, query_index]].topk(TOPK).values
+                    for label, result in (("V2", diagnostic_selected[row, query_index]),
+                                          ("native QLI", native_reference[row, query_index])):
+                        ids = result[result >= 0]
+                        if (ids.numel() != TOPK or ids.unique().numel() != TOPK
+                                or bool((ids >= visible[row, query_index]).any())):
+                            raise AssertionError(
+                                f"diagnostic {label} Q{query_index + 1} has invalid TopK IDs for row {row}")
+                        values = diagnostic_scores[row, query_index, ids].sort(descending=True).values
+                        if not torch.equal(values, expected_values):
+                            raise AssertionError(
+                                f"diagnostic {label} Q{query_index + 1} TopK score multiset mismatch for row {row}")
+                for query_index in range(int(active_q), QUERIES):
+                    ids = diagnostic_selected[row, query_index]
+                    if bool((ids >= 0).any()):
+                        raise AssertionError(
+                            f"diagnostic inactive Q{query_index + 1} produced TopK IDs for row {row}")
+
             if score_trace is None:
                 raise RuntimeError("AIC score trace buffer is required for V2 diagnostics")
             aic_trace = score_trace[:, :, :4].cpu().tolist()
@@ -613,6 +651,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 aic_trace=aic_trace, active_q=active_q_counts.tolist(),
                 key_lengths=klength.cpu().tolist(), history=history,
                 total_aics=config.aic_count, post_aiv_count=lanes)
+            detail["native_qli_topk_parity"] = "PASS"
             # Read the same replay as the post timeline, before reset replaces the flags.
             origin = detail["origin_tick"]
             flags = ready[:, :, :5].cpu().tolist()
