@@ -56,10 +56,11 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         reinterpret_cast<GM_ADDR>(args->scores), &tiling, &pipe);
 
     // Publish each nonempty row shard after ScoreRange drains its HBM writes.
+    // Each scoring AIV owns the first cache line of its Ready record.
+    // The paired AIC writes timing into the second cache line, avoiding
+    // cross-core write sharing while keeping the Ready ABI invocation-local.
     GlobalTensor<uint64_t> ready;
-    if ASCEND_IS_AIV {
-        ready.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(args->ready));
-    }
+    ready.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(args->ready));
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
         const uint32_t scoreCores = schedule.ScoreCores(round);
@@ -78,10 +79,28 @@ extern "C" __global__ __aicore__ void lifetch_v2(
             const uint32_t end = lifetchv2::ScoreBoundary(total, scoreCores, core + 1, rows[i], bias);
             if (begin == end) continue;
             uint64_t scoreBegin = 0;
-            if ASCEND_IS_AIV {
-                if (args->postTrace) scoreBegin = GetSystemCycle();
+            uint64_t scoreAicBegin = 0;
+            if ASCEND_IS_AIV && args->postTrace) {
+                scoreBegin = GetSystemCycle();
             }
+            if ASCEND_IS_AIC && args->postTrace) {
+                scoreAicBegin = GetSystemCycle();
+            }
+
             score.ScoreRange(rows[i].row, begin, end);
+
+            if ASCEND_IS_AIC && args->postTrace) {
+                const uint64_t scoreAicEnd = GetSystemCycle();
+                const uint32_t firstVector = core * lifetchv2::kVectorsPerCube;
+                for (uint32_t vector = 0; vector < lifetchv2::kVectorsPerCube; ++vector) {
+                    const uint32_t word = schedule.ReadyWord(rows[i].row, firstVector + vector);
+                    ready.SetValue(word + 16, scoreAicBegin);
+                    ready.SetValue(word + 17, scoreAicEnd);
+                    DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE,
+                        DcciDst::CACHELINE_OUT>(ready[word + 16]);
+                }
+            }
+
             if ASCEND_IS_AIV {
                 const uint32_t word = schedule.ReadyWord(rows[i].row, block);
                 if (args->postTrace) {
