@@ -201,7 +201,7 @@ def configuration(argv=None):
                     setattr(args, key, default)
             misses = args.miss_percent if isinstance(args.miss_percent, tuple) else (args.miss_percent,)
             if any(not math.isfinite(miss) or not 0 <= miss <= 100 for miss in misses) or args.queries != 4:
-                parser.error('current full-chain fixture supports Q4 and miss in 0..100')
+                parser.error('the fixture uses four query slots; V2 active Q is selected separately in diagnose')
             if args.operator == 'lifetchv2':
                 try:
                     validate_v2_geometry(args.batches, args.history, args.resident, args.index_heads)
