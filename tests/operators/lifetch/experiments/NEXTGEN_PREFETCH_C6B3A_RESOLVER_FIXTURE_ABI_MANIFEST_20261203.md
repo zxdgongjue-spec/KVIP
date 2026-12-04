@@ -1,3 +1,5 @@
+> **Historical ABI record — superseded for current KVAF main builds.** This document records the earlier KVAF `1c131038` / R11 ABI, whose Entity tail used `reserved[7]` and did not contain `registered_base`. Do not use its header hash or R11 library SHA for KVAF `c44b0d15`. The current ABI, build pin, compatibility overlay validation and A5 handoff are recorded in [NEXTGEN_PREFETCH_C6B3A_KVAF_C44B_ABI_UPDATE_20261204.md](../../../docs/nextgen/milestones/NEXTGEN_PREFETCH_C6B3A_KVAF_C44B_ABI_UPDATE_20261204.md).
+
 # C6B-3A Resolver Fixture ABI Manifest
 
 Date: 2026-12-03
