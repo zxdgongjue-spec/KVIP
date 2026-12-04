@@ -6,6 +6,7 @@
 - Integration branch: `experiment/lifetchv2-nextgen-dynamic-integration`
 - CPU oracle commit: `9ba5a3b2dddc29e2e367da3c92c8ee7b3ef3ac04`
 - Scope: P1-A/P1-B are source audit and CPU-only scheduling oracles with no production scheduling change. P1-C adds opt-in diagnostic timing via an optional sidecar; no NPU performance claims until A5 validation.
+- Stage handoff: [P1-C migration and workload strategy summary](NEXTGEN_LIFETCHV2_P1C_MIGRATION_AND_WORKLOAD_STRATEGY_20261204.md).
 
 ## 1. Native V2 Score scheduling contract
 
