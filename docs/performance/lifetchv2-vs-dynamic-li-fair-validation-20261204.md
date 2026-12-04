@@ -655,3 +655,82 @@ F2 通过后，再构造/选择同一份 Q4 visible-length、TopK 与初始缓�
 - F1 参数 4/16：未执行；实际为 8/8
 - F2 Basic correctness：待执行
 - V2 vs Dynamic LI 变长公平性能对比：待执行
+
+
+## 17. 2026-12-04：F2 Basic Batch Correctness 矩阵通过
+
+### 17.1 执行环境与参数
+
+- KVIP 工作区：`/home/z00945955/Fuse/lifetchv2-validation-20261204/KVIP`
+- CANN：`/usr/local/Ascend/cann-9.2.1`
+- KVAF server：`127.0.0.1:28885`
+- Device：4
+- Transport：URMA
+- 显式参数：`--batch-per-round 4 --post-aiv-count 16`
+- Timeout：900 秒
+- 输出目录：`/tmp/lifetchv2-f2-basic-20261204-r1/20261204_152526_25425_841230`
+
+CANN 环境初始化、KVIP `scripts/env.sh` 初始化和 KVAF TCP 连通性检查均通过。
+
+### 17.2 Basic 六个 Case 执行结果
+
+| Case | Batch | Miss Ratio | Worker elapsed | Execution | Correctness |
+|---|---:|---:|---:|---|---|
+| basic_bs1 | 1 | 10% | 13.5s | COMPLETED | PASS |
+| basic_bs2 | 2 | 10% | 17.4s | COMPLETED | PASS |
+| basic_bs4 | 4 | 10% | 16.8s | COMPLETED | PASS |
+| basic_bs8 | 8 | 10% | 16.9s | COMPLETED | PASS |
+| basic_bs16 | 16 | 10% | 18.2s | COMPLETED | PASS |
+| basic_bs32 | 32 | 5% | 19.0s | COMPLETED | PASS |
+
+主汇总：
+
+`Completed: 6/6; correctness PASS: 6/6`
+
+主命令返回码：`F2_BASIC_RC=0`
+
+六个 case 均生成 `checks.json`、`report.json`、`worker.log` 和 `summary.log`。因此 F2 Basic 的执行和 Check 正确性验收通过。
+
+### 17.3 本轮参数基线
+
+与 F1 使用默认值不同，F2 命令显式传入：
+
+- `batch_per_round=4`
+- `post_aiv_count=16`
+
+这与当前 F2 计划参数一致。仍建议通过六份 `report.json` 再次核对实际记录值，并核对每个 case 的 history、resident、miss count、V2/Serial miss count 一致性；在完成该结构化审计前，不将 CLI 参数等同于已经逐份核实的运行时报告字段。
+
+### 17.4 Timing 解释
+
+F2 使用 `check` 模式。根据当前源码 `v2_check_jobs()`，Check case 固定 `warmup=0`、`iterations=1`。因此 report 中可能保留每条路径一个 Timing 样本，但顶层 Check 汇总将 Timing 记为 `NOT_REQUESTED`，并不会输出可用于比较的时延。
+
+**本轮结论仅为 Basic correctness 通过，不是性能 Benchmark，不得将其解释为 V2 的性能收益。**
+
+### 17.5 F1 + F2 当前正确性覆盖
+
+| 阶段 | Case 数 | 结果 | 说明 |
+|---|---:|---|---|
+| F1 Boundary | 3 | PASS 3/3 | All-Hit、All-Miss、Boundary-Regular，分别执行 |
+| F2 Basic | 6 | PASS 6/6 | BS1/2/4/8/16/32 |
+
+合计已有 9 个指定 case 分别通过。F1 三个 case 并非同一个进程中的统一 suite；这里的合计是阶段结果汇总，不代表一次全量自动化运行。
+
+### 17.6 下一步门槛
+
+1. 对 F2 六份 `report.json` 做结构化审计，核对实际参数、执行状态、正确性、miss counts 与 Timing sample 数。
+2. 补充 Statefulness correctness（检查同一缓存状态在重复 replay 后是否避免重复 Fetch）和 Contract 输入拒绝测试，确认它们是否属于当前目标版本的必需验收项。
+3. 在 correctness 覆盖满足要求后，建立独立 Bench 运行：明确 warmup、iterations、输入种子、相同缓存状态和配对测量次序。
+4. 再准备 V2 与 Dynamic LI 的同一变长 workload 比较；必须核对实际 Unique Fetch Token 集合、descriptor 数量和 Fetch Bytes，不能仅凭 Miss Count 相等宣称 Fetch 工作量完全相等。
+
+### 17.7 当前状态
+
+- F1 Boundary 指定三个 case：PASS 3/3
+- F2 Basic Batch 矩阵：PASS 6/6
+- F2 显式参数 4/16：命令已传入，待逐份 report 核验
+- F2 六份 report 的结构化字段审计：PENDING
+- Statefulness correctness：PENDING
+- Contract correctness：PENDING
+- 独立多轮性能 Benchmark：NOT RUN
+- 变长序列 V2 vs Dynamic LI 公平对比：NOT RUN
+
+**阶段结论：F2 Basic 六个 Batch 场景全部通过。当前可进入报告结构化审计和剩余协议正确性覆盖；尚不能宣布 LIFetchV2 性能验收完成或超过 Dynamic LI。**
