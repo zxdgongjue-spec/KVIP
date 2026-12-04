@@ -734,3 +734,199 @@ F2 使用 `check` 模式。根据当前源码 `v2_check_jobs()`，Check case 固
 - 变长序列 V2 vs Dynamic LI 公平对比：NOT RUN
 
 **阶段结论：F2 Basic 六个 Batch 场景全部通过。当前可进入报告结构化审计和剩余协议正确性覆盖；尚不能宣布 LIFetchV2 性能验收完成或超过 Dynamic LI。**
+
+
+## 18. 2026-12-04：F2 Basic 六份报告结构化审计通过
+
+### 18.1 审计输入
+
+- F2 结果目录：`/tmp/lifetchv2-f2-basic-20261204-r1/20261204_152526_25425_841230`
+- 审计方式：直接读取 `config.json`、六份 `report.json` 和对应 `checks.json`；不依赖终端 PASS 字符串。
+- 审计脚本最终返回：`AUDIT_RC=0`
+- 最终标记：`F2_STRUCTURED_AUDIT_PASS`
+
+### 18.2 配置与几何核验
+
+顶层 `config.json` 确认：
+
+- `batch_per_round=4`
+- `post_aiv_count=16`
+
+六份报告逐份确认：
+
+- History 全部为 131072；
+- Resident 全部为 16384；
+- BS1、BS2、BS4、BS8、BS16 的 Miss Ratio 为 10%；
+- BS32 的 Miss Ratio 为 5%；
+- 每份报告的 Batch、Miss Ratio 与预期矩阵一致；
+- 每个 case 的 `execution=COMPLETED`、`correctness=PASS)；
+- 每个 case 的 `checks.json` 恰有一个对应 PASS 记录；
+- 每份报告两条 Timing 路径的样本数均为 1。
+
+### 18.3 逐请求 Miss Count 对照
+
+六份报告中，`v2_misses` 与 `serial_misses` 逐元素完全相等：
+
+| Batch | Miss Ratio | V2 / Native Chain Miss Count |
+|---:|---:|---|
+| 1 | 10% | [265] |
+| 2 | 10% | [265, 270] |
+| 4 | 10% | [265, 270, 270, 265] |
+| 8 | 10% | [265, 270, 270, 265, 266, 264, 260, 267] |
+| 16 | 10% | [265, 270, 269, 265, 265, 264, 259, 266, 265, 268, 263, 265, 268, 264, 268, 264] |
+| 32 | 5% | [132, 135, 135, 132, 132, 132, 130, 133, 133, 134, 131, 133, 134, 132, 134, 132, 132, 136, 134, 133, 130, 132, 132, 132, 135, 131, 134, 131, 133, 132, 133, 133] |
+
+该结果证明六组用例的逐请求未命中数量一致；它仍不能证明两条路径的实际 Fetch Token 身份集合、URMA Descriptor 数量、传输字节数和完成时序一致。
+
+### 18.4 Timing 边界
+
+六份报告的 `prototype_with_update.samples=1)、`native_chain.samples=1`。这是 Check 模式下的单次诊断样本，不是正式性能测量。不得将这些值用于 P50、P90、P99 或 Gain 结论。
+
+### 18.5 F2 结构化验收结论
+
+**F2 Basic：六个 Batch 场景结构化审计全部 PASS，6/6。**
+
+- 参数基线：PASS；
+- 固定几何：PASS；
+- Batch/Miss Ratio 覆盖：PASS；
+- Execution/Correctness：PASS；
+- 每个 case 的 checks 记录：PASS；
+- V2/Native Chain 逐请求 Miss Count：PASS；
+- 正式性能结论：未形成。
+
+### 18.6 下一步测试语义审计：Statefulness 与 Contract
+
+对当前分支的测试实现进行代码路径核对后，明确以下两项的实际覆盖范围，避免按 suite 名称过度解释。
+
+**Statefulness（`v2_check_jobs` → `measure_v2_case(stateful=True)`）：**
+
+- 使用 BS2、History=131072、Resident=16384、Miss Ratio=100% 的合成用例；
+- 首次 graph replay 从初始空缓存状态执行并提交映射；
+- 随后不调用 reset，直接对同一个 graph 再 replay；
+- 检查第二次 replay 的 Miss Count 全部为 0，否则报错 `V2 fetched tokens again after committing the first replay`。
+
+因此该用例验证的是“同一组 TopK 在首次 Fetch/提交后，重复 replay 能否命中已提交缓存”，并不是多阶段 A→B/C 驱逐→A 重新加载的完整缓存状态机测试。通过后应按这一准确范围记录。
+
+**Contract（`v2_contract_checks`）：**
+
+当前 LIFetchV2 Contract suite 在 Host 侧调用 `validate_v2_geometry`，覆盖四种非法输入拒绝：
+
+1. BS33；
+2. Index Heads=64；
+3. History 未按 128 对齐；
+4. Resident 未按 128 对齐。
+
+这是几何参数校验测试，不是设备 Kernel ABI、非法指针、内存越界或运行时错误恢复测试。Contract operation 在 worker 中先执行纯 Host 检查，不要求 KVAF 服务。
+
+### 18.7 建议执行顺序
+
+先执行 Contract（不使用 NPU/KVAF 数据传输），再执行 Statefulness（需要 A5、CANN、KVIP Custom OPP、KVAF URMA 服务及空闲 Device）。
+
+Contract 命令：
+
+```bash
+set +e
+set +u
+set +o pipefail
+
+V2=/home/z00945955/Fuse/lifetchv2-validation-20261204/KVIP
+CANN=/usr/local/Ascend/cann-9.2.1
+OUT=/tmp/lifetchv2-f3-contract-20261204-r1
+
+source "$CANN/set_env.sh"
+CANN_RC=$?
+source "$V2/scripts/env.sh"
+ENV_RC=$?
+
+if [ "$CANN_RC" -ne 0 ] || [ "$ENV_RC" -ne 0 ]; then
+    echo "STOP: ENVIRONMENT_FAILED"
+elif [ -e "$OUT" ]; then
+    echo "STOP: OUTPUT_ALREADY_EXISTS"
+else
+    PYTHONUNBUFFERED=1 python3 \
+      "$V2/tests/operators/lifetch/test_lifetch.py" check \
+      --operator lifetchv2 \
+      --transport urma \
+      --device 4 \
+      --suite contract \
+      --cases contract \
+      --timeout-seconds 300 \
+      --output "$OUT"
+
+    CONTRACT_RC=$?
+    echo "CONTRACT_RC=$CONTRACT_RC"
+fi
+```
+
+Statefulness 命令：
+
+```bash
+set +e
+set +u
+set +o pipefail
+
+V2=/home/z00945955/Fuse/lifetchv2-validation-20261204/KVIP
+CANN=/usr/local/Ascend/cann-9.2.1
+OUT=/tmp/lifetchv2-f3-stateful-20261204-r1
+
+source "$CANN/set_env.sh"
+CANN_RC=$?
+source "$V2/scripts/env.sh"
+ENV_RC=$?
+
+if [ "$CANN_RC" -ne 0 ] || [ "$ENV_RC" -ne 0 ]; then
+    echo "STOP: ENVIRONMENT_FAILED"
+elif [ -e "$OUT" ]; then
+    echo "STOP: OUTPUT_ALREADY_EXISTS"
+else
+    python3 - <<'PY'
+import socket
+s = socket.socket()
+s.settimeout(5)
+try:
+    s.connect(("127.0.0.1", 28885))
+    print("KVAF_CONNECT_PASS")
+except Exception as e:
+    print("KVAF_CONNECT_FAIL", repr(e))
+    raise SystemExit(2)
+finally:
+    s.close()
+PY
+    CONNECT_RC=$?
+
+    if [ "$CONNECT_RC" -eq 0 ]; then
+        PYTHONUNBUFFERED=1 python3 \
+          "$V2/tests/operators/lifetch/test_lifetch.py" check \
+          --operator lifetchv2 \
+          --transport urma \
+          --device 4 \
+          --kvaf-root "$V2/third_party/KVAF" \
+          --kvaf-server 127.0.0.1:28885 \
+          --batch-per-round 4 \
+          --post-aiv-count 16 \
+          --suite stateful \
+          --cases stateful \
+          --timeout-seconds 900 \
+          --output "$OUT"
+
+        STATEFUL_RC=$?
+        echo "STATEFUL_RC=$STATEFUL_RC"
+    else
+        echo "STOP: KVAF_SERVICE_UNAVAILABLE"
+    fi
+fi
+```
+
+注意：以上命令均不使用 `set -euo pipefail`。每次测试使用全新输出目录，不覆盖已有证据。
+
+### 18.8 当前状态
+
+- F1 Boundary：PASS 3/3（分别执行）
+- F2 Basic：PASS 6/6
+- F2 结构化报告审计：PASS 6/6
+- Statefulness（重复 graph replay 后零 miss）：待执行
+- Contract（四种几何非法输入拒绝）：待执行
+- 多阶段缓存驱逐/重载状态机：当前 V2 suite 未覆盖
+- 设备 ABI/内存安全/错误恢复 Contract：当前 V2 suite 未覆盖
+- 正式性能 Benchmark：未开始
+- V2 vs Dynamic LI 变长序列公平对比：未开始
