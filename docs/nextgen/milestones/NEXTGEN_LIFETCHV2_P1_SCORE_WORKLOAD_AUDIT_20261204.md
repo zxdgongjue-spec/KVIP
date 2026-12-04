@@ -1,0 +1,215 @@
+# LIFetchV2 P1 — Native Score Scheduling and Q-Weighted Workload Audit
+
+- Date: 2026-12-04
+- Repository: `zxdgongjue-spec/KVIP`
+- Audited source: `d0cf10c66900a0d1cedc4ac96decc7bc048876e6`
+- Integration branch: `experiment/lifetchv2-nextgen-dynamic-integration`
+- CPU oracle commit: `9ba5a3b2dddc29e2e367da3c92c8ee7b3ef3ac04`
+- Scope: source-level Score scheduling audit and isolated CPU-only candidate oracle. No production kernel/ABI changes and no NPU performance claims.
+
+## 1. Native V2 Score scheduling contract
+
+Relevant source:
+- `csrc/operators/lifetchv2/include/round_schedule.h`
+- `csrc/operators/lifetchv2/op_kernel/score.cpp`
+- `csrc/operators/lifetchv2/op_kernel/post_group.h`
+- `csrc/operators/lifetchv2/op_kernel/score/attention/quant_lightning_indexer/op_kernel/arch35/quant_lightning_indexer_kernel_arch35.h`
+- `csrc/operators/lifetchv2/op_kernel/score/attention/quant_lightning_indexer/op_kernel/quant_lightning_indexer_common.h`
+- `csrc/operators/lifetchv2/op_kernel/score/attention/lightning_indexer_v2/op_kernel/arch35/common/lightning_indexer_v2_kernel_base_arch35.h`
+- `csrc/operators/lifetchv2/op_kernel/score/attention/quant_lightning_indexer/op_kernel/arch35/quant_lightning_indexer_service_cube_arch35.h`
+- `csrc/operators/lifetchv2/op_kernel/score/attention/quant_lightning_indexer/op_kernel/arch35/quant_lightning_indexer_service_vector_arch35.h`
+
+### 1.1 Round and core reservation
+
+- Maximum batch is 32.
+- One Score tile is 128 S2 tokens.
+- Internal Score cut alignment is 16 tiles (2,048 tokens).
+- `batchPerRound` partitions the batch into consecutive row groups.
+- `postAivs` must be at least 4, divisible by 4, and smaller than twice the cube-core count.
+- `reservedAic = postAivs / 2`.
+- Round 0 uses all cube cores for Score: `ScoreCores(0) = cubeCores`.
+- Later rounds use `cubeCores - reservedAic` Score cores.
+- The reserved Post AIV vectors begin at `FirstPostVector() = (cubeCores - reservedAic) * 2`.
+
+This is an intentional overlap structure: the reserved AIV vectors participate in Score during round 0, then leave the later Score rounds and enter `RunPost`. A Planner must preserve this round/core contract initially; it must not treat every round as having the same Score-core budget.
+
+### 1.2 Current row order and cut calculation
+
+For each round, the current code:
+1. Clips each request's key length to `history`.
+2. Converts it to `tiles = ceil(keyLength / 128)`.
+3. Stable-sorts rows by ascending tile count.
+4. Forms one concatenated tile coordinate over the sorted rows.
+5. For each Score core cut `c`, calculates `target = totalTiles * c / scoreCores`.
+6. Converts the global target back into a row-local tile boundary.
+7. Snaps an internal row boundary to 16-tile alignment using the round-rotating bias 8, 0, 15.
+
+The same order and boundaries are recomputed by `RunPost` to build its active-producer mask before it waits on Score-ready flags. Therefore any new schedule must be shared exactly by:
+- the Score producer in `score.cpp`; and
+- the Score-ready consumer-mask calculation in `post_group.h`.
+
+Changing only the producer would make Post wait on the wrong producer set or fail to wait for a producer that actually ran.
+
+## 2. Actual-Q work is present in the kernel but absent from the current scheduler
+
+### 2.1 What QLI actually computes
+
+The V2 Score kernel passes `ScoreBindings.queryLengths` into QLI as `actualSeqLengthsQ`.
+
+Source constants and calculations establish:
+- `S1_BASE_SIZE = 4`.
+- `gSize = 32`.
+- `mBaseSize = S1_BASE_SIZE * gSize = 128`.
+- QLI clamps the actual S1/query count to the static Q4 shape.
+- For active Q in 1..4, `gS1SplitNum = ceil(activeQ * 32 / 128) = 1`.
+- The actual M extent for that one group is `activeQ * 32`.
+- Each S2 tile invokes one AIC MM1 path and its paired AIV vector path.
+- The two AIV vectors divide the active query rows: Q1 gives 1/0, Q2 gives 1/1, Q3 gives 2/1, Q4 gives 2/2.
+
+Consequently, a first-order arithmetic/Score-work proxy is:
+
+```text
+tiles[row] = ceil(min(keyLength[row], history) / 128)
+score_work[row] = activeQ[row] * tiles[row]
+```
+
+This follows the actual S1 extent consumed by QLI. It is not yet a calibrated latency model.
+
+### 2.2 Do not use queryEnds as the Score-work Q factor
+
+The V2 QLI tiling is constructed with `sparseMode = 0`. The per-query `queryEnds` are consumed later by Post to limit TopK visibility. They are not passed as an independent Score-pruning mask into QLI.
+
+For Score workload estimation, use the request's `actualSeqLengthsQuery` / `queryLengths` value (clamped to Q4), not the number of nonzero `queryEnds` and not the sum of per-query visible lengths.
+
+### 2.3 Current test coverage gap
+
+In `tests/operators/lifetch/support/v2_bench.py`:
+- `qlength` is initialized as `scratch((batch,), QUERIES)`, i.e. every synthetic request has Q4.
+- Real replay also starts with that Q4 `qlength`; it uploads captured `query_ends` separately and derives key length from the final visibility bound.
+- `validate_v2_geometry` documents the current comparison fixture as Q4-only.
+
+Thus the existing V2 benchmark does not currently exercise a mixed active-Q batch. Existing Q4 performance data cannot validate a Q-weighted Planner. A dedicated partial-Q correctness/performance fixture is required before any production integration.
+
+## 3. Candidate: stable Q-weighted tile scheduling
+
+The isolated candidate uses:
+
+```text
+work[row] = activeQ[row] * ceil(min(keyLength[row], history) / 128)
+```
+
+Candidate steps:
+1. Read the same key lengths and query lengths consumed by QLI.
+2. Clamp active Q to 0..4, matching QLI's static Q4 bound.
+3. Stable-sort rows by ascending `work[row]`.
+4. Partition the concatenated Q-weighted work coordinate evenly across the round's Score cores.
+5. Convert a weighted cut back to a row-local tile offset by dividing by that row's active Q.
+6. Apply the existing 16-tile alignment and the same round bias 8/0/15.
+7. For Q=0, emit no Score tile range. QLI already returns before MM1/vector work for a zero actual S1 length.
+
+Uniform-Q parity is an important safety property: when every request is Q4, the weighted schedule must produce exactly the same per-row/per-core tile ranges as the current schedule. The CPU oracle asserts this.
+
+## 4. CPU oracle added
+
+File:
+`tests/operators/lifetch/experiments/lifetchv2_weighted_score_planner_oracle.cpp`
+
+The oracle:
+- includes the production `round_schedule.h` and uses its exact baseline order/boundary helpers;
+- implements the weighted candidate separately, without changing production code;
+- checks RoundSchedule reservation behavior;
+- checks exact Q4 range parity;
+- checks Q=0 Score-range elimination;
+- checks contiguous/no-gap/no-overlap tile coverage;
+- checks preservation of total Q-weighted work;
+- runs 2,000 deterministic randomized schedule/shape cases.
+
+Build and run inside the shared KVIP worktree:
+
+```bash
+set +e
+set +u
+
+WT=/home/z00945955/Fuse/lifetchv2-nextgen-dynamic-integration/KVIP
+
+c++ -std=c++17 -O2 -Wall -Wextra -Werror \
+  -I "$WT/csrc/operators/lifetchv2/include" \
+  "$WT/tests/operators/lifetch/experiments/lifetchv2_weighted_score_planner_oracle.cpp" \
+  -o /tmp/lifetchv2_weighted_score_planner_oracle
+
+BUILD_RC=$?
+echo "ORACLE_BUILD_RC=$BUILD_RC"
+
+if [ "$BUILD_RC" -eq 0 ]; then
+  /tmp/lifetchv2_weighted_score_planner_oracle
+  echo "ORACLE_RUN_RC=$?"
+fi
+```
+
+The example workload is B16, history 512K, batchPerRound 16, cubeCores 32, postAivs 16, with mixed active Q values including Q=0. The output compares the current tile-only schedule and the Q-weighted candidate in Q-tile work units.
+
+**Interpretation restriction:** max-core-work and max/mean are integer-model load-balance indicators only. They are not NPU latency, throughput, TPOT, or expected speedup. The C++ oracle must pass before these model values are used for further candidate ranking.
+
+## 5. Production integration constraints
+
+No production kernel change is included in this milestone.
+
+If the candidate survives CPU validation, the first production experiment must:
+- add the active-Q input to the schedule calculation using the existing `queryLengths` binding (no ABI expansion);
+- preserve null-pointer semantics: a null query-length pointer means static Q4, matching QLI;
+- clamp the active Q count exactly as QLI does;
+- use the same weighted row order and weighted boundary in `score.cpp` and `post_group.h`;
+- keep the existing `ReadyWord` row/producer layout and reset behavior;
+- preserve the round-0 all-core rule and later-round Post reservation;
+- keep native tile-only scheduling as a fallback until device correctness and paired performance tests pass.
+
+Q=0 requires particular attention: Score must publish no expected producer for that row, and Post must compute an empty active mask rather than wait for flags that will never be published.
+
+## 6. Cost-model limitations to calibrate
+
+`activeQ * tiles` captures the leading QLI MM1/vector work dimension, but omits:
+- fixed per-`ScoreRange` invocation and synchronization cost;
+- per-core AIC/AIV critical-path differences;
+- 16-tile alignment waste;
+- partial final tile and key-scale DMA grouping;
+- key-page/block-table locality and HBM behavior;
+- the overlap between Score rounds and Post service;
+- per-row TopK/Post work, which is not the Score Planner's objective.
+
+The next calibration must use mixed-Q inputs and the existing V2 per-AIV Score trace, not just whole-graph time. The current benchmark must first be extended or supplemented to produce Q1/Q2/Q3/Q4/zero-query cases while preserving a valid Q4 reference path.
+
+## 7. Next acceptance sequence
+
+### P1-A — CPU oracle
+- Build with host C++ compiler.
+- Require `LIFETCHV2_WEIGHTED_SCORE_ORACLE_PASS`.
+- Retain the raw command output.
+
+### P1-B — mixed-Q correctness fixture
+- Cover active Q = 0, 1, 2, 3, 4.
+- Cover key lengths at 0, 1 tile, 15/16/17 tiles, 64K, 128K, and history boundary.
+- Verify QLI score outputs and ensure Post does not wait on skipped Q=0 Score producers.
+- Keep the existing Q4 fixture unchanged.
+
+### P1-C — Score timing calibration
+- Capture per-AIV Score begin/end for each request and active producer.
+- Compare measured per-request/per-core Score time against tile-only and Q-weighted work.
+- Fit fixed shard overhead and AIC/AIV effects only after obtaining paired data.
+
+### P2 — Planner candidate ranking
+- Retain the native tile-only schedule as candidate zero.
+- Compare several weighted/alignment-aware candidates using the calibrated Cost Model.
+- Select a candidate only if it improves held-out maximum Score completion time without correctness or Post-overlap regressions.
+
+### P3 — controlled device integration
+- Integrate the chosen schedule into both producer and consumer.
+- Run eager correctness, Graph Replay correctness, and paired device timing.
+- Keep the native schedule as rollback path.
+
+## 8. Current state
+
+- A5 host NPU and container minimal torch_npu compute: PASS on selected NPU 7.
+- Shared worktree: clean at `d0cf10c66900a0d1cedc4ac96decc7bc048876e6` before the CPU-oracle commit.
+- CPU oracle source: committed on the integration branch; local compile/run still pending.
+- Production Score scheduling: unchanged.
+- KVAF main graph-resource API compatibility: remains a separate unresolved integration item from M0.1.
