@@ -218,8 +218,9 @@ Each completed case writes **v2_timeline.json** and **v2_core_timeline.html**. T
 
 - **score_aic_intervals**: per-request/per-AIC ScoreRange intervals with assigned S2 tile ranges;
 - **score_producers**: per-request/per-AIV intervals with assigned S2 tile ranges;
-- **score_profile_summary**: P50/P90/P99/max ticks and ticks-per-tile, grouped by active Q and S2 tile count;
+- **score_profile_summary**: P50/P90/P99/max ticks and ticks-per-tile, grouped by active Q and S2 tile count; AIV lane 0 and lane 1 are reported separately;
 - **native_qli_topk_parity**: diagnostic native QLI TopK score-multiset parity result;
+- **clock_alignment_verified**: currently false; cross-engine absolute offsets in the HTML timeline are provisional until GetSystemCycle alignment is verified;
 - **aic_mmad_m** and **aiv_query_rows**: source-derived QLI geometry for each request.
 
 Run the CPU-only profile contract before using the NPU:
@@ -233,7 +234,7 @@ python3 -m py_compile \
 python3 tests/operators/lifetch/experiments/lifetchv2_score_profile_contract_test.py
 ~~~
 
-The measured P50/P90/P99 values must be compared separately for AIC and AIV. Do not convert ticks to microseconds without a verified device-counter frequency, and do not interpret either interval as pure arithmetic time.
+The measured P50/P90/P99 values must be compared separately for AIC, AIV lane 0, and AIV lane 1. Do not convert ticks to microseconds without a verified device-counter frequency. Until the AIC/AIV GetSystemCycle epoch and frequency alignment is verified, use per-engine durations and do not infer cross-engine overlap from absolute timeline offsets. Neither interval is pure arithmetic time.
 
 `check --suite real --snapshot PATH` runs the same captured-input check.
 V2 diagnose keeps the paired graph benchmark uninstrumented. An extra V2
