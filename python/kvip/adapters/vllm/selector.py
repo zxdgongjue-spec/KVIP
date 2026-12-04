@@ -113,11 +113,7 @@ class VllmIndexSelector:
                 self.storage.ingest_decode(indexer.k_cache.kv_cache, metadata, self.inputs, self.row_owners)
         if self.plans and not self.decodes:
             return indexer.select_topk_native(query, weights, metadata, query_scale)
-        self.inputs.pack(query, weights, query_scale)
-        if self.tail_source is not None:
-            self.rotating.tail_bounds.copy_(self.tail_source)
-        # v9_init owns round-local initialization inside the captured launch.
-        self.forward()
+        self.select_decode(query, weights, metadata, query_scale)
 
         mixed = self.plans is not None and len(self.decodes) != len(self.plans)
         token_count = self.inputs.token_count if mixed or weights.shape[0] > self.inputs.batch * 4 else weights.shape[0]
@@ -154,6 +150,12 @@ class VllmIndexSelector:
             )
             result[plan.begin : plan.stop].copy_(selected.view(count, 1, 2048))
         return result
+
+    def select_decode(self, query, weights, metadata, query_scale):
+        self.inputs.pack(query, weights, query_scale)
+        if self.tail_source is not None:
+            self.rotating.tail_bounds.copy_(self.tail_source)
+        self.forward()
 
     def slots(self, token_count):
         if self.attention_indices is None:
