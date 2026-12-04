@@ -8,8 +8,10 @@
 // Build/run: see docs/nextgen/milestones/NEXTGEN_LIFETCHV2_P1_SCORE_WORKLOAD_AUDIT_20261204.md
 
 #include "round_schedule.h"
+#include "score_bindings.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -359,20 +361,26 @@ void TestScheduleContract()
     Require(schedule.FirstPostVector() == 48, "Post vector start mismatch");
 }
 
-void TestReadyTraceLayout()
+void TestReadyAndTraceLayout()
 {
     RoundSchedule schedule{};
     Require(lifetchv2::MakeRoundSchedule(16, 16, 32, 16, schedule),
-            "ready trace layout schedule rejected");
-    Require(lifetchv2::kReadyWords == 32,
-            "ready records must reserve two isolated cache lines");
-    Require(schedule.ReadyWord(0, 1) - schedule.ReadyWord(0, 0) == 32,
-            "AIV ready records must use 32 uint64 words");
+            "ready/trace layout schedule rejected");
+    Require(lifetchv2::kReadyWords == 16,
+            "native Ready records must remain 16 uint64 words");
+    Require(schedule.ReadyWord(0, 1) - schedule.ReadyWord(0, 0) == 16,
+            "AIV Ready record stride must remain 16 uint64 words");
     Require(schedule.ReadyWord(1, 0) - schedule.ReadyWord(0, 0) ==
-                schedule.ScoreCores(0) * lifetchv2::kVectorsPerCube * 32,
-            "per-request Ready record stride mismatch");
-    Require(16 + 2 <= lifetchv2::kReadyWords,
-            "paired AIC timing fields exceed the Ready record");
+                schedule.ScoreCores(0) * lifetchv2::kVectorsPerCube * 16,
+            "per-request native Ready stride mismatch");
+    Require(5 <= lifetchv2::kReadyWords,
+            "AIV diagnostic fields exceed the native Ready record");
+    Require(sizeof(lifetchv2::ScoreBindings) == 29 * sizeof(uint64_t),
+            "optional AIC trace binding size mismatch");
+    Require(offsetof(lifetchv2::ScoreBindings, postTrace) == 23 * sizeof(uint64_t),
+            "existing PostTrace binding offset changed");
+    Require(offsetof(lifetchv2::ScoreBindings, scoreTrace) == 28 * sizeof(uint64_t),
+            "optional AIC trace pointer must be appended after existing bindings");
 }
 
 void TestUniformQParity()
@@ -676,7 +684,7 @@ int main()
 {
     try {
         TestScheduleContract();
-        TestReadyTraceLayout();
+        TestReadyAndTraceLayout();
         TestUniformQParity();
         TestMixedQReadyMaskParity();
         TestZeroQFastSkip();
