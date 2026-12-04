@@ -35,7 +35,7 @@ The remote integration branch was created from verified KVIP main and the milest
 | Local worktree | Not yet created |
 | Planned shared worktree | `/home/z00945955/Fuse/lifetchv2-nextgen-dynamic-integration/KVIP` |
 
-The shared `/home` mount is present in the container configuration. Create the local worktree on the host under this path, then verify it is visible inside `dsa-dong`. Do not modify the existing dirty KVIP checkout.
+The shared `/home` mount is present in the container configuration. The first worktree-creation command intentionally stopped because a local branch with the target branch name already exists at a different SHA than the fetched remote branch. No worktree was created and no branch was moved. Preserve that local branch and the existing dirty KVIP checkout. Create the new worktree from the verified remote SHA using a distinct local branch name (for example `work/lifetchv2-nextgen-dynamic-integration-host-20261204`), then set its upstream to `origin/experiment/lifetchv2-nextgen-dynamic-integration}` and verify it is visible inside `dsa-dong`.
 
 KVIP main has no `.gitmodules` file and no `third_party/KVAF` Gitlink at this commit. KVAF is an externally supplied build/source dependency selected by the test CLI's `--kvaf-root` (defaulting to `KVIP/third_party/KVAF`), not a pinned submodule in this tree. The actual KVAF SHA must therefore be recorded explicitly in each validation manifest.
 
@@ -174,9 +174,11 @@ A subsequent `docker exec dsa-dong` inspection confirmed:
 
 Therefore, the earlier missing-library / zero-device result is not the current observed container state. The earlier `hostname: command not found` is a missing utility in the minimal container and is not an NPU issue.
 
-**Still pending:** re-run the PyTorch/torch_npu initialization and minimal compute test inside the same running container, after sourcing CANN and setting `ASCEND_RT_VISIBLE_DEVICES=7`. Do not mark the Python runtime PASS based on `npu-smi` alone.
+**Python/NPU runtime subsequently PASSed inside the same running container.** With CANN 9.2.1 sourced, `ASCEND_RT_VISIBLE_DEVICES=7`, and `TORCH_DEVICE_BACKEND_AUTOLOAD=0`, Python 3.12.13 reported Torch `2.10.0+cpu`, torch_npu `2.10.0.post7`, and exactly one visible NPU. A real NPU tensor operation returned `[2.0, 3.0, 4.0]`; the test printed `A5_RUNTIME_PASS` and `PYTHON_RUNTIME_RC=0`.
 
-Do not reinstall CANN/torch_npu or restart the container at this stage. The remaining validation is the Python runtime initialization, followed by a minimal NPU computation.
+This establishes minimal A5 NPU runtime availability on the selected device. It does not yet establish KVIP V2 compilation, KVAF URMA resource compatibility, V2 kernel correctness, or Graph Replay readiness.
+
+Do not reinstall CANN/torch_npu or restart the container. The next environment step is to create the local integration worktree under the shared `/home` mount.
 
 ## 7. Next milestones
 
