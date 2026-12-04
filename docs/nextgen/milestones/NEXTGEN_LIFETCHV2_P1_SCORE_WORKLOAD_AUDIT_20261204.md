@@ -5,7 +5,7 @@
 - Audited source: `d0cf10c66900a0d1cedc4ac96decc7bc048876e6`
 - Integration branch: `experiment/lifetchv2-nextgen-dynamic-integration`
 - CPU oracle commit: `9ba5a3b2dddc29e2e367da3c92c8ee7b3ef3ac04`
-- Scope: source-level Score scheduling audit and isolated CPU-only candidate oracle. No production kernel/ABI changes and no NPU performance claims.
+- Scope: P1-A/P1-B are source audit and CPU-only scheduling oracles with no production scheduling change. P1-C adds opt-in diagnostic timing via an optional sidecar; no NPU performance claims until A5 validation.
 
 ## 1. Native V2 Score scheduling contract
 
@@ -152,7 +152,7 @@ The example workload is B16, history 512K, batchPerRound 16, cubeCores 32, postA
 
 ## 5. Production integration constraints
 
-No production kernel change is included in this milestone.
+No production scheduling change is included. P1-C adds opt-in ScoreRange timing instrumentation only; normal graph runs leave the sidecar null and retain the original Ready layout.
 
 If the candidate survives CPU validation, the first production experiment must:
 - add the active-Q input to the schedule calculation using the existing `queryLengths` binding (no ABI expansion);
@@ -280,9 +280,9 @@ P1-B is accepted. This remains a CPU scheduling/synchronization oracle result, n
 
 ### 10.4 Scope
 
-- No production Kernel or Host launch code has been modified.
-- No CANN build or NPU kernel launch is part of P1-B.
-- After P1-B passes, proceed to P1-C: profile actual Q1/Q2/Q3/Q4 AIC and AIV costs per S2 tile, then fit/validate the cost model before considering production integration.
+- P1-B itself did not change production scheduling or launch behavior.
+- No CANN build or NPU kernel launch was part of P1-B.
+- P1-C subsequently added opt-in ScoreRange trace instrumentation; it preserves the Ready layout and does not change the Tile-only schedule.
 
 
 ## 11. P1-C: AIC/AIV ScoreRange profiling
