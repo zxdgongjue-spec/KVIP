@@ -181,7 +181,9 @@ P1-C adds optional per-core timing to the existing V2 diagnostic replay:
 - The sidecar is allocated only for a diagnostic replay. The normal graph measurement keeps `postTrace=0` and passes a null scoreTrace pointer.
 - Both intervals include their respective QLI cross-core synchronization and pipeline waits. They are not isolated MMAD/vector instruction times and remain in device ticks.
 
-For synthetic profiling, **--active-q** selects the active query count (1..4). One value is broadcast to every request; a comma-separated vector must contain exactly one value per request. Active Q rows form a contiguous prefix of the four query slots. Use **--skip-serial-reference** for Q1/Q2/Q3 because the paired native serial comparison is currently Q4-only. The V2 end-to-end correctness checks remain enabled.
+For synthetic profiling, **--active-q** selects the active query count (1..4). One value is broadcast to every request; a comma-separated vector must contain exactly one value per request. Active Q rows form a contiguous prefix of the four query slots.
+
+For Q1/Q2/Q3, use **--skip-serial-reference** to skip the existing full native LIDU/Fetch comparison fixture, which is currently Q4-only. The diagnostic replay still runs a native QLI TopK reference and compares its selected-score multiset with both V2 TopK output and the V2 score tensor. Q4 should be run without this flag so the full native serial comparison remains enabled.
 
 On an A5 container where physical NPU 7 is exposed as visible device 0, run:
 
@@ -189,7 +191,7 @@ On an A5 container where physical NPU 7 is exposed as visible device 0, run:
 set +e
 set +u
 
-for Q in 1 2 3 4
+for Q in 1 2 3
 do
   echo "===== ACTIVE_Q=$Q ====="
   python tests/operators/lifetch/test_lifetch.py diagnose \
@@ -201,6 +203,15 @@ do
     --level 2 --warmup 2 --iterations 5
   echo "ACTIVE_Q=$Q RC=$?"
 done
+
+echo "===== ACTIVE_Q=4 (full native serial reference) ====="
+python tests/operators/lifetch/test_lifetch.py diagnose \
+  --operator lifetchv2 --transport urma --input synthetic \
+  --kvaf-server 127.0.0.1:28999 --device 0 \
+  --batches 16 --batch-per-round 16 --post-aiv-count 16 \
+  --queries 4 --index-heads 32 --history 131072 --resident 16384 \
+  --miss-percent 100 --active-q 4 \
+  --level 2 --warmup 2 --iterations 5
 ~~~
 
 Each completed case writes **v2_timeline.json** and **v2_core_timeline.html**. The JSON includes:
@@ -208,6 +219,7 @@ Each completed case writes **v2_timeline.json** and **v2_core_timeline.html**. T
 - **score_aic_intervals**: per-request/per-AIC ScoreRange intervals with assigned S2 tile ranges;
 - **score_producers**: per-request/per-AIV intervals with assigned S2 tile ranges;
 - **score_profile_summary**: P50/P90/P99/max ticks and ticks-per-tile, grouped by active Q and S2 tile count;
+- **native_qli_topk_parity**: diagnostic native QLI TopK score-multiset parity result;
 - **aic_mmad_m** and **aiv_query_rows**: source-derived QLI geometry for each request.
 
 Run the CPU-only profile contract before using the NPU:
