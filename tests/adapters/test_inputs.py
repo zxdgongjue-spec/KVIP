@@ -40,19 +40,40 @@ class FusedInputsTest(unittest.TestCase):
         self.assertEqual(q[:, 0, 0].float().tolist(), [0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0])
         self.assertTrue(torch.equal(w.float(), s))
         self.assertEqual(inputs.unpack_indices[:5].tolist(), [0, 4, 5, 6, 7])
+        self.assertEqual(inputs.model_output_rows.tolist(), [0, 5, 6, 7, 1, 2, 3, 4, 8, 9, 10, 11])
         self.assertEqual(inputs.output_valid[:8].tolist(), [1, 1, 1, 1, 1, 0, 0, 0])
 
     def test_replay_metadata_and_mtp_rollback_keep_addresses(self):
         inputs = QueryInputs(torch, 2, torch.device("cpu"), pin_memory=False)
         pointers = (inputs.metadata.data_ptr(), inputs.query_ends.data_ptr(), inputs.query.data_ptr())
+        output_address = inputs.model_output_rows.data_ptr()
         inputs.prepare([4, 4])
         inputs.bind_positions(torch.tensor([300, 301, 302, 303, 500, 501, 502, 503]))
         inputs.prepare([2, 1])
         result = inputs.bind_positions(torch.tensor([301, 302, 501]))
         self.assertEqual(result.tolist(), [[302, 303, 0, 0], [502, 0, 0, 0]])
+        self.assertEqual(inputs.model_output_rows.tolist(), [0, 1, 3, 4, 2, 5, 6, 7])
+        self.assertEqual(inputs.model_output_rows.data_ptr(), output_address)
         self.assertEqual(pointers, (inputs.metadata.data_ptr(), inputs.query_ends.data_ptr(), inputs.query.data_ptr()))
         inputs.prepare([0, 0])
         self.assertEqual(inputs.bind_positions(torch.tensor([0])).count_nonzero().item(), 0)
+
+    def test_model_input_rows_use_original_token_and_page_order(self):
+        inputs = QueryInputs(torch, 3, torch.device("cpu"), pin_memory=False, index_heads=32, model_layout=True)
+        pointers = (inputs.row_sources.data_ptr(), inputs.query_lengths.data_ptr(), inputs.key_lengths.data_ptr())
+        inputs.prepare([2, 1, 0], query_starts=[3, 0, 0], query_owners=[0, 2, 1], source_rows=[2, 0, 0])
+        inputs.bind_positions(torch.tensor([100, 200, 300, 402, 401]))
+        self.assertEqual(inputs.row_sources.tolist(), [3, 0, 0, 2, 0, 0])
+        self.assertEqual(inputs.query_lengths.tolist(), [2, 1, 0])
+        self.assertEqual(inputs.key_lengths.tolist(), [403, 101, 0])
+        self.assertEqual(inputs.query_ends.view(3, 4).tolist(), [[403, 402, 0, 0], [101, 0, 0, 0], [0, 0, 0, 0]])
+        self.assertIsNone(inputs.query)
+        inputs.prepare([1], query_starts=[1], source_rows=[1])
+        inputs.bind_positions(torch.tensor([200, 300]))
+        self.assertEqual(inputs.row_sources.tolist(), [1, 0, 0, 1, 0, 0])
+        self.assertEqual(inputs.key_lengths.tolist(), [301, 0, 0])
+        self.assertEqual(pointers, (inputs.row_sources.data_ptr(), inputs.query_lengths.data_ptr(),
+                                    inputs.key_lengths.data_ptr()))
 
     def test_reject_incompatible_shapes_before_launch(self):
         inputs = QueryInputs(torch, 2, torch.device("cpu"), pin_memory=False)

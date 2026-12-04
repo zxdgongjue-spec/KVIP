@@ -12,24 +12,8 @@ QUERIES_PER_REQUEST = 4
 INDEX_WIDTH = 128
 
 
-def committed_candidates(candidates, committed, resident):
-    """Keep Index permutations inside the committed prefix, before forward.
-
-    The v9 allocator consumes candidates sequentially. With fewer than TOPK
-    committed rows it can fetch at most that many distinct rows: remaining
-    entries only retain the fixed ABI shape and cannot become destinations.
-    ABC and future Index rows must stay at their logical positions.
-    """
-    limit = min(committed, resident)
-    if limit == resident:
-        return candidates
-    eligible = candidates[candidates < limit]
-    missing = np.setdiff1d(np.arange(limit, dtype=np.int32), eligible, assume_unique=True)
-    return np.concatenate((eligible, missing, candidates[candidates >= limit]))[: len(candidates)]
-
-
 class QueryInputs:
-    def __init__(self, torch, batch, device, *, pin_memory=True, history=0, index_heads=64):
+    def __init__(self, torch, batch, device, *, pin_memory=True, history=0, index_heads=64, model_layout=False):
         if index_heads not in (32, 64):
             raise ValueError("LIFetch supports 32 or 64 Indexer heads")
         self.index_heads = index_heads
@@ -44,10 +28,18 @@ class QueryInputs:
         self.gather_indices, self.query_valid, self.unpack_indices, self.output_valid = self.metadata[:4].unbind(0)
         # The kernel owner ABI is packed int32, while Torch gather indices are
         # int64. Reserve the last row as bytes so both share the same H2D copy.
-        self.row_owners = self.metadata[4].view(torch.int32)[:batch]
-        self.query = torch.empty((capacity, self.index_heads, INDEX_WIDTH), dtype=torch.float8_e4m3fn, device=device)
-        self.weights = torch.empty((capacity, self.index_heads), dtype=torch.bfloat16, device=device)
-        self.scale = torch.empty((capacity, self.index_heads), dtype=torch.float32, device=device)
+        metadata_words = self.metadata[4].view(torch.int32)
+        self.row_owners = metadata_words[:batch]
+        self.model_output_rows = metadata_words[batch:batch + capacity]
+        source_offset = batch + capacity
+        self.row_sources = metadata_words[source_offset:source_offset + 2 * batch]
+        self.query_lengths = metadata_words[source_offset + 2 * batch:source_offset + 3 * batch]
+        self.query = self.weights = self.scale = None
+        if not model_layout:
+            self.query = torch.empty((capacity, self.index_heads, INDEX_WIDTH), dtype=torch.float8_e4m3fn, device=device)
+            self.weights = torch.empty((capacity, self.index_heads), dtype=torch.bfloat16, device=device)
+            self.scale = torch.empty((capacity, self.index_heads), dtype=torch.float32, device=device)
+        self.key_lengths = torch.zeros(batch, dtype=torch.int32, device=device) if model_layout else None
         self.position_scratch = torch.empty(capacity, dtype=torch.int64, device=device)
         self.query_ends = torch.zeros(capacity, dtype=torch.int32, device=device)
         self.token_count = 0
@@ -66,13 +58,14 @@ class QueryInputs:
                 self.scale,
                 self.position_scratch,
                 self.query_ends,
+                self.key_lengths,
                 self.block_offsets,
                 self.block_table,
                 self.block_bases,
-            )
+            ) if t is not None
         )
 
-    def prepare(self, query_counts, *, query_starts=None, query_owners=None):
+    def prepare(self, query_counts, *, query_starts=None, query_owners=None, source_rows=None):
         """Input preparation, outside capture; no device-dependent branching.
 
         The caller invokes this after the previous forward has been enqueued on
@@ -89,6 +82,9 @@ class QueryInputs:
             len(owners) != len(counts) or any(type(n) is not int or not 0 <= n < (1 << 31) for n in owners)
         ):
             raise ValueError("Decode owners must match request rows and fit nonnegative int32")
+        source_rows = tuple(range(len(counts))) if source_rows is None else tuple(source_rows)
+        if len(source_rows) != len(counts) or any(type(row) is not int or not 0 <= row < (1 << 31) for row in source_rows):
+            raise ValueError("Indexer source rows must match request rows and fit nonnegative int32")
         ring = self.turn % 2
         event = self.host_events[ring]
         if event is not None and not event.query():
@@ -97,15 +93,26 @@ class QueryInputs:
         values.fill(0)
         if owners is not None:
             self.host[ring][4].view(self.torch.int32)[: len(owners)].numpy()[...] = owners
+        words = self.host[ring][4].view(self.torch.int32).numpy()
+        source_offset = self.batch * (1 + QUERIES_PER_REQUEST)
+        words[source_offset + self.batch:source_offset + self.batch + len(counts)] = source_rows
+        words[source_offset + 2 * self.batch:source_offset + 2 * self.batch + len(counts)] = counts
         begin = 0
         for row, count in enumerate(counts):
             start = row * QUERIES_PER_REQUEST
             source = begin if starts is None else starts[row]
+            words[source_offset + row] = source
             values[0, start : start + count] = np.arange(source, source + count)
             values[1, start : start + count] = 1
             values[2, begin : begin + count] = np.arange(start, start + count)
             values[3, begin : begin + count] = 1
             begin += count
+        # Invert the packed output order. Unused Qs own the padding suffix.
+        output_rows = words[self.batch:source_offset]
+        active = values[2, :begin]
+        output_rows[active] = np.arange(begin)
+        padding = np.flatnonzero(values[1] == 0)
+        output_rows[padding] = np.arange(begin, begin + padding.size)
         self.token_count = begin
         self.metadata.copy_(self.host[ring], non_blocking=True)
         if self.block_offsets.numel():
@@ -123,7 +130,10 @@ class QueryInputs:
         self.torch.index_select(positions, 0, self.gather_indices, out=self.position_scratch)
         self.position_scratch.add_(1).mul_(self.query_valid)
         self.query_ends.copy_(self.position_scratch)
-        return self.query_ends.view(self.batch, QUERIES_PER_REQUEST)
+        ends = self.query_ends.view(self.batch, QUERIES_PER_REQUEST)
+        if self.key_lengths is not None:
+            self.torch.amax(ends, dim=1, out=self.key_lengths)
+        return ends
 
     def pack(self, query, weights, scale):
         """Graph-safe gather into fixed buffers; native projection stays unchanged."""

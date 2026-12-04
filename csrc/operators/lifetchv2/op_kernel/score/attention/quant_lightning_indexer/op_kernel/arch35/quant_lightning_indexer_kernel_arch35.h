@@ -61,7 +61,8 @@ public:
                                 __gm__ uint8_t *actualSeqLengthsK, __gm__ uint8_t *blockTable,
                                 __gm__ uint8_t *workspace,
                                 const QLITilingData *__restrict tiling, TPipe *tPipe);
-    __aicore__ inline void ScoreRange(uint32_t row, uint32_t begin, uint32_t end);
+    __aicore__ inline void ScoreRange(uint32_t row, uint32_t begin, uint32_t end,
+        uint32_t queryStart, uint64_t pageTableOffset, uint32_t weightStride);
 
 
     // =================================类型定义区=================================
@@ -109,6 +110,8 @@ protected:
     GlobalTensor<uint32_t> actualSeqLengthsGmQ;
     GlobalTensor<uint32_t> actualSeqLengthsGm;
     GlobalTensor<int32_t> blockTableGm;
+    uint32_t sourceQueryStart = 0;
+    uint64_t sourcePageTableOffset = 0;
 
     // ================================类成员变量====================================
     // aic、aiv核信息
@@ -287,7 +290,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::CalcRunInfo(uint32_t l
     }
 
     if (runInfo.isFirstS2InnerLoop) {
-        const uint64_t actualSeqQPrefixSum = uint64_t(runInfo.bIdx) * constInfo.qSeqSize;
+        const uint64_t actualSeqQPrefixSum = sourceQueryStart;
         uint64_t tndBIdxOffset = actualSeqQPrefixSum * constInfo.qHeadNum * constInfo.headDim;
         // B,S1,N1(N2,G),D
         queryCoreOffset = tndBIdxOffset + runInfo.gS1Idx * constInfo.mBaseSize * constInfo.headDim;
@@ -296,13 +299,16 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::CalcRunInfo(uint32_t l
     }
     runInfo.tensorQueryOffset = queryCoreOffset;
     runInfo.tensorWeightsOffset = weightsCoreOffset;
+    runInfo.pageTableOffset = sourcePageTableOffset;
 }
 
 
 template <typename QLIT>
 __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScoreRange(
-    uint32_t row, uint32_t begin, uint32_t end)
+    uint32_t row, uint32_t begin, uint32_t end, uint32_t queryStart, uint64_t pageTableOffset, uint32_t weightStride)
 {
+    sourceQueryStart = queryStart;
+    sourcePageTableOffset = pageTableOffset;
     using Flags = QLICommon::ConstInfo;
     splitCoreInfo.bN2End = row;
     splitCoreInfo.s2Start = begin;
@@ -326,6 +332,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScoreRange(
 
     uint32_t loop = 0;
     QLICommon::RunInfo info{};
+    info.weightStride = weightStride;
     const uint32_t lastGroup = tempLoopInfo.gS1LoopEnd;
     for (uint32_t group = 0; group <= lastGroup; ++group) {
         splitCoreInfo.gS1End = group;

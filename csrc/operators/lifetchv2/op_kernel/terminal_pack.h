@@ -9,7 +9,7 @@ constexpr uint32_t kStateWords = 29 * kPostWords;
 __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
  __ubuf__ uint32_t* input, uint32_t misses, uint32_t q,
  __gm__ uint32_t* mapping, __ubuf__ uint32_t* ids, __ubuf__ uint32_t* counter,
- __gm__ uint32_t* cursor, __gm__ uint32_t* lru, uint32_t slotCapacity,
+ __gm__ uint32_t* cursor, __gm__ uint32_t* lru, uint32_t slotCapacity, uint32_t resident,
  __gm__ uint32_t* changes, __gm__ uint32_t* changeSlots,
  __gm__ uint32_t* boundTemplate, __ubuf__ uint32_t* cfg, __gm__ uint32_t* flags) {
  constexpr uint32_t generation = 1;
@@ -49,14 +49,18 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
   }
   asc_threadfence_block();
   uint32_t slotBase=0;if(!lane && count)slotBase=asc_atomic_add(cursor,count);slotBase=asc_shfl(slotBase,0);
-  if(slotBase>slotCapacity || count>slotCapacity-slotBase){
-   if(!lane)asc_atomic_or(counter+8,8U);count=0;
-  }
   if(!lane){counter[0]=count;counter[1]=slotBase;}
   asc_threadfence_block();if(!lane)*reinterpret_cast<__ubuf__ volatile uint32_t*>(counter+2)=1;
   for(uint32_t i=lane;i<count;i+=96){uint32_t token=ids[i],ordinal=slotBase+i;
-   uint32_t physical=asc_ldcg(lru+ordinal);
-   asc_stcg(mapping+token,physical);asc_stcg(changes+ordinal,token);asc_stcg(changeSlots+ordinal,physical);
+   asc_stcg(changes+ordinal,token);
+   if (ordinal < slotCapacity) {
+    uint32_t physical=asc_ldcg(lru+ordinal);
+    if (physical < resident) {
+     asc_stcg(mapping+token,physical);asc_stcg(changeSlots+ordinal,physical);
+    } else {
+     asc_atomic_or(counter+8,static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidCandidate));
+    }
+   }
   }
   asc_threadfence();
   uint32_t finished;do{bool done=lane>=2 || *reinterpret_cast<__ubuf__ volatile uint32_t*>(counter+3+lane)==1;finished=asc_ballot(done);}while(finished!=UINT32_MAX);
@@ -66,8 +70,15 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
   asc_threadfence_block();
   uint32_t count=counter[0],slotBase=counter[1];
   for(uint32_t i=tid;i<count;i+=96){uint32_t token=ids[i],ordinal=slotBase+i;
-   uint32_t physical=asc_ldcg(lru+ordinal);
-   asc_stcg(mapping+token,physical);asc_stcg(changes+ordinal,token);asc_stcg(changeSlots+ordinal,physical);
+   asc_stcg(changes+ordinal,token);
+   if (ordinal < slotCapacity) {
+    uint32_t physical=asc_ldcg(lru+ordinal);
+    if (physical < resident) {
+     asc_stcg(mapping+token,physical);asc_stcg(changeSlots+ordinal,physical);
+    } else {
+     asc_atomic_or(counter+8,static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidCandidate));
+    }
+   }
   }
   asc_threadfence();asc_threadfence_block();if(!lane)*reinterpret_cast<__ubuf__ volatile uint32_t*>(counter+2+tid/32)=1;
  }else if(q==0 && tid<128){

@@ -13,6 +13,7 @@ enum class LiduStatus : uint32_t {
     QueueCapacity,
     TransportFailure,
     InvalidTransportAddress,
+    GatherCapacity = 1U << 8,
 };
 
 }  // namespace lifetchv2

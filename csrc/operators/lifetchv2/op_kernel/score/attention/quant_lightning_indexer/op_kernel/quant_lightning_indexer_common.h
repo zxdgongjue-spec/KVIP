@@ -64,6 +64,8 @@ struct RunInfo {
 
     uint64_t tensorQueryOffset;
     uint64_t tensorWeightsOffset;
+    uint32_t weightStride;
+    uint64_t pageTableOffset;
 
     bool isFirstS2InnerLoop;
     bool isLastS2InnerLoop;

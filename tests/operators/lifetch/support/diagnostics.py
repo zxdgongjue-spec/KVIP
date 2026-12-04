@@ -117,6 +117,15 @@ def summarize_v2(directory, config):
                      f"CQ→last status {trace['commit_tail']} | Last status at {trace['last_commit']}")
         if "first_wqe_to_last_cq" in trace:
             lines.append(f"URMA | first WQE→last CQ {trace['first_wqe_to_last_cq']} ticks")
+        if gather := trace.get("follower_gather"):
+            lines.append(f"Follower Gather AIV2 spans (ticks): {gather['group_ticks']} | "
+                         f"last WQE→Gather done {gather['wqe_to_gather_done_ticks']} | "
+                         f"last CQ→Gather done {gather['cq_to_gather_done_ticks']}")
+            if requests := gather.get("per_request"):
+                slowest = max(requests, key=lambda row: row["wqe_delta_ticks"])
+                lines.append(f"Gather finish vs same-request WQE (ticks) | "
+                             f"latest request #{slowest['request']} delta={slowest['wqe_delta_ticks']} | "
+                             f"later than WQE {sum(row['wqe_delta_ticks'] > 0 for row in requests)}/{len(requests)}")
         phases = ("descriptor_load_ticks", "wqe_submit_ticks")
         if trace["rows"] and all(key in trace["rows"][0] for key in phases):
             lines.append("Leader post phase p50/max (ticks) | " + " | ".join(
