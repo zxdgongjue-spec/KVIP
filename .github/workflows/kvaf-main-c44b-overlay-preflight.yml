@@ -84,11 +84,11 @@ jobs:
             -I"$KVIP_INCLUDE" -I"$KVIP_KERNEL" -I"$KVAF_INCLUDE" \
             "$PROBE" -o /tmp/kvaf-c44b-abi-probe
           /tmp/kvaf-c44b-abi-probe | tee /tmp/kvaf-c44b-abi-layout.txt
-          grep -Eq '^TYPE KvafBatchGetDirectUrmaEntity[ ]+size=192 align=8 /tmp/kvaf-c44b-abi-layout.txt
-          grep -Eq '^OFF  KvafBatchGetDirectUrmaEntity[ ]+local_hbm_address[ ]+32 /tmp/kvaf-c44b-abi-layout.txt
-          grep -Eq '^OFF  KvafBatchGetDirectUrmaEntity[ ]+local_hbm_size[ ]+40 /tmp/kvaf-c44b-abi-layout.txt
-          grep -Eq '^OFF  KvafBatchGetDirectUrmaEntity[ ]+registered_base[ ]+136 /tmp/kvaf-c44b-abi-layout.txt
-          grep -Eq '^OFF  KvafBatchGetDirectUrmaEntity[ ]+reserved[ ]+144 /tmp/kvaf-c44b-abi-layout.txt
+          grep -Fq "TYPE KvafBatchGetDirectUrmaEntity                     size=192 align=8" /tmp/kvaf-c44b-abi-layout.txt
+          grep -Fq "local_hbm_address                32" /tmp/kvaf-c44b-abi-layout.txt
+          grep -Fq "local_hbm_size                   40" /tmp/kvaf-c44b-abi-layout.txt
+          grep -Fq "registered_base                  136" /tmp/kvaf-c44b-abi-layout.txt
+          grep -Fq "reserved                         144" /tmp/kvaf-c44b-abi-layout.txt
           sha256sum "$KVAF_INCLUDE/batch_get_abi.h"
           echo "KVAF_C44B_HOST_ABI_PROBE_PASS"
 
