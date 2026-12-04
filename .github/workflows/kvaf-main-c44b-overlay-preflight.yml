@@ -1,0 +1,72 @@
+name: KVAF main c44b overlay preflight
+
+on:
+  push:
+    branches:
+      - experiment/nextgen-prefetch-kvaf-main-c44b-preflight
+    paths:
+      - scripts/patches/kvaf-ddr-create-timeout.patch
+      - scripts/patches/kvaf-main-fused-device.patch
+      - scripts/patches/kvaf-main-fused-resources.patch
+      - scripts/patches/kvaf-prepared-get-lease.patch
+      - .github/workflows/kvaf-main-c44b-overlay-preflight.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kvaf-main-c44b-overlay-preflight
+  cancel-in-progress: false
+
+jobs:
+  overlay:
+    name: Apply KVIP integration overlay to exact KVAF main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout KVIP integration branch
+        uses: actions/checkout@v4
+
+      - name: Checkout exact KVAF main commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none --no-checkout https://github.com/zxdgongjue-spec/KVAF.git /tmp/KVAF
+          git -C /tmp/KVAF checkout --detach c44b0d15f79114f8f7f7855f28d78836b9fbda87
+          test "$(git -C /tmp/KVAF rev-parse HEAD)" = "c44b0d15f79114f8f7f7855f28d78836b9fbda87"
+          echo "KVAF_BASE=$(git -C /tmp/KVAF rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Apply KVIP-owned compatibility overlays
+        shell: bash
+        run: |
+          set -euo pipefail
+          KVAF=/tmp/KVAF
+          PATCHES=(
+            scripts/patches/kvaf-ddr-create-timeout.patch
+            scripts/patches/kvaf-main-fused-device.patch
+            scripts/patches/kvaf-main-fused-resources.patch
+            scripts/patches/kvaf-prepared-get-lease.patch
+          )
+          for patch in "${PATCHES[@]}"; do
+            echo "===== CHECK $patch ====="
+            git -C "$KVAF" apply --check "$GITHUB_WORKSPACE/$patch"
+            git -C "$KVAF" apply "$GITHUB_WORKSPACE/$patch"
+            echo "PATCH_APPLIED $patch"
+          done
+          git -C "$KVAF" diff --check
+          echo "KVAF_OVERLAY_DIFF_CHECK_PASS"
+
+      - name: Verify the interop contract and current KVAF ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          KVAF=/tmp/KVAF
+          grep -q "GetGraphUrmaResources" "$KVAF/runtime/execution/execution_dispatcher.cc"
+          grep -q "get_graph_urma_resources" "$KVAF/bindings/src/npu_python_runtime.cc"
+          grep -q "KvafBatchGetDevice" "$KVAF/access_operator/algorithms/get/direct/urma_aiv/include/kvaf_batch_get_device.h"
+          grep -q "registered_base" "$KVAF/access_operator/algorithms/get/direct/urma_aiv/include/batch_get_abi.h"
+          grep -q "KVAF_AIV_DIRECT_URMA_ENTITY_VERSION = 2" "$KVAF/access_operator/algorithms/get/direct/urma_aiv/include/batch_get_abi.h"
+          echo "KVAF_C44B_RESOURCE_LEASE_API_PASS"
+          echo "KVAF_C44B_DIRECT_DEVICE_HEADER_PASS"
+          echo "KVAF_C44B_ENTITY_V2_ABI_PASS"
+          echo "KVAF_C44B_OVERLAY_PREFLIGHT_PASS"
