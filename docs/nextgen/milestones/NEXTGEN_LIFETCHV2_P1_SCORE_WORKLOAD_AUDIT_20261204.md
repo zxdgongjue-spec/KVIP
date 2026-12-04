@@ -209,15 +209,15 @@ The next calibration must use mixed-Q inputs and the existing V2 per-AIV Score t
 ## 8. Current state
 
 - A5 host NPU and container minimal torch_npu compute: PASS on selected NPU 7.
-- Shared worktree: clean at `d0cf10c66900a0d1cedc4ac96decc7bc048876e6` before the CPU-oracle commit.
-- CPU oracle source: committed on the integration branch; local compile/run still pending.
+- P1-A CPU oracle: strict GCC 12.3.1 build and execution PASS at commit `94d43707132420c69e0e46068e00338a551f5c53`.
+- P1-A result: `LIFETCHV2_WEIGHTED_SCORE_ORACLE_PASS`, `PASS tests=4 random_cases=2000`.
+- Mixed-Q example: modeled maximum per-core work 1,728 -> 1,152 (33.33% reduction); this is an integer scheduling result, not NPU latency.
 - Production Score scheduling: unchanged.
 - KVAF main graph-resource API compatibility: remains a separate unresolved integration item from M0.1.
 
+## 9. Strict host-build warning cleanup and P1-A acceptance
 
-## 9. Strict host-build warning cleanup
-
-The first GCC 12.3.1 host build with `-Wall -Wextra -Werror` correctly rejected two source warnings:
+The first GCC 12.3.1 host build with `-Wall -Wextra -Werror` rejected two source warnings:
 - `-Wcomment`: a backslash at the end of a `//` comment line triggered translation-phase line splicing.
 - `-Wunused-function`: the helper `MakeRequests()` was defined but never used.
 
@@ -227,4 +227,49 @@ Both were fixed without weakening compiler flags or changing the scheduling mode
 
 Fix commit: `d11f2c57c1f9ff9986558e91f5350b244ed0a267`.
 
-The source was re-fetched from the branch and verified to contain neither issue. A clean strict compile and execution are still pending on the A5 host; do not mark P1-A PASS until the executable prints `LIFETCHV2_WEIGHTED_SCORE_ORACLE_PASS` and exits with status 0.
+The user subsequently pulled commit `94d43707132420c69e0e46068e00338a551f5c53`, built with `-std=c++17 -O2 -Wall -Wextra -Werror`, and executed the oracle successfully:
+- `BUILD_RC=0`
+- `LIFETCHV2_WEIGHTED_SCORE_ORACLE_PASS`
+- `PASS tests=4 random_cases=2000`
+- `ORACLE_RC=0`
+
+P1-A is therefore accepted. The reported 33.33% remains model-only and must not be described as measured kernel speedup.
+
+## 10. P1-B: mixed-Q scheduling and Ready-mask contract
+
+### 10.1 QLI source evidence
+
+The V2 Score kernel passes `args->queryLengths` to QLI as `actualSeqLengthsQ`. QLI reads the actual S1 length for each row and derives the active query count:
+- `quant_lightning_indexer_kernel_arch35.h::GetS1S2ActualSeqLen` reads and clamps `actS1Size`.
+- `lightning_indexer_v2_kernel_base_arch35.h::CalcGS1LoopParams` derives the active M extent from `actS1Size * gSize`.
+- Current V2 constants are `gSize=32`, `S1_BASE_SIZE=4`, `mBaseSize=128`.
+- `CalcS2LoopParams` sets `actMBaseSize` to the remaining active S1-by-G extent.
+- `quant_lightning_indexer_service_cube_arch35.h::ComputeL0c` sets MMAD M to `CeilAlign(s1gL0RealSize, BLOCK_CUBE)`.
+- `quant_lightning_indexer_service_vector_arch35.h::ProcessVec1` divides the active S1 rows across the two AIVs.
+
+For Q=1..4, the active M extents are 32, 64, 96, and 128. Each is already a multiple of the 16-row Cube alignment. This supports `Q * S2Tiles` as a first-order arithmetic-work estimate. It does not prove linear wall-clock cost: fixed per-tile overhead, memory/scale traffic, AIC/AIV imbalance, and synchronization still require profiling.
+
+### 10.2 Producer/Consumer synchronization constraint
+
+The current producer in `score.cpp` uses `OrderScoreRows()` and `ScoreBoundary()`, then publishes Ready after `ScoreRange()`. The current consumer in `post_group.h::RunPost` independently reconstructs the same Tile-only plan to build its active producer mask.
+
+QLI `ScoreRange()` returns early when actual S1 or S2 length is zero. However, the current outer producer still publishes Ready after that call returns. A weighted plan that gives Q0 no range would instead publish no Ready flags for that row. Therefore the weighted Producer and Post Consumer must switch to the same weighted plan together; a Producer-only change can leave the old Consumer waiting on flags that will never be published.
+
+### 10.3 P1-B test additions
+
+Commit `111789d471ad6873c767b45d06e3ff0801b4d761` extends the CPU oracle:
+- `TestUniformQParity`: 512 deterministic-seed schedule configurations across uniform Q1/Q2/Q3/Q4; weighted ranges must exactly match the native Tile-only plan.
+- `TestMixedQReadyMaskParity`: 2,000 random mixed-Q schedule configurations; modeled weighted Producer and weighted Consumer masks must match.
+- A deterministic negative control proves that the weighted Q0 Producer mask is empty while the legacy Tile-only Consumer mask is nonempty for the same row. This captures the asymmetric-integration hazard.
+- Existing Q0 fast-skip and random tile-coverage checks remain enabled.
+
+Expected output after strict host build/run:
+`PASS tests=5 random_cases=2000 uniform_q_cases=512 ready_mask_cases=2000`.
+
+This P1-B source extension has been committed but has not yet been compiled or executed on the A5 host. Do not mark P1-B PASS until the user reports strict build and execution success.
+
+### 10.4 Scope
+
+- No production Kernel or Host launch code has been modified.
+- No CANN build or NPU kernel launch is part of P1-B.
+- After P1-B passes, proceed to P1-C: profile actual Q1/Q2/Q3/Q4 AIC and AIV costs per S2 tile, then fit/validate the cost model before considering production integration.
