@@ -224,7 +224,7 @@ SO 是 AArch64 ELF Python 扩展，包含 PyInit__C 入口。它此前可被 Pyt
 - Python 扩展 import 与 Torch Op 注册状态；
 - 原始 SO SHA256。
 
-**截至本记录，用户只提交了诊断命令文本，没有提交该诊断命令的实际 stdout/stderr。** 因此不能推断 JSON 缺失、路径错误或 OPP 安装失败中的哪一种是真因。
+**2026-12-04 已收到完整诊断输出。** JSON、Kernel 配置与 .o 文件均存在且可读，OPAPI 依赖无 not found；但 Python 启动前 ASCEND_CUSTOM_OPP_PATH=UNSET，随后在 Torch/Torch-NPU 已导入后才通过 LIDU 包导入逻辑设置。详见第 13 节。
 
 此前已记录 Python 扩展 import PASS，以及 libcust_opapi.so 的 SHA256：
 
@@ -236,7 +236,7 @@ SO 是 AArch64 ELF Python 扩展，包含 PyInit__C 入口。它此前可被 Pyt
 
 | ID | 问题 | 状态 | 下一步 |
 |---|---|---|---|
-| B1 | A5 LIDU Executor 注册失败（EZ1009） | BLOCKED | 读取 OPP/JSON/SoC 诊断输出，定位真实原因 |
+| B1 | A5 LIDU Executor 注册失败（EZ1009） | BLOCKED | 先修正 Custom OPP 环境变量初始化时序，再复测；若仍失败再查 OpDef/AddConfig 与 OPP 元数据发现链路 |
 | B2 | F1 新增映射与运行时断言尚未执行 | BLOCKED | B1 修复后重跑 All-Hit |
 | B3 | P2 Dynamic LI 尚无已确认的本机编译产物 | NOT READY | 单独建立 P2 构建和注册检查 |
 | B4 | V2 与 Dynamic LI 的 visible length 尚未完全统一 | OPEN | 冻结逐请求/逐 Query Shape Manifest |
@@ -248,10 +248,10 @@ SO 是 AArch64 ELF Python 扩展，包含 PyInit__C 入口。它此前可被 Pyt
 
 ### F1-A：定位自定义算子注册失败
 
-1. 获取 lifetchv2-opp-registration-audit-20261204-r1 实际诊断输出；
-2. 确认 vendor 路径和 SoC 子目录；
-3. 检查 binary_info_config.json、Kernel 二进制和权限；
-4. 确认 CANN 9.2.1、SoC ascend950 与该私有算子包匹配；
+1. 已取得诊断输出；确认 vendor 路径、ascend950 子目录、binary_info_config.json、Kernel .o、文件权限及 OPAPI ELF 依赖均无明显缺失；
+2. 在全新进程启动前 source CANN set_env.sh 与 KVIP scripts/env.sh，确认 ASCEND_CUSTOM_OPP_PATH 已包含本地 vendors/customize；
+3. 在该环境下重新执行单一 All-Hit case；
+4. 若仍出现 EZ1009，再检查 OpDef 的 AddConfig("ascend950")、op_proto 注册产物、binary_info_config.json 中的算子/Kernel 映射及 CANN OPP 搜索日志；
 5. 只修复已证实的问题，不盲目重编译整个 KVIP。
 
 ### F1-B：All-Hit 正确性
@@ -316,4 +316,93 @@ SO 是 AArch64 ELF Python 扩展，包含 PyInit__C 入口。它此前可被 Pyt
 
 ---
 
-**当前总状态：公平对比准备阶段；V2 基线已建立；F1 静态检查通过但运行时被 A5 自定义算子注册错误阻塞；Tie-Free Fixture 与 Dynamic LI 同条件性能对比尚未完成。**
+**当前总状态：公平对比准备阶段；V2 基线已建立；F1 静态检查通过，运行时 EZ1009 已定位到高度疑似的 Custom OPP 环境初始化时序问题，等待修正启动环境后的复测；Tie-Free Fixture 与 Dynamic LI 同条件性能对比尚未完成。**
+
+
+## 13. 2026-12-04：A5 OPP 注册失败诊断结论
+
+### 13.1 本轮实际输出
+
+诊断目录：/tmp/lifetchv2-opp-registration-audit-20261204-r1
+
+关键结果：
+
+| 项目 | 实际输出 | 判断 |
+|---|---|---|
+| SoC | Ascend950DT_9582 | 与 ascend950 Kernel 目录族匹配 |
+| CANN | /usr/local/Ascend/cann-9.2.1 | 确认 |
+| binary_info_config.json | 存在，5131 bytes，JSON_PARSE_PASS | 文件存在且 JSON 可解析 |
+| A5 Kernel 配置 JSON | 存在，7800 bytes | 文件存在 |
+| A5 Kernel .o | 存在，53736 bytes | 二进制文件存在 |
+| OPAPI | libcust_opapi.so，SHA256 05bdc9755f150f20ea56150fb5587e0c294c677f945cf04f826426b4d6df014d | 文件存在 |
+| OPAPI ELF 依赖 | ldd 未显示 not found | 未发现缺失动态依赖 |
+| Python 扩展 | PACKAGE_IMPORT_PASS | Python 扩展可导入 |
+| Torch Op | LIDU_OP_REGISTERED=True | Torch Op Schema/入口可见，不代表 CANN Kernel 元数据已加载 |
+| SoC/OPP 启动环境 | ASCEND_CUSTOM_OPP_PATH=UNSET | 关键异常 |
+| CANN 环境 | ASCEND_CANN_PACKAGE_PATH=UNSET | 记录为待核实项，当前不能认定为根因 |
+| Kernel Executor | GetWorkspaceSize 失败，EZ1009 | F1 运行时仍 BLOCKED |
+
+CANN 安装目录的 OPP_ROOT 扫描只看到 vendors/batch_invariant 的自定义 OPP 文件，没有看到本项目 customize vendor 被安装到该目录。项目本身的 customize vendor 文件位于 KVIP 工作区私有目录，因此运行时必须通过 ASCEND_CUSTOM_OPP_PATH 正确发现。
+
+### 13.2 已确认的初始化时序问题
+
+代码审计发现：
+
+1. KVIP 的 scripts/env.sh 会在 Python 进程启动前定位本地 vendors/*/op_api/lib/libcust_opapi.so，并导出对应 vendor 根目录到 ASCEND_CUSTOM_OPP_PATH。
+2. LIDU Python 包的 __init__.py 也会设置 ASCEND_CUSTOM_OPP_PATH，但它是在包被导入时才执行。
+3. V2 测试路径的 measure_v2_case() 先 import torch、torch_npu，之后才通过 kvip.lidu 的调用路径导入 LIDU Python 包。
+4. execution.py 的通用 run_worker() 会在初始化 acl/torch/torch_npu 之前设置 ASCEND_CUSTOM_OPP_PATH；但 run_config() 对 operator=lifetchv2 走独立分支，直接进入 v2_bench.run_v2_bench()，没有经过 run_worker() 这段 OPP 环境初始化。
+5. 本轮诊断脚本也先 import torch、torch_npu、acl，之后才 import LIDU 包；输出显示包导入后 ASCEND_CUSTOM_OPP_PATH 才变成正确路径。
+
+因此，本轮最有力的根因候选是：
+
+**LIFetchV2 测试进程启动时没有预先导出本地 Custom OPP 路径，CANN/Torch-NPU 初始化或 OPP 扫描发生在该路径设置之前。后续 Python 包虽然修改了环境变量，但不能保证已经初始化的注册/搜索状态会自动刷新。**
+
+这解释了“Python Op 已注册”与“GetWorkspaceSize 找不到可用 A5 Kernel Executor”同时出现的现象。
+
+当前将此项定为 ENV_BOOTSTRAP_ORDER_MISMATCH（高置信度根因候选），但在修正启动环境后成功完成真实 Kernel 调用之前，仍不能标记 ROOT_CAUSE_FIXED。
+
+### 13.3 下一步：只修正运行环境，不改 Kernel
+
+先在全新 Shell 中执行以下初始化：
+
+    set +e
+    set +u
+    set +o pipefail
+
+    V2=/home/z00945955/Fuse/lifetchv2-validation-20261204/KVIP
+    CANN=/usr/local/Ascend/cann-9.2.1
+
+    source "$CANN/set_env.sh"
+    CANN_SOURCE_RC=$?
+
+    source "$V2/scripts/env.sh"
+    KVIP_ENV_RC=$?
+
+    EXPECTED_VENDOR="$V2/csrc/operators/lidu/_custom_opp/vendors/customize"
+
+    echo "CANN_SOURCE_RC=$CANN_SOURCE_RC"
+    echo "KVIP_ENV_RC=$KVIP_ENV_RC"
+    echo "ASCEND_CUSTOM_OPP_PATH_BEFORE_PYTHON=${ASCEND_CUSTOM_OPP_PATH:-UNSET}"
+
+    case ":${ASCEND_CUSTOM_OPP_PATH:-}:" in
+      *":$EXPECTED_VENDOR:"*) echo "CUSTOM_OPP_BOOTSTRAP_PASS" ;;
+      *) echo "CUSTOM_OPP_BOOTSTRAP_FAIL";;
+    esac
+
+必须先看到 CUSTOM_OPP_BOOTSTRAP_PASS，再启动 Python 测试。测试命令使用此前同一个单一 All-Hit case，唯一变化是启动前 source scripts/env.sh；输出目录改用全新路径，不覆盖 r3 结果。
+
+如果环境修正后仍然 EZ1009，再继续检查 OpDef AddConfig("ascend950")、op_proto 注册库、binary_info_config.json 中算子与 Kernel 名称映射，以及 CANN 实际 OPP 搜索日志。当前没有证据支持直接重编译 Kernel 或修改生产算子。
+
+### 13.4 当前验收状态
+
+- 诊断文件/二进制存在性：PASS
+- JSON 解析：PASS
+- OPAPI ELF 依赖：PASS
+- Python 扩展导入：PASS
+- Torch Op Schema 可见：PASS
+- Custom OPP 启动前环境：FAIL（UNSET）
+- F1 All-Hit Kernel 运行时：BLOCKED
+- 环境初始化时序修正：NOT RUN
+- 修正后 All-Hit 重测：NOT RUN
+
