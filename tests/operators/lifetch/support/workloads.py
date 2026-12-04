@@ -156,8 +156,8 @@ def configuration(argv=None):
     if args.operator == 'lifetchv2':
         if args.transport != 'urma':
             parser.error('lifetchv2 requires URMA')
-        args.batch_per_round = 8 if args.batch_per_round is None else args.batch_per_round
-        args.post_aiv_count = 8 if args.post_aiv_count is None else args.post_aiv_count
+        args.batch_per_round = 4 if args.batch_per_round is None else args.batch_per_round
+        args.post_aiv_count = 16 if args.post_aiv_count is None else args.post_aiv_count
         if not 1 <= args.batch_per_round <= 32 or not 4 <= args.post_aiv_count <= 60 or args.post_aiv_count % 4:
             parser.error('lifetchv2 requires batch-per-round in 1..32 and post-aiv-count in groups of four (4..60)')
     elif args.follower_gather or args.service_output:
