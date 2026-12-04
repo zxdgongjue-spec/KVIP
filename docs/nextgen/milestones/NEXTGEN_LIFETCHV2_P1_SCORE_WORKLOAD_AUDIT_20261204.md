@@ -247,7 +247,7 @@ The V2 Score kernel passes `args->queryLengths` to QLI as `actualSeqLengthsQ`. Q
 - `quant_lightning_indexer_service_cube_arch35.h::ComputeL0c` sets MMAD M to `CeilAlign(s1gL0RealSize, BLOCK_CUBE)`.
 - `quant_lightning_indexer_service_vector_arch35.h::ProcessVec1` divides the active S1 rows across the two AIVs.
 
-For Q=1..4, the active M extents are 32, 64, 96, and 128. Each is already a multiple of the 16-row Cube alignment. This supports `Q * S2Tiles` as a first-order arithmetic-work estimate. It does not prove linear wall-clock cost: fixed per-tile overhead, memory/scale traffic, AIC/AIV imbalance, and synchronization still require profiling.
+For Q=1..4, the raw active M extents are 32, 64, 96, and 128. However, the Cube service first pads the S1G extent to `2 * gSize = 64`, then pads MMAD M to `BLOCK_CUBE = 16`. The resulting MMAD M is 64, 64, 128, and 128. The Vector service independently splits active S1 rows as [1,0], [1,1], [2,1], and [2,2] across its two AIVs. Therefore `Q * S2Tiles` is only a coarse proxy; P1-C measures AIC and AIV ScoreRange intervals separately.
 
 ### 10.2 Producer/Consumer synchronization constraint
 
@@ -270,10 +270,63 @@ The P1-B source extension was first compiled on the A5 host with `-std=c++17 -O2
 
 Fix commit: `e820465a4a391fd8b686b4c64eea94914465cd6e`. The random expression is now explicitly cast to `uint32_t`; the generated range and test logic are unchanged.
 
-The fixed source still requires a fresh strict build and execution on the A5 host. Do not mark P1-B PASS until the expected PASS summary is printed and the process exits with status 0.
+The user ran the fixed source on the A5 host at commit `1db22b492b83f1708732ddf627f173e5ecc911cc`:
+- `BUILD_RC=0`
+- `LIFETCHV2_WEIGHTED_SCORE_ORACLE_PASS`
+- `PASS tests=5 random_cases=2000 uniform_q_cases=512 ready_mask_cases=2000`
+- `ORACLE_RC=0`
+
+P1-B is accepted. This remains a CPU scheduling/synchronization oracle result, not NPU latency evidence.
 
 ### 10.4 Scope
 
 - No production Kernel or Host launch code has been modified.
 - No CANN build or NPU kernel launch is part of P1-B.
 - After P1-B passes, proceed to P1-C: profile actual Q1/Q2/Q3/Q4 AIC and AIV costs per S2 tile, then fit/validate the cost model before considering production integration.
+
+
+## 11. P1-C: AIC/AIV ScoreRange profiling
+
+### 11.1 Corrected QLI cost geometry
+
+The initial arithmetic proxy `activeQ * S2Tiles` is insufficient as a separate AIC/AIV model. The checked-in Arch35 path shows:
+- `CalcGS1LoopParams` derives the active M extent from `activeQ * gSize`.
+- Cube pads `s1gL1RealSize` to `2 * gSize` before the L0 loop.
+- `ComputeL0c` then sets MMAD M to `CeilAlign(s1gL0RealSize, BLOCK_CUBE)`.
+- Vector `ProcessVec1` splits active S1 rows between two AIVs using `ceil(Q/2)` and `floor(Q/2)`.
+
+With `gSize=32`, `mBaseSize=128`, and 16-row Cube alignment, Q1/Q2 have MMAD M=64 and Q3/Q4 have MMAD M=128. AIV row splits are [1,0], [1,1], [2,1], [2,2]. Therefore P1-C records AIC and AIV timings separately; it must not use a single linear Q multiplier as the final cost model.
+
+### 11.2 Optional device trace layout
+
+Commit `c4fa38b4e27c735edb91c58895b447c50186a0d4` changes the per-AIV Ready record from 16 to 32 uint64 words:
+- words 0..15: the existing AIV Ready flag and AIV timing cache line;
+- words 16..31: a separate cache line for the paired AIC timing;
+- words 16/17: AIC `ScoreRange` begin/end ticks, duplicated to the two AIV records owned by that AIC.
+
+Commit `cd15a20590ad2a0db0cd85dca065ce625a959188` adds optional AIC timing around `score.ScoreRange()`; the existing AIV timing remains around the AIV call. Both are gated by `args->postTrace`. The normal graph measurement uses `postTrace=0`; the separate diagnostic replay enables it. AIC and AIV write separate 128-byte cache lines to avoid false sharing.
+
+These intervals include each side's QLI cross-core synchronization and pipeline waits. They are ScoreRange-side elapsed intervals, not isolated MMAD or vector instruction times. Device ticks are retained without converting to microseconds until the counter frequency is verified.
+
+### 11.3 Active-Q diagnostic fixture
+
+Commits `2db284721d5308a443c2431ae7070c2a1f8e9757` and `c6581f04238f28e0c03eae07b9670d8efc261cf9` add:
+- synthetic active-Q broadcast or one explicit active-Q value per request;
+- inactive Q lanes with zero visible length and correctness checks that require no TopK IDs;
+- a profile option that skips the current Q4-only native serial comparison while retaining V2 end-to-end correctness checks;
+- extraction of per-AIC and per-AIV intervals and P50/P90/P99/max summaries grouped by active Q and S2 tile count;
+- an HTML per-core timeline with AIC and its two AIV intervals.
+
+The CPU-only contract test is `tests/operators/lifetch/experiments/lifetchv2_score_profile_contract_test.py`. It validates active-Q vector handling, QLI padded-M geometry, AIV row splitting, AIC interval extraction, and summary grouping.
+
+### 11.4 P1-C acceptance gate
+
+P1-C source is committed but still requires validation on the A5 host:
+1. `py_compile` all changed Python files and run the CPU profile contract test.
+2. Build the LIFetchV2 CANN library with the current CANN 9.2.1 toolchain.
+3. Run B16, one round, History=131072, Resident=16384, PostAIV=16 for uniform Q1, Q2, Q3, and Q4.
+4. Verify V2 correctness for every run and inspect `v2_timeline.json`.
+5. Require nonempty `score_aic_intervals`, `score_producers`, and `score_profile_summary`; verify the AIC/AIV lane counts and request identities.
+6. Compare AIC and AIV P50/P90/P99 independently. Repeat selected cases before fitting a cost model.
+
+No weighted Producer/Consumer production scheduling change is included in P1-C. The production kernel still uses the native Tile-only partition. P1-C is measurement instrumentation and fixture support only.
