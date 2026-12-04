@@ -478,3 +478,86 @@ CANN 安装目录的 OPP_ROOT 扫描只看到 vendors/batch_invariant 的自定�
 - V2 vs Dynamic LI 公平对比：NOT RUN
 
 **阶段结论：A5 环境注册阻塞已解除到可执行 All-Hit 用例的程度；F1 单用例通过，但不能据此宣布整个 F1 boundary suite 或 V2 验收完成。**
+
+
+## 15. 2026-12-04：F1 Boundary 剩余用例通过
+
+### 15.1 执行环境
+
+执行前在当前 Shell 中完成：
+
+- CANN：`/usr/local/Ascend/cann-9.2.1/set_env.sh`；
+- KVIP：`$V2/scripts/env.sh`；
+- V2 工作区：`/home/z00945955/Fuse/lifetchv2-validation-20261204/KVIP`；
+- KVAF server：`127.0.0.1:28885`；
+- 物理 Device 参数：4；
+- transport：URMA。
+
+### 15.2 测试结果
+
+结果根目录：
+
+`/tmp/lifetchv2-f1-boundary-remaining-20261204-r1/20261204_151839_25186_456140`
+
+| Case | 配置 | Execution | Check | Worker elapsed | 结论 |
+|---|---|---|---|---:|---|
+| All-Miss | BS2，miss100 | COMPLETED | PASS | 11.6s | PASS |
+| Boundary-Regular | BS2，miss10 | COMPLETED | PASS | 17.0s | PASS |
+
+汇总：
+
+`Completed: 2/2; correctness PASS: 2/2`
+
+主命令返回码：`BOUNDARY_REMAINING_RC=0`
+
+对应文件均已生成：
+
+- All-Miss：`checks.json`、`miss100/case-b2/report.json`、`worker.log`、`summary.log`；
+- Boundary-Regular：`checks.json`、`miss10/case-b2/report.json`、`worker.log`、`summary.log`。
+
+### 15.3 F1 Boundary 阶段状态合并
+
+结合第 14 节 r4 All-Hit 独立执行结果：
+
+| Case | 结果目录 | Execution | Check | 状态 |
+|---|---|---|---|---|
+| All-Hit | `/tmp/lifetchv2-f1-allhit-20261204-r4/20261204_151603_25020_997080` | COMPLETED | PASS | PASS |
+| All-Miss | `/tmp/lifetchv2-f1-boundary-remaining-20261204-r1/20261204_151839_25186_456140` | COMPLETED | PASS | PASS |
+| Boundary-Regular | 同上 | COMPLETED | PASS | PASS |
+
+**F1 Boundary 三个指定 case 已分别执行通过，合计 correctness PASS 3/3。**
+
+注意：All-Hit 与另外两个 case 来自两次独立测试调用，不是同一个 test_lifetch.py 进程/同一个输出目录的一次全量 suite 执行。阶段验收可记录为“三个 case 分别通过”；如需一个统一的自动化回归记录，后续可在全新输出目录中一次性执行三者。
+
+### 15.4 性能数据边界
+
+这三次均是 `check` correctness 流程，不是性能基准：
+
+- All-Hit：Serial N=0，Fused N=0；
+- All-Miss：Serial N=0，Fused N=0；
+- Boundary-Regular：Serial N=0，Fused N=0。
+
+因此当前不能比较三种场景的时延，也不能据此判断 V2 性能收益。输出中的 `—` 不等于 0 μs。
+
+### 15.5 下一步
+
+1. 审阅 All-Hit、All-Miss、Boundary-Regular 的 `checks.json` 和 `report.json`，确认结构化字段中确实记录了预期的 miss/Fetch 语义及正确性检查；
+2. 固化统一的环境启动前置（CANN + KVIP env），避免再次触发 EZ1009；
+3. 进入 Basic Batch/Miss Ratio correctness 矩阵；
+4. Basic correctness 通过后，再进入独立的性能 bench；
+5. Dynamic LI 的比较仍需先解决 Query visible length、Tie-Free TopK Membership、初始缓存状态及实际 Fetch 工作量一致性。
+
+### 15.6 当前验收状态
+
+- A5 环境初始化：PASS
+- F1 All-Hit：PASS（独立调用）
+- F1 All-Miss：PASS（独立调用）
+- F1 Boundary-Regular：PASS（独立调用）
+- F1 Boundary 三个 case 分别通过：PASS，3/3
+- 单次全量 Boundary suite：NOT RUN
+- 三个 case 的结构化报告字段审阅：PENDING
+- Basic Batch/Miss Ratio correctness 矩阵：NOT RUN
+- V2 性能 bench：NOT RUN
+- V2 vs Dynamic LI 公平性能对比：NOT RUN
+
+**阶段结论：F1 Boundary 指定的三个 correctness case 已全部分别通过；当前可以转入 Basic correctness 矩阵准备，但在审阅结构化报告前，不将其扩展解释为完整生产级缓存/Fetch 协议验收。**
