@@ -326,7 +326,7 @@ The CPU-only contract test is `tests/operators/lifetch/experiments/lifetchv2_sco
 ### 11.4 Current source revision and validation status
 
 - Branch: `experiment/lifetchv2-nextgen-dynamic-integration`
-- Current P1-C source HEAD: `b56f1145d729f88928208db9e6fa834b32d79901`
+- P1-C implementation code revision before this status update: `b56f1145d729f88928208db9e6fa834b32d79901`
 - The earlier P1-B A5 result at `1db22b492b83f1708732ddf627f173e5ecc911cc` remains valid for that source revision.
 - The CPU oracle has since gained a Ready/ScoreBindings layout assertion and must be rerun at the current HEAD; do not reuse the earlier P1-B PASS as evidence for this added assertion.
 - P1-C Python contract, CANN build, native QLI parity, and A5 Q1/Q2/Q3/Q4 profiling are not yet reported as executed.
