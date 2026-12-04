@@ -92,6 +92,15 @@ def batch_values(value):
         raise argparse.ArgumentTypeError('batch sizes must be positive')
     return batches
 
+def active_q_values(value):
+    try:
+        values = tuple(int(item) for item in value.split(','))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError('active-Q must be comma-separated integers') from error
+    if not values or any(item < 1 or item > QUERIES for item in values):
+        raise argparse.ArgumentTypeError('active-Q values must be in 1..4')
+    return values
+
 
 def round_range(value):
     try:
@@ -143,6 +152,10 @@ def configuration(argv=None):
         if mode == 'diagnose':
             command.add_argument('--level', type=int, choices=(1, 2, 3), default=1)
             command.add_argument('--stages', type=csv_values, default=('all',))
+            command.add_argument('--active-q', type=active_q_values, default=(QUERIES,),
+                                 help='synthetic V2 active Q count: one value broadcasts or provide one value per request')
+            command.add_argument('--skip-serial-reference', action='store_true',
+                                 help='skip the Q4-only native serial comparison after the V2 diagnostic replay')
     converter = commands.add_parser('convert-trace', help='CPU-only legacy trace conversion')
     converter.add_argument('source', type=Path)
     converter.add_argument('--output', type=Path, required=True)
@@ -206,6 +219,13 @@ def configuration(argv=None):
             if args.warmup < 0 or args.iterations <= 0:
                 parser.error('invalid timing configuration')
             if args.mode == 'diagnose':
+                if args.input != 'synthetic' and args.active_q != (QUERIES,):
+                    parser.error('--active-q applies only to synthetic LIFetchV2 diagnostics')
+                if args.active_q != (QUERIES,) and not args.skip_serial_reference:
+                    parser.error('active Q1/Q2/Q3 profiling requires --skip-serial-reference')
+                if args.input == 'synthetic' and len(args.active_q) > 1:
+                    if any(len(args.active_q) != batch for batch in args.batches):
+                        parser.error('--active-q vector length must be one or match every requested batch')
                 validate_diagnostic_stages(parser, args)
             return args
         if args.batches is not None and any(batch > 16 for batch in args.batches):
@@ -222,6 +242,8 @@ def configuration(argv=None):
                 or args.prefetch_tokens % args.intermediate_fetches):
             parser.error('invalid timing or prefetch configuration')
     if args.mode == 'diagnose':
+        if args.operator != 'lifetchv2' and (args.active_q != (QUERIES,) or args.skip_serial_reference):
+            parser.error('--active-q and --skip-serial-reference apply only to lifetchv2')
         validate_diagnostic_stages(parser, args)
     return args
 
