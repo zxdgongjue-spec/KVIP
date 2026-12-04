@@ -25,17 +25,17 @@ This milestone is an audit record, not a claim that V2 is production-ready.
 
 The previous local KVIP checkout at `/home/z00945955/Fuse/gitcode_proj/third_party/KVIP` was on an older experimental branch and contained uncommitted changes and test artifacts. It was not modified.
 
-A separate worktree was created from the verified remote main:
+The remote integration branch was created from verified KVIP main and the milestone document was committed through the GitHub repository interface. **A local worktree was not successfully created on the A5 host.** The attempted path `/tmp/KVIP-lifetchv2-nextgen-main` was subsequently confirmed absent on the host; `/tmp` is not mounted into the container, so it must not be used as a host/container shared development path.
 
 | Item | Value |
 |---|---|
-| Worktree | `/tmp/KVIP-lifetchv2-nextgen-main` |
-| Branch | `experiment/lifetchv2-nextgen-dynamic-integration` |
-| Base HEAD | `4f2624d87b174312e00cb8306eb0a09da1f9ddeb` |
-| Remote main at audit | `4f2624d87b174312e00cb8306eb0a09da1f9ddeb` |
-| Worktree status immediately after creation | clean |
+| Remote branch | `experiment/lifetchv2-nextgen-dynamic-integration` |
+| Remote base HEAD | `4f2624d87b174312e00cb8306eb0a09da1f9ddeb` |
+| Latest milestone commit before this correction | `7c1d9e5ebf41c97238876287ccba80315fd7d45f` |
+| Local worktree | Not yet created |
+| Planned shared worktree | `/home/z00945955/Fuse/lifetchv2-nextgen-dynamic-integration/KVIP` |
 
-The remote branch has been created from the same base so that this milestone document can be committed without touching the old checkout.
+The shared `/home` mount is present in the container configuration. Create the local worktree on the host under this path, then verify it is visible inside `dsa-dong`. Do not modify the existing dirty KVIP checkout.
 
 KVIP main has no `.gitmodules` file and no `third_party/KVAF` Gitlink at this commit. KVAF is an externally supplied build/source dependency selected by the test CLI's `--kvaf-root` (defaulting to `KVIP/third_party/KVAF`), not a pinned submodule in this tree. The actual KVAF SHA must therefore be recorded explicitly in each validation manifest.
 
@@ -161,17 +161,22 @@ Refactor KVIP V2 into descriptor production, KVAF Get submission/completion, and
 
 Default policy: do not modify KVAF transport internals or attempt private Python/C++ object access. First determine whether KVAF maintainers provide a supported low-level graph-lease contract. If not, compare A and B explicitly before implementation. Do not revive the old NextGen Service/Resolver code as a shortcut.
 
-## 6. A5 runtime environment finding
+## 6. A5 runtime environment finding — corrected by host/container cross-check
 
-The Git/worktree discovery was performed in the host workspace. The subsequent NPU diagnostic was performed after entering Docker container `dsa-dong`.
+The A5 host `a5-20` reports eight Ascend950DT devices. NPU 0–4, 6 and 7 report Health=OK; NPU 5 reports Warning. The host has `/dev/davinci0..7`, `/dev/davinci_manager` and the Ascend Driver library directory.
 
-Inside that container:
-- `npu-smi` has unresolved Driver/DSMI dependencies, including `libdsmi_network.so`, `libdrvdsmi_host.so` and `libascend_hal.so`;
-- `/usr/local/Ascend/driver/lib64` is absent;
-- `/dev/davinci*`, `/dev/davinci_manager`, `/dev/hisi_hdc` and `/dev/devmm_svm` are absent;
-- `torch_npu 2.10.0.post7` imports with backend auto-load disabled, but reports zero visible NPU devices.
+The running Docker container `dsa-dong` is privileged and its inspected configuration maps `/dev/davinci0..7`, `/dev/davinci_manager`, `/dev/hisi_hdc`, `/dev/ummu`, `/dev/uburma`, and mounts `/usr/local/Ascend/driver` and `/home`.
 
-This proves that the current container does not have the required Driver libraries and NPU device nodes mounted. It does not prove that the physical host lacks a working Driver. Do not reinstall CANN/torch_npu or change host Driver state based only on this container output. First inspect NPU visibility and Driver libraries on the host, then inspect the existing container's device/library mounts.
+A subsequent `docker exec dsa-dong` inspection confirmed:
+- all eight `/dev/davinci*` nodes are visible inside the container;
+- `/usr/local/Ascend/driver/lib64/driver` exists and contains `libascend_hal.so`, `libdrvdsmi_host.so`, and `libdsmi_network.so`;
+- `npu-smi 25.6.rc3.1` runs inside the container and enumerates all eight Ascend950DT devices.
+
+Therefore, the earlier missing-library / zero-device result is not the current observed container state. The earlier `hostname: command not found` is a missing utility in the minimal container and is not an NPU issue.
+
+**Still pending:** re-run the PyTorch/torch_npu initialization and minimal compute test inside the same running container, after sourcing CANN and setting `ASCEND_RT_VISIBLE_DEVICES=7`. Do not mark the Python runtime PASS based on `npu-smi` alone.
+
+Do not reinstall CANN/torch_npu or restart the container at this stage. The remaining validation is the Python runtime initialization, followed by a minimal NPU computation.
 
 ## 7. Next milestones
 
