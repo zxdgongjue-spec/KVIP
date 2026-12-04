@@ -2,7 +2,8 @@
 
 - 日期：2026-12-04
 - KVIP 分支：`experiment/lifetchv2-nextgen-dynamic-integration`
-- KVIP 基线 HEAD：`7a1692d9af56deb6dd39b1ae043ff0b42c9d7383`
+- KVIP 初始基线 HEAD：`7a1692d9af56deb6dd39b1ae043ff0b42c9d7383`
+- KVIP 最新提交（本次 API 预检及 Revision 锁更新后）：`1249130b1f4c6ef9098ad6eb276c25c301efec60`
 - KVAF 工作树：`/tmp/KVAF-main-c44b0d15-seq-preflight`
 - KVAF 基线 HEAD：`c44b0d15f79114f8f7f7855f28d78836b9fbda87`
 - CANN：`/usr/local/Ascend/cann-9.2.1`
@@ -17,8 +18,11 @@ KVAF 新基线 `c44b0d15` 已成功应用 KVIP 侧三个迁移补丁，并在 A5
 - KVAF C++ / AIV Kernel / Python Extension build：100% PASS
 - Python 导入 `kvaf`：PASS
 - `kvaf.NpuRuntime` 符号导入：PASS
+- `begin_get_graph` / `get_graph_urma_resources` / `end_get_graph`：PASS
+- `torch.npu.is_available()`：True
+- `torch.npu.device_count()`：8
 
-当前完成的是**编译与 Python 扩展导入阶段**。尚未完成新 Graph URMA API 的独立 Python 断言、KVAF NPU 真机 Graph Lease 执行、KVIP LIFetchV2 编译、Eager/Graph 正确性及性能对比。不得把本阶段描述为端到端迁移完成。
+当前已完成**KVAF 编译、Python 扩展导入、URMA Graph API 符号检查及 NPU Runtime 可用性预检**。`torch` 显示 `2.10.0+cpu`，但 `torch_npu` 加载后 `torch.npu.is_available()` 返回 True 且可见 8 张 NPU；这证明当前 Python 进程的 NPU Runtime 可用性预检通过，不等于 URMA Graph Lease 已经在设备上成功执行。尚未完成 KVAF NPU Graph Lease 真机执行、KVIP LIFetchV2 编译、Eager/Graph 正确性及性能对比。不得把本阶段描述为端到端迁移完成。
 
 ## 2. 构建故障根因及修正
 
@@ -118,9 +122,10 @@ Python 导入输出：
 | KVAF AIV Get/Put 编译 | PASS | 构建日志显示对应 Kernel/Host targets 完成 |
 | KVAF Python Extension 编译 | PASS | `_kvaf.cpython-312-aarch64-linux-gnu.so` 生成 |
 | Python 导入 | PASS | `import kvaf` 与 `NpuRuntime` 符号通过 |
-| 新增 URMA Lease API 精确断言 | TODO | 需检查 `get_graph_urma_resources` |
-| KVAF Graph Lease 真机执行 | TODO | 需验证资源取用、生命周期与设备可见性 |
-| KVIP Revision 更新 | TODO | `scripts/build.py` 当前仍固定 KVAF `54b5fd0b4703ed849467f357cfaca9f499236798` |
+| 新增 URMA Lease API 精确断言 | PASS | `begin_get_graph`、`get_graph_urma_resources`、`end_get_graph` 均存在 |
+| NPU Runtime 可用性预检 | PASS | `torch.npu.is_available()=True`，设备数 8；尚未执行 URMA Graph Lease |
+| KVAF Graph Lease 真机执行 | TODO | 需创建实际 Get Graph Lease 并读取 URMA resources，验证生命周期 |
+| KVIP Revision 更新 | PASS | `scripts/build.py` 已固定 KVAF `c44b0d15f79114f8f7f7855f28d78836b9fbda87` |
 | KVIP LIFetch/LIFetchV2 编译 | TODO | 应复用现有 KVAF build-npu，避免重新构建 KVAF |
 | LIFetchV2 Eager/Graph 正确性 | TODO | 未开始 |
 | Dynamic Planner 接入及回归 | TODO | 保留 Native 路径，NextGen 实验路径单独验证 |
@@ -132,10 +137,11 @@ Python 导入输出：
    - `hasattr(kvaf.NpuRuntime, "get_graph_urma_resources")`
    - 若测试 UBMem 变体才检查 `get_graph_mapped_base`。
 2. 运行 KVAF `bindings/verify_python_binding.py --require-npu`，检查实际 NPU Runtime，而不只做 Python import。
-3. 将 KVIP `scripts/build.py` 的 KVAF `REVISION` 从旧的 `54b5fd0b...` 更新到 `c44b0d15...`。这是构建器版本锁更新，不回退 KVAF。
+3. 已将 KVIP `scripts/build.py` 的 KVAF `REVISION` 从旧的 `54b5fd0b...` 更新到 `c44b0d15...`（提交 `1249130b1f4c6ef9098ad6eb276c25c301efec60`）。
 4. 使用 `--transport urma --skip-kvaf-build --kvaf-root /tmp/KVAF-main-c44b0d15-seq-preflight` 复用已构建 KVAF，完成 LIDU 依赖及 KVIP LIFetch/LIFetchV2 构建。
-5. 先验证 LIFetchV2 Native/原有路径，再验证 NextGen Dynamic Planner 路径；保持 Producer/Consumer、Round 资源预算、Ready Mask 与同步契约一致。
-6. Eager、Graph Replay、BS4 回归和 BS16 性能测试通过后，再进行 Dynamic LI vs LIFetchV2 同条件对比。
+5. 在实际 KVAF Graph Lease 生命周期内调用 `get_graph_urma_resources(lease)`，验证资源取用、生命周期与设备可见性。
+6. 先验证 LIFetchV2 Native/原有路径，再验证 NextGen Dynamic Planner 路径；保持 Producer/Consumer、Round 资源预算、Ready Mask 与同步契约一致。
+7. Eager、Graph Replay、BS4 回归和 BS16 性能测试通过后，再进行 Dynamic LI vs LIFetchV2 同条件对比。
 
 ## 8. 操作约束
 
