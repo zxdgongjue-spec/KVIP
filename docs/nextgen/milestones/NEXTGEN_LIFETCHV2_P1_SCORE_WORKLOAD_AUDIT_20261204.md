@@ -326,7 +326,7 @@ The CPU-only contract test is `tests/operators/lifetch/experiments/lifetchv2_sco
 ### 11.4 P1-C acceptance gate
 
 P1-C source is committed but still requires validation on the A5 host:
-1. Re-run the strict host C++ oracle build and execution; it now asserts the original 16-word Ready stride and the appended optional AIC trace pointer offset.
+1. Re-run the strict host C++ oracle build and execution; it now asserts the original 16-word Ready stride, unchanged PostTrace offset, and appended optional AIC trace pointer offset. Expected summary: `PASS tests=6 random_cases=2000 uniform_q_cases=512 ready_mask_cases=2000`.
 2. `py_compile` all changed Python files and run the CPU profile contract test.
 3. Build the LIFetchV2 CANN library with the current CANN 9.2.1 toolchain.
 4. Run B16, one round, History=131072, Resident=16384, PostAIV=16 for uniform Q1, Q2, Q3, and Q4. Use the native serial reference for Q4.
