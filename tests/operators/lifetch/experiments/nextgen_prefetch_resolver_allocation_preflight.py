@@ -239,8 +239,8 @@ def verify_abi_evidence(directory: Path, kvaf_include: Path) -> dict:
         if offset is None or offset % 8 or offset + 8 > 112:
             raise RuntimeError(f"Invalid KVAF Args field offset: {field}={offset}")
     for field, expected_offset in (
-        ("local_hbm_address", 40),
-        ("local_hbm_size", 48),
+        ("local_hbm_address", 32),
+        ("local_hbm_size", 40),
         ("registered_base", 136),
         ("reserved", 144),
     ):
