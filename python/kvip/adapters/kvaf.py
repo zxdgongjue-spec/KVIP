@@ -103,7 +103,7 @@ class KvafGetLease(StreamLease):
     """
 
     def __init__(self, torch, runtime, library, output, stream):
-        _require_fused_runtime(runtime, "URMA", ("get_graph_urma_resources",))
+        _require_fused_runtime(runtime, "URMA", ("get_graph_urma_resources", "get_execution_resources"))
         self.torch, self.runtime, self.stream = torch, runtime, stream
         self.library = load_lifetch_library(library)
         self.sizes = {}
@@ -127,14 +127,38 @@ class KvafGetLease(StreamLease):
         import kvaf
 
         execution = kvaf.GetExecutionConfig("urma", "aiv", "direct")
+        # KVAF main resolves topology-specific defaults (local/remote READ
+        # budget) after Runtime initialization. Preserve explicit KVIP worker
+        # geometry, but consume the effective KVAF in-flight budget.
+        effective = self.runtime.get_execution_resources(execution)
         lease_id = self.runtime.begin_get_graph(execution, output, 1, self.stream)
         try:
             view = self.runtime.get_graph_urma_resources(lease_id)
+            worker_count = int(view["worker_count"])
+            jettys_per_core = int(view["jettys_per_core"])
+            effective_cores = int(effective.cores)
+            effective_jettys = int(effective.jettys)
+            max_inflight_total = effective.max_inflight_total
+            if max_inflight_total is None:
+                raise RuntimeError("KVAF did not resolve max_inflight_total")
+            max_inflight_total = int(max_inflight_total)
+            if (effective_cores != worker_count or
+                    effective_jettys != jettys_per_core):
+                raise RuntimeError(
+                    "KVAF effective execution geometry differs from the leased "
+                    f"Graph resources: cores={effective_cores}/{worker_count}, "
+                    f"jettys={effective_jettys}/{jettys_per_core}"
+                )
+            if max_inflight_total < 0:
+                raise RuntimeError("KVAF returned a negative max_inflight_total")
             return dict(
                 view, lease_id=lease_id,
                 output_bytes=self.output_key(output)[1],
                 token_bytes=self.runtime.batch_get_token_bytes,
                 tokens_per_block=self.runtime.batch_get_tokens_per_block,
+                max_inflight_total=max_inflight_total,
+                effective_cores=effective_cores,
+                effective_jettys=effective_jettys,
             )
         except Exception:
             self.runtime.end_get_graph(lease_id, self.stream, discard_result=True)
@@ -164,7 +188,7 @@ class KvafGetLease(StreamLease):
             raise ValueError(f"Invalid KVAF argument fields: {code}")
         return blob.raw
 
-    def prepare_get(self, addresses, valid, indices, offsets, count, destinations, output, *, max_inflight=2048):
+    def prepare_get(self, addresses, valid, indices, offsets, count, destinations, output, *, max_inflight=None):
         self.check_stream()
         tensors = addresses, valid, indices, offsets, count, destinations, output
         if any(t.device != self.device or not t.is_contiguous() for t in tensors):
@@ -178,6 +202,8 @@ class KvafGetLease(StreamLease):
         if any(t.dtype != self.torch.int32 for t in (indices, offsets, count, destinations)):
             raise ValueError("Get descriptors and count must be int32")
         context = self.register_output(output)
+        if max_inflight is None:
+            max_inflight = int(context["max_inflight_total"])
         if type(max_inflight) is not int or max_inflight < 0 or (0 < max_inflight < 2 * context["worker_count"]):
             raise ValueError("Get inflight budget must be zero or at least twice the worker count")
         fields = [t.data_ptr() for t in tensors[:6]] + [
@@ -244,8 +270,22 @@ class KvafQueueView:
         torch = lease.torch
         if addresses.dtype not in (torch.int64, torch.uint64) or valid.dtype != torch.uint8:
             raise ValueError("Fused queue address/valid tables must be int64 or uint64 / uint8")
-        queues = self.context["worker_count"] * 2
-        self.core_status = torch.zeros((queues, self.abi_sizes["status"]), dtype=torch.uint8, device=self.device)
+        self.queue_view_count = (
+            int(self.context["worker_count"]) * int(self.context["jettys_per_core"])
+        )
+        self.total_inflight_budget = int(self.context["max_inflight_total"])
+        if self.total_inflight_budget == 0:
+            self.per_view_max_inflight = 0
+        else:
+            if self.total_inflight_budget < 2 * self.queue_view_count:
+                raise ValueError(
+                    "KVAF global in-flight budget cannot provide the minimum "
+                    "two READs per KVIP QueueView"
+                )
+            self.per_view_max_inflight = self.total_inflight_budget // self.queue_view_count
+            if self.per_view_max_inflight < 2:
+                raise ValueError("KVAF per-QueueView in-flight budget is below two READs")
+        self.core_status = torch.zeros((self.queue_view_count, self.abi_sizes["status"]), dtype=torch.uint8, device=self.device)
         self.descriptors = torch.zeros((4, 8192), dtype=torch.int32, device=self.device)
         self.device_args = None
         lease.plans.append(self)
@@ -258,7 +298,7 @@ class KvafQueueView:
         context, sizes = self.context, self.abi_sizes
         stride = self.descriptors.stride(0) * self.descriptors.element_size()
         blobs = []
-        for queue in range(context["worker_count"] * 2):
+        for queue in range(self.queue_view_count):
             fields = [
                 self.addresses.data_ptr(),
                 self.valid.data_ptr(),
@@ -274,7 +314,7 @@ class KvafQueueView:
                 context["tokens_per_block"],
                 1,
                 1,
-                0,
+                self.per_view_max_inflight,
             ]
             blobs.append(list(self.lease.serialize(fields)))
         self.device_args = self.lease.torch.tensor(blobs, dtype=self.lease.torch.uint8, device=self.device)
