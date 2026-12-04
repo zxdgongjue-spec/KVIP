@@ -416,10 +416,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             klength = upload(lengths.reshape(-1).astype(np.int32))
             page_table = torch.arange(batch * pages, dtype=torch.int32, device=device).reshape(batch, pages)
         scores = torch.empty((batch, QUERIES, history), dtype=torch.int16, device=device)
-        # Each AIV record has a 128B ready/AIV-trace line and a separate
-        # 128B paired-AIC trace line (32 int64 words total).
-        ready = torch.empty((batch, 2 * config.aic_count, 32),
+        # Preserve the original one-cache-line Ready ABI. AIC diagnostics
+        # use a separate sidecar allocated only for an instrumented replay.
+        ready = torch.empty((batch, 2 * config.aic_count, 16),
                             dtype=torch.int64, device=device)
+        score_trace = (torch.zeros((batch, config.aic_count, 16),
+                                   dtype=torch.int64, device=device)
+                       if diagnostic_folder is not None else None)
         post_state = scratch((batch, 29, 32))
         selected = scratch((batch, QUERIES, TOPK))
         mapping = scratch((batch, history))
@@ -474,7 +477,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                          *(tensor.data_ptr() for tensor in work),
                          0,
                          post_state.data_ptr(), templates.data_ptr(),
-                         TOKEN_BYTES | (resident << 32), resident | (lru_count << 32)])
+                         TOKEN_BYTES | (resident << 32), resident | (lru_count << 32),
+                         score_trace.data_ptr() if score_trace is not None else 0])
 
         def submit(on_stream):
             code = launch(on_stream.npu_stream, binding.data_ptr(),
@@ -601,7 +605,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             submit(stream)
             stream.synchronize()
             trace_counts = check_status("diagnostic replay")
-            aic_trace = ready[:, ::2, 16:20].cpu().tolist()
+            if score_trace is None:
+                raise RuntimeError("AIC score trace buffer is required for V2 diagnostics")
+            aic_trace = score_trace[:, :, :4].cpu().tolist()
             detail = v2_timeline(
                 trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups,
                 aic_trace=aic_trace, active_q=active_q_counts.tolist(),
