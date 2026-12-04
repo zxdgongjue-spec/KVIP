@@ -3,8 +3,8 @@
 set -Eeuo pipefail
 umask 077
 
-LIB=/tmp/nextgen-prefetch-c6b2-host-guard-r11/build/libv9_bridge.so
-OUT=/tmp/nextgen-prefetch-c6b2-r12-abi-manifest
+LIB=/tmp/nextgen-prefetch-c6b3a-kvaf-c44b/build/libv9_bridge.so
+OUT=/tmp/nextgen-prefetch-c6b3a-kvaf-c44b-abi-manifest
 if [ "$#" -ge 1 ]; then LIB="$1"; fi
 if [ "$#" -ge 2 ]; then OUT="$2"; fi
 BUILD="$(dirname "$LIB")"
@@ -91,6 +91,8 @@ git -C "$KVAF_ROOT" status --short -- "$KVAF_ABI_REL"
 echo "CXX=$CXX"
 "$CXX" -dumpmachine || true
 echo "LIB=$LIB"
+LIB_SHA256="$(sha256sum "$LIB" | awk '{print $1}')"
+echo "LIB_SHA256=$LIB_SHA256"
 sha256sum "$LIB"
 echo
 echo "===== 2. SOURCE WORKTREE SNAPSHOT (READ ONLY) ====="
@@ -130,8 +132,9 @@ echo "===== 5. EVIDENCE ====="
     echo "KVAF_ABI_HEADER_SHA256=$KVAF_ABI_HEADER_SHA256"
     echo "BUILD=$BUILD"
     echo "LIB=$LIB"
+    echo "LIB_SHA256=$LIB_SHA256"
 } > "$OUT/source-identity.txt"
-sha256sum "$PROBE" "$OUT/abi_probe" "$OUT/compile.log" \
+sha256sum "$LIB" "$PROBE" "$OUT/abi_probe" "$OUT/compile.log" \
     "$OUT/abi-layout.txt" "$OUT/source-identity.txt" > "$OUT/evidence-sha256.txt"
 sha256sum -c "$OUT/evidence-sha256.txt"
 echo "NO_DEVICE_ACTION=1"
