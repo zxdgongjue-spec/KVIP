@@ -1,0 +1,20 @@
+diff --git a/tests/operators/lifetch/support/v2_bench.py b/tests/operators/lifetch/support/v2_bench.py
+index e9ec535..944153c 100644
+--- a/tests/operators/lifetch/support/v2_bench.py
++++ b/tests/operators/lifetch/support/v2_bench.py
+@@ -842,7 +842,14 @@ def run_v2_bench(config, directory):
+         folder = directory / name
+         progress(directory, f"LIFetchV2 {name}")
+         case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library})
+-        case.wave_comparison = suitable_resources and (case.batch, case.history) == (WAVE_BATCH, WAVE_HISTORY)
++        # The documented stock P8/16 arm needs the same workload digests
++        # as the experimental P4 arms. Experimental tiling still uses its guard.
++        standard_p8 = not experimental and (
++            case.batch_per_round, case.post_aiv_count, resources["aic"], resources["aiv"], aics
++        ) == (8, 16, 32, 64, 32)
++        case.wave_comparison = (suitable_resources or standard_p8) and (
++            case.batch, case.history
++        ) == (WAVE_BATCH, WAVE_HISTORY)
+         if experimental and not case.wave_comparison:
+             raise ValueError("Wave experiment requires BS32 and history 128K")
+         case.wave_plan = wave_plan

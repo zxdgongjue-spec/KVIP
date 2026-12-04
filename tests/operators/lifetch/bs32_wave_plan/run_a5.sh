@@ -14,6 +14,7 @@ late_release=false
 post_groups_ab=false
 terminal_ab=false
 post_tail_ab=false
+standard_ab=false
 profile=false
 requested_profiles=()
 while (( $# )); do
@@ -27,6 +28,7 @@ while (( $# )); do
         --post-groups-ab) post_groups_ab=true ;;
         --terminal-ab) terminal_ab=true ;;
         --post-tail-ab) post_tail_ab=true ;;
+        --standard-ab) standard_ab=true; diagnose=true; profile=true ;;
         --msprof) profile=true; diagnose=true ;;
         --profile-arm)
             if (( $# < 2 )) || [[ -z $2 || $2 == --* ]]; then
@@ -51,6 +53,14 @@ fi
 python=${KVIP_PYTHON:-python3}
 device=${KVIP_A5_DEVICE:-0}
 miss=${KVIP_WAVE_MISS_PERCENT:-10}
+if "$standard_ab"; then
+    if "$post_groups_ab" || "$terminal_ab" || "$joint" || "$late_heavy" ||
+       [[ -n ${KVIP_WAVE_DECISION:-} || -n ${KVIP_WAVE_JOINT_PLAN:-} ]]; then
+        printf '%s\n' '--standard-ab uses the pinned stock and W8 plans' >&2
+        exit 2
+    fi
+    miss=5
+fi
 if { "$post_groups_ab" || "$terminal_ab"; } &&
    { "$joint" || "$late_heavy" || [[ "$miss" != 10 || -n ${KVIP_WAVE_DECISION:-} || -n ${KVIP_WAVE_JOINT_PLAN:-} ]]; }; then
     printf '%s\n' 'Pinned A/B trials provide their own miss fixtures and plans' >&2
@@ -157,6 +167,11 @@ if "$terminal_ab"; then
         fi
     fi
 fi
+if "$standard_ab"; then
+    standard_json=$("$python" -B "$here/standard_trial_plan.py")
+    arms=(main standard_p4 standard_w8)
+    if "$reverse"; then arms=(standard_w8 standard_p4 main); fi
+fi
 profile_arms=()
 if [[ -n ${requested_profiles[0]:-} ]]; then
     if ! "$profile"; then
@@ -184,9 +199,24 @@ select_arm() {
     order=''
     owners=''
     post_aivs=16
+    batch_per_round=4
     arm_miss=$miss
     arm_row_misses=$row_misses
     terminal_mode=0
+    if "$standard_ab"; then
+        local settings
+        settings=$("$python" -B -c '
+import json, sys
+arm = json.load(sys.stdin)["arms"][sys.argv[1]]
+owners = arm["post_owners"]
+csv = lambda seq: ",".join(map(str, seq))
+print("|".join((str(arm["batch_per_round"]), str(arm["post_aivs"]),
+                str(arm["fixture_miss_percent"]), csv(arm["score_aics"]) if owners else "",
+                csv(owners) if owners else "")))
+' "$1" <<<"$standard_json")
+        IFS='|' read -r batch_per_round post_aivs arm_miss plan owners <<<"$settings"
+        return
+    fi
     local fields=''
     case "$1" in
         fixed) plan=$fixed_plan ;;
@@ -221,27 +251,33 @@ print(csv(widths) + "\n" + csv(owners) + "\n28")
 mode=bench
 if "$diagnose"; then mode=diagnose; fi
 fixture=("$mode" --operator lifetchv2 --transport urma --input synthetic --device "$device"
-    --batches 32 --batch-per-round 4 --queries 4 --index-heads 32
+    --batches 32 --queries 4 --index-heads 32
     --history 131072 --resident 16384 --seed 43
     --warmup 4 --iterations "${KVIP_WAVE_ITERATIONS:-20}"
     --timeout-seconds "${KVIP_WAVE_TIMEOUT_SECONDS:-900}")
 if "$diagnose"; then fixture+=(--level 3); fi
 
-printf 'BASE=%s\nARMS=%s\nFIXED=%s\n' "$base" "${arms[*]}" "$fixed_plan"
+printf 'BASE=%s\nARMS=%s\n' "$base" "${arms[*]}"
+if "$standard_ab"; then
+    printf '%s\n' 'FIXTURE=BS32 Q4 H128K R16K heads32 seed43 uniform miss5'
+else
+    printf 'FIXED=%s\n' "$fixed_plan"
+fi
 if "$profile"; then printf 'MSPROF_ARMS=%s\n' "${profile_arms[*]}"; fi
-if ! "$post_groups_ab" && ! "$terminal_ab"; then
+if ! "$post_groups_ab" && ! "$terminal_ab" && ! "$standard_ab"; then
     printf 'STAGED=%s\nSTAGED_ROW_ORDER=%s\n' "$stage_plan" "${row_order:-identity}"
 fi
 if "$late_heavy"; then printf 'CANONICAL_NOMINAL_MISS=%s\n' "$row_misses"; fi
 if "$joint"; then
     select_arm joint
     printf 'JOINT=%s\nJOINT_POST_AIVS=%s\nJOINT_POST_OWNERS=%s\n' "$plan" "$post_aivs" "$owners"
-elif "$post_groups_ab" || "$terminal_ab"; then
+elif "$post_groups_ab" || "$terminal_ab" || "$standard_ab"; then
     for name in "${arms[@]}"; do
         select_arm "$name"
-        if [[ -n "$owners" ]]; then
-            printf 'PLAN arm=%s score_aics=%s post_aivs=%s terminal_mode=%s owners=%s\n' \
-                "$name" "$plan" "$post_aivs" "$terminal_mode" "$owners"
+        if [[ -n "$owners" ]] || "$standard_ab"; then
+            printf 'PLAN arm=%s score_aics=%s post_aivs=%s terminal_mode=%s owners=%s batch_per_round=%s miss=%s\n' \
+                "$name" "${plan:-stock}" "$post_aivs" "$terminal_mode" "${owners:-implicit}" \
+                "$batch_per_round" "$arm_miss"
         fi
     done
 fi
@@ -250,7 +286,7 @@ if "$dry"; then
         select_arm "$name"
         printf '%s ' "$name"
         printf '%q ' "$python" tests/operators/lifetch/test_lifetch.py "${fixture[@]}" \
-            --miss-percent "$arm_miss" --post-aiv-count "$post_aivs"
+            --batch-per-round "$batch_per_round" --miss-percent "$arm_miss" --post-aiv-count "$post_aivs"
         printf '\n'
     done
     exit 0
@@ -319,7 +355,13 @@ materialize() {
 # Build pristine main and staged binaries. All arms share the fixture,
 # reporting and correctness instrumentation for the selected experiment.
 test_support=tests/operators/lifetch/support/v2_bench.py
-if "$terminal_ab"; then
+if "$standard_ab"; then
+    materialize "$source_main"
+    materialize "$source_joint" "$here/wave-plan.patch" "$here/joint-plan.patch" "$here/standard-fixture.patch"
+    cp "$source_joint/$test_support" "$source_main/$test_support"
+    printf '%s\n' "$standard_json" > "$out/terminal_ab_plans.json"
+    cp "$here/joint-plan.patch" "$here/standard-fixture.patch" "$out/"
+elif "$terminal_ab"; then
     terminal_patches=("$here/wave-plan.patch" "$here/joint-plan.patch" "$here/terminal-trial.patch")
     if "$post_tail_ab"; then
         terminal_patches+=("$here/post-tail.patch")
@@ -403,13 +445,14 @@ select_run_arm() {
     select_arm "$arm"
     stage=$source_candidate
     case "$arm" in
-        main) stage=$source_main ;;
-        joint|g5_w4|g7_w8|global_posted) stage=$source_joint ;;
+        main|standard_p4) stage=$source_main ;;
+        joint|g5_w4|g7_w8|global_posted|standard_w8) stage=$source_joint ;;
         independent_cq|late_heavy|heavy_first|packet_1024|packet_2048|heavy_balanced|heavy_combined)
             stage=$source_terminal ;;
     esac
     run="$out/$arm"
-    common=(--miss-percent "$arm_miss" --post-aiv-count "$post_aivs" --kvaf-root "$kvaf" --kvaf-server "$KVAF_SERVER")
+    common=(--batch-per-round "$batch_per_round" --miss-percent "$arm_miss" --post-aiv-count "$post_aivs"
+        --kvaf-root "$kvaf" --kvaf-server "$KVAF_SERVER")
 }
 
 for name in "${arms[@]}"; do
@@ -421,6 +464,13 @@ for name in "${arms[@]}"; do
     run_arm_command "$python" -B "$stage/tests/operators/lifetch/test_lifetch.py" "${fixture[@]}" \
         "${common[@]}" --output "$run" 2>&1 | tee "$run/runner.log"
 done
+if "$standard_ab"; then
+    if "$python" -B "$here/report.py" "$out" --require-trace --business-only >"$out/business_report.log" 2>&1; then
+        printf 'BUSINESS_REPORT=%s\n' "$out/summary.json"
+    else
+        printf 'Business report check failed. See %s\n' "$out/business_report.log" >&2
+    fi
+fi
 if "$profile"; then
     for name in "${profile_arms[@]}"; do
         select_run_arm "$name"
@@ -433,6 +483,11 @@ if "$profile"; then
                 --warmup 0 --iterations 1 --output "$run/msprof_capture" 2>&1 | tee "$run/msprof.log"; then
             printf 'MSProf capture failed for %s. See %s\n' "$name" "$run/msprof.log" >&2
             printf '%s\n' 'Capture process failed; see msprof.log' >"$run/msprof_capture_error.txt"
+        fi
+        if "$standard_ab"; then
+            if ! "$python" -B "$here/report.py" "$out" --export-msprof-arm "$name"; then
+                printf 'MSProf export incomplete for %s. Native capture: %s\n' "$name" "$run/msprof" >&2
+            fi
         fi
     done
 fi

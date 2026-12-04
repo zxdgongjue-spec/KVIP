@@ -1,5 +1,28 @@
 # MR55 BS32 逐波分核实验
 
+## 库上标准 BS32 与物理核采集
+
+`--standard-ab` 采用主仓 `4f2624d` 的 LIFetchV2 文档用例中的 BS32 档。固定 Q4、H128K、R16K、32 heads、seed 43、URMA synthetic 和全请求统一 miss 5%。三臂沿用生成顺序以及同一缓存播种规则。计时沿用预热 4 次、20 次独立图内样本。
+
+| 路线 | 一波请求数 | Post AIV | 验证目的 |
+| --- | ---: | ---: | --- |
+| `main` | 8 | 16 | 库上文档的基线 |
+| `standard_p4` | 4 | 16 | 同一库上内核，单独量化波大小 |
+| `standard_w8` | 4 | 28（末波） | 同一 P4 下对照逐波核表和七组 Post 归属 |
+
+报告核验各臂指定的波大小、核表，以及输入指纹、Score、Top2048 和逐请求实际 Get 的一致性。库上内核使用原始实现，P8 的指纹记录由测试侧补齐。
+
+```bash
+bash run_a5.sh --standard-ab --dry-run
+bash run_a5.sh --standard-ab
+```
+
+默认三臂都采集物理 AIC/AIV。可用 `--profile-arm main --profile-arm standard_w8` 只抓库上与优化两路的硬件轨，三臂计时仍完整输出。用 `KVIP_WAVE_ITERATIONS=4` 可缩短冒烟。
+
+- `BUSINESS_REPORT` 表示业务计时、校验和逻辑 AIV 轨可读。msprof 在独立回放中采集。
+- 每臂原始采集在 `AB_ROOT/<arm>/msprof/`，采集和导出状态在 `msprof.log` 和 `msprof_export.json`。
+- 每臂完成后立即打印 `HARDWARE_TRACE`，指向含物理 AIC/AIV ID 的 `v2_hardware_trace.json`。脚本核验 32 AIC／64 AIV 覆盖。
+
 ## W8 独立排 CQ、异质重排和 WQE 组包
 
 ```bash

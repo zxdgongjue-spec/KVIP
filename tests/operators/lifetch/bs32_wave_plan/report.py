@@ -12,7 +12,7 @@ from pathlib import Path
 from statistics import median
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
-from mr55_business_trace import BusinessTrace
+from mr55_business_trace import BusinessTrace, write_json
 from msprof_blocks import export_hardware
 
 KV_BYTES_PER_GET = 656
@@ -20,6 +20,8 @@ TRACE_WORD_MASK = 0xffff
 TERMINAL_ARMS = {"global_posted", "independent_cq", "late_heavy", "heavy_first",
                  "packet_1024", "packet_2048", "heavy_balanced", "heavy_combined"}
 POST_TAIL_ARMS = {"heavy_first", "heavy_balanced", "heavy_combined"}
+STANDARD_ARMS = {"main", "standard_p4", "standard_w8"}
+STOCK_ARMS = {"main", "standard_p4"}
 
 
 def percentile(values, p):
@@ -41,20 +43,22 @@ def load(root, arm, expect_owners):
     if (report["execution"], report["correctness"], report["v2_output_reference"]) != (
             "COMPLETED", "PASS", "PASS"):
         raise ValueError(f"{arm} failed A5 verification")
-    if report["wave_plan_enabled"] != (arm != "main"):
+    if report["wave_plan_enabled"] != (arm not in STOCK_ARMS):
         raise ValueError(f"{arm} did not record its requested route")
     owners = report.get("post_owners")
     if (owners is not None) != expect_owners:
         raise ValueError(f"{arm} did not record its requested ownership mode")
     observation = report["timing"]["prototype_with_update"]
     result = dict(score_aics=report["wave_score_aics"], row_order=report["row_order"],
+                  batch_per_round=report["batch_per_round"], post_aivs=report["post_aiv_count"],
+                  miss_percent=report["miss_percent"],
                   kv_ready_p50_us=observation["p50_us"],
                   kv_ready_p95_us=percentile(observation["samples_us"], 0.95),
                   unique_get=sum(report["v2_misses"]))
     if "terminal_mode" in report:
         result["terminal_mode"] = report["terminal_mode"]
     if owners is not None:
-        result.update(post_owners=owners, post_aivs=report["post_aiv_count"])
+        result["post_owners"] = owners
     trace_file = path.with_name("v2_timeline.json")
     trace = None
     if trace_file.is_file():
@@ -349,7 +353,7 @@ def load_terminal_manifest(path):
     manifest = json.loads(path.read_text())
     plans = manifest["arms"]
     comparisons = manifest["comparisons"]
-    if (not isinstance(plans, dict) or len(plans) < 2 or set(plans) - TERMINAL_ARMS
+    if (not isinstance(plans, dict) or len(plans) < 2 or set(plans) - (TERMINAL_ARMS | STANDARD_ARMS)
             or not isinstance(comparisons, list) or not comparisons):
         raise ValueError("Invalid terminal A/B arm manifest")
     for pair in comparisons:
@@ -358,6 +362,12 @@ def load_terminal_manifest(path):
             raise ValueError("Invalid terminal A/B comparison")
     if set(arm for pair in comparisons for arm in pair) != set(plans):
         raise ValueError("Each terminal arm must belong to an explicit comparison")
+    if STANDARD_ARMS & plans.keys():
+        from standard_trial_plan import manifest as standard_manifest
+
+        expected = standard_manifest()
+        if plans != expected["arms"] or comparisons != expected["comparisons"]:
+            raise ValueError("Expected documented P8/16, stock P4/16 and seven-group W8 with uniform miss 5%")
     if {"heavy_balanced", "heavy_combined"} & plans.keys():
         if (plans.keys() != POST_TAIL_ARMS
                 or comparisons != [["heavy_first", "heavy_balanced"], ["heavy_balanced", "heavy_combined"]]):
@@ -372,7 +382,7 @@ def load_terminal_manifest(path):
 
 def check_terminal_trial(arm, report, decision):
     if (report["batch"], report["history"], report["resident"], report["batch_per_round"]) != (
-            32, 131072, 16384, 4):
+            32, 131072, 16384, decision.get("batch_per_round", 4)):
         raise ValueError(f"{arm} did not use the BS32 H128K terminal fixture")
     row_misses = decision["row_misses"]
     miss_percent = decision.get("fixture_miss_percent", 10 if row_misses is None else
@@ -385,15 +395,21 @@ def check_terminal_trial(arm, report, decision):
         raise ValueError(f"{arm} worker did not use the prescribed terminal fixture/mode")
 
 
-def hardware_profiles(root, destination, reports, require_msprof, ticks):
+def hardware_profiles(root, destination, reports, require_msprof, ticks, selected_arm=None):
     manifest = root / "msprof_arms.txt"
     if not manifest.is_file():
         if require_msprof:
             raise ValueError("Missing msprof arm manifest. Capture with run_a5.sh --msprof.")
         return {}
     selected = manifest.read_text().split()
-    if not selected or len(set(selected)) != len(selected) or set(selected) - reports.keys():
+    if not selected or len(set(selected)) != len(selected):
         raise ValueError("Invalid msprof arm manifest")
+    if selected_arm is not None:
+        if selected_arm not in selected:
+            raise ValueError(f"{selected_arm} was not requested for msprof")
+        selected = [selected_arm]
+    if set(selected) - reports.keys():
+        raise ValueError("MSProf manifest refers to an unknown arm")
     results = {}
     for arm in selected:
         try:
@@ -419,7 +435,7 @@ def hardware_profiles(root, destination, reports, require_msprof, ticks):
             stamps = json.loads(timeline.read_text())
             transport, payload = transport_diagnostics(
                 stamps, sum(profiled["v2_misses"]), ticks, profiled.get("terminal_mode", 0),
-                profiled["wave_plan_enabled"], terminal_trial=arm in TERMINAL_ARMS)
+                profiled["wave_plan_enabled"], terminal_trial=arm in TERMINAL_ARMS or arm in STANDARD_ARMS)
             events = business_trace(arm, 1, profiled, stamps, ticks, transport, payload)
             arm_output = destination / arm
             arm_output.mkdir(parents=True, exist_ok=True)
@@ -439,7 +455,39 @@ def hardware_profiles(root, destination, reports, require_msprof, ticks):
     return results
 
 
-def main(root, require_trace=False, output_dir=None, ub_csv=None, require_msprof=False):
+def check_plan(arm, report, decision):
+    if (report["wave_score_aics"], report["post_owners"], report["post_aiv_count"]) != (
+            decision["score_aics"], decision["post_owners"], 64 - 2 * decision["score_aics"][-1]):
+        raise ValueError(f"{arm} worker did not use the persisted Score and Post plan")
+
+
+def trace_clock():
+    ticks = float(os.environ.get("KVIP_A5_TRACE_TICKS_PER_US", "1000"))
+    if not math.isfinite(ticks) or ticks <= 0:
+        raise ValueError("Expected a positive trace clock rate")
+    return ticks
+
+
+def export_msprof_arm(root, destination, arm):
+    plans, _ = load_terminal_manifest(root / "terminal_ab_plans.json")
+    if arm not in plans:
+        raise ValueError(f"{arm} is missing from the paired trial manifest")
+    decision = plans[arm]
+    report = load(root, arm, decision["post_owners"] is not None)
+    check_plan(arm, report[0], decision)
+    check_terminal_trial(arm, report[0], decision)
+    result = hardware_profiles(root, destination, {arm: report}, True, trace_clock(), arm)[arm]
+    status = destination / arm / "msprof_export.json"
+    status.parent.mkdir(parents=True, exist_ok=True)
+    write_json(status, result)
+    if "hardware_trace" in result:
+        print(f"HARDWARE_TRACE arm={arm} cores={result['observed_cores']} path={result['hardware_trace']}")
+    return 0 if result.get("coverage_complete") else 1
+
+
+def main(root, require_trace=False, output_dir=None, ub_csv=None, require_msprof=False, business_only=False):
+    if business_only and require_msprof:
+        raise ValueError("Choose business-only reporting or require msprof coverage")
     destination = output_dir or root
     decision_path = root / "joint_plan.json"
     grouped_path = root / "post_group_ab_plans.json"
@@ -463,7 +511,8 @@ def main(root, require_trace=False, output_dir=None, ub_csv=None, require_msprof
         arms = ["main", "fixed", "staged"]
     if (root / "bucket").is_dir():
         arms.append("bucket")
-    reports = {arm: load(root, arm, arm in planned) for arm in arms}
+    standard_trial = terminal_trial and planned.keys() == STANDARD_ARMS
+    reports = {arm: load(root, arm, planned.get(arm, {}).get("post_owners") is not None) for arm in arms}
     if not terminal_trial:
         if (reports["main"][0]["wave_score_aics"] != [32] + [24] * 7 or
                 ("fixed" in reports and reports["fixed"][0]["wave_score_aics"] != [32] + [24] * 7)):
@@ -476,9 +525,7 @@ def main(root, require_trace=False, output_dir=None, ub_csv=None, require_msprof
             comparisons.append(("staged", "bucket"))
     for arm, decision in planned.items():
         report = reports[arm][0]
-        if (report["wave_score_aics"], report["post_owners"], report["post_aiv_count"]) != (
-                decision["score_aics"], decision["post_owners"], 64 - 2 * decision["score_aics"][-1]):
-            raise ValueError(f"{arm} worker did not use the persisted Score and Post plan")
+        check_plan(arm, report, decision)
         if terminal_trial:
             check_terminal_trial(arm, report, decision)
     if "bucket" in reports and reports["bucket"][0]["wave_score_aics"] != reports["staged"][0]["wave_score_aics"]:
@@ -488,6 +535,10 @@ def main(root, require_trace=False, output_dir=None, ub_csv=None, require_msprof
               "v2_get_token_sha256", "v2_misses")
     if terminal_trial:
         fields += ("row_miss_percent",)
+    if standard_trial:
+        # P8 vs P4 is the intended control variable. Each arm was already
+        # checked against its pinned wave width above.
+        fields = tuple(field for field in fields if field != "batch_per_round")
     comparisons_results = {}
     for before, after in comparisons:
         left, reference, _ = reports[before]
@@ -503,9 +554,7 @@ def main(root, require_trace=False, output_dir=None, ub_csv=None, require_msprof
     if planned.keys() == POST_TAIL_ARMS:
         summary["post_tail_model"] = json.loads(terminal_path.read_text()).get("model")
     destination.mkdir(parents=True, exist_ok=True)
-    ticks = float(os.environ.get("KVIP_A5_TRACE_TICKS_PER_US", "1000"))
-    if not math.isfinite(ticks) or ticks <= 0:
-        raise ValueError("Expected a positive trace clock rate")
+    ticks = trace_clock()
     traces = [arm for arm in arms if reports[arm][2] is not None]
     if traces or require_trace:
         if traces != arms:
@@ -545,10 +594,10 @@ def main(root, require_trace=False, output_dir=None, ub_csv=None, require_msprof
         summary.update(business_trace=str(trace_path), transport_payload=str(transport_path), ticks_per_us=ticks)
     if ub_csv is not None:
         summary["ub_port_trace"] = export_ub_ports(ub_csv, destination)
-    hardware = hardware_profiles(root, destination, reports, require_msprof, ticks)
+    hardware = {} if business_only else hardware_profiles(root, destination, reports, require_msprof, ticks)
     if hardware:
         summary["hardware_profiles"] = hardware
-    (destination / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    write_json(destination / "summary.json", summary)
     print(json.dumps(summary, indent=2))
     success = all(arm["workload_match"] for arm in comparisons_results.values())
     hardware_ok = all("error" not in result and (result["coverage_complete"] or not require_msprof)
@@ -563,5 +612,10 @@ if __name__ == "__main__":
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--ub-csv", type=Path, help="Optional CANN port-bandwidth CSV on a separate clock")
     parser.add_argument("--require-msprof", action="store_true")
+    parser.add_argument("--business-only", action="store_true")
+    parser.add_argument("--export-msprof-arm")
     args = parser.parse_args()
-    raise SystemExit(main(args.root, args.require_trace, args.output_dir, args.ub_csv, args.require_msprof))
+    if args.export_msprof_arm:
+        raise SystemExit(export_msprof_arm(args.root, args.output_dir or args.root, args.export_msprof_arm))
+    raise SystemExit(main(args.root, args.require_trace, args.output_dir, args.ub_csv,
+                          args.require_msprof, args.business_only))
