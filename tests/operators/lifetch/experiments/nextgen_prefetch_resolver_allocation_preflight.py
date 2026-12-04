@@ -34,9 +34,8 @@ PREFETCH_MAGIC = 0x50524631
 PREFETCH_ABI_VERSION = 3
 PREFETCH_FLAGS = 1 | 2 | 4
 
-EXPECTED_LIBRARY_SHA256 = "6285142473e3cf5b60dcbf8bb7a8bfcea07159d2027f5ad7e575351517137313"
-EXPECTED_KVAF_COMMIT = "1c1310387ebfb6776a07316874e924265b209ada"
-EXPECTED_KVAF_HEADER_SHA256 = "3db6b0cf8edd7b3116093e11ef6a4489b8b818cb64ad090812feb9f7ef12a077"
+EXPECTED_KVAF_COMMIT = "c44b0d15f79114f8f7f7855f28d78836b9fbda87"
+EXPECTED_KVAF_HEADER_SHA256 = "be1a368e764f19679b5a0b9725bbb64c46b02523f180ea5b5ed9c142f3cc06b8"
 
 
 class RuntimeShape(ct.Structure):
@@ -188,6 +187,13 @@ def verify_abi_evidence(directory: Path, kvaf_include: Path) -> dict:
     header = kvaf_include / "batch_get_abi.h"
     if not header.is_file() or sha256_file(header) != EXPECTED_KVAF_HEADER_SHA256:
         raise RuntimeError("Current KVAF batch_get_abi.h hash mismatch")
+    recorded_library = identity.get("LIB")
+    recorded_library_sha256 = identity.get("LIB_SHA256")
+    if not recorded_library or not recorded_library_sha256:
+        raise RuntimeError("ABI evidence does not bind the exact rebuilt KVIP library")
+    recorded_library_path = Path(recorded_library).resolve()
+    if not recorded_library_path.is_file() or sha256_file(recorded_library_path) != recorded_library_sha256:
+        raise RuntimeError("ABI evidence KVIP library hash mismatch")
     git_root = subprocess.check_output(
         ["git", "-C", str(kvaf_include), "rev-parse", "--show-toplevel"], text=True
     ).strip()
@@ -232,10 +238,17 @@ def verify_abi_evidence(directory: Path, kvaf_include: Path) -> dict:
         offset = offsets.get(field)
         if offset is None or offset % 8 or offset + 8 > 112:
             raise RuntimeError(f"Invalid KVAF Args field offset: {field}={offset}")
-    for field in ("local_hbm_address", "local_hbm_size"):
+    for field, expected_offset in (
+        ("local_hbm_address", 40),
+        ("local_hbm_size", 48),
+        ("registered_base", 136),
+        ("reserved", 144),
+    ):
         offset = entity_offsets.get(field)
         if offset is None or offset % 8 or offset + 8 > 192:
             raise RuntimeError(f"Invalid KVAF Entity field offset: {field}={offset}")
+        if offset != expected_offset:
+            raise RuntimeError(f"KVAF Entity V2 offset mismatch: {field}={offset}, expected={expected_offset}")
     return {
         "kvaf_commit": git_head,
         "kvaf_header_sha256": sha256_file(header),
@@ -244,7 +257,9 @@ def verify_abi_evidence(directory: Path, kvaf_include: Path) -> dict:
         "queue_state_size": 64,
         "core_status_size": 1216,
         "args_offsets": {field: offsets[field] for field in required},
-        "entity_offsets": {field: entity_offsets[field] for field in ("local_hbm_address", "local_hbm_size")},
+        "entity_offsets": {field: entity_offsets[field] for field in ("local_hbm_address", "local_hbm_size", "registered_base", "reserved")},
+        "library_path": str(recorded_library_path),
+        "library_sha256": recorded_library_sha256,
         "abi_layout_sha256": sha256_file(layout),
     }
 
@@ -1117,10 +1132,11 @@ def main():
     if not library.is_file():
         raise FileNotFoundError(library)
     library_sha = sha256_file(library)
-    if library_sha != EXPECTED_LIBRARY_SHA256:
-        raise RuntimeError(f"R11 library SHA256 mismatch: {library_sha}")
-
     kvaf_abi = verify_abi_evidence(abi_directory, kvaf_include)
+    if Path(kvaf_abi["library_path"]).resolve() != library:
+        raise RuntimeError("ABI evidence belongs to a different KVIP library path")
+    if library_sha != kvaf_abi["library_sha256"]:
+        raise RuntimeError(f"KVIP library SHA256 mismatch: {library_sha}")
 
     import numpy as np
     import torch
