@@ -1,0 +1,629 @@
+diff --git a/csrc/operators/lifetchv2/include/round_schedule.h b/csrc/operators/lifetchv2/include/round_schedule.h
+index 7a04698..4e17d2e 100644
+--- a/csrc/operators/lifetchv2/include/round_schedule.h
++++ b/csrc/operators/lifetchv2/include/round_schedule.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <stdint.h>
++#include "wave_plan.h"
+ 
+ #if defined(__CCE_AICORE__)
+ #define LIFETCH_V2_DEVICE __aicore__
+@@ -21,6 +22,7 @@ struct RoundSchedule {
+     uint32_t batchPerRound;
+     uint32_t scoreCores;
+     uint32_t postAivs;
++    WavePlan plan;
+ 
+     LIFETCH_V2_DEVICE uint32_t RoundCount() const {
+         return 1 + (batch - 1) / batchPerRound;
+@@ -36,13 +38,41 @@ struct RoundSchedule {
+     }
+ 
+     LIFETCH_V2_DEVICE uint32_t FirstPostVector() const {
+-        return scoreCores * kVectorsPerCube;
++        const uint32_t cubes = plan.Enabled() ? ScoreCores(RoundCount() - 1) : scoreCores;
++        return cubes * kVectorsPerCube;
+     }
+ 
+     LIFETCH_V2_DEVICE uint32_t ScoreCores(uint32_t round) const {
++        if (plan.Enabled()) return plan.ScoreCores(round);
+         return round == 0 ? scoreCores + postAivs / kVectorsPerCube : scoreCores;
+     }
+ 
++    LIFETCH_V2_DEVICE uint32_t PostLane(uint32_t aiv) const {
++        return plan.Enabled() ? plan.PostLane(aiv) : aiv - FirstPostVector();
++    }
++
++    LIFETCH_V2_DEVICE uint32_t PostGroups(uint32_t round) const {
++        return plan.Enabled() ? plan.PostGroups(round) : postAivs / WavePlan::kPostWidth;
++    }
++
++    LIFETCH_V2_DEVICE uint32_t LastPostRow(uint32_t group) const {
++        if (!plan.Enabled()) {
++            const uint32_t groups = PostGroups(0);
++            if (group >= groups || group >= batchPerRound) return batch;
++            uint32_t round = RoundCount() - 1;
++            if (group >= RowCount(round)) --round;
++            return FirstRow(round) + group + (RowCount(round) - 1 - group) / groups * groups;
++        }
++        for (uint32_t next = RoundCount(); next; --next) {
++            const uint32_t round = next - 1;
++            const uint32_t groups = PostGroups(round), rows = RowCount(round);
++            if (group < groups && group < rows) {
++                return FirstRow(round) + group + (rows - 1 - group) / groups * groups;
++            }
++        }
++        return batch;
++    }
++
+     LIFETCH_V2_DEVICE uint32_t ReadyWord(uint32_t row, uint32_t scoreVector) const {
+         return (row * (ScoreCores(0) * kVectorsPerCube) + scoreVector) * kReadyWords;
+     }
+@@ -50,7 +80,7 @@ struct RoundSchedule {
+ };
+ 
+ LIFETCH_V2_DEVICE inline bool MakeRoundSchedule(uint32_t batch, uint32_t requestedBatchPerRound,
+-    uint32_t cubeCores, uint32_t postAivs, RoundSchedule& schedule) {
++    uint32_t cubeCores, uint32_t postAivs, RoundSchedule& schedule, uint64_t packedPlan = 0) {
+     if (!batch || batch > kMaxBatch || !requestedBatchPerRound || postAivs < 4 || postAivs % 4 || postAivs >= 2 * cubeCores) {
+         return false;
+     }
+@@ -59,7 +89,10 @@ LIFETCH_V2_DEVICE inline bool MakeRoundSchedule(uint32_t batch, uint32_t request
+     if (cubeCores <= reserved) {
+         return false;
+     }
+-    schedule = {batch, rows, cubeCores - reserved, postAivs};
++    if (packedPlan && !IsValidWavePlan(packedPlan, batch, requestedBatchPerRound, cubeCores, postAivs)) {
++        return false;
++    }
++    schedule = {batch, rows, cubeCores - reserved, postAivs, {packedPlan}};
+     return true;
+ }
+ 
+diff --git a/csrc/operators/lifetchv2/include/wave_plan.h b/csrc/operators/lifetchv2/include/wave_plan.h
+new file mode 100644
+index 0000000..6ecc4dd
+--- /dev/null
++++ b/csrc/operators/lifetchv2/include/wave_plan.h
+@@ -0,0 +1,62 @@
++#pragma once
++
++#include <stdint.h>
++
++#if defined(__CCE_AICORE__)
++#define LIFETCH_V2_WAVE_DEVICE __aicore__
++#else
++#define LIFETCH_V2_WAVE_DEVICE
++#endif
++
++namespace lifetchv2 {
++
++// Packed widths, one byte per score wave starting at the least significant.
++struct WavePlan {
++    static constexpr uint32_t kWaves = 8;
++    static constexpr uint32_t kCubes = 32;
++    static constexpr uint32_t kVectors = 64;
++    static constexpr uint32_t kPostWidth = 4;
++
++    uint64_t packed;
++
++    LIFETCH_V2_WAVE_DEVICE bool Enabled() const { return packed != 0; }
++
++    LIFETCH_V2_WAVE_DEVICE uint32_t ScoreCores(uint32_t wave) const {
++        return static_cast<uint32_t>((packed >> (8 * wave)) & 0xffU);
++    }
++
++    LIFETCH_V2_WAVE_DEVICE uint32_t PostGroups(uint32_t scoreWave) const {
++        const uint32_t next = scoreWave + 1 < kWaves ? scoreWave + 1 : scoreWave;
++        return (kCubes - ScoreCores(next)) / 2;
++    }
++
++    LIFETCH_V2_WAVE_DEVICE uint32_t PostOwner(uint32_t scoreWave, uint32_t local) const {
++        return local % PostGroups(scoreWave);
++    }
++
++    // Reverse whole Q4 groups, preserving q. AIVs 60..63 always own
++    // logical Post group 0, even after groups 1..3 leave Score.
++    LIFETCH_V2_WAVE_DEVICE uint32_t PostLane(uint32_t aiv) const {
++        return ((kVectors - 1 - aiv) / kPostWidth) * kPostWidth + aiv % kPostWidth;
++    }
++};
++
++LIFETCH_V2_WAVE_DEVICE inline bool IsValidWavePlan(uint64_t packed, uint32_t batch,
++    uint32_t batchPerRound, uint32_t cubeCores, uint32_t postAivs) {
++    const WavePlan plan{packed};
++    if (batch != 32 || batchPerRound != 4 || cubeCores != WavePlan::kCubes || postAivs != 16 ||
++        plan.ScoreCores(0) != WavePlan::kCubes) {
++        return false;
++    }
++    uint32_t previous = WavePlan::kCubes;
++    for (uint32_t wave = 1; wave < WavePlan::kWaves; ++wave) {
++        const uint32_t next = plan.ScoreCores(wave);
++        if ((next != 28 && next != 26 && next != 24) || next > previous) return false;
++        previous = next;
++    }
++    return true;
++}
++
++}  // namespace lifetchv2
++
++#undef LIFETCH_V2_WAVE_DEVICE
+diff --git a/csrc/operators/lifetchv2/op_host/launch.cpp b/csrc/operators/lifetchv2/op_host/launch.cpp
+index aa09654..790d935 100644
+--- a/csrc/operators/lifetchv2/op_host/launch.cpp
++++ b/csrc/operators/lifetchv2/op_host/launch.cpp
+@@ -6,18 +6,23 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2(
+     uint32_t blockDim, void* stream, void* bindings, uint32_t batch,
+     uint32_t batchPerRound, uint32_t history, uint32_t postAivs);
+ 
++extern "C" uint32_t aclrtlaunch_lifetch_v2_wave_plan(
++    uint32_t blockDim, void* stream, void* bindings, uint32_t batch,
++    uint32_t batchPerRound, uint32_t history, uint32_t postAivs, uint64_t packedPlan);
++
+ extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_ready(
+     uint32_t blockDim, void* stream, void* bindings, uint32_t wordsPerRow, uint32_t rows, uint32_t history);
+ 
++namespace {
+ // Bindings and workspaces remain at fixed addresses during captured replay.
+ // The reset kernel is captured on the same stream, giving each invocation fresh
+ // ready flags on the same stream.
+-extern "C" int lifetch_v2_launch(
++int Launch(
+     void* stream, void* bindings, uint32_t batch,
+-    uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs) {
++    uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs, uint64_t packedPlan) {
+     lifetchv2::RoundSchedule schedule;
+     if (!bindings || !history || history % 128 || history > 524288 || cubeCores > 32 ||
+-        !lifetchv2::MakeRoundSchedule(batch, batchPerRound, cubeCores, postAivs, schedule)) {
++        !lifetchv2::MakeRoundSchedule(batch, batchPerRound, cubeCores, postAivs, schedule, packedPlan)) {
+         return ACL_ERROR_INVALID_PARAM;
+     }
+     constexpr uint32_t wordsPerFlag = sizeof(uint64_t) / sizeof(uint32_t);
+@@ -26,6 +31,23 @@ extern "C" int lifetch_v2_launch(
+     if (result != ACL_SUCCESS) {
+         return result;
+     }
++    if (packedPlan) {
++        return static_cast<int>(aclrtlaunch_lifetch_v2_wave_plan(
++            cubeCores, stream, bindings, batch, batchPerRound, history, postAivs, packedPlan));
++    }
+     return static_cast<int>(aclrtlaunch_lifetch_v2(
+         cubeCores, stream, bindings, batch, batchPerRound, history, postAivs));
+ }
++}  // namespace
++
++extern "C" int lifetch_v2_launch(
++    void* stream, void* bindings, uint32_t batch,
++    uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs) {
++    return Launch(stream, bindings, batch, batchPerRound, history, cubeCores, postAivs, 0);
++}
++
++extern "C" int lifetch_v2_launch_wave_plan(
++    void* stream, void* bindings, uint32_t batch, uint32_t batchPerRound,
++    uint32_t history, uint32_t cubeCores, uint32_t postAivs, uint64_t packedPlan) {
++    return Launch(stream, bindings, batch, batchPerRound, history, cubeCores, postAivs, packedPlan);
++}
+diff --git a/csrc/operators/lifetchv2/op_kernel/post_group.h b/csrc/operators/lifetchv2/op_kernel/post_group.h
+index 6d9ca5e..eab00f0 100644
+--- a/csrc/operators/lifetchv2/op_kernel/post_group.h
++++ b/csrc/operators/lifetchv2/op_kernel/post_group.h
+@@ -128,8 +128,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+     using namespace AscendC;
+     using namespace lifetchv2;
+     const uint32_t group = lane / kQueries, q = lane % kQueries;
+-    const uint32_t groups = schedule.postAivs / kQueries;
+-    if (group >= schedule.batchPerRound) return;
++    const uint32_t finalGroups = schedule.PostGroups(schedule.RoundCount() - 1);
++    if (group >= finalGroups || group >= schedule.batchPerRound) return;
+     constexpr uint32_t tile = kScoreTileTokens;
+     const uint64_t stride = uint64_t((history + tile - 1) / tile) * tile;
+ 
+@@ -176,6 +176,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+ 
+     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
+         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
++        const uint32_t groups = schedule.PostGroups(round);
++        if (group >= groups) continue;
+         const uint32_t scoreCores = schedule.ScoreCores(round);
+         const uint32_t bias = ScoreAlignmentBias(round);
+         const uint32_t producers = scoreCores * lifetchv2::kVectorsPerCube;
+@@ -402,12 +404,11 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+     }
+ 
+     // All groups finish submission before the single terminal drain per Jetty.
+-    for (uint32_t g = 0; g < groups && g < schedule.batchPerRound; ++g) {
+-        uint32_t round = schedule.RoundCount() - 1;
+-        if (g >= schedule.RowCount(round)) --round;
+-        const uint32_t last = g + (schedule.RowCount(round) - 1 - g) / groups * groups;
+-        const uint32_t row = schedule.FirstRow(round) + last;
+-        WaitPost(allState + row * kStateWords, Posted, kQueries, control);
++    for (uint32_t g = 0; g < finalGroups && g < schedule.batchPerRound; ++g) {
++        const uint32_t row = schedule.LastPostRow(g);
++        if (row < schedule.batch) {
++            WaitPost(allState + row * kStateWords, Posted, kQueries, control);
++        }
+     }
+     const auto completion = windowError ? CqDrainResult{windowError, 0, 0} :
+         DrainQueue(entity, queue, pendingCompletions);
+@@ -422,6 +423,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
+     countOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->missCounts));
+     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
+         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
++        const uint32_t groups = schedule.PostGroups(round);
++        if (group >= groups) continue;
+         for (uint32_t local = group; local < n; local += groups) {
+             const uint32_t row = first + local, index = row * kQueries + q;
+             auto state = allState + row * kStateWords;
+diff --git a/csrc/operators/lifetchv2/op_kernel/score.cpp b/csrc/operators/lifetchv2/op_kernel/score.cpp
+index 3118748..967a793 100644
+--- a/csrc/operators/lifetchv2/op_kernel/score.cpp
++++ b/csrc/operators/lifetchv2/op_kernel/score.cpp
+@@ -22,16 +22,12 @@ __aicore__ inline uint32_t Shorter(uint32_t a, uint32_t b) {
+ }
+ 
+ #include "post_group.h"
+-}  // namespace
+-#endif
+ 
+-extern "C" __global__ __aicore__ void lifetch_v2(
+-    GM_ADDR bindings, uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t postAivs) {
+-#if defined(__CCE_AICORE__)
+-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
++__aicore__ inline void RunScoreAndPost(GM_ADDR bindings, uint32_t batch,
++    uint32_t batchPerRound, uint32_t history, uint32_t postAivs, uint64_t packedPlan) {
+     using namespace AscendC;
+     lifetchv2::RoundSchedule schedule;
+-    if (!lifetchv2::MakeRoundSchedule(batch, batchPerRound, GetBlockNum(), postAivs, schedule)) {
++    if (!lifetchv2::MakeRoundSchedule(batch, batchPerRound, GetBlockNum(), postAivs, schedule, packedPlan)) {
+         return;
+     }
+     const uint32_t block = GetBlockIdx();
+@@ -96,9 +92,27 @@ extern "C" __global__ __aicore__ void lifetch_v2(
+     pipe.Destroy();
+     if ASCEND_IS_AIV {
+         if (block >= schedule.FirstPostVector()) {
+-            RunPost(args, schedule, block - schedule.FirstPostVector(), history);
++            RunPost(args, schedule, schedule.PostLane(block), history);
+         }
+     }
++}
++}  // namespace
++#endif
++
++extern "C" __global__ __aicore__ void lifetch_v2(
++    GM_ADDR bindings, uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t postAivs) {
++#if defined(__CCE_AICORE__)
++    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
++    RunScoreAndPost(bindings, batch, batchPerRound, history, postAivs, 0);
++#endif
++}
++
++extern "C" __global__ __aicore__ void lifetch_v2_wave_plan(
++    GM_ADDR bindings, uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t postAivs,
++    uint64_t packedPlan) {
++#if defined(__CCE_AICORE__)
++    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
++    RunScoreAndPost(bindings, batch, batchPerRound, history, postAivs, packedPlan);
+ #endif
+ }
+ 
+diff --git a/tests/operators/lifetch/support/v2_bench.py b/tests/operators/lifetch/support/v2_bench.py
+index 7a56b63..443311b 100644
+--- a/tests/operators/lifetch/support/v2_bench.py
++++ b/tests/operators/lifetch/support/v2_bench.py
+@@ -3,6 +3,7 @@
+ 
+ import ctypes
+ import hashlib
++import os
+ import struct
+ import sys
+ 
+@@ -19,6 +20,50 @@ DIM = 128
+ ENTITY_BYTES = 192
+ QUEUE_BYTES = 64
+ POST_TRACE_WORD = 23
++WAVE_BATCH = 32
++WAVE_HISTORY = 131072
++
++
++def env_list(name, convert):
++    raw = os.environ.get(name)
++    if raw is None:
++        return None
++    try:
++        return tuple(convert(value) for value in raw.split(","))
++    except ValueError as error:
++        raise ValueError(f"{name} expects comma-separated values") from error
++
++
++def wave_experiment():
++    widths = env_list("KVIP_V2_WAVE_PLAN", int)
++    if widths is not None and (
++            len(widths) != 8 or widths[0] != 32 or any(width not in (28, 26, 24) for width in widths[1:])
++            or any(before < after for before, after in zip(widths, widths[1:]))):
++        raise ValueError("KVIP_V2_WAVE_PLAN requires 8 nonincreasing widths: first 32, then 28, 26 or 24")
++    row_order = env_list("KVIP_V2_ROW_ORDER", int)
++    if row_order is not None and sorted(row_order) != list(range(WAVE_BATCH)):
++        raise ValueError("KVIP_V2_ROW_ORDER requires a permutation of request IDs 0 to 31")
++    row_misses = env_list("KVIP_V2_ROW_MISSES", float)
++    if row_misses is not None and (len(row_misses) != WAVE_BATCH or any(not 0 <= miss <= 100 for miss in row_misses)):
++        raise ValueError("KVIP_V2_ROW_MISSES requires 32 nominal miss percentages between 0 and 100")
++    return widths, row_order, row_misses
++
++
++def update_digest(digest, values, dtype):
++    digest.update(memoryview(np.ascontiguousarray(values, dtype=dtype)).cast("B"))
++
++
++def token_set_sha256(tokens):
++    digest = hashlib.sha256()
++    update_digest(digest, np.sort(tokens), "<i4")
++    return digest.hexdigest()
++
++
++def post_groups_for_wave(groups, wave_score_aics, round_index):
++    if wave_score_aics is None:
++        return groups
++    next_width = wave_score_aics[min(round_index + 1, len(wave_score_aics) - 1)]
++    return (wave_score_aics[0] - next_width) // 2
+ 
+ 
+ class ReplayPayload:
+@@ -33,14 +78,14 @@ class ReplayPayload:
+         return self.torch.from_numpy(self.pages.token_payload(row, ids.numpy()))
+ 
+ 
+-def v2_timeline(trace, visible, counts, batch_per_round, groups):
++def v2_timeline(trace, visible, counts, batch_per_round, groups, wave_score_aics=None):
+     """Summarize a single instrumented launch on the device counter timeline."""
+     origin = min(q[7] for row in trace for q in row)
+     previous_post = [origin] * groups
+     rows = []
+     for index, queries in enumerate(trace):
+         round_index, local = divmod(index, batch_per_round)
+-        group = local % groups
++        group = local % post_groups_for_wave(groups, wave_score_aics, round_index)
+         for phase in queries:
+             ready, start, topk, lidu, post, cq, commit, score_start, score_end = phase[:9]
+             if not 0 < score_start <= score_end == ready <= start <= topk <= lidu <= post <= cq <= commit:
+@@ -179,9 +224,18 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
+     pages = history // PAGE
+     block_bytes = PAGE * TOKEN_BYTES
+     page_count = pages if replay is None else replay_pages.page_count
+-
+-    launch = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch
+-    launch.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_uint32] * 5
++    row_order = config.row_order or tuple(range(batch))
++    canonical = sorted(range(batch), key=row_order.__getitem__)
++
++    library = ctypes.CDLL(str(config.library.resolve()))
++    launch = library.lifetch_v2_launch
++    launch_args = [ctypes.c_void_p] * 2 + [ctypes.c_uint32] * 5
++    wave_args = ()
++    if config.wave_plan is not None:
++        launch = library.lifetch_v2_launch_wave_plan
++        launch_args.append(ctypes.c_uint64)
++        wave_args = (int.from_bytes(bytes(config.wave_plan), "little"),)
++    launch.argtypes = launch_args
+     launch.restype = ctypes.c_int
+     copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
+     copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+@@ -332,9 +386,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
+ 
+         initial_map = torch.full((batch, history), -1, dtype=torch.int32)
+         initial_inverse = torch.full((batch, resident), -1, dtype=torch.int32)
++        row_misses = config.row_misses if config.row_misses is not None else (config.miss_percent,) * batch
+         if replay is not None:
+             seed_ids = [torch.from_numpy(ids.astype(np.int64)) for ids in captured_residency(replay)]
+-        elif config.miss_percent < 100:
++        elif any(miss < 100 for miss in row_misses):
+             seed_ids = []
+             native = torch_npu.npu_quant_lightning_indexer(
+                 query=query, key=key, weights=weights,
+@@ -349,10 +404,22 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
+                 ids = native[row][native[row] >= 0].unique()
+                 if ids.numel() and ids.max().item() >= history:
+                     raise RuntimeError(f"Native LI returned out-of-range IDs for row {row}")
+-                count = min(resident, round(ids.numel() * (1 - config.miss_percent / 100)))
++                count = min(resident, round(ids.numel() * (1 - row_misses[row] / 100)))
+                 seed_ids.append(ids[:count].long())
+         else:
+             seed_ids = []
++        if config.row_order is not None:
++            order = torch.tensor(row_order, dtype=torch.int64, device=device)
++            query = query.view(torch.uint8).index_select(0, order).view(torch.float8_e4m3fn)
++            weights = weights.index_select(0, order)
++            qscale = qscale.index_select(0, order)
++            qlength = qlength.index_select(0, order)
++            klength = klength.index_select(0, order)
++            page_table = page_table.index_select(0, order)
++            visible = visible[list(row_order)]
++            # Synthetic rows share the same KV backing pages and payload.
++            if seed_ids:
++                seed_ids = [seed_ids[row] for row in row_order]
+         for row, ids in enumerate(seed_ids):
+             count = ids.numel()
+             initial_map[row, ids] = torch.arange(count, dtype=torch.int32)
+@@ -376,7 +443,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
+ 
+         def submit(on_stream):
+             code = launch(on_stream.npu_stream, binding.data_ptr(),
+-                          batch, size, history, config.aic_count, lanes)
++                          batch, size, history, config.aic_count, lanes, *wave_args)
+             if code:
+                 raise RuntimeError(f"LIFetchV2 launch failed ({code})")
+ 
+@@ -395,8 +462,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
+                 for row, value in enumerate(states):
+                     if not value:
+                         continue
+-                    _, local = divmod(row, round_size)
+-                    group = local % groups
++                    round_index, local = divmod(row, round_size)
++                    group = local % post_groups_for_wave(groups, config.wave_plan, round_index)
+                     for q, (error, count, cq_error) in enumerate(lanes_state[row]):
+                         if error or (count and cq_error):
+                             jetty = group * QUERIES + q
+@@ -446,12 +513,15 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
+         final_inverse = inverse.cpu()
+         # LIv2 writes sortable unsigned keys. Compare score multisets to accept
+         # any token at a tied cutoff while rejecting duplicate or lower ranks.
+-        sortable_scores = scores.cpu().to(torch.int32).bitwise_and(0xffff)
++        cpu_scores = scores.cpu()
++        sortable_scores = cpu_scores.to(torch.int32).bitwise_and(0xffff)
++        topk_set_digests, get_set_digests = [], []
+         for row in range(batch):
+             active = selected[row] >= 0
+             token = selected[row][active].long()
+             if not torch.all((selected[row] == -1) | ((selected[row] >= 0) & (selected[row] < history))):
+                 raise AssertionError(f"row {row} contains an invalid token ID")
++            query_digests = []
+             for query_index, ids in enumerate(selected[row]):
+                 ids = ids[ids >= 0].long()
+                 expected = sortable_scores[row, query_index, :visible[row, query_index]].topk(TOPK).values
+@@ -459,19 +529,25 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
+                 if (ids.unique().numel() != expected.numel() or bool((ids >= visible[row, query_index]).any())
+                         or not torch.equal(expected, actual)):
+                     raise AssertionError(f"row {row}, Q{query_index + 1} did not select the top scores")
++                if config.wave_comparison:
++                    query_digests.append(token_set_sha256(ids.numpy()))
+             slot = slots[row][active].long()
+             if not torch.all(slots[row][~active] == -1):
+                 raise AssertionError(f"row {row} contains a slot for a padded TopK entry")
++            unique_tokens = token.unique()
++            assigned = final_map[row][unique_tokens].long()
++            prior_slots = initial_map[row][unique_tokens]
++            hits = prior_slots >= 0
++            missing_tokens = unique_tokens[~hits]
+             if (token.numel() != QUERIES * min(history, TOPK) or not torch.all(token < history)
+                     or not torch.all((slot >= 0) & (slot < resident))
+-                    or counts[row] != token[initial_map[row][token] < 0].unique().numel()
++                    or counts[row] != missing_tokens.numel()
+                     or not torch.equal(output[row][slot], payload[row, token])
+                     or not torch.equal(final_map[row][token].long(), slot)):
+                 raise AssertionError(f"row {row} failed TopK bounds, deduplication or fetched KV check")
+-            unique_tokens = token.unique()
+-            assigned = final_map[row][unique_tokens].long()
+-            prior_slots = initial_map[row][unique_tokens]
+-            hits = prior_slots >= 0
++            if config.wave_comparison:
++                topk_set_digests.append(query_digests)
++                get_set_digests.append(token_set_sha256(missing_tokens.numpy()))
+             if assigned.unique().numel() != unique_tokens.numel() or not torch.equal(
+                     assigned[hits], prior_slots[hits].long()):
+                 raise AssertionError(f"row {row} reassigned a hit or assigned one slot to multiple tokens")
+@@ -484,7 +560,33 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
+             if not torch.equal(final_map[row], expected_map) or not torch.equal(final_inverse[row], expected_inverse):
+                 raise AssertionError(f"row {row} committed inconsistent token and slot maps")
+         fused = timing_summary(times)
+-        publish_v2(fused, counts)
++        verification = {"v2_output_reference": "PASS"}
++        if config.wave_comparison:
++            fixture = hashlib.sha256()
++            update_digest(fixture, initial_inverse.numpy()[canonical], "<i4")
++            update_digest(fixture, visible[canonical], "<i4")
++            update_digest(fixture, query.view(torch.uint8).cpu().numpy()[canonical], "u1")
++            update_digest(fixture, weights.view(torch.int16).cpu().numpy()[canonical], "<i2")
++            update_digest(fixture, qscale.cpu().numpy()[canonical], "<f4")
++            if replay is None:
++                update_digest(fixture, key.view(torch.uint8).cpu().numpy(), "u1")
++                update_digest(fixture, kscale.cpu().numpy(), "<f4")
++                update_digest(fixture, raw_payload.numpy(), "u1")
++            else:
++                update_digest(fixture, replay.logical_keys, "u1")
++                update_digest(fixture, replay.logical_scales, "<f4")
++                update_digest(fixture, replay.logical_address_valid, "u1")
++            scores_hash = hashlib.sha256()
++            score_keys = cpu_scores.numpy()
++            for row in canonical:
++                for q, length in enumerate(visible[row]):
++                    update_digest(scores_hash, score_keys[row, q, :length], "<i2")
++            verification.update(
++                fixture_sha256=fixture.hexdigest(), v2_score_keys_sha256=scores_hash.hexdigest(),
++                topk_set_sha256=[topk_set_digests[row] for row in canonical],
++                v2_get_token_sha256=[get_set_digests[row] for row in canonical],
++            )
++        publish_v2(fused, [counts[row] for row in canonical], verification)
+         graph.reset()
+         graph = None
+         if diagnostic_folder is not None:
+@@ -495,7 +597,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
+             submit(stream)
+             stream.synchronize()
+             trace_counts = check_status("diagnostic replay")
+-            detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups)
++            detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups, config.wave_plan)
++            detail.update(wave_score_aics=config.wave_score_aics,
++                          wave_plan_enabled=config.wave_plan is not None, row_order=row_order)
+             if config.level == 3:
+                 # Only the leader posts WQEs. Save counters from this replay.
+                 post_breakdown = post_state[:, 0, 4:6].cpu().tolist()
+@@ -539,7 +643,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
+             initial_map_device, initial_inverse_device, max_seeded_slots, resident, sparse_mode,
+             diagnostic_folder=diagnostic_folder,
+         )
+-        return serial["timing"], serial["counts"]
++        return serial["timing"], [serial["counts"][row] for row in canonical]
+     except BaseException:
+         # Preserve the original device failure if synchronization also fails
+         # during teardown. Leave outstanding device state to process exit.
+@@ -655,9 +759,21 @@ def run_v2_bench(config, directory):
+     from kvip.runtime.build import build_libraries, kvaf_build_paths
+     from kvip.runtime.device import query_device_resources
+ 
++    wave_plan, row_order, row_misses = wave_experiment()
++    experimental = any(value is not None for value in (wave_plan, row_order, row_misses))
++    if (row_order is not None or row_misses is not None) and config.input != "synthetic":
++        raise ValueError("KVIP_V2_ROW_ORDER and KVIP_V2_ROW_MISSES require synthetic input")
++    if experimental and config.input == "synthetic" and (
++            config.history != WAVE_HISTORY or any(batch != WAVE_BATCH for batch in config.batches)):
++        raise ValueError("Wave experiment requires BS32 and history 128K")
+     torch.npu.set_device(config.device)
+     cann, _ = kvaf_build_paths(config.kvaf_root / "build-npu")
+-    aics = query_device_resources(cann, config.device)["effective_aic"]
++    resources = query_device_resources(cann, config.device)
++    aics = resources["effective_aic"]
++    suitable_resources = ((config.batch_per_round, config.post_aiv_count, resources["aic"],
++                           resources["aiv"], aics) == (4, 16, 32, 64, 32))
++    if experimental and not suitable_resources:
++        raise ValueError("Wave experiment requires P4, 16 Post AIVs and 32 AIC/64 AIV")
+     if config.post_aiv_count >= 2 * aics:
+         raise ValueError(f"lifetchv2 needs score AICs after reserving {config.post_aiv_count} post AIVs; device has {aics} AICs")
+     (library,) = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, soc=acl.get_soc_name(),
+@@ -699,18 +815,31 @@ def run_v2_bench(config, directory):
+         folder = directory / name
+         progress(directory, f"LIFetchV2 {name}")
+         case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library})
++        case.wave_comparison = suitable_resources and (case.batch, case.history) == (WAVE_BATCH, WAVE_HISTORY)
++        if experimental and not case.wave_comparison:
++            raise ValueError("Wave experiment requires BS32 and history 128K")
++        case.wave_plan = wave_plan
++        case.row_order = row_order
++        case.row_misses = row_misses
++        rounds = (case.batch + case.batch_per_round - 1) // case.batch_per_round
++        case.wave_score_aics = wave_plan or (aics,) + (aics - case.post_aiv_count // 2,) * (rounds - 1)
+         report = dict(batch=case.batch, miss_percent=case.miss_percent, operator="lifetchv2", input=case.input,
+                       history=case.history, resident=case.resident, post_aiv_count=case.post_aiv_count,
+-                      batch_per_round=case.batch_per_round, execution="INCOMPLETE", correctness="NOT_RUN", timing={})
++                      batch_per_round=case.batch_per_round, execution="INCOMPLETE", correctness="NOT_RUN", timing={},
++                      wave_plan_enabled=wave_plan is not None, wave_score_aics=case.wave_score_aics,
++                      row_order=row_order or tuple(range(case.batch)))
++        if case.input == "synthetic":
++            report["row_miss_percent"] = row_misses or (case.miss_percent,) * case.batch
+         if replay is not None:
+             report.update(source_round=replay.source_round, source_paths=list(replay.source_paths),
+                           captured_resident=replay.geometry["resident"],
+                           replay_protocol="independent captured residency per round",
+                           kv_payload="deterministic C8 KV for captured logical pages")
+ 
+-        def publish_v2(timing, counts):
++        def publish_v2(timing, counts, verification):
+             report["timing"]["prototype_with_update"] = timing
+             report["v2_misses"] = counts
++            report.update(verification)
+             atomic_json(folder / "completed_timings.json", report)
+ 
+         try:

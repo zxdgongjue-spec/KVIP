@@ -1,0 +1,12 @@
+{
+  "source": "synthetic",
+  "score_us": {"32": 50, "28": 53, "26": 55, "24": 60},
+  "post_base_us": 14,
+  "post_per_tile_us": 0.011,
+  "post_per_get_us": 0.065,
+  "path_tokens_per_us": 38,
+  "jetty_tokens_per_us": 14,
+  "cq_us": 7,
+  "handoff_us": 2.5,
+  "selection_guard_us": 2
+}
