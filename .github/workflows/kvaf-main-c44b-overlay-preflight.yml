@@ -8,6 +8,11 @@ on:
       - scripts/patches/kvaf-main-fused-device.patch
       - scripts/patches/kvaf-main-fused-resources.patch
       - scripts/patches/kvaf-prepared-get-lease.patch
+      - scripts/build.py
+      - tests/operators/lifetch/experiments/nextgen_prefetch_resolver_abi_probe.cpp
+      - tests/operators/lifetch/experiments/nextgen_prefetch_resolver_allocation_preflight.py
+      - tests/operators/lifetch/experiments/nextgen_prefetch_resolver_fixture_preflight.py
+      - tests/operators/lifetch/experiments/run_nextgen_prefetch_resolver_abi_preflight.sh
       - .github/workflows/kvaf-main-c44b-overlay-preflight.yml
 
 permissions:
@@ -66,6 +71,12 @@ jobs:
           grep -q "KvafBatchGetDevice" "$KVAF/access_operator/algorithms/get/direct/urma_aiv/include/kvaf_batch_get_device.h"
           grep -q "registered_base" "$KVAF/access_operator/algorithms/get/direct/urma_aiv/include/batch_get_abi.h"
           grep -q "KVAF_AIV_DIRECT_URMA_ENTITY_VERSION = 2" "$KVAF/access_operator/algorithms/get/direct/urma_aiv/include/batch_get_abi.h"
+          grep -q 'get_execution_resources' "$KVAF/bindings/src/npu_python_runtime.cc"
+          grep -Fq 'REVISION = "c44b0d15f79114f8f7f7855f28d78836b9fbda87"' "$GITHUB_WORKSPACE/scripts/build.py"
+          if grep -Fq 'kvaf-ddr-create-timeout.patch' "$GITHUB_WORKSPACE/scripts/build.py"; then
+            echo "Obsolete DDR timeout overlay is still wired into the build" >&2
+            exit 1
+          fi
           echo "KVAF_C44B_RESOURCE_LEASE_API_PASS"
           echo "KVAF_C44B_DIRECT_DEVICE_HEADER_PASS"
           echo "KVAF_C44B_ENTITY_V2_ABI_PASS"
@@ -99,6 +110,7 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           paths = [
+              Path("scripts/build.py"),
               Path("tests/operators/lifetch/experiments/nextgen_prefetch_resolver_allocation_preflight.py"),
               Path("tests/operators/lifetch/experiments/nextgen_prefetch_resolver_fixture_preflight.py"),
           ]
@@ -106,3 +118,5 @@ jobs:
               compile(path.read_text(encoding="utf-8"), str(path), "exec")
               print(f"PYTHON_SYNTAX_PASS {path}")
           PY
+          bash -n tests/operators/lifetch/experiments/run_nextgen_prefetch_resolver_abi_preflight.sh
+          echo "ABI_RUNNER_BASH_SYNTAX_PASS"
