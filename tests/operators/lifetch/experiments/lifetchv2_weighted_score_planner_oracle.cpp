@@ -377,7 +377,7 @@ void TestUniformQParity()
             std::vector<Request> requests;
             requests.reserve(batch);
             for (uint32_t row = 0; row < batch; ++row) {
-                requests.push_back({row, rng() % (history + 1), q});
+                requests.push_back({row, static_cast<uint32_t>(rng() % (history + 1U)), q});
             }
 
             RoundSchedule schedule{};
