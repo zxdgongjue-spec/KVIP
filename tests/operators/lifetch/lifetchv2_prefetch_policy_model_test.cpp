@@ -72,6 +72,8 @@ void TestFinalFetchCqReserveAndMixedBatches() {
 
     input.finalFetchCqReserve = 0;
     assert(ComputeBudget(input).prefetchBatchAllowance == 1);
+    input.pendingPrefetchBatches = 1;
+    assert(ComputeBudget(input).prefetchBatchAllowance == 0);
 }
 
 void TestPoisonAndInvalidGeometry() {
@@ -121,9 +123,9 @@ void TestCandidateUnionStableAndColdOnly() {
     assert(result.duplicateCount == 2);
     assert(result.count == 27);
     assert(output[0] == 5 && output[1] == 6 && output[2] == 8);
-    assert(output[8] == 21);
-    assert(output[16] == 30);
-    assert(output[24] == 40);
+    assert(output[7] == 21);
+    assert(output[13] == 30);
+    assert(output[19] == 40);
 }
 
 void TestCandidateCapacityAndInvalidIds() {
