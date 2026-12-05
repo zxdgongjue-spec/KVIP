@@ -86,6 +86,8 @@ def main():
     parser.add_argument("--prepare-only", action="store_true", help="prepare pinned source, without CANN builds")
     parser.add_argument("--with-aicpu", action="store_true", help="build and install KVAF AICPU backends")
     parser.add_argument("--skip-kvaf-build", action="store_true", help="use an already rebuilt KVAF")
+    parser.add_argument("--without-pull", action="store_true",
+                        help="disable optional KVAF CPU Pull and peer-HBM Pull; build the AIV Direct path only")
     parser.add_argument("--skip-lidu-build", action="store_true", help="reuse existing LIDU vendor/Python libraries")
     parser.add_argument("--cann", type=Path, default=Path("/usr/local/Ascend/cann"))
     parser.add_argument("--soc", default="Ascend950PR_9599", help="compile target architecture")
@@ -100,7 +102,8 @@ def main():
     prepare_dependency(dependency, args.transport)
     (ROOT / "build").mkdir(exist_ok=True)
     build_dir = dependency / "build-npu"
-    state = dict(kvaf=str(dependency), revision=REVISION, transport=args.transport, kvaf_build_dir=str(build_dir))
+    state = dict(kvaf=str(dependency), revision=REVISION, transport=args.transport,
+                 kvaf_build_dir=str(build_dir), pull_enabled=not args.without_pull)
     if args.prepare_only:
         # Preparing source must not switch a working Python environment to an
         # unbuilt dependency. Select it only after the build succeeds.
@@ -113,6 +116,7 @@ def main():
         KVAF_UMDK_ROOT=str(dependency / "third_party/umdk"),
         NANOVLLM_A5_OPS_BUILD_JOBS=str(args.jobs),
         NANOVLLM_A5_OPS_PYTHON=sys.executable,
+        KVAF_DISABLE_PULL="1" if args.without_pull else "0",
     )
     if not args.skip_kvaf_build:
         call(["bash", dependency / "build.sh", "cpu", "--jobs", args.jobs], cwd=dependency, env=env)
@@ -124,6 +128,10 @@ cmake() {
     local arg
     for arg in "$@"; do
         if [[ "$arg" == -DBUILD_TESTING=ON ]]; then arg=-DBUILD_TESTING=OFF; fi
+        if [[ "${KVAF_DISABLE_PULL:-0}" == "1" ]]; then
+            if [[ "$arg" == -DKVAF_ENABLE_CPU_OFFLOAD=ON ]]; then arg=-DKVAF_ENABLE_CPU_OFFLOAD=OFF; fi
+            if [[ "$arg" == -DKVAF_ENABLE_NPU_PULL=ON ]]; then arg=-DKVAF_ENABLE_NPU_PULL=OFF; fi
+        fi
         args+=("$arg")
     done
     command cmake "${args[@]}"
