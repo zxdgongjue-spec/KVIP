@@ -115,6 +115,84 @@ LIFETCH_V2_DEVICE inline uint32_t ScoreBoundary(uint64_t total, uint32_t cores, 
     return snapped < row.tiles ? static_cast<uint32_t>(snapped) : row.tiles;
 }
 
+
+
+// Q-weighted Score scheduling. ActiveQ is the actual S1 length per request.
+constexpr uint32_t kScoreMaxQueries = 4;
+
+struct WeightedScoreRow {
+    uint32_t row;
+    uint32_t tiles;
+    uint32_t activeQ;
+    uint64_t startWork;
+    uint64_t work;
+};
+
+// Stable shortest-first ordering by actual Q-weighted tile work.
+LIFETCH_V2_DEVICE inline uint64_t OrderWeightedScoreRows(
+    const RoundSchedule& schedule, uint32_t round,
+    const uint32_t* lengths, const uint32_t* activeQ,
+    uint32_t history, WeightedScoreRow* ordered)
+{
+    const uint32_t count = schedule.RowCount(round);
+
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t length =
+            lengths[i] < history ? lengths[i] : history;
+        const uint32_t tiles =
+            length / kScoreTileTokens + (length % kScoreTileTokens != 0);
+        const uint32_t q =
+            activeQ[i] < kScoreMaxQueries ? activeQ[i] : kScoreMaxQueries;
+        const uint64_t work = uint64_t(tiles) * q;
+
+        uint32_t rank = i;
+        while (rank && ordered[rank - 1].work > work) {
+            ordered[rank] = ordered[rank - 1];
+            --rank;
+        }
+
+        ordered[rank] = {
+            schedule.FirstRow(round) + i, tiles, q, 0, work
+        };
+    }
+
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        ordered[i].startWork = total;
+        total += ordered[i].work;
+    }
+    return total;
+}
+
+// Map a global Q-weighted work cut back to a legal S2 tile boundary.
+LIFETCH_V2_DEVICE inline uint32_t WeightedScoreBoundary(
+    uint64_t totalWork, uint32_t cores, uint32_t cut,
+    const WeightedScoreRow& row, uint32_t bias)
+{
+    if (!cores || !row.activeQ || !row.tiles) {
+        return 0;
+    }
+
+    const uint64_t target = totalWork * cut / cores;
+
+    if (target <= row.startWork) {
+        return 0;
+    }
+
+    if (target >= row.startWork + row.work) {
+        return row.tiles;
+    }
+
+    const uint64_t tileOffset =
+        (target - row.startWork) / row.activeQ;
+
+    const uint64_t snapped =
+        (tileOffset + bias) / kScoreAlignmentTiles * kScoreAlignmentTiles;
+
+    return static_cast<uint32_t>(
+        snapped < row.tiles ? snapped : row.tiles);
+}
+
 }  // namespace lifetchv2
 
 #undef LIFETCH_V2_DEVICE

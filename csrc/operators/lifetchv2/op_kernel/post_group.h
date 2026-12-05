@@ -180,9 +180,14 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         const uint32_t bias = ScoreAlignmentBias(round);
         const uint32_t producers = scoreCores * lifetchv2::kVectorsPerCube;
         uint32_t lengths[kMaxBatch];
-        ScoreRow ordered[kMaxBatch];
-        for (uint32_t i = 0; i < n; ++i) lengths[i] = Shorter(keyLengths[first + i], history);
-        const uint64_t total = OrderScoreRows(schedule, round, lengths, ordered);
+        uint32_t activeQ[kMaxBatch];
+        WeightedScoreRow ordered[kMaxBatch];
+        for (uint32_t i = 0; i < n; ++i) {
+            lengths[i] = Shorter(keyLengths[first + i], history);
+            activeQ[i] = Shorter(queryLengths[first + i], kQueries);
+        }
+        const uint64_t total = OrderWeightedScoreRows(
+            schedule, round, lengths, activeQ, history, ordered);
         for (uint32_t local = group; local < n; local += groups) {
             const uint32_t row = first + local, index = row * kQueries + q;
             const uint32_t length = lengths[local];
@@ -195,7 +200,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             uint64_t active = 0;
             uint32_t previous = 0;
             for (uint32_t core = 0; core < scoreCores; ++core) {
-                const uint32_t next = ScoreBoundary(total, scoreCores, core + 1, ordered[rank], bias);
+                const uint32_t next = WeightedScoreBoundary(
+                    total, scoreCores, core + 1, ordered[rank], bias);
                 if (previous != next) active |= uint64_t{3} << (2 * core);
                 previous = next;
             }

@@ -41,6 +41,7 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     }
     auto args = reinterpret_cast<__gm__ const lifetchv2::ScoreBindings*>(bindings);
     const auto keyLengths = reinterpret_cast<__gm__ const uint32_t*>(args->keyLengths);
+    const auto queryLengths = reinterpret_cast<__gm__ const uint32_t*>(args->queryLengths);
     constexpr uint32_t heads = 32;
     constexpr uint32_t tile = lifetchv2::kScoreTileTokens;
     const QLITilingData tiling{batch, batch * kQueries, heads, kQueries, history, tile,
@@ -66,16 +67,21 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         const uint32_t bias = lifetchv2::ScoreAlignmentBias(round);
         if (core >= scoreCores) break;
         uint32_t lengths[lifetchv2::kMaxBatch];
-        lifetchv2::ScoreRow rows[lifetchv2::kMaxBatch];
+        uint32_t activeQ[lifetchv2::kMaxBatch];
+        lifetchv2::WeightedScoreRow rows[lifetchv2::kMaxBatch];
         const uint32_t count = schedule.RowCount(round);
         const uint32_t first = schedule.FirstRow(round);
         for (uint32_t i = 0; i < count; ++i) {
             lengths[i] = Shorter(keyLengths[first + i], history);
+            activeQ[i] = Shorter(queryLengths[first + i], kQueries);
         }
-        const uint64_t total = lifetchv2::OrderScoreRows(schedule, round, lengths, rows);
+        const uint64_t total = lifetchv2::OrderWeightedScoreRows(
+            schedule, round, lengths, activeQ, history, rows);
         for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t begin = lifetchv2::ScoreBoundary(total, scoreCores, core, rows[i], bias);
-            const uint32_t end = lifetchv2::ScoreBoundary(total, scoreCores, core + 1, rows[i], bias);
+            const uint32_t begin = lifetchv2::WeightedScoreBoundary(
+                total, scoreCores, core, rows[i], bias);
+            const uint32_t end = lifetchv2::WeightedScoreBoundary(
+                total, scoreCores, core + 1, rows[i], bias);
             if (begin == end) continue;
             uint64_t scoreBegin = 0;
             if ASCEND_IS_AIV {
