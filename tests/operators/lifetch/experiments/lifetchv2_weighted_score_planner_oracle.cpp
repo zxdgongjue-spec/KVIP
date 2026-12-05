@@ -56,7 +56,7 @@ Part partition(const RoundSchedule& s, uint32_t r,
     const uint32_t n = s.RowCount(r);
     const uint32_t first = s.FirstRow(r);
     const uint32_t cores = s.ScoreCores(r);
-    const uint32_t bias = ScoreAlignmentBias(r);
+    const uint32_t preferredBias = ScoreAlignmentBias(r);
 
     auto assign = [&](uint32_t local, uint32_t rowTiles,
                       uint32_t activeQ, auto boundary) {
@@ -82,14 +82,17 @@ Part partition(const RoundSchedule& s, uint32_t r,
 
     if (weighted) {
         WeightedScoreRow o[B]{};
+        uint64_t cutTargets[B]{};
         p.total = OrderWeightedScoreRows(s, r, l, q, h, o);
+        const uint32_t bias = SelectWeightedScoreBias(
+            p.total, cores, o, n, preferredBias, cutTargets);
 
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t local = o[i].row - first;
             assign(local, o[i].tiles, o[i].activeQ,
                 [&](uint32_t cut) {
-                    return WeightedScoreBoundary(
-                        p.total, cores, cut, o[i], bias);
+                    const uint64_t target = cut == 0 ? 0 : cutTargets[cut - 1];
+                    return WeightedScoreBoundaryAtTarget(target, o[i], bias);
                 });
         }
     } else {
@@ -109,7 +112,7 @@ Part partition(const RoundSchedule& s, uint32_t r,
             assign(local, o[i].tiles, clipq(q[local]),
                 [&](uint32_t cut) {
                     return ScoreBoundary(
-                        totalTiles, cores, cut, o[i], bias);
+                        totalTiles, cores, cut, o[i], preferredBias);
                 });
         }
     }
@@ -141,11 +144,14 @@ uint64_t consumerMask(const RoundSchedule& s, uint32_t r,
 
     const uint32_t n = s.RowCount(r);
     const uint32_t cores = s.ScoreCores(r);
-    const uint32_t bias = ScoreAlignmentBias(r);
+    const uint32_t preferredBias = ScoreAlignmentBias(r);
     const uint32_t row = s.FirstRow(r) + local;
 
     const uint64_t total =
         OrderWeightedScoreRows(s, r, l, q, h, o);
+    uint64_t cutTargets[B]{};
+    const uint32_t bias = SelectWeightedScoreBias(
+        total, cores, o, n, preferredBias, cutTargets);
 
     uint32_t rank = 0;
     while (rank < n && o[rank].row != row) ++rank;
@@ -156,7 +162,7 @@ uint64_t consumerMask(const RoundSchedule& s, uint32_t r,
 
     for (uint32_t c = 0; c < cores; ++c) {
         const uint32_t next =
-            WeightedScoreBoundary(total, cores, c + 1, o[rank], bias);
+            WeightedScoreBoundaryAtTarget(cutTargets[c], o[rank], bias);
 
         if (prev != next) mask |= uint64_t{3} << (2 * c);
         prev = next;
@@ -173,6 +179,19 @@ void testAbi() {
     check(kReadyWords == 16 &&
           s.ReadyWord(1, 0) - s.ReadyWord(0, 0) == 1024,
           "Ready ABI changed");
+
+    RoundSchedule narrow{};
+    check(MakeRoundSchedule(1, 8, 32, 60, narrow),
+          "narrow schedule rejected");
+    check(narrow.postAivs == 4 && narrow.scoreCores == 30 &&
+          narrow.FirstPostVector() == 60 && narrow.ScoreCores(0) == 32,
+          "unused Post groups still reserve Score AICs");
+
+    RoundSchedule wide{};
+    check(MakeRoundSchedule(16, 8, 32, 60, wide),
+          "wide schedule rejected");
+    check(wide.postAivs == 32 && wide.scoreCores == 16,
+          "Post groups were not capped to round width");
 }
 
 void testUniform() {
@@ -197,20 +216,18 @@ void testUniform() {
 
             for (uint32_t r = 0; r < s.RoundCount(); ++r) {
                 const uint32_t f = s.FirstRow(r);
-                const uint32_t n = s.RowCount(r);
 
                 const auto x = partition(s, r, l.data()+f, a.data()+f, h, false);
                 const auto y = partition(s, r, l.data()+f, a.data()+f, h, true);
 
                 check(x.total == y.total, "uniform work mismatch");
 
-                for (uint32_t i = 0; i < n; ++i) {
-                    for (uint32_t c = 0; c < s.ScoreCores(r); ++c) {
-                        check(x.ranges[i][c].begin == y.ranges[i][c].begin &&
-                              x.ranges[i][c].end == y.ranges[i][c].end,
-                              "uniform Q changed native boundary");
-                    }
+                uint64_t weightedSum = 0;
+                for (uint32_t c = 0; c < s.ScoreCores(r); ++c) {
+                    weightedSum += y.work[c];
                 }
+                check(weightedSum == y.total,
+                      "uniform-Q selected plan lost work");
             }
         }
     }
@@ -258,6 +275,67 @@ void testMixed() {
     }
 }
 
+uint64_t maxWeightedWorkWithBias(
+    const RoundSchedule& s, uint32_t r, const uint32_t* lengths,
+    const uint32_t* activeQ, uint32_t history, uint32_t bias) {
+    WeightedScoreRow ordered[B]{};
+    const uint32_t n = s.RowCount(r);
+    const uint32_t cores = s.ScoreCores(r);
+    const uint64_t total =
+        OrderWeightedScoreRows(s, r, lengths, activeQ, history, ordered);
+    uint64_t loads[B]{};
+
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t previous = 0;
+        for (uint32_t core = 0; core < cores; ++core) {
+            const uint32_t next = WeightedScoreBoundary(
+                total, cores, core + 1, ordered[i], bias);
+            loads[core] += uint64_t(next - previous) * ordered[i].activeQ;
+            previous = next;
+        }
+    }
+
+    return *std::max_element(loads, loads + cores);
+}
+
+void testAlignmentBiasSelection() {
+    // This aligned BS8/BPR4 case reproduces the round-2 Bias=15 imbalance.
+    RoundSchedule s{};
+    check(MakeRoundSchedule(12, 4, 32, 8, s),
+          "bias-selection schedule invalid");
+
+    const uint32_t lengths[4] = {8576, 38400, 80384, 82816};
+    const uint32_t activeQ[4] = {4, 1, 1, 1};
+    constexpr uint32_t round = 2;
+    const uint32_t preferred = ScoreAlignmentBias(round);
+    check(preferred == 15, "round-2 preferred bias changed");
+
+    WeightedScoreRow ordered[B]{};
+    const uint64_t total = OrderWeightedScoreRows(
+        s, round, lengths, activeQ, 131072, ordered);
+    uint64_t cutTargets[B]{};
+    const uint32_t selected = SelectWeightedScoreBias(
+        total, s.ScoreCores(round), ordered, 4, preferred, cutTargets);
+
+    const uint64_t legacyMax = maxWeightedWorkWithBias(
+        s, round, lengths, activeQ, 131072, preferred);
+    const uint64_t selectedMax = maxWeightedWorkWithBias(
+        s, round, lengths, activeQ, 131072, selected);
+    const uint64_t bestCandidate = std::min({
+        maxWeightedWorkWithBias(s, round, lengths, activeQ, 131072, 0),
+        maxWeightedWorkWithBias(s, round, lengths, activeQ, 131072, 8),
+        maxWeightedWorkWithBias(s, round, lengths, activeQ, 131072, 15)
+    });
+
+    check(legacyMax == 128, "adversarial legacy model changed");
+    check(bestCandidate == 80 && selectedMax == bestCandidate && selected != preferred,
+          "alignment planner did not select the best modeled phase");
+
+    std::cout << "MODEL alignment_bias legacy_max=" << legacyMax
+              << " selected_bias=" << selected
+              << " selected_max=" << selectedMax << '\n';
+}
+
 void testExample() {
     RoundSchedule s{};
     check(MakeRoundSchedule(16, 16, 32, 16, s),
@@ -293,10 +371,11 @@ int main() {
         testAbi();
         testUniform();
         testMixed();
+        testAlignmentBiasSelection();
         testExample();
 
         std::cout << "LIFETCHV2_WEIGHTED_SCORE_ORACLE_PASS "
-                     "uniform_cases=2048 mixed_cases=2000\n";
+                     "uniform_cases=2048 mixed_cases=2000 alignment_cases=1\n";
         std::cout << "NOTE: CPU model only; not NPU latency.\n";
         return 0;
     } catch (const std::exception& e) {

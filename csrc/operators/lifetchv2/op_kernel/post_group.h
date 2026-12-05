@@ -393,7 +393,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
         const uint32_t scoreCores = schedule.ScoreCores(round);
-        const uint32_t bias = ScoreAlignmentBias(round);
+        const uint32_t preferredBias = ScoreAlignmentBias(round);
         const uint32_t producers = scoreCores * lifetchv2::kVectorsPerCube;
         uint32_t lengths[kMaxBatch];
         uint32_t activeQ[kMaxBatch];
@@ -404,6 +404,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         }
         const uint64_t total = OrderWeightedScoreRows(
             schedule, round, lengths, activeQ, history, ordered);
+        uint64_t cutTargets[kMaxBatch]{};
+        const uint32_t bias = SelectWeightedScoreBias(
+            total, scoreCores, ordered, n, preferredBias, cutTargets);
         for (uint32_t local = group; local < n; local += groups) {
             const uint32_t row = first + local, index = row * kQueries + q;
             const uint32_t length = lengths[local];
@@ -416,8 +419,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             uint64_t active = 0;
             uint32_t previous = 0;
             for (uint32_t core = 0; core < scoreCores; ++core) {
-                const uint32_t next = WeightedScoreBoundary(
-                    total, scoreCores, core + 1, ordered[rank], bias);
+                const uint32_t next = WeightedScoreBoundaryAtTarget(
+                    cutTargets[core], ordered[rank], bias);
                 if (previous != next) active |= uint64_t{3} << (2 * core);
                 previous = next;
             }

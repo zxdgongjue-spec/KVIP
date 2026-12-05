@@ -86,6 +86,16 @@ if [ "$RC" -ne 0 ]; then
   exit "$RC"
 fi
 
+"$CXX" -std=c++17 -Wall -Wextra -Werror \
+  -I "$ROOT/csrc/operators/lifetchv2/include" \
+  "$ROOT/tests/operators/lifetch/experiments/lifetchv2_weighted_score_planner_oracle.cpp" \
+  -o "$OUT/weighted_score_oracle"
+RC=$?
+if [ "$RC" -ne 0 ]; then
+  echo "STOP: WEIGHTED_SCORE_PLANNER_COMPILE_FAILED rc=$RC" >&2
+  exit "$RC"
+fi
+
 "$OUT/prefetch_contract"
 RC=$?
 if [ "$RC" -ne 0 ]; then
@@ -118,4 +128,12 @@ if [ "$RC" -ne 0 ]; then
 fi
 echo "PREFETCH_POLICY_MODEL_PASS"
 
-echo "PREFETCH_P0_P2_HOST_CONTRACT_ALL_PASS"
+"$OUT/weighted_score_oracle"
+RC=$?
+if [ "$RC" -ne 0 ]; then
+  echo "STOP: WEIGHTED_SCORE_PLANNER_TEST_FAILED rc=$RC" >&2
+  exit "$RC"
+fi
+echo "LIFETCHV2_WEIGHTED_SCORE_PLANNER_PASS"
+
+echo "PREFETCH_P0_P3_HOST_CONTRACT_ALL_PASS"

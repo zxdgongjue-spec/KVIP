@@ -70,7 +70,7 @@ __aicore__ inline void RunLifetchV2Core(
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
         const uint32_t scoreCores = schedule.ScoreCores(round);
-        const uint32_t bias = lifetchv2::ScoreAlignmentBias(round);
+        const uint32_t preferredBias = lifetchv2::ScoreAlignmentBias(round);
         if (core >= scoreCores) break;
         uint32_t lengths[lifetchv2::kMaxBatch];
         uint32_t activeQ[lifetchv2::kMaxBatch];
@@ -83,11 +83,16 @@ __aicore__ inline void RunLifetchV2Core(
         }
         const uint64_t total = lifetchv2::OrderWeightedScoreRows(
             schedule, round, lengths, activeQ, history, rows);
+        uint64_t cutTargets[lifetchv2::kMaxBatch]{};
+        const uint32_t bias = lifetchv2::SelectWeightedScoreBias(
+            total, scoreCores, rows, count, preferredBias, cutTargets);
+        const uint64_t beginTarget = core == 0 ? 0 : cutTargets[core - 1];
+        const uint64_t endTarget = cutTargets[core];
         for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t begin = lifetchv2::WeightedScoreBoundary(
-                total, scoreCores, core, rows[i], bias);
-            const uint32_t end = lifetchv2::WeightedScoreBoundary(
-                total, scoreCores, core + 1, rows[i], bias);
+            const uint32_t begin = lifetchv2::WeightedScoreBoundaryAtTarget(
+                beginTarget, rows[i], bias);
+            const uint32_t end = lifetchv2::WeightedScoreBoundaryAtTarget(
+                endTarget, rows[i], bias);
             if (begin == end) continue;
             uint64_t scoreBegin = 0;
             if ASCEND_IS_AIV {
