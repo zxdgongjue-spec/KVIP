@@ -420,3 +420,45 @@ grep -E 'KVAF_ENABLE_AIV_BATCH_GET:BOOL|KVAF_ENABLE_AIV_BATCH_PUT:BOOL|KVAF_ENAB
 > LIFetchV2 Prefetch P0 ABI Contract 和 P1 Queue Cursor 源码重构已提交到独立分支。P1 保留原 KVAF URMA WQE / CQ 协议和 Q0 单一提交者，尚未提交 Prefetch Device WQE。KVAF 当前使用 AIV Direct、关闭 CPU Offload / NPU Pull 的构建配置，Boost 不构成该配置的必要依赖；本轮全量构建因两个测试目标引用未限定的 `kvaf_device` 符号而失败。下一步先单独验证 KVAF 生产 Runtime，再修复测试源码并完成 Host / Device / A5 Native OFF Gate。Gate 全部通过之前，不接入生产 Prefetch Doorbell。
 
 本文件是交接文档提交，不代表本轮完成了 KVAF 代码修复、Prefetch 生产接入或 A5 真机验收。
+
+
+## 13. 交接后续更新：main-nextgen 集成分支已建立
+
+2026-12-05 在阶段交接后，已建立独立集成分支：
+
+- 集成分支：`experiment/lifetchv2-main-nextgen-prefetch-p1`
+- 目标：`main-nextgen`
+- 基线：`main-nextgen @ e04e0e322b9f27af110ddbb590acca60ed2b7e30`
+- 当前 Draft PR：[#4](https://github.com/zxdgongjue-spec/KVIP/pull/4)
+- 相对目标分支：最后核对为 Ahead 28 / Behind 0。
+
+### 13.1 为什么不能直接合并本源分支
+
+本 Prefetch 源分支从 main 基线分叉，`post_group.h` 仍保留旧的 `ScoreRow / OrderScoreRows / ScoreBoundary`。而 `main-nextgen` 已经采用 `WeightedScoreRow / OrderWeightedScoreRows / WeightedScoreBoundary`。
+
+因此不能把源分支整支或整个 `post_group.h` 覆盖到 main-nextgen。集成分支只选择性移植 Queue Cursor 改动，并静态核对 Weighted Score 调度仍然存在。
+
+### 13.2 已移植和新增的 P2 工作
+
+集成分支目前包含：
+
+- P0 `PrefetchBindingsExt` 独立 ABI Contract；
+- P1 `QueueLedgerCursor` 及 Post Group 接入；
+- P1 ABI / Queue Ledger / Namespace Host Tests；
+- P2 Host-only Policy Oracle：候选去重、已映射 Slot 过滤、预算、FinalMiss SQ/CQ Reserve、Generation/Epoch 状态机和 Queue Poison；
+- 统一四项 Host Contract 测试脚本：`tests/operators/lifetch/experiments/run_prefetch_host_contract.sh`；
+- main-nextgen 集成审计文档。
+
+已在隔离 C++17 Harness 对 P1/P2 的 source-matched Host 逻辑进行 smoke 验证；P2 结果为 `PREFETCH_P2_POLICY_MODEL_SMOKE_PASS`。这不代表目标分支四项仓库测试已在 A5 工作树复测，也不代表 CANN Device 编译通过。
+
+### 13.3 当前状态与下一步
+
+PR #4 仍为 Draft，未合并。没有 Prefetch Device WQE、真实 ScoreTopK Candidate Export、Tile Progress Producer、Resolver/Mapping Commit 或 Extended Host Launch 接入。
+
+新会话首先进入集成分支工作树，执行：
+
+```bash
+bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
+```
+
+随后完成 KVAF Direct AIV Runtime 定向构建、CANN Device 编译和 A5 Native + Prefetch Disabled / Graph Replay / SQ-CQ 错误回归。全部通过后才进入 Prefetch Device Adapter 实现。最终目标仍是 `main-nextgen`，绝不直接合入 `main`。
