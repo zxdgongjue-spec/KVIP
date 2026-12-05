@@ -245,3 +245,25 @@ echo "OUTPUT_DIR=$OUT"
 - 更新最终交接文档并保留可回退的 Native OFF 路径。
 
 **当前阶段结论：P0/P1 已选择性移植到 main-nextgen，且保留 NextGen Weighted Score；尚未实现或验证生产 Prefetch。禁止直接将源分支整支合并，也不应在上述 Gate 未通过前把 Draft PR 合入 main-nextgen。**
+
+
+## 8. 当前远端集成状态（2026-12-05 最新）
+
+- 集成分支：`experiment/lifetchv2-main-nextgen-prefetch-p1`
+- 目标分支：`main-nextgen`
+- 基线：`main-nextgen @ e04e0e322b9f27af110ddbb590acca60ed2b7e30`
+- 相对目标分支：Ahead 28 / Behind 0
+- 当前 Draft PR：[#4](https://github.com/zxdgongjue-spec/KVIP/pull/4)
+- 当前功能边界：P0 ABI、P1 Queue Cursor、P2 Host Policy Oracle 已进入集成分支；尚未提交 Prefetch Device WQE。
+
+PR #4 保持 Draft，不允许当作最终 Prefetch 合入。PR 的目标是 `main-nextgen`，不得改成 `main`。
+
+### 下一步唯一优先级
+
+先在目标 A5 工作树同步集成分支，然后执行：
+
+```bash
+bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
+```
+
+四项仓库 Host Contract 通过后，继续 KVAF Direct AIV Runtime 定向构建、CANN Device 编译和 A5 Native + Prefetch Disabled / Graph Replay 回归。此 Gate 通过前不接入 Prefetch Doorbell。
