@@ -66,7 +66,7 @@
 - `RetireOldest()`
 - `CommitBatch()`
 
-Cursor 仅在 Post Group 的 Q0 提交者上使用。KVAF `UrmaQueueState` 仍然是跨 Invocation / Graph Replay 的权威队列状态。
+Cursor 仅在 Post Group 的 Q0 提交者上使用。Cursor 类型和 `kQueueRequestWindow` 常量均通过 `lifetchv2_queue_detail::` 显式限定，避免 `post_group.h` 在 `score.cpp` 匿名命名空间中 include 时发生命名空间查找错误。KVAF `UrmaQueueState` 仍然是跨 Invocation / Graph Replay 的权威队列状态。
 
 ### 3.3 Post Group 适配
 
@@ -103,7 +103,7 @@ Cursor 仅在 Post Group 的 Q0 提交者上使用。KVAF `UrmaQueueState` 仍�
 - `tests/operators/lifetch/lifetchv2_prefetch_queue_ledger_model_test.cpp`
 - `tests/operators/lifetch/lifetchv2_queue_ledger_namespace_test.cpp`
 
-分别验证 ABI 布局、Queue Ledger 状态模型和匿名命名空间 include 下的类型查找。
+分别验证 ABI 布局、Queue Ledger 状态模型和匿名命名空间 include 下的类型/窗口常量查找。
 
 ### 4.5 P2：Host Policy Oracle（候选、预算、Slot 状态）
 
