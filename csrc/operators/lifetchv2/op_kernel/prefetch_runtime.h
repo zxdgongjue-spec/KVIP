@@ -7,6 +7,17 @@
 
 namespace lifetchv2 {
 
+// Device-callable equivalents of the Host-only layout helpers in
+// prefetch_contract.h. Keep the shared ABI header usable by ordinary C++ tests.
+__aicore__ inline uint32_t PrefetchBitmapWordsDevice(uint32_t history) {
+    return (history + 31U) / 32U;
+}
+
+__aicore__ inline uint32_t PrefetchStateStrideWordsDevice(uint32_t history) {
+    const uint32_t words = 16U + PrefetchBitmapWordsDevice(history);
+    return (words + 15U) & ~15U;
+}
+
 __aicore__ inline uint32_t PrefetchLoadU32(
     const __gm__ uint32_t* address, uint64_t index = 0) {
     return reinterpret_cast<const __gm__ volatile uint32_t*>(address)[index];
@@ -26,7 +37,7 @@ __aicore__ inline __gm__ PrefetchCandidateState* GetPrefetchCandidateState(
     const __gm__ PrefetchBindingsExt* ext, uint32_t row, uint32_t history) {
     auto base = reinterpret_cast<__gm__ uint32_t*>(ext->candidateState);
     return reinterpret_cast<__gm__ PrefetchCandidateState*>(
-        base + uint64_t(row) * PrefetchStateStrideWords(history));
+        base + uint64_t(row) * PrefetchStateStrideWordsDevice(history));
 }
 
 __aicore__ inline __gm__ PrefetchSlotRecord* GetPrefetchSlotRecords(
@@ -59,7 +70,7 @@ __aicore__ inline uint32_t BuildColdPrefetchCandidates(
     auto bitmap = reinterpret_cast<__gm__ uint32_t*>(state) + 16;
     auto candidates = reinterpret_cast<__gm__ uint32_t*>(ext->candidateBuffer) +
         uint64_t(row) * ext->candidateCapacity;
-    const uint32_t bitmapWords = PrefetchBitmapWords(history);
+    const uint32_t bitmapWords = PrefetchBitmapWordsDevice(history);
 
     for (uint32_t word = 0; word < bitmapWords; ++word) {
         PrefetchStoreU32(bitmap, word, 0);

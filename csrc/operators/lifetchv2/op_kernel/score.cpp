@@ -106,8 +106,10 @@ __aicore__ inline void RunLifetchV2Core(
         }
     }
     pipe.Destroy();
-    if ASCEND_IS_AIV && block >= schedule.FirstPostVector()) {
-        RunPost(args, schedule, block - schedule.FirstPostVector(), history, prefetchExt);
+    if ASCEND_IS_AIV {
+        if (block >= schedule.FirstPostVector()) {
+            RunPost(args, schedule, block - schedule.FirstPostVector(), history, prefetchExt);
+        }
     }
 }
 
@@ -170,7 +172,7 @@ extern "C" __global__ __aicore__ void lifetch_v2_reset_prefetch(
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
 
-        const uint32_t stateWords = lifetchv2::PrefetchStateStrideWords(history);
+        const uint32_t stateWords = lifetchv2::PrefetchStateStrideWordsDevice(history);
         auto stateWordsPtr = reinterpret_cast<__gm__ uint32_t*>(ext->candidateState) +
             uint64_t(row) * stateWords;
         ZeroPrefetchRange(stateWordsPtr, zeros, stateWords);
@@ -183,7 +185,7 @@ extern "C" __global__ __aicore__ void lifetch_v2_reset_prefetch(
 
         auto state = reinterpret_cast<__gm__ lifetchv2::PrefetchCandidateState*>(stateWordsPtr);
         state->generation = ext->generation;
-        state->bitmapWords = lifetchv2::PrefetchBitmapWords(history);
+        state->bitmapWords = lifetchv2::PrefetchBitmapWordsDevice(history);
         lifetchv2::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
         pipe.Destroy();
     }
