@@ -462,3 +462,55 @@ bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
 ```
 
 随后完成 KVAF Direct AIV Runtime 定向构建、CANN Device 编译和 A5 Native + Prefetch Disabled / Graph Replay / SQ-CQ 错误回归。全部通过后才进入 Prefetch Device Adapter 实现。最终目标仍是 `main-nextgen`，绝不直接合入 `main`。
+
+
+## 14. 2026-12-05 最新进展：P0-P2 Host CI 已通过，进入 A5 Device Gate
+
+### 14.1 main-nextgen 集成 PR
+
+- 集成分支：`experiment/lifetchv2-main-nextgen-prefetch-p1`
+- 目标：`main-nextgen`
+- Draft PR：[PR #4](https://github.com/zxdgongjue-spec/KVIP/pull/4)
+- 当前集成内容：P0 ABI Contract、P1 Queue Cursor、P2 Host Policy Oracle、Host Contract runner、A5 CANN Device build gate。
+- 关键保护：`post_group.h` 仅选择性移植 Cursor，不回退 NextGen `WeightedScoreRow / OrderWeightedScoreRows / WeightedScoreBoundary`。
+
+### 14.2 Host Contract CI 结果
+
+GitHub Actions 已在集成分支最新相关代码上通过：
+
+- 最新 PR Host CI：`47475140647`（PASS）
+- 最新 Push Host CI：`47475137112`（PASS）
+- 覆盖四项：P0 ABI、P1 Queue Ledger Model、Namespace include、P2 Policy Model。
+
+第一轮 CI 发现 P2 测试漏传 `slotCapacity` 参数，已修复；后续 CI 全部通过。Host CI 只证明 Ubuntu C++17 Host Contract，不代表 CANN Device 编译或 A5 Runtime 通过。
+
+### 14.3 A5 Gate 脚本
+
+集成分支新增：
+
+`tests/operators/lifetch/experiments/run_prefetch_p1_a5_gate.sh`
+
+执行：
+
+```bash
+bash tests/operators/lifetch/experiments/run_prefetch_p1_a5_gate.sh
+```
+
+脚本会校验集成分支名，运行四项 Host Contract，并用 CANN 9.2.1 / `Ascend950DT_9582` 配置编译 `lifetchv2` Device Library。脚本显式检查每一步返回码，不启用 errexit/nounset/pipefail。
+
+### 14.4 当前阻塞和功能边界
+
+当前仍没有真实 Prefetch Device WQE。以下仍未实现：
+
+- ScoreTopK 增量 Candidate Export / Tile Progress Producer；
+- Prefetch Service lane；
+- Candidate / Slot Reservation 与 FinalMiss 的真实共享策略；
+- Prefetch WQE → CQ → Resolver → Mapping Commit；
+- Extended Host Launch ABI / Workspace / Graph Replay Reset；
+- Native / NextGen × Prefetch OFF/ON A5 回归和端到端性能验证。
+
+### 14.5 下一步
+
+先在 A5 使用独立 worktree 同步集成分支，执行 `run_prefetch_p1_a5_gate.sh`。通过后完成 Native + Prefetch Disabled、Graph Replay、SQ/CQ Error / Timeout 回归。P1 Gate 通过后，继续 P3 Candidate Export 与 Prefetch Service 的真实 Device 接入。
+
+**PR #4 保持 Draft；禁止把当前 Host-only + Cursor scaffolding 宣称为完整 Prefetch，也不要在 CANN / A5 Gate 未通过前合入 main-nextgen。**
