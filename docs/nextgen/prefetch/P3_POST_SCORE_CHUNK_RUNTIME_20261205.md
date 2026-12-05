@@ -63,6 +63,8 @@ The Device Runtime calls the same `prefetch_policy::ComputeBudget()` used by the
 
 The current implementation uses one Prefetch epoch per row. It reserves physical slots by advancing the existing row cursor, writes the token-to-slot reservation into `pendingSlots`, and appends the token / destination to the same `uniqueTokens` / `destinations` arrays later consumed by LIDU mapping commit.
 
+Before reservation, the runtime validates the candidate source addresses against the Jetty's remote DDR range and validates the local output range against the entity's HBM bounds, using the same address limits as the FinalMiss path.
+
 The authoritative `tokenToSlot` and `slotToToken` maps are not committed during reservation.
 
 ### 2.4 WQE, CQ and FinalMiss
