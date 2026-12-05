@@ -337,7 +337,7 @@ bash tests/operators/lifetch/experiments/run_prefetch_p1_a5_gate.sh
 
 ## 8. 当前远端集成状态（2026-12-05 最新）
 
-- 已合入集成分支：`experiment/lifetchv2-main-nextgen-prefetch-p1`（PR #4）；后续验证/生产工作分支：`experiment/lifetchv2-main-nextgen-prefetch-runtime-integration`
+- 已合入集成分支：`experiment/lifetchv2-main-nextgen-prefetch-p1`（PR #4）；后续生产实现分支：`experiment/lifetchv2-main-nextgen-prefetch-device-integration`
 - 目标分支：`main-nextgen`
 - 基线：`main-nextgen @ e04e0e322b9f27af110ddbb590acca60ed2b7e30`
 - 相对目标分支无落后（Behind 0）；精确 Ahead 数以 PR #4 实时显示为准
@@ -403,3 +403,20 @@ SQ/CQ 模型覆盖生产 Direct AIV BatchGet 控制流的 CPU 模拟，包括 CQ
 
 **关于此前 RC=2：**原机器的 KVAF all-target build RC=2 尚未定位具体环境原因；但两个相关 CPU Model 目标在本次隔离 CI 中均 PASS。当前没有证据支持对 KVAF 源码添加 `kvaf_device::` 前缀，不应用该临时补丁。
 
+
+
+## 11. SQ/CQ Host Model 自动化门禁合入记录（2026-12-05）
+
+- PR：[#5 ci(prefetch): add pinned KVAF SQ-CQ Host Model gate](https://github.com/zxdgongjue-spec/KVIP/pull/5)
+- 状态：Closed / Merged
+- 合并方式：Squash
+- Merge Commit：`bfe536544f7205bca9e9eebc89074a8f70371454`
+- 合并时间：2026-12-05T10:22:30Z
+- Workflow：`.github/workflows/kvaf-sqcq-host-model.yml`
+- CI：[#47508822768](https://github.com/zxdgongjue-spec/KVIP/actions/runs/47508822768) 与 PR Check [#47508990376](https://github.com/zxdgongjue-spec/KVIP/actions/runs/47508990376)，均 Success。
+
+PR #5 将固定 KVAF revision 的 CPU-only SQ/CQ Host Model 验证纳入 KVIP 自动化：BatchGet CQ Error/Timeout/Queue Poison 模型与 Multi-FE Transport Mapping 模型均可在不安装 CANN/NPU、不修改 KVAF 源码的环境下编译和运行。
+
+**下一阶段仍未完成：**真实 A5 SQ/CQ 故障恢复验证，以及 Prefetch WQE → CQ → Resolver → Mapping Commit 生产闭环。Host Model PASS 不替代真实设备故障注入。
+
+后续生产实现工作分支从当前 `main-nextgen` HEAD 新建：`experiment/lifetchv2-main-nextgen-prefetch-device-integration`。旧验证分支 `experiment/lifetchv2-main-nextgen-prefetch-runtime-integration` 已用于 PR #5，不继续在其上叠加生产代码。
