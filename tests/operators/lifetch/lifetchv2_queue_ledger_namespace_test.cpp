@@ -16,6 +16,7 @@ void CheckGlobalLifetchV2NamespaceRemainsVisible() {
     lifetchv2::ScoreBindings bindings{};
     lifetchv2::ScoreTopK topk{};
     lifetchv2_queue_detail::QueueLedgerCursor cursor{};
+    static_assert(lifetchv2_queue_detail::kQueueRequestWindow == 2);
     cursor.Init(0);
     (void)bindings;
     (void)topk;
