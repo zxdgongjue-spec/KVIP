@@ -146,7 +146,7 @@ Cursor 仅在 Post Group 的 Q0 提交者上使用。Cursor 类型和 `kQueueReq
 
 **验证：**
 
-已在隔离 Linux C++17 Harness 对预算、候选过滤/去重、SQ/CQ Reserve、Generation/Epoch 状态门控和 Queue Poison 做 source-matched Host Smoke，结果 `PREFETCH_P2_POLICY_MODEL_SMOKE_PASS`。这不是 CANN Device 或 A5 验证；集成工作树中的仓库原生 P2 测试仍需重新编译执行。
+已在隔离 Linux C++17 Harness 对预算、候选过滤/去重、SQ/CQ Reserve、Generation/Epoch 状态门控和 Queue Poison 做 source-matched Host Smoke，结果 `PREFETCH_P2_POLICY_MODEL_SMOKE_PASS`。随后在 GitHub Actions 上对集成分支执行完整四项仓库 Host Contract，当前代码全部 PASS；这不是 CANN Device 或 A5 验证。
 
 统一执行四项 P0-P2 Host Contract：
 
@@ -158,7 +158,7 @@ bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
 
 ## 4. 当前验证状态
 
-本次远端源码移植后尚未在 A5 / CANN 环境执行编译。此前源分支曾有独立 Host Model 测试通过记录，但该历史结果不能代替当前集成分支复测。
+本次远端源码移植后，四项 Host Contract 已在 Ubuntu GitHub Actions 通过；尚未在 A5 / CANN 环境执行 Device 编译。Host CI 不能替代 A5 Device 验证。
 
 | 验证项 | 状态 |
 |---|---|
@@ -166,10 +166,10 @@ bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
 | P0 ABI Contract 移植 | 已完成 |
 | P1 Queue Cursor 移植 | 已完成 |
 | 保留 Weighted Score 调度 | 已做源码静态检查 |
-| 三项 Host Contract 在集成分支重编译 | 待执行 |
+| 四项 Host Contract 在 GitHub Actions 重编译/运行 | PASS（最新代码） |
 | KVAF Direct AIV Runtime 定向构建 | 待执行 |
 | KVAF 全量测试目标构建 | 之前因两个测试目标 namespace 错误失败，待隔离修复 |
-| P2 Host Policy Oracle | 已新增 | Budget / Candidate Union / Slot Generation / Poison 模型；C++17 source-matched smoke PASS，仓库原生测试待在集成工作树复跑 |
+| P2 Host Policy Oracle | 已新增并通过 Host CI | Budget / Candidate Union / Slot Generation / Poison 模型；四项仓库原生 Host Contract PASS |
 | CANN Device 编译 | 待执行 |
 | A5 Native + Prefetch Disabled 回归 | 待执行 |
 | Graph Replay / SQ-CQ Error / Timeout 回归 | 待执行 |
@@ -187,7 +187,20 @@ bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
 bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
 ```
 
-脚本不启用 errexit/nounset/pipefail；每个编译和测试步骤都单独检查返回码，失败立即打印 `STOP` 并退出，不会误报 PASS。脚本会单独编译并运行 ABI、Queue Ledger Model、匿名命名空间和 Policy Model 四项测试；使用唯一临时输出目录，遇到非空自定义输出目录会拒绝覆盖。
+脚本不启用 errexit/nounset/pipefail；每个编译和测试步骤都单独检查返回码，失败立即打印 `STOP` 并退出，不会误报 PASS。脚本会单独编译并运行 ABI、Queue Ledger Model、匿名命名空间和 Policy Model 四项测试；使用唯一临时输出目录，遇到非空自定义输出目录会拒绝覆盖。最新 Host CI 已通过：PR run `47474789988`、push run `47474785968`。
+
+
+## 5.1 A5 CANN Device 编译 Gate
+
+在独立集成 worktree 根目录运行：
+
+```bash
+bash tests/operators/lifetch/experiments/run_prefetch_p1_a5_gate.sh
+```
+
+脚本会先核对当前分支必须为 `experiment/lifetchv2-main-nextgen-prefetch-p1`，然后执行四项 Host Contract，再使用 CANN 9.2.1 / `Ascend950DT_9582` 配置编译 `lifetchv2` Device Library。默认输出在新的 `/tmp/lifetchv2-prefetch-p1-a5.*` 目录，不覆盖已有构建目录。可通过 `CANN_ROOT`、`SOC_VERSION`、`JOBS`、`OUT` 覆盖默认值。
+
+该 Gate 只证明当前 P1 Device Kernel 可编译；仍不等价于 Native Prefetch-OFF Runtime / Graph Replay / SQ-CQ 错误回归，更不代表 Prefetch ON 已接通。
 
 ## 6. Prefetch 最终功能尚需完成的部分
 
@@ -208,7 +221,7 @@ bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
 
 最终合入 `main-nextgen` 的准入条件：
 
-- 当前集成分支三项 Host Contract PASS；
+- 当前集成分支四项 Host Contract PASS；
 - KVAF Direct AIV 生产 Runtime 定向构建通过；
 - CANN Device 编译通过；
 - Native + Prefetch Disabled 的正确性、Graph Replay、SQ/CQ 回归通过；
@@ -233,10 +246,10 @@ PR #4 保持 Draft，不允许当作最终 Prefetch 合入。PR 的目标是 `ma
 
 ### 下一步唯一优先级
 
-先在目标 A5 工作树同步集成分支，然后执行：
+先在 A5 创建独立集成 worktree，再执行 Host + CANN P1 Gate：
 
 ```bash
-bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
+bash tests/operators/lifetch/experiments/run_prefetch_p1_a5_gate.sh
 ```
 
-四项仓库 Host Contract 通过后，继续 KVAF Direct AIV Runtime 定向构建、CANN Device 编译和 A5 Native + Prefetch Disabled / Graph Replay 回归。此 Gate 通过前不接入 Prefetch Doorbell。
+Gate 通过后，继续 KVAF Direct AIV Runtime 定向构建和 A5 Native + Prefetch Disabled / Graph Replay / SQ-CQ Error 回归。此 Gate 通过前不接入 Prefetch Doorbell。
