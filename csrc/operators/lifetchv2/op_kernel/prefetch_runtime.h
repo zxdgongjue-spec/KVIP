@@ -7,6 +7,20 @@
 
 namespace lifetchv2 {
 
+__aicore__ inline uint32_t PrefetchLoadU32(
+    const __gm__ uint32_t* address, uint64_t index = 0) {
+    GlobalTensor<uint32_t> value;
+    value.SetGlobalBuffer(const_cast<__gm__ uint32_t*>(address));
+    return value.GetValue(index);
+}
+
+__aicore__ inline void PrefetchStoreU32(
+    __gm__ uint32_t* address, uint64_t index, uint32_t value) {
+    GlobalTensor<uint32_t> output;
+    output.SetGlobalBuffer(address);
+    output.SetValue(index, value);
+}
+
 __aicore__ inline PrefetchCandidateState* GetPrefetchCandidateState(
     const __gm__ PrefetchBindingsExt* ext, uint32_t row, uint32_t history) {
     auto base = reinterpret_cast<__gm__ uint32_t*>(ext->candidateState);
@@ -47,7 +61,7 @@ __aicore__ inline uint32_t BuildColdPrefetchCandidates(
     const uint32_t bitmapWords = PrefetchBitmapWords(history);
 
     for (uint32_t word = 0; word < bitmapWords; ++word) {
-        bitmap[word] = 0;
+        PrefetchStoreU32(bitmap, word, 0);
     }
 
     uint32_t count = 0;
@@ -75,13 +89,13 @@ __aicore__ inline uint32_t BuildColdPrefetchCandidates(
     for (uint32_t rank = ext->prefetchRankStart; rank < maxValid; ++rank) {
         for (uint32_t q = 0; q < 4; ++q) {
             if (rank >= validCounts[q]) continue;
-            const uint32_t token = asc_ldcg(selected + (uint64_t(row) * 4 + q) * topk + rank);
+            const uint32_t token = PrefetchLoadU32(selected, (uint64_t(row) * 4 + q) * topk + rank);
             if (token >= history) {
                 ++invalid;
                 continue;
             }
 
-            const uint32_t mapped = asc_ldcg(tokenToSlot + token);
+            const uint32_t mapped = PrefetchLoadU32(tokenToSlot, token);
             if (mapped != kUnmapped) {
                 if (mapped >= resident) {
                     ++invalid;
@@ -91,7 +105,7 @@ __aicore__ inline uint32_t BuildColdPrefetchCandidates(
                 continue;
             }
 
-            const uint32_t pending = asc_ldcg(pendingSlots + token);
+            const uint32_t pending = PrefetchLoadU32(pendingSlots, token);
             if (pending != kUnmapped) {
                 if (pending >= resident) {
                     ++invalid;
@@ -103,14 +117,14 @@ __aicore__ inline uint32_t BuildColdPrefetchCandidates(
 
             const uint32_t word = token >> 5;
             const uint32_t bit = uint32_t{1} << (token & 31U);
-            const uint32_t seen = bitmap[word];
+            const uint32_t seen = PrefetchLoadU32(bitmap, word);
             if (seen & bit) {
                 ++duplicates;
                 continue;
             }
-            bitmap[word] = seen | bit;
+            PrefetchStoreU32(bitmap, word, seen | bit);
             if (count < ext->candidateCapacity) {
-                candidates[count++] = token;
+                PrefetchStoreU32(candidates, count++, token);
             } else {
                 ++truncated;
             }
@@ -153,21 +167,21 @@ __aicore__ inline bool ReservePrefetchSlots(
     auto candidates = reinterpret_cast<__gm__ uint32_t*>(ext->candidateBuffer) +
         uint64_t(row) * ext->candidateCapacity;
     auto records = GetPrefetchSlotRecords(ext, row);
-    slotBase = asc_ldcg(cursor);
+    slotBase = PrefetchLoadU32(cursor);
     if (slotBase > slotCapacity || count > slotCapacity - slotBase) {
         return false;
     }
 
     // Validate the entire reservation before changing any pending state.
     for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t token = asc_ldcg(candidates + i);
-        const uint32_t physical = asc_ldcg(lru + slotBase + i);
+        const uint32_t token = PrefetchLoadU32(candidates, i);
+        const uint32_t physical = PrefetchLoadU32(lru, slotBase + i);
         if (token >= history || physical >= resident ||
-            asc_ldcg(tokenToSlot + token) != kUnmapped ||
-            asc_ldcg(pendingSlots + token) != kUnmapped) {
+            PrefetchLoadU32(tokenToSlot, token) != kUnmapped ||
+            PrefetchLoadU32(pendingSlots, token) != kUnmapped) {
             return false;
         }
-        const uint32_t victim = asc_ldcg(slotToToken + physical);
+        const uint32_t victim = PrefetchLoadU32(slotToToken, physical);
         if (victim != kUnmapped &&
             (victim >= history || asc_ldcg(tokenToSlot + victim) != physical)) {
             return false;
@@ -175,12 +189,12 @@ __aicore__ inline bool ReservePrefetchSlots(
     }
 
     for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t token = asc_ldcg(candidates + i);
-        const uint32_t physical = asc_ldcg(lru + slotBase + i);
-        const uint32_t victim = asc_ldcg(slotToToken + physical);
-        pendingSlots[token] = physical;
-        uniqueTokens[slotBase + i] = token;
-        destinations[slotBase + i] = physical;
+        const uint32_t token = PrefetchLoadU32(candidates, i);
+        const uint32_t physical = PrefetchLoadU32(lru, slotBase + i);
+        const uint32_t victim = PrefetchLoadU32(slotToToken, physical);
+        PrefetchStoreU32(pendingSlots, token, physical);
+        PrefetchStoreU32(uniqueTokens, slotBase + i, token);
+        PrefetchStoreU32(destinations, slotBase + i, physical);
 
         auto& record = records[i];
         record.token = token;
@@ -196,7 +210,7 @@ __aicore__ inline bool ReservePrefetchSlots(
             sizeof(uint32_t));
     }
 
-    cursor[0] = slotBase + count;
+    PrefetchStoreU32(cursor, 0, slotBase + count);
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(cursor), sizeof(uint32_t));
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(uniqueTokens + slotBase),
         uint64_t(count) * sizeof(uint32_t));

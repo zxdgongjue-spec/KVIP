@@ -217,7 +217,7 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
 
     auto cursor = reinterpret_cast<__gm__ uint32_t*>(args->postState) +
         uint64_t(row) * kStateWords + kCursorLine * kPostWords;
-    const uint32_t slotsReserved = asc_ldcg(cursor);
+    const uint32_t slotsReserved = PrefetchLoadU32(cursor);
     const uint32_t slotCapacity = ext->slotCapacity < args->lruCount
         ? ext->slotCapacity : args->lruCount;
     const prefetch_policy::BudgetInput budgetInput{
