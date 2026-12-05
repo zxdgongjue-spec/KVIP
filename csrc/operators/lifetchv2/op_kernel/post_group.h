@@ -474,8 +474,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 for (uint32_t i = 0; i < kQueries; ++i) {
                     status |= control.GetValue(i);
                 }
-                const auto prefetchState = GetPrefetchCandidateState(prefetchExt, row, history);
-                prefetchCount = prefetchState->admittedCount;
+                if (prefetchExt->candidateState) {
+                    const auto prefetchState = GetPrefetchCandidateState(prefetchExt, row, history);
+                    prefetchCount = prefetchState->admittedCount;
+                }
             }
 
             Duplicate(control, 0U, 16);
@@ -625,7 +627,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     }
     const auto completion = windowError ? CqDrainResult{windowError, 0, 0} :
         DrainQueue(entity, queue, queueLedger.pendingCount);
-    if (prefetchExt && !q) {
+    if (prefetchExt && !q && prefetchExt->candidateState &&
+        prefetchExt->slotRecords && prefetchExt->queueLedger && prefetchExt->maxEpochs) {
         MarkPrefetchGroupRecords(prefetchExt, schedule.batch, history, group,
             completion.error ? PrefetchLedgerState::Failed : PrefetchLedgerState::Completed);
     }
@@ -685,7 +688,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             PublishPost(state + q * kPostWords, MappingCommitted,
                 status, rowMisses[row], uint32_t(completion.error));
             WaitPost(state, MappingCommitted, kQueries, control);
-            if (prefetchExt && !q) {
+            if (prefetchExt && !q && prefetchExt->candidateState && prefetchExt->slotRecords) {
                 FinalizePrefetchRow(prefetchExt, row, history, status);
             }
 
