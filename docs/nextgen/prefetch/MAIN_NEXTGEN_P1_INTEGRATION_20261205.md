@@ -174,7 +174,8 @@ bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
 | P2 Host Policy Oracle | 已新增并通过 Host CI | Budget / Candidate Union / Slot Generation / Poison 模型；四项仓库原生 Host Contract PASS |
 | CANN Device 编译 | PASS（2026-12-05，CANN 9.2.1 / Ascend950DT_9582） |
 | A5 Native FinalMiss-only 功能正确性 | PASS，11/11（2026-12-05） |
-| Graph Replay / SQ-CQ Error / Timeout 回归 | 待执行 |
+| Native Graph Capture/Replay 正确性 | PASS（11 项 check 均执行 NPUGraph capture/replay；Stateful 另执行 retained-cache replay） |
+| SQ/CQ Error / Timeout / Queue Poison 故障恢复 | 待执行 |
 | Prefetch ON / WQE / CQ / Resolver / Mapping Commit | 尚未实现生产闭环 |
 | Prefetch Device WQE 接入 | 未实现 |
 | Candidate / Resolver / Slot 状态闭环 | 未实现 |
@@ -259,7 +260,9 @@ python scripts/build.py \
 
 **服务检查说明：**机器未安装 `ss`，因此 `ss -ltnp` 检查无法执行；随后以 `--kvaf-server 127.0.0.1:28885` 运行的 URMA 测试完成 11/11。服务连通性由测试运行结果支持，不引用缺失的 `ss` 输出。
 
-**本轮未覆盖：**Graph Capture/Replay、SQ/CQ Error/Timeout、KVAF Direct AIV 生产 Runtime 专项构建，以及 Prefetch ON 的真实 WQE 提交和 CQ→Resolver→Mapping Commit 闭环。
+**Graph Capture/Replay 覆盖：**本轮 check 调用的 measure_v2_case() 会创建 NPUGraph，在 torch.npu.graph(...) 中捕获 submit()，执行 graph.replay() warmup，并通过 replay_graph_samples() 执行 measured replay；Stateful 场景还会在首次提交后额外执行 retained-cache replay，确认不会再次 Fetch。对应源码：v2_bench.py 第 442–457 行。因本轮是 correctness check，不能将 N=0 的汇总计时作为性能结果。
+
+**本轮仍未覆盖：**SQ/CQ Error、Timeout、Queue Poison、队列 Drain/Reset 故障恢复，以及 Prefetch ON 的真实 WQE 提交和 CQ→Resolver→Mapping Commit 闭环。KVAF Direct AIV 生产 Runtime 构建证据见 §4.2。
 
 ## 5. Host Contract 复测命令
 
@@ -328,13 +331,13 @@ PR #4 保持 Draft，不允许当作最终 Prefetch 合入。PR 的目标是 `ma
 
 ### 下一步唯一优先级
 
-Host Contract、CANN Device 编译、KVAF Direct AIV 生产 Runtime 构建和 A5 Native FinalMiss-only 11/11 功能正确性 Gate 均已通过。下一步不重复已通过的构建和基础矩阵，转向：
+Host Contract、CANN Device 编译、KVAF Direct AIV 生产 Runtime 构建、A5 Native FinalMiss-only 11/11 正确性和本轮 NPUGraph Capture/Replay 正确性均已通过。下一步不重复已通过的构建与图回放基本矩阵，转向：
 
-1. **Graph Capture/Replay Native FinalMiss-only 回归**，确认 P1 Queue Cursor 与 KVAF 权威 Queue State 跨 Invocation / Replay 一致。
-2. **SQ/CQ 生命周期故障回归**：CQ Error、Timeout、Queue Poison、队列 Drain、Reset，并验证失败后队列与 Slot 状态不会被错误复用。
+1. **SQ/CQ 生命周期故障回归**：CQ Error、Timeout、Queue Poison、队列 Drain、Reset，并验证失败后队列与 Slot 状态不会被错误复用。
+2. 对 SQ/CQ 故障路径完成 Host/Device 证据审查，确认 P1 Queue Cursor 不会在 CQE 失败或 Graph Replay Reset 后错误复用状态。
 3. 上述 OFF 路径 Gate 通过后，再实现 Prefetch WQE → CQ → Resolver → Mapping Commit 的真实 Device/Host 接入。
 4. 最后执行 Native / NextGen × Prefetch OFF/ON 正确性和端到端性能对比，明确 Prefetch 提前覆盖收益、额外 Host/SQ/CQ 开销及 Final Miss 尾延迟。
 
-在完成 SQ/CQ 与 Graph Replay Gate 前不接 Prefetch Doorbell。KVAF 全量测试目标的 namespace 编译问题保留为独立非阻塞事项，不修改 KVAF 主仓。
+在完成 SQ/CQ 故障恢复 Gate 前不接 Prefetch Doorbell。KVAF 全量测试目标的 namespace 编译问题保留为独立非阻塞事项，不修改 KVAF 主仓。
 
 本轮 Native 11/11 的日志目录见 §4.1；KVAF Direct AIV 构建证据见 §4.2。PR #4 继续保持 Draft，目标始终是 `main-nextgen`，不得改向 `main`。
