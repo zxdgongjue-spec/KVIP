@@ -59,14 +59,22 @@ __aicore__ inline uint32_t BuildColdPrefetchCandidates(
     const uint32_t keyLength = keyLengths[row] < history ? keyLengths[row] : history;
     const uint32_t activeQueries = queryLengths[row] < 4 ? queryLengths[row] : 4;
 
+    uint32_t validCounts[4] = {0, 0, 0, 0};
+    uint32_t maxValid = 0;
     for (uint32_t q = 0; q < 4; ++q) {
         const uint32_t visible = q < activeQueries
             ? (queryEnds ? (keyLength < queryEnds[row * 4 + q] ? keyLength : queryEnds[row * 4 + q])
                          : keyLength)
             : 0;
-        const uint32_t valid = visible < topk ? visible : topk;
-        const uint32_t begin = ext->prefetchRankStart < valid ? ext->prefetchRankStart : valid;
-        for (uint32_t rank = begin; rank < valid; ++rank) {
+        validCounts[q] = visible < topk ? visible : topk;
+        if (validCounts[q] > maxValid) maxValid = validCounts[q];
+    }
+
+    // Rank-major traversal prevents the bounded candidate buffer from
+    // starving Q1..Q3 when the admission budget is smaller than the union.
+    for (uint32_t rank = ext->prefetchRankStart; rank < maxValid; ++rank) {
+        for (uint32_t q = 0; q < 4; ++q) {
+            if (rank >= validCounts[q]) continue;
             const uint32_t token = asc_ldcg(selected + (uint64_t(row) * 4 + q) * topk + rank);
             if (token >= history) {
                 ++invalid;
