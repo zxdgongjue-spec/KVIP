@@ -184,44 +184,10 @@ bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
 在集成工作树根目录运行：
 
 ```bash
-set +e
-set +u
-set +o pipefail
-
-ROOT="$(git rev-parse --show-toplevel)"
-ROOT_RC=$?
-if [ "$ROOT_RC" -ne 0 ]; then
-  echo "STOP: ROOT_RESOLUTION_FAILED rc=$ROOT_RC" >&2
-  exit 2
-fi
-OUT="$(mktemp -d /tmp/lifetchv2-prefetch-p1.XXXXXX)"
-CXX="${CXX:-c++}"
-
-"$CXX" -std=c++17 -Wall -Wextra -Werror \
-  -I "$ROOT/csrc/operators/lifetchv2/include" \
-  "$ROOT/tests/operators/lifetch/lifetchv2_prefetch_contract_test.cpp" \
-  -o "$OUT/prefetch_contract"
-
-"$CXX" -std=c++17 -Wall -Wextra -Werror \
-  -I "$ROOT/csrc/operators/lifetchv2/include" \
-  -I "$ROOT/csrc/operators/lifetchv2/op_kernel" \
-  "$ROOT/tests/operators/lifetch/lifetchv2_prefetch_queue_ledger_model_test.cpp" \
-  -o "$OUT/prefetch_queue_model"
-
-"$CXX" -std=c++17 -Wall -Wextra -Werror \
-  -I "$ROOT/csrc/operators/lifetchv2/op_kernel" \
-  "$ROOT/tests/operators/lifetch/lifetchv2_queue_ledger_namespace_test.cpp" \
-  -o "$OUT/queue_ledger_namespace"
-
-"$OUT/prefetch_contract"
-"$OUT/prefetch_queue_model"
-"$OUT/queue_ledger_namespace"
-
-echo "PREFETCH_P1_HOST_CONTRACT_ALL_PASS"
-echo "OUTPUT_DIR=$OUT"
+bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
 ```
 
-这组测试通过后，仍然必须执行 CANN Device 编译和 A5 Native OFF 回归，才能证明 Cursor 重构未改变设备侧原生 Final Miss 行为。
+脚本不启用 errexit/nounset/pipefail；每个编译和测试步骤都单独检查返回码，失败立即打印 `STOP` 并退出，不会误报 PASS。脚本会单独编译并运行 ABI、Queue Ledger Model、匿名命名空间和 Policy Model 四项测试；使用唯一临时输出目录，遇到非空自定义输出目录会拒绝覆盖。
 
 ## 6. Prefetch 最终功能尚需完成的部分
 
