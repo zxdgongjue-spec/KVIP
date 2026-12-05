@@ -3,11 +3,10 @@
 - 日期：2026-12-05
 - 仓库：`zxdgongjue-spec/KVIP`
 - 当前分支：`experiment/lifetchv2-prefetch-dualpath-p0`
-- 当前分支 HEAD（本文档提交后）：`d52450bd91641f4634becc1069286284ee7e34b1`
-- 文档提交前代码基线 HEAD：`f1943144b4e78ecc9f6c74ec1816d0ff57a23311`
-- 本文档提交：`d52450bd91641f4634becc1069286284ee7e34b1`
+- 交接快照的代码基线 HEAD：`f1943144b4e78ecc9f6c74ec1816d0ff57a23311`
 - 对比基线：`main @ 4f2624d87b174312e00cb8306eb0a09da1f9ddeb`
-- 分支状态：相对 main **ahead 16 / behind 0**
+- 快照时分支状态：相对 main **ahead 15 / behind 0**；之后仅追加本文档及其元数据校正文档提交，不修改功能代码。
+- 最新分支 HEAD：以新会话执行 `git rev-parse HEAD` 为准，避免文档提交 SHA 自引用。
 - KVAF 依赖版本：`54b5fd0b4703ed849467f357cfaca9f499236798`
 - KVAF 工作树：`/home/z00945955/Fuse/gitcode_proj/worktrees/KVAF-lifetchv2-pinned-54b5fd0`
 - KVIP 工作树：`/home/z00945955/Fuse/gitcode_proj/worktrees/KVIP-lifetchv2-prefetch-dualpath-p0`
@@ -48,9 +47,8 @@
 
 `experiment/lifetchv2-prefetch-dualpath-p0`
 
-- 当前 HEAD（本文档提交后）：`d52450bd91641f4634becc1069286284ee7e34b1`
-- 文档提交前最近的代码/审计提交：`f1943144b4e78ecc9f6c74ec1816d0ff57a23311`（`docs(prefetch): correct P1 host contract build commands`）
-- 与 main 对比：ahead 16 / behind 0。
+- 交接快照的代码基线 HEAD：`f1943144b4e78ecc9f6c74ec1816d0ff57a23311`（`docs(prefetch): correct P1 host contract build commands`）
+- 快照时与 main 对比：ahead 15 / behind 0；其后增加的提交仅更新本交接文档，不改变功能代码。
 - 本分支目前包含 P0 Contract、P1 Queue Ledger / Cursor、Host Model、命名空间回归测试和阶段审计文档。
 - 本分支没有修改 main，也没有合并 NextGen Planner 分支。
 
