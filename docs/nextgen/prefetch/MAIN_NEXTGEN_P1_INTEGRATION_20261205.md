@@ -252,7 +252,7 @@ echo "OUTPUT_DIR=$OUT"
 - 集成分支：`experiment/lifetchv2-main-nextgen-prefetch-p1`
 - 目标分支：`main-nextgen`
 - 基线：`main-nextgen @ e04e0e322b9f27af110ddbb590acca60ed2b7e30`
-- 相对目标分支：Ahead 28 / Behind 0
+- 相对目标分支：Ahead 29 / Behind 0
 - 当前 Draft PR：[#4](https://github.com/zxdgongjue-spec/KVIP/pull/4)
 - 当前功能边界：P0 ABI、P1 Queue Cursor、P2 Host Policy Oracle 已进入集成分支；尚未提交 Prefetch Device WQE。
 
