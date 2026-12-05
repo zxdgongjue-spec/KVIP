@@ -36,6 +36,41 @@ enum class PrefetchSlotState : uint32_t {
     Failed = 6,
 };
 
+enum class PrefetchLedgerState : uint32_t {
+    Empty = 0,
+    Submitted = 1,
+    Completed = 2,
+    Failed = 3,
+};
+
+// One cache-line header followed by a history-sized token deduplication bitmap.
+// The bitmap starts immediately after this header; each row is 64-byte aligned.
+struct alignas(64) PrefetchCandidateState {
+    uint32_t generation;
+    uint32_t epoch;
+    uint32_t candidateCount;
+    uint32_t admittedCount;
+    uint32_t invalidCount;
+    uint32_t duplicateCount;
+    uint32_t truncatedCount;
+    uint32_t status;
+    uint32_t completedCount;
+    uint32_t flags;
+    uint32_t bitmapWords;
+    uint32_t reserved[5];
+};
+static_assert(sizeof(PrefetchCandidateState) == 64);
+static_assert(alignof(PrefetchCandidateState) == 64);
+
+constexpr uint32_t PrefetchBitmapWords(uint32_t history) {
+    return (history + 31U) / 32U;
+}
+
+constexpr uint32_t PrefetchStateStrideWords(uint32_t history) {
+    const uint32_t words = 16U + PrefetchBitmapWords(history);
+    return (words + 15U) & ~15U;
+}
+
 enum PrefetchWorkFlags : uint32_t {
     PrefetchWorkNone = 0,
     PrefetchWorkEmpty = 1U << 0,
@@ -139,12 +174,16 @@ struct alignas(128) PrefetchBindingsExt {
     uint32_t finalFetchCqReserve;
     uint32_t maxEpochs;
 
-    uint64_t reserved[2];
+    uint32_t generation;
+    uint32_t prefetchRankStart;
+    uint64_t reserved;
 };
 static_assert(sizeof(PrefetchBindingsExt) == 128);
 static_assert(alignof(PrefetchBindingsExt) == 128);
 static_assert(offsetof(PrefetchBindingsExt, workPlan) == 32);
 static_assert(offsetof(PrefetchBindingsExt, queueLedger) == 72);
 static_assert(offsetof(PrefetchBindingsExt, candidateCapacity) == 80);
+static_assert(offsetof(PrefetchBindingsExt, generation) == 112);
+static_assert(offsetof(PrefetchBindingsExt, prefetchRankStart) == 116);
 
 }  // namespace lifetchv2
