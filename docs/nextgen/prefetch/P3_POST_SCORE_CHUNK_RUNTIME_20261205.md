@@ -192,3 +192,18 @@ Fix committed as `15fd6162f109d0e6f14759cbd541e1f4e8ce8f36`:
 - Rewrote the AIV post-lane condition as the established nested form: `if ASCEND_IS_AIV { if (block >= ...) { ... } }`.
 
 CI on the exact commit `15fd6162f109d0e6f14759cbd541e1f4e8ce8f36` passed both the LIFetchV2 Prefetch Host Contract and KVAF Direct AIV SQ-CQ Host Model workflows. The A5 CCE Device rebuild is still pending; this commit is not yet a Device compile or runtime PASS.
+
+## 9. A5 compile round 3 — Device compile passes; preprocess merge reruns and fails
+
+The A5 gate at commit `3834cf331f46d5a69414294452896810ab03ba18` passed:
+
+- Host Contract and Python syntax checks;
+- CMake configure and Score precompile;
+- AIC and AIV compilation in the `lifetchv2_preprocess` stage;
+- the independent `lifetchv2` static library build, including AIC/AIV device objects and host stub.
+
+The gate then failed while building `lifetchv2_bridge`. The log shows that after the standalone `lifetchv2` target completed, the build entered `lifetchv2_precompile` and `lifetchv2_preprocess` a second time. During this second preprocess pass, `ld.lld` reported `unknown file type` for the existing `aic_obj/.../score.cpp.o` and `aiv_obj/.../score.cpp.o` files at the `merge_aic_obj_text` / `merge_aiv_obj_text` steps.
+
+The build gate had explicitly requested both `lifetchv2` and `lifetchv2_bridge`, even though the bridge links the `lifetchv2` target and CMake already builds that dependency. The gate was changed to request only `lifetchv2_bridge`, allowing CMake to build its dependency graph once. This is a build orchestration correction, not a Device source change.
+
+**Verification still required:** rerun the A5 gate from a fresh, empty output directory on this commit. Confirm that the preprocess merge is executed once and that the bridge links and exports `lifetch_v2_prefetch_launch`. If the same `unknown file type` error remains on the first preprocess pass, inspect the generated `build.make` commands and the AIC/AIV object file types; do not make further source edits based on the current log alone.

@@ -96,7 +96,10 @@ if [ "$RC" -ne 0 ]; then
   exit "$RC"
 fi
 
-cmake --build "$BUILD_DIR" --target lifetchv2 lifetchv2_bridge --parallel "$JOBS"
+# lifetchv2_bridge links lifetchv2 and therefore builds it as a dependency.
+# Requesting both targets explicitly made the AscendC preprocess target run twice;
+# its in-place AIC/AIV merge outputs are not safe to feed through that merge again.
+cmake --build "$BUILD_DIR" --target lifetchv2_bridge --parallel "$JOBS"
 RC=$?
 if [ "$RC" -ne 0 ]; then
   echo "STOP: LIFETCHV2_PREFETCH_DEVICE_OR_BRIDGE_BUILD_FAILED rc=$RC" >&2
