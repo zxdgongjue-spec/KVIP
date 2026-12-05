@@ -600,13 +600,27 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
                        padded_tokens=config.history)
     native.reverse_initial.copy_(initial_inverse)
     prepare_native_bitmap(torch, native)
-    policy = SlotLRU()
-    policy.resize(resident, resident)
-    policy.commit(torch.arange(seeded, dtype=torch.int32).numpy())
-    preferred = torch.as_tensor(policy.slots[0], device=device)
-    for row in range(config.batch):
-        native.preferred[row].copy_(preferred)
-        seed_native_bitmap(torch, native, row, policy.bitmap[0])
+    all_hit_fixture = (
+        config.history == TOPK
+        and resident == TOPK
+        and bool(torch.all(initial_map >= 0).item())
+        and bool(torch.all(initial_inverse >= 0).item())
+    )
+    if all_hit_fixture:
+        # LIDU interprets a set bitmap bit as miss-slot membership: a mapped
+        # token whose slot bit is set is deliberately reclassified as a miss.
+        # A full-capacity LRU returns all TOPK slots as victims, which would
+        # turn this all-hit fixture into TOPK misses. No eviction candidates
+        # are needed when every logical token is already resident.
+        native.bitmap.zero_()
+    else:
+        policy = SlotLRU()
+        policy.resize(resident, resident)
+        policy.commit(torch.arange(seeded, dtype=torch.int32).numpy())
+        preferred = torch.as_tensor(policy.slots[0], device=device)
+        for row in range(config.batch):
+            native.preferred[row].copy_(preferred)
+            seed_native_bitmap(torch, native, row, policy.bitmap[0])
 
     selected = None
     counts = None
