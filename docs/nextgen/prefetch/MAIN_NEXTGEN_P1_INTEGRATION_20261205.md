@@ -158,7 +158,9 @@ bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
 
 ## 4. 当前验证状态
 
-本次远端源码移植后，四项 Host Contract 已在 Ubuntu GitHub Actions 通过；尚未在 A5 / CANN 环境执行 Device 编译。Host CI 不能替代 A5 Device 验证。
+截至 2026-12-05，本分支已完成四项 Host Contract、A5 CANN Device 编译，以及 A5 Native FinalMiss-only 功能正确性回归。最新 Host CI run `47505153803` 成功；A5 Native 完整回归 `FULL_NATIVE_RC=0`，11/11 项正确性检查通过。
+
+**当前验证边界：**Native 回归证明现有 FinalMiss / URMA 路径在本轮矩阵中正确，不证明 Prefetch WQE 已经提交，也不证明 Prefetch 与 Score 重叠或有端到端性能收益。该次 check 模式没有产生计时样本（Serial/Fused 的 N=0），因此只能记为正确性 PASS。
 
 | 验证项 | 状态 |
 |---|---|
@@ -167,17 +169,59 @@ bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
 | P1 Queue Cursor 移植 | 已完成 |
 | 保留 Weighted Score 调度 | 已做源码静态检查 |
 | 四项 Host Contract 在 GitHub Actions 重编译/运行 | PASS（最新代码） |
-| KVAF Direct AIV Runtime 定向构建 | 待执行 |
+| KVAF Direct AIV 生产 Runtime 定向构建 | 待执行；不能用 CPU Service / 通用 NPU Runtime 编译替代 |
 | KVAF 全量测试目标构建 | 之前因两个测试目标 namespace 错误失败，待隔离修复 |
 | P2 Host Policy Oracle | 已新增并通过 Host CI | Budget / Candidate Union / Slot Generation / Poison 模型；四项仓库原生 Host Contract PASS |
-| CANN Device 编译 | 待执行 |
-| A5 Native + Prefetch Disabled 回归 | 待执行 |
+| CANN Device 编译 | PASS（2026-12-05，CANN 9.2.1 / Ascend950DT_9582） |
+| A5 Native FinalMiss-only 功能正确性 | PASS，11/11（2026-12-05） |
 | Graph Replay / SQ-CQ Error / Timeout 回归 | 待执行 |
+| Prefetch ON / WQE / CQ / Resolver / Mapping Commit | 尚未实现生产闭环 |
 | Prefetch Device WQE 接入 | 未实现 |
 | Candidate / Resolver / Slot 状态闭环 | 未实现 |
 | Tile Progress / 增量 TopK | 未实现 |
 | Extended Host Launch ABI | 未实现 |
 | NextGen + Prefetch 联合回归 | 未执行 |
+
+### 4.1 A5 Native FinalMiss-only 功能正确性回归（2026-12-05）
+
+**代码版本与环境**
+- KVIP HEAD：`d216503cd3b3730da76858ae6ee9681524becd08`
+- CANN：`/usr/local/Ascend/cann-9.2.1`
+- Python：`/usr/local/python3.12.13/bin/python3`
+- NPU Device：4
+- KVAF 服务端点：`127.0.0.1:28885`
+- KVAF 固定构建根目录：`/tmp/KVAF-prefetch-p1-pinned-54b5fd0-20261205`
+- `batch-per-round=8`，`post-aiv-count=16`
+- 运行入口：`tests/operators/lifetch/test_lifetch.py check --operator lifetchv2 --transport urma`
+
+**All-Hit 定向复测**
+- 命令退出码：`ALL_HIT_RC=0`
+- 结果：`PASS 1/1`
+- 耗时：8.8 秒
+- 输出目录：`/tmp/lifetchv2-prefetch-p1-allhit-d216503/20261205_174026_28219_370080`
+
+**完整 Native 回归**
+- 命令退出码：`FULL_NATIVE_RC=0`
+- 结果：`Completed 11/11; correctness PASS 11/11`
+- 输出目录：`/tmp/lifetchv2-prefetch-p1-full.B9B1to/20261205_174109_28473_547180`
+
+| 测试 | 配置 | 结果 |
+|---|---|---|
+| Init | Miss 5%，BS1 | PASS |
+| Basic | Miss 10%，BS1/2/4/8/16 | PASS |
+| Basic | Miss 5%，BS32 | PASS |
+| All-Hit | Miss 0%，BS2 | PASS |
+| All-Miss | Miss 100%，BS2 | PASS |
+| Boundary Regular | Miss 10%，BS2 | PASS |
+| Stateful | Miss 100%，BS2 | PASS |
+
+本轮最初的 All-Hit 失败已定位为测试夹具把 full-capacity LRU Victim Bitmap 错误用于 All-Hit：LIDU 将置位的 miss-slot membership bit 解释为强制 Miss。提交 `d216503` 后，只有满足 `history == TOPK && resident == TOPK` 且 forward/reverse map 全有效的 All-Hit 夹具清空 bitmap；其他场景继续沿用 SlotLRU。独立 All-Hit 与完整 11 项回归均通过。
+
+**计时限制：**本轮使用 correctness check，汇总中的 Serial/Fused timing 均为 `-`，样本数 N=0。不得将这组结果作为性能数据或 Prefetch 性能收益证据。
+
+**服务检查说明：**机器未安装 `ss`，因此 `ss -ltnp` 检查无法执行；随后以 `--kvaf-server 127.0.0.1:28885` 运行的 URMA 测试完成 11/11。服务连通性由测试运行结果支持，不引用缺失的 `ss` 输出。
+
+**本轮未覆盖：**Graph Capture/Replay、SQ/CQ Error/Timeout、KVAF Direct AIV 生产 Runtime 专项构建，以及 Prefetch ON 的真实 WQE 提交和 CQ→Resolver→Mapping Commit 闭环。
 
 ## 5. Host Contract 复测命令
 
@@ -246,10 +290,11 @@ PR #4 保持 Draft，不允许当作最终 Prefetch 合入。PR 的目标是 `ma
 
 ### 下一步唯一优先级
 
-先在 A5 创建独立集成 worktree，再执行 Host + CANN P1 Gate：
+Host Contract、CANN Device 编译和 A5 Native FinalMiss-only 11/11 功能正确性 Gate 已通过。下一步不重复编译或重跑已通过的基本矩阵，转向：
 
-```bash
-bash tests/operators/lifetch/experiments/run_prefetch_p1_a5_gate.sh
-```
+1. **KVAF Direct AIV 生产 Runtime 定向构建**，明确确认实际编入 Direct AIV AccessOperator、BatchPut/BatchGet 与 NPU Pull 所需组件；CPU Service 编译成功不能替代该 Gate。
+2. **SQ/CQ 生命周期故障回归**：CQ Error、Timeout、Queue Poison、队列 Drain、Graph Replay Reset，并验证失败后队列与 Slot 状态不会被错误复用。
+3. **Graph Capture/Replay Native FinalMiss-only 回归**，确认 P1 Queue Cursor 与 KVAF 权威 Queue State 跨 Invocation / Replay 一致。
+4. 上述 Gate 通过后，再进入 Prefetch WQE → CQ → Resolver → Mapping Commit 的真实 Device/Host 接入；在此之前不接 Prefetch Doorbell。
 
-Gate 通过后，继续 KVAF Direct AIV Runtime 定向构建和 A5 Native + Prefetch Disabled / Graph Replay / SQ-CQ Error 回归。此 Gate 通过前不接入 Prefetch Doorbell。
+本轮 Native 11/11 的日志目录见 §4.1。PR #4 继续保持 Draft，目标始终是 `main-nextgen`，不得改向 `main`。
