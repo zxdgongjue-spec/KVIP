@@ -1,0 +1,94 @@
+name: KVAF Direct AIV SQ-CQ Host Model
+
+on:
+  push:
+    branches:
+      - experiment/lifetchv2-main-nextgen-prefetch-runtime-integration
+  pull_request:
+    branches:
+      - main-nextgen
+    paths:
+      - ".github/workflows/kvaf-sqcq-host-model.yml"
+      - "docs/nextgen/prefetch/**"
+      - "csrc/operators/lifetchv2/**"
+      - "tests/operators/lifetch/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kvaf-sqcq-host-model:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout KVIP integration branch
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned KVAF source
+        uses: actions/checkout@v4
+        with:
+          repository: zxdgongjue-spec/KVAF
+          ref: 54b5fd0b4703ed849467f357cfaca9f499236798
+          path: kvaf
+          persist-credentials: false
+
+      - name: Record compiler and source revision
+        shell: bash
+        run: |
+          set +e
+          set +u
+          set +o pipefail
+          cmake --version
+          c++ --version
+          git -C kvaf rev-parse HEAD
+          test "$(git -C kvaf rev-parse HEAD)" = "54b5fd0b4703ed849467f357cfaca9f499236798"
+
+      - name: Configure CPU-only KVAF model tests
+        shell: bash
+        run: |
+          set +e
+          set +u
+          set +o pipefail
+          cmake -S kvaf -B kvaf-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DKVAF_BUILD_PYTHON=OFF \
+            -DKVAF_BUILD_REMOTE_CPU_SERVICE=OFF \
+            -DKVAF_ENABLE_CPU_OFFLOAD=OFF \
+            -DKVAF_ENABLE_AIV_BATCH_GET=OFF \
+            -DKVAF_ENABLE_AIV_BATCH_PUT=OFF \
+            -DKVAF_ENABLE_NPU_PULL=OFF \
+            -DKVAF_ENABLE_AICPU_URMA=OFF \
+            -DKVAF_ENABLE_AICPU_CPU_PUSH=OFF
+
+      - name: Build Direct BatchGet SQ-CQ Host Model
+        shell: bash
+        run: |
+          set +e
+          set +u
+          set +o pipefail
+          cmake --build kvaf-build --target kvaf_batch_get_window_model_test --parallel 2
+
+      - name: Run CQ Error, Timeout and Queue Poison model
+        shell: bash
+        run: |
+          set +e
+          set +u
+          set +o pipefail
+          ctest --test-dir kvaf-build -R '^batch_get_window_model$' --output-on-failure
+
+      - name: Build multi-FE transport mapping model
+        shell: bash
+        run: |
+          set +e
+          set +u
+          set +o pipefail
+          cmake --build kvaf-build --target kvaf_multi_fe_kernel_test --parallel 2
+
+      - name: Run multi-FE transport mapping model
+        shell: bash
+        run: |
+          set +e
+          set +u
+          set +o pipefail
+          ctest --test-dir kvaf-build -R '^multi_fe_kernel$' --output-on-failure
