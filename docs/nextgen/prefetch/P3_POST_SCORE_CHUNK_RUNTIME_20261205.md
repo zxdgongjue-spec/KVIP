@@ -69,7 +69,7 @@ The authoritative `tokenToSlot` and `slotToToken` maps are not committed during 
 
 Prefetch WQEs are built with the existing `LoadPostChunk()` and `SubmitTerminalWqes()` functions. They use the existing Q0 Jetty, KVAF entity, queue state, SQ producer index, CQ consumer index, and `QueueLedgerCursor`. No second SQ head, CQ consumer, or KVAF protocol is introduced.
 
-To keep the initial implementation conservative, before admitting a new row's Prefetch batch Q0 drains any pending batches from the preceding row on that Jetty. The current row then has room for one Prefetch request and the FinalMiss request while retaining one CQ request slot for FinalMiss. This is a correctness-first serialization boundary; it is not the final throughput-optimized service schedule.
+To keep the initial implementation conservative, before admitting a new row's Prefetch batch Q0 drains any pending batches from the preceding row on that Jetty. The current row then has room for one Prefetch request and the FinalMiss request while retaining one CQ request slot for FinalMiss. If an unusually large FinalMiss batch still cannot fit in the remaining SQ after Prefetch, Q0 drains the pending window before submitting FinalMiss; if SQ capacity is still insufficient, the row fails with `QueueCapacity`. This is a correctness-first serialization boundary; it is not the final throughput-optimized service schedule.
 
 After Prefetch submission, `PrepareV2Misses()` treats a token in `pendingSlots` as already reserved. `PackUniqueLocal()` starts from the cursor advanced by Prefetch and allocates only remaining FinalMiss tokens. The FinalMiss WQE path starts at `prefetchCount`, so Prefetch tokens are not fetched twice.
 
