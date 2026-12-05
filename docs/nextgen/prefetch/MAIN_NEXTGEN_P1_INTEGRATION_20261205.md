@@ -341,10 +341,10 @@ bash tests/operators/lifetch/experiments/run_prefetch_p1_a5_gate.sh
 - 目标分支：`main-nextgen`
 - 基线：`main-nextgen @ e04e0e322b9f27af110ddbb590acca60ed2b7e30`
 - 相对目标分支无落后（Behind 0）；精确 Ahead 数以 PR #4 实时显示为准
-- 当前 PR：[#4](https://github.com/zxdgongjue-spec/KVIP/pull/4)，本次仅合入 P1 基础集成
+- 已合入 PR：[#4](https://github.com/zxdgongjue-spec/KVIP/pull/4)，本次仅合入 P0/P1/P2 基础集成
 - 当前功能边界：P0 ABI、P1 Queue Cursor、P2 Host Policy Oracle 已进入集成分支；尚未提交 Prefetch Device WQE。
 
-PR #4 的合入范围仅为 P0/P1/P2 基础集成，不代表 Prefetch 生产闭环完成。PR 的目标是 `main-nextgen`，不得改成 `main`。
+PR #4 已于 2026-12-05 合入 `main-nextgen`，Merge Commit：`9193a4dcab8867fdda63f7d661cc4c9c9e494b2d`。本次仅合入 P0/P1/P2 基础集成，不代表 Prefetch 生产闭环完成。后续生产实现仍以 `main-nextgen` 为唯一集成基线，不得改向 `main`。
 
 ### 下一步唯一优先级
 
@@ -357,4 +357,21 @@ Host Contract、CANN Device 编译、KVAF Direct AIV 生产 Runtime 构建、A5 
 
 在完成 SQ/CQ 故障恢复 Gate 前不接 Prefetch Doorbell。KVAF Host Model 的 RC=2 根因尚未由完整 compiler diagnostic 确认；当前固定源码检查不支持盲目添加 `kvaf_device::` 前缀。保持 KVAF 主仓不变，在隔离 Worktree 中继续诊断。
 
-本轮 Native 11/11 的日志目录见 §4.1；KVAF Direct AIV 构建证据见 §4.2。PR #4 作为 P1 基础集成合入后，后续生产 Prefetch 从新的 `main-nextgen` HEAD 开展；目标始终是 `main-nextgen`，不得改向 `main`。
+本轮 Native 11/11 的日志目录见 §4.1；KVAF Direct AIV 构建证据见 §4.2。PR #4 已完成基础集成合入；后续生产 Prefetch 从合入后的 `main-nextgen` HEAD 新建工作分支开展；目标始终是 `main-nextgen`，不得改向 `main`。
+
+
+## 9. PR #4 最终合入记录（2026-12-05）
+
+- PR：[#4 feat(lifetchv2): integrate Prefetch P0-P2 foundation on main-nextgen](https://github.com/zxdgongjue-spec/KVIP/pull/4)
+- 状态：Closed / Merged
+- 合并方式：Squash
+- 源分支：`experiment/lifetchv2-main-nextgen-prefetch-p1`
+- 目标分支：`main-nextgen`
+- 合入前 PR HEAD：`e3319a147330e92d4918461349e4bfc19731d07b`
+- Merge Commit：`9193a4dcab8867fdda63f7d661cc4c9c9e494b2d`
+- 合并时间：2026-12-05T10:16:56Z
+
+本次合入的是 P0 ABI、P1 Queue Cursor、P2 Host Policy Oracle 和配套 Host/A5 验证设施。NextGen Weighted Score 调度与 Native FinalMiss 回退路径得到保留。
+
+**合入不代表 Prefetch 生产功能完成。** KVAF SQ/CQ Host Model、真实 A5 故障恢复、Prefetch WQE → CQ → Resolver → Mapping Commit，以及 Prefetch ON/OFF 联合性能验收仍是后续工作。SQ/CQ Host Model 未通过前不接 Prefetch Doorbell。
+
