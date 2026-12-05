@@ -217,7 +217,7 @@ python scripts/build.py \
 
 最终标记：FULL_BUILD_RC=0、KVIP_NATIVE_BUILD_READY。
 
-**与先前 RC=2 的关系：**此前手动执行 `BUILD_TESTING=ON` 的 KVAF all-target build 返回 RC=2。当前固定 revision 的源码复核确认，`execute_batch_get_aiv.asc` 中的 `ExecuteResult` 枚举位于匿名命名空间，`batch_get_window_model_test.cc` 在同一翻译单元全局作用域 include 该 `.asc`；因此此前将失败归因于缺少 `kvaf_device::` 限定的说法尚未得到编译诊断支持，不能据此自动添加 namespace 前缀。本轮单独的 SQ/CQ Host Model 尚未取得完整 build/CTest 结果，后续需在独立 Worktree 中不打补丁编译 `kvaf_batch_get_window_model_test`，保留完整 compiler diagnostic。KVIP 部署构建将 `BUILD_TESTING=OFF`，因此成功构建生产运行时依赖；该部署构建 PASS 不代表 Host Model PASS。
+**与先前 RC=2 的关系：**此前手动执行 `BUILD_TESTING=ON` 的 KVAF all-target build 返回 RC=2，但该问题未能在固定 revision 的独立 CPU-only 构建中复现。2026-12-05 GitHub Actions #47508822768 直接 checkout KVAF `54b5fd0b4703ed849467f357cfaca9f499236798`，未修改源码，成功配置并编译 `kvaf_batch_get_window_model_test` 与 `kvaf_multi_fe_kernel_test`，两项 CTest 均 PASS。此前关于缺少 `kvaf_device::` 限定的归因不成立为已证实结论；没有应用 namespace 临时补丁，也没有修改 KVAF 主仓。原机器 all-target RC=2 的具体环境原因仍未定位，但不再阻塞 CPU Host Model 验收。
 
 **功能边界：**--without-pull 表示该次部署构建只启用 Direct AIV 路径，不包含 CPU Pull / peer-HBM Pull。该构建证明 AIV Get/Put、DefaultAccessOperator、NPU Runtime 和 Python Binding 已构建，不代表 Prefetch WQE 已接入。
 
@@ -262,7 +262,7 @@ python scripts/build.py \
 
 **Graph Capture/Replay 覆盖：**本轮 check 调用的 measure_v2_case() 会创建 NPUGraph，在 torch.npu.graph(...) 中捕获 submit()，执行 graph.replay() warmup，并通过 replay_graph_samples() 执行 measured replay；Stateful 场景还会在首次提交后额外执行 retained-cache replay，确认不会再次 Fetch。对应源码：v2_bench.py 第 442–457 行。因本轮是 correctness check，不能将 N=0 的汇总计时作为性能结果。
 
-**本轮仍未覆盖：**SQ/CQ Error、Timeout、Queue Poison、队列 Drain/Reset 故障恢复，以及 Prefetch ON 的真实 WQE 提交和 CQ→Resolver→Mapping Commit 闭环。KVAF Direct AIV 生产 Runtime 构建证据见 §4.2。
+**本次 A5 Native 回归本身未覆盖：**真实设备上的 SQ/CQ Error、Timeout、Queue Poison、队列 Drain/Reset 故障注入，以及 Prefetch ON 的真实 WQE 提交和 CQ→Resolver→Mapping Commit 闭环。KVAF CPU Host Model 的独立验证已在 §10 通过；它不替代 A5 真实设备故障恢复验证。
 
 ## 5. Host Contract 复测命令
 
@@ -318,12 +318,12 @@ bash tests/operators/lifetch/experiments/run_prefetch_p1_a5_gate.sh
 
 ### 7.2 明确保留的后续门槛（不得宣称已完成）
 
-- KVAF 独立 SQ/CQ Host Model 的单目标编译与 CTest：当前未完成，不能记为 PASS。该测试应在独立 Worktree 中无补丁构建，避免把未经确认的 namespace 修复混入 KVAF。
+- KVAF 独立 SQ/CQ CPU Host Model：已通过固定 KVAF revision 的独立 GitHub Actions 构建和 CTest（§10）；不修改 KVAF 源码。
 - CQ Error / Timeout、Queue Poison、Drain / Reset 的真实 A5 故障恢复验证。
 - Prefetch WQE → CQ → Resolver → Mapping Commit 生产闭环。
 - Native / NextGen × Prefetch OFF/ON 联合正确性、Graph Replay 和端到端性能验收。
 
-本 PR 没有新增 Prefetch WQE 提交，也没有改写 KVAF WQE/CQ 协议；因此上述 Prefetch ON 与真实设备故障注入属于后续生产接入的强制门槛，而不是把尚未实现的功能伪装成当前 PR 的交付内容。SQ/CQ Host Model 仍需尽快补完，且必须在启用 Prefetch Doorbell 前通过。
+本 PR 没有新增 Prefetch WQE 提交，也没有改写 KVAF WQE/CQ 协议；因此 Prefetch ON 与真实 A5 设备故障注入属于后续生产接入的强制门槛。CPU Host Model 已通过，但它不能模拟 AIV Pipeline 时序、真实 DMA/cache visibility 或 A5 CQE 到达时序；必须先完成真实 A5 SQ/CQ 故障恢复验证，才能启用 Prefetch Doorbell。
 
 ### 7.3 合入后的工作边界
 
@@ -337,7 +337,7 @@ bash tests/operators/lifetch/experiments/run_prefetch_p1_a5_gate.sh
 
 ## 8. 当前远端集成状态（2026-12-05 最新）
 
-- 集成分支：`experiment/lifetchv2-main-nextgen-prefetch-p1`
+- 已合入集成分支：`experiment/lifetchv2-main-nextgen-prefetch-p1`（PR #4）；后续验证/生产工作分支：`experiment/lifetchv2-main-nextgen-prefetch-runtime-integration`
 - 目标分支：`main-nextgen`
 - 基线：`main-nextgen @ e04e0e322b9f27af110ddbb590acca60ed2b7e30`
 - 相对目标分支无落后（Behind 0）；精确 Ahead 数以 PR #4 实时显示为准
@@ -348,14 +348,14 @@ PR #4 已于 2026-12-05 合入 `main-nextgen`，Merge Commit：`9193a4dcab8867fd
 
 ### 下一步唯一优先级
 
-Host Contract、CANN Device 编译、KVAF Direct AIV 生产 Runtime 构建、A5 Native FinalMiss-only 11/11 正确性和本轮 NPUGraph Capture/Replay 正确性均已通过。下一步不重复已通过的构建与图回放基本矩阵，转向：
+Host Contract、CANN Device 编译、KVAF Direct AIV 生产 Runtime 构建、A5 Native FinalMiss-only 11/11 正确性、NPUGraph Capture/Replay 正确性，以及 KVAF SQ/CQ CPU Host Model 均已通过。下一步不重复已通过的构建与 CPU 模型，转向真实 A5 故障恢复：
 
-1. **SQ/CQ 生命周期故障回归**：CQ Error、Timeout、Queue Poison、队列 Drain、Reset，并验证失败后队列与 Slot 状态不会被错误复用。
+1. **A5 真实 SQ/CQ 故障恢复验证**：在隔离 Queue 上验证 CQ Error、Timeout、Queue Poison、Drain/Reset 和失败后 Slot 失效；不能用杀死 KVAF 服务进程代替 CQ 故障注入。
 2. 对 SQ/CQ 故障路径完成 Host/Device 证据审查，确认 P1 Queue Cursor 不会在 CQE 失败或 Graph Replay Reset 后错误复用状态。
 3. 上述 OFF 路径 Gate 通过后，再实现 Prefetch WQE → CQ → Resolver → Mapping Commit 的真实 Device/Host 接入。
 4. 最后执行 Native / NextGen × Prefetch OFF/ON 正确性和端到端性能对比，明确 Prefetch 提前覆盖收益、额外 Host/SQ/CQ 开销及 Final Miss 尾延迟。
 
-在完成 SQ/CQ 故障恢复 Gate 前不接 Prefetch Doorbell。KVAF Host Model 的 RC=2 根因尚未由完整 compiler diagnostic 确认；当前固定源码检查不支持盲目添加 `kvaf_device::` 前缀。保持 KVAF 主仓不变，在隔离 Worktree 中继续诊断。
+KVAF CPU Host Model 已通过（见 §10）；在完成 A5 真实 SQ/CQ 故障恢复 Gate 前仍不接 Prefetch Doorbell。原机器 all-target RC=2 的根因未定位，但固定版本的两个独立 Host Model 目标已在无补丁 CI 中通过；保持 KVAF 主仓不变。
 
 本轮 Native 11/11 的日志目录见 §4.1；KVAF Direct AIV 构建证据见 §4.2。PR #4 已完成基础集成合入；后续生产 Prefetch 从合入后的 `main-nextgen` HEAD 新建工作分支开展；目标始终是 `main-nextgen`，不得改向 `main`。
 
@@ -374,4 +374,32 @@ Host Contract、CANN Device 编译、KVAF Direct AIV 生产 Runtime 构建、A5 
 本次合入的是 P0 ABI、P1 Queue Cursor、P2 Host Policy Oracle 和配套 Host/A5 验证设施。NextGen Weighted Score 调度与 Native FinalMiss 回退路径得到保留。
 
 **合入不代表 Prefetch 生产功能完成。** KVAF SQ/CQ Host Model、真实 A5 故障恢复、Prefetch WQE → CQ → Resolver → Mapping Commit，以及 Prefetch ON/OFF 联合性能验收仍是后续工作。SQ/CQ Host Model 未通过前不接 Prefetch Doorbell。
+
+
+
+## 10. KVAF SQ/CQ Host Model CI（2026-12-05）
+
+**GitHub Actions：** [Run #47508822768 — KVAF Direct AIV SQ-CQ Host Model](https://github.com/zxdgongjue-spec/KVIP/actions/runs/47508822768)
+
+- Workflow commit：`f6690091ee101d87409bc8ebfe6a7653b08473bf`
+- KVAF revision：`54b5fd0b4703ed849467f357cfaca9f499236798`
+- Runner：Ubuntu / GCC / CMake，CPU-only，无 CANN / NPU 依赖。
+- KVAF 源码：固定 SHA checkout，未应用临时 namespace 补丁，未修改 KVAF 主仓。
+- CMake 配置：`BUILD_TESTING=ON`，Python、CPU Service、AIV/AICPU/CPU Pull 等生产硬件选项关闭。
+
+| 阶段 | 结果 |
+|---|---|
+| KVAF SHA 校验 | PASS |
+| CPU-only CMake Configure | PASS |
+| `kvaf_batch_get_window_model_test` 编译 | PASS |
+| `batch_get_window_model` CTest | PASS |
+| `kvaf_multi_fe_kernel_test` 编译 | PASS |
+| `multi_fe_kernel` CTest | PASS |
+| GitHub Actions Job | Success |
+
+SQ/CQ 模型覆盖生产 Direct AIV BatchGet 控制流的 CPU 模拟，包括 CQ Error、CQ Timeout、Queue Poison、后续请求拒绝以及 Poison 后不再新增 Doorbell。Multi-FE 模型同时验证多 FE / Jetty 映射。
+
+**证据边界：**该结果证明固定 KVAF revision 的 Host Model 在未修改源码的情况下可以构建和运行；它不模拟真实 AIV Pipeline 时序、DMA/cache visibility 或 A5 硬件 CQE 到达行为。因此 A5 真实 CQ Error/Timeout 故障恢复仍未通过，必须在启用 Prefetch Doorbell 前单独验证。
+
+**关于此前 RC=2：**原机器的 KVAF all-target build RC=2 尚未定位具体环境原因；但两个相关 CPU Model 目标在本次隔离 CI 中均 PASS。当前没有证据支持对 KVAF 源码添加 `kvaf_device::` 前缀，不应用该临时补丁。
 
