@@ -148,7 +148,7 @@ void TestCandidateCapacityAndInvalidIds() {
 
     candidates[4] = UINT32_MAX;
     auto invalid = BuildColdCandidateUnion(
-        candidates, counts, 1, 8, history, 8, mapping, nullptr,
+        candidates, counts, 1, 8, history, 8, 64, mapping, nullptr,
         seen, history / 32, 3, output);
     assert(!invalid.valid);
     assert(invalid.invalidCount == 1);
