@@ -1,0 +1,286 @@
+# LIFetchV2 PostScoreChunk Prefetch Runtime — P3 implementation
+
+**Date:** 2026-12-05  
+**Branch:** `work/lifetchv2-prefetch-runtime-20261205`  
+**Base:** `e2451b6a0fd9e80f031b9e40f58607d62c9e6470`  
+**Scope:** KVIP only. KVAF source and its WQE/CQ protocol are not modified.
+
+## 1. Delivery boundary
+
+This branch now contains the first production-path implementation of the LIFetchV2 `PostScoreChunk` Prefetch mode:
+
+- a versioned 128-byte extended launch ABI;
+- a per-row Prefetch candidate-state header and deduplication bitmap;
+- rank-major union of cold TopK candidates from Q0–Q3;
+- shared Host/Device Prefetch budget policy;
+- reservation through the existing LRU cursor and `pendingSlots` map;
+- Prefetch WQE submission through the existing `SubmitTerminalWqes()` path and the same Q0 Jetty / SQ / CQ;
+- CQ completion gating, then the existing LIDU mapping commit;
+- a slot becomes `Consumable` only after CQ success and mapping commit;
+- an opt-in A5 benchmark path using `lifetch_v2_prefetch_launch`.
+
+The legacy `lifetch_v2_launch` and 224-byte `ScoreBindings` remain unchanged. The new path is opt-in; a zero Prefetch budget continues to use the legacy launch.
+
+**Important verification boundary:** the earlier P0–P2 Host Contract PASS was run by the user against base `e2451b6`. It does not validate these subsequent P3 changes. The new Host Contract, Python syntax check, CANN Device build, and A5 runtime matrix still need to be executed on this branch. No performance gain is claimed yet.
+
+## 2. Runtime call path
+
+### 2.1 Host launch
+
+`lifetch_v2_prefetch_launch()` performs, on the caller's stream:
+
+1. `lifetch_v2_reset_ready` — resets the existing per-round synchronization workspace.
+2. `lifetch_v2_reset_prefetch` — clears per-row candidate state, slot records, and Prefetch queue-ledger records; writes the current generation and bitmap geometry.
+3. `lifetch_v2_prefetch` — runs the same LIFetchV2 Score / Post pipeline with the extended ABI pointer.
+
+The original `lifetch_v2_launch()` path is retained for Prefetch-OFF.
+
+### 2.2 Score and candidate export
+
+The Score scheduling path is shared. After all four Q TopK vectors are available, the four post AIV lanes publish `TopKReady`. Q0 then:
+
+1. reads each query's valid TopK prefix;
+2. starts at `prefetchRankStart`;
+3. traverses rank-major across Q0–Q3, avoiding a bounded-buffer bias toward Q0;
+4. removes tokens already present in `tokenToSlot` or `pendingSlots`;
+5. deduplicates by a per-row bitmap;
+6. exports at most `candidateCapacity` cold tokens.
+
+An invalid token ID rejects the Prefetch candidate batch rather than exposing a partial list to transport.
+
+### 2.3 Budget and slot reservation
+
+The Device Runtime calls the same `prefetch_policy::ComputeBudget()` used by the Host Oracle. The budget intersects:
+
+- candidate capacity;
+- remaining LRU slot capacity;
+- request token limit;
+- transport token limit;
+- per-window limit;
+- available SQ entries after `finalFetchSqReserve`;
+- CQ request-window capacity after `finalFetchCqReserve`;
+- queue poison state.
+
+The current implementation uses one Prefetch epoch per row. It reserves physical slots by advancing the existing row cursor, writes the token-to-slot reservation into `pendingSlots`, and appends the token / destination to the same `uniqueTokens` / `destinations` arrays later consumed by LIDU mapping commit.
+
+Before reservation, the runtime validates the candidate source addresses against the Jetty's remote DDR range and validates the local output range against the entity's HBM bounds, using the same address limits as the FinalMiss path.
+
+The authoritative `tokenToSlot` and `slotToToken` maps are not committed during reservation.
+
+### 2.4 WQE, CQ and FinalMiss
+
+Prefetch WQEs are built with the existing `LoadPostChunk()` and `SubmitTerminalWqes()` functions. They use the existing Q0 Jetty, KVAF entity, queue state, SQ producer index, CQ consumer index, and `QueueLedgerCursor`. No second SQ head, CQ consumer, or KVAF protocol is introduced.
+
+To keep the initial implementation conservative, before admitting a new row's Prefetch batch Q0 drains any pending batches from the preceding row on that Jetty. The current row then has room for one Prefetch request and the FinalMiss request while retaining one CQ request slot for FinalMiss. If an unusually large FinalMiss batch still cannot fit in the remaining SQ after Prefetch, Q0 drains the pending window before submitting FinalMiss; if SQ capacity is still insufficient, the row fails with `QueueCapacity`. This is a correctness-first serialization boundary; it is not the final throughput-optimized service schedule.
+
+After Prefetch submission, `PrepareV2Misses()` treats a token in `pendingSlots` as already reserved. `PackUniqueLocal()` starts from the cursor advanced by Prefetch and allocates only remaining FinalMiss tokens. The FinalMiss WQE path starts at `prefetchCount`, so Prefetch tokens are not fetched twice.
+
+### 2.5 CQ and mapping commit
+
+The queue is drained through the existing `DrainQueue()`. The Prefetch ledger record and slot records move through:
+
+`Reserved → Submitted → CqCompleted → MappingCommitted → Consumable`
+
+Any CQ error, queue poison, invalid row status, or mapping-commit failure leaves the Prefetch slot in `Failed`; it is never exposed as a cache hit. The final row-wide mapping commit still uses the existing `ClearLiduVictims()` / `InstallLiduSlots()` path.
+
+## 3. ABI and workspace
+
+### Extended ABI
+
+`PrefetchBindingsExt` remains 128 bytes and 128-byte aligned. The former 16-byte reserved tail is now:
+
+- `generation` at offset 112;
+- `prefetchRankStart` at offset 116;
+- one 64-bit reserved field at offset 120.
+
+The original `ScoreBindings` remains 224 bytes.
+
+### Per-row allocations
+
+| Buffer | Shape / layout | Purpose |
+|---|---|---|
+| candidate buffer | `[batch, candidateCapacity]` u32 | cold candidate IDs |
+| candidate state | `[batch, PrefetchStateStrideWords(history)]` u32 | 64-byte header + bitmap |
+| slot records | `[batch, candidateCapacity, 16]` u32 | token / victim / physical slot / lifecycle |
+| queue ledger | `[batch, maxEpochs, 16]` u32 | SQ/CQ request ranges and completion state |
+
+The current A5 benchmark uses `candidateCapacity=2048`, `maxEpochs=1`, a caller-selected token budget, a 64-entry FinalFetch SQ reserve, and one FinalFetch CQ request reserve.
+
+## 4. A5 build gate
+
+Run from the new worktree after fetching the latest branch:
+
+```bash
+bash tests/operators/lifetch/experiments/run_lifetchv2_prefetch_runtime_a5_gate.sh
+```
+
+The gate executes:
+
+1. P0–P2 Host Contract tests, including the shared budget policy;
+2. Python syntax compilation for the LIFetchV2 workload parser and benchmark;
+3. CANN 9.2.1 Device Library build;
+4. Host bridge build;
+5. exported-symbol check for `lifetch_v2_prefetch_launch`.
+
+The gate does not run the Prefetch ON device correctness or performance matrix.
+
+## 5. A5 runtime command
+
+After the gate passes and the built bridge is selected by the test configuration, run a small opt-in matrix first:
+
+```bash
+python3 tests/operators/lifetch/test_lifetch.py bench \
+  --operator lifetchv2 \
+  --transport urma \
+  --device 4 \
+  --batches 1,4,8 \
+  --history 131072 \
+  --resident 16384 \
+  --miss-percent 10 \
+  --prefetch-tokens 512 \
+  --prefetch-rank-start 1024 \
+  --warmup 4 \
+  --iterations 20
+```
+
+The report includes per-row candidate, admitted, CQ-completed, duplicate, and truncated counts. The benchmark fails if:
+
+- the Prefetch state generation / bitmap geometry is inconsistent;
+- Prefetch exceeds the token or slot budget;
+- any admitted slot is not `Consumable`;
+- the committed token-to-slot and slot-to-token mappings disagree.
+
+Run Prefetch-OFF and Prefetch-ON with the same fixture and replay settings. Then expand to BS4 / BS16, miss 5% / 10% / 20%, multiple history lengths, and Graph Replay. Do not compare against a different fixture or cache residency state.
+
+## 6. Known limitations and next gates
+
+1. **Initial A5 compile and BS1 runtime gates have passed.** The first BS1 Prefetch ON run passed functional checks but showed a severe latency regression; the wider runtime matrix and performance acceptance remain blocked pending diagnosis.
+2. **No CQ fault injection yet.** Validate SQ error, CQ error, timeout, queue poison, and replay reset before enabling production traffic.
+3. **Conservative per-row drain.** The current Q0 implementation drains preceding pending batches before admitting the next Prefetch. Measure the Host / CQ cost before designing a more overlapped service schedule.
+4. **No ScoreProgress mode.** Only `PostScoreChunk` is accepted; unsupported modes fail closed.
+5. **No performance claim.** Compare same-condition Prefetch-OFF / ON P50, throughput, final-miss tail latency, and SQ/CQ counts after correctness passes.
+6. **No KVAF changes.** Any transport or queue protocol fix must be separately reviewed; this branch only reuses the existing KVAF ABI and protocol.
+
+## 7. A5 compile round 1 — namespace and GM address-space correction
+
+The first A5 build at commit `8c004e2e14459074af9e706487a4d98a82f40988` passed the Host Contract, Python syntax, CMake configure, and the standalone Score precompile. The AIV/AIC Device compile then stopped in `prefetch_runtime.h`.
+
+Two compile-time defects were identified from the CCE diagnostics:
+
+1. `post_group.h` is included from inside an anonymous namespace in `score.cpp`. Including `prefetch_runtime.h` there nested its `namespace lifetchv2` inside the anonymous namespace, while the ABI structs and policy declarations live in the global `::lifetchv2`. This produced unresolved unqualified type names.
+2. The three Prefetch metadata accessors returned ordinary pointers even though their storage is in GM. Subsequent conversions to `__gm__ uint32_t*` / `__gm__ uint8_t*` were rejected by CCE.
+
+Both issues were corrected in commit `4282e9b1dca05d5b42884462666754573eb37c59`:
+
+- include `prefetch_runtime.h` from `score.cpp` before entering the anonymous namespace;
+- remove its nested include from `post_group.h`;
+- declare the candidate-state, slot-record, and queue-ledger accessors with `__gm__` return pointer types.
+
+The correction is committed to the Prefetch runtime branch and PR #7. The Host CI previously passed on the parent commit; the corrected commit still requires a fresh A5 Device compile. No Device build or runtime PASS is claimed until the gate is rerun against this exact commit.
+
+## 8. A5 compile round 2 — device-callable layout helpers and AIV guard
+
+The rebuild at `a0d727b069900439d44db221207b2fd6b2fb7ee8` confirmed that the namespace and GM pointer errors from round 1 were gone. Host contracts, CMake configure, and the standalone C++ precompile passed. Device preprocessing then reported:
+
+- `PrefetchBitmapWords` and `PrefetchStateStrideWords` were ordinary Host `constexpr` functions in the shared ABI header and could not be called from `__aicore__` functions.
+- `if ASCEND_IS_AIV && block >= ...` was not valid with the CCE `ASCEND_IS_AIV` control macro; the diagnostic expanded into a parse failure around the macro expression.
+
+Fix committed as `15fd6162f109d0e6f14759cbd541e1f4e8ce8f36`:
+
+- Added `PrefetchBitmapWordsDevice` and `PrefetchStateStrideWordsDevice` as `__aicore__ inline` helpers in `prefetch_runtime.h`; the shared Host-only ABI helpers remain unchanged for Host tests and callers.
+- Switched Device candidate-state addressing, bitmap initialization, and reset-kernel layout calculations to the Device helpers.
+- Rewrote the AIV post-lane condition as the established nested form: `if ASCEND_IS_AIV { if (block >= ...) { ... } }`.
+
+CI on the exact commit `15fd6162f109d0e6f14759cbd541e1f4e8ce8f36` passed both the LIFetchV2 Prefetch Host Contract and KVAF Direct AIV SQ-CQ Host Model workflows. The A5 CCE Device rebuild is still pending; this commit is not yet a Device compile or runtime PASS.
+
+## 9. A5 compile round 3 — Device compile passes; preprocess merge reruns and fails
+
+The A5 gate at commit `3834cf331f46d5a69414294452896810ab03ba18` passed:
+
+- Host Contract and Python syntax checks;
+- CMake configure and Score precompile;
+- AIC and AIV compilation in the `lifetchv2_preprocess` stage;
+- the independent `lifetchv2` static library build, including AIC/AIV device objects and host stub.
+
+The gate then failed while building `lifetchv2_bridge`. The log shows that after the standalone `lifetchv2` target completed, the build entered `lifetchv2_precompile` and `lifetchv2_preprocess` a second time. During this second preprocess pass, `ld.lld` reported `unknown file type` for the existing `aic_obj/.../score.cpp.o` and `aiv_obj/.../score.cpp.o` files at the `merge_aic_obj_text` / `merge_aiv_obj_text` steps.
+
+The build gate had explicitly requested both `lifetchv2` and `lifetchv2_bridge`, even though the bridge links the `lifetchv2` target and CMake already builds that dependency. The gate was changed to request only `lifetchv2_bridge`, allowing CMake to build its dependency graph once. This is a build orchestration correction, not a Device source change.
+
+**Verification still required:** rerun the A5 gate from a fresh, empty output directory on this commit. Confirm that the preprocess merge is executed once and that the bridge links and exports `lifetch_v2_prefetch_launch`. If the same `unknown file type` error remains on the first preprocess pass, inspect the generated `build.make` commands and the AIC/AIV object file types; do not make further source edits based on the current log alone.
+
+## 10. A5 compile round 4 — complete Device and Bridge compile PASS
+
+The user reran `run_lifetchv2_prefetch_runtime_a5_gate.sh` from a fresh output directory at commit `76461b53dde871582e990de73511400aaf755a27`.
+
+The complete gate passed:
+
+- Prefetch Host Contract and Python syntax checks;
+- CANN 9.2.1 CMake configure and Score precompile;
+- AIC and AIV compilation in `lifetchv2_preprocess`;
+- AIC/AIV object text merge in that preprocess pass;
+- generated AIC and AIV device object builds and final device object merge;
+- Host stub and `liblifetchv2.a` link;
+- `liblifetchv2_bridge.so` link;
+- exported `lifetch_v2_prefetch_launch` symbol check.
+
+The earlier `unknown file type` error did not recur after the gate requested only `lifetchv2_bridge`; CMake built its `lifetchv2` dependency once. This is an A5 compile/link PASS only, not a runtime PASS.
+
+## 11. Next gate — A5 runtime correctness
+
+The runtime benchmark uses `tests/operators/lifetch/test_lifetch.py bench --operator lifetchv2`. A positive `--prefetch-tokens` value selects `lifetch_v2_prefetch_launch`; zero selects the unchanged `lifetch_v2_launch`.
+
+Start with identical synthetic geometry, seed, miss ratio, and replay settings for Prefetch-OFF and Prefetch-ON. The ON report must show a positive admitted count for the smoke case, CQ-completed count equal to admitted count, all admitted slot records in `Consumable`, status zero, and exact token/slot agreement in both forward and inverse mappings. The existing benchmark also checks TopK correctness, fetched KV payloads, and final mapping consistency.
+
+Recommended progression:
+
+1. BS1, all-cold fixture, Prefetch-OFF then Prefetch-ON, small token budget (128), one warmup and three measured replays.
+2. Repeat at BS4 and BS16 with the same OFF/ON pairing.
+3. Run the existing Prefetch-OFF `check` suites `basic,boundary,stateful` to verify the legacy path.
+4. Only after correctness passes, compare latency and queue counts. Do not claim a performance gain from compile success or from an ON/OFF run with different fixtures.
+
+KVAF remains an external dependency for the runtime test. Use the already pinned KVAF worktree and running service; this KVIP branch does not modify KVAF.
+
+## 12. First A5 BS1 runtime result — correctness PASS, performance regression
+
+**Run date:** 2026-12-05  
+**Source:** user-provided A5 console log  
+**Geometry:** BS1, Q4, history=131072, resident=16384, 100% miss, seed=43, Prefetch rank start=1024, Prefetch token budget=128, warmup=1, measured graph replays=3.
+
+### 12.1 Functional result
+
+- Prefetch-OFF benchmark: process exit 0; correctness PASS.
+- Prefetch-ON benchmark: process exit 0; correctness PASS.
+- Legacy regression: 10/10 checks PASS, including BS1/2/4/8/16/32, all-hit, all-miss, regular boundary, and stateful.
+- The benchmark's code path checks Prefetch state status, CQ-completed count against admitted count, every admitted slot's Consumable state, bidirectional token/slot mapping, TopK correctness, and fetched KV payload correctness.
+
+**Caveat:** the console summary does not print the per-row Prefetch candidate/admitted/completed counts. The saved `report.json` and `completed_timings.json` must be inspected to confirm that `admitted > 0`; the current check accepts `admitted == 0` if the remaining state is consistent. Therefore, the console's Prefetch-ON PASS proves launch and general correctness, but by itself does not prove that the configured 128-token Prefetch budget was actually exercised.
+
+### 12.2 Timing result
+
+| Metric | Prefetch OFF | Prefetch ON |
+|---|---:|---:|
+| Fused mean | 239.40 us | 2799.89 us |
+| Fused P50 | 239.52 us | 2798.35 us |
+| Fused P90 | 240.12 us | 2814.15 us |
+| Fused P99 | 240.25 us | 2817.70 us |
+
+The ON/OFF fused mean ratio is **11.70x** (an additional **2560.49 us**, approximately **1069.5% higher latency**). This is a preliminary BS1 result with only three measured graph replays, not a general performance conclusion. It is nevertheless too large to proceed to BS4/BS16 as a performance rollout.
+
+### 12.3 Environment caveat
+
+The interactive run printed `Build KVIP first: .../scripts/build.sh` and `STOP: KVIP_ENV_FAILED` while sourcing `scripts/env.sh`, but execution continued after the shell reported `There are stopped jobs`. The benchmark processes then completed. Before using these measurements as a clean baseline, verify the KVIP custom-op library and `ASCEND_CUSTOM_OPP_PATH`, and rerun from a controlled non-interactive shell after environment initialization succeeds. Do not ignore this warning merely because the benchmark process returned 0.
+
+### 12.4 Diagnosis required before expanding the matrix
+
+The current implementation performs candidate generation and Prefetch submission on Q0 after all four Q TopK lanes reach `TopKReady`; Q1–Q3 wait at `PrefetchComplete`. Candidate generation scans the configured rank interval, performs resident/pending/bitmap lookups, and exports a bounded list. It then reserves slots, builds up to the admitted number of WQEs, and submits the Prefetch batch before the normal FinalMiss path continues.
+
+The current post trace records TopK, LIDU, post, CQ and commit timestamps, but does not isolate:
+- candidate bitmap clear and rank-major scan;
+- slot reservation and address validation;
+- Prefetch WQE construction / SQ publication;
+- Prefetch-to-FinalMiss barrier wait;
+- CQ drain and mapping commit.
+
+Instrument these sub-stages behind the existing diagnostic trace path (no always-on production timing overhead) before changing the algorithm. In parallel, inspect the saved Prefetch request counts to establish the actual admitted count and check whether the budget is being spent.
+
+**Decision:** keep Prefetch opt-in and do not merge/enable it in production yet. Preserve the legacy `lifetch_v2_launch` path. First establish a clean environment, confirm positive admission, and localize the approximately 2.56 ms incremental cost. Only then run a small controlled token-budget/rank-start sensitivity test and expand to BS4/BS16.

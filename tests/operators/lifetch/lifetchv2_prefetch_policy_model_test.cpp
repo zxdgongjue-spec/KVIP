@@ -124,10 +124,11 @@ void TestCandidateUnionStableAndColdOnly() {
     assert(result.reservedCount == 2);
     assert(result.duplicateCount == 2);
     assert(result.count == 26);
-    assert(output[0] == 5 && output[1] == 6 && output[2] == 8);
-    assert(output[7] == 21);
-    assert(output[12] == 30);
-    assert(output[19] == 40);
+    assert(output[0] == 5 && output[1] == 6 && output[2] == 40);
+    assert(output[3] == 30);
+    assert(output[7] == 8);
+    assert(output[12] == 33);
+    assert(output[19] == 25);
 }
 
 void TestCandidateCapacityAndInvalidIds() {

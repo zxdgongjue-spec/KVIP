@@ -69,8 +69,8 @@ __aicore__ inline void PublishPost(__gm__ uint32_t* state, uint32_t stage,
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PrepareV2Misses(
     __ubuf__ uint32_t* ids, uint32_t valid, uint32_t length, uint32_t resident,
-    __gm__ uint32_t* residentMap, __ubuf__ uint32_t* input,
-    __ubuf__ uint32_t* counter) {
+    __gm__ uint32_t* residentMap, __gm__ uint32_t* pendingMap,
+    __ubuf__ uint32_t* input, __ubuf__ uint32_t* counter) {
     const uint32_t thread = AscendC::Simt::GetThreadIdx();
     const uint32_t lane = thread % 32;
     for (uint32_t base = thread - lane; base < valid; base += 512) {
@@ -78,7 +78,11 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PrepareV2Misses(
         const bool active = pos < valid;
         const uint32_t token = active ? ids[pos] : 0;
         const bool validToken = active && token < length;
-        const uint32_t slot = validToken ? asc_ldcg(residentMap + token) : UINT32_MAX;
+        uint32_t slot = validToken ? asc_ldcg(residentMap + token) : UINT32_MAX;
+        if (validToken && slot >= resident) {
+            const uint32_t pending = asc_ldcg(pendingMap + token);
+            if (pending < resident) slot = pending;
+        }
         const uint32_t invalid = asc_ballot(active && !validToken);
         if (lane == 0 && invalid) asc_atomic_or(counter + 8, 1U);
         const bool miss = validToken && slot >= resident;
@@ -125,8 +129,219 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void LoadPostChunk(
     }
 }
 
+__aicore__ inline uint32_t RunPrefetchPostScoreChunk(
+    __gm__ const lifetchv2::PrefetchBindingsExt* ext,
+    __gm__ const lifetchv2::ScoreBindings* args,
+    const lifetchv2::RoundSchedule& schedule,
+    uint32_t group, uint32_t row, uint32_t history,
+    __gm__ const uint32_t* queryLengths,
+    __gm__ const uint32_t* keyLengths,
+    __gm__ const uint32_t* queryEnds,
+    __gm__ uint32_t* selected,
+    __gm__ uint32_t* tokenToSlot,
+    __gm__ uint32_t* pendingSlots,
+    __gm__ uint32_t* lru,
+    __gm__ uint32_t* uniqueTokens,
+    __gm__ uint32_t* destinations,
+    __gm__ uint32_t* slotToToken,
+    __gm__ uint64_t* addresses,
+    const __gm__ lifetchv2::JettyBinding* jetty,
+    const __gm__ lifetchv2::UrmaEntity* entity,
+    __gm__ lifetchv2::UrmaQueueState* queue,
+    lifetchv2_queue_detail::QueueLedgerCursor& queueLedger,
+    LocalTensor<uint32_t> workspace,
+    LocalTensor<uint32_t> lo,
+    LocalTensor<uint32_t> hi,
+    LocalTensor<uint32_t> dest,
+    LocalTensor<uint32_t> cfg,
+    __gm__ uint32_t* templateWords,
+    uint64_t& windowError) {
+    using namespace AscendC;
+    using namespace lifetchv2;
+    if (!ext || ext->magic != kPrefetchExtensionMagic ||
+        ext->version != kPrefetchExtensionVersion || ext->bytes != sizeof(PrefetchBindingsExt) ||
+        ext->schedulerMode > static_cast<uint32_t>(PrefetchSchedulerMode::NextGen) ||
+        ext->prefetchMode != static_cast<uint32_t>(PrefetchMode::PostScoreChunk) ||
+        !ext->candidateBuffer || !ext->candidateState || !ext->slotRecords || !ext->queueLedger ||
+        !ext->candidateCapacity || ext->candidateCapacity > kTopK ||
+        !ext->requestLimit || !ext->transportLimit ||
+        !ext->windowLimit || !ext->maxEpochs || !ext->generation ||
+        ext->prefetchRankStart > kTopK) {
+        return static_cast<uint32_t>(LiduStatus::InvalidCandidate);
+    }
+    if (queue->poisoned) {
+        return static_cast<uint32_t>(LiduStatus::TransportFailure);
+    }
+
+    auto state = GetPrefetchCandidateState(ext, row, history);
+    state->generation = ext->generation;
+    state->epoch = 0;
+    state->status = 0;
+    const uint32_t candidateCount = BuildColdPrefetchCandidates(
+        ext, row, history, args->resident, kTopK, selected,
+        queryLengths, keyLengths, queryEnds, tokenToSlot, pendingSlots);
+    if (state->invalidCount) {
+        state->status = static_cast<uint32_t>(LiduStatus::InvalidCandidate);
+        CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+        return state->status;
+    }
+    if (!candidateCount) {
+        CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+        return 0;
+    }
+
+    // Free this Jetty's bounded CQ window before admitting another Prefetch.
+    // The row's FinalMiss batch will then occupy the second reserved request slot.
+    if (queueLedger.pendingCount) {
+        const uint32_t pendingCount = queueLedger.pendingCount;
+        const auto previous = DrainQueue(entity, queue, pendingCount);
+        if (previous.error) {
+            windowError = previous.error;
+            queue->poisoned = 1;
+            queue->last_error = windowError;
+            CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
+            MarkPrefetchGroupRecords(ext, schedule.batch, history, group,
+                PrefetchLedgerState::Failed);
+            state->status = static_cast<uint32_t>(LiduStatus::TransportFailure);
+            CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+            return state->status;
+        }
+        for (uint32_t i = 0; i < pendingCount; ++i) {
+            queueLedger.RetireOldest();
+        }
+        MarkPrefetchGroupRecords(ext, schedule.batch, history, group,
+            PrefetchLedgerState::Completed);
+    }
+
+    auto cursor = reinterpret_cast<__gm__ uint32_t*>(args->postState) +
+        uint64_t(row) * kStateWords + kCursorLine * kPostWords;
+    const uint32_t slotsReserved = PrefetchLoadU32(cursor);
+    const uint32_t slotCapacity = ext->slotCapacity < args->lruCount
+        ? ext->slotCapacity : args->lruCount;
+    const prefetch_policy::BudgetInput budgetInput{
+        candidateCount,
+        slotsReserved,
+        state->admittedCount,
+        state->admittedCount,
+        ext->candidateCapacity,
+        slotCapacity,
+        ext->requestLimit,
+        ext->transportLimit,
+        ext->windowLimit,
+        entity->sq_depth,
+        uint32_t(queueLedger.OutstandingSq()),
+        ext->finalFetchSqReserve,
+        entity->cq_depth,
+        lifetchv2_queue_detail::kQueueRequestWindow,
+        0,
+        queueLedger.pendingCount,
+        ext->finalFetchCqReserve,
+        queue->poisoned != 0
+    };
+    const auto budget = prefetch_policy::ComputeBudget(budgetInput);
+    if (!budget.valid) {
+        state->status = static_cast<uint32_t>(LiduStatus::QueueCapacity);
+        CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+        return state->status;
+    }
+    if (!budget.prefetchBatchAllowance || !budget.tokenAllowance) {
+        state->truncatedCount += candidateCount;
+        CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+        return 0;
+    }
+
+    const uint32_t allowance = budget.tokenAllowance < kTopK
+        ? budget.tokenAllowance : kTopK;
+    if (candidateCount > allowance) {
+        state->truncatedCount += candidateCount - allowance;
+    }
+
+    // Validate every remote source and the local output range before reserving
+    // slots or ringing the Prefetch doorbell. EmitV2Slots performs the same
+    // address check for FinalMiss, but it runs later in the row pipeline.
+    const uint64_t outputBase = uint64_t(row) * args->outputStride;
+    const uint64_t outputEnd = outputBase + args->resident;
+    if (!args->tokenBytes || args->resident > args->outputStride ||
+        outputEnd > entity->local_hbm_size / args->tokenBytes ||
+        outputEnd > UINT32_MAX / args->tokenBytes ||
+        entity->remote_host_ddr_size < args->tokenBytes) {
+        state->status = static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
+        CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+        return state->status;
+    }
+    auto candidateIds = reinterpret_cast<__gm__ uint32_t*>(ext->candidateBuffer) +
+        uint64_t(row) * ext->candidateCapacity;
+    const uint64_t remoteBase = entity->remote_host_ddr_address;
+    const uint64_t maxRemoteOffset = entity->remote_host_ddr_size - args->tokenBytes;
+    for (uint32_t i = 0; i < allowance; ++i) {
+        const uint32_t token = PrefetchLoadU32(candidateIds, i);
+        const uint64_t address = PrefetchLoadU64(addresses, token);
+        if (address < remoteBase || address - remoteBase > maxRemoteOffset) {
+            state->status = static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
+            CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+            return state->status;
+        }
+    }
+
+    uint32_t slotBase = 0;
+    if (!ReservePrefetchSlots(ext, row, history, args->resident, slotCapacity,
+            ext->generation, 0, allowance, lru,
+            tokenToSlot, pendingSlots, slotToToken,
+            uniqueTokens, destinations, cursor, slotBase)) {
+        state->status = static_cast<uint32_t>(LiduStatus::InsufficientSlots);
+        CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+        return state->status;
+    }
+
+    GlobalTensor<uint32_t> templateGm;
+    templateGm.SetGlobalBuffer(templateWords);
+    DataCopy(cfg, templateGm, 32);
+    SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+
+    Simt::VF_CALL<LoadPostChunk>(Simt::Dim3{256,1,1},
+        uniqueTokens + slotBase, destinations + slotBase,
+        addresses, allowance, uint32_t(uint64_t(row) * args->outputStride),
+        reinterpret_cast<__ubuf__ uint32_t*>(dest.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ uint32_t*>(lo.GetPhyAddr()),
+        reinterpret_cast<__ubuf__ uint32_t*>(hi.GetPhyAddr()));
+    PipeBarrier<PIPE_ALL>();
+
+    const uint64_t requestHead = queueLedger.nextSq;
+    const uint64_t cqBegin = queue->cq_consumer_index;
+    SubmitTerminalWqes(jetty, args->tokenBytes, dest, workspace, lo, hi,
+        cfg, requestHead, allowance, true, true, nullptr);
+    queueLedger.CommitBatch(requestHead + allowance);
+
+    auto ledger = GetPrefetchQueueRecords(ext, row);
+    ledger[0].sqBegin = requestHead;
+    ledger[0].sqEnd = requestHead + allowance;
+    ledger[0].cqBegin = cqBegin;
+    ledger[0].cqEnd = cqBegin + 1;
+    ledger[0].epoch = uint64_t(group) << 32;
+    ledger[0].row = row;
+    ledger[0].tokenBegin = slotBase;
+    ledger[0].tokenCount = allowance;
+    ledger[0].slotBegin = slotBase;
+    ledger[0].operation = static_cast<uint32_t>(PrefetchOperation::Prefetch);
+    ledger[0].state = static_cast<uint32_t>(PrefetchLedgerState::Submitted);
+
+    auto slotRecords = GetPrefetchSlotRecords(ext, row);
+    for (uint32_t i = 0; i < allowance; ++i) {
+        slotRecords[i].state = static_cast<uint32_t>(PrefetchSlotState::Submitted);
+    }
+    state->admittedCount = allowance;
+    state->status = 0;
+    CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(ledger), sizeof(*ledger));
+    CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(slotRecords),
+        uint64_t(allowance) * sizeof(PrefetchSlotRecord));
+    CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+    return 0;
+}
+
 __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
-    const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history) {
+    const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history,
+    __gm__ const lifetchv2::PrefetchBindingsExt* prefetchExt) {
     using namespace AscendC;
     using namespace lifetchv2;
     const uint32_t group = lane / kQueries, q = lane % kQueries;
@@ -260,17 +475,46 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             auto tokens = reinterpret_cast<__gm__ uint32_t*>(args->uniqueTokens) + rowBase;
             auto destinations = reinterpret_cast<__gm__ uint32_t*>(args->destinations) + rowBase;
             auto lru = reinterpret_cast<__gm__ uint32_t*>(args->lru) + uint64_t(row) * args->lruCount;
+            auto inverse = reinterpret_cast<__gm__ uint32_t*>(args->slotToToken) + uint64_t(row) * args->resident;
             auto addresses = reinterpret_cast<__gm__ uint64_t*>(args->addresses) + mapBase;
             const uint64_t outputBase = uint64_t(row) * args->outputStride;
             const uint32_t tokenBytes = args->tokenBytes;
             const uint32_t capacity = args->lruCount;
+            uint32_t status = 0;
+            uint32_t prefetchCount = 0;
+            if (prefetchExt && prefetchExt->prefetchMode !=
+                    static_cast<uint32_t>(PrefetchMode::Disabled)) {
+                PublishPost(own, TopKReady, 0, 0);
+                WaitPost(state, TopKReady, kQueries, control);
+                uint32_t prefetchStatus = 0;
+                if (!q) {
+                    prefetchStatus = RunPrefetchPostScoreChunk(prefetchExt, args, schedule,
+                        group, row, history, queryLengths, keyLengths, queryEnds,
+                        reinterpret_cast<__gm__ uint32_t*>(args->selected),
+                        map, pending, lru, tokens, destinations, inverse, addresses,
+                        jetty, entity, queue, queueLedger, workspace, lo, hi, dest, cfg,
+                        templateWords, windowError);
+                }
+                PublishPost(own, PrefetchComplete, prefetchStatus, 0);
+                WaitPost(state, PrefetchComplete, kQueries, control);
+                for (uint32_t i = 0; i < kQueries; ++i) {
+                    status |= control.GetValue(i);
+                }
+                if (prefetchExt->candidateState) {
+                    const auto prefetchState = GetPrefetchCandidateState(prefetchExt, row, history);
+                    prefetchCount = prefetchState->admittedCount;
+                }
+            }
+
             Duplicate(control, 0U, 16);
             PipeBarrier<PIPE_ALL>();
             auto workers = Simt::Dim3{512,1,1};
-            Simt::VF_CALL<PrepareV2Misses>(workers, idsUb, valid, visible, args->resident, map,
-                reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), controlUb);
-            PipeBarrier<PIPE_ALL>();
-            uint32_t status = control.GetValue(8);
+            if (!status) {
+                Simt::VF_CALL<PrepareV2Misses>(workers, idsUb, valid, visible, args->resident, map,
+                    pending, reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), controlUb);
+                PipeBarrier<PIPE_ALL>();
+                status |= control.GetValue(8);
+            }
             if (outputBase + args->resident > UINT32_MAX) status |= 1U;
             const uint32_t misses = status ? 0 : control.GetValue(0);
             uint32_t unique = 0;
@@ -292,6 +536,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 status |= static_cast<uint32_t>(LiduStatus::InsufficientSlots);
                 unique = 0;
             }
+            if (prefetchCount > unique) {
+                status |= static_cast<uint32_t>(LiduStatus::InsufficientSlots);
+            }
+            const uint32_t finalCount = unique > prefetchCount ? unique - prefetchCount : 0;
             const uint32_t begin = unique * q / kQueries;
             const uint32_t count = unique * (q + 1) / kQueries - begin;
             rowBegins[row] = begin;
@@ -299,13 +547,46 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             if (!status && !q && queue->poisoned) {
                 status = static_cast<uint32_t>(lifetchv2::LiduStatus::TransportFailure);
             }
-            if (!status && !q && unique) {
+            if (!status && !q && finalCount) {
                 const uint32_t depth = entity->sq_depth;
                 const uint64_t used = queueLedger.OutstandingSq();
                 const uint64_t outputEnd = outputBase + args->resident;
                 const auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
-                if (depth < 2 || (depth & (depth - 1)) || entity->cq_depth <= lifetchv2_queue_detail::kQueueRequestWindow ||
-                    used >= depth || unique >= depth - used) {
+                if (depth < 2 || (depth & (depth - 1)) ||
+                    entity->cq_depth <= lifetchv2_queue_detail::kQueueRequestWindow || used >= depth) {
+                    status = static_cast<uint32_t>(lifetchv2::LiduStatus::QueueCapacity);
+                } else if (finalCount >= depth - used && queueLedger.pendingCount) {
+                    // Prefetch may consume most of the SQ when FinalMiss is
+                    // unusually large. Reclaim the in-flight window first.
+                    const uint32_t pendingCount = queueLedger.pendingCount;
+                    const auto sqCompletion = DrainQueue(entity, queue, pendingCount);
+                    if (sqCompletion.error) {
+                        windowError = sqCompletion.error;
+                        queue->poisoned = 1;
+                        queue->last_error = windowError;
+                        status = static_cast<uint32_t>(lifetchv2::LiduStatus::TransportFailure);
+                        if (prefetchExt && prefetchExt->candidateState &&
+                            prefetchExt->slotRecords && prefetchExt->queueLedger &&
+                            prefetchExt->maxEpochs) {
+                            MarkPrefetchGroupRecords(prefetchExt, schedule.batch, history, group,
+                                PrefetchLedgerState::Failed);
+                        }
+                    } else {
+                        for (uint32_t i = 0; i < pendingCount; ++i) {
+                            queueLedger.RetireOldest();
+                        }
+                        if (prefetchExt && prefetchExt->candidateState &&
+                            prefetchExt->slotRecords && prefetchExt->queueLedger &&
+                            prefetchExt->maxEpochs) {
+                            MarkPrefetchGroupRecords(prefetchExt, schedule.batch, history, group,
+                                PrefetchLedgerState::Completed);
+                        }
+                        const uint64_t reclaimed = queueLedger.OutstandingSq();
+                        if (reclaimed >= depth || finalCount >= depth - reclaimed) {
+                            status = static_cast<uint32_t>(lifetchv2::LiduStatus::QueueCapacity);
+                        }
+                    }
+                } else if (finalCount >= depth - used) {
                     status = static_cast<uint32_t>(lifetchv2::LiduStatus::QueueCapacity);
                 } else if (!tokenBytes || args->resident > args->outputStride ||
                            outputEnd > entity->local_hbm_size / tokenBytes ||
@@ -339,16 +620,17 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             for (uint32_t i = 0; i < kQueries; ++i) status |= control.GetValue(i);
             // The leader sends the dense list. Each lane installs its own
             // slice after validation; final status is gated on leader CQ.
-            auto inverse = reinterpret_cast<__gm__ uint32_t*>(args->slotToToken) + uint64_t(row) * args->resident;
             uint64_t firstWqe = 0, loadTicks = 0, submitTicks = 0;
-            if (!status && !q && unique) {
+            const uint32_t finalBegin = prefetchCount;
+            if (!status && !q && finalCount) {
                 const bool stageOnly = queueLedger.ShouldStage();
                 const uint64_t requestHead = queueLedger.nextSq;
                 uint32_t sent = 0;
-                while (sent < unique) {
-                    const uint32_t chunk = Shorter(unique - sent, kTopK);
+                while (sent < finalCount) {
+                    const uint32_t chunk = Shorter(finalCount - sent, kTopK);
                     const uint64_t loadBegin = timings ? GetSystemCycle() : 0;
-                    Simt::VF_CALL<LoadPostChunk>(Simt::Dim3{256,1,1}, tokens + sent, destinations + sent,
+                    Simt::VF_CALL<LoadPostChunk>(Simt::Dim3{256,1,1},
+                        tokens + finalBegin + sent, destinations + finalBegin + sent,
                         addresses, chunk, uint32_t(outputBase),
                         reinterpret_cast<__ubuf__ uint32_t*>(dest.GetPhyAddr()),
                         reinterpret_cast<__ubuf__ uint32_t*>(lo.GetPhyAddr()),
@@ -357,25 +639,26 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     const uint64_t submitBegin = timings ? GetSystemCycle() : 0;
                     if (timings) loadTicks += submitBegin - loadBegin;
                     SubmitTerminalWqes(jetty, tokenBytes, dest, workspace, lo, hi,
-                        cfg, requestHead + sent, chunk, sent + chunk == unique,
+                        cfg, requestHead + sent, chunk, sent + chunk == finalCount,
                         !stageOnly, timings ? &firstWqe : nullptr);
                     if (timings) submitTicks += GetSystemCycle() - submitBegin;
                     sent += chunk;
                 }
                 if (stageOnly) {
-                    const auto completion = DrainQueue(entity, queue, 1);
-                    if (completion.error) {
-                        windowError = completion.error;
+                    const auto stagedCompletion = DrainQueue(entity, queue, 1);
+                    if (stagedCompletion.error) {
+                        windowError = stagedCompletion.error;
                         queue->poisoned = 1;
                         queue->last_error = windowError;
                         status = static_cast<uint32_t>(LiduStatus::TransportFailure);
                     } else {
                         queueLedger.RetireOldest();
-                        PublishStagedWqes(entity, queue, requestHead, unique, timings ? &firstWqe : nullptr);
+                        PublishStagedWqes(entity, queue, requestHead, finalCount,
+                            timings ? &firstWqe : nullptr);
                     }
                 }
                 if (!status) {
-                    queueLedger.CommitBatch(requestHead + unique);
+                    queueLedger.CommitBatch(requestHead + finalCount);
                 }
             }
             if (timings) {
@@ -403,6 +686,11 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     }
     const auto completion = windowError ? CqDrainResult{windowError, 0, 0} :
         DrainQueue(entity, queue, queueLedger.pendingCount);
+    if (prefetchExt && !q && prefetchExt->candidateState &&
+        prefetchExt->slotRecords && prefetchExt->queueLedger && prefetchExt->maxEpochs) {
+        MarkPrefetchGroupRecords(prefetchExt, schedule.batch, history, group,
+            completion.error ? PrefetchLedgerState::Failed : PrefetchLedgerState::Completed);
+    }
     const uint64_t cqDone = trace ? GetSystemCycle() : 0;
     if (completion.error) {
         queue->poisoned = 1;
@@ -459,6 +747,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             PublishPost(state + q * kPostWords, MappingCommitted,
                 status, rowMisses[row], uint32_t(completion.error));
             WaitPost(state, MappingCommitted, kQueries, control);
+            if (prefetchExt && !q && prefetchExt->candidateState && prefetchExt->slotRecords) {
+                FinalizePrefetchRow(prefetchExt, row, history, status);
+            }
 
             if (trace) {
                 trace[index].cqDone = cqDone;
