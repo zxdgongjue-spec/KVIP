@@ -163,6 +163,12 @@ void TestCandidateCapacityAndInvalidIds() {
     assert(!badMapping.valid);
     assert(badMapping.invalidCount == 1);
     assert(badMapping.count == 0);
+
+    auto badResident = BuildColdCandidateUnion(
+        candidates, counts, 1, 8, history, 65, 64, mapping, nullptr,
+        seen, history / 32, 3, output);
+    assert(!badResident.valid);
+    assert(badResident.count == 0);
 }
 
 PrefetchSlotRecord MakeSlot(uint32_t generation, uint32_t epoch) {
