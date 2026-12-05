@@ -115,7 +115,7 @@ void TestCandidateUnionStableAndColdOnly() {
     reserved[41 / 32] |= uint32_t{1} << (41 % 32);
 
     const auto result = BuildColdCandidateUnion(
-        candidates, counts, 4, stride, history, 16, mapping, reserved,
+        candidates, counts, 4, stride, history, 16, 8192, mapping, reserved,
         seen, history / 32, 32, output);
 
     assert(result.valid);
@@ -140,7 +140,7 @@ void TestCandidateCapacityAndInvalidIds() {
     for (uint32_t i = 0; i < history; ++i) mapping[i] = UINT32_MAX;
 
     auto truncated = BuildColdCandidateUnion(
-        candidates, counts, 1, 8, history, 8, mapping, nullptr,
+        candidates, counts, 1, 8, history, 8, 64, mapping, nullptr,
         seen, history / 32, 3, output);
     assert(truncated.valid && truncated.count == 3);
     assert(truncated.truncatedCount == 5);
