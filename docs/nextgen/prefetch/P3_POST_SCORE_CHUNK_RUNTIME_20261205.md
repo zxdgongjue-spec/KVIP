@@ -192,20 +192,3 @@ Fix committed as `15fd6162f109d0e6f14759cbd541e1f4e8ce8f36`:
 - Rewrote the AIV post-lane condition as the established nested form: `if ASCEND_IS_AIV { if (block >= ...) { ... } }`.
 
 CI on the exact commit `15fd6162f109d0e6f14759cbd541e1f4e8ce8f36` passed both the LIFetchV2 Prefetch Host Contract and KVAF Direct AIV SQ-CQ Host Model workflows. The A5 CCE Device rebuild is still pending; this commit is not yet a Device compile or runtime PASS.
-
-## 8. A5 compile round 2 — Device-callable layout helpers and AIV guard
-
-The rebuild against `a0d727b069900439d44db221207b2fd6b2fb7ee8` passed the Host Contract, Python syntax, CMake configure, and host precompile, but failed both AIC and AIV Device compilation.
-
-The CCE diagnostics isolated two issues:
-
-1. `PrefetchBitmapWords()` and `PrefetchStateStrideWords()` in `prefetch_contract.h` are ordinary host `constexpr` functions. CCE treated them as host-only and rejected calls from `__aicore__` functions, including the metadata accessors and reset kernel.
-2. `if ASCEND_IS_AIV && condition` is invalid because `ASCEND_IS_AIV` expands as an AIV-only conditional construct, not a boolean expression. The parser errors at `block` were consequences of this malformed guard.
-
-Both fixes are present in commit `15fd6162f109d0e6f14759cbd541e1f4e8ce8f36`:
-
-- added `__aicore__ inline` device equivalents `PrefetchBitmapWordsDevice()` and `PrefetchStateStrideWordsDevice()` in `prefetch_runtime.h`; the shared host ABI helpers remain unchanged;
-- switched Device Runtime and reset-kernel call sites to the device-callable helpers;
-- rewrote the post-lane guard as nested `if ASCEND_IS_AIV { if (block >= ...) { ... } }`.
-
-Host Contract and KVAF SQ/CQ Host Model workflows both pass on commit `15fd6162`. This is not a CANN Device compile result. The next required gate is a fresh A5 build against this exact HEAD; no Device build or runtime PASS is claimed yet.
