@@ -173,6 +173,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     queueLedger.Init(initialHead);
     uint64_t windowError = 0;
     uint32_t rowErrors[kMaxBatch]{}, rowMisses[kMaxBatch]{};
+    uint32_t rowBegins[kMaxBatch]{}, rowCounts[kMaxBatch]{};
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
@@ -293,6 +294,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             const uint32_t begin = unique * q / kQueries;
             const uint32_t count = unique * (q + 1) / kQueries - begin;
+            rowBegins[row] = begin;
+            rowCounts[row] = count;
             if (!status && !q && queue->poisoned) {
                 status = static_cast<uint32_t>(lifetchv2::LiduStatus::TransportFailure);
             }
@@ -310,8 +313,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     status = invalid;
                 }
             }
-            // PackUniqueLocal already joins mapping publication across the Q lanes.
-            // Output slots are scratch until all lanes validate and submit.
+            // PackUniqueLocal publishes temporary reservations through pendingSlots.
+            // It does not commit the authoritative tokenToSlot/slotToToken mapping.
+            // Final Mapping Commit is deferred until successful CQ completion.
             if (!status) {
                 Duplicate(control[8], 0U, 8);
                 PipeBarrier<PIPE_ALL>();
@@ -337,13 +341,6 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             // slice after validation; final status is gated on leader CQ.
             auto inverse = reinterpret_cast<__gm__ uint32_t*>(args->slotToToken) + uint64_t(row) * args->resident;
             uint64_t firstWqe = 0, loadTicks = 0, submitTicks = 0;
-            if (!status && q && count) {
-                const auto threads = Simt::Dim3{kLiduThreads,1,1};
-                Simt::VF_CALL<ClearLiduVictims>(threads, map, inverse, destinations + begin, count, history);
-                PipeBarrier<PIPE_ALL>();
-                Simt::VF_CALL<InstallLiduSlots>(threads, map, inverse, tokens + begin, destinations + begin, count);
-                PipeBarrier<PIPE_ALL>();
-            }
             if (!status && !q && unique) {
                 const bool stageOnly = queueLedger.ShouldStage();
                 const uint64_t requestHead = queueLedger.nextSq;
@@ -389,13 +386,6 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 line.SetValue(TraceLoadTicks, uint32_t(loadTicks));
                 line.SetValue(TraceSubmitTicks, uint32_t(submitTicks));
             }
-            if (!status && !q && count) {
-                const auto threads = Simt::Dim3{kLiduThreads,1,1};
-                Simt::VF_CALL<ClearLiduVictims>(threads, map, inverse, destinations + begin, count, history);
-                PipeBarrier<PIPE_ALL>();
-                Simt::VF_CALL<InstallLiduSlots>(threads, map, inverse, tokens + begin, destinations + begin, count);
-                PipeBarrier<PIPE_ALL>();
-            }
             rowErrors[row] = status;
             rowMisses[row] = !q && !status ? unique : 0;
             PublishPost(own, Posted, status, rowMisses[row]);
@@ -436,6 +426,40 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 total += count;
                 if (count && control.GetValue(8 + i)) status |= static_cast<uint32_t>(LiduStatus::TransportFailure);
             }
+            // CQ status is now visible to every Q lane.
+            // Only successful rows may publish authoritative mappings.
+            if (!status && rowCounts[row]) {
+                const uint64_t mapBase = uint64_t(row) * history;
+                const uint64_t rowBase = uint64_t(row) * kRowTopK;
+                auto map = reinterpret_cast<__gm__ uint32_t*>(
+                    args->tokenToSlot) + mapBase;
+                auto inverse = reinterpret_cast<__gm__ uint32_t*>(
+                    args->slotToToken) + uint64_t(row) * args->resident;
+                auto tokens = reinterpret_cast<__gm__ uint32_t*>(
+                    args->uniqueTokens) + rowBase;
+                auto destinations = reinterpret_cast<__gm__ uint32_t*>(
+                    args->destinations) + rowBase;
+
+                const uint32_t begin = rowBegins[row];
+                const uint32_t count = rowCounts[row];
+                const auto threads = Simt::Dim3{kLiduThreads,1,1};
+
+                Simt::VF_CALL<ClearLiduVictims>(
+                    threads, map, inverse, destinations + begin, count, history);
+                PipeBarrier<PIPE_ALL>();
+
+                Simt::VF_CALL<InstallLiduSlots>(
+                    threads, map, inverse,
+                    tokens + begin, destinations + begin, count);
+                PipeBarrier<PIPE_ALL>();
+            }
+
+            // Do not publish final RowStatus until all four Q lanes
+            // have completed their Mapping Commit.
+            PublishPost(state + q * kPostWords, MappingCommitted,
+                status, rowMisses[row], uint32_t(completion.error));
+            WaitPost(state, MappingCommitted, kQueries, control);
+
             if (trace) {
                 trace[index].cqDone = cqDone;
                 trace[index].commitDone = GetSystemCycle();
