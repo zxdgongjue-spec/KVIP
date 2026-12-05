@@ -1,5 +1,7 @@
 #pragma once
 
+#include "urma/queue_ledger.h"
+
 // Included by score.cpp's device implementation.
 constexpr uint32_t kReadyThreads = 64;
 constexpr uint32_t kTopK = lifetchv2::ScoreTopK::kCount;
@@ -167,11 +169,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     // V1 packs one request per Jetty. V2 owns this SQ across multiple
     // requests. Keep its authoritative head on the submitting AIV; the
     // packer's SIMT GM load is not ordered with scalar queue-head stores.
-    uint64_t nextHead = initialHead;
-    constexpr uint32_t requestWindow = 2;
-    uint64_t completionHeads[requestWindow]{};
-    uint64_t retiredHead = initialHead, windowError = 0;
-    uint32_t pendingCompletions = 0, oldestRequest = 0;
+    lifetchv2_queue_detail::QueueLedgerCursor queueLedger{};
+    queueLedger.Init(initialHead);
+    uint64_t windowError = 0;
     uint32_t rowErrors[kMaxBatch]{}, rowMisses[kMaxBatch]{};
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
@@ -298,10 +298,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             if (!status && !q && unique) {
                 const uint32_t depth = entity->sq_depth;
-                const uint64_t used = nextHead - retiredHead;
+                const uint64_t used = queueLedger.OutstandingSq();
                 const uint64_t outputEnd = outputBase + args->resident;
                 const auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
-                if (depth < 2 || (depth & (depth - 1)) || entity->cq_depth <= requestWindow ||
+                if (depth < 2 || (depth & (depth - 1)) || entity->cq_depth <= kQueueRequestWindow ||
                     used >= depth || unique >= depth - used) {
                     status = static_cast<uint32_t>(lifetchv2::LiduStatus::QueueCapacity);
                 } else if (!tokenBytes || args->resident > args->outputStride ||
@@ -345,8 +345,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 PipeBarrier<PIPE_ALL>();
             }
             if (!status && !q && unique) {
-                const bool stageOnly = pendingCompletions == requestWindow;
-                const uint64_t requestHead = nextHead;
+                const bool stageOnly = queueLedger.ShouldStage();
+                const uint64_t requestHead = queueLedger.nextSq;
                 uint32_t sent = 0;
                 while (sent < unique) {
                     const uint32_t chunk = Shorter(unique - sent, kTopK);
@@ -373,16 +373,12 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                         queue->last_error = windowError;
                         status = static_cast<uint32_t>(LiduStatus::TransportFailure);
                     } else {
-                        retiredHead = completionHeads[oldestRequest];
-                        oldestRequest = (oldestRequest + 1) % requestWindow;
-                        --pendingCompletions;
+                        queueLedger.RetireOldest();
                         PublishStagedWqes(entity, queue, requestHead, unique, timings ? &firstWqe : nullptr);
                     }
                 }
                 if (!status) {
-                    nextHead = requestHead + unique;
-                    completionHeads[(oldestRequest + pendingCompletions) % requestWindow] = nextHead;
-                    ++pendingCompletions;
+                    queueLedger.CommitBatch(requestHead + unique);
                 }
             }
             if (timings) {
@@ -416,7 +412,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         WaitPost(allState + row * kStateWords, Posted, kQueries, control);
     }
     const auto completion = windowError ? CqDrainResult{windowError, 0, 0} :
-        DrainQueue(entity, queue, pendingCompletions);
+        DrainQueue(entity, queue, queueLedger.pendingCount);
     const uint64_t cqDone = trace ? GetSystemCycle() : 0;
     if (completion.error) {
         queue->poisoned = 1;
