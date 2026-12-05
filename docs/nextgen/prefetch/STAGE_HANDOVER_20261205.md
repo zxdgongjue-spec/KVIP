@@ -430,7 +430,7 @@ grep -E 'KVAF_ENABLE_AIV_BATCH_GET:BOOL|KVAF_ENABLE_AIV_BATCH_PUT:BOOL|KVAF_ENAB
 - 目标：`main-nextgen`
 - 基线：`main-nextgen @ e04e0e322b9f27af110ddbb590acca60ed2b7e30`
 - 当前 Draft PR：[#4](https://github.com/zxdgongjue-spec/KVIP/pull/4)
-- 相对目标分支：最后核对为 Ahead 39 / Behind 0。
+- 相对目标分支：最后核对为 Ahead 40 / Behind 0。
 
 ### 13.1 为什么不能直接合并本源分支
 
