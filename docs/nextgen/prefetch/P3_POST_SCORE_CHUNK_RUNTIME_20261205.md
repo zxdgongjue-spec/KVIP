@@ -207,3 +207,35 @@ The gate then failed while building `lifetchv2_bridge`. The log shows that after
 The build gate had explicitly requested both `lifetchv2` and `lifetchv2_bridge`, even though the bridge links the `lifetchv2` target and CMake already builds that dependency. The gate was changed to request only `lifetchv2_bridge`, allowing CMake to build its dependency graph once. This is a build orchestration correction, not a Device source change.
 
 **Verification still required:** rerun the A5 gate from a fresh, empty output directory on this commit. Confirm that the preprocess merge is executed once and that the bridge links and exports `lifetch_v2_prefetch_launch`. If the same `unknown file type` error remains on the first preprocess pass, inspect the generated `build.make` commands and the AIC/AIV object file types; do not make further source edits based on the current log alone.
+
+## 10. A5 compile round 4 — complete Device and Bridge compile PASS
+
+The user reran `run_lifetchv2_prefetch_runtime_a5_gate.sh` from a fresh output directory at commit `76461b53dde871582e990de73511400aaf755a27`.
+
+The complete gate passed:
+
+- Prefetch Host Contract and Python syntax checks;
+- CANN 9.2.1 CMake configure and Score precompile;
+- AIC and AIV compilation in `lifetchv2_preprocess`;
+- AIC/AIV object text merge in that preprocess pass;
+- generated AIC and AIV device object builds and final device object merge;
+- Host stub and `liblifetchv2.a` link;
+- `liblifetchv2_bridge.so` link;
+- exported `lifetch_v2_prefetch_launch` symbol check.
+
+The earlier `unknown file type` error did not recur after the gate requested only `lifetchv2_bridge`; CMake built its `lifetchv2` dependency once. This is an A5 compile/link PASS only, not a runtime PASS.
+
+## 11. Next gate — A5 runtime correctness
+
+The runtime benchmark uses `tests/operators/lifetch/test_lifetch.py bench --operator lifetchv2`. A positive `--prefetch-tokens` value selects `lifetch_v2_prefetch_launch`; zero selects the unchanged `lifetch_v2_launch`.
+
+Start with identical synthetic geometry, seed, miss ratio, and replay settings for Prefetch-OFF and Prefetch-ON. The ON report must show a positive admitted count for the smoke case, CQ-completed count equal to admitted count, all admitted slot records in `Consumable`, status zero, and exact token/slot agreement in both forward and inverse mappings. The existing benchmark also checks TopK correctness, fetched KV payloads, and final mapping consistency.
+
+Recommended progression:
+
+1. BS1, all-cold fixture, Prefetch-OFF then Prefetch-ON, small token budget (128), one warmup and three measured replays.
+2. Repeat at BS4 and BS16 with the same OFF/ON pairing.
+3. Run the existing Prefetch-OFF `check` suites `basic,boundary,stateful` to verify the legacy path.
+4. Only after correctness passes, compare latency and queue counts. Do not claim a performance gain from compile success or from an ON/OFF run with different fixtures.
+
+KVAF remains an external dependency for the runtime test. Use the already pinned KVAF worktree and running service; this KVIP branch does not modify KVAF.
