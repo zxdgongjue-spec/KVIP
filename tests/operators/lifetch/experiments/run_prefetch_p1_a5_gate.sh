@@ -43,7 +43,15 @@ else
   fi
 fi
 
+CURRENT_BRANCH="$(git -C "$ROOT" branch --show-current)"
+RC=$?
+if [ "$RC" -ne 0 ] || [ "$CURRENT_BRANCH" != "experiment/lifetchv2-main-nextgen-prefetch-p1" ]; then
+  echo "STOP: WRONG_WORKTREE_BRANCH expected=experiment/lifetchv2-main-nextgen-prefetch-p1 actual=${CURRENT_BRANCH:-UNSET}" >&2
+  exit 4
+fi
+
 echo "ROOT=$ROOT"
+echo "CURRENT_BRANCH=$CURRENT_BRANCH"
 echo "CANN_ROOT=$CANN_ROOT"
 echo "SOC_VERSION=$SOC_VERSION"
 echo "JOBS=$JOBS"
