@@ -254,6 +254,9 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
 
     const uint32_t allowance = budget.tokenAllowance < kTopK
         ? budget.tokenAllowance : kTopK;
+    if (candidateCount > allowance) {
+        state->truncatedCount += candidateCount - allowance;
+    }
     uint32_t slotBase = 0;
     if (!ReservePrefetchSlots(ext, row, history, args->resident, slotCapacity,
             ext->generation, 0, allowance, lru,

@@ -40,7 +40,7 @@ __aicore__ inline PrefetchQueueLedgerRecord* GetPrefetchQueueRecords(
         uint64_t(row) * ext->maxEpochs;
 }
 
-// Stable Q-major candidate export. Only the Q0 post lane calls this function,
+// Stable rank-major candidate export. Only the Q0 post lane calls this function,
 // after all four TopK vectors have crossed the TopKReady barrier.
 __aicore__ inline uint32_t BuildColdPrefetchCandidates(
     const __gm__ PrefetchBindingsExt* ext,

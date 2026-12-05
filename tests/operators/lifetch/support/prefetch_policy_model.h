@@ -27,7 +27,7 @@ struct CandidateUnionResult {
     uint32_t truncatedCount;
 };
 
-// Stable Q-major candidate union. The caller supplies the existing token map,
+// Stable rank-major candidate union. The caller supplies the existing token map,
 // a bitmap of already-reserved tokens, and a scratch bitmap for deduplication.
 // Only cold, unreserved, in-range tokens are emitted. Query order and TopK rank
 // order are preserved; capacity truncation is deterministic.
@@ -62,8 +62,13 @@ inline CandidateUnionResult BuildColdCandidateUnion(
     }
 
     result.valid = true;
+    uint32_t maxCount = 0;
     for (uint32_t q = 0; q < queryCount; ++q) {
-        for (uint32_t rank = 0; rank < queryCounts[q]; ++rank) {
+        if (queryCounts[q] > maxCount) maxCount = queryCounts[q];
+    }
+    for (uint32_t rank = 0; rank < maxCount; ++rank) {
+        for (uint32_t q = 0; q < queryCount; ++q) {
+            if (rank >= queryCounts[q]) continue;
             const uint32_t token = queryCandidates[q * queryStride + rank];
             if (token >= history) {
                 ++result.invalidCount;
