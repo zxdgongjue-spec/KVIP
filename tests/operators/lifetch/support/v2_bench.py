@@ -461,6 +461,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 admitted = int(header[3])
                 if admitted > prefetch_tokens or admitted > lru_count:
                     raise AssertionError(f"row {row} exceeded Prefetch token/slot budget")
+                if int(header[8]) != admitted:
+                    raise AssertionError(f"row {row} CQ-completed count differs from admitted count")
                 if admitted:
                     records = slot_words[row, :admitted, :]
                     if np.any(records[:, 5] != 5):

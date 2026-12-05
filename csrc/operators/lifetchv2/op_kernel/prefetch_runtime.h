@@ -183,7 +183,7 @@ __aicore__ inline bool ReservePrefetchSlots(
         }
         const uint32_t victim = PrefetchLoadU32(slotToToken, physical);
         if (victim != kUnmapped &&
-            (victim >= history || asc_ldcg(tokenToSlot + victim) != physical)) {
+            (victim >= history || PrefetchLoadU32(tokenToSlot, victim) != physical)) {
             return false;
         }
     }

@@ -29,6 +29,8 @@ static_assert(offsetof(lifetchv2::PrefetchBindingsExt, prefetchRankStart) == 116
               "Prefetch rank start offset changed");
 static_assert(lifetchv2::PrefetchStateStrideWords(131072) == 4112,
               "Prefetch state row stride changed");
+static_assert(lifetchv2::PrefetchStateStrideWords(524288) == 16400,
+              "Maximum-history Prefetch state row stride changed");
 static_assert(offsetof(lifetchv2::UrmaEntity, sq_va) == 56,
               "SQ VA offset changed");
 static_assert(offsetof(lifetchv2::UrmaEntity, cq_va) == 104,
