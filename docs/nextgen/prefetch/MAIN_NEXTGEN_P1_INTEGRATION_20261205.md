@@ -105,6 +105,61 @@ Cursor 仅在 Post Group 的 Q0 提交者上使用。KVAF `UrmaQueueState` 仍�
 
 分别验证 ABI 布局、Queue Ledger 状态模型和匿名命名空间 include 下的类型查找。
 
+### 4.5 P2：Host Policy Oracle（候选、预算、Slot 状态）
+
+新增：
+
+- `tests/operators/lifetch/support/prefetch_policy_model.h`
+- `tests/operators/lifetch/lifetchv2_prefetch_policy_model_test.cpp`
+
+这是 Host-only Oracle，不包含 Device WQE、CANN Runtime 或 Host Launch 接入。它先把 Generic LI 策略语义和 V2 Queue Reserve 约束变成可测试的纯 C++ 契约。
+
+**Candidate Union：**
+
+- 按 Q0→Q3、每个 Query 内 TopK rank 顺序稳定扫描。
+- 只把 `tokenToSlot[token] == UINT32_MAX` 的 token 视为未映射冷候选。
+- 已映射到 resident slot 的 token 和已映射到 resident 之外 hot slot 的 token 都必须跳过；不能仅以 `slot < resident` 判断是否已缓存。
+- 跳过 Prefetch / FinalMiss reservation bitmap 中已有预留的 token。
+- 用 seen bitmap 做跨 Q 去重；超出 Candidate Capacity 时稳定截断。
+- 候选 ID 越界或已有 Mapping Slot 越过 `slotCapacity` 时，整批 Candidate 输出作废，不向 Transport 暴露部分列表。
+
+**Budget：**
+
+`ComputeBudget()` 将 Generic LI `PrefetchAllowance` 的四类限额扩展到 V2：
+
+`min(candidateCount, candidateCapacity, slotCapacity - slotsReserved, requestLimit - requestIssued, transportLimit - transportIssued, windowLimit, SQ free - finalFetchSqReserve)`
+
+同时要求：
+
+`additionalPrefetchBatches = max(0, requestWindow - finalFetchCqReserve - pendingPrefetchBatches - pendingFinalMissBatches)`
+
+因此，已在途 FinalMiss 批次、已在途 Prefetch 批次和保留给后续 FinalMiss 的 CQ 容量都不能重复使用。Queue Poison 时准入量为 0；非法 SQ/CQ geometry 或超出窗口的 pending 状态直接判 invalid。
+
+**Slot 状态闭环：**
+
+`Empty → Reserved → Submitted → CqCompleted → MappingCommitted → Consumable`
+
+- 不允许跳过 CQ 或 Mapping Commit 直接变成 Consumable。
+- 每次状态推进都校验 Generation + Epoch + Expected State。
+- CQ Error / Timeout / Queue Poison 将当前 Generation 中尚未 Consumable 的 Reserved / Submitted / CqCompleted / MappingCommitted Slot 标为 Failed。
+- 已经 Consumable 的 Slot 和其他 Generation 的记录不被 Poison 清理误伤。
+
+**验证：**
+
+已在隔离 Linux C++17 Harness 对预算、候选过滤/去重、SQ/CQ Reserve、Generation/Epoch 状态门控和 Queue Poison 做 source-matched Host Smoke，结果 `PREFETCH_P2_POLICY_MODEL_SMOKE_PASS`。这不是 CANN Device 或 A5 验证；集成工作树中的仓库原生 P2 测试仍需重新编译执行。
+
+执行命令：
+
+```bash
+ROOT="$(git rev-parse --show-toplevel)"
+c++ -std=c++17 -Wall -Wextra -Werror \
+  -I "$ROOT/csrc/operators/lifetchv2/include" \
+  -I "$ROOT/tests/operators/lifetch/support" \
+  "$ROOT/tests/operators/lifetch/lifetchv2_prefetch_policy_model_test.cpp" \
+  -o /tmp/lifetchv2_prefetch_policy_model_test
+/tmp/lifetchv2_prefetch_policy_model_test
+```
+
 ## 4. 当前验证状态
 
 本次远端源码移植后尚未在 A5 / CANN 环境执行编译。此前源分支曾有独立 Host Model 测试通过记录，但该历史结果不能代替当前集成分支复测。
@@ -118,6 +173,7 @@ Cursor 仅在 Post Group 的 Q0 提交者上使用。KVAF `UrmaQueueState` 仍�
 | 三项 Host Contract 在集成分支重编译 | 待执行 |
 | KVAF Direct AIV Runtime 定向构建 | 待执行 |
 | KVAF 全量测试目标构建 | 之前因两个测试目标 namespace 错误失败，待隔离修复 |
+| P2 Host Policy Oracle | 已新增 | Budget / Candidate Union / Slot Generation / Poison 模型；C++17 source-matched smoke PASS，仓库原生测试待在集成工作树复跑 |
 | CANN Device 编译 | 待执行 |
 | A5 Native + Prefetch Disabled 回归 | 待执行 |
 | Graph Replay / SQ-CQ Error / Timeout 回归 | 待执行 |
@@ -166,7 +222,7 @@ echo "OUTPUT_DIR=$OUT"
 
 ## 6. Prefetch 最终功能尚需完成的部分
 
-当前 P0/P1 不能视为完整 Prefetch。真正闭环还需要：
+当前 P0/P1/P2 Host Oracle 不能视为完整 Prefetch。真正闭环还需要：
 
 1. **WorkPlan / Progress Producer**：Native 和 NextGen 两种调度输出统一 Work Contract；Tile Progress 必须在真实 Score Tile 完成并完成内存可见性后发布。
 2. **Candidate Engine**：从 ScoreTopK / `topk::LITopk` 的真实内部状态设计安全的增量 Snapshot / Export；不能把当前内部 16K Chunk 直接视作稳定 Candidate ABI。
