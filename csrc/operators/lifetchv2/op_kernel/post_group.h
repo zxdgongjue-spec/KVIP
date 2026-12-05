@@ -7,8 +7,6 @@ constexpr uint32_t kReadyThreads = 64;
 constexpr uint32_t kTopK = lifetchv2::ScoreTopK::kCount;
 constexpr uint32_t kPostWords = lifetchv2::kPostLineWords;
 
-#include "prefetch_runtime.h"
-
 // As in V1 terminal/parallel_post.h, four Q lanes publish private results,
 // claim misses by lowest query index, and only the winning lane emits WQEs.
 __simt_vf__ __aicore__ LAUNCH_BOUND(kReadyThreads) inline void ReadScoreReady(

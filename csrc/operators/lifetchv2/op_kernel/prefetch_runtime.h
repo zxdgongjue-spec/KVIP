@@ -22,20 +22,20 @@ __aicore__ inline uint64_t PrefetchLoadU64(
     return reinterpret_cast<const __gm__ volatile uint64_t*>(address)[index];
 }
 
-__aicore__ inline PrefetchCandidateState* GetPrefetchCandidateState(
+__aicore__ inline __gm__ PrefetchCandidateState* GetPrefetchCandidateState(
     const __gm__ PrefetchBindingsExt* ext, uint32_t row, uint32_t history) {
     auto base = reinterpret_cast<__gm__ uint32_t*>(ext->candidateState);
     return reinterpret_cast<__gm__ PrefetchCandidateState*>(
         base + uint64_t(row) * PrefetchStateStrideWords(history));
 }
 
-__aicore__ inline PrefetchSlotRecord* GetPrefetchSlotRecords(
+__aicore__ inline __gm__ PrefetchSlotRecord* GetPrefetchSlotRecords(
     const __gm__ PrefetchBindingsExt* ext, uint32_t row) {
     return reinterpret_cast<__gm__ PrefetchSlotRecord*>(ext->slotRecords) +
         uint64_t(row) * ext->candidateCapacity;
 }
 
-__aicore__ inline PrefetchQueueLedgerRecord* GetPrefetchQueueRecords(
+__aicore__ inline __gm__ PrefetchQueueLedgerRecord* GetPrefetchQueueRecords(
     const __gm__ PrefetchBindingsExt* ext, uint32_t row) {
     return reinterpret_cast<__gm__ PrefetchQueueLedgerRecord*>(ext->queueLedger) +
         uint64_t(row) * ext->maxEpochs;

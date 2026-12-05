@@ -14,6 +14,7 @@ struct QLITilingData {
 #include "score_topk.h"
 #include "lidu.h"
 #include "urma/post.h"
+#include "prefetch_runtime.h"
 
 namespace {
 constexpr uint32_t kQueries = 4;
