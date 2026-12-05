@@ -126,6 +126,7 @@ inline CandidateUnionResult BuildColdCandidateUnion(
     uint32_t queryStride,
     uint32_t history,
     uint32_t resident,
+    uint32_t slotCapacity,
     const uint32_t* tokenToSlot,
     const uint32_t* reservedBitmap,
     uint32_t* seenBitmap,
@@ -158,6 +159,11 @@ inline CandidateUnionResult BuildColdCandidateUnion(
             }
             const uint32_t mappedSlot = tokenToSlot[token];
             if (mappedSlot != UINT32_MAX) {
+                if (mappedSlot >= slotCapacity) {
+                    result.valid = false;
+                    ++result.invalidCount;
+                    continue;
+                }
                 if (mappedSlot < resident) {
                     ++result.residentHitCount;
                 } else {
