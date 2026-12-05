@@ -217,7 +217,7 @@ python scripts/build.py \
 
 最终标记：FULL_BUILD_RC=0、KVIP_NATIVE_BUILD_READY。
 
-**与先前 RC=2 的关系：**此前手动执行 cmake --build build-npu-aiv-no-pull --parallel 8 时，BUILD_TESTING=ON，两个独立测试目标 kvaf_batch_get_window_model_test 和 kvaf_multi_fe_kernel_test 因测试代码未使用 kvaf_device:: 限定状态常量而失败。KVIP 部署构建驱动将 BUILD_TESTING=OFF，因此成功构建生产运行时依赖，不会编译这两个测试目标。该测试源码问题仍然存在，但不阻断本轮生产 Runtime 构建；按既定原则不在 KVAF 主仓修复。
+**与先前 RC=2 的关系：**此前手动执行 `BUILD_TESTING=ON` 的 KVAF all-target build 返回 RC=2。当前固定 revision 的源码复核确认，`execute_batch_get_aiv.asc` 中的 `ExecuteResult` 枚举位于匿名命名空间，`batch_get_window_model_test.cc` 在同一翻译单元全局作用域 include 该 `.asc`；因此此前将失败归因于缺少 `kvaf_device::` 限定的说法尚未得到编译诊断支持，不能据此自动添加 namespace 前缀。本轮单独的 SQ/CQ Host Model 尚未取得完整 build/CTest 结果，后续需在独立 Worktree 中不打补丁编译 `kvaf_batch_get_window_model_test`，保留完整 compiler diagnostic。KVIP 部署构建将 `BUILD_TESTING=OFF`，因此成功构建生产运行时依赖；该部署构建 PASS 不代表 Host Model PASS。
 
 **功能边界：**--without-pull 表示该次部署构建只启用 Direct AIV 路径，不包含 CPU Pull / peer-HBM Pull。该构建证明 AIV Get/Put、DefaultAccessOperator、NPU Runtime 和 Python Binding 已构建，不代表 Prefetch WQE 已接入。
 
@@ -300,22 +300,39 @@ bash tests/operators/lifetch/experiments/run_prefetch_p1_a5_gate.sh
 7. **Host Launch / Memory ABI**：扩展入口、Workspace 分配、Graph Replay Reset 与 KVAF Lease 生命周期一起冻结。
 8. **NextGen 联合验收**：分别测试 Native/NextGen × Prefetch OFF/ON，验证正确性、Graph Replay、SQ/CQ 生命周期和端到端收益。
 
-## 7. 合入策略
+## 7. 合入策略：先合入 P1 基础集成，再完成 Prefetch 生产闭环
 
-当前分支适合以 Draft PR 方式承载 P1 集成工作，供持续审查和后续追加提交；不应把它描述为完整 Prefetch 功能 PR。
+本 PR 的交付范围是将 P0 ABI、P1 Queue Cursor、P2 Host Policy Oracle 选择性移植到 `main-nextgen`，并保持现有 NextGen Weighted Score 调度与 Native FinalMiss 行为。它不是 Prefetch 生产功能 PR。当前合入决策是：**先合入已经验证的基础集成，不再把尚未实现的 Prefetch ON 功能作为本 PR 的阻塞条件；生产 Prefetch 在后续独立 PR 完成。**
 
-最终合入 `main-nextgen` 的准入条件：
+### 7.1 本 PR 的合入门槛
 
-- 当前集成分支四项 Host Contract PASS；
-- KVAF Direct AIV 生产 Runtime 定向构建通过；
-- CANN Device 编译通过；
-- Native + Prefetch Disabled 的正确性、Graph Replay、SQ/CQ 回归通过；
-- Prefetch ON 路径的 WQE→CQ→Resolver→Mapping Commit 闭环通过；
-- Native / NextGen 两种调度均有 Prefetch OFF/ON 联合回归；
-- 性能报告同时给出 Prefetch 提前覆盖收益、额外 WQE/CQ/Host 开销、Final Miss 尾延迟及整体端到端指标；
-- 更新最终交接文档并保留可回退的 Native OFF 路径。
+- 四项 KVIP Host Contract CI：PASS；
+- A5 CANN Device 编译：PASS；
+- KVAF Direct AIV 生产 Runtime 定向构建：PASS；
+- A5 Native FinalMiss-only 正确性：11/11 PASS；
+- 上述 Native Check 覆盖 NPUGraph Capture/Replay 正确性，但没有性能计时样本；
+- PR 与 `main-nextgen` 无分叉落后，GitHub 报告 mergeable；
+- PR 无未解决 Review Thread。
 
-**当前阶段结论：P0/P1 已选择性移植到 main-nextgen，且保留 NextGen Weighted Score；尚未实现或验证生产 Prefetch。禁止直接将源分支整支合并，也不应在上述 Gate 未通过前把 Draft PR 合入 main-nextgen。**
+截至本次审计，上述 KVIP Host Contract、CANN 编译、Direct AIV Runtime 构建和 Native 11/11 正确性均已有结果证据；PR 与目标分支比较为 Ahead 49 / Behind 0，GitHub Mergeable=true，Review Threads=0。
+
+### 7.2 明确保留的后续门槛（不得宣称已完成）
+
+- KVAF 独立 SQ/CQ Host Model 的单目标编译与 CTest：当前未完成，不能记为 PASS。该测试应在独立 Worktree 中无补丁构建，避免把未经确认的 namespace 修复混入 KVAF。
+- CQ Error / Timeout、Queue Poison、Drain / Reset 的真实 A5 故障恢复验证。
+- Prefetch WQE → CQ → Resolver → Mapping Commit 生产闭环。
+- Native / NextGen × Prefetch OFF/ON 联合正确性、Graph Replay 和端到端性能验收。
+
+本 PR 没有新增 Prefetch WQE 提交，也没有改写 KVAF WQE/CQ 协议；因此上述 Prefetch ON 与真实设备故障注入属于后续生产接入的强制门槛，而不是把尚未实现的功能伪装成当前 PR 的交付内容。SQ/CQ Host Model 仍需尽快补完，且必须在启用 Prefetch Doorbell 前通过。
+
+### 7.3 合入后的工作边界
+
+- 本 PR 合入后，`main-nextgen` 获得 P0/P1/P2 基础契约与 Queue Cursor。
+- Native FinalMiss 路径继续作为已验证的回退路径。
+- Prefetch Device WQE、Candidate Export、Progress Producer、Resolver、Mapping Commit 和 Extended Host Launch 不属于本 PR 的已交付功能。
+- 后续生产实现从合入后的 `main-nextgen` HEAD 新建独立分支和 PR；不得将旧 Prefetch 分支整支合并，也不得将目标改为上游 `main`。
+
+**结论：本 PR 可以按“基础集成”范围合入；不能以“Prefetch 生产功能完成”名义合入或发布。**
 
 
 ## 8. 当前远端集成状态（2026-12-05 最新）
@@ -324,10 +341,10 @@ bash tests/operators/lifetch/experiments/run_prefetch_p1_a5_gate.sh
 - 目标分支：`main-nextgen`
 - 基线：`main-nextgen @ e04e0e322b9f27af110ddbb590acca60ed2b7e30`
 - 相对目标分支无落后（Behind 0）；精确 Ahead 数以 PR #4 实时显示为准
-- 当前 Draft PR：[#4](https://github.com/zxdgongjue-spec/KVIP/pull/4)
+- 当前 PR：[#4](https://github.com/zxdgongjue-spec/KVIP/pull/4)，本次仅合入 P1 基础集成
 - 当前功能边界：P0 ABI、P1 Queue Cursor、P2 Host Policy Oracle 已进入集成分支；尚未提交 Prefetch Device WQE。
 
-PR #4 保持 Draft，不允许当作最终 Prefetch 合入。PR 的目标是 `main-nextgen`，不得改成 `main`。
+PR #4 的合入范围仅为 P0/P1/P2 基础集成，不代表 Prefetch 生产闭环完成。PR 的目标是 `main-nextgen`，不得改成 `main`。
 
 ### 下一步唯一优先级
 
@@ -338,6 +355,6 @@ Host Contract、CANN Device 编译、KVAF Direct AIV 生产 Runtime 构建、A5 
 3. 上述 OFF 路径 Gate 通过后，再实现 Prefetch WQE → CQ → Resolver → Mapping Commit 的真实 Device/Host 接入。
 4. 最后执行 Native / NextGen × Prefetch OFF/ON 正确性和端到端性能对比，明确 Prefetch 提前覆盖收益、额外 Host/SQ/CQ 开销及 Final Miss 尾延迟。
 
-在完成 SQ/CQ 故障恢复 Gate 前不接 Prefetch Doorbell。KVAF 全量测试目标的 namespace 编译问题保留为独立非阻塞事项，不修改 KVAF 主仓。
+在完成 SQ/CQ 故障恢复 Gate 前不接 Prefetch Doorbell。KVAF Host Model 的 RC=2 根因尚未由完整 compiler diagnostic 确认；当前固定源码检查不支持盲目添加 `kvaf_device::` 前缀。保持 KVAF 主仓不变，在隔离 Worktree 中继续诊断。
 
-本轮 Native 11/11 的日志目录见 §4.1；KVAF Direct AIV 构建证据见 §4.2。PR #4 继续保持 Draft，目标始终是 `main-nextgen`，不得改向 `main`。
+本轮 Native 11/11 的日志目录见 §4.1；KVAF Direct AIV 构建证据见 §4.2。PR #4 作为 P1 基础集成合入后，后续生产 Prefetch 从新的 `main-nextgen` HEAD 开展；目标始终是 `main-nextgen`，不得改向 `main`。
