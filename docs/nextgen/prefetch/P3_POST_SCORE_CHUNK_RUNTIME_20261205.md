@@ -1,0 +1,161 @@
+# LIFetchV2 PostScoreChunk Prefetch Runtime — P3 implementation
+
+**Date:** 2026-12-05  
+**Branch:** `work/lifetchv2-prefetch-runtime-20261205`  
+**Base:** `e2451b6a0fd9e80f031b9e40f58607d62c9e6470`  
+**Scope:** KVIP only. KVAF source and its WQE/CQ protocol are not modified.
+
+## 1. Delivery boundary
+
+This branch now contains the first production-path implementation of the LIFetchV2 `PostScoreChunk` Prefetch mode:
+
+- a versioned 128-byte extended launch ABI;
+- a per-row Prefetch candidate-state header and deduplication bitmap;
+- rank-major union of cold TopK candidates from Q0–Q3;
+- shared Host/Device Prefetch budget policy;
+- reservation through the existing LRU cursor and `pendingSlots` map;
+- Prefetch WQE submission through the existing `SubmitTerminalWqes()` path and the same Q0 Jetty / SQ / CQ;
+- CQ completion gating, then the existing LIDU mapping commit;
+- a slot becomes `Consumable` only after CQ success and mapping commit;
+- an opt-in A5 benchmark path using `lifetch_v2_prefetch_launch`.
+
+The legacy `lifetch_v2_launch` and 224-byte `ScoreBindings` remain unchanged. The new path is opt-in; a zero Prefetch budget continues to use the legacy launch.
+
+**Important verification boundary:** the earlier P0–P2 Host Contract PASS was run by the user against base `e2451b6`. It does not validate these subsequent P3 changes. The new Host Contract, Python syntax check, CANN Device build, and A5 runtime matrix still need to be executed on this branch. No performance gain is claimed yet.
+
+## 2. Runtime call path
+
+### 2.1 Host launch
+
+`lifetch_v2_prefetch_launch()` performs, on the caller's stream:
+
+1. `lifetch_v2_reset_ready` — resets the existing per-round synchronization workspace.
+2. `lifetch_v2_reset_prefetch` — clears per-row candidate state, slot records, and Prefetch queue-ledger records; writes the current generation and bitmap geometry.
+3. `lifetch_v2_prefetch` — runs the same LIFetchV2 Score / Post pipeline with the extended ABI pointer.
+
+The original `lifetch_v2_launch()` path is retained for Prefetch-OFF.
+
+### 2.2 Score and candidate export
+
+The Score scheduling path is shared. After all four Q TopK vectors are available, the four post AIV lanes publish `TopKReady`. Q0 then:
+
+1. reads each query's valid TopK prefix;
+2. starts at `prefetchRankStart`;
+3. traverses rank-major across Q0–Q3, avoiding a bounded-buffer bias toward Q0;
+4. removes tokens already present in `tokenToSlot` or `pendingSlots`;
+5. deduplicates by a per-row bitmap;
+6. exports at most `candidateCapacity` cold tokens.
+
+An invalid token ID rejects the Prefetch candidate batch rather than exposing a partial list to transport.
+
+### 2.3 Budget and slot reservation
+
+The Device Runtime calls the same `prefetch_policy::ComputeBudget()` used by the Host Oracle. The budget intersects:
+
+- candidate capacity;
+- remaining LRU slot capacity;
+- request token limit;
+- transport token limit;
+- per-window limit;
+- available SQ entries after `finalFetchSqReserve`;
+- CQ request-window capacity after `finalFetchCqReserve`;
+- queue poison state.
+
+The current implementation uses one Prefetch epoch per row. It reserves physical slots by advancing the existing row cursor, writes the token-to-slot reservation into `pendingSlots`, and appends the token / destination to the same `uniqueTokens` / `destinations` arrays later consumed by LIDU mapping commit.
+
+The authoritative `tokenToSlot` and `slotToToken` maps are not committed during reservation.
+
+### 2.4 WQE, CQ and FinalMiss
+
+Prefetch WQEs are built with the existing `LoadPostChunk()` and `SubmitTerminalWqes()` functions. They use the existing Q0 Jetty, KVAF entity, queue state, SQ producer index, CQ consumer index, and `QueueLedgerCursor`. No second SQ head, CQ consumer, or KVAF protocol is introduced.
+
+To keep the initial implementation conservative, before admitting a new row's Prefetch batch Q0 drains any pending batches from the preceding row on that Jetty. The current row then has room for one Prefetch request and the FinalMiss request while retaining one CQ request slot for FinalMiss. This is a correctness-first serialization boundary; it is not the final throughput-optimized service schedule.
+
+After Prefetch submission, `PrepareV2Misses()` treats a token in `pendingSlots` as already reserved. `PackUniqueLocal()` starts from the cursor advanced by Prefetch and allocates only remaining FinalMiss tokens. The FinalMiss WQE path starts at `prefetchCount`, so Prefetch tokens are not fetched twice.
+
+### 2.5 CQ and mapping commit
+
+The queue is drained through the existing `DrainQueue()`. The Prefetch ledger record and slot records move through:
+
+`Reserved → Submitted → CqCompleted → MappingCommitted → Consumable`
+
+Any CQ error, queue poison, invalid row status, or mapping-commit failure leaves the Prefetch slot in `Failed`; it is never exposed as a cache hit. The final row-wide mapping commit still uses the existing `ClearLiduVictims()` / `InstallLiduSlots()` path.
+
+## 3. ABI and workspace
+
+### Extended ABI
+
+`PrefetchBindingsExt` remains 128 bytes and 128-byte aligned. The former 16-byte reserved tail is now:
+
+- `generation` at offset 112;
+- `prefetchRankStart` at offset 116;
+- one 64-bit reserved field at offset 120.
+
+The original `ScoreBindings` remains 224 bytes.
+
+### Per-row allocations
+
+| Buffer | Shape / layout | Purpose |
+|---|---|---|
+| candidate buffer | `[batch, candidateCapacity]` u32 | cold candidate IDs |
+| candidate state | `[batch, PrefetchStateStrideWords(history)]` u32 | 64-byte header + bitmap |
+| slot records | `[batch, candidateCapacity, 16]` u32 | token / victim / physical slot / lifecycle |
+| queue ledger | `[batch, maxEpochs, 16]` u32 | SQ/CQ request ranges and completion state |
+
+The current A5 benchmark uses `candidateCapacity=2048`, `maxEpochs=1`, a caller-selected token budget, a 64-entry FinalFetch SQ reserve, and one FinalFetch CQ request reserve.
+
+## 4. A5 build gate
+
+Run from the new worktree after fetching the latest branch:
+
+```bash
+bash tests/operators/lifetch/experiments/run_lifetchv2_prefetch_runtime_a5_gate.sh
+```
+
+The gate executes:
+
+1. P0–P2 Host Contract tests, including the shared budget policy;
+2. Python syntax compilation for the LIFetchV2 workload parser and benchmark;
+3. CANN 9.2.1 Device Library build;
+4. Host bridge build;
+5. exported-symbol check for `lifetch_v2_prefetch_launch`.
+
+The gate does not run the Prefetch ON device correctness or performance matrix.
+
+## 5. A5 runtime command
+
+After the gate passes and the built bridge is selected by the test configuration, run a small opt-in matrix first:
+
+```bash
+python3 tests/operators/lifetch/test_lifetch.py bench \
+  --operator lifetchv2 \
+  --transport urma \
+  --device 4 \
+  --batches 1,4,8 \
+  --history 131072 \
+  --resident 16384 \
+  --miss-percent 10 \
+  --prefetch-tokens 512 \
+  --prefetch-rank-start 1024 \
+  --warmup 4 \
+  --iterations 20
+```
+
+The report includes per-row candidate, admitted, CQ-completed, duplicate, and truncated counts. The benchmark fails if:
+
+- the Prefetch state generation / bitmap geometry is inconsistent;
+- Prefetch exceeds the token or slot budget;
+- any admitted slot is not `Consumable`;
+- the committed token-to-slot and slot-to-token mappings disagree.
+
+Run Prefetch-OFF and Prefetch-ON with the same fixture and replay settings. Then expand to BS4 / BS16, miss 5% / 10% / 20%, multiple history lengths, and Graph Replay. Do not compare against a different fixture or cache residency state.
+
+## 6. Known limitations and next gates
+
+1. **Not yet A5-compiled or runtime-validated.** The new CANN build gate must pass first.
+2. **No CQ fault injection yet.** Validate SQ error, CQ error, timeout, queue poison, and replay reset before enabling production traffic.
+3. **Conservative per-row drain.** The current Q0 implementation drains preceding pending batches before admitting the next Prefetch. Measure the Host / CQ cost before designing a more overlapped service schedule.
+4. **No ScoreProgress mode.** Only `PostScoreChunk` is accepted; unsupported modes fail closed.
+5. **No performance claim.** Compare same-condition Prefetch-OFF / ON P50, throughput, final-miss tail latency, and SQ/CQ counts after correctness passes.
+6. **No KVAF changes.** Any transport or queue protocol fix must be separately reviewed; this branch only reuses the existing KVAF ABI and protocol.
+
