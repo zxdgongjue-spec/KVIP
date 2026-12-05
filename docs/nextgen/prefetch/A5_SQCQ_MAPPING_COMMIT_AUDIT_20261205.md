@@ -176,3 +176,57 @@ CPU Model PASS 不替代真实 A5 故障注入。
 - 暂不修改 KVAF 主仓。
 - 暂不启用 Prefetch Doorbell。
 - 下一步先评审本文件第 5 节最小 diff，再实现 Mapping Commit 延迟提交，并补齐 CPU/A5 回归。
+
+---
+
+## 8. PR #6 实施复审（2026-12-05）
+
+> 本节是对 PR #6 分支 `work/lifetchv2-mapping-commit-20261205` 的复审补充。第 1–7 节描述的是 PR #6 修改前的 `main-nextgen` 基线问题与原修复建议，不再代表 PR 分支的当前代码状态。
+
+### 8.1 已实施的代码变更
+
+PR #6 已按第 5 节的核心方向完成延迟 Mapping Commit：
+
+1. `RunPost()` 为每个 Q lane 增加 `rowBegins[kMaxBatch]` 和 `rowCounts[kMaxBatch]`，记录该 lane 在每一行的唯一 token / destination slice。
+2. 删除 Validate / Submit 之后、终端 CQ Drain 之前的两处 `ClearLiduVictims()` / `InstallLiduSlots()` 调用。
+3. 所有 Q lane 完成 Posted 同步后，执行各自 Jetty 的最终 `DrainQueue()`。
+4. 各 lane 发布 `Completed`，并通过 `WaitPost(... Completed ...)` 汇总四个 lane 的状态、miss count 与 CQ error。
+5. 仅当聚合 `status == 0` 时，每个 Q lane 才对自己的 slice 执行 `ClearLiduVictims()` 和 `InstallLiduSlots()`。
+6. 各 lane 发布新增的 `MappingCommitted` stage，并等待四个 lane 全部完成。
+7. 只有经过 MappingCommitted 屏障后，Q0 才写最终 `rowStatus` 和 `missCounts`。
+
+### 8.2 静态复审结论
+
+- **CQ 成功路径：** Mapping Commit 位于最终 CQ Drain 成功及四 lane 状态汇总之后，符合 `lidu.h` 对两个 mapping helper 的调用契约。
+- **CQ Error / Timeout 路径：** CQ error 被纳入每行聚合状态；有本轮 miss 的行不会执行 Mapping Commit。已经完成的物理 KV 写入即使残留，也不会因本次失败而被发布为 resident mapping。
+- **并行 slice：** 四个 Q lane 使用 `unique * q / 4` 划分互不重叠的连续 slice；每个 lane 只清理和安装自己对应的 destination/token 区间。唯一 token 与唯一 destination 的前提来自既有 PackUniqueLocal 去重及 slot 分配逻辑。
+- **最终状态发布：** `MappingCommitted` 屏障在最终 RowStatus 写入之前，避免调用方观察到成功状态时仍有 lane 尚未完成映射更新。
+- **ABI：** 仅增加内部 `PostStage` 枚举值；`ScoreBindings` 结构体字段和大小未改变，`PostTrace` 与绑定布局未改变。
+
+**静态审计结论：通过。** 未发现本次 diff 引入新的 mapping 顺序、slice 越界或最终状态提前发布问题。
+
+### 8.3 验证证据与边界
+
+PR #6 描述的验证结果：
+
+- KVIP Device Build：PASS（CANN 9.2.1 / Ascend950DT_9582，研发环境执行）。
+- Prefetch Host Contract：PASS。
+- LIFetchV2 Device Correctness：10/10 PASS，覆盖 BS1/2/4/8/16（Miss10）、BS32（Miss5）、All-Hit、All-Miss、Boundary-Regular、Stateful。
+- GitHub Actions：KVAF Direct AIV SQ-CQ Host Model 对应 PR workflow run #4，结论 success。
+- 性能：该次 correctness regression 没有可用 invocation timing samples（N=0），不形成性能结论。
+
+尚未覆盖、不得由上述 PASS 推断为已验证的事项：
+
+- 真实 A5 CQ Error / CQ Timeout 故障注入。
+- CQ 部分完成后 Queue Poison、Transport Rebuild 与同一 mapping buffer 的恢复行为。
+- 使用已占用 resident slot 的 victim replacement 故障矩阵。
+- Prefetch Doorbell 的完整生产接入与端到端性能。
+
+这些项目是后续 Prefetch Runtime 故障注入/集成验收，不构成本次正常路径 Mapping Commit 修复本身的静态合入阻塞；在故障注入完成前，仍不得宣称 Prefetch Device integration 已完成。
+
+### 8.4 本 PR 合入范围
+
+PR #6 解决的是 **Mapping Commit 必须晚于 CQ 成功完成** 的一致性问题。它不负责实现完整 Prefetch Service、Resolver 或 Prefetch Doorbell 生产接入，也不修改 KVAF 主仓。
+
+合入后应以 `main-nextgen` 上的合入提交为新基线，后续 Prefetch Device integration 在该基线上继续，并保留上述故障注入项作为独立验收任务。
+
