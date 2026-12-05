@@ -6,6 +6,10 @@ ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 CXX="${CXX:-c++}"
 OUT="${OUT:-$(mktemp -d /tmp/lifetchv2-prefetch-host-contract.XXXXXX)}"
 
+if [[ -e "$OUT" ]] && [[ -n "$(find "$OUT" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+  echo "STOP: OUTPUT_ALREADY_EXISTS=$OUT" >&2
+  exit 2
+fi
 mkdir -p "$OUT"
 
 echo "ROOT=$ROOT"
