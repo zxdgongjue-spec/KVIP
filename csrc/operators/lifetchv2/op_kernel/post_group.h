@@ -301,7 +301,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 const uint64_t used = queueLedger.OutstandingSq();
                 const uint64_t outputEnd = outputBase + args->resident;
                 const auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
-                if (depth < 2 || (depth & (depth - 1)) || entity->cq_depth <= kQueueRequestWindow ||
+                if (depth < 2 || (depth & (depth - 1)) || entity->cq_depth <= lifetchv2_queue_detail::kQueueRequestWindow ||
                     used >= depth || unique >= depth - used) {
                     status = static_cast<uint32_t>(lifetchv2::LiduStatus::QueueCapacity);
                 } else if (!tokenBytes || args->resident > args->outputStride ||
