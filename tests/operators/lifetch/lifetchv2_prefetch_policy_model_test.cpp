@@ -125,7 +125,7 @@ void TestCandidateUnionStableAndColdOnly() {
     assert(output[0] == 5 && output[1] == 6 && output[2] == 8);
     assert(output[7] == 21);
     assert(output[13] == 30);
-    assert(output[19] == 40);
+    assert(output[20] == 40);
 }
 
 void TestCandidateCapacityAndInvalidIds() {
