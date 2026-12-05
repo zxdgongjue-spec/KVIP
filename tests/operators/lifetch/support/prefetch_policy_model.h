@@ -110,6 +110,7 @@ struct CandidateUnionResult {
     uint32_t invalidCount;
     uint32_t duplicateCount;
     uint32_t residentHitCount;
+    uint32_t mappedSlotHitCount;
     uint32_t reservedCount;
     uint32_t truncatedCount;
 };
@@ -131,7 +132,7 @@ inline CandidateUnionResult BuildColdCandidateUnion(
     uint32_t bitmapWords,
     uint32_t capacity,
     uint32_t* output) {
-    CandidateUnionResult result{false, 0, 0, 0, 0, 0, 0};
+    CandidateUnionResult result{false, 0, 0, 0, 0, 0, 0, 0};
     const uint32_t requiredWords = (history + 31U) / 32U;
     if (!queryCandidates || !queryCounts || !tokenToSlot || !seenBitmap ||
         (!output && capacity) || queryCount > 4 || bitmapWords < requiredWords) {
@@ -155,8 +156,13 @@ inline CandidateUnionResult BuildColdCandidateUnion(
                 result.valid = false;
                 continue;
             }
-            if (tokenToSlot[token] < resident) {
-                ++result.residentHitCount;
+            const uint32_t mappedSlot = tokenToSlot[token];
+            if (mappedSlot != UINT32_MAX) {
+                if (mappedSlot < resident) {
+                    ++result.residentHitCount;
+                } else {
+                    ++result.mappedSlotHitCount;
+                }
                 continue;
             }
             const uint32_t word = token >> 5;
