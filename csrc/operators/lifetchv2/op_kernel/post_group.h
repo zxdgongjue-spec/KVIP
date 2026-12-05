@@ -257,6 +257,34 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
     if (candidateCount > allowance) {
         state->truncatedCount += candidateCount - allowance;
     }
+
+    // Validate every remote source and the local output range before reserving
+    // slots or ringing the Prefetch doorbell. EmitV2Slots performs the same
+    // address check for FinalMiss, but it runs later in the row pipeline.
+    const uint64_t outputBase = uint64_t(row) * args->outputStride;
+    const uint64_t outputEnd = outputBase + args->resident;
+    if (!args->tokenBytes || args->resident > args->outputStride ||
+        outputEnd > entity->local_hbm_size / args->tokenBytes ||
+        outputEnd > UINT32_MAX / args->tokenBytes ||
+        entity->remote_host_ddr_size < args->tokenBytes) {
+        state->status = static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
+        CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+        return state->status;
+    }
+    auto candidateIds = reinterpret_cast<__gm__ uint32_t*>(ext->candidateBuffer) +
+        uint64_t(row) * ext->candidateCapacity;
+    const uint64_t remoteBase = entity->remote_host_ddr_address;
+    const uint64_t maxRemoteOffset = entity->remote_host_ddr_size - args->tokenBytes;
+    for (uint32_t i = 0; i < allowance; ++i) {
+        const uint32_t token = PrefetchLoadU32(candidateIds, i);
+        const uint64_t address = PrefetchLoadU64(addresses, token);
+        if (address < remoteBase || address - remoteBase > maxRemoteOffset) {
+            state->status = static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
+            CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+            return state->status;
+        }
+    }
+
     uint32_t slotBase = 0;
     if (!ReservePrefetchSlots(ext, row, history, args->resident, slotCapacity,
             ext->generation, 0, allowance, lru,

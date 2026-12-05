@@ -17,6 +17,11 @@ __aicore__ inline void PrefetchStoreU32(
     reinterpret_cast<__gm__ volatile uint32_t*>(address)[index] = value;
 }
 
+__aicore__ inline uint64_t PrefetchLoadU64(
+    const __gm__ uint64_t* address, uint64_t index = 0) {
+    return reinterpret_cast<const __gm__ volatile uint64_t*>(address)[index];
+}
+
 __aicore__ inline PrefetchCandidateState* GetPrefetchCandidateState(
     const __gm__ PrefetchBindingsExt* ext, uint32_t row, uint32_t history) {
     auto base = reinterpret_cast<__gm__ uint32_t*>(ext->candidateState);
