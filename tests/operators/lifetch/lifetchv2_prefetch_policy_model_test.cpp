@@ -153,6 +153,16 @@ void TestCandidateCapacityAndInvalidIds() {
     assert(!invalid.valid);
     assert(invalid.invalidCount == 1);
     assert(invalid.count == 0);
+
+    candidates[4] = 5;
+    mapping[1] = 64;  // A non-sentinel slot outside slotCapacity is corrupt.
+    candidates[0] = 1;
+    auto badMapping = BuildColdCandidateUnion(
+        candidates, counts, 1, 8, history, 8, 64, mapping, nullptr,
+        seen, history / 32, 3, output);
+    assert(!badMapping.valid);
+    assert(badMapping.invalidCount == 1);
+    assert(badMapping.count == 0);
 }
 
 PrefetchSlotRecord MakeSlot(uint32_t generation, uint32_t epoch) {
