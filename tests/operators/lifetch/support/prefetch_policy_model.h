@@ -136,7 +136,8 @@ inline CandidateUnionResult BuildColdCandidateUnion(
     CandidateUnionResult result{false, 0, 0, 0, 0, 0, 0, 0};
     const uint32_t requiredWords = (history + 31U) / 32U;
     if (!queryCandidates || !queryCounts || !tokenToSlot || !seenBitmap ||
-        (!output && capacity) || queryCount > 4 || bitmapWords < requiredWords) {
+        (!output && capacity) || queryCount > 4 || resident > slotCapacity ||
+        bitmapWords < requiredWords) {
         return result;
     }
     for (uint32_t word = 0; word < bitmapWords; ++word) {
