@@ -65,7 +65,8 @@ inline BudgetResult ComputeBudget(const BudgetInput& input) {
         input.finalFetchSqReserve > input.sqDepth ||
         !input.requestWindow ||
         input.cqDepth <= input.requestWindow ||
-        input.pendingPrefetchBatches + input.pendingFinalMissBatches > input.requestWindow ||
+        input.pendingPrefetchBatches > input.requestWindow ||
+        input.pendingFinalMissBatches > input.requestWindow - input.pendingPrefetchBatches ||
         input.finalFetchCqReserve > input.requestWindow) {
         return result;
     }
@@ -75,15 +76,11 @@ inline BudgetResult ComputeBudget(const BudgetInput& input) {
         return result;
     }
 
-    const uint32_t pendingBatches =
-        input.pendingPrefetchBatches + input.pendingFinalMissBatches;
-    const uint32_t batchRoom = input.requestWindow - pendingBatches;
-    const uint32_t reservedCqRoom =
-        input.requestWindow - input.finalFetchCqReserve;
-    const uint32_t allowedBatches =
-        batchRoom < reservedCqRoom - Min(reservedCqRoom, input.pendingFinalMissBatches)
-            ? batchRoom
-            : reservedCqRoom - Min(reservedCqRoom, input.pendingFinalMissBatches);
+    // The total in-flight window is shared. Existing FinalMiss batches and
+    // the still-unused FinalMiss reserve both reduce Prefetch admission.
+    const uint32_t usedCq = input.pendingPrefetchBatches + input.pendingFinalMissBatches;
+    const uint32_t cqBudget = input.requestWindow - input.finalFetchCqReserve;
+    const uint32_t allowedBatches = usedCq < cqBudget ? cqBudget - usedCq : 0;
     result.prefetchBatchAllowance = allowedBatches;
 
     if (!allowedBatches) {
