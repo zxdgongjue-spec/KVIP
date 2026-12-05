@@ -1,0 +1,150 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace lifetchv2 {
+
+// "LPF2" in little-endian byte order. The extension is intentionally separate
+// from ScoreBindings so the existing 224-byte Native ABI remains unchanged.
+constexpr uint32_t kPrefetchExtensionMagic = 0x3246504cU;
+constexpr uint32_t kPrefetchExtensionVersion = 1;
+
+enum class PrefetchSchedulerMode : uint32_t {
+    Native = 0,
+    NextGen = 1,
+};
+
+enum class PrefetchMode : uint32_t {
+    Disabled = 0,
+    PostScoreChunk = 1,
+    ScoreProgress = 2,
+};
+
+enum class PrefetchOperation : uint32_t {
+    Prefetch = 1,
+    FinalMiss = 2,
+};
+
+enum class PrefetchSlotState : uint32_t {
+    Empty = 0,
+    Reserved = 1,
+    Submitted = 2,
+    CqCompleted = 3,
+    MappingCommitted = 4,
+    Consumable = 5,
+    Failed = 6,
+};
+
+enum PrefetchWorkFlags : uint32_t {
+    PrefetchWorkNone = 0,
+    PrefetchWorkEmpty = 1U << 0,
+    PrefetchWorkFinal = 1U << 1,
+};
+
+// One item describes one contiguous Score tile range owned by one producer.
+// tileBegin/tileEnd and completedTileEnd are exclusive tile indices, not tokens.
+struct alignas(64) PrefetchWorkItem {
+    uint32_t workItemId;
+    uint32_t row;
+    uint32_t producer;
+    uint32_t generation;
+    uint32_t tileBegin;
+    uint32_t tileEnd;
+    uint32_t flags;
+    uint32_t reserved[9];
+};
+static_assert(sizeof(PrefetchWorkItem) == 64);
+static_assert(alignof(PrefetchWorkItem) == 64);
+
+// One record per WorkItem. The producer is the sole writer. A progress update
+// may advance completedTileEnd only after the corresponding Score writes are
+// visible to the Prefetch consumer. Publication ordering is implemented by the
+// device integration, not by this layout-only contract.
+struct alignas(128) PrefetchProgressRecord {
+    uint32_t generation;
+    uint32_t workItemId;
+    uint32_t row;
+    uint32_t producer;
+    uint32_t tileBegin;
+    uint32_t tileEnd;
+    uint32_t completedTileEnd;
+    uint32_t flags;
+    uint64_t publishSequence;
+    uint64_t reserved[11];
+};
+static_assert(sizeof(PrefetchProgressRecord) == 128);
+static_assert(alignof(PrefetchProgressRecord) == 128);
+
+// Reservation state is separate from tokenToSlot and pendingSlots. In
+// particular, an in-flight Prefetch must not become a visible Cache Hit.
+struct alignas(64) PrefetchSlotRecord {
+    uint32_t token;
+    uint32_t physicalSlot;
+    uint32_t victimToken;
+    uint32_t generation;
+    uint32_t epoch;
+    uint32_t state;
+    uint32_t operation;
+    uint32_t flags;
+    uint32_t reserved[8];
+};
+static_assert(sizeof(PrefetchSlotRecord) == 64);
+
+// One ledger record represents one submitted batch on the existing V2 Jetty.
+// SQ/CQ indices are monotonic queue indices; end values are exclusive.
+struct alignas(64) PrefetchQueueLedgerRecord {
+    uint64_t sqBegin;
+    uint64_t sqEnd;
+    uint64_t cqBegin;
+    uint64_t cqEnd;
+    uint64_t epoch;
+    uint32_t row;
+    uint32_t tokenBegin;
+    uint32_t tokenCount;
+    uint32_t slotBegin;
+    uint32_t operation;
+    uint32_t state;
+};
+static_assert(sizeof(PrefetchQueueLedgerRecord) == 64);
+static_assert(alignof(PrefetchQueueLedgerRecord) == 64);
+
+// Passed separately from ScoreBindings by a future extended launch entry.
+// Native legacy launch continues to pass only ScoreBindings.
+struct alignas(128) PrefetchBindingsExt {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t bytes;
+    uint32_t flags;
+
+    uint32_t schedulerMode;
+    uint32_t prefetchMode;
+    uint32_t workItemCount;
+    uint32_t progressRecordCount;
+
+    uint64_t workPlan;
+    uint64_t progressRecords;
+    uint64_t candidateBuffer;
+    uint64_t candidateState;
+    uint64_t slotRecords;
+    uint64_t queueLedger;
+
+    uint32_t candidateCapacity;
+    uint32_t slotCapacity;
+    uint32_t requestLimit;
+    uint32_t transportLimit;
+
+    uint32_t windowLimit;
+    uint32_t finalFetchSqReserve;
+    uint32_t finalFetchCqReserve;
+    uint32_t maxEpochs;
+
+    uint64_t reserved[2];
+};
+static_assert(sizeof(PrefetchBindingsExt) == 128);
+static_assert(alignof(PrefetchBindingsExt) == 128);
+static_assert(offsetof(PrefetchBindingsExt, workPlan) == 32);
+static_assert(offsetof(PrefetchBindingsExt, queueLedger) == 72);
+static_assert(offsetof(PrefetchBindingsExt, candidateCapacity) == 80);
+
+}  // namespace lifetchv2
