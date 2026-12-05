@@ -148,17 +148,13 @@ Cursor 仅在 Post Group 的 Q0 提交者上使用。Cursor 类型和 `kQueueReq
 
 已在隔离 Linux C++17 Harness 对预算、候选过滤/去重、SQ/CQ Reserve、Generation/Epoch 状态门控和 Queue Poison 做 source-matched Host Smoke，结果 `PREFETCH_P2_POLICY_MODEL_SMOKE_PASS`。这不是 CANN Device 或 A5 验证；集成工作树中的仓库原生 P2 测试仍需重新编译执行。
 
-执行命令：
+统一执行四项 P0-P2 Host Contract：
 
 ```bash
-ROOT="$(git rev-parse --show-toplevel)"
-c++ -std=c++17 -Wall -Wextra -Werror \
-  -I "$ROOT/csrc/operators/lifetchv2/include" \
-  -I "$ROOT/tests/operators/lifetch/support" \
-  "$ROOT/tests/operators/lifetch/lifetchv2_prefetch_policy_model_test.cpp" \
-  -o /tmp/lifetchv2_prefetch_policy_model_test
-/tmp/lifetchv2_prefetch_policy_model_test
+bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
 ```
+
+脚本会单独编译并运行 ABI、Queue Ledger Model、匿名命名空间和 Policy Model 四项测试；使用唯一临时输出目录，遇到非空自定义输出目录会拒绝覆盖。
 
 ## 4. 当前验证状态
 
