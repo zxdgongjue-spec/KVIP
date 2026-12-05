@@ -1,0 +1,26 @@
+name: LIFetchV2 Prefetch Host Contract
+
+on:
+  push:
+    branches:
+      - experiment/lifetchv2-main-nextgen-prefetch-p1
+  pull_request:
+    branches:
+      - main-nextgen
+    paths:
+      - "csrc/operators/lifetchv2/include/prefetch_contract.h"
+      - "csrc/operators/lifetchv2/op_kernel/urma/queue_ledger.h"
+      - "tests/operators/lifetch/**"
+      - ".github/workflows/lifetchv2-prefetch-host-contract.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  host-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Compile and run P0-P2 host contracts
+        run: bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
