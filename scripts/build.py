@@ -83,6 +83,8 @@ def prepare_dependency(root, transport):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kvaf-root", type=Path, help="existing checkout; otherwise download to third_party/KVAF")
+    parser.add_argument("--umdk-root", type=Path,
+                        help="existing UMDK checkout; defaults to <kvaf-root>/third_party/umdk")
     parser.add_argument("--prepare-only", action="store_true", help="prepare pinned source, without CANN builds")
     parser.add_argument("--with-aicpu", action="store_true", help="build and install KVAF AICPU backends")
     parser.add_argument("--skip-kvaf-build", action="store_true", help="use an already rebuilt KVAF")
@@ -102,8 +104,10 @@ def main():
     prepare_dependency(dependency, args.transport)
     (ROOT / "build").mkdir(exist_ok=True)
     build_dir = dependency / "build-npu"
+    umdk_root = (args.umdk_root or dependency / "third_party/umdk").resolve()
     state = dict(kvaf=str(dependency), revision=REVISION, transport=args.transport,
-                 kvaf_build_dir=str(build_dir), pull_enabled=not args.without_pull)
+                 kvaf_build_dir=str(build_dir), umdk_root=str(umdk_root),
+                 pull_enabled=not args.without_pull)
     if args.prepare_only:
         # Preparing source must not switch a working Python environment to an
         # unbuilt dependency. Select it only after the build succeeds.
@@ -113,7 +117,7 @@ def main():
         PYTHON=sys.executable,
         ASCEND_CANN_PACKAGE_PATH=str(args.cann),
         SOC_VERSION=args.soc,
-        KVAF_UMDK_ROOT=str(dependency / "third_party/umdk"),
+        KVAF_UMDK_ROOT=str(umdk_root),
         NANOVLLM_A5_OPS_BUILD_JOBS=str(args.jobs),
         NANOVLLM_A5_OPS_PYTHON=sys.executable,
         KVAF_DISABLE_PULL="1" if args.without_pull else "0",
