@@ -184,9 +184,16 @@ bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
 在集成工作树根目录运行：
 
 ```bash
-set -euo pipefail
+set +e
+set +u
+set +o pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
+ROOT_RC=$?
+if [ "$ROOT_RC" -ne 0 ]; then
+  echo "STOP: ROOT_RESOLUTION_FAILED rc=$ROOT_RC" >&2
+  exit 2
+fi
 OUT="$(mktemp -d /tmp/lifetchv2-prefetch-p1.XXXXXX)"
 CXX="${CXX:-c++}"
 
