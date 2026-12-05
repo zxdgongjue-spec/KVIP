@@ -9,16 +9,12 @@ namespace lifetchv2 {
 
 __aicore__ inline uint32_t PrefetchLoadU32(
     const __gm__ uint32_t* address, uint64_t index = 0) {
-    GlobalTensor<uint32_t> value;
-    value.SetGlobalBuffer(const_cast<__gm__ uint32_t*>(address));
-    return value.GetValue(index);
+    return address[index];
 }
 
 __aicore__ inline void PrefetchStoreU32(
     __gm__ uint32_t* address, uint64_t index, uint32_t value) {
-    GlobalTensor<uint32_t> output;
-    output.SetGlobalBuffer(address);
-    output.SetValue(index, value);
+    address[index] = value;
 }
 
 __aicore__ inline PrefetchCandidateState* GetPrefetchCandidateState(
