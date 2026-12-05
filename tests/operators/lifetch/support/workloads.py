@@ -93,6 +93,21 @@ def batch_values(value):
     return batches
 
 
+def key_length_values(value):
+    try:
+        parts = value.split(',')
+        if any(not item or item.strip() != item for item in parts):
+            raise ValueError()
+        values = tuple(int(item) for item in parts)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            'key lengths must be comma-separated integers'
+        ) from error
+    if not values or any(item <= 0 for item in values):
+        raise argparse.ArgumentTypeError('key lengths must be positive')
+    return values
+
+
 def round_range(value):
     try:
         start, end = map(int, value.split(':'))
@@ -127,6 +142,11 @@ def configuration(argv=None):
             command.add_argument('--miss-percent', type=miss_values if mode == 'bench' else float)
             command.add_argument('--queries', type=int)
             command.add_argument('--batches', type=batch_values)
+            command.add_argument(
+                '--key-lengths',
+                type=key_length_values,
+                help='per-request Key Lengths for one synthetic LIFetchV2 batch',
+            )
             command.add_argument('--seed', type=int)
             command.add_argument('--history', type=int)
             command.add_argument('--resident', type=int)
@@ -174,6 +194,8 @@ def configuration(argv=None):
                          history=131072, resident=16384, index_heads=32)
         real = ('trace_root', 'group', 'round_range')
         if args.input == 'real':
+            if args.key_lengths is not None:
+                parser.error('key-lengths apply only to synthetic LIFetchV2 input')
             if any(getattr(args, key) is not None for key in synthetic):
                 parser.error('real input geometry comes from trace; synthetic options are not allowed')
             if any(getattr(args, key) is None for key in real):
@@ -199,6 +221,21 @@ def configuration(argv=None):
                 parser.error('invalid lifetch synthetic geometry')
             if args.seed < 0:
                 parser.error('seed must be nonnegative')
+
+            if args.key_lengths is not None:
+                if args.operator != 'lifetchv2':
+                    parser.error('key-lengths require lifetchv2')
+                if len(args.batches) != 1:
+                    parser.error('key-lengths require exactly one batch size')
+                if len(args.key_lengths) != args.batches[0]:
+                    parser.error('key-length count must equal batch size')
+                if any(
+                    length < TOPK or length > args.history or length % BLOCK
+                    for length in args.key_lengths
+                ):
+                    parser.error(
+                        'each key length must be TopK..history and 128-token aligned'
+                    )
         if args.operator == 'lifetchv2':
             if any(getattr(args, name) is not None for name in
                    ('prefetch_tokens', 'prefetch_rank_start', 'intermediate_fetches')):

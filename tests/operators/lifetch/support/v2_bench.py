@@ -292,9 +292,25 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             weights = torch.ones((batch, QUERIES, HEADS), dtype=torch.bfloat16, device=device)
             qscale = torch.ones(weights.shape, dtype=torch.float32, device=device)
             kscale = torch.ones((pages, PAGE, 1), dtype=torch.float32, device=device)
-            klength = scratch((batch,), history)
-            page_table = torch.arange(pages, dtype=torch.int32, device=device).expand(batch, pages).contiguous()
-            visible = np.full((batch, QUERIES), history, dtype=np.int32)
+            configured_lengths = getattr(config, "key_lengths", None)
+            if configured_lengths is None:
+                key_length_values = [history] * batch
+            else:
+                key_length_values = list(configured_lengths)
+                if len(key_length_values) != batch:
+                    raise ValueError("key-length count does not match batch")
+
+            klength = torch.tensor(
+                key_length_values, dtype=torch.int32, device=device
+            )
+            page_table = torch.arange(
+                pages, dtype=torch.int32, device=device
+            ).expand(batch, pages).contiguous()
+            visible = np.repeat(
+                np.asarray(key_length_values, dtype=np.int32)[:, None],
+                QUERIES,
+                axis=1,
+            )
         else:
             def upload(array):
                 return torch.from_numpy(np.ascontiguousarray(array)).to(device)
@@ -701,7 +717,13 @@ def run_v2_bench(config, directory):
         case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library})
         report = dict(batch=case.batch, miss_percent=case.miss_percent, operator="lifetchv2", input=case.input,
                       history=case.history, resident=case.resident, post_aiv_count=case.post_aiv_count,
-                      batch_per_round=case.batch_per_round, execution="INCOMPLETE", correctness="NOT_RUN", timing={})
+                      batch_per_round=case.batch_per_round,
+                      key_lengths=(
+                          list(case.key_lengths)
+                          if getattr(case, "key_lengths", None) is not None
+                          else [case.history] * case.batch
+                      ),
+                      execution="INCOMPLETE", correctness="NOT_RUN", timing={})
         if replay is not None:
             report.update(source_round=replay.source_round, source_paths=list(replay.source_paths),
                           captured_resident=replay.geometry["resident"],
