@@ -166,7 +166,7 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
         ext->prefetchMode != static_cast<uint32_t>(PrefetchMode::PostScoreChunk) ||
         !ext->candidateBuffer || !ext->candidateState || !ext->slotRecords || !ext->queueLedger ||
         !ext->candidateCapacity || ext->candidateCapacity > kTopK ||
-        !ext->slotCapacity || !ext->requestLimit || !ext->transportLimit ||
+        !ext->requestLimit || !ext->transportLimit ||
         !ext->windowLimit || !ext->maxEpochs || !ext->generation ||
         ext->prefetchRankStart > kTopK) {
         return static_cast<uint32_t>(LiduStatus::InvalidCandidate);
@@ -255,9 +255,8 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
     const uint32_t allowance = budget.tokenAllowance < kTopK
         ? budget.tokenAllowance : kTopK;
     uint32_t slotBase = 0;
-    const uint64_t mapBase = uint64_t(row) * history;
     if (!ReservePrefetchSlots(ext, row, history, args->resident, slotCapacity,
-            ext->generation, 0, allowance, lru + uint64_t(row) * args->lruCount,
+            ext->generation, 0, allowance, lru,
             tokenToSlot, pendingSlots, slotToToken,
             uniqueTokens, destinations, cursor, slotBase)) {
         state->status = static_cast<uint32_t>(LiduStatus::InsufficientSlots);
@@ -271,10 +270,9 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
     SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
 
-    const uint64_t rowBase = uint64_t(row) * 4 * kTopK;
     Simt::VF_CALL<LoadPostChunk>(Simt::Dim3{256,1,1},
-        uniqueTokens + rowBase + slotBase, destinations + rowBase + slotBase,
-        addresses + mapBase, allowance, uint32_t(uint64_t(row) * args->outputStride),
+        uniqueTokens + slotBase, destinations + slotBase,
+        addresses, allowance, uint32_t(uint64_t(row) * args->outputStride),
         reinterpret_cast<__ubuf__ uint32_t*>(dest.GetPhyAddr()),
         reinterpret_cast<__ubuf__ uint32_t*>(lo.GetPhyAddr()),
         reinterpret_cast<__ubuf__ uint32_t*>(hi.GetPhyAddr()));
@@ -448,6 +446,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             auto tokens = reinterpret_cast<__gm__ uint32_t*>(args->uniqueTokens) + rowBase;
             auto destinations = reinterpret_cast<__gm__ uint32_t*>(args->destinations) + rowBase;
             auto lru = reinterpret_cast<__gm__ uint32_t*>(args->lru) + uint64_t(row) * args->lruCount;
+            auto inverse = reinterpret_cast<__gm__ uint32_t*>(args->slotToToken) + uint64_t(row) * args->resident;
             auto addresses = reinterpret_cast<__gm__ uint64_t*>(args->addresses) + mapBase;
             const uint64_t outputBase = uint64_t(row) * args->outputStride;
             const uint32_t tokenBytes = args->tokenBytes;
@@ -509,6 +508,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             if (prefetchCount > unique) {
                 status |= static_cast<uint32_t>(LiduStatus::InsufficientSlots);
             }
+            const uint32_t finalCount = unique > prefetchCount ? unique - prefetchCount : 0;
             const uint32_t begin = unique * q / kQueries;
             const uint32_t count = unique * (q + 1) / kQueries - begin;
             rowBegins[row] = begin;
@@ -516,13 +516,13 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             if (!status && !q && queue->poisoned) {
                 status = static_cast<uint32_t>(lifetchv2::LiduStatus::TransportFailure);
             }
-            if (!status && !q && unique) {
+            if (!status && !q && finalCount) {
                 const uint32_t depth = entity->sq_depth;
                 const uint64_t used = queueLedger.OutstandingSq();
                 const uint64_t outputEnd = outputBase + args->resident;
                 const auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
                 if (depth < 2 || (depth & (depth - 1)) || entity->cq_depth <= lifetchv2_queue_detail::kQueueRequestWindow ||
-                    used >= depth || unique >= depth - used) {
+                    used >= depth || finalCount >= depth - used) {
                     status = static_cast<uint32_t>(lifetchv2::LiduStatus::QueueCapacity);
                 } else if (!tokenBytes || args->resident > args->outputStride ||
                            outputEnd > entity->local_hbm_size / tokenBytes ||
@@ -556,10 +556,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             for (uint32_t i = 0; i < kQueries; ++i) status |= control.GetValue(i);
             // The leader sends the dense list. Each lane installs its own
             // slice after validation; final status is gated on leader CQ.
-            auto inverse = reinterpret_cast<__gm__ uint32_t*>(args->slotToToken) + uint64_t(row) * args->resident;
             uint64_t firstWqe = 0, loadTicks = 0, submitTicks = 0;
             const uint32_t finalBegin = prefetchCount;
-            const uint32_t finalCount = unique > finalBegin ? unique - finalBegin : 0;
             if (!status && !q && finalCount) {
                 const bool stageOnly = queueLedger.ShouldStage();
                 const uint64_t requestHead = queueLedger.nextSq;

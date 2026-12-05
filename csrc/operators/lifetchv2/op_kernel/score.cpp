@@ -26,6 +26,7 @@ __aicore__ inline uint32_t Shorter(uint32_t a, uint32_t b) {
 }  // namespace
 #endif
 
+#if defined(__CCE_AICORE__)
 namespace {
 
 __aicore__ inline void RunLifetchV2Core(
@@ -141,6 +142,7 @@ __aicore__ inline void ZeroPrefetchRange(
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
     }
 }
+#endif  // defined(__CCE_AICORE__)
 
 extern "C" __global__ __aicore__ void lifetch_v2_reset_prefetch(
     GM_ADDR prefetchBindings, uint32_t rows, uint32_t history) {
