@@ -110,6 +110,7 @@ void TestCandidateUnionStableAndColdOnly() {
     uint32_t output[32]{};
     for (uint32_t i = 0; i < history; ++i) mapping[i] = UINT32_MAX;
     mapping[7] = 3;  // Resident hit.
+    mapping[22] = 19;  // Existing mapped hot slot beyond the resident prefix.
     reserved[20 / 32] |= uint32_t{1} << (20 % 32);
     reserved[41 / 32] |= uint32_t{1} << (41 % 32);
 
@@ -119,13 +120,14 @@ void TestCandidateUnionStableAndColdOnly() {
 
     assert(result.valid);
     assert(result.residentHitCount == 1);
+    assert(result.mappedSlotHitCount == 1);
     assert(result.reservedCount == 2);
     assert(result.duplicateCount == 2);
-    assert(result.count == 27);
+    assert(result.count == 26);
     assert(output[0] == 5 && output[1] == 6 && output[2] == 8);
     assert(output[7] == 21);
-    assert(output[13] == 30);
-    assert(output[20] == 40);
+    assert(output[12] == 30);
+    assert(output[19] == 40);
 }
 
 void TestCandidateCapacityAndInvalidIds() {
