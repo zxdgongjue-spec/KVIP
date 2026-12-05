@@ -707,20 +707,22 @@ public:
         int32_t poolRow = 0;
         const bool validRow = IsValidRow(
             row, budget, candidateLen, poolRow);
+        const bool residentRow = poolRow == -1 && budget == 0 && candidateLen == 0 &&
+            logicalSeqLengthsGm_.GetValue(row) > 0;
         const bool paddingRow = IsMtpGraphPaddingRow(
             row, budget, candidateLen, poolRow);
-        int32_t status = (validRow || paddingRow)
+        int32_t status = (validRow || paddingRow || residentRow)
             ? STATUS_OK
             : ERROR_ROW_METADATA;
         const uint64_t membershipStart = ProfileStart();
-        if (status == STATUS_OK && !paddingRow) {
+        if (status == STATUS_OK && !paddingRow && !residentRow) {
             LoadMissSlotMembership(row);
         }
         ProfileSet(timing.membership, membershipStart);
 
         // Each lane classifies and compacts the queries it owns in one pass,
         // then publishes the per-query miss count for the leader.
-        if (status == STATUS_OK && !paddingRow) {
+        if (status == STATUS_OK && !paddingRow && !residentRow) {
             for (uint32_t localQuery = lane; localQuery < queryCount;
                  localQuery += tiling_->coresPerRequest) {
                 const uint32_t missCount = ClassifyAndCompactQuery(
@@ -732,7 +734,9 @@ public:
         GlobalSync();
 
         if (lane == 0) {
-            if (paddingRow) {
+            if (residentRow) {
+                PrepareResidentRow(row, queryBegin, queryCount);
+            } else if (paddingRow) {
                 PrepareMtpGraphPaddingRow(
                     row, queryBegin, queryCount);
             } else {
@@ -1022,20 +1026,22 @@ private:
         int32_t poolRow = 0;
         const bool validRow = IsValidRow(
             row, budget, candidateLen, poolRow);
+        const bool residentRow = poolRow == -1 && budget == 0 && candidateLen == 0 &&
+            logicalSeqLengthsGm_.GetValue(row) > 0;
         const bool paddingRow = IsMtpGraphPaddingRow(
             row, budget, candidateLen, poolRow);
-        int32_t status = (validRow || paddingRow)
+        int32_t status = (validRow || paddingRow || residentRow)
             ? STATUS_OK
             : ERROR_ROW_METADATA;
 
         const uint64_t membershipStart = ReadCycle();
-        if (status == STATUS_OK && !paddingRow) {
+        if (status == STATUS_OK && !paddingRow && !residentRow) {
             LoadMissSlotMembership(row);
         }
         timing.membership = ReadCycle() - membershipStart;
 
         uint32_t queryMissCounts[MAX_QUERIES_PER_REQUEST] = {0, 0, 0, 0};
-        if (status == STATUS_OK && !paddingRow) {
+        if (status == STATUS_OK && !paddingRow && !residentRow) {
             for (uint32_t localQuery = 0;
                  localQuery < queryCount;
                  ++localQuery) {
@@ -1044,7 +1050,9 @@ private:
                     candidateLen, budget, poolRow, timing);
             }
         }
-        if (paddingRow) {
+        if (residentRow) {
+            PrepareResidentRow(row, queryBegin, queryCount);
+        } else if (paddingRow) {
             PrepareMtpGraphPaddingRow(row, queryBegin, queryCount);
         } else {
             PrepareRequestAfterClassification(
@@ -1135,7 +1143,7 @@ private:
             const int32_t poolRow = reqPoolEntriesGm_.GetValue(row);
             const bool paddingRow = IsMtpGraphPaddingRow(row);
             for (uint32_t previousRow = 0; previousRow < row; ++previousRow) {
-                if (poolRow == reqPoolEntriesGm_.GetValue(previousRow) &&
+                if (poolRow != -1 && poolRow == reqPoolEntriesGm_.GetValue(previousRow) &&
                     !(paddingRow && IsMtpGraphPaddingRow(previousRow))) {
                     status = ERROR_DUPLICATE_POOL_ROW;
                 }
@@ -1833,6 +1841,26 @@ private:
                 : 0);
         StoreScalarControl(
             RowControlBase(row), control, REQUEST_CONTROL_WORDS);
+    }
+
+    __aicore__ inline void PrepareResidentRow(
+        uint32_t row, uint32_t queryBegin, uint32_t queryCount)
+    {
+        LocalTensor<int32_t> topk = outputSlotsBuf_.Get<int32_t>();
+        const DataCopyExtParams copy{
+            1, SPARSE_COUNT * sizeof(int32_t), 0, 0, 0};
+        for (uint32_t query = queryBegin; query < queryBegin + queryCount; ++query) {
+            LoadTopk(query, topk);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID3);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID3);
+            DataCopyPad<int32_t, PaddingMode::Normal>(
+                destinationSlotsGm_[QueryBase(query)], topk, copy);
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
+        }
+        const uint32_t queryMissCounts[MAX_QUERIES_PER_REQUEST] = {0, 0, 0, 0};
+        StoreRowControl(row, STATUS_OK, 0, queryBegin, queryCount,
+                        queryMissCounts, false, -1);
     }
 
     __aicore__ inline void PrepareMtpGraphPaddingRow(

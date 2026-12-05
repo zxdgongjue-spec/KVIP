@@ -1490,7 +1490,7 @@ class NativeMtp:
             self.preferred,
             self.bitmap,
             self.block_table,
-            self.fixture["actual_key"],
+            self.fixture.get("logical_key", self.fixture["actual_key"]),
             self.enabled,
             self.destinations,
             self.counts,

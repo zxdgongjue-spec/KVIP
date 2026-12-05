@@ -26,6 +26,8 @@ def update_abc(token_to_slot, slot_to_token, descriptors, requests, history, tai
     for group in range(descriptors.shape[0]):
         for row in range(requests):
             layer, owner, begin, end = descriptors[group, row].tolist()
+            if owner < 0:
+                continue
             tokens = torch.arange(begin, end, dtype=torch.int32)
             token_to_slot[layer, owner, begin:end] = history + tokens % tail
             reverse = slot_to_token[layer, owner, history : history + tail]

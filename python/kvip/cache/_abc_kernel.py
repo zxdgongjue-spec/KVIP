@@ -27,8 +27,8 @@ def update_abc_kernel(
     base = (layer * POOL + owner) * TOKENS
     lane = tl.arange(0, BLOCK)
     token = begin + lane
-    tl.store(T2S + base + token, HISTORY + token % TAIL, (lane < TAIL) & (token < end))
+    tl.store(T2S + base + token, HISTORY + token % TAIL, (owner >= 0) & (lane < TAIL) & (token < end))
     # Compute reverse values by ring position rather than reset + scatter,
     # avoiding overlapping stores within the kernel.
     ring_token = begin + (lane - begin % TAIL + TAIL) % TAIL
-    tl.store(S2T + base + HISTORY + lane, tl.where(ring_token < end, ring_token, -1), lane < TAIL)
+    tl.store(S2T + base + HISTORY + lane, tl.where(ring_token < end, ring_token, -1), (owner >= 0) & (lane < TAIL))
