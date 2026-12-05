@@ -154,7 +154,7 @@ Run Prefetch-OFF and Prefetch-ON with the same fixture and replay settings. Then
 
 ## 6. Known limitations and next gates
 
-1. **Not yet A5-compiled or runtime-validated.** The new CANN build gate must pass first.
+1. **Initial A5 compile and BS1 runtime gates have passed.** The first BS1 Prefetch ON run passed functional checks but showed a severe latency regression; the wider runtime matrix and performance acceptance remain blocked pending diagnosis.
 2. **No CQ fault injection yet.** Validate SQ error, CQ error, timeout, queue poison, and replay reset before enabling production traffic.
 3. **Conservative per-row drain.** The current Q0 implementation drains preceding pending batches before admitting the next Prefetch. Measure the Host / CQ cost before designing a more overlapped service schedule.
 4. **No ScoreProgress mode.** Only `PostScoreChunk` is accepted; unsupported modes fail closed.
@@ -239,3 +239,48 @@ Recommended progression:
 4. Only after correctness passes, compare latency and queue counts. Do not claim a performance gain from compile success or from an ON/OFF run with different fixtures.
 
 KVAF remains an external dependency for the runtime test. Use the already pinned KVAF worktree and running service; this KVIP branch does not modify KVAF.
+
+## 12. First A5 BS1 runtime result — correctness PASS, performance regression
+
+**Run date:** 2026-12-05  
+**Source:** user-provided A5 console log  
+**Geometry:** BS1, Q4, history=131072, resident=16384, 100% miss, seed=43, Prefetch rank start=1024, Prefetch token budget=128, warmup=1, measured graph replays=3.
+
+### 12.1 Functional result
+
+- Prefetch-OFF benchmark: process exit 0; correctness PASS.
+- Prefetch-ON benchmark: process exit 0; correctness PASS.
+- Legacy regression: 10/10 checks PASS, including BS1/2/4/8/16/32, all-hit, all-miss, regular boundary, and stateful.
+- The benchmark's code path checks Prefetch state status, CQ-completed count against admitted count, every admitted slot's Consumable state, bidirectional token/slot mapping, TopK correctness, and fetched KV payload correctness.
+
+**Caveat:** the console summary does not print the per-row Prefetch candidate/admitted/completed counts. The saved `report.json` and `completed_timings.json` must be inspected to confirm that `admitted > 0`; the current check accepts `admitted == 0` if the remaining state is consistent. Therefore, the console's Prefetch-ON PASS proves launch and general correctness, but by itself does not prove that the configured 128-token Prefetch budget was actually exercised.
+
+### 12.2 Timing result
+
+| Metric | Prefetch OFF | Prefetch ON |
+|---|---:|---:|
+| Fused mean | 239.40 us | 2799.89 us |
+| Fused P50 | 239.52 us | 2798.35 us |
+| Fused P90 | 240.12 us | 2814.15 us |
+| Fused P99 | 240.25 us | 2817.70 us |
+
+The ON/OFF fused mean ratio is **11.70x** (an additional **2560.49 us**, approximately **1069.5% higher latency**). This is a preliminary BS1 result with only three measured graph replays, not a general performance conclusion. It is nevertheless too large to proceed to BS4/BS16 as a performance rollout.
+
+### 12.3 Environment caveat
+
+The interactive run printed `Build KVIP first: .../scripts/build.sh` and `STOP: KVIP_ENV_FAILED` while sourcing `scripts/env.sh`, but execution continued after the shell reported `There are stopped jobs`. The benchmark processes then completed. Before using these measurements as a clean baseline, verify the KVIP custom-op library and `ASCEND_CUSTOM_OPP_PATH`, and rerun from a controlled non-interactive shell after environment initialization succeeds. Do not ignore this warning merely because the benchmark process returned 0.
+
+### 12.4 Diagnosis required before expanding the matrix
+
+The current implementation performs candidate generation and Prefetch submission on Q0 after all four Q TopK lanes reach `TopKReady`; Q1–Q3 wait at `PrefetchComplete`. Candidate generation scans the configured rank interval, performs resident/pending/bitmap lookups, and exports a bounded list. It then reserves slots, builds up to the admitted number of WQEs, and submits the Prefetch batch before the normal FinalMiss path continues.
+
+The current post trace records TopK, LIDU, post, CQ and commit timestamps, but does not isolate:
+- candidate bitmap clear and rank-major scan;
+- slot reservation and address validation;
+- Prefetch WQE construction / SQ publication;
+- Prefetch-to-FinalMiss barrier wait;
+- CQ drain and mapping commit.
+
+Instrument these sub-stages behind the existing diagnostic trace path (no always-on production timing overhead) before changing the algorithm. In parallel, inspect the saved Prefetch request counts to establish the actual admitted count and check whether the budget is being spent.
+
+**Decision:** keep Prefetch opt-in and do not merge/enable it in production yet. Preserve the legacy `lifetch_v2_launch` path. First establish a clean environment, confirm positive admission, and localize the approximately 2.56 ms incremental cost. Only then run a small controlled token-budget/rank-start sensitivity test and expand to BS4/BS16.
