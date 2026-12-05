@@ -161,3 +161,19 @@ Run Prefetch-OFF and Prefetch-ON with the same fixture and replay settings. Then
 5. **No performance claim.** Compare same-condition Prefetch-OFF / ON P50, throughput, final-miss tail latency, and SQ/CQ counts after correctness passes.
 6. **No KVAF changes.** Any transport or queue protocol fix must be separately reviewed; this branch only reuses the existing KVAF ABI and protocol.
 
+## 7. A5 compile round 1 — namespace and GM address-space correction
+
+The first A5 build at commit `8c004e2e14459074af9e706487a4d98a82f40988` passed the Host Contract, Python syntax, CMake configure, and the standalone Score precompile. The AIV/AIC Device compile then stopped in `prefetch_runtime.h`.
+
+Two compile-time defects were identified from the CCE diagnostics:
+
+1. `post_group.h` is included from inside an anonymous namespace in `score.cpp`. Including `prefetch_runtime.h` there nested its `namespace lifetchv2` inside the anonymous namespace, while the ABI structs and policy declarations live in the global `::lifetchv2`. This produced unresolved unqualified type names.
+2. The three Prefetch metadata accessors returned ordinary pointers even though their storage is in GM. Subsequent conversions to `__gm__ uint32_t*` / `__gm__ uint8_t*` were rejected by CCE.
+
+Both issues were corrected in commit `4282e9b1dca05d5b42884462666754573eb37c59`:
+
+- include `prefetch_runtime.h` from `score.cpp` before entering the anonymous namespace;
+- remove its nested include from `post_group.h`;
+- declare the candidate-state, slot-record, and queue-ledger accessors with `__gm__` return pointer types.
+
+The correction is committed to the Prefetch runtime branch and PR #7. The Host CI previously passed on the parent commit; the corrected commit still requires a fresh A5 Device compile. No Device build or runtime PASS is claimed until the gate is rerun against this exact commit.
