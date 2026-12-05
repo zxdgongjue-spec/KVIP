@@ -73,7 +73,7 @@ void TestFinalFetchCqReserveAndMixedBatches() {
     input.finalFetchCqReserve = 0;
     assert(ComputeBudget(input).prefetchBatchAllowance == 1);
     input.pendingPrefetchBatches = 1;
-    assert(ComputeBudget(input).prefetchBatchAllowance == 1);
+    assert(ComputeBudget(input).prefetchBatchAllowance == 0);
 }
 
 void TestPoisonAndInvalidGeometry() {
