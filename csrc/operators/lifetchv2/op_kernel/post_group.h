@@ -526,8 +526,41 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 const uint64_t used = queueLedger.OutstandingSq();
                 const uint64_t outputEnd = outputBase + args->resident;
                 const auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
-                if (depth < 2 || (depth & (depth - 1)) || entity->cq_depth <= lifetchv2_queue_detail::kQueueRequestWindow ||
-                    used >= depth || finalCount >= depth - used) {
+                if (depth < 2 || (depth & (depth - 1)) ||
+                    entity->cq_depth <= lifetchv2_queue_detail::kQueueRequestWindow || used >= depth) {
+                    status = static_cast<uint32_t>(lifetchv2::LiduStatus::QueueCapacity);
+                } else if (finalCount >= depth - used && queueLedger.pendingCount) {
+                    // Prefetch may consume most of the SQ when FinalMiss is
+                    // unusually large. Reclaim the in-flight window first.
+                    const uint32_t pendingCount = queueLedger.pendingCount;
+                    const auto sqCompletion = DrainQueue(entity, queue, pendingCount);
+                    if (sqCompletion.error) {
+                        windowError = sqCompletion.error;
+                        queue->poisoned = 1;
+                        queue->last_error = windowError;
+                        status = static_cast<uint32_t>(lifetchv2::LiduStatus::TransportFailure);
+                        if (prefetchExt && prefetchExt->candidateState &&
+                            prefetchExt->slotRecords && prefetchExt->queueLedger &&
+                            prefetchExt->maxEpochs) {
+                            MarkPrefetchGroupRecords(prefetchExt, schedule.batch, history, group,
+                                PrefetchLedgerState::Failed);
+                        }
+                    } else {
+                        for (uint32_t i = 0; i < pendingCount; ++i) {
+                            queueLedger.RetireOldest();
+                        }
+                        if (prefetchExt && prefetchExt->candidateState &&
+                            prefetchExt->slotRecords && prefetchExt->queueLedger &&
+                            prefetchExt->maxEpochs) {
+                            MarkPrefetchGroupRecords(prefetchExt, schedule.batch, history, group,
+                                PrefetchLedgerState::Completed);
+                        }
+                        const uint64_t reclaimed = queueLedger.OutstandingSq();
+                        if (reclaimed >= depth || finalCount >= depth - reclaimed) {
+                            status = static_cast<uint32_t>(lifetchv2::LiduStatus::QueueCapacity);
+                        }
+                    }
+                } else if (finalCount >= depth - used) {
                     status = static_cast<uint32_t>(lifetchv2::LiduStatus::QueueCapacity);
                 } else if (!tokenBytes || args->resident > args->outputStride ||
                            outputEnd > entity->local_hbm_size / tokenBytes ||
