@@ -177,3 +177,18 @@ Both issues were corrected in commit `4282e9b1dca05d5b42884462666754573eb37c59`:
 - declare the candidate-state, slot-record, and queue-ledger accessors with `__gm__` return pointer types.
 
 The correction is committed to the Prefetch runtime branch and PR #7. The Host CI previously passed on the parent commit; the corrected commit still requires a fresh A5 Device compile. No Device build or runtime PASS is claimed until the gate is rerun against this exact commit.
+
+## 8. A5 compile round 2 — device-callable layout helpers and AIV guard
+
+The rebuild at `a0d727b069900439d44db221207b2fd6b2fb7ee8` confirmed that the namespace and GM pointer errors from round 1 were gone. Host contracts, CMake configure, and the standalone C++ precompile passed. Device preprocessing then reported:
+
+- `PrefetchBitmapWords` and `PrefetchStateStrideWords` were ordinary Host `constexpr` functions in the shared ABI header and could not be called from `__aicore__` functions.
+- `if ASCEND_IS_AIV && block >= ...` was not valid with the CCE `ASCEND_IS_AIV` control macro; the diagnostic expanded into a parse failure around the macro expression.
+
+Fix committed as `15fd6162f109d0e6f14759cbd541e1f4e8ce8f36`:
+
+- Added `PrefetchBitmapWordsDevice` and `PrefetchStateStrideWordsDevice` as `__aicore__ inline` helpers in `prefetch_runtime.h`; the shared Host-only ABI helpers remain unchanged for Host tests and callers.
+- Switched Device candidate-state addressing, bitmap initialization, and reset-kernel layout calculations to the Device helpers.
+- Rewrote the AIV post-lane condition as the established nested form: `if ASCEND_IS_AIV { if (block >= ...) { ... } }`.
+
+CI on the exact commit `15fd6162f109d0e6f14759cbd541e1f4e8ce8f36` passed both the LIFetchV2 Prefetch Host Contract and KVAF Direct AIV SQ-CQ Host Model workflows. The A5 CCE Device rebuild is still pending; this commit is not yet a Device compile or runtime PASS.
