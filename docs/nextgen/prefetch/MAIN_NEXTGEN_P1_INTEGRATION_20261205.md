@@ -169,8 +169,8 @@ bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
 | P1 Queue Cursor 移植 | 已完成 |
 | 保留 Weighted Score 调度 | 已做源码静态检查 |
 | 四项 Host Contract 在 GitHub Actions 重编译/运行 | PASS（最新代码） |
-| KVAF Direct AIV 生产 Runtime 定向构建 | 待执行；不能用 CPU Service / 通用 NPU Runtime 编译替代 |
-| KVAF 全量测试目标构建 | 之前因两个测试目标 namespace 错误失败，待隔离修复 |
+| KVAF Direct AIV 生产 Runtime 定向构建 | PASS（KVIP build.py --without-pull；AIV Get/Put + DefaultAccessOperator + kvaf_npu_runtime + Python binding） |
+| KVAF 全量测试目标构建 | 非阻塞测试构建问题：两个 AIV model test 因 namespace 常量未限定而编译失败；部署构建通过 BUILD_TESTING=OFF 绕过，未修改 KVAF 主仓 |
 | P2 Host Policy Oracle | 已新增并通过 Host CI | Budget / Candidate Union / Slot Generation / Poison 模型；四项仓库原生 Host Contract PASS |
 | CANN Device 编译 | PASS（2026-12-05，CANN 9.2.1 / Ascend950DT_9582） |
 | A5 Native FinalMiss-only 功能正确性 | PASS，11/11（2026-12-05） |
@@ -181,6 +181,44 @@ bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
 | Tile Progress / 增量 TopK | 未实现 |
 | Extended Host Launch ABI | 未实现 |
 | NextGen + Prefetch 联合回归 | 未执行 |
+
+### 4.2 KVAF Direct AIV 生产 Runtime 构建（2026-12-05）
+
+**构建入口：** KVIP scripts/build.py，使用部署构建路径，而不是直接构建 KVAF 的所有测试目标。
+
+```bash
+python scripts/build.py \
+  --kvaf-root /tmp/KVAF-prefetch-p1-pinned-54b5fd0-20261205 \
+  --umdk-root /home/z00945955/Fuse/gitcode_proj/third_party/KVAF/third_party/umdk \
+  --transport urma \
+  --without-pull \
+  --cann /usr/local/Ascend/cann-9.2.1 \
+  --soc Ascend950DT_9582 \
+  --jobs 8
+```
+
+**固定依赖**
+- KVAF revision：54b5fd0b4703ed849467f357cfaca9f499236798
+- UMDK：8cb685a80bf92e6287c3262d46b3d513fb3a3302（br_UMDK_24.12.0_LTS）
+- CANN：9.2.1
+- Python：3.12.13
+- dependencies.json 记录：pull_enabled=false，KVAF NPU build dir 为 build-npu。
+
+**构建目标结果**
+- Direct AIV BatchGet / BatchPut Device Kernel 均生成。
+- kvaf_execute_batch_get_host、kvaf_execute_batch_put_host 均构建成功。
+- kvaf_default_access_operator 构建成功。
+- libkvaf_npu_runtime.a 构建成功。
+- Python _kvaf 扩展和 kvaf_python_package 构建成功。
+- get_graph_urma_resources Python API 属性检查通过。
+- bindings/verify_python_binding.py --require-npu 通过。
+- 随后 LIDU 与 LIFetch / LIFetchV2 Bridge 构建完成。
+
+最终标记：FULL_BUILD_RC=0、KVIP_NATIVE_BUILD_READY。
+
+**与先前 RC=2 的关系：**此前手动执行 cmake --build build-npu-aiv-no-pull --parallel 8 时，BUILD_TESTING=ON，两个独立测试目标 kvaf_batch_get_window_model_test 和 kvaf_multi_fe_kernel_test 因测试代码未使用 kvaf_device:: 限定状态常量而失败。KVIP 部署构建驱动将 BUILD_TESTING=OFF，因此成功构建生产运行时依赖，不会编译这两个测试目标。该测试源码问题仍然存在，但不阻断本轮生产 Runtime 构建；按既定原则不在 KVAF 主仓修复。
+
+**功能边界：**--without-pull 表示该次部署构建只启用 Direct AIV 路径，不包含 CPU Pull / peer-HBM Pull。该构建证明 AIV Get/Put、DefaultAccessOperator、NPU Runtime 和 Python Binding 已构建，不代表 Prefetch WQE 已接入。
 
 ### 4.1 A5 Native FinalMiss-only 功能正确性回归（2026-12-05）
 
@@ -290,11 +328,13 @@ PR #4 保持 Draft，不允许当作最终 Prefetch 合入。PR 的目标是 `ma
 
 ### 下一步唯一优先级
 
-Host Contract、CANN Device 编译和 A5 Native FinalMiss-only 11/11 功能正确性 Gate 已通过。下一步不重复编译或重跑已通过的基本矩阵，转向：
+Host Contract、CANN Device 编译、KVAF Direct AIV 生产 Runtime 构建和 A5 Native FinalMiss-only 11/11 功能正确性 Gate 均已通过。下一步不重复已通过的构建和基础矩阵，转向：
 
-1. **KVAF Direct AIV 生产 Runtime 定向构建**，明确确认实际编入 Direct AIV AccessOperator、BatchPut/BatchGet 与 NPU Pull 所需组件；CPU Service 编译成功不能替代该 Gate。
-2. **SQ/CQ 生命周期故障回归**：CQ Error、Timeout、Queue Poison、队列 Drain、Graph Replay Reset，并验证失败后队列与 Slot 状态不会被错误复用。
-3. **Graph Capture/Replay Native FinalMiss-only 回归**，确认 P1 Queue Cursor 与 KVAF 权威 Queue State 跨 Invocation / Replay 一致。
-4. 上述 Gate 通过后，再进入 Prefetch WQE → CQ → Resolver → Mapping Commit 的真实 Device/Host 接入；在此之前不接 Prefetch Doorbell。
+1. **Graph Capture/Replay Native FinalMiss-only 回归**，确认 P1 Queue Cursor 与 KVAF 权威 Queue State 跨 Invocation / Replay 一致。
+2. **SQ/CQ 生命周期故障回归**：CQ Error、Timeout、Queue Poison、队列 Drain、Reset，并验证失败后队列与 Slot 状态不会被错误复用。
+3. 上述 OFF 路径 Gate 通过后，再实现 Prefetch WQE → CQ → Resolver → Mapping Commit 的真实 Device/Host 接入。
+4. 最后执行 Native / NextGen × Prefetch OFF/ON 正确性和端到端性能对比，明确 Prefetch 提前覆盖收益、额外 Host/SQ/CQ 开销及 Final Miss 尾延迟。
 
-本轮 Native 11/11 的日志目录见 §4.1。PR #4 继续保持 Draft，目标始终是 `main-nextgen`，不得改向 `main`。
+在完成 SQ/CQ 与 Graph Replay Gate 前不接 Prefetch Doorbell。KVAF 全量测试目标的 namespace 编译问题保留为独立非阻塞事项，不修改 KVAF 主仓。
+
+本轮 Native 11/11 的日志目录见 §4.1；KVAF Direct AIV 构建证据见 §4.2。PR #4 继续保持 Draft，目标始终是 `main-nextgen`，不得改向 `main`。
