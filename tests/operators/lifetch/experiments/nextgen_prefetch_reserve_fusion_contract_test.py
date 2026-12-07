@@ -34,6 +34,9 @@ def main() -> int:
             "remote address range predicate changed")
     require("const bool slotRangeValid" in reserve,
             "slot range precondition is missing")
+    require("uint64_t validationStartCycle" in reserve and
+            "slotBase, stageBegin, trace);" in post,
+            "fused validation timer does not share the R5 aggregate start")
     require("if (!slotRangeValid) continue;" in reserve,
             "invalid slot range must not dereference the LRU array")
     require("if (token >= history)" in reserve,
