@@ -216,7 +216,7 @@ template<typename Slot>
 __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const __gm__ lifetchv2::GatherBindings* gather,
     const __gm__ lifetchv2::OwnerStateLayout* ownerState,
-    const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history, uint32_t tailStride = 2) {
+    const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history, uint32_t tailStride, const __gm__ uint32_t* sources) {
     using namespace AscendC;
     using namespace lifetchv2;
     const uint32_t group = lane / kQueries, q = lane % kQueries;
@@ -237,6 +237,12 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         reinterpret_cast<__gm__ const PagedOwnerStateLayout*>(ownerState) : nullptr;
     const auto pageTable = paged ? reinterpret_cast<__gm__ int32_t*>(paged->blockTable) : nullptr;
     const auto entries = paged ? reinterpret_cast<__gm__ const int32_t*>(paged->entries) : nullptr;
+    const auto sourceRows = paged && sources ? sources + schedule.batch : nullptr;
+    uint32_t decodeRows[kMaxBatch];
+    for (uint32_t row = 0; row < schedule.batch; ++row) {
+        const uint32_t original = sourceRows ? sourceRows[row] >> 16 : 0;
+        decodeRows[row] = original ? original - 1 : row;
+    }
     constexpr uint32_t tile = kScoreTileTokens;
     const uint64_t stride = uint64_t((history + tile - 1) / tile) * tile;
 
@@ -370,23 +376,23 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             auto pending = reinterpret_cast<__gm__ uint32_t*>(args->pendingSlots) + mapBase;
             auto tokens = reinterpret_cast<__gm__ uint32_t*>(args->uniqueTokens) + rowBase;
             auto destinations = reinterpret_cast<__gm__ uint32_t*>(args->destinations) + rowBase;
-            auto lru = reinterpret_cast<__gm__ uint32_t*>(args->lru) + uint64_t(row) * args->lruCount;
+            auto lru = reinterpret_cast<__gm__ uint32_t*>(args->lru) + uint64_t(decodeRows[row]) * args->lruCount;
             auto addresses = reinterpret_cast<__gm__ uint64_t*>(args->addresses) +
                 uint64_t(tableRow) * addressStride;
             const uint32_t slotStep = args->outputSlotStep ? uint32_t(args->outputSlotStep) : 1U;
-            const auto pages = pageTable ? pageTable + uint64_t(row) * paged->blockStride : nullptr;
-            const bool residentRow = entries && entries[row] == -1;
+            const auto pages = pageTable ? pageTable + uint64_t(decodeRows[row]) * paged->blockStride : nullptr;
+            const bool residentRow = entries && entries[decodeRows[row]] == -1;
             const uint64_t outputBase = pages ? 0 : uint64_t(owner) * args->outputStride * slotStep;
             TailRange tail{};
             if (!residentRow && tailBounds && queryLengths[row]) {
-                tail = {tailBounds[row * tailStride], tailBounds[row * tailStride + 1],
+                tail = {tailBounds[decodeRows[row] * tailStride], tailBounds[decodeRows[row] * tailStride + 1],
                         args->outputStride > args->resident ? args->outputStride - args->resident : 0U};
             }
             const uint32_t tokenBytes = args->tokenBytes;
             const uint32_t capacity = args->lruCount;
             const auto bitmap = args->lruBitmap ?
                 reinterpret_cast<__gm__ uint32_t*>(args->lruBitmap) +
-                    uint64_t(row) * ((args->resident + 31) / 32) : nullptr;
+                    uint64_t(decodeRows[row]) * ((args->resident + 31) / 32) : nullptr;
             Duplicate(control, 0U, 16);
             PipeBarrier<PIPE_ALL>();
             auto workers = Simt::Dim3{512,1,1};
@@ -630,7 +636,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 }
                 if (!q) {
                     Simt::VF_CALL<PublishServiceStatus>(Simt::Dim3{32,1,1},
-                        reinterpret_cast<__gm__ uint32_t*>(ownerState->statusOutput) + row, status);
+                        reinterpret_cast<__gm__ uint32_t*>(ownerState->statusOutput) + decodeRows[row], status);
                     PipeBarrier<PIPE_ALL>();
                 }
             }

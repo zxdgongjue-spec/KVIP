@@ -97,3 +97,21 @@ class StateBindingTest(unittest.TestCase):
         state = selector.owner_state.tolist()
         self.assertEqual(state[1], addresses.stride(0) | (1 << 31) | (256 << 32))
         self.assertEqual(state[8:], [page_table.data_ptr(), entries.data_ptr(), page_table.stride(0)])
+
+    def test_paged_selector_schedules_offload_before_resident_in_original_output_order(self):
+        from types import SimpleNamespace as NS
+
+        import torch
+
+        inputs = binding.QueryInputs(torch, 4, torch.device("cpu"), index_heads=32, model_layout=True, pin_memory=False)
+        selector = NS(inputs=inputs, paged_target=True, owner_count=5)
+        resident = NS(decode=True, resident=True, owner=3, begin=0, stop=2)
+        prefill = NS(decode=False, begin=2, stop=9)
+        offload = NS(decode=True, resident=False, owner=1, begin=9, stop=12)
+        binding.V2Selector.prepare(selector, (resident, prefill, offload))
+        self.assertEqual(inputs.row_owners.tolist(), [1, 3, 2, 4])
+        self.assertEqual(inputs.query_lengths.tolist(), [3, 2, 0, 0])
+        self.assertEqual(inputs.row_sources.tolist(), [9, 0, 0, 0, 2 | (2 << 16), 1 << 16, 0, 0])
+        self.assertEqual(inputs.model_output_rows[:6].tolist(), [2, 3, 4, 5, 0, 1])
+        inputs.bind_positions(torch.arange(12, dtype=torch.int64))
+        self.assertEqual(inputs.key_lengths.tolist(), [12, 2, 0, 0])

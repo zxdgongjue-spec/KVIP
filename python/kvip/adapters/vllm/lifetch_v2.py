@@ -129,6 +129,7 @@ class FollowerPlan:
 class V2Selector(VllmIndexSelector):
     def __init__(self, torch, policy, workspace, inputs, group, lease, queues):
         self.torch, self.inputs = torch, inputs
+        self.paged_target = bool(policy.resident_threshold)
         self.storage = None  # The model's indexer owns and fills the paged cache.
         self.history = policy.fused_history
         self.keys, self.scales = policy.fused_index_caches[group]
@@ -177,7 +178,7 @@ class V2Selector(VllmIndexSelector):
             self.sfa = self.physical
         address_stride = addresses.stride(0)
         page_words = ()
-        if policy.resident_threshold:
+        if self.paged_target:
             pages, entries = policy.resident_tables, policy.inputs["entries"]
             if (pages.dtype != torch.int32 or entries.dtype != torch.int32 or pages.stride(1) != 1
                     or not entries.is_contiguous() or pages.shape[0] < batch or entries.numel() < batch
@@ -216,13 +217,30 @@ class V2Selector(VllmIndexSelector):
         self.plans = tuple(plans)
         self.decodes = tuple(plan for plan in self.plans if plan.decode)
         if prepare_inputs:
-            counts = [int(plan.stop - plan.begin) for plan in self.decodes]
-            starts = [int(plan.begin) for plan in self.decodes]
-            owners = graph_row_owners([int(plan.owner) for plan in self.decodes], self.inputs.batch, self.owner_count)
-            padding = [0] * (self.inputs.batch - len(counts))
-            source_rows = [row for row, plan in enumerate(self.plans) if plan.decode]
+            rows = []
+            output_start = 0
+            for source_row, plan in enumerate(self.plans):
+                if not plan.decode:
+                    continue
+                count = int(plan.stop - plan.begin)
+                rows.append((plan, count, source_row, output_start, len(rows)))
+                output_start += count
+            if self.paged_target:
+                # Stable partition only the operator's work. Model input rows,
+                # compact output rows and the Target page-table rows stay put.
+                rows.sort(key=lambda row: row[0].resident)
+            counts = [count for _, count, _, _, _ in rows]
+            starts = [int(plan.begin) for plan, _, _, _, _ in rows]
+            owners = graph_row_owners([int(plan.owner) for plan, _, _, _, _ in rows],
+                                      self.inputs.batch, self.owner_count)
+            padding = [0] * (self.inputs.batch - len(rows))
+            source_rows = [source for _, _, source, _, _ in rows]
+            output_starts = None
+            if self.paged_target:
+                source_rows = [source | ((decode_row + 1) << 16) for _, _, source, _, decode_row in rows]
+                output_starts = [start for _, _, _, start, _ in rows] + padding
             self.inputs.prepare(counts + padding, query_starts=starts + padding, query_owners=owners,
-                                source_rows=source_rows + padding)
+                                source_rows=source_rows + padding, output_starts=output_starts)
 
     tail_source = None
 

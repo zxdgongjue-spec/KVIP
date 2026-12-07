@@ -87,7 +87,7 @@ extern "C" __global__ __aicore__ void lifetch_v2(
             }
             const uint32_t row = rows[i].row;
             const uint32_t queryStart = sources ? sources[row] : row * kQueries;
-            const uint64_t pageBase = sources ? uint64_t(sources[batch + row]) * pageStride :
+            const uint64_t pageBase = sources ? uint64_t(sources[batch + row] & 0xffffU) * pageStride :
                 uint64_t(row) * tiling.maxBlockNumPerBatch;
             score.ScoreRange(row, begin, end, queryStart, pageBase, weightStride);
             if ASCEND_IS_AIV {
@@ -108,9 +108,9 @@ extern "C" __global__ __aicore__ void lifetch_v2(
             const auto descriptors = reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather);
             const uint32_t lane = block - schedule.FirstPostVector();
             if (owners && (owners->tokenStride & lifetchv2::kCompactTokenMap)) {
-                RunPost<int16_t>(args, descriptors, owners, schedule, lane, history, tailStride);
+                RunPost<int16_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources);
             } else {
-                RunPost<uint32_t>(args, descriptors, owners, schedule, lane, history, tailStride);
+                RunPost<uint32_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources);
             }
         }
     }
