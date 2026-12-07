@@ -499,7 +499,7 @@ void testThreeDimensionalModelTradeoff() {
               << " pair_max_aiv1=" << maxAiv1(pairResources)
               << " weighted_max_output_bytes=" << maxBytes(weightedResources)
               << " pair_max_output_bytes=" << maxBytes(pairResources)
-              << '\\n';
+              << '\n';
     std::cout << "NOTE: resource geometry is a CPU model, not an A5 latency result.\\n";
 }
 
