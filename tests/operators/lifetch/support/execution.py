@@ -4051,14 +4051,21 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                 resources.close()
 
 
-def upload_kv_pages(runtime, stream, page_count, block_bytes, source_batch, *, set_pending=None):
+def upload_kv_pages(runtime, stream, page_count, block_bytes, source_batch, *,
+                    set_pending=None, stage_callback=None):
     for first in range(0, page_count, 128):
         keys = list(range(first, min(first + 128, page_count)))
         data, offsets = source_batch(keys)
         if set_pending is not None:
             set_pending(True)
+        if stage_callback is not None and first == 0:
+            stage_callback("before_first_batch_put")
         runtime.batch_put(keys, data, offsets, [block_bytes] * len(keys))
+        if stage_callback is not None and first == 0:
+            stage_callback("after_first_batch_put_submit")
         stream.synchronize()
+        if stage_callback is not None and first == 0:
+            stage_callback("after_first_batch_put_sync")
         if set_pending is not None:
             set_pending(False)
 
