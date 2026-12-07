@@ -540,3 +540,63 @@ Expected evidence:
 - `v2_timeline.json` contains per-row `prefetch_timing` counters.
 
 If any build/provenance gate fails, stop before interpreting the stage timings.
+
+## 19. A5 build + BS1 diagnostic result (2026-12-07)
+
+**Source evidence:** user-provided build and diagnostic console output.
+
+### Build gate: PASS
+
+- Runtime branch: `work/lifetchv2-prefetch-runtime-20261205`
+- Built HEAD: `bf565357fd272b2713c519e300b6a63e66703dd8`
+- Pinned KVAF HEAD: `54b5fd0b4703ed849467f357cfaca9f499236798`
+- CANN: 9.2.1; SoC: `Ascend950DT_9582`
+- `scripts/build.py --skip-kvaf-build --jobs 8`: exit 0
+- Runtime LIDU OPP:
+  `.../KVIP-prefetch-runtime-20261205/csrc/operators/lidu/_custom_opp/vendors/customize/op_api/lib/libcust_opapi.so`
+  SHA256: `05bdc9755f150f20ea56150fb5587e0c294c677f945cf04f826426b4d6df014d`
+- Runtime LIFetchV2 bridge used by the diagnostic:
+  `.../KVIP-prefetch-runtime-20261205/build/lifetch/23956d29b74d2e6582a5/liblifetchv2_bridge.so`
+  SHA256: `8a06fc2743c571e9bed5b9b6c33d3bdd97469e250f2e239b5b103f507d6e1743`
+
+### Correctness gate: PASS
+
+- BS=1, History=131072, Resident=16384, Miss=100%
+- Prefetch token limit=128; rank start=1024
+- Post AIVs=8; batch-per-round=8; device=4
+- `DIAG_RC=0`; worker exit=0; correctness PASS
+- V2 unique misses = serial unique misses = 2646
+
+### Performance: observation only, not acceptance
+
+- Serial mean: 375.82 us (N=3)
+- Fused V2 + Prefetch mean: 2780.01 us (N=3)
+- The fused path is approximately 7.40x the serial mean in this single BS1 / 100%-miss diagnostic case. This is not a robust performance conclusion: sample count is three, and the test is a single synthetic workload.
+
+The timeline reports (device ticks):
+- LI: 11,291
+- TopK + write: 23,293
+- field labelled `LIDU`: 2,534,217
+- Validate + post: 15,866
+
+The `LIDU` interval is specifically `liduDone - topkDone` in `RunPost`. It includes the Prefetch phase (four-Q coordination, candidate build, queue drain, budget, address/slot reservation, WQE submission), subsequent miss preparation/packing, and slot/address validation. It must **not** be interpreted as the isolated execution time of the LIDU custom operator. Its share of the sum of the four printed intervals is about 98.05%, so the next analysis must decompose it using `prefetch_timing` from `v2_timeline.json`.
+
+### New runtime provenance failure
+
+Although the effective `ASCEND_CUSTOM_OPP_PATH` logged by the worker starts with the Runtime Worktree and contains no Device Integration Worktree path, `/proc/self/maps` after the run contains both:
+- Runtime Worktree `libcust_opapi.so`
+- Device Integration Worktree `libcust_opapi.so`
+
+Therefore the OPP provenance gate is **not closed**. The map only proves both libraries are mapped; it does not prove which copy supplied a particular operator symbol or kernel registration. Possible sources include inherited `LD_LIBRARY_PATH`, `LD_PRELOAD`, another OPP path variable, or a library loaded before the current OPP path was reset. The supplied log does not include those environment values or the time at which the sibling library first became mapped.
+
+### Staged loader-provenance instrumentation
+
+Commit `2de621acea8211908ec40f139654e0c465e3d9f0` adds `RUNTIME_PROVENANCE` snapshots at:
+1. `worker_entry` (after module-level imports, before run_config imports KVAF);
+2. `after_configure_lidu_opp`;
+3. `after_v2_bench_import`;
+4. `after_lifetchv2`.
+
+Each snapshot records `ASCEND_CUSTOM_OPP_PATH`, `ASCEND_OPP_PATH`, `LD_LIBRARY_PATH`, `LD_PRELOAD`, `LD_AUDIT`, `PYTHONPATH`, and the currently mapped LIDU/bridge library paths. This is diagnostic-only; it does not yet remove inherited loader paths.
+
+**Next gate:** run the same single BS1 diagnostic with a new output directory. Determine the first snapshot containing the Device Integration OPP. Do not remove arbitrary CANN/FLA loader paths or accept performance results until this source is isolated. Also retain and inspect the raw `v2_timeline.json` `prefetch_timing` block; the console table alone is insufficient to identify the dominant Prefetch substage.
