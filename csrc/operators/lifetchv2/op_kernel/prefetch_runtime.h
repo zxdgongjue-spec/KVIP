@@ -205,24 +205,30 @@ __aicore__ inline bool ReservePrefetchSlots(
     if (trace) records[0].reserved[0] = addressValidationTicks;
 
     // Validate the entire reservation before changing any pending state.
-    uint64_t traceBegin = trace ? GetSystemCycle() : 0;
+    uint64_t traceBegin = trace ? AscendC::GetSystemCycle() : 0;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t token = PrefetchLoadU32(candidates, i);
         const uint32_t physical = PrefetchLoadU32(lru, slotBase + i);
         if (token >= history || physical >= resident ||
             PrefetchLoadU32(tokenToSlot, token) != kUnmapped ||
             PrefetchLoadU32(pendingSlots, token) != kUnmapped) {
+            if (trace) {
+                records[0].reserved[1] = uint32_t(AscendC::GetSystemCycle() - traceBegin);
+            }
             return false;
         }
         const uint32_t victim = PrefetchLoadU32(slotToToken, physical);
         if (victim != kUnmapped &&
             (victim >= history || PrefetchLoadU32(tokenToSlot, victim) != physical)) {
+            if (trace) {
+                records[0].reserved[1] = uint32_t(AscendC::GetSystemCycle() - traceBegin);
+            }
             return false;
         }
     }
-    if (trace) records[0].reserved[1] = uint32_t(GetSystemCycle() - traceBegin);
+    if (trace) records[0].reserved[1] = uint32_t(AscendC::GetSystemCycle() - traceBegin);
 
-    traceBegin = trace ? GetSystemCycle() : 0;
+    traceBegin = trace ? AscendC::GetSystemCycle() : 0;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t token = PrefetchLoadU32(candidates, i);
         const uint32_t physical = PrefetchLoadU32(lru, slotBase + i);
@@ -244,9 +250,9 @@ __aicore__ inline bool ReservePrefetchSlots(
         CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(pendingSlots + token),
             sizeof(uint32_t));
     }
-    if (trace) records[0].reserved[2] = uint32_t(GetSystemCycle() - traceBegin);
+    if (trace) records[0].reserved[2] = uint32_t(AscendC::GetSystemCycle() - traceBegin);
 
-    traceBegin = trace ? GetSystemCycle() : 0;
+    traceBegin = trace ? AscendC::GetSystemCycle() : 0;
     PrefetchStoreU32(cursor, 0, slotBase + count);
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(cursor), sizeof(uint32_t));
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(uniqueTokens + slotBase),
@@ -255,7 +261,13 @@ __aicore__ inline bool ReservePrefetchSlots(
         uint64_t(count) * sizeof(uint32_t));
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(records),
         uint64_t(count) * sizeof(PrefetchSlotRecord));
-    if (trace) records[0].reserved[3] = uint32_t(GetSystemCycle() - traceBegin);
+    if (trace) {
+        records[0].reserved[3] = uint32_t(AscendC::GetSystemCycle() - traceBegin);
+        // The trace word is written after the bulk record clean; publish it
+        // explicitly so the diagnostic host can observe the measured value.
+        CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(&records[0].reserved[3]),
+            sizeof(uint32_t));
+    }
     return true;
 }
 
