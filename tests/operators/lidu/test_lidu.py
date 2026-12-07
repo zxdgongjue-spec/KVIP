@@ -9,11 +9,12 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / "python"), str(ROOT / "tests/operators/lifetch/support")]
 
 
-def run(device):
+def run(device, forward_dtype):
     import torch
     import torch_npu  # noqa: F401
     from execution import NativeMtp
 
+    map_type = getattr(torch, forward_dtype)
     torch.npu.set_device(device)
     device = torch.device(f"npu:{device}")
     batch, history, hot = 2, 4096, 4096
@@ -29,6 +30,7 @@ def run(device):
         "actual_key": torch.tensor([history, 0], dtype=torch.int32, device=device),
     }
     native = NativeMtp(torch, device, owner, fixture, source_tokens=history, padded_tokens=history)
+    native.forward = native.forward.to(map_type)
     native.entries[1] = batch
     native.budgets[1] = 0
     fixture["logical_key"] = torch.tensor([history, 1], dtype=torch.int32, device=device)
@@ -96,7 +98,7 @@ def run(device):
     # four queries repeats the same misses, so only 2048 installs are valid.
     history = 1 << 20
     padded = history + 20 * 128
-    native.forward = torch.full((batch, padded), -1, dtype=torch.int32, device=device)
+    native.forward = torch.full((batch, padded), -1, dtype=map_type, device=device)
     native.forward[:, :hot].copy_(native.initial)
     native.padded_tokens = padded
     fixture["actual_key"][0] = history
@@ -116,10 +118,12 @@ def run(device):
     native.prepare(topk)
     torch.npu.synchronize()
     assert native.counts.cpu().tolist() == [0, 0, 0]
-    print("PASS: kvip.lidu eager/graph, Q4 all-hit, empty padding row, repeated replay")
+    print(f"PASS: {forward_dtype} kvip.lidu eager/graph, Q4 hits/misses, resident and padding rows")
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--device", type=int, default=0)
-    run(p.parse_args().device)
+    p.add_argument("--forward-dtype", choices=("int32", "int16"), default="int32")
+    args = p.parse_args()
+    run(args.device, args.forward_dtype)

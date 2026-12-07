@@ -15,6 +15,7 @@ def update_abc(token_to_slot, slot_to_token, descriptors, requests, history, tai
             descriptors.shape[1],
             token_to_slot.shape[1],
             token_to_slot.shape[2],
+            slot_to_token.shape[2],
             history,
             tail,
             BLOCK=triton.next_power_of_2(tail),

@@ -13,6 +13,7 @@ def update_abc_kernel(
     ROWS: tl.constexpr,
     POOL: tl.constexpr,
     TOKENS: tl.constexpr,
+    SLOTS: tl.constexpr,
     HISTORY: tl.constexpr,
     TAIL: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -24,11 +25,11 @@ def update_abc_kernel(
     owner = tl.load(DESC + desc + 1).to(tl.int64)
     begin = tl.load(DESC + desc + 2)
     end = tl.load(DESC + desc + 3)
-    base = (layer * POOL + owner) * TOKENS
+    request = layer * POOL + owner
     lane = tl.arange(0, BLOCK)
     token = begin + lane
-    tl.store(T2S + base + token, HISTORY + token % TAIL, (owner >= 0) & (lane < TAIL) & (token < end))
+    tl.store(T2S + request * TOKENS + token, HISTORY + token % TAIL, (owner >= 0) & (lane < TAIL) & (token < end))
     # Compute reverse values by ring position rather than reset + scatter,
     # avoiding overlapping stores within the kernel.
     ring_token = begin + (lane - begin % TAIL + TAIL) % TAIL
-    tl.store(S2T + base + HISTORY + lane, tl.where(ring_token < end, ring_token, -1), (owner >= 0) & (lane < TAIL))
+    tl.store(S2T + request * SLOTS + HISTORY + lane, tl.where(ring_token < end, ring_token, -1), (owner >= 0) & (lane < TAIL))

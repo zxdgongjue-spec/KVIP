@@ -135,8 +135,11 @@ static ge::graphStatus TilingA5LiduFusedBatchGetPrepareMtp(
     }
     for (size_t index = 0; index < INPUT_COUNT; ++index) {
         if (context->GetInputShape(index) == nullptr ||
-            context->GetInputDesc(index) == nullptr ||
-            context->GetInputDesc(index)->GetDataType() != ge::DT_INT32) {
+            context->GetInputDesc(index) == nullptr) {
+            return ge::GRAPH_FAILED;
+        }
+        const auto dtype = context->GetInputDesc(index)->GetDataType();
+        if (dtype != ge::DT_INT32 && !(index == TOKEN_TO_SLOT_POOL && dtype == ge::DT_INT16)) {
             return ge::GRAPH_FAILED;
         }
     }
@@ -234,6 +237,10 @@ static ge::graphStatus TilingA5LiduFusedBatchGetPrepareMtp(
     }
     // Reuse every available AIV in sequential waves when one request per AIV
     // cannot cover the batch.
+    if (context->GetInputDesc(TOKEN_TO_SLOT_POOL)->GetDataType() == ge::DT_INT16 &&
+        (slotToToken.GetDim(1) > 32768 || tokenToSlot.GetDim(1) % 32 != 0)) {
+        return ge::GRAPH_FAILED;
+    }
     const bool useSequentialBatchAssignment =
         batch > static_cast<int64_t>(aivCount);
     const uint32_t coresPerRequest = useSequentialBatchAssignment
@@ -345,6 +352,7 @@ static ge::graphStatus InferA5LiduFusedBatchGetPrepareMtpDataType(
     for (size_t index = 0; index < 9; ++index) {
         context->SetOutputDataType(index, ge::DT_INT32);
     }
+    context->SetOutputDataType(6, context->GetInputDataType(TOKEN_TO_SLOT_POOL));
     context->SetOutputDataType(9, ge::DT_INT64);
     return ge::GRAPH_SUCCESS;
 }
@@ -353,12 +361,13 @@ class A5LiduFusedBatchGetPrepareMtp : public OpDef {
 public:
     explicit A5LiduFusedBatchGetPrepareMtp(const char *name) : OpDef(name)
     {
-        const std::vector<ge::DataType> ints = {ge::DT_INT32};
-        const std::vector<ge::Format> formats = {ge::FORMAT_ND};
+        const std::vector<ge::DataType> ints = {ge::DT_INT32, ge::DT_INT32};
+        const std::vector<ge::DataType> forwardTypes = {ge::DT_INT32, ge::DT_INT16};
+        const std::vector<ge::Format> formats = {ge::FORMAT_ND, ge::FORMAT_ND};
         this->Input("topk_indices").ParamType(REQUIRED).DataType(ints).Format(formats);
         this->Input("actual_seq_lengths_query").ParamType(REQUIRED).DataType(ints).Format(formats);
         this->Input("req_pool_entries").ParamType(REQUIRED).DataType(ints).Format(formats);
-        this->Input("token_to_slot_pool").ParamType(REQUIRED).DataType(ints).Format(formats);
+        this->Input("token_to_slot_pool").ParamType(REQUIRED).DataType(forwardTypes).Format(formats);
         this->Input("slot_to_token_pool").ParamType(REQUIRED).DataType(ints).Format(formats);
         this->Input("eviction_cursors").ParamType(REQUIRED).DataType(ints).Format(formats);
         this->Input("cache_tokens").ParamType(REQUIRED).DataType(ints).Format(formats);
@@ -378,11 +387,11 @@ public:
         this->Output("offsets").ParamType(REQUIRED).DataType(ints).Format(formats);
         this->Output("output_indices").ParamType(REQUIRED).DataType(ints).Format(formats);
         this->Output("resident_seq_lengths").ParamType(REQUIRED).DataType(ints).Format(formats);
-        this->Output("token_to_slot_alias").ParamType(REQUIRED).DataType(ints).Format(formats);
+        this->Output("token_to_slot_alias").ParamType(REQUIRED).DataType(forwardTypes).Format(formats);
         this->Output("slot_to_token_alias").ParamType(REQUIRED).DataType(ints).Format(formats);
         this->Output("eviction_cursors_alias").ParamType(REQUIRED).DataType(ints).Format(formats);
         this->Output("profiling").ParamType(REQUIRED)
-            .DataType({ge::DT_INT64}).Format(formats);
+            .DataType({ge::DT_INT64, ge::DT_INT64}).Format(formats);
 
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)
