@@ -294,6 +294,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     auto queue = reinterpret_cast<__gm__ UrmaQueueState*>(jetty->queue);
     if (!q) CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
     const uint64_t initialHead = q ? 0 : queue->sq_producer_index;
+    bool queueInitialized = q || queue->initialized;
     // V1 packs one request per Jetty. V2 owns this SQ across multiple
     // requests. Keep its authoritative head on the submitting AIV; the
     // packer's SIMT GM load is not ordered with scalar queue-head stores.
@@ -535,6 +536,12 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 PipeBarrier<PIPE_ALL>();
             }
             if (!status && !q && unique) {
+                // Ordinary AIV Get shares these cursors and resets them on first use.
+                if (!queueInitialized) {
+                    queue->magic = kQueueMagic;
+                    queue->initialized = 1;
+                    queueInitialized = true;
+                }
                 const bool stageOnly = pendingCompletions == requestWindow;
                 const uint64_t requestHead = nextHead;
                 uint32_t sent = 0;

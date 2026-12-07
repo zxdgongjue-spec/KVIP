@@ -601,7 +601,27 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         reset()
         submit(stream)
         stream.synchronize()
-        validate_gather(check_status("first warmup"), fresh=True)
+        first_counts = check_status("first warmup")
+        if mixed and any(first_counts):
+            # KVAF's first ordinary Get must recognize the cursors advanced by
+            # this V2 launch, even if it has never used the Jetty before.
+            leader_count = lanes // QUERIES
+            snapshot = ctypes.create_string_buffer(leader_count * QUEUE_BYTES)
+            result = copy(snapshot, len(snapshot), queues, len(snapshot), 2)
+            if result:
+                raise RuntimeError(f"Unable to read shared URMA queue state ({result})")
+            posted = [0] * leader_count
+            for row, count in enumerate(first_counts):
+                posted[(row % round_size) % leader_count] += count
+            for leader, count in enumerate(posted):
+                if not count:
+                    continue
+                magic, initialized, sq_head, cq_head = struct.unpack_from(
+                    "<IIQQ", snapshot, leader * QUEUE_BYTES
+                )
+                if (magic, initialized) != (0x4B564151, 1) or sq_head < count or not cq_head:
+                    raise AssertionError(f"V2 did not publish initialized SQ/CQ state for Jetty {leader}")
+        validate_gather(first_counts, fresh=True)
         capture = torch.npu.Stream(device=device)
         graph = torch.npu.NPUGraph()
         reset()

@@ -7,6 +7,8 @@ namespace lifetchv2 {
 
 // Device-side subset of the KVAF Direct URMA graph lease ABI.
 // Keep offsets in sync with access_operator/algorithms/get/direct/urma_aiv.
+constexpr uint32_t kQueueMagic = 0x4b564151U;  // KVAF "KVAQ"
+
 struct UrmaQueueState {
   uint32_t magic;
   uint32_t initialized;
