@@ -14,6 +14,7 @@ if [ "$ROOT_RC" -ne 0 ] || [ -z "$ROOT" ]; then
 fi
 
 EXPECTED_BRANCH="experiment/lifetchv2-prefetch-address-slot-validation-fusion"
+EXPECTED_CODE_COMMIT="3ab3819b88b4016e2710dd7125cdfe03320a1326"
 ACTUAL_BRANCH="$(git -C "$ROOT" branch --show-current)"
 HEAD="$(git -C "$ROOT" rev-parse HEAD)"
 echo "ROOT=$ROOT"
@@ -21,6 +22,18 @@ echo "BRANCH=$ACTUAL_BRANCH"
 echo "HEAD=$HEAD"
 if [ "$ACTUAL_BRANCH" != "$EXPECTED_BRANCH" ]; then
   echo "STOP: WRONG_BRANCH expected=$EXPECTED_BRANCH actual=$ACTUAL_BRANCH" >&2
+  exit 2
+fi
+git -C "$ROOT" merge-base --is-ancestor "$EXPECTED_CODE_COMMIT" HEAD
+CODE_ANCESTOR_RC=$?
+echo "R6_CODE_COMMIT_ANCESTOR_RC=$CODE_ANCESTOR_RC"
+if [ "$CODE_ANCESTOR_RC" -ne 0 ]; then
+  echo "STOP: R6_CODE_COMMIT_NOT_IN_HEAD" >&2
+  exit 2
+fi
+if [ -n "$(git -C "$ROOT" status --porcelain)" ]; then
+  echo "STOP: KVIP_WORKTREE_DIRTY" >&2
+  git -C "$ROOT" status --short
   exit 2
 fi
 
@@ -69,6 +82,11 @@ KVAF_HEAD_BEFORE="$(git -C "$KVAF_ROOT" rev-parse HEAD 2>/dev/null)"
 echo "KVAF_HEAD_BEFORE=$KVAF_HEAD_BEFORE"
 if [ "$KVAF_HEAD_BEFORE" != "$KVAF_EXPECTED_REV" ]; then
   echo "STOP: KVAF_REVISION_MISMATCH" >&2
+  exit 4
+fi
+if [ -n "$(git -C "$KVAF_ROOT" status --porcelain --untracked-files=no)" ]; then
+  echo "STOP: KVAF_TRACKED_SOURCE_DIRTY" >&2
+  git -C "$KVAF_ROOT" status --short
   exit 4
 fi
 
