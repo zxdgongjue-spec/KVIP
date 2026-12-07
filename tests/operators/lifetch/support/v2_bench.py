@@ -899,6 +899,11 @@ def run_v2_bench(config, directory):
                           if getattr(case, "key_lengths", None) is not None
                           else [case.history] * case.batch
                       ),
+                      active_q_per_row=(
+                          list(case.active_q_per_row)
+                          if getattr(case, "active_q_per_row", None) is not None
+                          else [QUERIES] * case.batch
+                      ),
                       execution="INCOMPLETE", correctness="NOT_RUN", timing={})
         if replay is not None:
             report.update(source_round=replay.source_round, source_paths=list(replay.source_paths),

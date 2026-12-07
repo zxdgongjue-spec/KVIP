@@ -41,28 +41,28 @@ Producer 与 Consumer 必须继续使用同一排序、边界、Bias 和 Ready �
 
 实际 S1 行数为 Q 时：
 
-[
+\[
 M_{actual}=32Q
-]
+\]
 
 AIC 的 M 维按 64 对齐，因此：
 
-[
-W_{AIC}=M/64=lceil Q/2ceil
-]
+\[
+W_{AIC}=M/64=\lceil Q/2\rceil
+\]
 
 AIV 将 Query 行拆成两半：
 
-[
-W_{AIV0}=lceil Q/2ceil,quad
-W_{AIV1}=lfloor Q/2floor
-]
+\[
+W_{AIV0}=\lceil Q/2\rceil,\quad
+W_{AIV1}=\lfloor Q/2\rfloor
+\]
 
 每个完整 S2 Tile 的 Score 输出字节：
 
-[
-W_{out}=Q	imes128	imes2
-]
+\[
+W_{out}=Q\times128\times2
+\]
 
 | activeQ | AIC M | AIC M/64 | AIV0 行 | AIV1 行 | 输出字节/Tile |
 |---:|---:|---:|---:|---:|---:|
@@ -73,13 +73,13 @@ W_{out}=Q	imes128	imes2
 
 对一个包含 N 个 Tile 的请求，几何特征向量为：
 
-[
-ec W(N,Q)=
-(Nlceil Q/2ceil,;
- Nlceil Q/2ceil,;
- Nlfloor Q/2floor,;
- NQcdot128cdot2)
-]
+\[
+\vec W(N,Q)=(
+N\lceil Q/2\rceil,\;
+N\lceil Q/2\rceil,\;
+N\lfloor Q/2\rfloor,\;
+NQ\cdot128\cdot2)
+\]
 
 其中前三项分别是 AIC M/64 单位、AIV0 行工作量、AIV1 行工作量；第四项是 Score 输出字节。
 
@@ -89,17 +89,17 @@ W_{out}=Q	imes128	imes2
 
 当前：
 
-[
+\[
 W_{old}=NQ
-]
+\]
 
 它表示所有 Query 的总 Vector 行工作量，是有价值的 Baseline；但它不是单个 AIC+AIV0+AIV1 三元组的关键路径工作量。
 
 在当前几何下，单 Tile 的计算瓶颈候选更接近：
 
-[
-W_{pair}=Nlceil Q/2ceil
-]
+\[
+W_{pair}=N\lceil Q/2\rceil
+\]
 
 但不能据此直接替换当前 Planner，因为 Q×Tile 与 Pair Geometry 会改变 AIV1 和输出字节在各核之间的分布。哪一个更快取决于 AIC/AIV 服务速度、AIV1 实际负载、HBM 写回带宽、ScoreRange 固定开销和同步成本。
 
@@ -157,6 +157,18 @@ W_{pair}=Nlceil Q/2ceil
 
 Key Length 至少覆盖短/中/长混合，例如 4K、16K、32K、64K、128K；长度必须满足当前 TopK 和 128-token 对齐契约。再构造长短请求在不同 Row 位置的排列。
 
+新增合成输入参数示例（BS8，Q/K 同时变长）：
+
+```bash
+python3 tests/operators/lifetch/test_lifetch.py diagnose \\
+  --operator lifetchv2 --batches 8 \\
+  --key-lengths 131072,65536,32768,16384,8192,4096,65536,131072 \\
+  --active-q-per-row 4,1,2,3,1,4,2,3 \\
+  --prefetch-tokens 0 --miss-percent 100 \\
+  --level 3 --warmup 4 --iterations 20 \\
+  --output /tmp/lifetchv2-score-resource-mixed-q
+```
+
 每个样本记录：
 
 - 每个 AIV Producer 的 Score start/end/Ready；
@@ -176,4 +188,4 @@ Key Length 至少覆盖短/中/长混合，例如 4K、16K、32K、64K、128K；
 
 如果不同 workload 的瓶颈不同，则保留多候选和实测/校准代价裁决；不能凭一个合成 Fixture 宣称全局最优。
 
-**本阶段交付目标：先让 AIC/AIV 资源需求可计算、可观测、可比较；生产调度策略的切换必须由 A5 数据决定。**
+**本阶段交付目标：先让 AIC/AIV 资源需求可计算、可观测、可比较；生产调度策略的切换必须由 A5 数据决定。
