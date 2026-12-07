@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Host replay. The only runtime changes from the pinned main are under tests/.
 set -eo pipefail
-repo=${1:?usage: main_li_v2_q4.sh KVIP_REPO TEST_SHA PHYSICAL_CARD [trace|synthetic]}
+repo=${1:?usage: main_li_v2_q4.sh KVIP_REPO TEST_SHA PHYSICAL_CARD [trace|synthetic|synthetic-lengths]}
 launcher=${2:?missing test revision}
 card=${3:?select a physical NPU 0..7}
 [[ $card =~ ^[0-7]$ ]] || { echo "Invalid physical NPU: $card" >&2; exit 2; }
@@ -9,7 +9,8 @@ mode=${4:-trace}
 case "$mode" in
     trace) study=main-li-v2-q4 ;;
     synthetic) study=main-li-v2-q4-miss ;;
-    *) echo "Expected trace or synthetic, got: $mode" >&2; exit 2 ;;
+    synthetic-lengths) study=main-li-v2-q4-miss-lengths ;;
+    *) echo "Expected trace, synthetic or synthetic-lengths, got: $mode" >&2; exit 2 ;;
 esac
 repo=$(cd "$repo" && pwd)
 native=9c08e2842feb97b0672b309b37a34521daae4cd7
@@ -90,7 +91,7 @@ abi=$("$py" -c 'import hashlib,sys,torch,torch_npu; print(hashlib.sha256(repr((s
 # Python support tree from the requested revision below.
 source_rev=7fe24d6bf3461e0ac04017068e2352a0a6079ad5
 build_paths=(. ':(exclude)tests/operators/lifetch/main_li_v2_q4.sh')
-if [[ $mode == synthetic ]]; then
+if [[ $mode != trace ]]; then
     build_paths+=(':(exclude)tests/operators/lifetch/test_*.py' ':(exclude)tests/operators/lifetch/support/*.py')
 fi
 if ! git -C "$repo" diff --quiet "$source_rev" "$launcher" -- "${build_paths[@]}" ||
@@ -213,7 +214,7 @@ CMAKE
     return 1
 }
 select_replay_cmake
-if [[ $mode == synthetic ]]; then
+if [[ $mode != trace ]]; then
     harness=$(mktemp -d "$out/harness.XXXXXX")
     git -C "$repo" archive "$launcher" tests/operators/lifetch/support | tar -x -C "$harness"
     for path in build csrc python third_party; do ln -s "$root/$path" "$harness/$path"; done
@@ -234,18 +235,28 @@ export CACHEOS_LI_V2_BRIDGE="$root/build/libqli_v2.so" CACHEOS_LI_V2_CANN="$cann
 if [[ ! -s "$CACHEOS_LI_V2_BRIDGE" ]]; then
     "$PYTHON" -B "$support/build_native_li_v2.py" --cann "$cann" --output "$CACHEOS_LI_V2_BRIDGE"
 fi
-smoke=--smoke
-if [[ $mode == synthetic ]]; then smoke=--smoke-shared; fi
-"$PYTHON" -B "$support/native_li_v2.py" "$smoke"
+case "$mode" in
+    trace) smoke=(--smoke) ;;
+    synthetic) smoke=(--smoke-shared) ;;
+    synthetic-lengths)
+        histories=(65536 262144)
+        smoke=(--smoke-shared "${histories[@]}")
+        ;;
+esac
+"$PYTHON" -B "$support/native_li_v2.py" "${smoke[@]}"
 declare -A traces selected
 want_case() {
     [[ -z ${LI_V2_CASES:-} || -n ${selected[$1:$2]:-} ]]
 }
-if [[ $mode == synthetic ]]; then
+if [[ $mode != trace ]]; then
     unset LI_V2_CASES
     groups=(synthetic)
     batches=(1 2 4 8 16 20 24 28 32)
-    echo "CONFIG study=synthetic BS=${batches[*]} miss_pct=5,10,15,20 cases=36 physical_NPU=$card"
+    if [[ $mode == synthetic-lengths ]]; then
+        echo "CONFIG study=$mode histories=${histories[*]} BS=${batches[*]} miss_pct=5,10,15,20 cases=72 physical_NPU=$card"
+    else
+        echo "CONFIG study=synthetic BS=${batches[*]} miss_pct=5,10,15,20 cases=36 physical_NPU=$card"
+    fi
 else
     # Exact pairs avoid taking a Cartesian product when resuming across hosts.
     if [[ -n ${LI_V2_CASES:-} ]]; then
@@ -370,39 +381,53 @@ for nodepath in /sys/devices/system/node/node3 /sys/devices/system/node/node[0-9
 done
 printf 'NATIVE=%s SDK=%s CARD=%s SOC=%s TEST=%s\n' "$native" "$(git -C "$sdk" rev-parse HEAD)" "$card" "$soc" "$launcher"
 printf 'CPU_SERVER_COMMAND='; printf '%q ' "${cpu[@]}"; echo
-for group in "${groups[@]}"; do
-    for batch in "${batches[@]}"; do
-        want_case "$group" "$batch" || continue
-        port=$("$PYTHON" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-        if [[ $mode == synthetic ]]; then
-            dir="$out/bs$batch"
-            label=synthetic
-            case_args=()
-        else
-            dir="$out/g$group/bs$batch"
-            label=G$group
-            case_args=(--trace "${traces[$group]}" --group "$group")
-        fi
-        mkdir -p "$dir"
-        : >"$dir/cpu.log"
-        "${cpu[@]}" --listen 127.0.0.1 --port "$port" --memory-page-mode thp 9>&- >"$dir/cpu.log" 2>&1 &
-        server=$!
-        for ((i=0;i<100;i++)); do
-            if grep -Fq "LISTEN address=127.0.0.1 port=$port" "$dir/cpu.log"; then break; fi
-            kill -0 "$server" 2>/dev/null || break
-            sleep .1
+run_matrix() {
+    local destination=$1 group batch dir port label i
+    local -a case_args
+    shift
+    for group in "${groups[@]}"; do
+        for batch in "${batches[@]}"; do
+            want_case "$group" "$batch" || continue
+            port=$("$PYTHON" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+            if [[ $mode != trace ]]; then
+                dir="$destination/bs$batch"
+                label="synthetic${2:+ history=$2}"
+                case_args=()
+            else
+                dir="$destination/g$group/bs$batch"
+                label=G$group
+                case_args=(--trace "${traces[$group]}" --group "$group")
+            fi
+            mkdir -p "$dir"
+            : >"$dir/cpu.log"
+            "${cpu[@]}" --listen 127.0.0.1 --port "$port" --memory-page-mode thp 9>&- >"$dir/cpu.log" 2>&1 &
+            server=$!
+            for ((i=0;i<100;i++)); do
+                if grep -Fq "LISTEN address=127.0.0.1 port=$port" "$dir/cpu.log"; then break; fi
+                kill -0 "$server" 2>/dev/null || break
+                sleep .1
+            done
+            grep -Fq "LISTEN address=127.0.0.1 port=$port" "$dir/cpu.log" || { tail -20 "$dir/cpu.log"; exit 1; }
+            echo "CASE_BEGIN $label BS$batch physical_NPU=$card"
+            (cd "$dir" && "$PYTHON" -B "$matrix" run "${case_args[@]}" \
+                --batch "$batch" --output "$destination" "$@" --kvaf-root "$sdk" \
+                --kvaf-server "127.0.0.1:$port" --device 0 --card "$card") 2>&1 | tee "$dir/worker.log" | \
+                awk '/^(CASE_BEGIN|REUSED |G[0-9]+ BS|REPORT|CHECK |TIMING |RESULT |MATRIX_COMPLETE|CONFIG )/ {print; fflush()}' || { tail -35 "$dir/worker.log"; exit 1; }
+            kill "$server" 2>/dev/null || true
+            wait "$server" 2>/dev/null || true
+            server=
         done
-        grep -Fq "LISTEN address=127.0.0.1 port=$port" "$dir/cpu.log" || { tail -20 "$dir/cpu.log"; exit 1; }
-        echo "CASE_BEGIN $label BS$batch physical_NPU=$card"
-        (cd "$dir" && "$PYTHON" -B "$matrix" run "${case_args[@]}" \
-            --batch "$batch" --output "$out" --kvaf-root "$sdk" \
-            --kvaf-server "127.0.0.1:$port" --device 0 --card "$card") 2>&1 | tee "$dir/worker.log" | \
-            awk '/^(CASE_BEGIN|REUSED |G[0-9]+ BS|REPORT|CHECK |TIMING |RESULT |MATRIX_COMPLETE|CONFIG )/ {print; fflush()}' || { tail -35 "$dir/worker.log"; exit 1; }
-        kill "$server" 2>/dev/null || true
-        wait "$server" 2>/dev/null || true
-        server=
     done
-done
-"$PYTHON" -B "$matrix" report --output "$out"
+    "$PYTHON" -B "$matrix" report --output "$destination" "$@"
+}
+if [[ $mode == synthetic-lengths ]]; then
+    for history in "${histories[@]}"; do
+        run_matrix "$out/$((history / 1024))K" --history "$history"
+    done
+    "$PYTHON" -B "$matrix" combine --output "$out"
+else
+    run_matrix "$out"
+fi
+[[ -s "$out/summary.md" ]] || { echo "Missing report for $mode" >&2; exit 1; }
 echo "RETURN_FILE=$out/summary.md"
 cat "$out/summary.md"

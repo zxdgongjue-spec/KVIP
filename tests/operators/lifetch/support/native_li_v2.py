@@ -206,33 +206,41 @@ class PackedLI:
                     li_v2_mask=self.mask, actual_key=self.operands[6].cpu().tolist())
 
 
-def smoke_fixture(torch, device, *, shared_pages=False):
-    # Eight unique sets. Each Q admits exactly one new high score. The highest
-    # future score must never enter any selection. Reverse physical page order.
-    history = 131328
-    pages = history // 128
-    ends = np.array([[130276], [130165]], np.int32) + np.arange(-3, 1, dtype=np.int32)
-    blocks = torch.arange(2 * pages, dtype=torch.int32).flip(0).reshape(2, pages)
-    scales = torch.ones((2, history), dtype=torch.float32)
-    scales[:, :2047] = 64
+def _shared_history(value):
+    history = int(value)
+    if not 2048 <= history <= 524288 or history % 128:
+        raise ValueError("Shared smoke history must be 128-aligned in [2048, 524288]")
+    return history
+
+
+def smoke_fixture(torch, device, *, shared_pages=False, history=None):
     weights = torch.zeros((2, 4, 32), dtype=torch.bfloat16)
     weights[:, :, 31] = 1
     expected = np.empty((2, 4, 2048), np.int32)
     expected[:, :, :2047] = np.arange(2047)
-    for row, lengths in enumerate(ends):
-        scales[row, lengths[0]-1:lengths[-1]+1] = torch.tensor([2., 4., 8., 16., 32.])
-        expected[row, :, -1] = lengths - 1
     if shared_pages:
-        # Each of the four Qs must admit the very last token. A causal mask
-        # would hide it from Q1..3. Both rows address the same 1024 pages.
-        history = 131072
+        # Each Q must admit the last token. A causal mask hides it from Q1..3.
+        history = 131072 if history is None else _shared_history(history)
         pages = history // 128
-        ends.fill(history)
+        ends = np.full((2, 4), history, dtype=np.int32)
         blocks = torch.arange(pages, dtype=torch.int32).expand(2, -1).contiguous()
         scales = torch.ones((1, history), dtype=torch.float32)
         scales[:, :2047] = 64
         scales[:, -1] = 32
         expected[:, :, -1] = history - 1
+    else:
+        # Each causal Q admits one new high score. Reverse physical page order.
+        if history is not None:
+            raise ValueError("Custom histories require shared pages")
+        history = 131328
+        pages = history // 128
+        ends = np.array([[130276], [130165]], np.int32) + np.arange(-3, 1, dtype=np.int32)
+        blocks = torch.arange(2 * pages, dtype=torch.int32).flip(0).reshape(2, pages)
+        scales = torch.ones((2, history), dtype=torch.float32)
+        scales[:, :2047] = 64
+        for row, lengths in enumerate(ends):
+            scales[row, lengths[0]-1:lengths[-1]+1] = torch.tensor([2., 4., 8., 16., 32.])
+            expected[row, :, -1] = lengths - 1
     # E4M3FN bit representation of +1. Avoid device-side FP8 constructors.
     def ones(shape):
         return torch.full(shape, 0x38, dtype=torch.uint8).to(device).view(torch.float8_e4m3fn)
@@ -246,7 +254,7 @@ def smoke_fixture(torch, device, *, shared_pages=False):
                     scales.reshape(-1, 128, 1).flip(0).to(device))), ends, history, expected
 
 
-def smoke(*, shared_pages=False):
+def smoke(*, shared_pages=False, history=None):
     import torch
     import torch_npu  # noqa: F401
     if os.environ.get("TASK_QUEUE_ENABLE") != "0":
@@ -255,7 +263,8 @@ def smoke(*, shared_pages=False):
     provider = provider_for_run(torch)
     if shared_pages and not callable(getattr(torch_npu, "npu_quant_lightning_indexer", None)):
         raise RuntimeError("PR55 synthetic hot-cache initializer unavailable in torch_npu")
-    fixture, ends, history, expected = smoke_fixture(torch, "npu:0", shared_pages=shared_pages)
+    fixture, ends, history, expected = smoke_fixture(
+        torch, "npu:0", shared_pages=shared_pages, history=history)
     li = PackedLI(torch, fixture, ends, history, 10, provider, shared_pages=shared_pages)
     li.launch(0)
     torch.npu.synchronize()
@@ -274,13 +283,24 @@ def smoke(*, shared_pages=False):
         np.testing.assert_array_equal(np.sort(actual, axis=-1), np.broadcast_to(expected, actual.shape))
         label = "full_Q4_shared_pages" if shared_pages else "causal_Q4_permuted_pages"
         print(f"QLI_V2_CHECK {label}=PASS queries=80/80 graph_calls=10 "
-              f"provider={provider.symbol_paths['index']}", flush=True)
+              f"provider={provider.symbol_paths['index']} history={history}", flush=True)
     finally:
         graph.reset()
 
 
+def main(argv=None):
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--smoke", action="store_true")
+    modes.add_argument("--smoke-shared", type=_shared_history, nargs="*", metavar="HISTORY")
+    args = parser.parse_args(argv)
+    if args.smoke:
+        smoke()
+        return
+    for history in args.smoke_shared or [131072]:
+        smoke(shared_pages=True, history=history)
+
+
 if __name__ == "__main__":
-    import sys
-    if sys.argv[1:] not in (["--smoke"], ["--smoke-shared"]):
-        raise SystemExit("Expected --smoke or --smoke-shared")
-    smoke(shared_pages=sys.argv[1] == "--smoke-shared")
+    main()

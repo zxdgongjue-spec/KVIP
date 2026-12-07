@@ -55,11 +55,7 @@ def test_seed_and_pair_signature():
         oracle.bind("serial", ids, ids, ids, hot)
 
 
-def test_matrix_runs_all_36_checkpoint_resume_and_report(tmp_path, monkeypatch):
-    # Shrink just the local score table. Keep real 2048-wide selections, Q4,
-    # all batch sizes and graph/phase sample counts.
-    monkeypatch.setattr(m, "HISTORY", 4096)
-    monkeypatch.setattr(m, "RESIDENT", 4096)
+def test_matrix_runs_72_checkpoint_resume_and_report(tmp_path, monkeypatch):
     binary = tmp_path / "dummy.so"
     binary.write_bytes(b"test")
     monkeypatch.setattr(m, "runtime_config", lambda args: dict(
@@ -69,15 +65,21 @@ def test_matrix_runs_all_36_checkpoint_resume_and_report(tmp_path, monkeypatch):
     def fake(config, publish, *, diagnostic_folder):
         b, p, arm = config.batch, config.miss_percent, config.pr55_arm
         assert config.input == "synthetic" and config.seed == 43
-        calls.append((b, p, arm))
+        calls.append((config.history, b, p, arm))
         oracle = config.miss_oracle
-        ids = oracle.seed_selection(choices(b))
+        assert np.all(oracle.query_ends == config.history)
+        proposed = choices(b)
+        proposed[:, :, -1] = config.history - 1
+        ids = oracle.seed_selection(proposed)
+        assert np.all(ids[:, :, -1] == config.history - 1)
         hot = np.full((b, m.RESIDENT), -1, np.int32)
         size = round(m.TOPK * (1 - p / 100))
         hot[:, :size] = np.arange(size)
         oracle.bind(arm, ids, ids, ids, hot)
         if arm == "fused":
-            oracle.set_scores(np.ones((b, 4, m.HISTORY), np.uint16))
+            scores = np.zeros((b, 4, config.history), np.uint16)
+            scores[:, :, -1] = 1
+            oracle.set_scores(scores)
         oracle.validate_topk(ids)
         for _ in range(10):
             oracle.record_call(ids)
@@ -88,26 +90,43 @@ def test_matrix_runs_all_36_checkpoint_resume_and_report(tmp_path, monkeypatch):
                     phase_diagnostic_calls=10, serial_li_version="QuantLightningIndexerV2",
                     metadata_policy="fixed_cohort", li_v2_provider=str(binary),
                     li_v2_provider_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
-                    actual_key=[m.HISTORY]*b, li_v2_mask=0, serial_get_workers=2, li_v2_launches=10,
+                    actual_key=[config.history]*b, li_v2_mask=0, serial_get_workers=2, li_v2_launches=10,
                     misses_per_call=[[m.TOPK-size]*b]*10)
 
     monkeypatch.setattr(v2_bench, "measure_v2_case", fake)
     original = Path.read_text
     monkeypatch.setattr(Path, "read_text", lambda self, *a, **kw: "test-boot" if self.name == "boot_id"
                         else original(self, *a, **kw))
-    for batch in m.BATCHES:
-        args = SimpleNamespace(output=tmp_path, batch=batch, card=7)
-        m.run(args)
-    m.report(tmp_path)
-    assert len(calls) == 144
-    assert [a for _, _, a in calls] == ["serial", "fused", "fused", "serial"] * 36
-    assert (tmp_path / "summary.md").read_text().count("+20.00%") == 36
-    case = tmp_path / "bs32/miss15"
+    for h in (65536, 262144):
+        folder = tmp_path / f"{h // 1024}K"
+        for batch in m.BATCHES:
+            args = SimpleNamespace(output=folder, batch=batch, card=7, history=h)
+            m.run(args)
+        m.report(folder, h)
+        assert (folder / "summary.md").read_text().count(f"| {h // 1024}K |") == 36
+    m.combine(tmp_path)
+    combined = (tmp_path / "summary.md").read_text()
+    assert "72/72" in combined and "| 128K |" not in combined
+    assert len(calls) == 288
+    assert [a for _, _, _, a in calls] == ["serial", "fused", "fused", "serial"] * 72
+    case = tmp_path / "256K/bs32/miss15"
     item = json.loads((case / "summary.json").read_text())
     assert item["arms"]["fused"]["actual_miss_pct"] == pytest.approx(100*307/2048)
     (case / "block2/pair.json").unlink()
     m.run(args)
-    assert calls[144:] == [(32, 15, "fused"), (32, 15, "serial")]
+    assert calls[288:] == [(262144, 32, 15, "fused"), (262144, 32, 15, "serial")]
     args.card = 0
     with pytest.raises(ValueError, match="checkpoint"):
         m.run(args)
+    args.card, args.history = 7, 65536
+    with pytest.raises(ValueError, match="checkpoint"):
+        m.run(args)
+    with pytest.raises(ValueError, match="Foreign summary"):
+        m.report(folder, 65536)
+    item["physical_npu"] = 0
+    (case / "summary.json").write_text(json.dumps(item))
+    with pytest.raises(ValueError, match="Mixed"):
+        m.combine(tmp_path)
+    (case / "summary.json").unlink()
+    with pytest.raises(ValueError, match="Incomplete"):
+        m.combine(tmp_path)

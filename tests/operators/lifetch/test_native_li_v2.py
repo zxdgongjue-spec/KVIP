@@ -81,14 +81,34 @@ def test_synthetic_shared_key_requires_opt_in_and_one_complete_history():
     assert args[7] is f["block_table"]
 
 
-def test_shared_smoke_distinguishes_full_visibility_from_causal():
-    import torch
-    from native_li_v2 import smoke_fixture
-    fixture, ends, history, expected = smoke_fixture(torch, "cpu", shared_pages=True)
-    assert history == 131072 and (ends == history).all() and fixture["sparse_mode"] == 0
-    assert fixture["key"].shape[0] == 1024
+@pytest.mark.parametrize("requested", [None, 65536, 262144])
+def test_shared_smoke_distinguishes_full_visibility_from_causal(requested):
+    fixture, ends, history, expected = smoke_fixture(torch, "cpu", shared_pages=True, history=requested)
+    assert history == (requested or 131072) and (ends == history).all() and fixture["sparse_mode"] == 0
+    assert fixture["key"].shape[0] == history // 128
+    assert (fixture["actual_key"] == history).all()
+    fake = Fake()
+    li = PackedLI(torch, fixture, ends, history, 10, fake, shared_pages=True)
+    li.launch(0)
+    assert [(phase, batch, length, mask) for phase, batch, length, mask, _ in fake.calls] == [
+        (1, 2, history, 0), (0, 2, history, 0)]
     ids = fixture["native_inputs"]["key_scale"][fixture["block_table"].long()].reshape(2, history)
     winners = ids.topk(2048).indices.sort().values.numpy()
     for q in range(4):
         assert (winners == expected[:, q]).all()
         assert (expected[:, q, -1] == history - 1).all()
+
+
+def test_smoke_cli_runs_each_shared_history_and_preserves_defaults(monkeypatch):
+    import native_li_v2
+    calls = []
+    monkeypatch.setattr(native_li_v2, "smoke", lambda **kw: calls.append(kw))
+    native_li_v2.main(["--smoke"])
+    native_li_v2.main(["--smoke-shared"])
+    native_li_v2.main(["--smoke-shared", "65536", "262144"])
+    assert calls == [{}, dict(shared_pages=True, history=131072),
+                     dict(shared_pages=True, history=65536), dict(shared_pages=True, history=262144)]
+    for bad in ("0", "65537", "524416", "oops"):
+        with pytest.raises(SystemExit):
+            native_li_v2.main(["--smoke-shared", "65536", bad])
+    assert len(calls) == 4
