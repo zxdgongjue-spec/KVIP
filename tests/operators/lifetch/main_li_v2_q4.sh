@@ -79,25 +79,78 @@ PY
 [[ $soc == Ascend950* ]] || { echo "Expected Ascend950, found '$soc'"; exit 1; }
 export SOC_VERSION=$soc
 abi=$("$py" -c 'import hashlib,sys,torch,torch_npu; print(hashlib.sha256(repr((sys.executable,sys.version,torch.__version__,torch_npu.__version__,sys.argv[1])).encode()).hexdigest()[:12])' "$cann")
-root="$area/main-li-v2-q4-${launcher:0:12}-$soc-$abi"
+# A launcher-only fix can resume the failed build in place. Never mix
+# benchmark sources from different commits, including the Python harness.
+source_rev=7fe24d6bf3461e0ac04017068e2352a0a6079ad5
+if ! git -C "$repo" diff --quiet "$source_rev" "$launcher" -- . ':(exclude)tests/operators/lifetch/main_li_v2_q4.sh'; then
+    source_rev=$launcher
+fi
+root="$area/main-li-v2-q4-${source_rev:0:12}-$soc-$abi"
 exec 8>"$root.lock"
 flock 8
-if [[ ! -e $root ]]; then git -C "$repo" worktree add -q --detach "$root" "$launcher"; fi
-[[ $(git -C "$root" rev-parse HEAD) == "$launcher" ]] || { echo "Worktree revision mismatch: $root"; exit 1; }
+if [[ ! -e $root ]]; then git -C "$repo" worktree add -q --detach "$root" "$source_rev"; fi
+[[ $(git -C "$root" rev-parse HEAD) == "$source_rev" ]] || { echo "Worktree revision mismatch: $root"; exit 1; }
 git -C "$root" diff --exit-code "$native" -- csrc python scripts
-git -C "$root" diff --exit-code "$launcher" -- tests/operators/lifetch
-venv=$root/build/replay-venv
-if [[ ! -x $venv/bin/python ]]; then "$py" -m venv --system-site-packages "$venv"; fi
-# A serving venv can own torch itself. Add its real site-packages and its .pth entries
-# while keeping all newly built Python registrations local to our private venv.
-purelib=$("$py" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
-"$venv/bin/python" - "$purelib" <<'PY'
-import sys,sysconfig
+git -C "$root" diff --exit-code "$source_rev" -- tests/operators/lifetch
+cd "$root"
+# Import the chosen Python's packages without executing its foreign KVIP
+# registrations. The order also applies to the build script's python - check.
+venv=$root/build/isolated-replay-venv
+lidu=$root/csrc/operators/lidu/torch_extension
+if [[ ! -x $venv/bin/python ]]; then "$py" -m venv "$venv"; fi
+packages=$("$py" -B - <<'PY'
+import site, sysconfig
+paths = [sysconfig.get_path(k) for k in ("purelib", "platlib")] + site.getsitepackages()
+if site.ENABLE_USER_SITE:
+    paths.append(site.getusersitepackages())
+print("\n".join(dict.fromkeys(paths)))
+PY
+)
+export PYTHONNOUSERSITE=1
+export PYTHONPATH="$lidu:$root/python${PYTHONPATH:+:$PYTHONPATH}"
+"$venv/bin/python" -I - "$packages" <<'PY'
+import sys, sysconfig
 from pathlib import Path
-path = Path(sysconfig.get_path("purelib")) / "main_li_v2_serving.pth"
-path.write_text(f"import site; site.addsitedir({sys.argv[1]!r})\n")
+lib = Path(sysconfig.get_path("purelib"))
+if sys.prefix == sys.base_prefix or not lib.is_relative_to(sys.prefix):
+    raise RuntimeError("The private replay venv is inactive")
+paths = [p for p in sys.argv[1].splitlines() if Path(p).is_absolute() and Path(p).is_dir()]
+(lib / "main_li_v2_serving.pth").write_text("\n".join(paths) + "\n")
 PY
 export PYTHON="$venv/bin/python" PATH="$venv/bin:$PATH"
+"$PYTHON" -B -P - "$py" "$lidu" <<'PY'
+from importlib.util import find_spec
+from pathlib import Path
+import subprocess, sys
+import torch, torch_npu
+code = "import torch,torch_npu; print(torch.__file__,torch_npu.__file__)"
+expected = subprocess.check_output([sys.argv[1], "-c", code], text=True).strip().splitlines()[-1]
+if expected != f"{torch.__file__} {torch_npu.__file__}":
+    raise RuntimeError(f"Replay and build Torch installations differ: {expected} vs {torch.__file__} {torch_npu.__file__}")
+spec = find_spec("nanovllm_dsa_lidu_fused_batch_get_prepare_mtp")
+if spec is None or not Path(spec.origin).resolve().is_relative_to(Path(sys.argv[2]).resolve()):
+    raise ImportError(f"Foreign LIDU package before build: {spec!r}")
+print(f"BUILD_IMPORT torch={torch.__version__} torch_npu={torch_npu.__version__} lidu={spec.origin}")
+PY
+check_lidu() {
+    "$PYTHON" -B -P - "$lidu" <<'PY'
+from pathlib import Path
+import sys
+import nanovllm_dsa_lidu_fused_batch_get_prepare_mtp as mod
+import torch
+ext = Path(sys.argv[1]).resolve()
+package = ext / mod.__name__
+for module in (mod, mod._C):
+    if Path(module.__file__).resolve().parent != package:
+        raise ImportError(f"Foreign LIDU registration: {module.__file__}")
+libs = list((ext.parent / "_custom_opp/vendors").glob("*/op_api/lib/libcust_opapi.so"))
+if len(libs) != 1 or mod._OPAPI.resolve(strict=True) != libs[0].resolve(strict=True):
+    raise ImportError(f"Unexpected LIDU OpAPI: {mod._OPAPI}")
+if not callable(torch.ops.nanovllm_dsa.lidu_fused_batch_get_prepare_mtp_out):
+    raise RuntimeError("Missing native LIDU registration")
+print(f"LIDU_IMPORT=PASS extension={mod._C.__file__} opapi={mod._OPAPI}")
+PY
+}
 export OMP_NUM_THREADS=1 NANOVLLM_A5_OPS_PYTHON="$PYTHON"
 helpers="$root/build/host-tools/tests/operators/lifetch"
 mkdir -p "$root/build/host-tools"
@@ -147,17 +200,46 @@ if [[ ! -s $root/build/dependencies.json ]]; then
     BOOST_INCLUDEDIR=$(bash "$root/tests/operators/lifetch/pr55_boost_headers.sh" "$area" "$sdk" "$cann" "$repo" "$launcher")
     export BOOST_INCLUDEDIR
     export CMAKE_INCLUDE_PATH="$BOOST_INCLUDEDIR${CMAKE_INCLUDE_PATH:+:$CMAKE_INCLUDE_PATH}"
+    reuse=()
+    if [[ -x "$sdk/build-cpu/runtime/kvaf_cpu_service" &&
+          -s "$sdk/build-npu/bin/kvaf_execute_batch_get_kernels.o" &&
+          -s "$sdk/build-npu/bin/kvaf_execute_batch_put_kernels.o" &&
+          -f "$sdk/build-npu/python/kvaf/__init__.py" &&
+          $(git -C "$sdk" rev-parse HEAD) == "$sdk_rev" ]] &&
+       "$PYTHON" -I - "$sdk/build-npu/python" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import kvaf
+if (not Path(kvaf.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())
+        or not hasattr(kvaf.NpuRuntime, "get_graph_urma_resources")):
+    raise ImportError("Cached KVAF registration is incomplete")
+PY
+    then
+        reuse+=(--skip-kvaf-build)
+    fi
+    if compgen -G "$lidu/nanovllm_dsa_lidu_fused_batch_get_prepare_mtp/_C*.so" >/dev/null &&
+       check_lidu >"$root/build/lidu-reuse.log" 2>&1; then
+        reuse+=(--skip-lidu-build)
+    fi
+    echo "VERIFIED_REUSE=${reuse[*]:-none}"
     "$PYTHON" -B "$root/scripts/build.py" --kvaf-root "$sdk" --transport urma --cann "$cann" --soc "$soc" \
-        --jobs "${KVAF_BUILD_JOBS:-4}" >"$root/build/main-li-v2-build.log" 2>&1 || { tail -40 "$root/build/main-li-v2-build.log"; exit 1; }
+        "${reuse[@]}" --jobs "${KVAF_BUILD_JOBS:-4}" >"$root/build/main-li-v2-build.log" 2>&1 || { tail -40 "$root/build/main-li-v2-build.log"; exit 1; }
 fi
 flock -u 8
 exec 8>&-
 [[ $(git -C "$sdk" rev-parse HEAD) == "$sdk_rev" ]]
 git -C "$root" diff --exit-code "$native" -- csrc python scripts
 source "$root/scripts/env.sh"
-export PYTHONPATH="$support:$root/csrc/operators/lidu/torch_extension:$PYTHONPATH"
-"$PYTHON" -B -P - <<'PY'
-import kvaf
+export PYTHONPATH="$support:$lidu:$PYTHONPATH"
+check_lidu
+"$PYTHON" -B -P - "$root" "$sdk" <<'PY'
+import sys
+from pathlib import Path
+import kvip, kvaf
+for module, base in ((kvip, Path(sys.argv[1]) / "python"), (kvaf, Path(sys.argv[2]) / "build-npu/python")):
+    if not Path(module.__file__).resolve().is_relative_to(base.resolve()):
+        raise ImportError(f"Foreign replay module: {module.__file__}")
 import torch
 import torch_npu
 import nanovllm_dsa_lidu_fused_batch_get_prepare_mtp
