@@ -58,6 +58,7 @@ def prepare_dependency(root, transport):
     patches = [
         (ROOT / "scripts/patches/kvaf-main-fused-device.patch", ()),
         (ROOT / "scripts/patches/kvaf-transport-failure-details.patch", ()),
+        (ROOT / "scripts/patches/kvaf-gather-progress-deadline.patch", ()),
     ]
     lease_fix = ROOT / "scripts/patches/kvaf-prepared-get-lease.patch"
     lease_command = ["git", "-C", str(root), "apply"]
