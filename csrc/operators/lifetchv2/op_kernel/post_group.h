@@ -155,7 +155,7 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
     LocalTensor<uint32_t> dest,
     LocalTensor<uint32_t> cfg,
     __gm__ uint32_t* templateWords,
-    uint64_t& windowError) {
+    uint64_t& windowError, bool trace) {
     using namespace AscendC;
     using namespace lifetchv2;
     if (!ext || ext->magic != kPrefetchExtensionMagic ||
@@ -177,9 +177,11 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
     state->generation = ext->generation;
     state->epoch = 0;
     state->status = 0;
+    uint64_t stageBegin = trace ? GetSystemCycle() : 0;
     const uint32_t candidateCount = BuildColdPrefetchCandidates(
         ext, row, history, args->resident, kTopK, selected,
         queryLengths, keyLengths, queryEnds, tokenToSlot, pendingSlots);
+    if (trace) state->reserved[0] = uint32_t(GetSystemCycle() - stageBegin);
     if (state->invalidCount) {
         state->status = static_cast<uint32_t>(LiduStatus::InvalidCandidate);
         CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
@@ -192,6 +194,7 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
 
     // Free this Jetty's bounded CQ window before admitting another Prefetch.
     // The row's FinalMiss batch will then occupy the second reserved request slot.
+    stageBegin = trace ? GetSystemCycle() : 0;
     if (queueLedger.pendingCount) {
         const uint32_t pendingCount = queueLedger.pendingCount;
         const auto previous = DrainQueue(entity, queue, pendingCount);
@@ -202,6 +205,7 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
             CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
             MarkPrefetchGroupRecords(ext, schedule.batch, history, group,
                 PrefetchLedgerState::Failed);
+            if (trace) state->reserved[1] = uint32_t(GetSystemCycle() - stageBegin);
             state->status = static_cast<uint32_t>(LiduStatus::TransportFailure);
             CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
             return state->status;
@@ -212,6 +216,7 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
         MarkPrefetchGroupRecords(ext, schedule.batch, history, group,
             PrefetchLedgerState::Completed);
     }
+    if (trace) state->reserved[1] = uint32_t(GetSystemCycle() - stageBegin);
 
     auto cursor = reinterpret_cast<__gm__ uint32_t*>(args->postState) +
         uint64_t(row) * kStateWords + kCursorLine * kPostWords;
@@ -238,7 +243,9 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
         ext->finalFetchCqReserve,
         queue->poisoned != 0
     };
+    stageBegin = trace ? GetSystemCycle() : 0;
     const auto budget = prefetch_policy::ComputeBudget(budgetInput);
+    if (trace) state->reserved[2] = uint32_t(GetSystemCycle() - stageBegin);
     if (!budget.valid) {
         state->status = static_cast<uint32_t>(LiduStatus::QueueCapacity);
         CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
@@ -259,12 +266,14 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
     // Validate every remote source and the local output range before reserving
     // slots or ringing the Prefetch doorbell. EmitV2Slots performs the same
     // address check for FinalMiss, but it runs later in the row pipeline.
+    stageBegin = trace ? GetSystemCycle() : 0;
     const uint64_t outputBase = uint64_t(row) * args->outputStride;
     const uint64_t outputEnd = outputBase + args->resident;
     if (!args->tokenBytes || args->resident > args->outputStride ||
         outputEnd > entity->local_hbm_size / args->tokenBytes ||
         outputEnd > UINT32_MAX / args->tokenBytes ||
         entity->remote_host_ddr_size < args->tokenBytes) {
+        if (trace) state->reserved[3] = uint32_t(GetSystemCycle() - stageBegin);
         state->status = static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
         CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
         return state->status;
@@ -277,6 +286,7 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
         const uint32_t token = PrefetchLoadU32(candidateIds, i);
         const uint64_t address = PrefetchLoadU64(addresses, token);
         if (address < remoteBase || address - remoteBase > maxRemoteOffset) {
+            if (trace) state->reserved[3] = uint32_t(GetSystemCycle() - stageBegin);
             state->status = static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
             CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
             return state->status;
@@ -288,11 +298,14 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
             ext->generation, 0, allowance, lru,
             tokenToSlot, pendingSlots, slotToToken,
             uniqueTokens, destinations, cursor, slotBase)) {
+        if (trace) state->reserved[3] = uint32_t(GetSystemCycle() - stageBegin);
         state->status = static_cast<uint32_t>(LiduStatus::InsufficientSlots);
         CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
         return state->status;
     }
+    if (trace) state->reserved[3] = uint32_t(GetSystemCycle() - stageBegin);
 
+    stageBegin = trace ? GetSystemCycle() : 0;
     GlobalTensor<uint32_t> templateGm;
     templateGm.SetGlobalBuffer(templateWords);
     DataCopy(cfg, templateGm, 32);
@@ -335,6 +348,7 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(ledger), sizeof(*ledger));
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(slotRecords),
         uint64_t(allowance) * sizeof(PrefetchSlotRecord));
+    if (trace) state->reserved[4] = uint32_t(GetSystemCycle() - stageBegin);
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
     return 0;
 }
@@ -486,6 +500,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     static_cast<uint32_t>(PrefetchMode::Disabled)) {
                 PublishPost(own, TopKReady, 0, 0);
                 WaitPost(state, TopKReady, kQueries, control);
+                const uint64_t prefetchBegin = timings ? GetSystemCycle() : 0;
                 uint32_t prefetchStatus = 0;
                 if (!q) {
                     prefetchStatus = RunPrefetchPostScoreChunk(prefetchExt, args, schedule,
@@ -493,10 +508,11 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                         reinterpret_cast<__gm__ uint32_t*>(args->selected),
                         map, pending, lru, tokens, destinations, inverse, addresses,
                         jetty, entity, queue, queueLedger, workspace, lo, hi, dest, cfg,
-                        templateWords, windowError);
+                        templateWords, windowError, timings != nullptr);
                 }
                 PublishPost(own, PrefetchComplete, prefetchStatus, 0);
                 WaitPost(state, PrefetchComplete, kQueries, control);
+                if (timings) timings->reserved = GetSystemCycle() - prefetchBegin;
                 for (uint32_t i = 0; i < kQueries; ++i) {
                     status |= control.GetValue(i);
                 }
