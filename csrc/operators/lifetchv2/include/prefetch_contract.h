@@ -10,6 +10,9 @@ namespace lifetchv2 {
 constexpr uint32_t kPrefetchExtensionMagic = 0x3246504cU;
 constexpr uint32_t kPrefetchExtensionVersion = 1;
 
+// Set when the rank-major scan stops after collecting the safe admission prefix.
+constexpr uint32_t kPrefetchScanLimitedFlag = 1U << 31;
+
 enum class PrefetchSchedulerMode : uint32_t {
     Native = 0,
     NextGen = 1,
