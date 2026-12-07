@@ -103,7 +103,7 @@ W_{pair}=N\lceil Q/2\rceil
 
 但不能据此直接替换当前 Planner，因为 Q×Tile 与 Pair Geometry 会改变 AIV1 和输出字节在各核之间的分布。哪一个更快取决于 AIC/AIV 服务速度、AIV1 实际负载、HBM 写回带宽、ScoreRange 固定开销和同步成本。
 
-本分支新增 CPU Oracle 会明确输出这些资源向量，验证资源工作量守恒，并保留一个可复现混合 Q/K 案例展示候选之间的资源权衡。该 Oracle 不是 NPU 延迟证明。
+本分支新增 CPU Oracle 会明确输出这些资源向量，验证不同候选之间的总 AIC/AIV/输出工作量守恒，并保留一个可复现混合 Q/K 案例展示每核峰值资源和 Range 数量的权衡。该 Oracle 不是 NPU 延迟证明。
 
 ## 5. Score 可见长度的建模边界
 
@@ -129,6 +129,7 @@ W_{pair}=N\lceil Q/2\rceil
 - 不改变 128-token S2 Tile；
 - 不改变 16-Tile Alignment；
 - 不跨 Round 重排请求；
+- 不将 AIC/AIV0/AIV1 当作可独立分配的三个资源池；
 - 不修改 `ScoreBindings` 224-byte ABI；
 - 不修改 `PrefetchBindingsExt` 128-byte ABI；
 - 不修改 Prefetch、URMA、QueueLedger、KVAF；

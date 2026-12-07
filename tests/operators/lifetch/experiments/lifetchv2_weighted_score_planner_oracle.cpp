@@ -481,6 +481,28 @@ void testThreeDimensionalModelTradeoff() {
         return *std::max_element(p.scoreOutputBytes.begin(),
                                  p.scoreOutputBytes.begin() + s.ScoreCores(0));
     };
+    const auto maxRanges = [&](const ResourcePart& p) {
+        return *std::max_element(p.nonemptyRanges.begin(),
+                                 p.nonemptyRanges.begin() + s.ScoreCores(0));
+    };
+
+    uint64_t weightedTotalAic = 0, pairTotalAic = 0;
+    uint64_t weightedTotalAiv1 = 0, pairTotalAiv1 = 0;
+    uint64_t weightedTotalBytes = 0, pairTotalBytes = 0;
+    for (uint32_t core = 0; core < s.ScoreCores(0); ++core) {
+        weightedTotalAic += weightedResources.aicM64[core];
+        pairTotalAic += pairResources.aicM64[core];
+        weightedTotalAiv1 += weightedResources.aiv1Rows[core];
+        pairTotalAiv1 += pairResources.aiv1Rows[core];
+        weightedTotalBytes += weightedResources.scoreOutputBytes[core];
+        pairTotalBytes += pairResources.scoreOutputBytes[core];
+    }
+    check(weightedTotalAic == 19760 && pairTotalAic == weightedTotalAic,
+          "AIC resource work was not conserved across candidate partitions");
+    check(weightedTotalAiv1 == 15264 && pairTotalAiv1 == weightedTotalAiv1,
+          "AIV-1 resource work was not conserved across candidate partitions");
+    check(weightedTotalBytes == 8966144 && pairTotalBytes == weightedTotalBytes,
+          "Score output bytes were not conserved across candidate partitions");
 
     check(maxAic(weightedResources) == 1024 && maxAic(pairResources) == 640,
           "resource-model AIC tradeoff fixture changed");
@@ -491,6 +513,8 @@ void testThreeDimensionalModelTradeoff() {
     check(maxBytes(weightedResources) == 294912 &&
           maxBytes(pairResources) == 327680,
           "resource-model output-byte tradeoff fixture changed");
+    check(maxRanges(weightedResources) == 6 && maxRanges(pairResources) == 6,
+          "resource-model Range-count fixture changed");
 
     std::cout << "MODEL score_resource_tradeoff"
               << " weighted_max_aic=" << maxAic(weightedResources)
@@ -499,6 +523,8 @@ void testThreeDimensionalModelTradeoff() {
               << " pair_max_aiv1=" << maxAiv1(pairResources)
               << " weighted_max_output_bytes=" << maxBytes(weightedResources)
               << " pair_max_output_bytes=" << maxBytes(pairResources)
+              << " weighted_max_ranges=" << maxRanges(weightedResources)
+              << " pair_max_ranges=" << maxRanges(pairResources)
               << '\n';
     std::cout << "NOTE: resource geometry is a CPU model, not an A5 latency result.\n";
 }
