@@ -210,7 +210,7 @@ inline const char *RecentAclError()
 inline bool DebugAclnnEnabled()
 {
     const char *value = std::getenv("KVIP_LIDU_ACLNN_DEBUG");
-    return value != nullptr && value[0] != '\\0' && value[0] != '0';
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 }  // namespace lidu_fused_batch_get_prepare_mtp_opapi
 
@@ -225,7 +225,7 @@ inline bool DebugAclnnEnabled()
     if (debugAclnn) {                                                          \
       std::fprintf(                                                           \
           stderr,                                                             \
-          "[KVIP_LIDU_ACLNN] api=%s opapi=%s workspace_fn=%p launch_fn=%p\\n",\
+          "[KVIP_LIDU_ACLNN] api=%s opapi=%s workspace_fn=%p launch_fn=%p\n",\
           #aclnn_api, CustomOpApiPath().c_str(),                               \
           workspaceAddrFn, launchAddrFn);                                     \
       std::fflush(stderr);                                                    \
@@ -254,7 +254,7 @@ inline bool DebugAclnnEnabled()
     if (debugAclnn) {                                                          \
       std::fprintf(                                                           \
           stderr,                                                             \
-          "[KVIP_LIDU_ACLNN] workspace_status=%d workspace_size=%llu executor=%p error=%s\\n",\
+          "[KVIP_LIDU_ACLNN] workspace_status=%d workspace_size=%llu executor=%p error=%s\n",\
           workspaceStatus,                                                   \
           static_cast<unsigned long long>(workspaceSize),                     \
           static_cast<void *>(executor), RecentAclError());                   \
@@ -281,13 +281,13 @@ inline bool DebugAclnnEnabled()
     if (debugAclnn) {                                                          \
       std::fprintf(                                                           \
           stderr,                                                             \
-          "[KVIP_LIDU_ACLNN] launch_status=%d stream=%p workspace=%p size=%llu error=%s\\n",\
+          "[KVIP_LIDU_ACLNN] launch_status=%d stream=%p workspace=%p size=%llu error=%s\n",\
           launchStatus, static_cast<void *>(aclStream), workspacePtr,         \
           static_cast<unsigned long long>(workspaceSize), RecentAclError());  \
       std::fflush(stderr);                                                    \
       const int syncStatus = aclrtSynchronizeStream(aclStream);               \
       std::fprintf(                                                           \
-          stderr, "[KVIP_LIDU_ACLNN] debug_stream_sync_status=%d error=%s\\n",\
+          stderr, "[KVIP_LIDU_ACLNN] debug_stream_sync_status=%d error=%s\n",\
           syncStatus, RecentAclError());                                      \
       std::fflush(stderr);                                                    \
       TORCH_CHECK(                                                            \
