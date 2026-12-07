@@ -676,3 +676,106 @@ These are Python worker/provenance changes only. They do not modify KVAF, the LI
 6. Only after provenance is clean, run untraced OFF/ON performance comparisons with a larger sample count. Do not expand to BS4/BS16 before the BS1 regression is explained.
 
 **Current decision:** Prefetch remains opt-in. The r2 functional result is PASS, but the OPP provenance and performance gates remain open.
+
+
+## 21. A5 BS1 diagnostic r3 — stale KVIP OPP removed; candidate scan dominates Prefetch
+
+**Run date:** 2026-12-07  
+**Diagnostic output:** `/tmp/lifetchv2-prefetch-runtime-diagnose-20261207-r3/20261207_102507_54282_014230`  
+**Source commit tested:** `ed351442ececee438091acfa1699a6eef2acb190`  
+**Pinned KVAF:** `54b5fd0b4703ed849467f357cfaca9f499236798`
+
+### 21.1 Preflight and correctness
+
+- Fast-forward to the expected source commit succeeded.
+- CODE_GATE and TRACE_GATE both passed.
+- Python syntax check passed.
+- Existing Runtime bridge and Runtime LIDU OPP artifacts were present with their previously recorded SHA256 values.
+- CANN and KVIP environment setup passed; KVAF server `127.0.0.1:54735` was reachable.
+- BS1 diagnostic exited zero in 14 seconds.
+- Geometry remained BS1, Q4, history=131072, resident=16384, miss=100%, Prefetch token limit=128, rank start=1024, post AIVs=8, batch-per-round=8, device=4, warmup=1, measured iterations=3.
+- Serial and V2 unique misses both equal 2,646.
+
+### 21.2 KVIP OPP isolation: PASS
+
+The Device Integration Worktree path was removed from the worker's `ASCEND_CUSTOM_OPP_PATH`, `LD_LIBRARY_PATH`, and `PYTHONPATH` by the worker sanitizer. The R3 `/proc/self/maps` snapshots no longer contain the Device Integration Worktree `libcust_opapi.so`.
+
+The mapped libraries include the Runtime Worktree LIDU OPP, FLA OPP, and (by the pre-submit snapshot) the CANN Batch Invariant OPP. These are distinct sources; the presence of multiple `libcust_opapi.so` files alone is not evidence of duplicate KVIP Runtime/Device Integration loading.
+
+The Runtime Worktree LIDU OPP is absent through `after_kvaf_runtime_create` and first appears in the `after_kvaf_upload_pages` snapshot. This localizes its first observed mapping to the interval inside the `upload_pages()` sequence, which includes `link_to`, `initialize`, KVAF `batch_put` plus stream synchronization, and `prepare_access_table`. It does not yet prove which one of those calls caused the mapping.
+
+The CANN Batch Invariant OPP is not present in the `after_kvaf_upload_pages` snapshot but is present by `before_first_lifetchv2_submit`; its precise first-load operation is also not yet isolated.
+
+**Decision:** the stale sibling-KVIP OPP contamination gate is closed for this run. Do not remove FLA or CANN paths; they are separate vendor/runtime components.
+
+### 21.3 Performance and Prefetch sub-stage attribution
+
+| Metric | Serial | Fused V2 + Prefetch |
+|---|---:|---:|
+| Mean | 367.26 us | 2,774.96 us |
+| P50 | 367.44 us | 2,774.56 us |
+| P90 | 367.64 us | 2,776.32 us |
+| P99 | 367.69 us | 2,776.71 us |
+| Samples | 3 | 3 |
+
+The fused mean is 7.56x the serial mean, or 655.58% slower. This remains a single synthetic BS1 diagnostic with three samples, not a performance acceptance result.
+
+Device timeline: LI=10,932 ticks; TopK+write=23,337 ticks; LIDU interval=2,543,774 ticks; Validate+post=16,206 ticks. The LIDU interval is `liduDone - topkDone` and includes Prefetch coordination, candidate build, queue work, reservation, WQE submission, subsequent miss preparation/packing, and validation. It is not an isolated operator duration.
+
+The saved `v2_timeline.json` reports:
+
+| Prefetch sub-stage | Device ticks | Share of LIDU interval |
+|---|---:|---:|
+| Candidate build | 2,318,402 | 91.14% |
+| Previous queue drain | 124 | 0.005% |
+| Budget calculation | 309 | 0.012% |
+| Address validation + slot reservation | 161,242 | 6.34% |
+| WQE build + submit | 15,550 | 0.61% |
+
+Other counters:
+- candidates collected by the full scan: 1,863;
+- admitted: 128;
+- CQ completed: 128;
+- configured rank-major scan positions: `(2048 - 1024) * 4 = 4,096`;
+- 1,735 of the 1,863 collected cold candidates were beyond the 128-token admission allowance;
+- per-Q Prefetch spans are approximately 2.498 million ticks, showing that the other Q lanes wait for the Q0 leader's Prefetch phase.
+
+**Primary diagnosis:** the current implementation scans the full four-query rank tail and only applies the queue/slot budget after candidate generation. It spends most of the critical path constructing candidates that cannot be admitted. Address validation/reservation is a secondary cost; queue drain, budget arithmetic, and WQE submission are not the leading bottlenecks in this run.
+
+### 21.4 Follow-up code changes committed after the R3 source was tested
+
+The following changes are now on this Runtime branch; they have **not** yet been built or executed on A5:
+
+- `d091d660df3e9d4699b196b0f4ecafac778e274c` and `908d3a2e98a4394395b644029b0f77adc8d0b7f1`: add provenance snapshots around KVAF `link_to`, `initialize`, first `batch_put` submit/sync, `upload_kv_pages`, and `prepare_access_table`. This isolates the OPP mapping interval without changing KVAF.
+- `aadc41af535c5a4bb64d27fc951c43764b104a62`, `8de9f1e9b394396c7dbe40ea438c5355667bd9bf`, `e2d06491e38392439211f1fded0b0b8f8462bc34`, `63b0219ea5add57917f577375ddae0c5e5c022d5`, `69432a22664ee91407c16f4982f83ad2f000ed55`, `b4480d81819a79bdd8aef4cff4836e8dfc568fdf`, `4d4bc1735aacf8560d9e837bc9ae37db8c0aa969`, and `805d763a813fe5fbbd1bf1e51bbe8440a203bf26`: implement and model a budget-bounded rank-major candidate prefix.
+
+The candidate-prefix optimization:
+1. Computes a safe upper bound using the post-drain queue state, candidate capacity, slot capacity, request/transport/window limits, and FinalFetch SQ/CQ reserves.
+2. Stops the rank-major scan once that many cold candidates have been collected.
+3. Preserves the exact prefix that the old full scan would have admitted; the existing queue drain still occurs only when at least one candidate is found.
+4. Recomputes the actual budget after the real queue drain before slot reservation/submission.
+5. Exposes a `scan_limited` diagnostic flag and adds a Host Model test that checks prefix equivalence.
+
+The duplicate bitmap clear remains unchanged in this patch so the next A5 result isolates the bounded-scan optimization. The reset kernel and candidate builder currently both clear the bitmap; removing that duplicate clear is a separate follow-up after measuring this patch.
+
+### 21.5 Host CI and verification boundary
+
+At commit `805d763a813fe5fbbd1bf1e51bbe8440a203bf26`:
+- `host-contract`: PASS.
+- `kvaf-sqcq-host-model`: PASS.
+
+These CI results validate Host-side contracts/models only. They do not validate CANN Device compilation, A5 runtime correctness, or performance.
+
+### 21.6 Next A5 gate
+
+1. Fast-forward the clean Runtime Worktree to the latest branch HEAD.
+2. Run the existing Host Contract and Python syntax gates.
+3. Rebuild KVIP using the pinned KVAF root and `--skip-kvaf-build`; rebuild the Runtime LIDU OPP, Python extension, and LIFetchV2 bridge from this Worktree. Do not modify or rebuild KVAF.
+4. Verify the new bridge path/SHA and exactly one Runtime Worktree LIDU OPP artifact.
+5. Run the same BS1 diagnostic into a fresh output directory.
+6. Confirm the new KVAF sub-stage snapshots identify the first operation that maps Runtime LIDU OPP.
+7. Confirm `scan_limited=true`, admitted=128, completed=128, and exact TopK/KV/map correctness.
+8. Compare candidate-build ticks against the R3 baseline of 2,318,402. Do not claim a performance win until the rebuilt Device path passes and the timing confirms it.
+9. Keep Prefetch opt-in. Do not yet remove the duplicate bitmap clear or change address reservation; measure the bounded scan first.
+
+**Current decision:** the stale sibling KVIP OPP contamination is resolved in R3. The dominant performance issue is now localized to full candidate generation before budget truncation. The bounded-prefix optimization is committed and Host CI passes, but A5 Device build/runtime verification remains open.
