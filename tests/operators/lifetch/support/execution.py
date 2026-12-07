@@ -223,21 +223,31 @@ def native_log(path):
             os.close(original)
 
 
-def report_loaded_runtime_maps(stage):
-    """Report the actual mapped LIFetchV2 bridge and LIDU OPP paths in this worker."""
+def report_runtime_provenance(stage):
+    """Report loader-related environment and actual mapped KVIP libraries."""
+    names = (
+        "ASCEND_CUSTOM_OPP_PATH", "ASCEND_OPP_PATH",
+        "LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT", "PYTHONPATH",
+    )
+    environment = {name: os.environ.get(name, "") for name in names}
     maps = Path("/proc/self/maps")
     try:
         lines = maps.read_text(errors="replace").splitlines()
+        paths = sorted({
+            fields[-1]
+            for line in lines
+            if len(fields := line.split()) >= 6
+            and any(name in fields[-1] for name in (
+                "libcust_opapi.so", "liblifetchv2_bridge.so"
+            ))
+        })
     except OSError as error:
-        print(f"LOADED_RUNTIME_MAPS stage={stage} unavailable={error}", flush=True)
-        return
-    paths = sorted({
-        fields[-1]
-        for line in lines
-        if len(fields := line.split()) >= 6
-        and any(name in fields[-1] for name in ("libcust_opapi.so", "liblifetchv2_bridge.so"))
-    })
-    print(f"LOADED_RUNTIME_MAPS stage={stage} paths={paths}", flush=True)
+        paths = [f"unavailable: {error}"]
+    print(
+        f"RUNTIME_PROVENANCE stage={stage} "
+        f"env={json.dumps(environment, sort_keys=True)} mapped={json.dumps(paths)}",
+        flush=True,
+    )
 
 
 def worker_environment(kvaf_root, inherited=None, *, require_runtime=True):
@@ -278,6 +288,7 @@ def run_config(path, shared_pool=None):
     from reporting import atomic_json
 
     path = Path(path).resolve()
+    report_runtime_provenance("worker_entry")
     config = SimpleNamespace(**json.loads(path.read_text()))
     config.kvaf_root = Path(config.kvaf_root).resolve()
     config.output = path.parent
@@ -336,9 +347,11 @@ def run_config(path, shared_pool=None):
         raise RuntimeError(f'Wrong KVAF module: loaded {actual}; expected {expected}')
     if getattr(config, 'operator', 'lifetch') == 'lifetchv2':
         configure_lidu_opp()
+        report_runtime_provenance("after_configure_lidu_opp")
         from v2_bench import run_v2_bench
+        report_runtime_provenance("after_v2_bench_import")
         code = run_v2_bench(config, path.parent)
-        report_loaded_runtime_maps("after_lifetchv2")
+        report_runtime_provenance("after_lifetchv2")
         atomic_json(path.parent / 'worker-result.json', dict(exit_code=code))
         return code
     if operation == 'real' or getattr(config, 'input', 'synthetic') == 'real':
