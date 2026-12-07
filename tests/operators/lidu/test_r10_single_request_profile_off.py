@@ -45,7 +45,7 @@ def run(device_index: int, profile_mode: int) -> None:
     print("TORCH:", torch.__version__)
     print("TORCH_NPU:", torch_npu.__version__)
     print("OPAPI:", opp._OPAPI)
-    print("KV​​IP_MODULE:", kvip.__file__)
+    print("KVIP_MODULE:", kvip.__file__)
     print("LIDU_EXTENSION:", opp._C.__file__)
     print("ASCEND_CUSTOM_OPP_PATH:", os.environ.get("ASCEND_CUSTOM_OPP_PATH", ""))
 
