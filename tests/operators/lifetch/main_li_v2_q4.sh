@@ -152,6 +152,55 @@ print(f"LIDU_IMPORT=PASS extension={mod._C.__file__} opapi={mod._OPAPI}")
 PY
 }
 export OMP_NUM_THREADS=1 NANOVLLM_A5_OPS_PYTHON="$PYTHON"
+# Keep the isolated replay Python first among interpreters. A pip "cmake"
+# entry point may depend on user site-packages that the replay must not load.
+# Reuse CMake's own absolute executable, including for nested AscendC builds.
+select_replay_cmake() {
+    local tools="$out/native-tools" probe candidate cache tool build magic
+    local -a choices=()
+    mkdir -p "$tools"
+    probe=$(mktemp -d "$tools/check.XXXXXX")
+    for cache in "$root"/third_party/KVAF/build-{npu,cpu}/CMakeCache.txt; do
+        if [[ -r $cache ]]; then
+            choices+=("$(sed -n 's/^CMAKE_COMMAND:INTERNAL=//p' "$cache")")
+        fi
+    done
+    while IFS= read -r candidate; do choices+=("$candidate"); done < <(type -aP cmake || true)
+    choices+=("$HOME"/.local/lib/python*/site-packages/cmake/data/bin/cmake
+              /usr/local/lib{,64}/python*/{site,dist}-packages/cmake/data/bin/cmake
+              "${py%/bin/*}"/lib/python*/site-packages/cmake/data/bin/cmake
+              /usr/bin/cmake /bin/cmake)
+    cat >"$probe/CMakeLists.txt" <<'CMAKE'
+cmake_minimum_required(VERSION 3.18)
+project(verify_cmake LANGUAGES NONE)
+add_custom_target(check ALL COMMAND "${CMAKE_COMMAND}" -E echo "CMAKE_CHILD_OK")
+CMAKE
+    export PATH="$tools:$PATH"
+    for candidate in "${choices[@]}"; do
+        [[ $candidate == /* && -f $candidate && -x $candidate ]] || continue
+        candidate=$(readlink -f "$candidate") || continue
+        LC_ALL=C read -r -N 4 magic <"$candidate" || continue
+        [[ $magic == $'\177ELF' ]] || continue
+        ln -sfn "$candidate" "$tools/cmake"
+        hash -r
+        build=$(mktemp -d "$probe/build.XXXXXX")
+        if cmake -S "$probe" -B "$build" >"$build/check.log" 2>&1 &&
+           cmake --build "$build" >>"$build/check.log" 2>&1 &&
+           grep -q CMAKE_CHILD_OK "$build/check.log"; then
+            for tool in cpack ctest; do
+                if [[ -x ${candidate%/*}/$tool ]]; then
+                    ln -sfn "${candidate%/*}/$tool" "$tools/$tool"
+                fi
+            done
+            echo "CMAKE_READY=$candidate $(cmake --version | sed -n '1p') configure_and_build=PASS"
+            return 0
+        fi
+        tail -8 "$build/check.log" >&2
+    done
+    echo "No usable native CMake >= 3.18. Checks: $probe" >&2
+    return 1
+}
+select_replay_cmake
 helpers="$root/build/host-tools/tests/operators/lifetch"
 mkdir -p "$root/build/host-tools"
 git -C "$repo" archive "$tools_rev" tests/operators/lifetch/{peer_g2_input.sh,support/{query_owner_input.py,workloads.py}} |
@@ -164,12 +213,31 @@ if [[ ! -s "$CACHEOS_LI_V2_BRIDGE" ]]; then
     "$PYTHON" -B "$support/build_native_li_v2.py" --cann "$cann" --output "$CACHEOS_LI_V2_BRIDGE"
 fi
 "$PYTHON" -B "$support/native_li_v2.py" --smoke
-declare -A traces
+declare -A traces selected
+# Exact pairs avoid taking a Cartesian product when resuming across hosts.
+if [[ -n ${LI_V2_CASES:-} ]]; then
+    read -r -a pairs <<<"$LI_V2_CASES"
+    for pair in "${pairs[@]}"; do
+        [[ $pair =~ ^(10|4|17|7|2):(1|2|4|8|16|20|24|28|32)$ ]] || { echo "Invalid G:BS pair: $pair"; exit 2; }
+        selected[$pair]=1
+    done
+    (( ${#selected[@]} > 0 )) || { echo "No cases selected"; exit 2; }
+    echo "EXACT_CASES=${#selected[@]} G:BS=$LI_V2_CASES"
+    unset LI_V2_GROUPS LI_V2_BATCHES
+fi
+want_case() {
+    [[ -z ${LI_V2_CASES:-} || -n ${selected[$1:$2]:-} ]]
+}
 read -r -a groups <<<"${LI_V2_GROUPS:-10 4 17 7 2}"
 read -r -a batches <<<"${LI_V2_BATCHES:-16 1 2 4 8 20 24 28 32}"
 (( ${#groups[@]} > 0 && ${#batches[@]} > 0 )) || { echo "No cases selected"; exit 2; }
 for group in "${groups[@]}"; do
     case "$group" in 10|4|17|7|2) ;; *) echo "Invalid group $group"; exit 2;; esac
+    needed=0
+    for batch in "${batches[@]}"; do
+        if want_case "$group" "$batch"; then needed=1; break; fi
+    done
+    (( needed )) || continue
     traces[$group]=$(bash "$helpers/peer_g2_input.sh" "$work" "$group")
     [[ -d "${traces[$group]}" ]]
 done
@@ -273,6 +341,7 @@ printf 'NATIVE=%s SDK=%s CARD=%s SOC=%s TEST=%s\n' "$native" "$(git -C "$sdk" re
 printf 'CPU_SERVER_COMMAND='; printf '%q ' "${cpu[@]}"; echo
 for group in "${groups[@]}"; do
     for batch in "${batches[@]}"; do
+        want_case "$group" "$batch" || continue
         port=$("$PYTHON" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
         dir="$out/g$group/bs$batch"
         mkdir -p "$dir"
