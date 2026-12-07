@@ -43,7 +43,98 @@ PYTHON="${PYTHON:-/usr/local/python3.12.13/bin/python3}"
 JOBS="${JOBS:-8}"
 KVAF_ROOT="${KVAF_ROOT:-/tmp/KVAF-prefetch-p1-pinned-54b5fd0-20261205}"
 KVAF_EXPECTED_REV="${KVAF_EXPECTED_REV:-54b5fd0b4703ed849467f357cfaca9f499236798}"
+KVAF_SOURCE_SNAPSHOT="${KVAF_SOURCE_SNAPSHOT:-/tmp/kvaf-prefetch-r5-source-snapshot-20261207}"
+KVAF_SNAPSHOT_HEAD_SHA="285260b6ebfacf28d4bad017cc1fecdd9483b9bcfcf7d2fd2e374b06a9fc5e6c"
+KVAF_SNAPSHOT_STATUS_SHA="c853b4589217f89db8ef715510939a9cf5f46deffe0cf4861079151ecaeff42c"
+KVAF_SNAPSHOT_TRACKED_PATCH_SHA="240b8396613ae0a662fc4e3fb09d9c729e2500bb7bdde4d0baffe7635156034e"
+KVAF_SNAPSHOT_STAGED_PATCH_SHA="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+KVAF_SNAPSHOT_DEVICE_HEADER_SHA="91361114a30283d411ba8cdfe78703c45ba3b6563f6de811e197f16f94b3eb7f"
 KVAF_SERVER="${KVAF_SERVER:-127.0.0.1:54735}"
+
+sha256_of_file() {
+  sha256sum "$1" 2>/dev/null | awk '{print $1}'
+}
+
+# KVAF R5 is intentionally a pinned source snapshot with known local adapter
+# changes. Validate that exact snapshot instead of requiring a clean worktree.
+# This does not modify KVAF and the build below always uses --skip-kvaf-build.
+verify_kvaf_source_snapshot() {
+  local phase="$1"
+  local snapshot_head_sha snapshot_status_sha snapshot_tracked_sha
+  local snapshot_staged_sha snapshot_header_sha
+  local actual_head actual_status_sha actual_tracked_sha actual_staged_sha
+  local actual_header_sha header_path
+
+  header_path="$KVAF_ROOT/access_operator/algorithms/get/direct/urma_aiv/include/kvaf_batch_get_device.h"
+
+  if [ ! -f "$KVAF_SOURCE_SNAPSHOT/HEAD" ] ||
+     [ ! -f "$KVAF_SOURCE_SNAPSHOT/status.txt" ] ||
+     [ ! -f "$KVAF_SOURCE_SNAPSHOT/tracked.patch" ] ||
+     [ ! -f "$KVAF_SOURCE_SNAPSHOT/staged.patch" ] ||
+     [ ! -f "$KVAF_SOURCE_SNAPSHOT/kvaf_batch_get_device.h" ]; then
+    echo "STOP: KVAF_SOURCE_SNAPSHOT_INCOMPLETE phase=$phase path=$KVAF_SOURCE_SNAPSHOT" >&2
+    return 1
+  fi
+
+  snapshot_head_sha="$(sha256_of_file "$KVAF_SOURCE_SNAPSHOT/HEAD")"
+  snapshot_status_sha="$(sha256_of_file "$KVAF_SOURCE_SNAPSHOT/status.txt")"
+  snapshot_tracked_sha="$(sha256_of_file "$KVAF_SOURCE_SNAPSHOT/tracked.patch")"
+  snapshot_staged_sha="$(sha256_of_file "$KVAF_SOURCE_SNAPSHOT/staged.patch")"
+  snapshot_header_sha="$(sha256_of_file "$KVAF_SOURCE_SNAPSHOT/kvaf_batch_get_device.h")"
+
+  if [ "$snapshot_head_sha" != "$KVAF_SNAPSHOT_HEAD_SHA" ] ||
+     [ "$snapshot_status_sha" != "$KVAF_SNAPSHOT_STATUS_SHA" ] ||
+     [ "$snapshot_tracked_sha" != "$KVAF_SNAPSHOT_TRACKED_PATCH_SHA" ] ||
+     [ "$snapshot_staged_sha" != "$KVAF_SNAPSHOT_STAGED_PATCH_SHA" ] ||
+     [ "$snapshot_header_sha" != "$KVAF_SNAPSHOT_DEVICE_HEADER_SHA" ]; then
+    echo "STOP: KVAF_SOURCE_SNAPSHOT_FINGERPRINT_INVALID phase=$phase" >&2
+    echo "SNAPSHOT_HEAD_SHA=$snapshot_head_sha" >&2
+    echo "SNAPSHOT_STATUS_SHA=$snapshot_status_sha" >&2
+    echo "SNAPSHOT_TRACKED_PATCH_SHA=$snapshot_tracked_sha" >&2
+    echo "SNAPSHOT_STAGED_PATCH_SHA=$snapshot_staged_sha" >&2
+    echo "SNAPSHOT_DEVICE_HEADER_SHA=$snapshot_header_sha" >&2
+    return 1
+  fi
+
+  if [ "$(cat "$KVAF_SOURCE_SNAPSHOT/HEAD")" != "$KVAF_EXPECTED_REV" ]; then
+    echo "STOP: KVAF_SNAPSHOT_HEAD_CONTENT_MISMATCH phase=$phase" >&2
+    return 1
+  fi
+
+  actual_head="$(git -C "$KVAF_ROOT" rev-parse HEAD 2>/dev/null)"
+  actual_status_sha="$(git -C "$KVAF_ROOT" status --porcelain 2>/dev/null | sha256sum | awk '{print $1}')"
+  actual_tracked_sha="$(git -C "$KVAF_ROOT" diff --binary 2>/dev/null | sha256sum | awk '{print $1}')"
+  actual_staged_sha="$(git -C "$KVAF_ROOT" diff --cached --binary 2>/dev/null | sha256sum | awk '{print $1}')"
+  actual_header_sha="$(sha256_of_file "$header_path")"
+
+  echo "KVAF_SNAPSHOT_PHASE=$phase"
+  echo "KVAF_HEAD=$actual_head"
+  echo "KVAF_STATUS_SHA=$actual_status_sha"
+  echo "KVAF_TRACKED_PATCH_SHA=$actual_tracked_sha"
+  echo "KVAF_STAGED_PATCH_SHA=$actual_staged_sha"
+  echo "KVAF_DEVICE_HEADER_SHA=$actual_header_sha"
+
+  if [ "$actual_head" != "$KVAF_EXPECTED_REV" ] ||
+     [ "$actual_status_sha" != "$KVAF_SNAPSHOT_STATUS_SHA" ] ||
+     [ "$actual_tracked_sha" != "$KVAF_SNAPSHOT_TRACKED_PATCH_SHA" ] ||
+     [ "$actual_staged_sha" != "$KVAF_SNAPSHOT_STAGED_PATCH_SHA" ] ||
+     [ "$actual_header_sha" != "$KVAF_SNAPSHOT_DEVICE_HEADER_SHA" ]; then
+    echo "STOP: KVAF_SOURCE_SNAPSHOT_MISMATCH phase=$phase" >&2
+    return 1
+  fi
+
+  git -C "$KVAF_ROOT" diff --check
+  local diff_check_rc=$?
+  echo "KVAF_DIFF_CHECK_RC=$diff_check_rc"
+  if [ "$diff_check_rc" -ne 0 ]; then
+    echo "STOP: KVAF_DIFF_CHECK_FAILED phase=$phase" >&2
+    return 1
+  fi
+
+  echo "KVAF_SOURCE_SNAPSHOT_VERIFY_PASS phase=$phase"
+  return 0
+}
+
 DEVICE="${DEVICE:-4}"
 FLA="${FLA:-/usr/local/python3.12.13/lib/python3.12/site-packages/fla_npu/opp/vendors/fla_npu_transformer}"
 OUT_ROOT="${OUT_ROOT:-$(mktemp -d /tmp/lifetchv2-prefetch-reserve-fusion-r6.XXXXXX)}"
@@ -84,9 +175,11 @@ if [ "$KVAF_HEAD_BEFORE" != "$KVAF_EXPECTED_REV" ]; then
   echo "STOP: KVAF_REVISION_MISMATCH" >&2
   exit 4
 fi
-if [ -n "$(git -C "$KVAF_ROOT" status --porcelain --untracked-files=no)" ]; then
-  echo "STOP: KVAF_TRACKED_SOURCE_DIRTY" >&2
-  git -C "$KVAF_ROOT" status --short
+echo "KVAF_SOURCE_SNAPSHOT=$KVAF_SOURCE_SNAPSHOT"
+verify_kvaf_source_snapshot "pre-build"
+KVAF_SOURCE_PRE_RC=$?
+echo "KVAF_SOURCE_PRE_RC=$KVAF_SOURCE_PRE_RC"
+if [ "$KVAF_SOURCE_PRE_RC" -ne 0 ]; then
   exit 4
 fi
 
@@ -256,8 +349,12 @@ echo
 echo "===== 7. KVAF IMMUTABILITY CHECK ====="
 KVAF_HEAD_AFTER="$(git -C "$KVAF_ROOT" rev-parse HEAD 2>/dev/null)"
 echo "KVAF_HEAD_AFTER=$KVAF_HEAD_AFTER"
-if [ "$KVAF_HEAD_AFTER" != "$KVAF_EXPECTED_REV" ]; then
-  echo "ERROR: KVAF_REVISION_CHANGED"
+verify_kvaf_source_snapshot "post-run"
+KVAF_SOURCE_POST_RC=$?
+echo "KVAF_SOURCE_POST_RC=$KVAF_SOURCE_POST_RC"
+if [ "$KVAF_HEAD_AFTER" != "$KVAF_EXPECTED_REV" ] ||
+   [ "$KVAF_SOURCE_POST_RC" -ne 0 ]; then
+  echo "ERROR: KVAF_SOURCE_STATE_CHANGED"
   DIAG_FAIL=1
 fi
 
