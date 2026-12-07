@@ -512,7 +512,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 }
                 PublishPost(own, PrefetchComplete, prefetchStatus, 0);
                 WaitPost(state, PrefetchComplete, kQueries, control);
-                if (timings) timings->reserved = GetSystemCycle() - prefetchBegin;
+                if (timings) timings->prefetchTicks = GetSystemCycle() - prefetchBegin;
                 for (uint32_t i = 0; i < kQueries; ++i) {
                     status |= control.GetValue(i);
                 }
