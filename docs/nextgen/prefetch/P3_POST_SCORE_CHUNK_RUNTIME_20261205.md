@@ -893,3 +893,91 @@ At code-bearing commit `ca1d1ced044253c27c2f44dac992c101d62ff2dc`:
 9. Keep Prefetch opt-in and do not expand to larger Batch until BS1's remaining regression is understood.
 
 **Current decision:** the bounded candidate scan is validated on A5 and removes most of the R3 regression. The next task is to decompose Address Reserve, not to further change candidate generation or KVAF.
+
+
+## 23. A5 BS1 diagnostic r5 — Address Reserve decomposed; validation fusion experiment
+
+**Run date:** 2026-12-07  
+**Diagnostic output:** `/tmp/lifetchv2-prefetch-runtime-diagnose-20261207-r5/20261207_111822_58794_977060`  
+**Runtime source requested:** `c17f68719062baae24287d6356eb77f282de18cc`  
+**Pinned KVAF:** `54b5fd0b4703ed849467f357cfaca9f499236798`
+
+### 23.1 Build and correctness
+
+- Runtime branch fast-forward to requested HEAD `c17f687`: PASS.
+- KVAF revision equals the pinned revision: PASS.
+- Host contract: all Prefetch ABI, queue ledger, namespace and policy model checks PASS.
+- Python syntax checks: PASS.
+- KVIP-only rebuild was started; KVAF was not rebuilt.
+- Device diagnostic: `DIAG_RC=0`, PASS, elapsed 14.8s.
+- Serial and V2 unique misses both equal 2,646.
+- Prefetch summary: candidates=128, admitted=128, completed=128, `scan_limited=true`.
+- Full worker provenance and build artifact SHA output were omitted from the supplied console excerpt. The worker sanitizer did report removal of the old Device Integration Worktree entries from `LD_LIBRARY_PATH` and `PYTHONPATH`; retain the full `RUNTIME_PROVENANCE` and loaded-bridge SHA lines in the next run to close the binary-provenance audit.
+
+### 23.2 End-to-end diagnostic performance
+
+| Metric | R4 | R5 |
+|---|---:|---:|
+| Serial mean (us) | 376.88 | 364.91 |
+| Fused mean (us) | 613.28 | 608.84 |
+| Fused P50 (us) | 612.75 | 609.08 |
+| Fused P90 (us) | 614.76 | 610.55 |
+| LIDU interval (ticks) | 372,145 | 375,330 |
+
+R5 fused mean is 66.85% slower than Serial for this one BS1 / 100%-miss synthetic diagnostic. R5 is an instrumentation run, not a performance acceptance result. The small R4→R5 timing differences must not be interpreted as a code optimization because the Serial baseline also moved and the measured sample count is three.
+
+### 23.3 Address Reserve sub-stage breakdown
+
+| Stage | R5 ticks | Share of Address Reserve |
+|---|---:|---:|
+| Address Validation | 45,065 | 28.00% |
+| Slot Validation | 55,412 | 34.42% |
+| Slot Publish | 42,583 | 26.45% |
+| Slot Flush | 17,750 | 11.03% |
+| **Address Reserve total** | **160,969** | **100%** |
+
+- Address + Slot Validation = 100,477 ticks, 62.42% of Address Reserve.
+- Four measured sub-stages sum to 160,810 ticks.
+- Difference from aggregate Address Reserve is 159 ticks (0.099%). The breakdown closes to 99.90%.
+
+Slot Validation is the largest individual stage. The first optimization target is therefore to fuse the separate address-validation and slot-validation loops into one read-only validation pass. Slot Publish remains the second target; it includes per-token `pendingSlots` cache cleaning and should be decomposed separately only if validation fusion is insufficient.
+
+### 23.4 R6 experiment: fuse address and slot validation
+
+A separate experiment branch was created from the R5 source baseline:
+
+`experiment/lifetchv2-prefetch-address-slot-validation-fusion`
+
+The change is deliberately limited to validation traversal:
+
+1. Move the remote address range check into `ReservePrefetchSlots`.
+2. Read each candidate token once in the validation pass; validate its remote address and, when the slot range is valid, validate its physical slot and forward/reverse mapping.
+3. Keep the entire pass read-only. No `pendingSlots`, cursor, destination, unique-token or slot-record reservation writes occur until every candidate passes validation.
+4. Preserve error precedence: an invalid remote address is reported as `InvalidTransportAddress` before a slot-capacity or mapping failure is returned. When the slot range is invalid, the function still checks remote addresses but does not dereference the LRU slot array.
+5. Check `token < history` before dereferencing the address or token-indexed maps.
+6. Keep the existing publish and flush loops unchanged.
+
+The trace layout now reports:
+- `address_slot_validation_ticks`: the fused read-only validation pass;
+- `slot_publish_ticks`: unchanged;
+- `slot_flush_ticks`: unchanged.
+
+The old R5 baseline for the fused validation comparison is 100,477 ticks (Address Validation + Slot Validation). Do not compare the new combined counter with either old sub-stage alone.
+
+No KVAF source, V2 native ABI, PrefetchBindingsExt size, or PrefetchSlotRecord size/alignment is intentionally changed. The new implementation has not yet been compiled or run on A5.
+
+### 23.5 R6 A5 acceptance gate
+
+Keep the R5 geometry unchanged: BS1, Q4, history=131072, resident=16384, miss=100%, Prefetch limit=128, rank start=1024, post AIVs=8, batch-per-round=8, device=4, warmup=1, iterations=3. Prefer three fresh diagnostic output directories to assess run-to-run variance.
+
+Required checks:
+- KVIP-only build succeeds against the same pinned KVAF; do not modify or rebuild KVAF.
+- Worker provenance identifies the R6 Runtime Worktree bridge and OPP artifacts, with hashes recorded.
+- Serial and V2 unique misses remain 2,646.
+- candidates=128, admitted=128, completed=128, `scan_limited=true`.
+- Every admitted Prefetch slot is consumable and the final tokenToSlot/slotToToken mappings remain bijective.
+- `address_slot_validation_ticks` is compared against the R5 combined baseline of 100,477 ticks.
+- Aggregate `address_reserve_ticks`, LIDU interval and Fused mean are compared against R5 (160,969 ticks, 375,330 ticks and 608.84 us respectively). Use repeated-run medians; do not accept a local stage reduction if end-to-end Fused performance regresses.
+- Boundary and stateful Prefetch regression tests remain PASS.
+
+**Decision after R6:** retain the fusion only if correctness is unchanged and the repeated-run measurements show a real reduction in Address Reserve and no end-to-end regression. Otherwise revert this experiment and profile Slot Publish (especially per-token `pendingSlots` cache cleaning) as the next independent variable.
