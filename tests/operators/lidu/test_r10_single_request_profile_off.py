@@ -34,10 +34,15 @@ DESCRIPTOR_CAPACITY = BATCH * 4 * TOPK
 
 
 def run(device_index: int, profile_mode: int) -> None:
+    print("OPP_PATH_BEFORE_TORCH:", os.environ.get("ASCEND_CUSTOM_OPP_PATH", ""))
     import torch
+    print("OPP_PATH_AFTER_TORCH:", os.environ.get("ASCEND_CUSTOM_OPP_PATH", ""))
     import torch_npu  # noqa: F401
+    print("OPP_PATH_AFTER_TORCH_NPU:", os.environ.get("ASCEND_CUSTOM_OPP_PATH", ""))
     import nanovllm_dsa_lidu_fused_batch_get_prepare_mtp as opp
+    print("OPP_PATH_AFTER_LIDU_IMPORT:", os.environ.get("ASCEND_CUSTOM_OPP_PATH", ""))
     import kvip
+    print("OPP_PATH_AFTER_KVIP_IMPORT:", os.environ.get("ASCEND_CUSTOM_OPP_PATH", ""))
 
     torch.npu.set_device(device_index)
     device = torch.device(f"npu:{device_index}")
