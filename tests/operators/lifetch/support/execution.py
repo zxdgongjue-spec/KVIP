@@ -43,6 +43,31 @@ from workloads import SOURCE, ReplayPagePlan, ReplaySequence
 ROOT = Path(__file__).resolve().parents[4]
 
 
+def configure_lidu_opp():
+    """Pin this worker to this Worktree's LIDU OPP and log its provenance."""
+    vendors = ROOT / "csrc/operators/lidu/_custom_opp/vendors"
+    libraries = sorted(vendors.glob("*/op_api/lib/libcust_opapi.so"))
+    if len(libraries) != 1:
+        raise RuntimeError(
+            f"Expected exactly one local LIDU libcust_opapi.so under {vendors}; "
+            f"found {len(libraries)}"
+        )
+    library = libraries[0].resolve()
+    vendor = library.parents[2]
+    inherited = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "")
+    preserved = []
+    for entry in filter(None, inherited.split(os.pathsep)):
+        normalized = str(Path(entry).resolve()).replace("\\", "/")
+        if "/csrc/operators/lidu/_custom_opp/vendors/" in normalized:
+            continue
+        preserved.append(entry)
+    os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join([str(vendor), *preserved])
+    with library.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    print(f"KVIP_LIDU_OPAPI path={library} sha256={digest}", flush=True)
+    print("KVIP_ASCEND_CUSTOM_OPP_PATH=" + os.environ["ASCEND_CUSTOM_OPP_PATH"], flush=True)
+
+
 TOKEN_BYTES = 656
 
 BLOCK_SIZE = 128
@@ -164,17 +189,7 @@ def runner_options(config):
 
 def run_worker(args, run):
     progress(run, "checking native registration and KVAF dependency")
-    vendors = ROOT / "csrc/operators/lidu/_custom_opp/vendors"
-    paths = sorted(str(p) for p in vendors.glob("*") if (p / "op_api/lib/libcust_opapi.so").is_file())
-    if not paths:
-        raise RuntimeError("Build first: bash scripts/build.sh")
-    os.environ["ASCEND_CUSTOM_OPP_PATH"] = ":".join([*paths, *filter(None, [os.environ.get("ASCEND_CUSTOM_OPP_PATH")])])
-    for vendor in paths:
-        library = Path(vendor) / "op_api/lib/libcust_opapi.so"
-        with library.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        print(f"KVIP_LIDU_OPAPI path={library.resolve()} sha256={digest}", flush=True)
-    print("KVIP_ASCEND_CUSTOM_OPP_PATH=" + os.environ["ASCEND_CUSTOM_OPP_PATH"], flush=True)
+    configure_lidu_opp()
     if args.soc is None:
         import acl
         import torch
@@ -320,6 +335,7 @@ def run_config(path, shared_pool=None):
     if not actual.is_relative_to(expected):
         raise RuntimeError(f'Wrong KVAF module: loaded {actual}; expected {expected}')
     if getattr(config, 'operator', 'lifetch') == 'lifetchv2':
+        configure_lidu_opp()
         from v2_bench import run_v2_bench
         code = run_v2_bench(config, path.parent)
         report_loaded_runtime_maps("after_lifetchv2")
