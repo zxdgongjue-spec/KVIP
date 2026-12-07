@@ -136,6 +136,33 @@ struct WeightedScoreRow {
     uint64_t work;
 };
 
+// Arch35 ScoreRange is executed by one AIC and its paired AIV-0/AIV-1.
+// These are resource-demand features, not independent core counts or time
+// coefficients. AIC M is aligned to 64 rows; the two AIVs split active S1
+// rows with ceil/floor semantics. Score output is uint16 per S2 token.
+struct ScoreResourceWork {
+    uint64_t aicM64Units;
+    uint64_t aiv0Rows;
+    uint64_t aiv1Rows;
+    uint64_t scoreOutputBytes;
+};
+
+constexpr uint32_t kScoreOutputElementBytes = sizeof(uint16_t);
+
+LIFETCH_V2_DEVICE inline ScoreResourceWork ScoreResourceWorkForTiles(
+    uint32_t tiles, uint32_t activeQ)
+{
+    const uint32_t q = activeQ < kScoreMaxQueries ? activeQ : kScoreMaxQueries;
+    const uint32_t aiv0Rows = (q + 1) / 2;
+    const uint32_t aiv1Rows = q / 2;
+    return {
+        uint64_t(tiles) * aiv0Rows,
+        uint64_t(tiles) * aiv0Rows,
+        uint64_t(tiles) * aiv1Rows,
+        uint64_t(tiles) * q * kScoreTileTokens * kScoreOutputElementBytes
+    };
+}
+
 // Stable shortest-first ordering by actual Q-weighted tile work.
 LIFETCH_V2_DEVICE inline uint64_t OrderWeightedScoreRows(
     const RoundSchedule& schedule, uint32_t round,

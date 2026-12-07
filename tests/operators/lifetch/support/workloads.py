@@ -108,6 +108,18 @@ def key_length_values(value):
     return values
 
 
+def active_query_values(value):
+    try:
+        values = tuple(int(item) for item in csv_values(value))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            'active Q counts must be comma-separated integers'
+        ) from error
+    if any(item < 1 or item > QUERIES for item in values):
+        raise argparse.ArgumentTypeError('active Q counts must be in 1..4')
+    return values
+
+
 def round_range(value):
     try:
         start, end = map(int, value.split(':'))
@@ -146,6 +158,11 @@ def configuration(argv=None):
                 '--key-lengths',
                 type=key_length_values,
                 help='per-request Key Lengths for one synthetic LIFetchV2 batch',
+            )
+            command.add_argument(
+                '--active-q-per-row',
+                type=active_query_values,
+                help='per-request active Query counts (Q1..Q4) for one synthetic LIFetchV2 batch',
             )
             command.add_argument('--seed', type=int)
             command.add_argument('--history', type=int)
@@ -194,8 +211,8 @@ def configuration(argv=None):
                          history=131072, resident=16384, index_heads=32)
         real = ('trace_root', 'group', 'round_range')
         if args.input == 'real':
-            if args.key_lengths is not None:
-                parser.error('key-lengths apply only to synthetic LIFetchV2 input')
+            if args.key_lengths is not None or args.active_q_per_row is not None:
+                parser.error('key-lengths and active-q-per-row apply only to synthetic LIFetchV2 input')
             if any(getattr(args, key) is not None for key in synthetic):
                 parser.error('real input geometry comes from trace; synthetic options are not allowed')
             if any(getattr(args, key) is None for key in real):
@@ -221,6 +238,14 @@ def configuration(argv=None):
                 parser.error('invalid lifetch synthetic geometry')
             if args.seed < 0:
                 parser.error('seed must be nonnegative')
+
+            if args.active_q_per_row is not None:
+                if args.operator != 'lifetchv2':
+                    parser.error('active-q-per-row requires lifetchv2')
+                if len(args.batches) != 1:
+                    parser.error('active-q-per-row requires exactly one batch size')
+                if len(args.active_q_per_row) != args.batches[0]:
+                    parser.error('active-q-per-row count must equal batch size')
 
             if args.key_lengths is not None:
                 if args.operator != 'lifetchv2':

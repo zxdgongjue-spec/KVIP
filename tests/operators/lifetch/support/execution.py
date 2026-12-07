@@ -1540,6 +1540,7 @@ class NativeMtp:
         self.source_tokens, self.padded_tokens = source_tokens, padded_tokens
         self.torch, self.owner, self.fixture = torch, owner, fixture
         self.batch, self.hot = owner.batch, owner.resident_budget
+        self.active_q = fixture["li_query_lengths"].detach().cpu().tolist()
         self.initial = owner.cache_map.clone()
         self.forward = self.initial.clone()
         self.reverse_initial = torch.arange(self.hot, dtype=torch.int32, device=device).repeat(self.batch, 1)
@@ -1561,8 +1562,10 @@ class NativeMtp:
             self.batch, -1
         )
         self.enabled = torch.zeros(1, dtype=torch.int32, device=device)
-        self.destinations = torch.empty((self.batch * QUERIES, 1, TOPK), dtype=torch.int32, device=device)
-        self.counts = torch.empty(self.batch + 1, dtype=torch.int32, device=device)
+        self.destinations = torch.full(
+            (self.batch * QUERIES, 1, TOPK), -1, dtype=torch.int32, device=device
+        )
+        self.counts = torch.zeros(self.batch + 1, dtype=torch.int32, device=device)
         self.indices = torch.empty(self.batch * QUERIES * TOPK, dtype=torch.int32, device=device)
         self.offsets = torch.empty_like(self.indices)
         self.outputs = torch.empty_like(self.indices)
@@ -1582,6 +1585,8 @@ class NativeMtp:
         self.forward.copy_(self.initial)
         self.reverse.copy_(self.reverse_initial)
         self.cursors.zero_()
+        self.destinations.fill_(-1)
+        self.counts.zero_()
         self.output.copy_(self.initial_payload)
 
     def launch(self, selected):
@@ -1591,6 +1596,8 @@ class NativeMtp:
     def prepare(self, selected):
         if self.owner.lease is not None:
             raise ValueError("native_mtp_requires_unleased_batch_get_queues")
+        self.destinations.fill_(-1)
+        self.counts.zero_()
         kvip.lidu(
             selected,
             self.fixture["actual_query"],
@@ -1638,35 +1645,45 @@ class NativeMtp:
         )
 
     def verify(self, selected, *, describe_mismatch=None):
-        ids = selected.detach().cpu().reshape(self.batch, QUERIES * TOPK).long()
+        ids = selected.detach().cpu().reshape(self.batch, QUERIES, TOPK).long()
         # Native MTP compacts hits/misses and does not preserve query input
-        # order in destinationSlots. Resolve selected tokens through its
-        # updated forward map, then check the exported slot set separately.
+        # order in destinationSlots. Resolve active selected tokens through
+        # its updated forward map, then check each active Q slice separately.
         exported = self.destinations.cpu().reshape(self.batch, QUERIES, TOPK).long()
         forward = self.forward.cpu().long()
         reference = getattr(self.owner.session, 'reference', None)
         output = (self.output if reference is not None else self.output.cpu()).reshape(self.batch, self.hot, self.token_bytes)
         counts = self.counts.cpu().tolist()
-        if any(count < 0 or count > QUERIES * TOPK for count in counts[:-1]) or counts[-1] != sum(counts[:-1]):
+        if any(count < 0 or count > self.active_q[row] * TOPK
+               for row, count in enumerate(counts[:-1])) or counts[-1] != sum(counts[:-1]):
             raise ValueError(f"native_mtp_counts_invalid:{counts}")
         for row in range(self.batch):
-            slots = forward[row, ids[row]]
-            if bool(((ids[row] < 0) | (ids[row] >= self.source_tokens) | (slots < 0) | (slots >= self.hot)).any()):
+            active_q = self.active_q[row]
+            if bool((ids[row, active_q:] != -1).any()):
+                raise ValueError(f"native_mtp_inactive_query_not_empty:row={row}")
+            row_ids = ids[row, :active_q].reshape(-1)
+            slots = forward[row, row_ids]
+            if bool(((row_ids < 0) | (row_ids >= self.source_tokens) |
+                     (slots < 0) | (slots >= self.hot)).any()):
                 raise ValueError(f"native_mtp_location_range:row={row}")
             for q in range(QUERIES):
+                if q >= active_q:
+                    if bool((exported[row, q] != -1).any()):
+                        raise ValueError(f"native_mtp_inactive_exported_slots:row={row}:query={q}")
+                    continue
                 expected_slots = slots[q * TOPK : (q + 1) * TOPK]
                 if not self.torch.equal(expected_slots.sort().values, exported[row, q].sort().values):
                     raise ValueError(f"native_mtp_exported_slots_mismatch:row={row}:query={q}")
             if reference is not None:
                 actual = output[row, slots.to(output.device)]
-                expected = reference[row, ids[row].to(output.device)]
+                expected = reference[row, row_ids.to(output.device)]
             else:
                 actual = output[row, slots]
-                expected = self.owner.session.cpu_payload[row, ids[row]]
+                expected = self.owner.session.cpu_payload[row, row_ids]
             if not self.torch.equal(actual, expected):
                 message = f"native_mtp_payload_mismatch:row={row}"
                 if describe_mismatch is not None:
-                    message += describe_mismatch(row, ids[row], slots, actual, expected)
+                    message += describe_mismatch(row, row_ids, slots, actual, expected)
                 raise ValueError(message)
         return counts
 
@@ -4079,9 +4096,10 @@ def gather_access_table(view, page_ids, *, valid=None):
 def native_mtp_fixture(torch, device, operands, sparse_mode):
     query, key, weights, qscale, kscale, qlength, klength, page_table = operands
     batch, queries = query.shape[:2]
+    active_query_lengths = qlength.to(dtype=torch.int32)
     return dict(sparse_mode=sparse_mode, query=query, key=key, block_table=page_table,
-                actual_key=klength, li_query_lengths=qlength,
-                actual_query=torch.arange(1, batch + 1, dtype=torch.int32, device=device) * queries,
+                actual_key=klength, li_query_lengths=active_query_lengths,
+                actual_query=torch.cumsum(active_query_lengths, dim=0),
                 native_inputs=dict(weights=weights, query_scale=qscale, key_scale=kscale))
 
 
