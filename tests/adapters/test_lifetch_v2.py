@@ -57,3 +57,43 @@ class StateBindingTest(unittest.TestCase):
             plan.indices.data_ptr(), plan.offsets.data_ptr(), plan.destinations.data_ptr(),
             plan.count.data_ptr(), 16384 | (8 << 32), 4 | (16 << 32),
         ])
+
+
+    def test_paged_selector_binds_existing_graph_row_tables(self):
+        from types import SimpleNamespace as NS
+
+        import torch
+
+        page_table = torch.tensor([[4, 0], [3, 1]], dtype=torch.int32)
+        entries = torch.tensor([-1, 1], dtype=torch.int32)
+        forward = torch.full((3, 256), -1, dtype=torch.int16)
+        inverse = torch.full((3, 256), -1, dtype=torch.int32)
+        addresses = torch.zeros((3, 256), dtype=torch.int64)
+        metadata = torch.zeros((2,), dtype=torch.int32)
+        scratch = torch.zeros((8,), dtype=torch.int32)
+        policy = NS(
+            resident_threshold=32768, resident_tables=page_table, inputs={"entries": entries},
+            fused_history=256,
+            fused_index_caches=((torch.empty((2, 128, 1, 128), dtype=torch.float8_e4m3fn),
+                                 torch.empty((2, 128, 1, 1), dtype=torch.float32)),),
+            pool=NS(max_requests=3, names=("target",), views={"target": NS(token_to_slot=forward, slot_to_token=inverse)}),
+            plan_members={0: (0,)}, plan_rows={0: 0}, map_groups={0: 0},
+            slot_capacity=256, history_capacity=128, fused_setup=NS(aics=16),
+            abc_descriptors=torch.zeros((1, 2, 4), dtype=torch.int32),
+            spare_slots=torch.zeros((1, 2, 128), dtype=torch.int32),
+            fused_candidate_bitmap=torch.zeros((1, 2, 4), dtype=torch.int32),
+            fused_addresses=(addresses,), fused_outputs=torch.zeros((1, 2, 8, 2048), dtype=torch.int32),
+            fused_errors=torch.zeros((1, 2), dtype=torch.int32),
+            destinations=torch.zeros((1, 8, 2048), dtype=torch.int32),
+            hbm=NS(widths=(1,), offsets=(0,), strides=(1,)),
+        )
+        inputs = NS(batch=2, row_owners=metadata, model_output_rows=scratch,
+                    query_lengths=metadata, key_lengths=metadata, query_ends=scratch)
+        workspace = NS(lanes=8, device="cpu", scores=scratch, ready=scratch, pending=scratch,
+                       tokens=scratch, destinations=scratch, status=scratch, misses=scratch, post_state=scratch)
+        selector = binding.V2Selector(
+            torch, policy, workspace, inputs, 0, NS(runtime=NS(batch_get_token_bytes=656)), (scratch, scratch)
+        )
+        state = selector.owner_state.tolist()
+        self.assertEqual(state[1], addresses.stride(0) | (1 << 31) | (256 << 32))
+        self.assertEqual(state[8:], [page_table.data_ptr(), entries.data_ptr(), page_table.stride(0)])

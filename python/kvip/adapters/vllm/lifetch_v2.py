@@ -175,11 +175,22 @@ class V2Selector(VllmIndexSelector):
         width, lane = policy.hbm.widths[group], policy.hbm.offsets[group]
         if width == 1:
             self.sfa = self.physical
+        address_stride = addresses.stride(0)
+        page_words = ()
+        if policy.resident_threshold:
+            pages, entries = policy.resident_tables, policy.inputs["entries"]
+            if (pages.dtype != torch.int32 or entries.dtype != torch.int32 or pages.stride(1) != 1
+                    or not entries.is_contiguous() or pages.shape[0] < batch or entries.numel() < batch
+                    or pages.shape[1] * 128 < self.output_stride):
+                raise ValueError("Invalid LIFetchV2 graph-row Target page table")
+            address_stride |= 1 << 31
+            page_words = (pages.data_ptr(), entries.data_ptr(), pages.stride(0))
         self.owner_state = torch.tensor(
             [token_stride | (inverse.stride(0) << 32),
-             addresses.stride(0) | (min(history, forward.shape[1]) << 32),
+             address_stride | (min(history, forward.shape[1]) << 32),
              inputs.model_output_rows.data_ptr(), self.logical.data_ptr(), self.physical.data_ptr(),
-             self.sfa.data_ptr() if width != 1 else 0, self.errors.data_ptr(), width | (lane << 32)],
+             self.sfa.data_ptr() if width != 1 else 0, self.errors.data_ptr(), width | (lane << 32),
+             *page_words],
             dtype=torch.int64, device=workspace.device,
         )
         jettys, templates = queues

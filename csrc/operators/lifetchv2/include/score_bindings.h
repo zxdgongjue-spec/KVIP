@@ -49,6 +49,14 @@ struct OwnerStateLayout {
 };
 static_assert(sizeof(OwnerStateLayout) == 64);
 
+// A flag in addressStride marks service launches with graph-row Target pages.
+constexpr uint32_t kPagedTarget = 1U << 31;
+struct PagedOwnerStateLayout {
+    OwnerStateLayout owner;
+    uint64_t blockTable, entries;
+    uint64_t blockStride;
+};
+
 struct ScoreBindings {
     uint64_t query;
     uint64_t key;

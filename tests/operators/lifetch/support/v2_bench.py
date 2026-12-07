@@ -177,19 +177,32 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     groups = lanes // QUERIES
     resident = config.resident
     slot_case = getattr(config, "slot_case", None)
-    compact_map = slot_case == "compact_candidate_hit"
-    if compact_map:
+    mixed = slot_case in {"mixed_resident_first", "mixed_resident_last"}
+    resident_row = 0 if slot_case == "mixed_resident_first" else 1
+    compact_map = mixed or slot_case == "compact_candidate_hit"
+    if slot_case == "compact_candidate_hit":
         slot_case = "candidate_hit"
     tail_capacity = PAGE if slot_case == "abc_without_ddr" else 0
     output_stride = resident + tail_capacity
     owner_addressed = slot_case in {"owner_stride", "owner_interleaved"}
     service_output = compact_map or slot_case in {"owner_interleaved", "abc_without_ddr", "short_decode"} or getattr(config, "service_output", False)
-    slot_step = 4 if slot_case == "owner_interleaved" else 1
+    slot_step = 4 if mixed or slot_case == "owner_interleaved" else 1
     owners = [2, 0] if owner_addressed else list(range(batch))
     tail_begin, tail_end = (TOPK - PAGE, TOPK) if tail_capacity else (0, 0)
     pages = history // PAGE
     block_bytes = PAGE * TOKEN_BYTES
     page_count = pages if replay is None else replay_pages.page_count
+
+    target_pages = None
+    if mixed:
+        # Interleave physical pages from two requests in reverse page order.
+        blocks = torch.arange(output_stride // PAGE - 1, -1, -1, dtype=torch.int32)
+        target_pages = torch.stack((2 * blocks, 2 * blocks + 1))
+
+    def physical_slots(row, slots):
+        if target_pages is None:
+            return owners[row] * output_stride + slots
+        return target_pages[row, slots // PAGE].long() * PAGE + slots % PAGE
 
     launch = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch
     launch.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_uint32] * 5
@@ -254,6 +267,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         addresses = page_addresses.masked_fill(expanded.valid.reshape(-1, 1) == 0, 0).reshape(batch, history)
         if tail_capacity:
             addresses[:, tail_begin:tail_end].zero_()
+        if mixed:
+            addresses[resident_row].zero_()
         output = torch.zeros(((max(owners) + 1) * output_stride * slot_step, TOKEN_BYTES),
                              dtype=torch.uint8, device=device)
         row_owners = (torch.tensor(owners, dtype=torch.int32, device=device)
@@ -310,7 +325,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             weights = torch.ones((batch, QUERIES, HEADS), dtype=torch.bfloat16, device=device)
             qscale = torch.ones(weights.shape, dtype=torch.float32, device=device)
             kscale = torch.ones((pages, PAGE, 1), dtype=torch.float32, device=device)
-            length = TOPK if slot_case in {"candidate_hit", "abc_without_ddr"} else history
+            length = TOPK if mixed or slot_case in {"candidate_hit", "abc_without_ddr"} else history
             klength = scratch((batch,), length)
             page_table = torch.arange(pages, dtype=torch.int32, device=device).expand(batch, pages).contiguous()
             visible = np.full((batch, QUERIES), length, dtype=np.int32)
@@ -394,6 +409,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 tail_tokens = torch.arange(tail_begin, tail_end)
                 tail_slots = (base + resident + tail_tokens % tail_capacity).to(device)
                 output[tail_slots * slot_step] = payload[row, tail_tokens].to(device)
+        if mixed:
+            logical = torch.arange(TOPK)
+            output[(physical_slots(resident_row, logical) * slot_step).to(device)] = payload[resident_row, logical].to(device)
         # All rows seed a prefix of slots. Give the V1 packer the free
         # suffix directly, with no holes and no occupied slots.
         candidates = torch.arange(max_seeded_slots, resident, dtype=torch.int32)
@@ -437,11 +455,18 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             sfa_out = scratch(logical_out.shape) if slot_step > 1 else lru_out
             service_status = scratch((batch,))
             sfa_lane = slot_step - 1
+            paged_words = ()
+            if mixed:
+                device_target_pages = target_pages.to(device)
+                entries = [0] * batch
+                entries[resident_row] = -1
+                device_entries = torch.tensor(entries, dtype=torch.int32, device=device)
+                paged_words = (device_target_pages.data_ptr(), device_entries.data_ptr(), device_target_pages.stride(0))
             owner_state = words([
                 mapping.stride(0) | (int(compact_map) << 31) | (inverse.stride(0) << 32),
-                addresses.stride(0) | (history << 32), model_rows.data_ptr(),
+                addresses.stride(0) | (int(mixed) << 31) | (history << 32), model_rows.data_ptr(),
                 logical_out.data_ptr(), lru_out.data_ptr(), sfa_out.data_ptr() if slot_step > 1 else 0,
-                service_status.data_ptr(), slot_step | (sfa_lane << 32),
+                service_status.data_ptr(), slot_step | (sfa_lane << 32), *paged_words,
             ])
             # Exercise the service ABI with model rows in a different order
             # from graph rows and projection/page views with real row strides.
@@ -472,7 +497,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                          tail_bounds.data_ptr() if tail_bounds is not None else 0, slot_step])
 
         gather_output = None
-        if slot_case in {"owner_interleaved", "abc_without_ddr"} or getattr(config, "follower_gather", False):
+        if mixed or slot_case in {"owner_interleaved", "abc_without_ddr"} or getattr(config, "follower_gather", False):
             capacity = batch * QUERIES * TOPK
             layer_groups, owner_group = 8, 2
             gather_output = (scratch((capacity,)), scratch((capacity,)),
@@ -553,7 +578,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 owner = owners[row]
                 expected = ((owner * layer_groups + owner_group) * pages + token // PAGE,
                             (token % PAGE) * TOKEN_BYTES,
-                            (owner * output_stride + slot) * slot_step)
+                            (physical_slots(row, slot.long()) * slot_step).to(torch.int32))
                 if any(not torch.equal(values[active], want)
                        for values, want in zip((indices, offsets, outputs), expected)):
                     raise AssertionError(f"row {row} has incorrect follower Gather descriptors")
@@ -601,6 +626,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         if slot_step > 1 and bool(raw_output[:, :, 1:].any()):
             raise AssertionError("V2 wrote another layer's HBM lane")
         output = raw_output[:, :, 0]
+        flat_output = output.reshape(-1, TOKEN_BYTES)
         if owner_addressed and bool(output[1].any()):
             raise AssertionError("URMA wrote into an unowned output partition")
         final_map = mapping.cpu()
@@ -643,6 +669,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             slot = slots[row][active].long()
             if not torch.all(slots[row][~active] == -1):
                 raise AssertionError(f"row {row} contains a slot for a padded TopK entry")
+            if mixed and row == resident_row:
+                if (counts[row] != 0 or not torch.equal(slot, token)
+                        or not torch.equal(final_map[row], initial_map[row])
+                        or not torch.equal(final_inverse[row], initial_inverse[row])
+                        or not torch.equal(flat_output[physical_slots(row, slot)], payload[row, token])):
+                    raise AssertionError("resident row must keep logical slots and emit zero historical reads")
+                continue
             abc = (token >= tail_begin) & (token < tail_end)
             if tail_capacity and (abc.sum().item() != QUERIES * PAGE or counts[row] != 1
                                   or not torch.equal(slot[abc], resident + token[abc] % tail_capacity)):
@@ -654,7 +687,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if (token.numel() != np.minimum(visible[row], TOPK).sum() or not torch.all(token < history)
                     or not torch.all((hot_slots >= 0) & (hot_slots < resident))
                     or counts[row] != hot_tokens[miss].unique().numel()
-                    or not torch.equal(output[owners[row]][slot], payload[row, token])
+                    or not torch.equal(flat_output[physical_slots(row, slot)], payload[row, token])
                     or not torch.equal(final_map[row][hot_tokens].long(), hot_slots)):
                 raise AssertionError(f"row {row} failed TopK bounds, deduplication or fetched KV check")
             unique_tokens = hot_tokens.unique()
@@ -758,7 +791,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         runtime.shutdown()
         runtime = None
         # These cases validate V2 against an explicit slot layout or candidate list.
-        if slot_case in {"candidate_hit", "extend_candidates", "owner_stride", "owner_interleaved", "abc_without_ddr", "short_decode"}:
+        if mixed or slot_case in {"candidate_hit", "extend_candidates", "owner_stride", "owner_interleaved", "abc_without_ddr", "short_decode"}:
             return None, None
         runtime = create_runtime()
         table = upload_pages(runtime)
@@ -971,7 +1004,8 @@ def v2_check_jobs(config):
         "basic": [(name, batch, miss) for name, batch, miss, _ in FIXED_CASES["basic"]]
                  + [("basic_bs32", 32, 5.)],
         "boundary": [("all_hit", 2, 0.), ("all_miss", 2, 100.), ("boundary_regular", 2, 10.),
-                     ("candidate_hit", 2, 0.), ("compact_candidate_hit", 2, 0.), ("extend_candidates", 2, 5.),
+                     ("candidate_hit", 2, 0.), ("compact_candidate_hit", 2, 0.),
+                     ("mixed_resident_first", 2, 100.), ("mixed_resident_last", 2, 100.), ("extend_candidates", 2, 5.),
                      ("owner_stride", 2, 100.), ("owner_interleaved", 2, 100.), ("abc_without_ddr", 2, 0.), ("short_decode", 2, 0.)],
         "stateful": [("stateful", 2, 100.)],
     }
@@ -988,7 +1022,7 @@ def v2_check_jobs(config):
                     "batches": (batch,), "miss_percent": miss, "warmup": 0, "iterations": 1,
                     "slot_case": name,
                     "input": "real" if suite == "real" else "synthetic",
-                    **({"history": TOPK, "resident": TOPK} if name == "all_hit" else
+                    **({"history": TOPK, "resident": TOPK} if name in {"all_hit", "mixed_resident_first", "mixed_resident_last"} else
                        {"history": TOPK + PAGE, "resident": TOPK + PAGE} if name in {"candidate_hit", "compact_candidate_hit", "abc_without_ddr"} else {}),
                 })
 

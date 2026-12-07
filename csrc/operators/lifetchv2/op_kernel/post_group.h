@@ -64,6 +64,13 @@ __aicore__ inline void PublishPost(__gm__ uint32_t* state, uint32_t stage,
 }
 
 #include "terminal_pack.h"
+__simt_callee__ inline uint64_t V2OutputSlot(__gm__ int32_t* pages, uint32_t slot,
+    uint32_t base, uint32_t step) {
+    constexpr uint32_t pageTokens = 128;
+    if (!pages) return uint64_t(base) + uint64_t(slot) * step;
+    const int32_t page = asc_ldcg(pages + slot / pageTokens);
+    return page < 0 ? UINT64_MAX : (uint64_t(page) * pageTokens + slot % pageTokens) * step;
+}
 #include "follower_gather.h"
 
 // Same ABC ring addressing as V1's DirectTailSlot.
@@ -156,7 +163,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
     __ubuf__ uint32_t* ids, uint32_t valid, __gm__ uint32_t* mapping,
     uint32_t owned, __gm__ uint32_t* tokens, __gm__ uint64_t* addresses, __ubuf__ uint32_t* status,
     uint64_t remoteBase, uint64_t maxOffset, uint32_t invalid,
-    __ubuf__ uint32_t* sfa, uint32_t width, uint32_t lane) {
+    __ubuf__ uint32_t* sfa, uint32_t width, uint32_t lane,
+    __gm__ int32_t* pages, __gm__ uint32_t* destinations, uint32_t step, uint64_t outputCapacity) {
     for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < kTopK; i += 512) {
         uint32_t entry = i < valid ? ids[i] : UINT32_MAX;
         if (entry != UINT32_MAX && (entry & lifetchv2::kMissTokenTag)) {
@@ -167,7 +175,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
         if (i < owned) {
             const uint32_t token = asc_ldcg(tokens + i);
             const uint64_t address = asc_ldcg(addresses + token);
-            if (address < remoteBase || address - remoteBase > maxOffset) {
+            if (address < remoteBase || address - remoteBase > maxOffset ||
+                (pages && V2OutputSlot(pages, asc_ldcg(destinations + i), 0, step) >= outputCapacity)) {
                 asc_atomic_or(status, invalid);
             }
         }
@@ -177,11 +186,11 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void LoadPostChunk(
     __gm__ uint32_t* tokens, __gm__ uint32_t* destinations, __gm__ uint64_t* addresses,
-    uint32_t count, uint32_t outputBase, uint32_t slotStep, __ubuf__ uint32_t* slots,
+    uint32_t count, uint32_t outputBase, uint32_t slotStep, __gm__ int32_t* pages, __ubuf__ uint32_t* slots,
     __ubuf__ uint32_t* lo, __ubuf__ uint32_t* hi) {
     for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < count; i += 256) {
         const uint64_t address = asc_ldcg(addresses + asc_ldcg(tokens + i));
-        slots[i] = outputBase + asc_ldcg(destinations + i) * slotStep;
+        slots[i] = uint32_t(V2OutputSlot(pages, asc_ldcg(destinations + i), outputBase, slotStep));
         lo[i] = uint32_t(address);
         hi[i] = uint32_t(address >> 32);
     }
@@ -223,7 +232,11 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const uint32_t mapStride = ownerState ? (ownerState->tokenStride & ~kCompactTokenMap) : history;
     const uint32_t mapLength = ownerState ? ownerState->tokenCapacity : history;
     const uint32_t inverseStride = ownerState ? ownerState->slotStride : args->resident;
-    const uint32_t addressStride = ownerState ? ownerState->addressStride : history;
+    const uint32_t addressStride = ownerState ? (ownerState->addressStride & ~kPagedTarget) : history;
+    const auto paged = ownerState && (ownerState->addressStride & kPagedTarget) ?
+        reinterpret_cast<__gm__ const PagedOwnerStateLayout*>(ownerState) : nullptr;
+    const auto pageTable = paged ? reinterpret_cast<__gm__ int32_t*>(paged->blockTable) : nullptr;
+    const auto entries = paged ? reinterpret_cast<__gm__ const int32_t*>(paged->entries) : nullptr;
     constexpr uint32_t tile = kScoreTileTokens;
     const uint64_t stride = uint64_t((history + tile - 1) / tile) * tile;
 
@@ -361,9 +374,11 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             auto addresses = reinterpret_cast<__gm__ uint64_t*>(args->addresses) +
                 uint64_t(tableRow) * addressStride;
             const uint32_t slotStep = args->outputSlotStep ? uint32_t(args->outputSlotStep) : 1U;
-            const uint64_t outputBase = uint64_t(owner) * args->outputStride * slotStep;
+            const auto pages = pageTable ? pageTable + uint64_t(row) * paged->blockStride : nullptr;
+            const bool residentRow = entries && entries[row] == -1;
+            const uint64_t outputBase = pages ? 0 : uint64_t(owner) * args->outputStride * slotStep;
             TailRange tail{};
-            if (tailBounds && queryLengths[row]) {
+            if (!residentRow && tailBounds && queryLengths[row]) {
                 tail = {tailBounds[row * tailStride], tailBounds[row * tailStride + 1],
                         args->outputStride > args->resident ? args->outputStride - args->resident : 0U};
             }
@@ -375,13 +390,13 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             Duplicate(control, 0U, 16);
             PipeBarrier<PIPE_ALL>();
             auto workers = Simt::Dim3{512,1,1};
-            Simt::VF_CALL<PrepareV2Misses<Slot>>(workers, idsUb, valid, visible, args->resident, mapLength, map, bitmap, tail,
+            if (!residentRow) Simt::VF_CALL<PrepareV2Misses<Slot>>(workers, idsUb, valid, visible, args->resident, mapLength, map, bitmap, tail,
                 reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), controlUb);
             PipeBarrier<PIPE_ALL>();
             uint32_t status = control.GetValue(8);
             const uint64_t outputEnd = outputBase + uint64_t(tail.begin < tail.end ? args->outputStride : args->resident) * slotStep;
-            if (outputEnd > UINT32_MAX || (tail.begin < tail.end &&
-                    (!tail.capacity || !tokenBytes || outputEnd > leaderEntity->local_hbm_size / tokenBytes))) {
+            if (!pages && (outputEnd > UINT32_MAX || (tail.begin < tail.end &&
+                    (!tail.capacity || !tokenBytes || outputEnd > leaderEntity->local_hbm_size / tokenBytes)))) {
                 status |= static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
             }
             const uint32_t misses = status ? 0 : control.GetValue(0);
@@ -427,8 +442,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     used >= depth || unique >= depth - used) {
                     status = static_cast<uint32_t>(lifetchv2::LiduStatus::QueueCapacity);
                 } else if (!tokenBytes || args->resident > args->outputStride ||
-                           outputEnd > entity->local_hbm_size / tokenBytes ||
-                           outputEnd > UINT32_MAX / tokenBytes || entity->remote_host_ddr_size < tokenBytes) {
+                           (!pages && (outputEnd > entity->local_hbm_size / tokenBytes ||
+                           outputEnd > UINT32_MAX / tokenBytes)) || entity->remote_host_ddr_size < tokenBytes) {
                     status = invalid;
                 }
             }
@@ -441,14 +456,17 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 const uint64_t remoteSize = leaderEntity->remote_host_ddr_size;
                 const uint64_t maxOffset = remoteSize >= tokenBytes ? remoteSize - tokenBytes : 0;
                 constexpr auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
+                const uint64_t outputCapacity = tokenBytes ?
+                    (leaderEntity->local_hbm_size < UINT32_MAX ? leaderEntity->local_hbm_size : UINT32_MAX) / tokenBytes : 0;
                 if (modelRows && ownerState->sfaOutput) {
                     Simt::VF_CALL<EmitV2Slots<true>>(workers, idsUb, valid, pending,
                         count, tokens + begin, addresses, controlUb + 8, remoteBase, maxOffset, invalid,
-                        reinterpret_cast<__ubuf__ uint32_t*>(post.GetPhyAddr()), ownerState->sfaWidth, ownerState->sfaLane);
+                        reinterpret_cast<__ubuf__ uint32_t*>(post.GetPhyAddr()), ownerState->sfaWidth, ownerState->sfaLane,
+                        pages, destinations + begin, slotStep, outputCapacity);
                 } else {
                     Simt::VF_CALL<EmitV2Slots<false>>(workers, idsUb, valid, pending,
                         count, tokens + begin, addresses, controlUb + 8, remoteBase, maxOffset, invalid,
-                        nullptr, 0U, 0U);
+                        nullptr, 0U, 0U, pages, destinations + begin, slotStep, outputCapacity);
                 }
                 PipeBarrier<PIPE_ALL>();
                 status = control.GetValue(8);
@@ -481,7 +499,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     (round + 1 == schedule.RoundCount() || group >= schedule.RowCount(round + 1));
                 const uint32_t finalGroups = finalRow ? activeGroups : 0U;
                 if (BuildFollowerRow(gatherConfig, allState, tokens, destinations, row, schedule.batch,
-                    owner, uint32_t(outputBase), slotStep, unique, status, finalGroups,
+                    owner, uint32_t(outputBase), slotStep, pages, unique, status, finalGroups,
                     activeGroups == 1 ? &localGatherPrefix : nullptr, control)) {
                     status |= static_cast<uint32_t>(LiduStatus::GatherCapacity);
                 }
@@ -508,7 +526,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     const uint32_t chunk = Shorter(unique - sent, kTopK);
                     const uint64_t loadBegin = timings ? GetSystemCycle() : 0;
                     Simt::VF_CALL<LoadPostChunk>(Simt::Dim3{256,1,1}, tokens + sent, destinations + sent,
-                        addresses, chunk, uint32_t(outputBase), slotStep,
+                        addresses, chunk, uint32_t(outputBase), slotStep, pages,
                         reinterpret_cast<__ubuf__ uint32_t*>(dest.GetPhyAddr()),
                         reinterpret_cast<__ubuf__ uint32_t*>(lo.GetPhyAddr()),
                         reinterpret_cast<__ubuf__ uint32_t*>(hi.GetPhyAddr()));
