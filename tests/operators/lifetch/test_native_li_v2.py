@@ -52,3 +52,43 @@ def test_reject_wrong_qlength_mask_page_and_k_length():
     assert not fake.calls
     PackedLI(torch, dict(f, sparse_mode=0), np.repeat(ends[:, -1:], 4, axis=1), history, 10, fake)
     assert fake.calls[0][3] == 0
+
+
+def test_synthetic_shared_key_requires_opt_in_and_one_complete_history():
+    f, _, _, _ = smoke_fixture(torch, "cpu")
+    history = 131072
+    pages = history // 128
+    ends = np.full((2, 4), history, dtype=np.int32)
+    f.update(key=f["key"][:pages], block_table=torch.arange(pages, dtype=torch.int32).repeat(2, 1),
+             actual_key=torch.full((2,), history, dtype=torch.int32), sparse_mode=0)
+    f["native_inputs"]["key_scale"] = f["native_inputs"]["key_scale"][:pages]
+    fake = Fake()
+    with pytest.raises(ValueError, match="LI-v2 key"):
+        PackedLI(torch, f, ends, history, 10, fake)
+    bad_table = f["block_table"].clone()
+    bad_table[1, 0] = 1
+    for changes in (dict(block_table=bad_table), dict(sparse_mode=3),
+                    dict(actual_key=f["actual_key"] - 1),
+                    dict(native_inputs=dict(f["native_inputs"], key_scale=f["native_inputs"]["key_scale"][:-1]))):
+        with pytest.raises(ValueError):
+            PackedLI(torch, dict(f, **changes), ends, history, 10, fake, shared_pages=True)
+    assert not fake.calls
+    li = PackedLI(torch, f, ends, history, 10, fake, shared_pages=True)
+    li.launch(0)
+    phase, batch, length, mask, args = fake.calls[1]
+    assert (phase, batch, length, mask) == (0, 2, history, 0)
+    assert args[1] is f["key"] and args[4] is f["native_inputs"]["key_scale"]
+    assert args[7] is f["block_table"]
+
+
+def test_shared_smoke_distinguishes_full_visibility_from_causal():
+    import torch
+    from native_li_v2 import smoke_fixture
+    fixture, ends, history, expected = smoke_fixture(torch, "cpu", shared_pages=True)
+    assert history == 131072 and (ends == history).all() and fixture["sparse_mode"] == 0
+    assert fixture["key"].shape[0] == 1024
+    ids = fixture["native_inputs"]["key_scale"][fixture["block_table"].long()].reshape(2, history)
+    winners = ids.topk(2048).indices.sort().values.numpy()
+    for q in range(4):
+        assert (winners == expected[:, q]).all()
+        assert (expected[:, q, -1] == history - 1).all()

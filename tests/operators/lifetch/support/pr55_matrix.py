@@ -156,7 +156,7 @@ def serial_identity(record, *, check_file=False):
     return str(path), digest
 
 
-def check_arm(arm, record, batch, expected_key=None):
+def check_arm(arm, record, batch, expected_key=None, *, expected_mask=3):
     if record.get("correctness") != "PASS" or record.get("graph_calls") != 10:
         raise ValueError(f"{arm} did not validate all ten independent invocation states")
     if (record.get("measured_replays") != 1 or record.get("checked_calls") != 10
@@ -166,9 +166,9 @@ def check_arm(arm, record, batch, expected_key=None):
         if record.get("serial_get_workers") != 2 or record.get("li_v2_launches") != 10:
             raise ValueError("Serial reference requires ten LI-v2 launches and two GET workers")
         serial_identity(record, check_file=True)
-        if (record.get("li_v2_mask") != 3 or len(record.get("actual_key", [])) != batch
+        if (record.get("li_v2_mask") != expected_mask or len(record.get("actual_key", [])) != batch
                 or (expected_key is not None and record["actual_key"] != expected_key)):
-            raise ValueError("Serial LI-v2 causal mask or visible key lengths differ from the Q4 capture")
+            raise ValueError("Serial LI-v2 mask or visible key lengths differ from the Q4 input")
     elif arm != "fused" or record.get("phase_diagnostic_calls") != 10:
         raise ValueError("Expected ten mainline fused phase samples")
     for name in METRICS:

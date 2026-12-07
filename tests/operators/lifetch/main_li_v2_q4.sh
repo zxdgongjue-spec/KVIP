@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# B20 host replay. The only runtime changes from the pinned main are under tests/.
+# Host replay. The only runtime changes from the pinned main are under tests/.
 set -eo pipefail
-repo=${1:?usage: main_li_v2_q4.sh KVIP_REPO TEST_SHA PHYSICAL_CARD}
+repo=${1:?usage: main_li_v2_q4.sh KVIP_REPO TEST_SHA PHYSICAL_CARD [trace|synthetic]}
 launcher=${2:?missing test revision}
 card=${3:?select a physical NPU 0..7}
 [[ $card =~ ^[0-7]$ ]] || { echo "Invalid physical NPU: $card" >&2; exit 2; }
+mode=${4:-trace}
+case "$mode" in
+    trace) study=main-li-v2-q4 ;;
+    synthetic) study=main-li-v2-q4-miss ;;
+    *) echo "Expected trace or synthetic, got: $mode" >&2; exit 2 ;;
+esac
 repo=$(cd "$repo" && pwd)
 native=9c08e2842feb97b0672b309b37a34521daae4cd7
 sdk_rev=54b5fd0b4703ed849467f357cfaca9f499236798
@@ -16,7 +22,7 @@ mkdir -p "$work/fused-scan-sources" "$work/peer-baseline"
 work=$(cd "$work" && pwd)
 area=$work/fused-scan-sources
 boot=$(</proc/sys/kernel/random/boot_id)
-out="$work/peer-baseline/main-li-v2-q4-${launcher}-npu$card-$boot"
+out="$work/peer-baseline/${study}-${launcher}-npu$card-$boot"
 mkdir -p "$out"
 exec 9>"$area/largebs-$boot-npu$card.lock"
 flock -n 9 || { echo "NPU$card is running another replay; choose another card or resume later." >&2; exit 1; }
@@ -79,10 +85,16 @@ PY
 [[ $soc == Ascend950* ]] || { echo "Expected Ascend950, found '$soc'"; exit 1; }
 export SOC_VERSION=$soc
 abi=$("$py" -c 'import hashlib,sys,torch,torch_npu; print(hashlib.sha256(repr((sys.executable,sys.version,torch.__version__,torch_npu.__version__,sys.argv[1])).encode()).hexdigest()[:12])' "$cann")
-# A launcher-only fix can resume the failed build in place. Never mix
-# benchmark sources from different commits, including the Python harness.
+# Keep native artifacts only if all build inputs (including the ACLNN
+# bridge and build helper) are unchanged. Synthetic runs always load their
+# Python support tree from the requested revision below.
 source_rev=7fe24d6bf3461e0ac04017068e2352a0a6079ad5
-if ! git -C "$repo" diff --quiet "$source_rev" "$launcher" -- . ':(exclude)tests/operators/lifetch/main_li_v2_q4.sh'; then
+build_paths=(. ':(exclude)tests/operators/lifetch/main_li_v2_q4.sh')
+if [[ $mode == synthetic ]]; then
+    build_paths+=(':(exclude)tests/operators/lifetch/test_*.py' ':(exclude)tests/operators/lifetch/support/*.py')
+fi
+if ! git -C "$repo" diff --quiet "$source_rev" "$launcher" -- "${build_paths[@]}" ||
+   ! git -C "$repo" diff --quiet "$source_rev" "$launcher" -- tests/operators/lifetch/support/build_native_li_v2.py; then
     source_rev=$launcher
 fi
 root="$area/main-li-v2-q4-${source_rev:0:12}-$soc-$abi"
@@ -201,49 +213,68 @@ CMAKE
     return 1
 }
 select_replay_cmake
-helpers="$root/build/host-tools/tests/operators/lifetch"
-mkdir -p "$root/build/host-tools"
-git -C "$repo" archive "$tools_rev" tests/operators/lifetch/{peer_g2_input.sh,support/{query_owner_input.py,workloads.py}} |
-    tar -x -C "$root/build/host-tools"
-support=$root/tests/operators/lifetch/support
+if [[ $mode == synthetic ]]; then
+    harness=$(mktemp -d "$out/harness.XXXXXX")
+    git -C "$repo" archive "$launcher" tests/operators/lifetch/support | tar -x -C "$harness"
+    for path in build csrc python third_party; do ln -s "$root/$path" "$harness/$path"; done
+    support=$harness/tests/operators/lifetch/support
+    matrix="$support/q4_miss_matrix.py"
+    [[ -s $matrix ]] || { echo "Missing synthetic matrix in $launcher"; exit 1; }
+else
+    helpers="$root/build/host-tools/tests/operators/lifetch"
+    mkdir -p "$root/build/host-tools"
+    git -C "$repo" archive "$tools_rev" tests/operators/lifetch/{peer_g2_input.sh,support/{query_owner_input.py,workloads.py}} |
+        tar -x -C "$root/build/host-tools"
+    support=$root/tests/operators/lifetch/support
+    matrix="$support/pr55_matrix.py"
+fi
 export CACHEOS_LI_V2_BRIDGE="$root/build/libqli_v2.so" CACHEOS_LI_V2_CANN="$cann"
 # Run a real V2 graph on the selected device before paying for KVAF and LIDU.
 # The bridge is private to this test revision, CANN root and Python ABI.
 if [[ ! -s "$CACHEOS_LI_V2_BRIDGE" ]]; then
     "$PYTHON" -B "$support/build_native_li_v2.py" --cann "$cann" --output "$CACHEOS_LI_V2_BRIDGE"
 fi
-"$PYTHON" -B "$support/native_li_v2.py" --smoke
+smoke=--smoke
+if [[ $mode == synthetic ]]; then smoke=--smoke-shared; fi
+"$PYTHON" -B "$support/native_li_v2.py" "$smoke"
 declare -A traces selected
-# Exact pairs avoid taking a Cartesian product when resuming across hosts.
-if [[ -n ${LI_V2_CASES:-} ]]; then
-    read -r -a pairs <<<"$LI_V2_CASES"
-    for pair in "${pairs[@]}"; do
-        [[ $pair =~ ^(10|4|17|7|2):(1|2|4|8|16|20|24|28|32)$ ]] || { echo "Invalid G:BS pair: $pair"; exit 2; }
-        selected[$pair]=1
-    done
-    (( ${#selected[@]} > 0 )) || { echo "No cases selected"; exit 2; }
-    echo "EXACT_CASES=${#selected[@]} G:BS=$LI_V2_CASES"
-    unset LI_V2_GROUPS LI_V2_BATCHES
-fi
 want_case() {
     [[ -z ${LI_V2_CASES:-} || -n ${selected[$1:$2]:-} ]]
 }
-read -r -a groups <<<"${LI_V2_GROUPS:-10 4 17 7 2}"
-read -r -a batches <<<"${LI_V2_BATCHES:-16 1 2 4 8 20 24 28 32}"
-(( ${#groups[@]} > 0 && ${#batches[@]} > 0 )) || { echo "No cases selected"; exit 2; }
-for group in "${groups[@]}"; do
-    case "$group" in 10|4|17|7|2) ;; *) echo "Invalid group $group"; exit 2;; esac
-    needed=0
-    for batch in "${batches[@]}"; do
-        if want_case "$group" "$batch"; then needed=1; break; fi
+if [[ $mode == synthetic ]]; then
+    unset LI_V2_CASES
+    groups=(synthetic)
+    batches=(1 2 4 8 16 20 24 28 32)
+    echo "CONFIG study=synthetic BS=${batches[*]} miss_pct=5,10,15,20 cases=36 physical_NPU=$card"
+else
+    # Exact pairs avoid taking a Cartesian product when resuming across hosts.
+    if [[ -n ${LI_V2_CASES:-} ]]; then
+        read -r -a pairs <<<"$LI_V2_CASES"
+        for pair in "${pairs[@]}"; do
+            [[ $pair =~ ^(10|4|17|7|2):(1|2|4|8|16|20|24|28|32)$ ]] || { echo "Invalid G:BS pair: $pair"; exit 2; }
+            selected[$pair]=1
+        done
+        (( ${#selected[@]} > 0 )) || { echo "No cases selected"; exit 2; }
+        echo "EXACT_CASES=${#selected[@]} G:BS=$LI_V2_CASES"
+        unset LI_V2_GROUPS LI_V2_BATCHES
+    fi
+    read -r -a groups <<<"${LI_V2_GROUPS:-10 4 17 7 2}"
+    read -r -a batches <<<"${LI_V2_BATCHES:-16 1 2 4 8 20 24 28 32}"
+    (( ${#groups[@]} > 0 && ${#batches[@]} > 0 )) || { echo "No cases selected"; exit 2; }
+    for group in "${groups[@]}"; do
+        case "$group" in 10|4|17|7|2) ;; *) echo "Invalid group $group"; exit 2;; esac
+        needed=0
+        for batch in "${batches[@]}"; do
+            if want_case "$group" "$batch"; then needed=1; break; fi
+        done
+        (( needed )) || continue
+        traces[$group]=$(bash "$helpers/peer_g2_input.sh" "$work" "$group")
+        [[ -d "${traces[$group]}" ]]
     done
-    (( needed )) || continue
-    traces[$group]=$(bash "$helpers/peer_g2_input.sh" "$work" "$group")
-    [[ -d "${traces[$group]}" ]]
-done
-for batch in "${batches[@]}"; do
-    case "$batch" in 1|2|4|8|16|20|24|28|32) ;; *) echo "Invalid batch $batch"; exit 2;; esac
-done
+    for batch in "${batches[@]}"; do
+        case "$batch" in 1|2|4|8|16|20|24|28|32) ;; *) echo "Invalid batch $batch"; exit 2;; esac
+    done
+fi
 sdk="$root/third_party/KVAF"
 if [[ ! -s $root/build/dependencies.json ]]; then
     echo "BUILDING mainline LIFetchV2, pinned KVAF and native LIDU. BUILD_LOG=$root/build/main-li-v2-build.log"
@@ -343,8 +374,17 @@ for group in "${groups[@]}"; do
     for batch in "${batches[@]}"; do
         want_case "$group" "$batch" || continue
         port=$("$PYTHON" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-        dir="$out/g$group/bs$batch"
+        if [[ $mode == synthetic ]]; then
+            dir="$out/bs$batch"
+            label=synthetic
+            case_args=()
+        else
+            dir="$out/g$group/bs$batch"
+            label=G$group
+            case_args=(--trace "${traces[$group]}" --group "$group")
+        fi
         mkdir -p "$dir"
+        : >"$dir/cpu.log"
         "${cpu[@]}" --listen 127.0.0.1 --port "$port" --memory-page-mode thp 9>&- >"$dir/cpu.log" 2>&1 &
         server=$!
         for ((i=0;i<100;i++)); do
@@ -353,16 +393,16 @@ for group in "${groups[@]}"; do
             sleep .1
         done
         grep -Fq "LISTEN address=127.0.0.1 port=$port" "$dir/cpu.log" || { tail -20 "$dir/cpu.log"; exit 1; }
-        echo "CASE_BEGIN G$group BS$batch physical_NPU=$card"
-        (cd "$dir" && "$PYTHON" -B "$support/pr55_matrix.py" run --trace "${traces[$group]}" \
-            --group "$group" --batch "$batch" --output "$out" --kvaf-root "$sdk" \
+        echo "CASE_BEGIN $label BS$batch physical_NPU=$card"
+        (cd "$dir" && "$PYTHON" -B "$matrix" run "${case_args[@]}" \
+            --batch "$batch" --output "$out" --kvaf-root "$sdk" \
             --kvaf-server "127.0.0.1:$port" --device 0 --card "$card") 2>&1 | tee "$dir/worker.log" | \
-            awk '/^(CASE_BEGIN|REUSED |G[0-9]+ BS|REPORT=)/ {print; fflush()}' || { tail -35 "$dir/worker.log"; exit 1; }
+            awk '/^(CASE_BEGIN|REUSED |G[0-9]+ BS|REPORT|CHECK |TIMING |RESULT |MATRIX_COMPLETE|CONFIG )/ {print; fflush()}' || { tail -35 "$dir/worker.log"; exit 1; }
         kill "$server" 2>/dev/null || true
         wait "$server" 2>/dev/null || true
         server=
     done
 done
-"$PYTHON" -B "$support/pr55_matrix.py" report --output "$out"
+"$PYTHON" -B "$matrix" report --output "$out"
 echo "RETURN_FILE=$out/summary.md"
 cat "$out/summary.md"

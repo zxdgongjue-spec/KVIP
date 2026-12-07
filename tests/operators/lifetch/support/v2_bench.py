@@ -208,9 +208,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
     packed = getattr(config, "pr55_packed", False)
     arm = getattr(config, "pr55_arm", None) if packed else None
-    if packed and (replay is None or arm not in ("fused", "serial") or diagnostic_folder is None
+    oracle = getattr(config, "miss_oracle", None)
+    if oracle is not None and (not packed or replay is not None or config.input != "synthetic"):
+        raise ValueError("A miss-rate oracle requires the official synthetic generator")
+    validation = replay if oracle is None else oracle
+    if packed and (validation is None or arm not in ("fused", "serial") or diagnostic_folder is None
                    or slot_case or service_output or getattr(config, "follower_gather", False) or stateful):
-        raise ValueError("Packed Q4 replay requires a real capture, a dense stateless arm and a diagnostic folder")
+        raise ValueError("Packed Q4 replay requires a score oracle, a dense stateless arm and a diagnostic folder")
     library_handle = ctypes.CDLL(str(config.library.resolve()))
     if packed:
         library_handle.lifetch_v2_binding_words.restype = ctypes.c_uint32
@@ -340,15 +344,21 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             seed_ids = [torch.arange(1, PAGE + 3)]
         elif config.miss_percent < 100:
             seed_ids = []
-            native = torch_npu.npu_quant_lightning_indexer(
-                query=query, key=key, weights=weights,
-                query_dequant_scale=qscale, key_dequant_scale=kscale,
-                actual_seq_lengths_query=qlength, actual_seq_lengths_key=klength,
-                block_table=page_table, query_quant_mode=0, key_quant_mode=0,
-                layout_query="BSND", layout_key="PA_BSND", sparse_count=TOPK, sparse_mode=0,
-            )
-            native = native[0] if isinstance(native, (list, tuple)) else native
-            native = native.cpu().reshape(batch, QUERIES, TOPK)
+            if oracle is not None and oracle.seed is not None:
+                native = torch.from_numpy(oracle.seed)
+            else:
+                native = torch_npu.npu_quant_lightning_indexer(
+                    query=query, key=key, weights=weights,
+                    query_dequant_scale=qscale, key_dequant_scale=kscale,
+                    actual_seq_lengths_query=qlength, actual_seq_lengths_key=klength,
+                    block_table=page_table, query_quant_mode=0, key_quant_mode=0,
+                    layout_query="BSND", layout_key="PA_BSND", sparse_count=TOPK, sparse_mode=0,
+                )
+                native = native[0] if isinstance(native, (list, tuple)) else native
+                native = native.cpu().reshape(batch, QUERIES, TOPK)
+            if oracle is not None:
+                # Preserve one official resident set even when native tie ordering varies.
+                native = torch.from_numpy(oracle.seed_selection(native.numpy()))
             for row in range(batch):
                 ids = native[row][native[row] >= 0].unique()
                 if ids.numel() and ids.max().item() >= history:
@@ -368,12 +378,15 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         initial_map_device = initial_map.to(device)
         initial_inverse_device = initial_inverse.to(device)
         native_inputs = (query, key, weights, qscale, kscale, qlength, klength, page_table)
+        if oracle is not None:
+            oracle.bind(arm, raw_payload.numpy(), query.view(torch.uint8).cpu().numpy(),
+                        key.view(torch.uint8).cpu().numpy(), initial_inverse.numpy())
         if arm == "serial":
             from pr55_serial import run_packed_serial
             return run_packed_serial(config, torch, runtime, expanded, device, payload,
                                      native_inputs, initial_map_device, initial_inverse_device,
                                      max_seeded_slots, resident, sparse_mode,
-                                     diagnostic_folder=diagnostic_folder, replay=replay)
+                                     diagnostic_folder=diagnostic_folder, replay=validation)
 
         calls = 10 if packed else 1
         output_tokens = calls * (max(owners) + 1) * output_stride * slot_step
@@ -445,7 +458,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         lru = candidates.repeat(batch, 1).to(device)
         if packed:
             from pr55_fused import run_packed_v2
-            return run_packed_v2(config, torch, device, stream, launch, replay, payload,
+            return run_packed_v2(config, torch, device, stream, launch, validation, payload,
                                  native_inputs, query_ends, addresses, jettys, template_bytes,
                                  output, lru, initial_map, initial_inverse, initial_map_device,
                                  initial_inverse_device, size, lanes, diagnostic_folder)

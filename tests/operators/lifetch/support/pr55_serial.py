@@ -105,7 +105,9 @@ def run_packed_serial(config, torch, runtime, expanded, device, payload, inputs,
         raise ValueError("invalid serial graph replay counts")
     Registration.require_a5_dsa_registration(("lidu_fused_batch_get_prepare_mtp_out",))
     fixture = native_mtp_fixture(torch, device, inputs, sparse_mode)
-    indexer = PackedLI(torch, fixture, replay.query_ends, config.history, CALLS, provider_for_run(torch))
+    synthetic = getattr(config, "miss_oracle", None) is not None
+    indexer = PackedLI(torch, fixture, replay.query_ends, config.history, CALLS, provider_for_run(torch),
+                       shared_pages=synthetic)
     # Fail before preparing the first real GET if these source tensors or their
     # causal mask disagree with the captured score oracle.
     eager = indexer.launch(0).cpu().numpy().reshape(config.batch, 4, 2048)
@@ -149,7 +151,7 @@ def run_packed_serial(config, torch, runtime, expanded, device, payload, inputs,
     # this invocation are identical to an already verified selection. KV,
     # both map directions, exported slots and row counts are checked anew.
     last_selection = eager.copy()
-    def validate():
+    def validate(*, measured=False):
         nonlocal last_selection
         counts = []
         for replica, tensor in zip(states, selected):
@@ -157,6 +159,8 @@ def run_packed_serial(config, torch, runtime, expanded, device, payload, inputs,
             if last_selection is None or not np.array_equal(last_selection, ids):
                 replay.validate_topk(ids)
                 last_selection = ids.copy()
+            if measured and synthetic:
+                replay.record_call(ids)
             actual = replica.verify(tensor)[:-1]
             for row, count in enumerate(actual):
                 unique = np.unique(ids[row])
@@ -196,7 +200,7 @@ def run_packed_serial(config, torch, runtime, expanded, device, payload, inputs,
             end.record(stream)
             end.synchronize()
             events.append(begin.elapsed_time(end) * 1000)
-            counts.extend(validate())
+            counts.extend(validate(measured=True))
         reset()
         stream.synchronize()
         profile = profile_serial(torch, graph, stream, diagnostic_folder)

@@ -137,20 +137,21 @@ def provider_for_run(torch):
 class PackedLI:
     """Reuse read-only scheduling metadata only within one immutable Q4 cohort."""
 
-    def __init__(self, torch, fixture, ends, history, calls, provider):
+    def __init__(self, torch, fixture, ends, history, calls, provider, *, shared_pages=False):
         q, k, blocks = (fixture[name] for name in ("query", "key", "block_table"))
         qlen, klen = fixture["li_query_lengths"], fixture["actual_key"]
         w, qs, ks = (fixture["native_inputs"][name] for name in ("weights", "query_scale", "key_scale"))
         batch = q.shape[0]
         pages = history // 128
+        storage_pages = pages if shared_pages else batch * pages
         if not (1 <= batch <= 32 and history % 128 == 0 and history >= 2048 and calls == 10):
             raise ValueError("Unsupported Q4 geometry or graph length")
         for label, tensor, shape, dtype in (
             ("query", q, (batch, 4, 32, 128), torch.float8_e4m3fn),
-            ("key", k, (batch * pages, 128, 1, 128), torch.float8_e4m3fn),
+            ("key", k, (storage_pages, 128, 1, 128), torch.float8_e4m3fn),
             ("weights", w, (batch, 4, 32), torch.bfloat16),
             ("query_scale", qs, (batch, 4, 32), torch.float32),
-            ("key_scale", ks, (batch * pages, 128, 1), torch.float32),
+            ("key_scale", ks, (storage_pages, 128, 1), torch.float32),
             ("block_table", blocks, (batch, pages), torch.int32),
             ("li_query_lengths", qlen, (batch,), torch.int32),
             ("actual_key", klen, (batch,), torch.int32),
@@ -158,9 +159,16 @@ class PackedLI:
             if (tensor.shape != shape or tensor.dtype != dtype or tensor.device != q.device
                     or not tensor.is_contiguous()):
                 raise ValueError(f"Invalid LI-v2 {label}: {tensor.shape}, {tensor.dtype}, {tensor.device}")
-        if not np.array_equal(np.sort(blocks.cpu().numpy().ravel()), np.arange(batch * pages)):
-            raise ValueError("Invalid or shared physical page in dense Q4 replay")
+        page_ids = blocks.cpu().numpy()
         self.mask = fixture["sparse_mode"]
+        if shared_pages:
+            # PR55 synthetic uses one full-length K history shared in logical order.
+            if self.mask != 0 or not np.all(klen.cpu().numpy() == history):
+                raise ValueError("Shared synthetic K requires full, unmasked histories")
+            if not np.array_equal(page_ids, np.broadcast_to(np.arange(pages), (batch, pages))):
+                raise ValueError("Invalid shared synthetic K page table")
+        elif not np.array_equal(np.sort(page_ids.ravel()), np.arange(storage_pages)):
+            raise ValueError("Invalid or shared physical page in dense Q4 replay")
         # BSND takes lengths per row. Only LIDU uses cumulative query offsets.
         keys = klen.cpu().numpy()[:, None]
         expected = keys + (np.arange(-3, 1) if self.mask == 3 else np.zeros(4, dtype=int))
@@ -198,7 +206,7 @@ class PackedLI:
                     li_v2_mask=self.mask, actual_key=self.operands[6].cpu().tolist())
 
 
-def smoke_fixture(torch, device):
+def smoke_fixture(torch, device, *, shared_pages=False):
     # Eight unique sets. Each Q admits exactly one new high score. The highest
     # future score must never enter any selection. Reverse physical page order.
     history = 131328
@@ -214,27 +222,41 @@ def smoke_fixture(torch, device):
     for row, lengths in enumerate(ends):
         scales[row, lengths[0]-1:lengths[-1]+1] = torch.tensor([2., 4., 8., 16., 32.])
         expected[row, :, -1] = lengths - 1
+    if shared_pages:
+        # Each of the four Qs must admit the very last token. A causal mask
+        # would hide it from Q1..3. Both rows address the same 1024 pages.
+        history = 131072
+        pages = history // 128
+        ends.fill(history)
+        blocks = torch.arange(pages, dtype=torch.int32).expand(2, -1).contiguous()
+        scales = torch.ones((1, history), dtype=torch.float32)
+        scales[:, :2047] = 64
+        scales[:, -1] = 32
+        expected[:, :, -1] = history - 1
     # E4M3FN bit representation of +1. Avoid device-side FP8 constructors.
     def ones(shape):
         return torch.full(shape, 0x38, dtype=torch.uint8).to(device).view(torch.float8_e4m3fn)
-    return dict(query=ones((2, 4, 32, 128)), key=ones((2 * pages, 128, 1, 128)),
-                block_table=blocks.to(device), sparse_mode=3,
+    return dict(query=ones((2, 4, 32, 128)), key=ones((pages if shared_pages else 2 * pages, 128, 1, 128)),
+                block_table=blocks.to(device), sparse_mode=0 if shared_pages else 3,
                 li_query_lengths=torch.tensor([4, 4], dtype=torch.int32, device=device),
                 actual_key=torch.from_numpy(ends[:, -1].copy()).to(device),
                 native_inputs=dict(weights=weights.to(device), query_scale=torch.ones_like(
                     weights, dtype=torch.float32).to(device),
-                    key_scale=scales.reshape(-1, 128, 1).flip(0).to(device))), ends, history, expected
+                    key_scale=scales.reshape(-1, 128, 1).to(device) if shared_pages else
+                    scales.reshape(-1, 128, 1).flip(0).to(device))), ends, history, expected
 
 
-def smoke():
+def smoke(*, shared_pages=False):
     import torch
     import torch_npu  # noqa: F401
     if os.environ.get("TASK_QUEUE_ENABLE") != "0":
         raise RuntimeError("Direct ACLNN and torch dispatch must share stream submission order")
     torch.npu.set_device(0)
     provider = provider_for_run(torch)
-    fixture, ends, history, expected = smoke_fixture(torch, "npu:0")
-    li = PackedLI(torch, fixture, ends, history, 10, provider)
+    if shared_pages and not callable(getattr(torch_npu, "npu_quant_lightning_indexer", None)):
+        raise RuntimeError("PR55 synthetic hot-cache initializer unavailable in torch_npu")
+    fixture, ends, history, expected = smoke_fixture(torch, "npu:0", shared_pages=shared_pages)
+    li = PackedLI(torch, fixture, ends, history, 10, provider, shared_pages=shared_pages)
     li.launch(0)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
@@ -250,7 +272,8 @@ def smoke():
         torch.npu.synchronize()
         actual = li.indices.cpu().numpy().reshape(10, 2, 4, 2048)
         np.testing.assert_array_equal(np.sort(actual, axis=-1), np.broadcast_to(expected, actual.shape))
-        print(f"QLI_V2_CHECK causal_Q4_permuted_pages=PASS queries=80/80 graph_calls=10 "
+        label = "full_Q4_shared_pages" if shared_pages else "causal_Q4_permuted_pages"
+        print(f"QLI_V2_CHECK {label}=PASS queries=80/80 graph_calls=10 "
               f"provider={provider.symbol_paths['index']}", flush=True)
     finally:
         graph.reset()
@@ -258,6 +281,6 @@ def smoke():
 
 if __name__ == "__main__":
     import sys
-    if sys.argv[1:] != ["--smoke"]:
-        raise SystemExit("Expected --smoke")
-    smoke()
+    if sys.argv[1:] not in (["--smoke"], ["--smoke-shared"]):
+        raise SystemExit("Expected --smoke or --smoke-shared")
+    smoke(shared_pages=sys.argv[1] == "--smoke-shared")

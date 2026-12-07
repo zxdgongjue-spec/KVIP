@@ -82,7 +82,7 @@ def calibrate(config, torch, device):
         graph.reset()
 
 
-def check_state(state, torch, replay, payload, initial_map, initial_inverse):
+def check_state(state, torch, replay, payload, initial_map, initial_inverse, *, measured=False):
     """Check every affected KV, complete forward/inverse maps, and real captured TopK scores."""
     statuses = state.status[:, 0].cpu().tolist()
     if any(statuses):
@@ -90,6 +90,8 @@ def check_state(state, torch, replay, payload, initial_map, initial_inverse):
     counts = state.misses[:, 0].cpu().tolist()
     selected = state.selected.cpu()
     replay.validate_topk(selected.numpy())
+    if measured and hasattr(replay, "record_call"):
+        replay.record_call(selected.numpy())
     slots = state.slots.cpu().long()
     batch, resident = initial_inverse.shape
     for row in range(batch):
@@ -183,6 +185,10 @@ def run_packed_v2(config, torch, device, stream, launch, replay, payload, native
         reset_one(states[0])
         submit(stream, states[0])
         stream.synchronize()
+        if getattr(config, "miss_oracle", None) is not None:
+            # Synthetic scores are sortable unsigned 16-bit keys. Identical inputs
+            # across all ten calls and both arms, so one full score read suffices.
+            replay.set_scores(states[0].scores.cpu().numpy().view(np.uint16))
         check_state(states[0], torch, replay, payload, initial_map, initial_inverse)
         reset_all()
         stream.synchronize()
@@ -197,7 +203,7 @@ def run_packed_v2(config, torch, device, stream, launch, replay, payload, native
             stream.synchronize()
         counts = []
         def verify_graph(_step):
-            counts.append([check_state(state, torch, replay, payload, initial_map, initial_inverse)
+            counts.append([check_state(state, torch, replay, payload, initial_map, initial_inverse, measured=True)
                            for state in states])
         times = replay_graph_samples(torch, graph, stream, reset_all, config.measured_replays,
                                      validate_step=verify_graph)
