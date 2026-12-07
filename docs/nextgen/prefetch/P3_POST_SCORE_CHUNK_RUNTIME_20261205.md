@@ -600,3 +600,79 @@ Commit `2de621acea8211908ec40f139654e0c465e3d9f0` adds `RUNTIME_PROVENANCE` snap
 Each snapshot records `ASCEND_CUSTOM_OPP_PATH`, `ASCEND_OPP_PATH`, `LD_LIBRARY_PATH`, `LD_PRELOAD`, `LD_AUDIT`, `PYTHONPATH`, and the currently mapped LIDU/bridge library paths. This is diagnostic-only; it does not yet remove inherited loader paths.
 
 **Next gate:** run the same single BS1 diagnostic with a new output directory. Determine the first snapshot containing the Device Integration OPP. Do not remove arbitrary CANN/FLA loader paths or accept performance results until this source is isolated. Also retain and inspect the raw `v2_timeline.json` `prefetch_timing` block; the console table alone is insufficient to identify the dominant Prefetch substage.
+
+
+## 20. A5 BS1 diagnostic r2 — stale OPP appears during LIFetchV2 execution
+
+**Run date:** 2026-12-07  
+**Diagnostic output:** `/tmp/lifetchv2-prefetch-runtime-diagnose-20261207-r2`  
+**Source commit tested:** `8852a3b40e0a37145d8e130c6ec00b0fd62d1f64`  
+**Pinned KVAF:** `54b5fd0b4703ed849467f357cfaca9f499236798`
+
+### 20.1 Preflight and functional result
+
+The user-provided console output confirms:
+
+- Runtime branch and HEAD match the expected source.
+- CODE_GATE and TRACE_GATE ancestry checks both returned zero.
+- Exactly one Runtime Worktree LIDU `libcust_opapi.so` exists; SHA256:
+  `05bdc9755f150f20ea56150fb5587e0c294c677f945cf04f826426b4d6df014d`.
+- Existing LIFetchV2 bridge SHA256:
+  `8a06fc2743c571e9bed5b9b6c33d3bdd97469e250f2e239b5b103f507d6e1743`.
+- KVAF server `127.0.0.1:54735` is reachable.
+- KVIP environment initialization and BS1 diagnostic both returned zero.
+- Correctness PASS; serial and V2 unique misses both equal 2,646.
+
+Geometry: BS1, history=131072, resident=16384, miss=100%, Prefetch token limit=128, rank start=1024, post AIVs=8, batch-per-round=8, warmup=1, measured iterations=3.
+
+### 20.2 OPP loading-stage finding
+
+The provenance snapshots show no mapped `libcust_opapi.so` at:
+
+1. `worker_entry`;
+2. `after_configure_lidu_opp`;
+3. `after_v2_bench_import`.
+
+At `after_lifetchv2`, both the Runtime Worktree and Device Integration Worktree LIDU OPP libraries are mapped.
+
+The initial worker environment still contained repeated Device Integration Worktree paths in `LD_LIBRARY_PATH` and many sibling Worktree entries in `PYTHONPATH`. `configure_lidu_opp()` successfully removed the sibling LIDU vendor from `ASCEND_CUSTOM_OPP_PATH`, but did not previously sanitize those other loader/import paths.
+
+At the final snapshot, the Device Integration vendor path had also reappeared at the front of `ASCEND_CUSTOM_OPP_PATH`. The precise component that reintroduces it was not yet identified. The evidence narrows the issue to the runtime/import/loader path after the initial worker configuration; it does not yet prove which library supplied any particular operator symbol.
+
+### 20.3 Performance observation
+
+| Metric | Serial | Fused V2 + Prefetch |
+|---|---:|---:|
+| Mean | 362.36 us | 2773.96 us |
+| P50 | 362.78 us | 2775.29 us |
+| P90 | 363.41 us | 2776.28 us |
+| P99 | 363.55 us | 2776.51 us |
+| Samples | 3 | 3 |
+
+The fused mean remains approximately 7.65x the serial mean. This is a single BS1 synthetic diagnostic with three samples and is not a performance acceptance result.
+
+The device timeline reports LI=11,632 ticks, TopK+write=23,615 ticks, LIDU=2,544,582 ticks, and Validate+post=16,339 ticks. The LIDU interval is `liduDone - topkDone` and includes the Prefetch phase, coordination, candidate processing, queue work, subsequent miss preparation/packing, and validation. It is not an isolated custom-operator duration.
+
+The console excerpt did not include the raw `prefetch_timing` JSON. Preserve and inspect `v2_timeline.json` in the next run; do not infer substage attribution from the LIDU aggregate.
+
+### 20.4 KVIP-only remediation committed
+
+Two commits were added to this Runtime branch after the r2 diagnostic:
+
+- `8d92ff3cc72c339678d9768699a2692919d64a3b`: sanitize foreign KVIP Worktree paths from `PYTHONPATH`, `LD_LIBRARY_PATH`, `ASCEND_CUSTOM_OPP_PATH`, and `ASCEND_OPP_PATH` in the isolated worker environment and again when pinning the local LIDU OPP. Non-KVIP CANN, FLA and selected KVAF paths are preserved.
+- `255084f6e49c5a1f575a7ecbc98e3d0e11a756c6`: add provenance snapshots after torch_npu import, bridge load, KVAF runtime creation, KVAF page upload, and immediately before/after the first LIFetchV2 submit.
+
+These are Python worker/provenance changes only. They do not modify KVAF, the LIFetchV2 device ABI, or Device Kernel logic.
+
+**Verification boundary:** both commits are present on the remote branch, but have not yet been executed on A5. No claim is made that the duplicate OPP mapping or performance regression is fixed.
+
+### 20.5 Next A5 gate
+
+1. Fast-forward the clean Runtime Worktree to `255084f6e49c5a1f575a7ecbc98e3d0e11a756c6`.
+2. Verify the worker startup reports removed foreign KVIP entries from `LD_LIBRARY_PATH` and `PYTHONPATH`; verify the worker's initial and post-configuration snapshots no longer contain the Device Integration Worktree.
+3. Run the same BS1 diagnostic geometry into a fresh output directory.
+4. Identify the first new snapshot containing the Device Integration OPP, if any. If no snapshot contains it, verify the final `/proc/self/maps` has only the Runtime LIDU OPP.
+5. Extract the complete `prefetch_timing` array from `v2_timeline.json` and report each substage in device ticks.
+6. Only after provenance is clean, run untraced OFF/ON performance comparisons with a larger sample count. Do not expand to BS4/BS16 before the BS1 regression is explained.
+
+**Current decision:** Prefetch remains opt-in. The r2 functional result is PASS, but the OPP provenance and performance gates remain open.
