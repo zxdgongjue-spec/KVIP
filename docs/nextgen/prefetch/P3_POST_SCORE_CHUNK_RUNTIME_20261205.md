@@ -425,3 +425,104 @@ The OPP setup is now centralized in `configure_lidu_opp()` and invoked by both p
 5. Logs the exact library path/hash and effective `ASCEND_CUSTOM_OPP_PATH`.
 
 The V2 worker also reports mapped `libcust_opapi.so` / `liblifetchv2_bridge.so` paths after the run. This correction is necessary before the next diagnostic can be considered source-pinned. It is Python worker setup only; no device ABI or kernel behavior changes.
+
+## 18. A5 rebuild and single-case diagnostic procedure
+
+Use the exact source Worktree and pinned KVAF root from the prior run. The build reuses the already-built KVAF binaries, but rebuilds this Worktree's LIDU OPP, Python extension, and LIFetch/LIFetchV2 libraries.
+
+```bash
+(
+set +e
+set +u
+set +o pipefail
+
+WT=/tmp/KVIP-prefetch-runtime-20261205
+BRANCH=work/lifetchv2-prefetch-runtime-20261205
+EXPECTED=39afedeace1ce866b2e1fd9b1a2c0db398347632
+KVAF=/tmp/KVAF-prefetch-p1-pinned-54b5fd0-20261205
+KVAF_REV=54b5fd0b4703ed849467f357cfaca9f499236798
+CANN=/usr/local/Ascend/cann-9.2.1
+PY=/usr/local/python3.12.13/bin/python3
+FLA=/usr/local/python3.12.13/lib/python3.12/site-packages/fla_npu/opp/vendors/fla_npu_transformer
+
+git -C "$WT" status --short
+git -C "$WT" fetch origin "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+git -C "$WT" merge --ff-only "origin/$BRANCH"
+test "$(git -C "$WT" rev-parse HEAD)" = "$EXPECTED"
+test "$(git -C "$KVAF" rev-parse HEAD)" = "$KVAF_REV"
+test -f "$KVAF/build-npu/bin/kvaf_execute_batch_get_kernels.o"
+test -f "$KVAF/build-npu/bin/kvaf_execute_batch_put_kernels.o"
+test -d "$FLA"
+
+source "$CANN/set_env.sh"
+CANN_RC=$?
+if [ "$CANN_RC" -ne 0 ]; then
+    echo "STOP: CANN_ENV_FAILED=$CANN_RC"
+else
+    export PATH="$(dirname "$PY"):$PATH"
+    export ASCEND_CUSTOM_OPP_PATH="$FLA:$FLA/op_api/lib"
+    PYTHON="$PY" "$PY" "$WT/scripts/build.py"         --kvaf-root "$KVAF" --skip-kvaf-build         --cann "$CANN" --soc Ascend950DT_9582 --jobs 8
+    BUILD_RC=$?
+    echo "KVIP_BUILD_RC=$BUILD_RC"
+fi
+
+if [ "$CANN_RC" -eq 0 ] && [ "$BUILD_RC" -eq 0 ]; then
+    echo "===== LOCAL LIDU OPP ====="
+    find "$WT/csrc/operators/lidu/_custom_opp/vendors"         -path '*/op_api/lib/libcust_opapi.so' -type f -print
+    find "$WT/csrc/operators/lidu/_custom_opp/vendors"         -path '*/op_api/lib/libcust_opapi.so' -type f -exec sha256sum {} \;
+
+    source "$WT/scripts/env.sh"
+    echo "KVIP_ENV_RC=$?"
+    echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"
+    echo "===== LIFETCHV2 BRIDGE ====="
+    find "$WT/build/lifetch" -name liblifetchv2_bridge.so -type f -print
+    find "$WT/build/lifetch" -name liblifetchv2_bridge.so -type f -exec sha256sum {} \;
+fi
+)
+```
+
+Before running the diagnostic, verify that the KVAF server is still listening on the recorded `127.0.0.1:54735`; if not, substitute the actual active server endpoint. Run one case:
+
+```bash
+(
+set +e
+set +u
+set +o pipefail
+
+WT=/tmp/KVIP-prefetch-runtime-20261205
+KVAF=/tmp/KVAF-prefetch-p1-pinned-54b5fd0-20261205
+PY=/usr/local/python3.12.13/bin/python3
+SERVER=127.0.0.1:54735
+OUT=/tmp/lifetchv2-prefetch-runtime-diagnose-20261207-r1
+
+if [ -e "$OUT" ]; then
+    echo "STOP: OUTPUT_ALREADY_EXISTS=$OUT"
+else
+    cd "$WT"
+    PYTHONUNBUFFERED=1 "$PY" tests/operators/lifetch/test_lifetch.py diagnose \
+        --operator lifetchv2 --transport urma --input synthetic \
+        --kvaf-root "$KVAF" --kvaf-server "$SERVER" --device 4 \
+        --batches 1 --batch-per-round 8 --post-aiv-count 8 \
+        --queries 4 --index-heads 32 --history 131072 --resident 16384 \
+        --miss-percent 100 --prefetch-tokens 128 --prefetch-rank-start 1024 \
+        --warmup 1 --iterations 3 --level 1 \
+        --output "$OUT" --timeout-seconds 900
+    echo "DIAG_RC=$?"
+fi
+
+echo "===== PROVENANCE ====="
+grep -R -nE 'Running LIFetchV2|KVIP_LIDU_OPAPI|KVIP_ASCEND_CUSTOM_OPP_PATH|LOADED_RUNTIME_MAPS' \
+    "$OUT" --include='worker.log' 2>/dev/null
+
+echo "===== DIAGNOSTIC ARTIFACTS ====="
+find "$OUT" -type f \( -name report.json -o -name v2_timeline.json -o -name worker.log \) -print
+)
+```
+
+Expected evidence:
+- one local LIDU `libcust_opapi.so` and its SHA256;
+- effective OPP path starts with this Worktree's `vendors/<vendor>`, with no sibling KVIP vendor path;
+- the bridge path is under this Worktree's `build/lifetch/<hash>/`;
+- `v2_timeline.json` contains per-row `prefetch_timing` counters.
+
+If any build/provenance gate fails, stop before interpreting the stage timings.
