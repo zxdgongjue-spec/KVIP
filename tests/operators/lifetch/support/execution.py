@@ -43,6 +43,89 @@ from workloads import SOURCE, ReplayPagePlan, ReplaySequence
 ROOT = Path(__file__).resolve().parents[4]
 
 
+_RUNTIME_PATH_VARIABLES = (
+    "PYTHONPATH", "LD_LIBRARY_PATH", "ASCEND_CUSTOM_OPP_PATH", "ASCEND_OPP_PATH",
+)
+
+
+def _is_foreign_kvip_worktree_path(entry):
+    """Identify a path belonging to another KVIP checkout, not this Worktree."""
+    try:
+        resolved = Path(entry).expanduser().resolve()
+    except (OSError, RuntimeError):
+        resolved = Path(os.path.abspath(os.path.expanduser(entry)))
+    try:
+        resolved.relative_to(ROOT.resolve())
+        return False
+    except ValueError:
+        pass
+    return any(
+        part == "KVIP" or part.startswith(("KVIP-", "KVIP_"))
+        for part in resolved.parts
+    )
+
+
+def _sanitize_runtime_paths(environment):
+    """Remove sibling KVIP checkout paths while preserving CANN, FLA and KVAF."""
+    cleaned = dict(environment)
+    changes = {}
+    for variable in _RUNTIME_PATH_VARIABLES:
+        original = cleaned.get(variable)
+        if original is None:
+            continue
+        kept, removed = [], []
+        for entry in original.split(os.pathsep):
+            if entry and _is_foreign_kvip_worktree_path(entry):
+                removed.append(entry)
+            else:
+                kept.append(entry)
+        value = os.pathsep.join(kept)
+        if value != original:
+            cleaned[variable] = value
+            changes[variable] = removed
+    return cleaned, changes
+
+
+def _log_runtime_path_sanitization(stage, changes):
+    if changes:
+        print(
+            "KVIP_RUNTIME_PATH_SANITIZE "
+            + json.dumps({"stage": stage, "removed": changes}, sort_keys=True),
+            flush=True,
+        )
+
+
+def configure_lidu_opp():
+    """Pin this worker to this Worktree's LIDU OPP and log its provenance."""
+    sanitized, changes = _sanitize_runtime_paths(os.environ)
+    for variable in _RUNTIME_PATH_VARIABLES:
+        if variable in sanitized:
+            os.environ[variable] = sanitized[variable]
+    _log_runtime_path_sanitization("configure_lidu_opp", changes)
+
+    vendors = ROOT / "csrc/operators/lidu/_custom_opp/vendors"
+    libraries = sorted(vendors.glob("*/op_api/lib/libcust_opapi.so"))
+    if len(libraries) != 1:
+        raise RuntimeError(
+            f"Expected exactly one local LIDU libcust_opapi.so under {vendors}; "
+            f"found {len(libraries)}"
+        )
+    library = libraries[0].resolve()
+    vendor = library.parents[2]
+    inherited = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "")
+    preserved = []
+    for entry in filter(None, inherited.split(os.pathsep)):
+        normalized = str(Path(entry).resolve()).replace("\\", "/")
+        if "/csrc/operators/lidu/_custom_opp/vendors/" in normalized:
+            continue
+        preserved.append(entry)
+    os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join([str(vendor), *preserved])
+    with library.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    print(f"KVIP_LIDU_OPAPI path={library} sha256={digest}", flush=True)
+    print("KVIP_ASCEND_CUSTOM_OPP_PATH=" + os.environ["ASCEND_CUSTOM_OPP_PATH"], flush=True)
+
+
 TOKEN_BYTES = 656
 
 BLOCK_SIZE = 128
@@ -164,11 +247,7 @@ def runner_options(config):
 
 def run_worker(args, run):
     progress(run, "checking native registration and KVAF dependency")
-    vendors = ROOT / "csrc/operators/lidu/_custom_opp/vendors"
-    paths = sorted(str(p) for p in vendors.glob("*") if (p / "op_api/lib/libcust_opapi.so").is_file())
-    if not paths:
-        raise RuntimeError("Build first: bash scripts/build.sh")
-    os.environ["ASCEND_CUSTOM_OPP_PATH"] = ":".join([*paths, *filter(None, [os.environ.get("ASCEND_CUSTOM_OPP_PATH")])])
+    configure_lidu_opp()
     if args.soc is None:
         import acl
         import torch
@@ -202,8 +281,35 @@ def native_log(path):
             os.close(original)
 
 
+def report_runtime_provenance(stage):
+    """Report loader-related environment and actual mapped KVIP libraries."""
+    names = (
+        "ASCEND_CUSTOM_OPP_PATH", "ASCEND_OPP_PATH",
+        "LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT", "PYTHONPATH",
+    )
+    environment = {name: os.environ.get(name, "") for name in names}
+    maps = Path("/proc/self/maps")
+    try:
+        lines = maps.read_text(errors="replace").splitlines()
+        paths = sorted({
+            fields[-1]
+            for line in lines
+            if len(fields := line.split()) >= 6
+            and any(name in fields[-1] for name in (
+                "libcust_opapi.so", "liblifetchv2_bridge.so"
+            ))
+        })
+    except OSError as error:
+        paths = [f"unavailable: {error}"]
+    print(
+        f"RUNTIME_PROVENANCE stage={stage} "
+        f"env={json.dumps(environment, sort_keys=True)} mapped={json.dumps(paths)}",
+        flush=True,
+    )
+
+
 def worker_environment(kvaf_root, inherited=None, *, require_runtime=True):
-    """Select explicit dependencies before importing either transport runtime."""
+    """Select explicit dependencies and exclude sibling KVIP checkout contamination."""
     root = Path(kvaf_root).resolve()
     package = root / 'build-npu/python/kvaf/__init__.py'
     if require_runtime and not package.is_file():
@@ -214,6 +320,8 @@ def worker_environment(kvaf_root, inherited=None, *, require_runtime=True):
     if environment.get('PYTHONPATH'):
         paths.append(environment['PYTHONPATH'])
     environment['PYTHONPATH'] = os.pathsep.join(paths)
+    environment, changes = _sanitize_runtime_paths(environment)
+    _log_runtime_path_sanitization("worker_environment", changes)
     return environment
 
 
@@ -240,6 +348,7 @@ def run_config(path, shared_pool=None):
     from reporting import atomic_json
 
     path = Path(path).resolve()
+    report_runtime_provenance("worker_entry")
     config = SimpleNamespace(**json.loads(path.read_text()))
     config.kvaf_root = Path(config.kvaf_root).resolve()
     config.output = path.parent
@@ -297,8 +406,12 @@ def run_config(path, shared_pool=None):
     if not actual.is_relative_to(expected):
         raise RuntimeError(f'Wrong KVAF module: loaded {actual}; expected {expected}')
     if getattr(config, 'operator', 'lifetch') == 'lifetchv2':
+        configure_lidu_opp()
+        report_runtime_provenance("after_configure_lidu_opp")
         from v2_bench import run_v2_bench
+        report_runtime_provenance("after_v2_bench_import")
         code = run_v2_bench(config, path.parent)
+        report_runtime_provenance("after_lifetchv2")
         atomic_json(path.parent / 'worker-result.json', dict(exit_code=code))
         return code
     if operation == 'real' or getattr(config, 'input', 'synthetic') == 'real':
@@ -3938,14 +4051,21 @@ def measure_replay_batch(torch, states, sequence, config, directory, *, fused):
                 resources.close()
 
 
-def upload_kv_pages(runtime, stream, page_count, block_bytes, source_batch, *, set_pending=None):
+def upload_kv_pages(runtime, stream, page_count, block_bytes, source_batch, *,
+                    set_pending=None, stage_callback=None):
     for first in range(0, page_count, 128):
         keys = list(range(first, min(first + 128, page_count)))
         data, offsets = source_batch(keys)
         if set_pending is not None:
             set_pending(True)
+        if stage_callback is not None and first == 0:
+            stage_callback("before_first_batch_put")
         runtime.batch_put(keys, data, offsets, [block_bytes] * len(keys))
+        if stage_callback is not None and first == 0:
+            stage_callback("after_first_batch_put_submit")
         stream.synchronize()
+        if stage_callback is not None and first == 0:
+            stage_callback("after_first_batch_put_sync")
         if set_pending is not None:
             set_pending(False)
 

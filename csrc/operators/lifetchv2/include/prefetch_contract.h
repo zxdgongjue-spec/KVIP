@@ -10,6 +10,9 @@ namespace lifetchv2 {
 constexpr uint32_t kPrefetchExtensionMagic = 0x3246504cU;
 constexpr uint32_t kPrefetchExtensionVersion = 1;
 
+// Set when the rank-major scan stops after collecting the safe admission prefix.
+constexpr uint32_t kPrefetchScanLimitedFlag = 1U << 31;
+
 enum class PrefetchSchedulerMode : uint32_t {
     Native = 0,
     NextGen = 1,
@@ -35,6 +38,41 @@ enum class PrefetchSlotState : uint32_t {
     Consumable = 5,
     Failed = 6,
 };
+
+enum class PrefetchLedgerState : uint32_t {
+    Empty = 0,
+    Submitted = 1,
+    Completed = 2,
+    Failed = 3,
+};
+
+// One cache-line header followed by a history-sized token deduplication bitmap.
+// The bitmap starts immediately after this header; each row is 64-byte aligned.
+struct alignas(64) PrefetchCandidateState {
+    uint32_t generation;
+    uint32_t epoch;
+    uint32_t candidateCount;
+    uint32_t admittedCount;
+    uint32_t invalidCount;
+    uint32_t duplicateCount;
+    uint32_t truncatedCount;
+    uint32_t status;
+    uint32_t completedCount;
+    uint32_t flags;
+    uint32_t bitmapWords;
+    uint32_t reserved[5];
+};
+static_assert(sizeof(PrefetchCandidateState) == 64);
+static_assert(alignof(PrefetchCandidateState) == 64);
+
+constexpr uint32_t PrefetchBitmapWords(uint32_t history) {
+    return (history + 31U) / 32U;
+}
+
+constexpr uint32_t PrefetchStateStrideWords(uint32_t history) {
+    const uint32_t words = 16U + PrefetchBitmapWords(history);
+    return (words + 15U) & ~15U;
+}
 
 enum PrefetchWorkFlags : uint32_t {
     PrefetchWorkNone = 0,
@@ -87,6 +125,8 @@ struct alignas(64) PrefetchSlotRecord {
     uint32_t state;
     uint32_t operation;
     uint32_t flags;
+    // In trace-only diagnostics, record[0].reserved[0..3] carry address,
+    // slot-validation, slot-publication and slot-flush ticks. Zero otherwise.
     uint32_t reserved[8];
 };
 static_assert(sizeof(PrefetchSlotRecord) == 64);
@@ -139,12 +179,16 @@ struct alignas(128) PrefetchBindingsExt {
     uint32_t finalFetchCqReserve;
     uint32_t maxEpochs;
 
-    uint64_t reserved[2];
+    uint32_t generation;
+    uint32_t prefetchRankStart;
+    uint64_t reserved;
 };
 static_assert(sizeof(PrefetchBindingsExt) == 128);
 static_assert(alignof(PrefetchBindingsExt) == 128);
 static_assert(offsetof(PrefetchBindingsExt, workPlan) == 32);
 static_assert(offsetof(PrefetchBindingsExt, queueLedger) == 72);
 static_assert(offsetof(PrefetchBindingsExt, candidateCapacity) == 80);
+static_assert(offsetof(PrefetchBindingsExt, generation) == 112);
+static_assert(offsetof(PrefetchBindingsExt, prefetchRankStart) == 116);
 
 }  // namespace lifetchv2

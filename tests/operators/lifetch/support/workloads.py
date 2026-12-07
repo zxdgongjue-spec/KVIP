@@ -237,9 +237,13 @@ def configuration(argv=None):
                         'each key length must be TopK..history and 128-token aligned'
                     )
         if args.operator == 'lifetchv2':
-            if any(getattr(args, name) is not None for name in
-                   ('prefetch_tokens', 'prefetch_rank_start', 'intermediate_fetches')):
-                parser.error('prefetch options apply only to lifetch')
+            if args.intermediate_fetches is not None:
+                parser.error('intermediate-fetches is not used by the LIFetchV2 Prefetch runtime')
+            args.prefetch_tokens = 0 if args.prefetch_tokens is None else args.prefetch_tokens
+            args.prefetch_rank_start = 1024 if args.prefetch_rank_start is None else args.prefetch_rank_start
+            if (not 0 <= args.prefetch_tokens <= 2048 or
+                    not 1 <= args.prefetch_rank_start <= 2048):
+                parser.error('lifetchv2 Prefetch requires tokens in 0..2048 and rank-start in 1..2048')
             if args.warmup < 0 or args.iterations <= 0:
                 parser.error('invalid timing configuration')
             if args.mode == 'diagnose':

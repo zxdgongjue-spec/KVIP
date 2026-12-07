@@ -9,6 +9,9 @@ on:
       - main-nextgen
     paths:
       - "csrc/operators/lifetchv2/include/prefetch_contract.h"
+      - "csrc/operators/lifetchv2/include/prefetch_policy.h"
+      - "csrc/operators/lifetchv2/op_kernel/**"
+      - "csrc/operators/lifetchv2/op_host/**"
       - "csrc/operators/lifetchv2/op_kernel/urma/queue_ledger.h"
       - "tests/operators/lifetch/**"
       - ".github/workflows/lifetchv2-prefetch-host-contract.yml"
@@ -22,5 +25,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: Compile and run P0-P2 host contracts
+      - name: Compile and run Prefetch Host Contracts
         run: bash tests/operators/lifetch/experiments/run_prefetch_host_contract.sh
+      - name: Check benchmark Python syntax
+        run: python3 -m py_compile tests/operators/lifetch/support/workloads.py tests/operators/lifetch/support/v2_bench.py
+      - name: Check A5 gate shell syntax
+        run: bash -n tests/operators/lifetch/experiments/run_lifetchv2_prefetch_runtime_a5_gate.sh

@@ -7,102 +7,14 @@
 #include <stdint.h>
 
 #include "prefetch_contract.h"
+#include "prefetch_policy.h"
 
 namespace lifetchv2 {
 namespace prefetch_model {
 
-struct BudgetInput {
-    uint32_t candidateCount;
-    uint32_t slotsReserved;
-    uint32_t requestIssued;
-    uint32_t transportIssued;
-
-    uint32_t candidateCapacity;
-    uint32_t slotCapacity;
-    uint32_t requestLimit;
-    uint32_t transportLimit;
-    uint32_t windowLimit;
-
-    uint32_t sqDepth;
-    uint32_t outstandingSq;
-    uint32_t finalFetchSqReserve;
-
-    uint32_t cqDepth;
-    uint32_t requestWindow;
-    uint32_t pendingPrefetchBatches;
-    uint32_t pendingFinalMissBatches;
-    uint32_t finalFetchCqReserve;
-
-    bool queuePoisoned;
-};
-
-struct BudgetResult {
-    bool valid;
-    uint32_t tokenAllowance;
-    uint32_t prefetchBatchAllowance;
-};
-
-inline bool IsPowerOfTwo(uint32_t value) {
-    return value >= 2 && (value & (value - 1)) == 0;
-}
-
-inline uint32_t Min(uint32_t a, uint32_t b) {
-    return a < b ? a : b;
-}
-
-inline uint32_t Remaining(uint32_t limit, uint32_t used) {
-    return used < limit ? limit - used : 0;
-}
-
-// Mirrors Generic LI's PrefetchAllowance caps, then applies V2's shared
-// Queue Ledger constraints. One admitted token produces one WQE; one submitted
-// batch consumes one CQE. Final Miss reserves are never spendable by Prefetch.
-inline BudgetResult ComputeBudget(const BudgetInput& input) {
-    BudgetResult result{false, 0, 0};
-
-    if (!IsPowerOfTwo(input.sqDepth) ||
-        input.outstandingSq > input.sqDepth ||
-        input.finalFetchSqReserve > input.sqDepth ||
-        !input.requestWindow ||
-        input.cqDepth <= input.requestWindow ||
-        input.pendingPrefetchBatches > input.requestWindow ||
-        input.pendingFinalMissBatches > input.requestWindow - input.pendingPrefetchBatches ||
-        input.finalFetchCqReserve > input.requestWindow) {
-        return result;
-    }
-
-    result.valid = true;
-    if (input.queuePoisoned) {
-        return result;
-    }
-
-    // The total in-flight window is shared. Existing FinalMiss batches and
-    // the still-unused FinalMiss reserve both reduce Prefetch admission.
-    const uint32_t usedCq = input.pendingPrefetchBatches + input.pendingFinalMissBatches;
-    const uint32_t cqBudget = input.requestWindow - input.finalFetchCqReserve;
-    const uint32_t allowedBatches = usedCq < cqBudget ? cqBudget - usedCq : 0;
-    result.prefetchBatchAllowance = allowedBatches;
-
-    if (!allowedBatches) {
-        return result;
-    }
-
-    const uint32_t sqFree = input.sqDepth - input.outstandingSq;
-    const uint32_t sqRoom = sqFree > input.finalFetchSqReserve
-        ? sqFree - input.finalFetchSqReserve
-        : 0;
-
-    uint32_t allowance = input.candidateCount;
-    allowance = Min(allowance, input.candidateCapacity);
-    allowance = Min(allowance, Remaining(input.slotCapacity, input.slotsReserved));
-    allowance = Min(allowance, Remaining(input.requestLimit, input.requestIssued));
-    allowance = Min(allowance, Remaining(input.transportLimit, input.transportIssued));
-    allowance = Min(allowance, input.windowLimit);
-    allowance = Min(allowance, sqRoom);
-
-    result.tokenAllowance = allowance;
-    return result;
-}
+using BudgetInput = lifetchv2::prefetch_policy::BudgetInput;
+using BudgetResult = lifetchv2::prefetch_policy::BudgetResult;
+using lifetchv2::prefetch_policy::ComputeBudget;
 
 struct CandidateUnionResult {
     bool valid;
@@ -113,9 +25,10 @@ struct CandidateUnionResult {
     uint32_t mappedSlotHitCount;
     uint32_t reservedCount;
     uint32_t truncatedCount;
+    bool scanLimited;
 };
 
-// Stable Q-major candidate union. The caller supplies the existing token map,
+// Stable rank-major candidate union. The caller supplies the existing token map,
 // a bitmap of already-reserved tokens, and a scratch bitmap for deduplication.
 // Only cold, unreserved, in-range tokens are emitted. Query order and TopK rank
 // order are preserved; capacity truncation is deterministic.
@@ -132,8 +45,9 @@ inline CandidateUnionResult BuildColdCandidateUnion(
     uint32_t* seenBitmap,
     uint32_t bitmapWords,
     uint32_t capacity,
-    uint32_t* output) {
-    CandidateUnionResult result{false, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t* output,
+    uint32_t scanLimit = UINT32_MAX) {
+    CandidateUnionResult result{false, 0, 0, 0, 0, 0, 0, 0, false};
     const uint32_t requiredWords = (history + 31U) / 32U;
     if (!queryCandidates || !queryCounts || !tokenToSlot || !seenBitmap ||
         (!output && capacity) || queryCount > 4 || resident > slotCapacity ||
@@ -150,8 +64,20 @@ inline CandidateUnionResult BuildColdCandidateUnion(
     }
 
     result.valid = true;
+    uint32_t maxCount = 0;
     for (uint32_t q = 0; q < queryCount; ++q) {
-        for (uint32_t rank = 0; rank < queryCounts[q]; ++rank) {
+        if (queryCounts[q] > maxCount) maxCount = queryCounts[q];
+    }
+    const bool boundedScan = scanLimit < capacity;
+    bool stopScan = false;
+    for (uint32_t rank = 0; rank < maxCount && !stopScan; ++rank) {
+        for (uint32_t q = 0; q < queryCount; ++q) {
+            if (rank >= queryCounts[q]) continue;
+            if (boundedScan && result.count >= scanLimit) {
+                result.scanLimited = true;
+                stopScan = true;
+                break;
+            }
             const uint32_t token = queryCandidates[q * queryStride + rank];
             if (token >= history) {
                 ++result.invalidCount;
