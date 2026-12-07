@@ -158,10 +158,12 @@ class V2Selector(VllmIndexSelector):
         self.lru_bitmap = policy.fused_candidate_bitmap[policy.plan_rows[group], :batch]
         maps = policy.pool.views[policy.pool.names[policy.map_groups[group]]]
         forward, inverse = maps.token_to_slot, maps.slot_to_token
-        addresses = policy.fused_addresses[group]
+        addresses = policy.addresses[:, group]
+        packed_width = len(policy.writer.packed_members.get(group, ())) or 1
         if (any(t.ndim != 2 or t.shape[0] < self.owner_count or t.stride(1) != 1
                 for t in (forward, inverse, addresses))
-                or inverse.shape[1] < resident or addresses.shape[1] < history):
+                or inverse.shape[1] < resident or addresses.shape[1] * 128 < history
+                or addresses.dtype != torch.int64 or addresses.stride(0) >= 1 << 30):
             raise ValueError("Invalid LIFetchV2 persistent owner table geometry")
         compact_map = forward.dtype == torch.int16
         if (forward.dtype not in (torch.int16, torch.int32) or inverse.dtype != torch.int32
@@ -176,8 +178,8 @@ class V2Selector(VllmIndexSelector):
         width, lane = policy.hbm.widths[group], policy.hbm.offsets[group]
         if width == 1:
             self.sfa = self.physical
-        address_stride = addresses.stride(0)
-        page_words = ()
+        address_stride = addresses.stride(0) | (1 << 30)
+        page_words = (0, 0, 0)
         if self.paged_target:
             pages, entries = policy.resident_tables, policy.inputs["entries"]
             if (pages.dtype != torch.int32 or entries.dtype != torch.int32 or pages.stride(1) != 1
@@ -191,7 +193,7 @@ class V2Selector(VllmIndexSelector):
              address_stride | (min(history, forward.shape[1]) << 32),
              inputs.model_output_rows.data_ptr(), self.logical.data_ptr(), self.physical.data_ptr(),
              self.sfa.data_ptr() if width != 1 else 0, self.errors.data_ptr(), width | (lane << 32),
-             *page_words],
+             *page_words, packed_width * lease.runtime.batch_get_token_bytes],
             dtype=torch.int64, device=workspace.device,
         )
         jettys, templates = queues

@@ -68,7 +68,7 @@ class StateBindingTest(unittest.TestCase):
         entries = torch.tensor([-1, 1], dtype=torch.int32)
         forward = torch.full((3, 256), -1, dtype=torch.int16)
         inverse = torch.full((3, 256), -1, dtype=torch.int32)
-        addresses = torch.zeros((3, 256), dtype=torch.int64)
+        addresses = torch.zeros((3, 2, 2), dtype=torch.int64)
         metadata = torch.zeros((2,), dtype=torch.int32)
         scratch = torch.zeros((8,), dtype=torch.int32)
         policy = NS(
@@ -82,7 +82,7 @@ class StateBindingTest(unittest.TestCase):
             abc_descriptors=torch.zeros((1, 2, 4), dtype=torch.int32),
             spare_slots=torch.zeros((1, 2, 128), dtype=torch.int32),
             fused_candidate_bitmap=torch.zeros((1, 2, 4), dtype=torch.int32),
-            fused_addresses=(addresses,), fused_outputs=torch.zeros((1, 2, 8, 2048), dtype=torch.int32),
+            addresses=addresses, writer=NS(packed_members={0: (0, 1, 2, 3)}), fused_outputs=torch.zeros((1, 2, 8, 2048), dtype=torch.int32),
             fused_errors=torch.zeros((1, 2), dtype=torch.int32),
             destinations=torch.zeros((1, 8, 2048), dtype=torch.int32),
             hbm=NS(widths=(1,), offsets=(0,), strides=(1,)),
@@ -95,8 +95,8 @@ class StateBindingTest(unittest.TestCase):
             torch, policy, workspace, inputs, 0, NS(runtime=NS(batch_get_token_bytes=656)), (scratch, scratch)
         )
         state = selector.owner_state.tolist()
-        self.assertEqual(state[1], addresses.stride(0) | (1 << 31) | (256 << 32))
-        self.assertEqual(state[8:], [page_table.data_ptr(), entries.data_ptr(), page_table.stride(0)])
+        self.assertEqual(state[1], addresses.stride(0) | (3 << 30) | (256 << 32))
+        self.assertEqual(state[8:], [page_table.data_ptr(), entries.data_ptr(), page_table.stride(0), 2624])
 
     def test_paged_selector_schedules_offload_before_resident_in_original_output_order(self):
         from types import SimpleNamespace as NS

@@ -157,6 +157,14 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ExtendV2Lru(
     }
 }
 
+__simt_callee__ inline uint64_t V2DdrAddress(__gm__ uint64_t* addresses, uint32_t token,
+    uint32_t ddrTokenStride) {
+    if (!ddrTokenStride) return asc_ldcg(addresses + token);
+    constexpr uint32_t pageTokens = 128;
+    const uint64_t base = asc_ldcg(addresses + token / pageTokens);
+    return base ? base + uint64_t(token % pageTokens) * ddrTokenStride : 0;
+}
+
 // Resolve output slots and validate the packed read addresses in one pass.
 template<bool Interleaved>
 __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
@@ -164,7 +172,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
     uint32_t owned, __gm__ uint32_t* tokens, __gm__ uint64_t* addresses, __ubuf__ uint32_t* status,
     uint64_t remoteBase, uint64_t maxOffset, uint32_t invalid,
     __ubuf__ uint32_t* sfa, uint32_t width, uint32_t lane,
-    __gm__ int32_t* pages, __gm__ uint32_t* destinations, uint32_t step, uint64_t outputCapacity) {
+    __gm__ int32_t* pages, __gm__ uint32_t* destinations, uint32_t step, uint64_t outputCapacity, uint32_t ddrTokenStride) {
     for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < kTopK; i += 512) {
         uint32_t entry = i < valid ? ids[i] : UINT32_MAX;
         if (entry != UINT32_MAX && (entry & lifetchv2::kMissTokenTag)) {
@@ -174,8 +182,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
         if constexpr (Interleaved) sfa[i] = entry == UINT32_MAX ? entry : entry * width + lane;
         if (i < owned) {
             const uint32_t token = asc_ldcg(tokens + i);
-            const uint64_t address = asc_ldcg(addresses + token);
-            if (address < remoteBase || address - remoteBase > maxOffset ||
+            const uint64_t address = V2DdrAddress(addresses, token, ddrTokenStride);
+            if (!address || address < remoteBase || address - remoteBase > maxOffset ||
                 (pages && V2OutputSlot(pages, asc_ldcg(destinations + i), 0, step) >= outputCapacity)) {
                 asc_atomic_or(status, invalid);
             }
@@ -187,9 +195,9 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
 __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void LoadPostChunk(
     __gm__ uint32_t* tokens, __gm__ uint32_t* destinations, __gm__ uint64_t* addresses,
     uint32_t count, uint32_t outputBase, uint32_t slotStep, __gm__ int32_t* pages, __ubuf__ uint32_t* slots,
-    __ubuf__ uint32_t* lo, __ubuf__ uint32_t* hi) {
+    __ubuf__ uint32_t* lo, __ubuf__ uint32_t* hi, uint32_t ddrTokenStride) {
     for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < count; i += 256) {
-        const uint64_t address = asc_ldcg(addresses + asc_ldcg(tokens + i));
+        const uint64_t address = V2DdrAddress(addresses, asc_ldcg(tokens + i), ddrTokenStride);
         slots[i] = uint32_t(V2OutputSlot(pages, asc_ldcg(destinations + i), outputBase, slotStep));
         lo[i] = uint32_t(address);
         hi[i] = uint32_t(address >> 32);
@@ -232,9 +240,11 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const uint32_t mapStride = ownerState ? (ownerState->tokenStride & ~kCompactTokenMap) : history;
     const uint32_t mapLength = ownerState ? ownerState->tokenCapacity : history;
     const uint32_t inverseStride = ownerState ? ownerState->slotStride : args->resident;
-    const uint32_t addressStride = ownerState ? (ownerState->addressStride & ~kPagedTarget) : history;
+    const uint32_t addressStride = ownerState ? (ownerState->addressStride & ~(kPagedTarget | kPagedDdr)) : history;
     const auto paged = ownerState && (ownerState->addressStride & kPagedTarget) ?
         reinterpret_cast<__gm__ const PagedOwnerStateLayout*>(ownerState) : nullptr;
+    const uint32_t ddrTokenStride = ownerState && (ownerState->addressStride & kPagedDdr) ?
+        uint32_t(reinterpret_cast<__gm__ const PagedOwnerStateLayout*>(ownerState)->ddrTokenStride) : 0;
     const auto pageTable = paged ? reinterpret_cast<__gm__ int32_t*>(paged->blockTable) : nullptr;
     const auto entries = paged ? reinterpret_cast<__gm__ const int32_t*>(paged->entries) : nullptr;
     const auto sourceRows = paged && sources ? sources + schedule.batch : nullptr;
@@ -468,11 +478,11 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     Simt::VF_CALL<EmitV2Slots<true>>(workers, idsUb, valid, pending,
                         count, tokens + begin, addresses, controlUb + 8, remoteBase, maxOffset, invalid,
                         reinterpret_cast<__ubuf__ uint32_t*>(post.GetPhyAddr()), ownerState->sfaWidth, ownerState->sfaLane,
-                        pages, destinations + begin, slotStep, outputCapacity);
+                        pages, destinations + begin, slotStep, outputCapacity, ddrTokenStride);
                 } else {
                     Simt::VF_CALL<EmitV2Slots<false>>(workers, idsUb, valid, pending,
                         count, tokens + begin, addresses, controlUb + 8, remoteBase, maxOffset, invalid,
-                        nullptr, 0U, 0U, pages, destinations + begin, slotStep, outputCapacity);
+                        nullptr, 0U, 0U, pages, destinations + begin, slotStep, outputCapacity, ddrTokenStride);
                 }
                 PipeBarrier<PIPE_ALL>();
                 status = control.GetValue(8);
@@ -535,7 +545,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                         addresses, chunk, uint32_t(outputBase), slotStep, pages,
                         reinterpret_cast<__ubuf__ uint32_t*>(dest.GetPhyAddr()),
                         reinterpret_cast<__ubuf__ uint32_t*>(lo.GetPhyAddr()),
-                        reinterpret_cast<__ubuf__ uint32_t*>(hi.GetPhyAddr()));
+                        reinterpret_cast<__ubuf__ uint32_t*>(hi.GetPhyAddr()), ddrTokenStride);
                     PipeBarrier<PIPE_ALL>();
                     const uint64_t submitBegin = timings ? GetSystemCycle() : 0;
                     if (timings) loadTicks += submitBegin - loadBegin;

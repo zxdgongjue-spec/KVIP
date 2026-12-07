@@ -443,10 +443,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if compact_map:
                 mapping = mapping.to(torch.int16)
             inverse = scratch((owner_count, resident + 2 * PAGE))
-            owner_addresses = torch.zeros((owner_count, history + 3 * PAGE),
+            address_columns = pages + 3 if mixed else history + 3 * PAGE
+            owner_addresses = torch.zeros((owner_count, address_columns),
                                            dtype=torch.int64, device=device)
             for row, owner in enumerate(owners):
-                owner_addresses[owner, :history].copy_(addresses[row])
+                if mixed:
+                    owner_addresses[owner, :pages].copy_(addresses[row, ::PAGE])
+                else:
+                    owner_addresses[owner, :history].copy_(addresses[row])
             addresses = owner_addresses
             output_rows = torch.arange(batch * QUERIES - 1, -1, -1, dtype=torch.int32)
             model_rows = output_rows.to(device)
@@ -461,10 +465,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 entries = [0] * batch
                 entries[resident_row] = -1
                 device_entries = torch.tensor(entries, dtype=torch.int32, device=device)
-                paged_words = (device_target_pages.data_ptr(), device_entries.data_ptr(), device_target_pages.stride(0))
+                paged_words = (device_target_pages.data_ptr(), device_entries.data_ptr(), device_target_pages.stride(0), TOKEN_BYTES)
             owner_state = words([
                 mapping.stride(0) | (int(compact_map) << 31) | (inverse.stride(0) << 32),
-                addresses.stride(0) | (int(mixed) << 31) | (history << 32), model_rows.data_ptr(),
+                addresses.stride(0) | (int(mixed) * 3 << 30) | (history << 32), model_rows.data_ptr(),
                 logical_out.data_ptr(), lru_out.data_ptr(), sfa_out.data_ptr() if slot_step > 1 else 0,
                 service_status.data_ptr(), slot_step | (sfa_lane << 32), *paged_words,
             ])
