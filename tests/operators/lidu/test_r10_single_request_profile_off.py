@@ -33,7 +33,7 @@ BITMAP_WORDS = 4176
 DESCRIPTOR_CAPACITY = BATCH * 4 * TOPK
 
 
-def run(device_index: int) -> None:
+def run(device_index: int, profile_mode: int) -> None:
     import torch
     import torch_npu  # noqa: F401
     import nanovllm_dsa_lidu_fused_batch_get_prepare_mtp as opp
@@ -45,6 +45,8 @@ def run(device_index: int) -> None:
     print("TORCH:", torch.__version__)
     print("TORCH_NPU:", torch_npu.__version__)
     print("OPAPI:", opp._OPAPI)
+    print("KV​​IP_MODULE:", kvip.__file__)
+    print("LIDU_EXTENSION:", opp._C.__file__)
     print("ASCEND_CUSTOM_OPP_PATH:", os.environ.get("ASCEND_CUSTOM_OPP_PATH", ""))
 
     # First prove that the selected logical NPU can execute and synchronize.
@@ -85,7 +87,7 @@ def run(device_index: int) -> None:
     logical_seq_lengths = i32([HISTORY])
 
     # R10's only diagnostic change relative to R9 is profile_enabled=0.
-    profile_enabled = i32([0])
+    profile_enabled = i32([profile_mode])
 
     destination_slots = torch.full_like(topk, -999)
     miss_counts = torch.full((BATCH + 1,), -777, dtype=torch.int32, device=device)
@@ -136,6 +138,14 @@ def run(device_index: int) -> None:
     )
     print("RETURN_COUNT:", len(result))
     assert len(result) == 6, f"RETURN_COUNT_FAIL: {len(result)}"
+    output_refs = [
+        destination_slots, miss_counts, indices, offsets,
+        output_indices, resident_seq_lengths,
+    ]
+    print("OUTPUT_ALIAS:", [
+        result[index].data_ptr() == output_refs[index].data_ptr()
+        for index in range(6)
+    ])
 
     print("===== EXPLICIT DEVICE SYNCHRONIZATION =====")
     try:
@@ -161,13 +171,21 @@ def run(device_index: int) -> None:
     assert counts == [0, 0], f"COUNTS_FAIL: {counts}"
     assert resident == [HISTORY], f"RESIDENT_FAIL: {resident}"
     assert sorted(destinations) == list(range(TOPK)), "DESTINATION_FAIL"
-    assert bool(torch.all(profile_values == -444)), (
-        "PROFILE_SHOULD_REMAIN_UNTOUCHED_WHEN_DISABLED"
-    )
-    print("R10_SINGLE_REQUEST_PROFILE_OFF_PASS")
+    if profile_mode == 0:
+        assert bool(torch.all(profile_values == -444)), (
+            "PROFILE_SHOULD_REMAIN_UNTOUCHED_WHEN_DISABLED"
+        )
+        print("R10_SINGLE_REQUEST_PROFILE_OFF_PASS")
+    else:
+        assert not bool(torch.all(profile_values == -444)), (
+            "PROFILE_SHOULD_BE_WRITTEN_WHEN_ENABLED"
+        )
+        print("R10_SINGLE_REQUEST_PROFILE_ON_PASS")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, default=0)
-    run(parser.parse_args().device)
+    parser.add_argument("--profile-enabled", type=int, choices=(0, 1), default=0)
+    args = parser.parse_args()
+    run(args.device, args.profile_enabled)
