@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Host replay. The only runtime changes from the pinned main are under tests/.
 set -eo pipefail
-repo=${1:?usage: main_li_v2_q4.sh KVIP_REPO TEST_SHA PHYSICAL_CARD [trace|synthetic|synthetic-lengths]}
+repo=${1:?usage: main_li_v2_q4.sh KVIP_REPO TEST_SHA PHYSICAL_CARD [trace|synthetic|synthetic-lengths|low-miss]}
 launcher=${2:?missing test revision}
 card=${3:?select a physical NPU 0..7}
 [[ $card =~ ^[0-7]$ ]] || { echo "Invalid physical NPU: $card" >&2; exit 2; }
@@ -10,7 +10,8 @@ case "$mode" in
     trace) study=main-li-v2-q4 ;;
     synthetic) study=main-li-v2-q4-miss ;;
     synthetic-lengths) study=main-li-v2-q4-miss-lengths ;;
-    *) echo "Expected trace, synthetic or synthetic-lengths, got: $mode" >&2; exit 2 ;;
+    low-miss) study=main-li-v2-q4-low-miss ;;
+    *) echo "Unknown benchmark mode: $mode" >&2; exit 2 ;;
 esac
 repo=$(cd "$repo" && pwd)
 native=9c08e2842feb97b0672b309b37a34521daae4cd7
@@ -220,6 +221,7 @@ if [[ $mode != trace ]]; then
     for path in build csrc python third_party; do ln -s "$root/$path" "$harness/$path"; done
     support=$harness/tests/operators/lifetch/support
     matrix="$support/q4_miss_matrix.py"
+    if [[ $mode == low-miss ]]; then matrix="$support/q4_low_miss.py"; fi
     [[ -s $matrix ]] || { echo "Missing synthetic matrix in $launcher"; exit 1; }
 else
     helpers="$root/build/host-tools/tests/operators/lifetch"
@@ -238,8 +240,9 @@ fi
 case "$mode" in
     trace) smoke=(--smoke) ;;
     synthetic) smoke=(--smoke-shared) ;;
-    synthetic-lengths)
+    synthetic-lengths|low-miss)
         histories=(65536 262144)
+        if [[ $mode == low-miss ]]; then histories=(65536 131072 262144); fi
         smoke=(--smoke-shared "${histories[@]}")
         ;;
 esac
@@ -252,7 +255,10 @@ if [[ $mode != trace ]]; then
     unset LI_V2_CASES
     groups=(synthetic)
     batches=(1 2 4 8 16 20 24 28 32)
-    if [[ $mode == synthetic-lengths ]]; then
+    if [[ $mode == low-miss ]]; then
+        batches=(32 28 24 20 16 8)
+        echo "CONFIG study=$mode histories=${histories[*]} BS=${batches[*]} miss_pct=5 cases=18 physical_NPU=$card"
+    elif [[ $mode == synthetic-lengths ]]; then
         echo "CONFIG study=$mode histories=${histories[*]} BS=${batches[*]} miss_pct=5,10,15,20 cases=72 physical_NPU=$card"
     else
         echo "CONFIG study=synthetic BS=${batches[*]} miss_pct=5,10,15,20 cases=36 physical_NPU=$card"
@@ -420,7 +426,7 @@ run_matrix() {
     done
     "$PYTHON" -B "$matrix" report --output "$destination" "$@"
 }
-if [[ $mode == synthetic-lengths ]]; then
+if [[ $mode == synthetic-lengths || $mode == low-miss ]]; then
     for history in "${histories[@]}"; do
         run_matrix "$out/$((history / 1024))K" --history "$history"
     done

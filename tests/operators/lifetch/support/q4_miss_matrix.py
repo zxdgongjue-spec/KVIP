@@ -146,9 +146,8 @@ def aggregate(records):
     return summary
 
 
-def run(args):
-    from v2_bench import measure_v2_case
-    batch, out, history = args.batch, args.output, args.history
+def synthetic_config(args):
+    batch, history = args.batch, args.history
     validate_v2_geometry((batch,), history, RESIDENT, 32)
     common = runtime_config(args)
     common.pop("miss_percent")
@@ -157,9 +156,16 @@ def run(args):
                 boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                 history=history, resident=RESIDENT, seed=SEED, batch_per_round=4, post_aiv_count=16,
                 library_sha256=hashlib.sha256(common["library"].read_bytes()).hexdigest())
+    return common, base
+
+
+def run(args, *, rates=RATES):
+    from v2_bench import measure_v2_case
+    batch, out, history = args.batch, args.output, args.history
+    common, base = synthetic_config(args)
     seed_path = out / f"bs{batch}" / "official_seed.npy"
     seed = np.load(seed_path, allow_pickle=False) if seed_path.is_file() else None
-    for rate in RATES:
+    for rate in rates:
         records = []
         case = out / f"bs{batch}" / f"miss{rate}"
         for block, order in enumerate((ARMS, ARMS[::-1]), 1):
@@ -207,7 +213,8 @@ def run(args):
                   f"graph/LI/tail_mean_us=" + "/".join(f"{values[k]:.2f}" for k in METRICS), flush=True)
         print(f"RESULT {history // 1024}K BS{batch} miss={rate}% graph_saved_us={result['saved_us']['graph_mean_us']:+.2f} "
               f"gain={result['graph_gain_pct']:+.2f}%", flush=True)
-        report(out, history, final=False)
+        if rates == RATES:
+            report(out, history, final=False)
 
 
 def _load_cases(folder, history, final):
