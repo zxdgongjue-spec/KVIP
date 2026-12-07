@@ -43,8 +43,66 @@ from workloads import SOURCE, ReplayPagePlan, ReplaySequence
 ROOT = Path(__file__).resolve().parents[4]
 
 
+_RUNTIME_PATH_VARIABLES = (
+    "PYTHONPATH", "LD_LIBRARY_PATH", "ASCEND_CUSTOM_OPP_PATH", "ASCEND_OPP_PATH",
+)
+
+
+def _is_foreign_kvip_worktree_path(entry):
+    """Identify a path belonging to another KVIP checkout, not this Worktree."""
+    try:
+        resolved = Path(entry).expanduser().resolve()
+    except (OSError, RuntimeError):
+        resolved = Path(os.path.abspath(os.path.expanduser(entry)))
+    try:
+        resolved.relative_to(ROOT.resolve())
+        return False
+    except ValueError:
+        pass
+    return any(
+        part == "KVIP" or part.startswith(("KVIP-", "KVIP_"))
+        for part in resolved.parts
+    )
+
+
+def _sanitize_runtime_paths(environment):
+    """Remove sibling KVIP checkout paths while preserving CANN, FLA and KVAF."""
+    cleaned = dict(environment)
+    changes = {}
+    for variable in _RUNTIME_PATH_VARIABLES:
+        original = cleaned.get(variable)
+        if original is None:
+            continue
+        kept, removed = [], []
+        for entry in original.split(os.pathsep):
+            if entry and _is_foreign_kvip_worktree_path(entry):
+                removed.append(entry)
+            else:
+                kept.append(entry)
+        value = os.pathsep.join(kept)
+        if value != original:
+            cleaned[variable] = value
+            changes[variable] = removed
+    return cleaned, changes
+
+
+def _log_runtime_path_sanitization(stage, changes):
+    if changes:
+        print(
+            "KVIP_RUNTIME_PATH_SANITIZE "
+            + json.dumps({"stage": stage, "removed": changes}, sort_keys=True),
+            flush=True,
+        )
+
+
 def configure_lidu_opp():
     """Pin this worker to this Worktree's LIDU OPP and log its provenance."""
+    sanitized, changes = _sanitize_runtime_paths(os.environ)
+    for variable in _RUNTIME_PATH_VARIABLES:
+        if variable in sanitized:
+            os.environ[variable] = sanitized[variable]
+    _log_runtime_path_sanitization("configure_lidu_opp", changes)
+
     vendors = ROOT / "csrc/operators/lidu/_custom_opp/vendors"
     libraries = sorted(vendors.glob("*/op_api/lib/libcust_opapi.so"))
     if len(libraries) != 1:
@@ -251,7 +309,7 @@ def report_runtime_provenance(stage):
 
 
 def worker_environment(kvaf_root, inherited=None, *, require_runtime=True):
-    """Select explicit dependencies before importing either transport runtime."""
+    """Select explicit dependencies and exclude sibling KVIP checkout contamination."""
     root = Path(kvaf_root).resolve()
     package = root / 'build-npu/python/kvaf/__init__.py'
     if require_runtime and not package.is_file():
@@ -262,6 +320,8 @@ def worker_environment(kvaf_root, inherited=None, *, require_runtime=True):
     if environment.get('PYTHONPATH'):
         paths.append(environment['PYTHONPATH'])
     environment['PYTHONPATH'] = os.pathsep.join(paths)
+    environment, changes = _sanitize_runtime_paths(environment)
+    _log_runtime_path_sanitization("worker_environment", changes)
     return environment
 
 
