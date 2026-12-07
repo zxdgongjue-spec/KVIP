@@ -173,7 +173,13 @@ __aicore__ inline uint32_t BuildColdPrefetchCandidates(
 // Reserve slots in the same row-wide LRU cursor used by FinalMiss. The
 // authoritative tokenToSlot/slotToToken maps are deliberately not committed
 // here; pendingSlots keeps these reservations invisible until CQ succeeds.
-__aicore__ inline bool ReservePrefetchSlots(
+enum class PrefetchSlotReserveResult : uint32_t {
+    Success = 0,
+    InvalidAddress = 1,
+    InsufficientSlots = 2,
+};
+
+__aicore__ inline PrefetchSlotReserveResult ReservePrefetchSlots(
     const __gm__ PrefetchBindingsExt* ext,
     uint32_t row,
     uint32_t history,
@@ -182,6 +188,9 @@ __aicore__ inline bool ReservePrefetchSlots(
     uint32_t generation,
     uint32_t epoch,
     uint32_t count,
+    __gm__ uint64_t* addresses,
+    uint64_t remoteBase,
+    uint64_t maxRemoteOffset,
     __gm__ uint32_t* lru,
     __gm__ uint32_t* tokenToSlot,
     __gm__ uint32_t* pendingSlots,
@@ -190,43 +199,63 @@ __aicore__ inline bool ReservePrefetchSlots(
     __gm__ uint32_t* destinations,
     __gm__ uint32_t* cursor,
     uint32_t& slotBase,
-    bool trace,
-    uint32_t addressValidationTicks) {
+    bool trace) {
     auto candidates = reinterpret_cast<__gm__ uint32_t*>(ext->candidateBuffer) +
         uint64_t(row) * ext->candidateCapacity;
     auto records = GetPrefetchSlotRecords(ext, row);
     slotBase = PrefetchLoadU32(cursor);
-    if (slotBase > slotCapacity || count > slotCapacity - slotBase) {
-        return false;
-    }
+    const bool slotRangeValid = slotBase <= slotCapacity &&
+        count <= slotCapacity - slotBase;
+    bool reservationValid = slotRangeValid;
 
     // The first slot record's reserved words carry trace-only sub-stage
-    // timings. They remain zero in normal (untraced) execution.
-    if (trace) records[0].reserved[0] = addressValidationTicks;
-
-    // Validate the entire reservation before changing any pending state.
+    // timings. The fused address+slot validation occupies reserved[0];
+    // reserved[1] is zero. Normal (untraced) execution does not write them.
     uint64_t traceBegin = trace ? AscendC::GetSystemCycle() : 0;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t token = PrefetchLoadU32(candidates, i);
-        const uint32_t physical = PrefetchLoadU32(lru, slotBase + i);
-        if (token >= history || physical >= resident ||
-            PrefetchLoadU32(tokenToSlot, token) != kUnmapped ||
-            PrefetchLoadU32(pendingSlots, token) != kUnmapped) {
-            if (trace) {
-                records[0].reserved[1] = uint32_t(AscendC::GetSystemCycle() - traceBegin);
-            }
-            return false;
+        if (token >= history) {
+            // Do not dereference addresses or token-indexed maps for an
+            // invalid token. Candidate construction should make this rare.
+            reservationValid = false;
+            continue;
         }
+
+        // Preserve the old error precedence: all remote addresses are
+        // validated before a reservation/mapping failure is reported.
+        const uint64_t address = PrefetchLoadU64(addresses, token);
+        if (address < remoteBase || address - remoteBase > maxRemoteOffset) {
+            if (trace) {
+                records[0].reserved[0] =
+                    uint32_t(AscendC::GetSystemCycle() - traceBegin);
+                records[0].reserved[1] = 0;
+            }
+            return PrefetchSlotReserveResult::InvalidAddress;
+        }
+
+        if (!slotRangeValid) continue;
+
+        const uint32_t physical = PrefetchLoadU32(lru, slotBase + i);
+        if (physical >= resident) {
+            reservationValid = false;
+            continue;
+        }
+        if (PrefetchLoadU32(tokenToSlot, token) != kUnmapped ||
+            PrefetchLoadU32(pendingSlots, token) != kUnmapped) {
+            reservationValid = false;
+        }
+
         const uint32_t victim = PrefetchLoadU32(slotToToken, physical);
         if (victim != kUnmapped &&
             (victim >= history || PrefetchLoadU32(tokenToSlot, victim) != physical)) {
-            if (trace) {
-                records[0].reserved[1] = uint32_t(AscendC::GetSystemCycle() - traceBegin);
-            }
-            return false;
+            reservationValid = false;
         }
     }
-    if (trace) records[0].reserved[1] = uint32_t(AscendC::GetSystemCycle() - traceBegin);
+    if (trace) {
+        records[0].reserved[0] = uint32_t(AscendC::GetSystemCycle() - traceBegin);
+        records[0].reserved[1] = 0;
+    }
+    if (!reservationValid) return PrefetchSlotReserveResult::InsufficientSlots;
 
     traceBegin = trace ? AscendC::GetSystemCycle() : 0;
     for (uint32_t i = 0; i < count; ++i) {
@@ -268,7 +297,7 @@ __aicore__ inline bool ReservePrefetchSlots(
         CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(&records[0].reserved[3]),
             sizeof(uint32_t));
     }
-    return true;
+    return PrefetchSlotReserveResult::Success;
 }
 
 __aicore__ inline void MarkPrefetchGroupRecords(
