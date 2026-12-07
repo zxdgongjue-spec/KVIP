@@ -614,9 +614,17 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 state_words = state_words.reshape(
                     batch, prefetch_resources["state_stride_words"]
                 )
+                slot_trace_words = prefetch_resources["slots"].cpu().numpy().view(np.uint32)
+                slot_trace_words = slot_trace_words.reshape(
+                    batch, prefetch_resources["candidate_capacity"], 16
+                )
                 detail["prefetch_timing"] = []
                 for row in range(batch):
                     header = state_words[row]
+                    reservation_trace = (
+                        slot_trace_words[row, 0, 8:12].astype(np.uint64).tolist()
+                        if int(header[3]) else [0, 0, 0, 0]
+                    )
                     detail["prefetch_timing"].append(dict(
                         request=row + 1,
                         candidates=int(header[2]),
@@ -626,6 +634,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                         queue_drain_ticks=int(header[12]),
                         budget_ticks=int(header[13]),
                         address_reserve_ticks=int(header[14]),
+                        address_validation_ticks=reservation_trace[0],
+                        slot_validation_ticks=reservation_trace[1],
+                        slot_publish_ticks=reservation_trace[2],
+                        slot_flush_ticks=reservation_trace[3],
                         wqe_build_submit_ticks=int(header[15]),
                         q_prefetch_span_ticks=[
                             int(trace_values[row][q][14]) for q in range(QUERIES)
