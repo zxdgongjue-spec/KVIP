@@ -416,7 +416,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
         prefetch_resources = None
         if prefetch_enabled:
-            candidate_capacity = TOPK
+            candidate_capacity = min(TOPK, prefetch_tokens + 1)
             bitmap_words = (history + 31) // 32
             state_stride_words = 16 + ((bitmap_words + 15) // 16) * 16
             candidate_buffer = torch.empty((batch, candidate_capacity), dtype=torch.int32, device=device)
