@@ -1000,3 +1000,6 @@ It checks the fused address predicate, token bounds before address dereference, 
 Current experiment HEAD: `517232c6110d01625c042954e59d3c627d649048`.
 
 **Not yet verified:** A5 Device compilation, A5 execution, repeated-run timing, and boundary/stateful regression. Do not merge this experiment into `main-nextgen` or replace the R5 baseline branch until those gates pass.
+
+
+**Timing comparability note:** the fused validator receives the original `stageBegin` timestamp from `RunPrefetchPostScoreChunk`. Therefore `address_slot_validation_ticks` includes the same caller-side output-range prechecks that were included in R5 `address_validation_ticks`, plus the fused slot checks. The new counter can be compared against the R5 sum of 100,477 ticks; a small fixed difference remains possible from the changed function-call and cursor/capacity-check placement.
