@@ -981,3 +981,22 @@ Required checks:
 - Boundary and stateful Prefetch regression tests remain PASS.
 
 **Decision after R6:** retain the fusion only if correctness is unchanged and the repeated-run measurements show a real reduction in Address Reserve and no end-to-end regression. Otherwise revert this experiment and profile Slot Publish (especially per-token `pendingSlots` cache cleaning) as the next independent variable.
+
+
+### 23.6 Source-contract and review status
+
+The experiment branch also adds:
+
+`tests/operators/lifetch/experiments/nextgen_prefetch_reserve_fusion_contract_test.py`
+
+Run it from the repository root:
+
+```bash
+python3 tests/operators/lifetch/experiments/nextgen_prefetch_reserve_fusion_contract_test.py .
+```
+
+It checks the fused address predicate, token bounds before address dereference, LRU bounds before slot reads, no reservation writes before validation completion, typed error mapping, parser field naming, and unchanged ABI size assertions.
+
+Current experiment HEAD: `517232c6110d01625c042954e59d3c627d649048`.
+
+**Not yet verified:** A5 Device compilation, A5 execution, repeated-run timing, and boundary/stateful regression. Do not merge this experiment into `main-nextgen` or replace the R5 baseline branch until those gates pass.
