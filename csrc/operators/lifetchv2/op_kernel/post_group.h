@@ -334,7 +334,7 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
         args->resident, slotCapacity, ext->generation, 0, allowance,
         addresses, remoteBase, maxRemoteOffset, lru,
         tokenToSlot, pendingSlots, slotToToken,
-        uniqueTokens, destinations, cursor, slotBase, trace);
+        uniqueTokens, destinations, cursor, slotBase, stageBegin, trace);
     if (reserveResult != PrefetchSlotReserveResult::Success) {
         if (trace) state->reserved[3] = uint32_t(GetSystemCycle() - stageBegin);
         state->status = static_cast<uint32_t>(
