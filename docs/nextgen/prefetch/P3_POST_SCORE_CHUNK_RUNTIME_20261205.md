@@ -997,7 +997,13 @@ python3 tests/operators/lifetch/experiments/nextgen_prefetch_reserve_fusion_cont
 
 It checks the fused address predicate, token bounds before address dereference, LRU bounds before slot reads, no reservation writes before validation completion, typed error mapping, parser field naming, and unchanged ABI size assertions.
 
-Current experiment HEAD: `8a96377d86b5062bd3b7f782dd412a7eba336b1a`.
+Current experiment HEAD: `3ab3819b88b4016e2710dd7125cdfe03320a1326`.
+
+A repeatable A5 runner is also committed:
+
+`tests/operators/lifetch/experiments/run_lifetchv2_prefetch_reserve_fusion_r6.sh`
+
+It performs the Host Contract, fused-reservation source contract, Python syntax checks, KVIP-only build with `--skip-kvaf-build`, artifact hash listing, and three same-geometry A5 diagnostic runs. It prints the full worker provenance lines and the fused validation timing from each run.
 
 **Not yet verified:** A5 Device compilation, A5 execution, repeated-run timing, and boundary/stateful regression. Do not merge this experiment into `main-nextgen` or replace the R5 baseline branch until those gates pass.
 
