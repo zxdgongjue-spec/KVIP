@@ -4,6 +4,7 @@
 // A5LiduFusedBatchGetPrepareMtp builds.
 
 #include <cstdlib>
+#include <cstdio>
 #include <dlfcn.h>
 
 #include <initializer_list>
@@ -205,6 +206,12 @@ inline const char *RecentAclError()
     const char *message = aclGetRecentErrMsg();
     return message == nullptr ? "<no ACL error message>" : message;
 }
+
+inline bool DebugAclnnEnabled()
+{
+    const char *value = std::getenv("KVIP_LIDU_ACLNN_DEBUG");
+    return value != nullptr && value[0] != '\\0' && value[0] != '0';
+}
 }  // namespace lidu_fused_batch_get_prepare_mtp_opapi
 
 #define EXEC_LIDU_FUSED_BATCH_GET_PREPARE_MTP_OP(                           \
@@ -214,6 +221,15 @@ inline const char *RecentAclError()
     static void *workspaceAddrFn = ResolveSymbol(                             \
         #aclnn_api "GetWorkspaceSize");                                      \
     static void *launchAddrFn = ResolveSymbol(#aclnn_api);                    \
+    const bool debugAclnn = DebugAclnnEnabled();                              \
+    if (debugAclnn) {                                                          \
+      std::fprintf(                                                           \
+          stderr,                                                             \
+          "[KVIP_LIDU_ACLNN] api=%s opapi=%s workspace_fn=%p launch_fn=%p\\n",\
+          #aclnn_api, CustomOpApiPath().c_str(),                               \
+          workspaceAddrFn, launchAddrFn);                                     \
+      std::fflush(stderr);                                                    \
+    }                                                                         \
     TORCH_CHECK(                                                              \
         workspaceAddrFn != nullptr && launchAddrFn != nullptr,                \
         #aclnn_api " or " #aclnn_api "GetWorkspaceSize is missing from ",  \
@@ -235,6 +251,15 @@ inline const char *RecentAclError()
         __VA_ARGS__, workspaceSizePtr, executorPtr);                          \
     auto workspaceFn = WorkspaceFunction(converted, workspaceAddrFn);         \
     const int workspaceStatus = CallTuple(workspaceFn, converted);            \
+    if (debugAclnn) {                                                          \
+      std::fprintf(                                                           \
+          stderr,                                                             \
+          "[KVIP_LIDU_ACLNN] workspace_status=%d workspace_size=%llu executor=%p error=%s\\n",\
+          workspaceStatus,                                                   \
+          static_cast<unsigned long long>(workspaceSize),                     \
+          static_cast<void *>(executor), RecentAclError());                   \
+      std::fflush(stderr);                                                    \
+    }                                                                         \
     TORCH_CHECK(                                                              \
         workspaceStatus == 0, "call " #aclnn_api                             \
         "GetWorkspaceSize failed: ", RecentAclError());                      \
@@ -253,6 +278,22 @@ inline const char *RecentAclError()
     auto aclStream = npuStream.stream();                                     \
     const int launchStatus = reinterpret_cast<OpApiLaunchFn>(launchAddrFn)(   \
         workspacePtr, workspaceSize, executor, aclStream);                    \
+    if (debugAclnn) {                                                          \
+      std::fprintf(                                                           \
+          stderr,                                                             \
+          "[KVIP_LIDU_ACLNN] launch_status=%d stream=%p workspace=%p size=%llu error=%s\\n",\
+          launchStatus, static_cast<void *>(aclStream), workspacePtr,         \
+          static_cast<unsigned long long>(workspaceSize), RecentAclError());  \
+      std::fflush(stderr);                                                    \
+      const int syncStatus = aclrtSynchronizeStream(aclStream);               \
+      std::fprintf(                                                           \
+          stderr, "[KVIP_LIDU_ACLNN] debug_stream_sync_status=%d error=%s\\n",\
+          syncStatus, RecentAclError());                                      \
+      std::fflush(stderr);                                                    \
+      TORCH_CHECK(                                                            \
+          syncStatus == 0, "debug aclrtSynchronizeStream failed: ",           \
+          RecentAclError());                                                  \
+    }                                                                         \
     TORCH_CHECK(launchStatus == 0, "call " #aclnn_api " failed: ",          \
         RecentAclError());                                                    \
     ReleaseTuple(converted);                                                  \
