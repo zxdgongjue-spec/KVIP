@@ -35,10 +35,11 @@ def graph_row_owners(request_owners, batch, owner_count):
 
 def queue_bindings(torch, context, lanes, token_bytes, device):
     jettys_per_core = context["jettys_per_core"]
-    if context["worker_count"] < lanes or jettys_per_core < 1:
-        raise RuntimeError("LIFetchV2 requires one exclusive Jetty per post AIV")
+    leaders = (lanes + QUERIES - 1) // QUERIES
+    if context["worker_count"] * jettys_per_core < leaders:
+        raise RuntimeError("LIFetchV2 requires one exclusive Jetty per request leader")
     entities, queues = context["device_channel_entity"], context["device_queue_state"]
-    snapshot = ctypes.create_string_buffer(lanes * jettys_per_core * ENTITY_BYTES)
+    snapshot = ctypes.create_string_buffer(leaders * ENTITY_BYTES)
     copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
     copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     copy.restype = ctypes.c_int
@@ -49,7 +50,7 @@ def queue_bindings(torch, context, lanes, token_bytes, device):
     jettys = []
     templates = bytearray(lanes * 128)
     for lane in range(lanes):
-        queue = lane * jettys_per_core
+        queue = lane // QUERIES
         offset = queue * ENTITY_BYTES
         jettys.extend((entities + offset, queues + queue * QUEUE_BYTES))
         entity = struct.unpack_from("<24Q", snapshot, offset)
@@ -82,7 +83,7 @@ class V2Workspace:
         ):
             raise ValueError("Unsupported LIFetchV2 service geometry")
         self.device = policy.pool.device
-        self.lanes = min(16, 4 * batch, 4 * ((aics - 1) // 2))
+        self.lanes = min(16, 4 * batch, 4 * ((aics - 1) // 2), QUERIES * setup.workers * 2)
         self.inputs_by_batch = {
             batch: QueryInputs(torch, batch, self.device, index_heads=index_heads, model_layout=True),
         }

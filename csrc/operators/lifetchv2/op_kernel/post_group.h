@@ -292,8 +292,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     auto entity = reinterpret_cast<__gm__ const UrmaEntity*>(jetty->entity);
     const auto leaderEntity = reinterpret_cast<__gm__ const UrmaEntity*>((jetty - q)->entity);
     auto queue = reinterpret_cast<__gm__ UrmaQueueState*>(jetty->queue);
-    CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
-    const uint64_t initialHead = queue->sq_producer_index;
+    if (!q) CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
+    const uint64_t initialHead = q ? 0 : queue->sq_producer_index;
     // V1 packs one request per Jetty. V2 owns this SQ across multiple
     // requests. Keep its authoritative head on the submitting AIV; the
     // packer's SIMT GM load is not ordered with scalar queue-head stores.
@@ -608,14 +608,14 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         const uint32_t row = schedule.FirstRow(round) + last;
         WaitPost(allState + row * kStateWords, Posted, kQueries, control);
     }
-    const auto completion = windowError ? CqDrainResult{windowError, 0, 0} :
+    const auto completion = q || windowError ? CqDrainResult{windowError, 0, 0} :
         DrainQueue(entity, queue, pendingCompletions);
     const uint64_t cqDone = trace ? GetSystemCycle() : 0;
     if (completion.error) {
         queue->poisoned = 1;
         queue->last_error = completion.error;
     }
-    CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
+    if (!q) CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
     auto groupCompletion = allState + group * kStateWords;
     uint32_t cqError = uint32_t(completion.error);
     if (!q) {

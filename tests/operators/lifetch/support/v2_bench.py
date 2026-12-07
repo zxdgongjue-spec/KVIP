@@ -221,7 +221,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             batch_get_token_bytes=TOKEN_BYTES, batch_get_tokens_per_block=PAGE,
             device_id=config.device, transport_mode="urma", default_get=get, default_put=put,
             get_resources=[(get, kvaf.ExecutionResources(
-                cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o")))],
+                cores=2 if mixed else lanes, jettys=2 if mixed else 1,
+                kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o")))],
             put_resources=[(put, kvaf.ExecutionResources(
                 cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_put_kernels.o")))],
         )
@@ -286,31 +287,36 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         def scratch(shape, fill=-1):
             return torch.full(shape, fill, dtype=torch.int32, device=device)
 
-        entities = resources["device_channel_entity"]
-        queues = resources["device_queue_state"]
-        snapshot = ctypes.create_string_buffer(lanes * ENTITY_BYTES)
-        code = copy(snapshot, len(snapshot), entities, len(snapshot), 2)
-        if code:
-            raise RuntimeError(f"KVAF entity read failed ({code})")
-        jetty_fields, template_bytes = [], bytearray()
-        for lane in range(lanes):
-            entity = struct.unpack_from("<24Q", snapshot, lane * ENTITY_BYTES)
-            delta = entity[17] - entity[1] if entity[17] else 0
-            entity_address = entities + lane * ENTITY_BYTES
-            queue_address = queues + lane * QUEUE_BYTES
-            jetty_fields.extend([entity_address, queue_address])
-            fields = struct.unpack_from("<48I", snapshot, lane * ENTITY_BYTES)
-            template = bytearray(128)
-            struct.pack_into("<9I", template, 4, 6 << 8,
-                             (fields[20] & 0xffffff) | 0x1000000, fields[6] & 0xfffff,
-                             *fields[22:26], fields[7], 0)
-            struct.pack_into("<QIIQ", template, 40, delta & ((1 << 64) - 1),
-                             TOKEN_BYTES, fields[12], entity[4])
-            struct.pack_into("<I", template, 68, fields[19])
-            struct.pack_into("<Q", template, 96, entity[7])
-            template_bytes.extend(template)
-        jettys = words(jetty_fields)
-        templates = torch.frombuffer(template_bytes, dtype=torch.int32).to(device)
+        if mixed:
+            from kvip.adapters.vllm.lifetch_v2 import queue_bindings
+
+            jettys, templates = queue_bindings(torch, resources, lanes, TOKEN_BYTES, device)
+        else:
+            entities = resources["device_channel_entity"]
+            queues = resources["device_queue_state"]
+            snapshot = ctypes.create_string_buffer(lanes * ENTITY_BYTES)
+            code = copy(snapshot, len(snapshot), entities, len(snapshot), 2)
+            if code:
+                raise RuntimeError(f"KVAF entity read failed ({code})")
+            jetty_fields, template_bytes = [], bytearray()
+            for lane in range(lanes):
+                entity = struct.unpack_from("<24Q", snapshot, lane * ENTITY_BYTES)
+                delta = entity[17] - entity[1] if entity[17] else 0
+                entity_address = entities + lane * ENTITY_BYTES
+                queue_address = queues + lane * QUEUE_BYTES
+                jetty_fields.extend([entity_address, queue_address])
+                fields = struct.unpack_from("<48I", snapshot, lane * ENTITY_BYTES)
+                template = bytearray(128)
+                struct.pack_into("<9I", template, 4, 6 << 8,
+                                 (fields[20] & 0xffffff) | 0x1000000, fields[6] & 0xfffff,
+                                 *fields[22:26], fields[7], 0)
+                struct.pack_into("<QIIQ", template, 40, delta & ((1 << 64) - 1),
+                                 TOKEN_BYTES, fields[12], entity[4])
+                struct.pack_into("<I", template, 68, fields[19])
+                struct.pack_into("<Q", template, 96, entity[7])
+                template_bytes.extend(template)
+            jettys = words(jetty_fields)
+            templates = torch.frombuffer(template_bytes, dtype=torch.int32).to(device)
 
         def fp8(*shape):
             raw = torch.rand(shape).to(torch.float8_e4m3fn).view(torch.uint8)

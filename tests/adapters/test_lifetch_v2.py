@@ -115,3 +115,21 @@ class StateBindingTest(unittest.TestCase):
         self.assertEqual(inputs.model_output_rows[:6].tolist(), [2, 3, 4, 5, 0, 1])
         inputs.bind_positions(torch.arange(12, dtype=torch.int64))
         self.assertEqual(inputs.key_lengths.tolist(), [12, 2, 0, 0])
+
+
+    def test_four_leaders_share_queue_bindings_with_their_query_lanes(self):
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock, patch
+
+        import torch
+
+        copy = Mock(return_value=0)
+        context = dict(worker_count=2, jettys_per_core=2, device_channel_entity=4096, device_queue_state=8192)
+        with patch.object(binding.ctypes, "CDLL", return_value=NS(aclrtMemcpy=copy)):
+            jettys, templates = binding.queue_bindings(torch, context, 16, 656, "cpu")
+        self.assertEqual(copy.call_args.args[1], 4 * binding.ENTITY_BYTES)
+        self.assertEqual(jettys.view(4, 4, 2)[:, 0].tolist(), [
+            [4096 + i * binding.ENTITY_BYTES, 8192 + i * binding.QUEUE_BYTES] for i in range(4)
+        ])
+        self.assertTrue(torch.equal(jettys.view(4, 4, 2), jettys.view(4, 4, 2)[:, :1].expand(-1, 4, -1)))
+        self.assertEqual(templates.numel(), 16 * 32)
