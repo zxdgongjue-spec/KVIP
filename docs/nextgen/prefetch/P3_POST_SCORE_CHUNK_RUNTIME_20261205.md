@@ -399,3 +399,14 @@ The worker's `run_worker()` explicitly prepends the current Worktree's local LID
 Reuse the pinned, already-built KVAF checkout from the recorded config and rebuild KVIP's LIDU and LIFetch libraries from this Worktree. Then verify exactly one local LIDU `libcust_opapi.so`, its SHA256, the resulting bridge path/SHA, and the worker's effective OPP path.
 
 Only after that provenance gate passes, run one BS1 Prefetch ON `diagnose --level 1` case using the same geometry and admission settings. Preserve the generated `v2_timeline.json`, `report.json`, `worker.log`, and the exact bridge/OPP SHA256 values. The diagnostic replay is for attribution only; performance acceptance still requires a separate untraced OFF/ON replay with more samples.
+
+## 16. Runtime OPP provenance logging added
+
+Commit: `f3faf98771bf3680ba60bacef44d345f97870a0f`.
+
+The isolated worker now emits:
+- `KVIP_LIDU_OPAPI`: exact local `libcust_opapi.so` path and SHA256.
+- `KVIP_ASCEND_CUSTOM_OPP_PATH`: effective OPP search path after the worker prepends this Worktree's vendor directory.
+- `LOADED_RUNTIME_MAPS`: paths for `libcust_opapi.so` and `liblifetchv2_bridge.so` still mapped in the worker after the LIFetchV2 run.
+
+This closes the previous logging gap without changing the operator ABI or device kernel. A successful diagnostic run must show the runtime Worktree's vendor directory first in the effective path; if a mapped `libcust_opapi.so` is reported, its path must resolve to that same Worktree. If no OPP mapping appears, retain the configured path/hash and treat actual OPP loading as unproven rather than inferring it.
