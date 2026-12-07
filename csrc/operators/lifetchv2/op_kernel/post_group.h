@@ -78,9 +78,10 @@ __simt_callee__ inline uint32_t V2TailSlot(uint32_t token, uint32_t resident, Ta
     return UINT32_MAX;
 }
 
+template<typename Slot>
 __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PrepareV2Misses(
     __ubuf__ uint32_t* ids, uint32_t valid, uint32_t length, uint32_t resident, uint32_t mapLength,
-    __gm__ uint32_t* residentMap, __gm__ uint32_t* lruBitmap, TailRange tail, __ubuf__ uint32_t* input,
+    __gm__ Slot* residentMap, __gm__ uint32_t* lruBitmap, TailRange tail, __ubuf__ uint32_t* input,
     __ubuf__ uint32_t* counter) {
     const uint32_t thread = AscendC::Simt::GetThreadIdx();
     const uint32_t lane = thread % 32;
@@ -106,9 +107,10 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PrepareV2Misses(
 
 // Adapt V1's protected-slot bitmap: keep the candidate prefix and add
 // slots that neither belong to it nor hold a selected resident token.
+template<typename Slot>
 __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ExtendV2Lru(
     __gm__ uint32_t* selected, const __gm__ uint32_t* modelRows, uint32_t row,
-    __gm__ uint32_t* map, uint32_t history,
+    __gm__ Slot* map, uint32_t history,
     __gm__ uint32_t* lru, uint32_t capacity, uint32_t resident, uint32_t unique, TailRange tail,
     __gm__ uint32_t* tokens, __gm__ uint32_t* destinations, __gm__ uint32_t* pending,
     __ubuf__ uint32_t* bitmap, __ubuf__ uint32_t* status) {
@@ -201,6 +203,7 @@ __aicore__ inline void WriteServiceSlots(const __gm__ lifetchv2::OwnerStateLayou
     }
 }
 
+template<typename Slot>
 __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const __gm__ lifetchv2::GatherBindings* gather,
     const __gm__ lifetchv2::OwnerStateLayout* ownerState,
@@ -217,7 +220,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         gatherConfig = {gather->indices, gather->offsets, gather->outputIndices, gather->count,
             gather->capacity, gather->layerGroups, gather->ownerGroup, gather->qcap};
     }
-    const uint32_t mapStride = ownerState ? ownerState->tokenStride : history;
+    const uint32_t mapStride = ownerState ? (ownerState->tokenStride & ~kCompactTokenMap) : history;
     const uint32_t mapLength = ownerState ? ownerState->tokenCapacity : history;
     const uint32_t inverseStride = ownerState ? ownerState->slotStride : args->resident;
     const uint32_t addressStride = ownerState ? ownerState->addressStride : history;
@@ -350,7 +353,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
 
             const uint32_t owner = rowOwners ? rowOwners[row] : row;
             const uint32_t tableRow = ownerState ? owner : row;
-            auto map = reinterpret_cast<__gm__ uint32_t*>(args->tokenToSlot) + uint64_t(tableRow) * mapStride;
+            auto map = reinterpret_cast<__gm__ Slot*>(args->tokenToSlot) + uint64_t(tableRow) * mapStride;
             auto pending = reinterpret_cast<__gm__ uint32_t*>(args->pendingSlots) + mapBase;
             auto tokens = reinterpret_cast<__gm__ uint32_t*>(args->uniqueTokens) + rowBase;
             auto destinations = reinterpret_cast<__gm__ uint32_t*>(args->destinations) + rowBase;
@@ -372,7 +375,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             Duplicate(control, 0U, 16);
             PipeBarrier<PIPE_ALL>();
             auto workers = Simt::Dim3{512,1,1};
-            Simt::VF_CALL<PrepareV2Misses>(workers, idsUb, valid, visible, args->resident, mapLength, map, bitmap, tail,
+            Simt::VF_CALL<PrepareV2Misses<Slot>>(workers, idsUb, valid, visible, args->resident, mapLength, map, bitmap, tail,
                 reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), controlUb);
             PipeBarrier<PIPE_ALL>();
             uint32_t status = control.GetValue(8);
@@ -399,7 +402,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             // miss no longer determines which Jetty sends or commits it.
             if (unique > capacity) {
                 if (!q) {
-                    Simt::VF_CALL<ExtendV2Lru>(workers,
+                    Simt::VF_CALL<ExtendV2Lru<Slot>>(workers,
                         selectedBase, modelRows, row, map, mapLength,
                         lru, capacity, args->resident, unique, tail, tokens, destinations, pending,
                         reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), controlUb + 8);
@@ -491,9 +494,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             if (installFollowerSlots) {
                 const auto threads = Simt::Dim3{kLiduThreads,1,1};
-                Simt::VF_CALL<ClearLiduVictims>(threads, map, inverse, destinations + begin, count, mapLength, bitmap != nullptr);
+                Simt::VF_CALL<ClearLiduVictims<Slot>>(threads, map, inverse, destinations + begin, count, mapLength, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
-                Simt::VF_CALL<InstallLiduSlots>(threads, map, inverse, tokens + begin, destinations + begin, count,
+                Simt::VF_CALL<InstallLiduSlots<Slot>>(threads, map, inverse, tokens + begin, destinations + begin, count,
                     args->resident, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
             }
@@ -548,9 +551,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             if (!status && !q && count) {
                 const auto threads = Simt::Dim3{kLiduThreads,1,1};
-                Simt::VF_CALL<ClearLiduVictims>(threads, map, inverse, destinations + begin, count, mapLength, bitmap != nullptr);
+                Simt::VF_CALL<ClearLiduVictims<Slot>>(threads, map, inverse, destinations + begin, count, mapLength, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
-                Simt::VF_CALL<InstallLiduSlots>(threads, map, inverse, tokens + begin, destinations + begin, count,
+                Simt::VF_CALL<InstallLiduSlots<Slot>>(threads, map, inverse, tokens + begin, destinations + begin, count,
                     args->resident, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
             }

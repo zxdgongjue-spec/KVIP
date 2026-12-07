@@ -40,6 +40,8 @@ static_assert(sizeof(GatherBindings) == 6 * sizeof(uint64_t));
 // If sfaOutput is null, SFA and LRU share lruOutput. Otherwise, SFA stores the
 // interleaved slot numbers and LRU stores request-local slots. statusOutput
 // is a compact int32[batch] with final statuses in graph-row order.
+// tokenStride stores element stride and reserves its high bit for int16 maps.
+constexpr uint32_t kCompactTokenMap = 1U << 31;
 struct OwnerStateLayout {
     uint32_t tokenStride, slotStride, addressStride, tokenCapacity;
     uint64_t modelRows, logicalOutput, lruOutput, sfaOutput, statusOutput;

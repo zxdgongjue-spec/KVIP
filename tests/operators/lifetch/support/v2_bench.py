@@ -177,10 +177,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     groups = lanes // QUERIES
     resident = config.resident
     slot_case = getattr(config, "slot_case", None)
+    compact_map = slot_case == "compact_candidate_hit"
+    if compact_map:
+        slot_case = "candidate_hit"
     tail_capacity = PAGE if slot_case == "abc_without_ddr" else 0
     output_stride = resident + tail_capacity
     owner_addressed = slot_case in {"owner_stride", "owner_interleaved"}
-    service_output = slot_case in {"owner_interleaved", "abc_without_ddr", "short_decode"} or getattr(config, "service_output", False)
+    service_output = compact_map or slot_case in {"owner_interleaved", "abc_without_ddr", "short_decode"} or getattr(config, "service_output", False)
     slot_step = 4 if slot_case == "owner_interleaved" else 1
     owners = [2, 0] if owner_addressed else list(range(batch))
     tail_begin, tail_end = (TOPK - PAGE, TOPK) if tail_capacity else (0, 0)
@@ -419,6 +422,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         if service_output:
             owner_count = max(owners) + 1
             mapping = scratch((owner_count, history + PAGE))
+            if compact_map:
+                mapping = mapping.to(torch.int16)
             inverse = scratch((owner_count, resident + 2 * PAGE))
             owner_addresses = torch.zeros((owner_count, history + 3 * PAGE),
                                            dtype=torch.int64, device=device)
@@ -433,7 +438,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             service_status = scratch((batch,))
             sfa_lane = slot_step - 1
             owner_state = words([
-                mapping.stride(0) | (inverse.stride(0) << 32),
+                mapping.stride(0) | (int(compact_map) << 31) | (inverse.stride(0) << 32),
                 addresses.stride(0) | (history << 32), model_rows.data_ptr(),
                 logical_out.data_ptr(), lru_out.data_ptr(), sfa_out.data_ptr() if slot_step > 1 else 0,
                 service_status.data_ptr(), slot_step | (sfa_lane << 32),
@@ -966,7 +971,7 @@ def v2_check_jobs(config):
         "basic": [(name, batch, miss) for name, batch, miss, _ in FIXED_CASES["basic"]]
                  + [("basic_bs32", 32, 5.)],
         "boundary": [("all_hit", 2, 0.), ("all_miss", 2, 100.), ("boundary_regular", 2, 10.),
-                     ("candidate_hit", 2, 0.), ("extend_candidates", 2, 5.),
+                     ("candidate_hit", 2, 0.), ("compact_candidate_hit", 2, 0.), ("extend_candidates", 2, 5.),
                      ("owner_stride", 2, 100.), ("owner_interleaved", 2, 100.), ("abc_without_ddr", 2, 0.), ("short_decode", 2, 0.)],
         "stateful": [("stateful", 2, 100.)],
     }
@@ -984,7 +989,7 @@ def v2_check_jobs(config):
                     "slot_case": name,
                     "input": "real" if suite == "real" else "synthetic",
                     **({"history": TOPK, "resident": TOPK} if name == "all_hit" else
-                       {"history": TOPK + PAGE, "resident": TOPK + PAGE} if name in {"candidate_hit", "abc_without_ddr"} else {}),
+                       {"history": TOPK + PAGE, "resident": TOPK + PAGE} if name in {"candidate_hit", "compact_candidate_hit", "abc_without_ddr"} else {}),
                 })
 
 

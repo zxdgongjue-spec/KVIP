@@ -162,6 +162,13 @@ class V2Selector(VllmIndexSelector):
                 for t in (forward, inverse, addresses))
                 or inverse.shape[1] < resident or addresses.shape[1] < history):
             raise ValueError("Invalid LIFetchV2 persistent owner table geometry")
+        compact_map = forward.dtype == torch.int16
+        if (forward.dtype not in (torch.int16, torch.int32) or inverse.dtype != torch.int32
+                or forward.stride(0) >= 1 << 31
+                or (compact_map and (forward.stride(0) % 2 or forward.data_ptr() % 4
+                                     or self.output_stride > 1 << 15))):
+            raise ValueError("Invalid LIFetchV2 token/slot map dtype, stride or capacity")
+        token_stride = forward.stride(0) | ((1 << 31) if compact_map else 0)
         self.logical, self.sfa = policy.fused_outputs[group, :, :batch * QUERIES].unbind(0)
         self.physical = policy.destinations[group, :batch * QUERIES]
         self.errors = policy.fused_errors[group, :batch]
@@ -169,7 +176,7 @@ class V2Selector(VllmIndexSelector):
         if width == 1:
             self.sfa = self.physical
         self.owner_state = torch.tensor(
-            [forward.stride(0) | (inverse.stride(0) << 32),
+            [token_stride | (inverse.stride(0) << 32),
              addresses.stride(0) | (min(history, forward.shape[1]) << 32),
              inputs.model_output_rows.data_ptr(), self.logical.data_ptr(), self.physical.data_ptr(),
              self.sfa.data_ptr() if width != 1 else 0, self.errors.data_ptr(), width | (lane << 32)],

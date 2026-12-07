@@ -104,9 +104,14 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     pipe.Destroy();
     if ASCEND_IS_AIV {
         if (block >= schedule.FirstPostVector()) {
-            RunPost(args, reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather),
-                    reinterpret_cast<__gm__ const lifetchv2::OwnerStateLayout*>(ownerState),
-                    schedule, block - schedule.FirstPostVector(), history, tailStride);
+            const auto owners = reinterpret_cast<__gm__ const lifetchv2::OwnerStateLayout*>(ownerState);
+            const auto descriptors = reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather);
+            const uint32_t lane = block - schedule.FirstPostVector();
+            if (owners && (owners->tokenStride & lifetchv2::kCompactTokenMap)) {
+                RunPost<int16_t>(args, descriptors, owners, schedule, lane, history, tailStride);
+            } else {
+                RunPost<uint32_t>(args, descriptors, owners, schedule, lane, history, tailStride);
+            }
         }
     }
 #endif
