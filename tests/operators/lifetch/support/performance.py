@@ -15,7 +15,7 @@ TOKEN_BYTES = 656
 TOPK = 2048
 
 
-def profile_graph_batch(torch, graph, *, calls, folder, serial=False, transport='urma', stream=None):
+def capture_graph_events(torch, graph, *, calls, folder, stream=None):
     """Measure one already-warmed graph once, with events and profiler together.
 
     The caller owns independent mutable state for every captured invocation.
@@ -26,7 +26,6 @@ def profile_graph_batch(torch, graph, *, calls, folder, serial=False, transport=
     from pathlib import Path
     import torch_npu
     from torch.profiler import record_function
-    from diagnostics import account, account_native, account_ubmem
     from reporting import atomic_json
 
     if calls < 1:
@@ -55,6 +54,16 @@ def profile_graph_batch(torch, graph, *, calls, folder, serial=False, transport=
     profiler.export_chrome_trace(str(trace_path.resolve()))
     trace = json.loads(trace_path.read_text())
     events = trace['traceEvents'] if isinstance(trace, dict) else trace
+    return events, name, elapsed, trace_path
+
+
+def profile_graph_batch(torch, graph, *, calls, folder, serial=False, transport='urma', stream=None):
+    """Capture and attribute one profiled graph using the original stage definitions."""
+    from diagnostics import account, account_native, account_ubmem
+    from reporting import atomic_json
+
+    events, name, elapsed, trace_path = capture_graph_events(
+        torch, graph, calls=calls, folder=folder, stream=stream)
     if serial:
         accounting = account_native(events, name, elapsed)
     elif transport == 'ubmem':
@@ -64,7 +73,7 @@ def profile_graph_batch(torch, graph, *, calls, folder, serial=False, transport=
     accounting['event_us'] = elapsed
     result = split_graph_invocations(accounting, calls, serial=serial)
     result['trace'] = str(trace_path)
-    atomic_json(folder / 'graph_profile.json', result)
+    atomic_json(trace_path.parent / 'graph_profile.json', result)
     return result
 
 

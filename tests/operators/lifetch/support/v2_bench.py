@@ -19,6 +19,7 @@ DIM = 128
 ENTITY_BYTES = 192
 QUEUE_BYTES = 64
 POST_TRACE_WORD = 23
+BINDING_WORDS = 32
 
 
 class ReplayPayload:
@@ -31,6 +32,23 @@ class ReplayPayload:
     def __getitem__(self, index):
         row, ids = index
         return self.torch.from_numpy(self.pages.token_payload(row, ids.numpy()))
+
+
+def score_binding_words(inputs, query_ends, work, post_state, templates, output_stride, resident, lru_count,
+                        candidate_bitmap=None, row_owners=None, tail_bounds=None, slot_step=1):
+    """Pack the C++ ScoreBindings ABI identically for one-call and ten-call graphs."""
+    if len(inputs) != 11 or len(work) != 11:
+        raise ValueError("LIFetchV2 requires eleven score pointers and eleven work pointers")
+    return [
+        *(tensor.data_ptr() for tensor in inputs),
+        query_ends.data_ptr() if query_ends is not None else 0,
+        *(tensor.data_ptr() for tensor in work),
+        0, post_state.data_ptr(), templates.data_ptr(),
+        TOKEN_BYTES | (output_stride << 32), resident | (lru_count << 32),
+        candidate_bitmap.data_ptr() if candidate_bitmap is not None else 0,
+        row_owners.data_ptr() if row_owners is not None else 0,
+        tail_bounds.data_ptr() if tail_bounds is not None else 0, slot_step,
+    ]
 
 
 def v2_timeline(trace, visible, counts, batch_per_round, groups):
@@ -188,7 +206,17 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     block_bytes = PAGE * TOKEN_BYTES
     page_count = pages if replay is None else replay_pages.page_count
 
-    launch = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch
+    packed = getattr(config, "pr55_packed", False)
+    arm = getattr(config, "pr55_arm", None) if packed else None
+    if packed and (replay is None or arm not in ("fused", "serial") or diagnostic_folder is None
+                   or slot_case or service_output or getattr(config, "follower_gather", False) or stateful):
+        raise ValueError("Packed Q4 replay requires a real capture, a dense stateless arm and a diagnostic folder")
+    library_handle = ctypes.CDLL(str(config.library.resolve()))
+    if packed:
+        library_handle.lifetch_v2_binding_words.restype = ctypes.c_uint32
+        if library_handle.lifetch_v2_binding_words() != BINDING_WORDS:
+            raise RuntimeError("This packed replay requires the mainline 32-word ScoreBindings ABI")
+    launch = library_handle.lifetch_v2_launch
     launch.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_uint32] * 5
     launch.restype = ctypes.c_int
     copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
@@ -205,7 +233,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             batch_get_token_bytes=TOKEN_BYTES, batch_get_tokens_per_block=PAGE,
             device_id=config.device, transport_mode="urma", default_get=get, default_put=put,
             get_resources=[(get, kvaf.ExecutionResources(
-                cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o")))],
+                cores=2 if arm == "serial" else lanes, jettys=1,
+                kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o")))],
             put_resources=[(put, kvaf.ExecutionResources(
                 cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_put_kernels.o")))],
         )
@@ -251,48 +280,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         addresses = page_addresses.masked_fill(expanded.valid.reshape(-1, 1) == 0, 0).reshape(batch, history)
         if tail_capacity:
             addresses[:, tail_begin:tail_end].zero_()
-        output = torch.zeros(((max(owners) + 1) * output_stride * slot_step, TOKEN_BYTES),
-                             dtype=torch.uint8, device=device)
-        row_owners = (torch.tensor(owners, dtype=torch.int32, device=device)
-                      if owner_addressed or service_output else None)
-        tail_bounds = (torch.tensor([[tail_begin, tail_end]] * batch, dtype=torch.int32, device=device)
-                       if tail_capacity else None)
-        lease = runtime.begin_get_graph(get, output, 1, stream)
-        resources = runtime.get_graph_urma_resources(lease)
-        if resources["worker_count"] != lanes or resources["jettys_per_core"] != 1:
-            raise RuntimeError("V2 requires one exclusive Jetty per post AIV")
 
         def words(values):
             return torch.tensor(values, dtype=torch.int64, device=device)
 
         def scratch(shape, fill=-1):
             return torch.full(shape, fill, dtype=torch.int32, device=device)
-
-        entities = resources["device_channel_entity"]
-        queues = resources["device_queue_state"]
-        snapshot = ctypes.create_string_buffer(lanes * ENTITY_BYTES)
-        code = copy(snapshot, len(snapshot), entities, len(snapshot), 2)
-        if code:
-            raise RuntimeError(f"KVAF entity read failed ({code})")
-        jetty_fields, template_bytes = [], bytearray()
-        for lane in range(lanes):
-            entity = struct.unpack_from("<24Q", snapshot, lane * ENTITY_BYTES)
-            delta = entity[17] - entity[1] if entity[17] else 0
-            entity_address = entities + lane * ENTITY_BYTES
-            queue_address = queues + lane * QUEUE_BYTES
-            jetty_fields.extend([entity_address, queue_address])
-            fields = struct.unpack_from("<48I", snapshot, lane * ENTITY_BYTES)
-            template = bytearray(128)
-            struct.pack_into("<9I", template, 4, 6 << 8,
-                             (fields[20] & 0xffffff) | 0x1000000, fields[6] & 0xfffff,
-                             *fields[22:26], fields[7], 0)
-            struct.pack_into("<QIIQ", template, 40, delta & ((1 << 64) - 1),
-                             TOKEN_BYTES, fields[12], entity[4])
-            struct.pack_into("<I", template, 68, fields[19])
-            struct.pack_into("<Q", template, 96, entity[7])
-            template_bytes.extend(template)
-        jettys = words(jetty_fields)
-        templates = torch.frombuffer(template_bytes, dtype=torch.int32).to(device)
 
         def fp8(*shape):
             raw = torch.rand(shape).to(torch.float8_e4m3fn).view(torch.uint8)
@@ -338,21 +331,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             query_ends = upload(visible.astype(np.int32))
             klength = upload(lengths.reshape(-1).astype(np.int32))
             page_table = torch.arange(batch * pages, dtype=torch.int32, device=device).reshape(batch, pages)
-        scores = torch.empty((batch, QUERIES, history), dtype=torch.int16, device=device)
-        ready = torch.empty((batch, 2 * config.aic_count, 16),
-                            dtype=torch.int64, device=device)
-        post_state = scratch((batch, 29, 32))
-        selected = scratch((batch, QUERIES, TOPK))
-        mapping = scratch((batch, history))
         max_seeded_slots = 0
-        pending = scratch((batch, history))
-        tokens = scratch((batch, QUERIES, TOPK))
-        destinations = scratch(tokens.shape)
-        slots = scratch(selected.shape)
-        status = scratch((batch, 32))
-        misses = scratch(status.shape)
-        inverse = scratch((batch, resident))
-
         initial_map = torch.full((batch, history), -1, dtype=torch.int32)
         initial_inverse = torch.full((batch, resident), -1, dtype=torch.int32)
         if replay is not None:
@@ -380,11 +359,63 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             seed_ids = []
         for row, ids in enumerate(seed_ids):
             if tail_capacity:
-                ids = ids[ids < tail_begin][1:]  # Keep one genuine DDR miss alongside the ABC hits.
+                # Keep one genuine DDR miss alongside the ABC hits.
+                ids = seed_ids[row] = ids[ids < tail_begin][1:]
             count = ids.numel()
             initial_map[row, ids] = torch.arange(count, dtype=torch.int32)
             initial_inverse[row, :count] = ids.to(torch.int32)
             max_seeded_slots = max(max_seeded_slots, count)
+        initial_map_device = initial_map.to(device)
+        initial_inverse_device = initial_inverse.to(device)
+        native_inputs = (query, key, weights, qscale, kscale, qlength, klength, page_table)
+        if arm == "serial":
+            from pr55_serial import run_packed_serial
+            return run_packed_serial(config, torch, runtime, expanded, device, payload,
+                                     native_inputs, initial_map_device, initial_inverse_device,
+                                     max_seeded_slots, resident, sparse_mode,
+                                     diagnostic_folder=diagnostic_folder, replay=replay)
+
+        calls = 10 if packed else 1
+        output_tokens = calls * (max(owners) + 1) * output_stride * slot_step
+        output = torch.zeros((output_tokens, TOKEN_BYTES), dtype=torch.uint8, device=device)
+        row_owners = (torch.tensor(owners, dtype=torch.int32, device=device)
+                      if owner_addressed or service_output else None)
+        tail_bounds = (torch.tensor([[tail_begin, tail_end]] * batch, dtype=torch.int32, device=device)
+                       if tail_capacity else None)
+        lease = runtime.begin_get_graph(get, output, 1, stream)
+        resources = runtime.get_graph_urma_resources(lease)
+        if resources["worker_count"] != lanes or resources["jettys_per_core"] != 1:
+            raise RuntimeError("V2 requires one exclusive Jetty per post AIV")
+
+        entities = resources["device_channel_entity"]
+        queues = resources["device_queue_state"]
+        snapshot = ctypes.create_string_buffer(lanes * ENTITY_BYTES)
+        code = copy(snapshot, len(snapshot), entities, len(snapshot), 2)
+        if code:
+            raise RuntimeError(f"KVAF entity read failed ({code})")
+        jetty_fields, template_bytes = [], bytearray()
+        for lane in range(lanes):
+            entity = struct.unpack_from("<24Q", snapshot, lane * ENTITY_BYTES)
+            if packed and (entity[4] == 0 or entity[5] < output.numel()):
+                raise ValueError(f"Jetty {lane} does not cover all ten KV destinations")
+            delta = entity[17] - entity[1] if entity[17] else 0
+            entity_address = entities + lane * ENTITY_BYTES
+            queue_address = queues + lane * QUEUE_BYTES
+            jetty_fields.extend([entity_address, queue_address])
+            fields = struct.unpack_from("<48I", snapshot, lane * ENTITY_BYTES)
+            template = bytearray(128)
+            struct.pack_into("<9I", template, 4, 6 << 8,
+                             (fields[20] & 0xffffff) | 0x1000000, fields[6] & 0xfffff,
+                             *fields[22:26], fields[7], 0)
+            struct.pack_into("<QIIQ", template, 40, delta & ((1 << 64) - 1),
+                             TOKEN_BYTES, fields[12], entity[4])
+            struct.pack_into("<I", template, 68, fields[19])
+            struct.pack_into("<Q", template, 96, entity[7])
+            template_bytes.extend(template)
+        jettys = words(jetty_fields)
+
+        for row, ids in enumerate(seed_ids):
+            count = ids.numel()
             base = owners[row] * output_stride
             output[base * slot_step:(base + count) * slot_step:slot_step].copy_(payload[row, ids].to(device))
             if tail_capacity:
@@ -412,8 +443,27 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             candidate_bitmap = bitmap_words.to(device)
         lru_count = candidates.numel()
         lru = candidates.repeat(batch, 1).to(device)
-        initial_map_device = initial_map.to(device)
-        initial_inverse_device = initial_inverse.to(device)
+        if packed:
+            from pr55_fused import run_packed_v2
+            return run_packed_v2(config, torch, device, stream, launch, replay, payload,
+                                 native_inputs, query_ends, addresses, jettys, template_bytes,
+                                 output, lru, initial_map, initial_inverse, initial_map_device,
+                                 initial_inverse_device, size, lanes, diagnostic_folder)
+
+        templates = torch.frombuffer(template_bytes, dtype=torch.int32).to(device)
+        scores = torch.empty((batch, QUERIES, history), dtype=torch.int16, device=device)
+        ready = torch.empty((batch, 2 * config.aic_count, 16),
+                            dtype=torch.int64, device=device)
+        post_state = scratch((batch, 29, 32))
+        selected = scratch((batch, QUERIES, TOPK))
+        mapping = scratch((batch, history))
+        pending = scratch((batch, history))
+        tokens = scratch((batch, QUERIES, TOPK))
+        destinations = scratch(tokens.shape)
+        slots = scratch(selected.shape)
+        status = scratch((batch, 32))
+        misses = scratch(status.shape)
+        inverse = scratch((batch, resident))
 
         owner_state = None
         if service_output:
@@ -455,16 +505,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             launch_model.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_uint32] * 8
             launch_model.restype = ctypes.c_int
 
-        inputs = (query, key, weights, qscale, kscale, qlength, klength, page_table, scores, ready, selected)
+        inputs = (*native_inputs, scores, ready, selected)
         work = (mapping, lru, pending, tokens, destinations, slots, status, misses, addresses, inverse, jettys)
-        binding = words([*(tensor.data_ptr() for tensor in inputs), query_ends.data_ptr() if query_ends is not None else 0,
-                         *(tensor.data_ptr() for tensor in work),
-                         0,
-                         post_state.data_ptr(), templates.data_ptr(),
-                         TOKEN_BYTES | (output_stride << 32), resident | (lru_count << 32),
-                         candidate_bitmap.data_ptr() if candidate_bitmap is not None else 0,
-                         row_owners.data_ptr() if row_owners is not None else 0,
-                         tail_bounds.data_ptr() if tail_bounds is not None else 0, slot_step])
+        binding = words(score_binding_words(
+            inputs, query_ends, work, post_state, templates, output_stride, resident, lru_count,
+            candidate_bitmap, row_owners, tail_bounds, slot_step,
+        ))
 
         gather_output = None
         if slot_case in {"owner_interleaved", "abc_without_ddr"} or getattr(config, "follower_gather", False):
