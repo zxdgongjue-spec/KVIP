@@ -341,3 +341,21 @@ The benchmark itself may have been launched from a different worktree than the m
 6. Remove the redundant bitmap clear only under the verified reset-launch contract. Then repeat OFF/ON with more measured replays before expanding the matrix.
 
 **Decision:** correctness PASS and positive Prefetch admission are confirmed. Keep the feature opt-in and PR draft. Do not merge until the source-provenance, staged timing, and repeated-run performance gates pass.
+
+## 14. Trace-only Prefetch stage instrumentation added
+
+**Commit series:** based on the source audit; latest instrumentation commit is `c4364eb878d97f79d43dc27b6275dfc5bd20dbe4`.
+
+The following diagnostics were added without changing the size or offsets of the existing device ABI structures:
+
+- `PrefetchCandidateState::reserved[0]`: candidate build duration.
+- `reserved[1]`: previous queue drain duration.
+- `reserved[2]`: budget calculation duration.
+- `reserved[3]`: address validation plus slot reservation duration.
+- `reserved[4]`: template load, descriptor preparation, WQE submission and publication duration.
+- `PostTrace::prefetchTicks` (the previous reserved 64-bit word at the same offset): per-Q span from after `TopKReady` through `PrefetchComplete`, including Q-lane waiting.
+- `v2_bench.py` now exports these fields under `prefetch_timing` in the diagnostic `v2_timeline.json`.
+
+Instrumentation is guarded by the existing optional `postTrace` pointer. Normal performance runs with tracing disabled should not execute the added cycle reads or write the stage counters.
+
+**Not yet A5-compiled or runtime-verified.** The next run must use the exact source root identified from the previous `worker.log`, verify the built `liblifetchv2_bridge.so` path/SHA and LIDU vendor path, then run one BS1 `diagnose --level 1` case. Diagnostic timings are for attribution only; rerun the ordinary untraced benchmark for performance acceptance.
