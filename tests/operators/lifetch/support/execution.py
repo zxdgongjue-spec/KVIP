@@ -169,6 +169,12 @@ def run_worker(args, run):
     if not paths:
         raise RuntimeError("Build first: bash scripts/build.sh")
     os.environ["ASCEND_CUSTOM_OPP_PATH"] = ":".join([*paths, *filter(None, [os.environ.get("ASCEND_CUSTOM_OPP_PATH")])])
+    for vendor in paths:
+        library = Path(vendor) / "op_api/lib/libcust_opapi.so"
+        with library.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        print(f"KVIP_LIDU_OPAPI path={library.resolve()} sha256={digest}", flush=True)
+    print("KVIP_ASCEND_CUSTOM_OPP_PATH=" + os.environ["ASCEND_CUSTOM_OPP_PATH"], flush=True)
     if args.soc is None:
         import acl
         import torch
@@ -200,6 +206,23 @@ def native_log(path):
         for fd, original in zip((1, 2), saved):
             os.dup2(original, fd)
             os.close(original)
+
+
+def report_loaded_runtime_maps(stage):
+    """Report the actual mapped LIFetchV2 bridge and LIDU OPP paths in this worker."""
+    maps = Path("/proc/self/maps")
+    try:
+        lines = maps.read_text(errors="replace").splitlines()
+    except OSError as error:
+        print(f"LOADED_RUNTIME_MAPS stage={stage} unavailable={error}", flush=True)
+        return
+    paths = sorted({
+        fields[-1]
+        for line in lines
+        if len(fields := line.split()) >= 6
+        and any(name in fields[-1] for name in ("libcust_opapi.so", "liblifetchv2_bridge.so"))
+    })
+    print(f"LOADED_RUNTIME_MAPS stage={stage} paths={paths}", flush=True)
 
 
 def worker_environment(kvaf_root, inherited=None, *, require_runtime=True):
@@ -299,6 +322,7 @@ def run_config(path, shared_pool=None):
     if getattr(config, 'operator', 'lifetch') == 'lifetchv2':
         from v2_bench import run_v2_bench
         code = run_v2_bench(config, path.parent)
+        report_loaded_runtime_maps("after_lifetchv2")
         atomic_json(path.parent / 'worker-result.json', dict(exit_code=code))
         return code
     if operation == 'real' or getattr(config, 'input', 'synthetic') == 'real':
