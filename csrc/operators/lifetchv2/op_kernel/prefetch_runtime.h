@@ -107,11 +107,11 @@ __aicore__ inline uint32_t BuildColdPrefetchCandidates(
     bool scanLimited = false;
     for (uint32_t rank = ext->prefetchRankStart; rank < maxValid && !scanLimited; ++rank) {
         for (uint32_t q = 0; q < 4; ++q) {
+            if (rank >= validCounts[q]) continue;
             if (boundedScan && count >= boundedLimit) {
                 scanLimited = true;
                 break;
             }
-            if (rank >= validCounts[q]) continue;
             const uint32_t token = PrefetchLoadU32(selected, (uint64_t(row) * 4 + q) * topk + rank);
             if (token >= history) {
                 ++invalid;
