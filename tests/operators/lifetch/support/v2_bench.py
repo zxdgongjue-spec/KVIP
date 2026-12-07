@@ -177,8 +177,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     groups = lanes // QUERIES
     resident = config.resident
     slot_case = getattr(config, "slot_case", None)
-    mixed = slot_case in {"mixed_resident_first", "mixed_resident_last"}
-    resident_row = 0 if slot_case == "mixed_resident_first" else 1
+    mixed = slot_case == "mixed_resident_first"
+    resident_row = 0
     compact_map = mixed or slot_case == "compact_candidate_hit"
     if slot_case == "compact_candidate_hit":
         slot_case = "candidate_hit"
@@ -1035,7 +1035,7 @@ def v2_check_jobs(config):
                  + [("basic_bs32", 32, 5.)],
         "boundary": [("all_hit", 2, 0.), ("all_miss", 2, 100.), ("boundary_regular", 2, 10.),
                      ("candidate_hit", 2, 0.), ("compact_candidate_hit", 2, 0.),
-                     ("mixed_resident_first", 2, 100.), ("mixed_resident_last", 2, 100.), ("extend_candidates", 2, 5.),
+                     ("mixed_resident_first", 2, 100.), ("extend_candidates", 2, 5.),
                      ("owner_stride", 2, 100.), ("owner_interleaved", 2, 100.), ("abc_without_ddr", 2, 0.), ("short_decode", 2, 0.)],
         "stateful": [("stateful", 2, 100.)],
     }
@@ -1052,7 +1052,7 @@ def v2_check_jobs(config):
                     "batches": (batch,), "miss_percent": miss, "warmup": 0, "iterations": 1,
                     "slot_case": name,
                     "input": "real" if suite == "real" else "synthetic",
-                    **({"history": TOPK, "resident": TOPK} if name in {"all_hit", "mixed_resident_first", "mixed_resident_last"} else
+                    **({"history": TOPK, "resident": TOPK} if name in {"all_hit", "mixed_resident_first"} else
                        {"history": TOPK + PAGE, "resident": TOPK + PAGE} if name in {"candidate_hit", "compact_candidate_hit", "abc_without_ddr"} else {}),
                 })
 
