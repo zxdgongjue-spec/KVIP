@@ -779,3 +779,116 @@ These CI results validate Host-side contracts/models only. They do not validate 
 9. Keep Prefetch opt-in. Do not yet remove the duplicate bitmap clear or change address reservation; measure the bounded scan first.
 
 **Current decision:** the stale sibling KVIP OPP contamination is resolved in R3. The dominant performance issue is now localized to full candidate generation before budget truncation. The bounded-prefix optimization is committed and Host CI passes, but A5 Device build/runtime verification remains open.
+
+
+## 22. A5 BS1 diagnostic r4 — bounded candidate scan validated; Address Reserve is the next bottleneck
+
+**Run date:** 2026-12-07  
+**Diagnostic output:** `/tmp/lifetchv2-prefetch-runtime-diagnose-20261207-r4/20261207_105630_56551_036000`  
+**Source commit tested:** `d8ffee1c5815f945ffaa32e00b15a3b1d4162b67`  
+**Pinned KVAF:** `54b5fd0b4703ed849467f357cfaca9f499236798`
+
+### 22.1 Preflight, build and correctness
+
+- Fast-forward to `d8ffee1`: PASS.
+- CODE_GATE and TRACE_GATE ancestry checks: PASS.
+- Host Contract: all prefetch ABI, queue ledger, namespace and policy model checks PASS.
+- Python syntax: PASS.
+- KVIP build with `--skip-kvaf-build --jobs 8`: exit 0.
+- KVAF server `127.0.0.1:54735`: reachable.
+- Runtime LIDU OPP artifact count: exactly one in the Runtime Worktree; SHA256 remains `05bdc9755f150f20ea56150fb5587e0c294c677f945cf04f826426b4d6df014d`.
+- Build output reports the newly built LIFetchV2 bridge at `build/lifetch/478c08805baffdb8358e/liblifetchv2_bridge.so`, SHA256 `48d0c6caf326446682c6915c97d01c11dff0e995bb07376abace85965d4896f8`. Older bridge artifacts remain in the build tree; the complete worker provenance line identifying the loaded bridge was omitted from the supplied console excerpt and must be retained in the next run.
+- Worker sanitizer reports removal of inherited Device Integration Worktree entries from `LD_LIBRARY_PATH` and `PYTHONPATH`.
+- BS1 diagnostic: exit 0; elapsed 14.1s.
+- Geometry unchanged: BS1, Q4, history=131072, resident=16384, miss=100%, Prefetch token limit=128, rank start=1024, post AIVs=8, batch-per-round=8, device=4, warmup=1, measured iterations=3.
+- Serial and V2 unique misses both equal 2,646.
+
+The R4 excerpt includes the sanitizer result and one Runtime OPP artifact, but omits the detailed stage-by-stage `RUNTIME_PROVENANCE` lines. Therefore, the sanitizer action is confirmed; the exact first OPP mapping stage in R4 is not independently confirmed from the excerpt. Preserve the full worker log for the next run.
+
+### 22.2 Bounded candidate scan: Device result PASS
+
+R4 reports:
+- `scan_limited=true`;
+- candidates=128;
+- admitted=128;
+- completed=128.
+
+The previous R3 full scan collected 1,863 cold candidates and then admitted only 128. R4 stops at the safe 128-candidate rank-major prefix. End-to-end correctness remains PASS and the unique-miss count remains identical to Serial.
+
+This validates that the bounded candidate scan is active in the A5 Device path, rather than only in the Host Model.
+
+### 22.3 Performance
+
+| Metric | R3 | R4 |
+|---|---:|---:|
+| Serial mean (us) | 367.26 | 376.88 |
+| Fused mean (us) | 2,774.96 | 613.28 |
+| Fused P50 (us) | 2,774.56 | 612.75 |
+| Fused P90 (us) | 2,776.32 | 614.76 |
+| Candidate build (ticks) | 2,318,402 | 149,585 |
+| Address reserve (ticks) | 161,242 | 157,855 |
+| LIDU interval (ticks) | 2,543,774 | 372,145 |
+
+Derived changes:
+- Candidate Build reduced by 93.55%.
+- LIDU interval reduced by 85.37%.
+- Fused mean reduced by 77.90% (about 4.53x faster than R3).
+- R4 Fused remains 62.73% slower than Serial in this one BS1 synthetic case. This is still diagnostic evidence, not performance acceptance.
+
+R4 Prefetch sub-stage timings:
+- Candidate Build: 149,585 ticks.
+- Queue Drain: 95 ticks.
+- Budget: 694 ticks.
+- Address Reserve: 157,855 ticks.
+- WQE Build + Submit: 15,769 ticks.
+- Q prefetch spans: 326,571 / 326,840 / 327,035 / 326,463 ticks.
+
+The five measured Prefetch sub-stages sum to 323,998 ticks. Address Reserve is now the largest sub-stage (48.72% of that sum), narrowly ahead of Candidate Build (46.17%). The full LIDU interval is 372,145 ticks; it also includes coordination and later miss preparation/packing/validation, so the five sub-stage sum is not expected to equal LIDU.
+
+### 22.4 Address Reserve code-path review
+
+In `RunPrefetchPostScoreChunk`, the current Address Reserve interval includes:
+
+1. Output/local-HBM and remote-DDR range validation.
+2. A loop over the admitted candidates that loads each token's remote address and checks the address range.
+3. `ReservePrefetchSlots` validation pass:
+   - candidate token and LRU physical slot bounds;
+   - `tokenToSlot[token]` is unmapped;
+   - `pendingSlots[token]` is unmapped;
+   - victim token and reverse `tokenToSlot[victim]` mapping are consistent.
+4. `ReservePrefetchSlots` publication pass:
+   - write `pendingSlots`, `uniqueTokens`, `destinations`, and per-slot reservation metadata;
+   - clean each individual `pendingSlots[token]` cache line.
+5. Cursor update and bulk cache cleans for cursor, unique tokens, destinations, and slot records.
+
+The aggregate R4 counter cannot yet identify which of these sub-stages dominates. Do not remove address checks, weaken victim/map validation, or batch cache maintenance until the internal timings identify the cost.
+
+### 22.5 Follow-up diagnostic instrumentation committed after R4
+
+Latest branch HEAD is now `710aa575fa478ca19323369aed0fe6461020d501`. It adds trace-only timing fields:
+
+- `address_validation_ticks`;
+- `slot_validation_ticks`;
+- `slot_publish_ticks`;
+- `slot_flush_ticks`.
+
+These counters are stored in the first `PrefetchSlotRecord`'s existing reserved words and read from the slot buffer after the diagnostic replay. The existing aggregate `address_reserve_ticks` is retained. The PrefetchSlotRecord size and alignment are unchanged; normal untraced execution does not write these trace counters.
+
+At this HEAD:
+- `host-contract`: PASS.
+- `kvaf-sqcq-host-model`: running at the time of the check.
+- No A5 Device build or runtime verification has yet been performed for the instrumentation commits.
+
+### 22.6 Next A5 gate
+
+1. Fast-forward the clean Runtime Worktree to `710aa575fa478ca19323369aed0fe6461020d501`.
+2. Run Host Contract and Python syntax gates.
+3. Rebuild KVIP LIDU OPP, Python extension and LIFetchV2 bridge against the same pinned KVAF root using `--skip-kvaf-build`. Do not modify or rebuild KVAF.
+4. Confirm the worker actually loads the new bridge SHA, not one of the stale bridge artifacts still present in the build tree.
+5. Repeat the same BS1 diagnostic geometry into a fresh output directory.
+6. Confirm correctness, unique misses, `scan_limited=true`, admitted=128 and completed=128.
+7. Extract the four new reservation sub-stage counters. Their sum should be close to the existing aggregate Address Reserve counter, allowing for counter placement and trace publication overhead.
+8. Only after identifying the dominant internal stage, design a single-variable optimization. Candidate options to evaluate include combining address validation with the reservation validation pass, and batching pending-slot cache maintenance; neither is approved for implementation until the new timing evidence is available.
+9. Keep Prefetch opt-in and do not expand to larger Batch until BS1's remaining regression is understood.
+
+**Current decision:** the bounded candidate scan is validated on A5 and removes most of the R3 regression. The next task is to decompose Address Reserve, not to further change candidate generation or KVAF.
