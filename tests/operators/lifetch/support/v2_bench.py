@@ -593,7 +593,30 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             submit(stream)
             stream.synchronize()
             trace_counts = check_status("diagnostic replay")
-            detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups)
+            trace_values = trace.cpu().tolist()
+            detail = v2_timeline(trace_values, visible.tolist(), trace_counts, size, groups)
+            if prefetch_enabled:
+                state_words = prefetch_resources["state"].cpu().numpy().view(np.uint32)
+                state_words = state_words.reshape(
+                    batch, prefetch_resources["state_stride_words"]
+                )
+                detail["prefetch_timing"] = []
+                for row in range(batch):
+                    header = state_words[row]
+                    detail["prefetch_timing"].append(dict(
+                        request=row + 1,
+                        candidates=int(header[2]),
+                        admitted=int(header[3]),
+                        completed=int(header[8]),
+                        candidate_build_ticks=int(header[11]),
+                        queue_drain_ticks=int(header[12]),
+                        budget_ticks=int(header[13]),
+                        address_reserve_ticks=int(header[14]),
+                        wqe_build_submit_ticks=int(header[15]),
+                        q_prefetch_span_ticks=[
+                            int(trace_values[row][q][14]) for q in range(QUERIES)
+                        ],
+                    ))
             if config.level == 3:
                 # Only the leader posts WQEs. Save counters from this replay.
                 post_breakdown = post_state[:, 0, 4:6].cpu().tolist()
