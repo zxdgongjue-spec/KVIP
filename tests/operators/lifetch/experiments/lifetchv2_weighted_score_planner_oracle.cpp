@@ -442,7 +442,7 @@ void testResourceGeometry() {
           clipped.scoreOutputBytes == q4.scoreOutputBytes,
           "resource geometry did not clip activeQ to Q4");
 
-    std::cout << "MODEL score_resource_geometry Q1..Q4=PASS\\n";
+    std::cout << "MODEL score_resource_geometry Q1..Q4=PASS\n";
 }
 
 void testThreeDimensionalModelTradeoff() {
@@ -500,7 +500,7 @@ void testThreeDimensionalModelTradeoff() {
               << " weighted_max_output_bytes=" << maxBytes(weightedResources)
               << " pair_max_output_bytes=" << maxBytes(pairResources)
               << '\n';
-    std::cout << "NOTE: resource geometry is a CPU model, not an A5 latency result.\\n";
+    std::cout << "NOTE: resource geometry is a CPU model, not an A5 latency result.\n";
 }
 
 void testExample() {
@@ -544,7 +544,7 @@ int main() {
         testExample();
 
         std::cout << "LIFETCHV2_WEIGHTED_SCORE_ORACLE_PASS "
-                     "uniform_cases=2048 mixed_cases=2000 alignment_cases=1\n";
+                     "uniform_cases=2048 mixed_cases=2000 alignment_cases=1 resource_geometry=5 resource_tradeoff=1\n";
         std::cout << "NOTE: CPU model only; not NPU latency.\n";
         return 0;
     } catch (const std::exception& e) {
