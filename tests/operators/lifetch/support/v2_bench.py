@@ -214,15 +214,22 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
     def upload_pages(runtime):
         runtime.link_to(config.kvaf_server)
+        report_runtime_provenance("v2_after_kvaf_link")
         runtime.initialize((page_count + 2) * block_bytes, block_bytes)
+        report_runtime_provenance("v2_after_kvaf_initialize")
         def source_batch(keys):
             if replay is None:
                 return source, [key * block_bytes for key in keys]
             data = torch.from_numpy(replay_pages.page_payload(keys)).to(device)
             return data, [i * block_bytes for i in range(len(keys))]
 
-        upload_kv_pages(runtime, stream, page_count, block_bytes, source_batch)
-        return runtime.prepare_access_table(list(range(page_count)))
+        upload_kv_pages(
+            runtime, stream, page_count, block_bytes, source_batch,
+            stage_callback=lambda stage: report_runtime_provenance(f"v2_kvaf_{stage}"))
+        report_runtime_provenance("v2_after_kvaf_upload_pages")
+        table = runtime.prepare_access_table(list(range(page_count)))
+        report_runtime_provenance("v2_after_kvaf_prepare_access_table")
+        return table
 
     def request_table(runtime, table):
         view = runtime.access_table_view(table, device="npu")
