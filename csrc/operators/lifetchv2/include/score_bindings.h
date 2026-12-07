@@ -16,13 +16,13 @@ struct alignas(128) PostTrace {
     uint64_t ready, start, topkDone, liduDone, postDone, cqDone, commitDone;
     uint64_t scoreBegin, scoreEnd;
     uint64_t topkLoad, topkSelect, topkMerge, topkWrite;
-    uint64_t firstWqe, reserved, topkDetail;
+    uint64_t firstWqe, prefetchTicks, topkDetail;
 };
 static_assert(sizeof(PostTrace) == 128);
 
 constexpr uint32_t kPostLineWords = 32;
 enum PostWord : uint32_t { Stage, Error, MissCount, CqError, TraceLoadTicks, TraceSubmitTicks };
-enum PostStage : uint32_t { Validated = 3, Posted, Completed, MappingCommitted };
+enum PostStage : uint32_t { TopKReady = 1, PrefetchComplete = 2, Validated = 3, Posted, Completed, MappingCommitted };
 
 struct ScoreBindings {
     uint64_t query;

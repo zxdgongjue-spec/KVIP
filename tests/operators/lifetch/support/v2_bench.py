@@ -163,9 +163,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     import kvaf
     import torch
     import torch_npu
-    from execution import gather_access_table, upload_kv_pages
+    from execution import gather_access_table, report_runtime_provenance, upload_kv_pages
     from performance import replay_graph_samples
 
+    report_runtime_provenance("v2_after_torch_npu_import")
     torch.npu.set_device(config.device)
     if replay is None:
         torch.manual_seed(config.seed)
@@ -180,9 +181,18 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     block_bytes = PAGE * TOKEN_BYTES
     page_count = pages if replay is None else replay_pages.page_count
 
-    launch = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch
+    library_handle = ctypes.CDLL(str(config.library.resolve()))
+    report_runtime_provenance("v2_after_bridge_load")
+    launch = library_handle.lifetch_v2_launch
     launch.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_uint32] * 5
     launch.restype = ctypes.c_int
+    prefetch_tokens = int(getattr(config, "prefetch_tokens", 0) or 0)
+    prefetch_enabled = prefetch_tokens > 0
+    prefetch_launch = None
+    if prefetch_enabled:
+        prefetch_launch = library_handle.lifetch_v2_prefetch_launch
+        prefetch_launch.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint32] * 5
+        prefetch_launch.restype = ctypes.c_int
     copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
     copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
                      ctypes.c_size_t, ctypes.c_int]
@@ -204,15 +214,22 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
     def upload_pages(runtime):
         runtime.link_to(config.kvaf_server)
+        report_runtime_provenance("v2_after_kvaf_link")
         runtime.initialize((page_count + 2) * block_bytes, block_bytes)
+        report_runtime_provenance("v2_after_kvaf_initialize")
         def source_batch(keys):
             if replay is None:
                 return source, [key * block_bytes for key in keys]
             data = torch.from_numpy(replay_pages.page_payload(keys)).to(device)
             return data, [i * block_bytes for i in range(len(keys))]
 
-        upload_kv_pages(runtime, stream, page_count, block_bytes, source_batch)
-        return runtime.prepare_access_table(list(range(page_count)))
+        upload_kv_pages(
+            runtime, stream, page_count, block_bytes, source_batch,
+            stage_callback=lambda stage: report_runtime_provenance(f"v2_kvaf_{stage}"))
+        report_runtime_provenance("v2_after_kvaf_upload_pages")
+        table = runtime.prepare_access_table(list(range(page_count)))
+        report_runtime_provenance("v2_after_kvaf_prepare_access_table")
+        return table
 
     def request_table(runtime, table):
         view = runtime.access_table_view(table, device="npu")
@@ -223,6 +240,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         return gather_access_table(view, page_ids, valid=valid)
 
     runtime = create_runtime()
+    report_runtime_provenance("v2_after_kvaf_runtime_create")
     if not callable(getattr(runtime, "get_graph_urma_resources", None)):
         raise RuntimeError("Use the KVAF build with KVIP's URMA graph-resource binding")
     lease = table = graph = None
@@ -237,6 +255,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             payload = ReplayPayload(torch, replay_pages)
             page_ids = torch.from_numpy(replay_pages.page_indices.astype(np.int64)).to(device)
         table = upload_pages(runtime)
+        report_runtime_provenance("v2_after_kvaf_upload_pages")
         expanded = request_table(runtime, table)
         offsets = torch.arange(PAGE, dtype=torch.int64, device=device) * TOKEN_BYTES
         page_addresses = expanded.addresses.to(torch.int64).reshape(-1, 1) + offsets
@@ -390,15 +409,89 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                          post_state.data_ptr(), templates.data_ptr(),
                          TOKEN_BYTES | (resident << 32), resident | (lru_count << 32)])
 
+        prefetch_resources = None
+        if prefetch_enabled:
+            candidate_capacity = TOPK
+            bitmap_words = (history + 31) // 32
+            state_stride_words = 16 + ((bitmap_words + 15) // 16) * 16
+            candidate_buffer = torch.empty((batch, candidate_capacity), dtype=torch.int32, device=device)
+            candidate_state = torch.empty((batch, state_stride_words), dtype=torch.int32, device=device)
+            slot_records = torch.empty((batch, candidate_capacity, 16), dtype=torch.int32, device=device)
+            queue_ledger = torch.empty((batch, 1, 16), dtype=torch.int32, device=device)
+            prefetch_bindings = torch.empty((32,), dtype=torch.int32, device=device)
+            extension = bytearray(128)
+            struct.pack_into("<8I", extension, 0,
+                             0x3246504C, 1, 128, 0, 1, 1, 0, 0)
+            struct.pack_into("<6Q", extension, 32,
+                             0, 0, candidate_buffer.data_ptr(), candidate_state.data_ptr(),
+                             slot_records.data_ptr(), queue_ledger.data_ptr())
+            struct.pack_into("<4I", extension, 80,
+                             candidate_capacity, lru_count, prefetch_tokens, prefetch_tokens)
+            struct.pack_into("<4I", extension, 96,
+                             prefetch_tokens, 64, 1, 1)
+            struct.pack_into("<2IQ", extension, 112,
+                             1, int(getattr(config, "prefetch_rank_start", 1024)), 0)
+            prefetch_bindings.copy_(
+                torch.from_numpy(np.frombuffer(extension, dtype=np.int32).copy()).to(device)
+            )
+            prefetch_resources = dict(
+                extension=prefetch_bindings, candidates=candidate_buffer,
+                state=candidate_state, slots=slot_records, ledger=queue_ledger,
+                candidate_capacity=candidate_capacity, state_stride_words=state_stride_words,
+            )
+
         def submit(on_stream):
-            code = launch(on_stream.npu_stream, binding.data_ptr(),
-                          batch, size, history, config.aic_count, lanes)
+            if prefetch_enabled:
+                code = prefetch_launch(on_stream.npu_stream, binding.data_ptr(),
+                                       prefetch_resources["extension"].data_ptr(),
+                                       batch, size, history, config.aic_count, lanes)
+            else:
+                code = launch(on_stream.npu_stream, binding.data_ptr(),
+                              batch, size, history, config.aic_count, lanes)
             if code:
                 raise RuntimeError(f"LIFetchV2 launch failed ({code})")
 
         def reset():
             mapping.copy_(initial_map_device)
             inverse.copy_(initial_inverse_device)
+
+        def check_prefetch_state(final_map, final_inverse):
+            if not prefetch_enabled:
+                return None
+            state_words = prefetch_resources["state"].cpu().numpy().view(np.uint32)
+            state_words = state_words.reshape(batch, prefetch_resources["state_stride_words"])
+            slot_words = prefetch_resources["slots"].cpu().numpy().view(np.uint32)
+            slot_words = slot_words.reshape(batch, prefetch_resources["candidate_capacity"], 16)
+            summary = []
+            for row in range(batch):
+                header = state_words[row]
+                if int(header[0]) != 1 or int(header[10]) != (history + 31) // 32:
+                    raise AssertionError(f"row {row} has an invalid Prefetch state header")
+                if int(header[7]) != 0:
+                    raise AssertionError(f"row {row} Prefetch runtime status={int(header[7])}")
+                admitted = int(header[3])
+                if admitted > prefetch_tokens or admitted > lru_count:
+                    raise AssertionError(f"row {row} exceeded Prefetch token/slot budget")
+                if int(header[8]) != admitted:
+                    raise AssertionError(f"row {row} CQ-completed count differs from admitted count")
+                if admitted:
+                    records = slot_words[row, :admitted, :]
+                    if np.any(records[:, 5] != 5):
+                        raise AssertionError(f"row {row} has a Prefetch slot that is not consumable")
+                    token_ids = records[:, 0].astype(np.int64)
+                    slot_ids = records[:, 1].astype(np.int64)
+                    if (np.any(token_ids < 0) or np.any(token_ids >= history) or
+                            np.any(slot_ids < 0) or np.any(slot_ids >= resident) or
+                            not np.array_equal(final_map[row, token_ids].astype(np.int64), slot_ids) or
+                            not np.array_equal(final_inverse[row, slot_ids].astype(np.int64), token_ids)):
+                        raise AssertionError(f"row {row} Prefetch mapping/slot commit mismatch")
+                summary.append(dict(
+                    candidates=int(header[2]), admitted=admitted,
+                    completed=int(header[8]), duplicates=int(header[5]),
+                    truncated=int(header[6]),
+                    scan_limited=bool(int(header[9]) & (1 << 31)),
+                ))
+            return summary
 
         def check_status(phase):
             counts = misses[:, 0].cpu().tolist()
@@ -432,8 +525,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         print(f"Running LIFetchV2, library={config.library.resolve()}, sha256={digest}, "
               f"BS={batch}, score AICs={config.aic_count - lanes // 2}, post AIVs={lanes}")
         reset()
+        report_runtime_provenance("v2_before_first_lifetchv2_submit")
         submit(stream)
         stream.synchronize()
+        report_runtime_provenance("v2_after_first_lifetchv2_submit")
         check_status("first warmup")
         capture = torch.npu.Stream(device=device)
         graph = torch.npu.NPUGraph()
@@ -460,6 +555,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         output = output.cpu().reshape(batch, resident, TOKEN_BYTES)
         final_map = mapping.cpu()
         final_inverse = inverse.cpu()
+        prefetch_summary = check_prefetch_state(final_map.numpy(), final_inverse.numpy())
         # LIv2 writes sortable unsigned keys. Compare score multisets to accept
         # any token at a tied cutoff while rejecting duplicate or lower ranks.
         sortable_scores = scores.cpu().to(torch.int32).bitwise_and(0xffff)
@@ -500,7 +596,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if not torch.equal(final_map[row], expected_map) or not torch.equal(final_inverse[row], expected_inverse):
                 raise AssertionError(f"row {row} committed inconsistent token and slot maps")
         fused = timing_summary(times)
-        publish_v2(fused, counts)
+        publish_v2(fused, counts, prefetch_summary)
         graph.reset()
         graph = None
         if diagnostic_folder is not None:
@@ -511,7 +607,41 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             submit(stream)
             stream.synchronize()
             trace_counts = check_status("diagnostic replay")
-            detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups)
+            trace_values = trace.cpu().tolist()
+            detail = v2_timeline(trace_values, visible.tolist(), trace_counts, size, groups)
+            if prefetch_enabled:
+                state_words = prefetch_resources["state"].cpu().numpy().view(np.uint32)
+                state_words = state_words.reshape(
+                    batch, prefetch_resources["state_stride_words"]
+                )
+                slot_trace_words = prefetch_resources["slots"].cpu().numpy().view(np.uint32)
+                slot_trace_words = slot_trace_words.reshape(
+                    batch, prefetch_resources["candidate_capacity"], 16
+                )
+                detail["prefetch_timing"] = []
+                for row in range(batch):
+                    header = state_words[row]
+                    reservation_trace = (
+                        slot_trace_words[row, 0, 8:12].astype(np.uint64).tolist()
+                        if int(header[3]) else [0, 0, 0, 0]
+                    )
+                    detail["prefetch_timing"].append(dict(
+                        request=row + 1,
+                        candidates=int(header[2]),
+                        admitted=int(header[3]),
+                        completed=int(header[8]),
+                        candidate_build_ticks=int(header[11]),
+                        queue_drain_ticks=int(header[12]),
+                        budget_ticks=int(header[13]),
+                        address_reserve_ticks=int(header[14]),
+                        address_slot_validation_ticks=reservation_trace[0],
+                        slot_publish_ticks=reservation_trace[2],
+                        slot_flush_ticks=reservation_trace[3],
+                        wqe_build_submit_ticks=int(header[15]),
+                        q_prefetch_span_ticks=[
+                            int(trace_values[row][q][14]) for q in range(QUERIES)
+                        ],
+                    ))
             if config.level == 3:
                 # Only the leader posts WQEs. Save counters from this replay.
                 post_breakdown = post_state[:, 0, 4:6].cpu().tolist()
@@ -555,7 +685,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             initial_map_device, initial_inverse_device, max_seeded_slots, resident, sparse_mode,
             diagnostic_folder=diagnostic_folder,
         )
-        return serial["timing"], serial["counts"]
+        return serial["timing"], serial["counts"], prefetch_summary
     except BaseException:
         # Preserve the original device failure if synchronization also fails
         # during teardown. Leave outstanding device state to process exit.
@@ -744,13 +874,19 @@ def run_v2_bench(config, directory):
                           replay_protocol="independent captured residency per round",
                           kv_payload="deterministic C8 KV for captured logical pages")
 
-        def publish_v2(timing, counts):
+        def publish_v2(timing, counts, prefetch_summary=None):
             report["timing"]["prototype_with_update"] = timing
             report["v2_misses"] = counts
+            if prefetch_summary is not None:
+                report["prefetch"] = dict(
+                    enabled=True, rank_start=int(getattr(case, "prefetch_rank_start", 1024)),
+                    token_limit=int(getattr(case, "prefetch_tokens", 0)),
+                    requests=prefetch_summary,
+                )
             atomic_json(folder / "completed_timings.json", report)
 
         try:
-            serial, counts = measure_v2_case(case, publish_v2, replay=replay, replay_pages=pages,
+            serial, counts, prefetch_summary = measure_v2_case(case, publish_v2, replay=replay, replay_pages=pages,
                                             stateful=getattr(config, "check_suite", None) == "stateful",
                                             diagnostic_folder=folder if config.mode == "diagnose" else None)
         except Exception as error:
@@ -758,6 +894,12 @@ def run_v2_bench(config, directory):
             raise
         report["timing"]["native_chain"] = serial
         report.update(execution="COMPLETED", correctness="PASS", serial_misses=counts)
+        if prefetch_summary is not None:
+            report["prefetch"] = dict(
+                enabled=True, rank_start=int(getattr(case, "prefetch_rank_start", 1024)),
+                token_limit=int(getattr(case, "prefetch_tokens", 0)),
+                requests=prefetch_summary,
+            )
         atomic_json(folder / "report.json", report)
         checks.append(dict(case=name, correctness="PASS"))
     if config.mode == "check":
