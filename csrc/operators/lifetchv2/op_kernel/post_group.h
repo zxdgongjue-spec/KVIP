@@ -340,12 +340,15 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
             return state->status;
         }
     }
+    const uint32_t addressValidationTicks = trace
+        ? uint32_t(GetSystemCycle() - stageBegin) : 0;
 
     uint32_t slotBase = 0;
     if (!ReservePrefetchSlots(ext, row, history, args->resident, slotCapacity,
             ext->generation, 0, allowance, lru,
             tokenToSlot, pendingSlots, slotToToken,
-            uniqueTokens, destinations, cursor, slotBase)) {
+            uniqueTokens, destinations, cursor, slotBase,
+            trace, addressValidationTicks)) {
         if (trace) state->reserved[3] = uint32_t(GetSystemCycle() - stageBegin);
         state->status = static_cast<uint32_t>(LiduStatus::InsufficientSlots);
         CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
