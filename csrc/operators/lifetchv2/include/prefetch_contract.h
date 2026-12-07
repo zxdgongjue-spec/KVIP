@@ -125,8 +125,9 @@ struct alignas(64) PrefetchSlotRecord {
     uint32_t state;
     uint32_t operation;
     uint32_t flags;
-    // In trace-only diagnostics, record[0].reserved[0..3] carry address,
-    // slot-validation, slot-publication and slot-flush ticks. Zero otherwise.
+    // In trace-only diagnostics, record[0].reserved[0] carries fused
+    // address+slot validation ticks; [1] is zero; [2] is slot publication;
+    // [3] is slot flush. These words are untouched in normal execution.
     uint32_t reserved[8];
 };
 static_assert(sizeof(PrefetchSlotRecord) == 64);
