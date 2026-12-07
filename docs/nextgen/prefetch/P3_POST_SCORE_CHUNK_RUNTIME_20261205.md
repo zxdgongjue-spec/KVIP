@@ -284,3 +284,60 @@ The current post trace records TopK, LIDU, post, CQ and commit timestamps, but d
 Instrument these sub-stages behind the existing diagnostic trace path (no always-on production timing overhead) before changing the algorithm. In parallel, inspect the saved Prefetch request counts to establish the actual admitted count and check whether the budget is being spent.
 
 **Decision:** keep Prefetch opt-in and do not merge/enable it in production yet. Preserve the legacy `lifetch_v2_launch` path. First establish a clean environment, confirm positive admission, and localize the approximately 2.56 ms incremental cost. Only then run a small controlled token-budget/rank-start sensitivity test and expand to BS4/BS16.
+
+## 13. Follow-up evidence: positive admission confirmed; candidate scan is the leading P1 target
+
+**Source:** user-provided A5 report.json and source audit of this branch.
+
+### 13.1 Prefetch admission is real
+
+The ON report contains:
+
+- candidates = 1,863
+- admitted = 128
+- completed = 128
+- duplicates = 2,233
+- truncated = 1,735
+
+Thus the configured 128-token Prefetch budget was exercised and all 128 requests reached CQ completion. This closes the earlier uncertainty about a possible zero-admission PASS.
+
+The candidate and duplicate counts sum to 4,096. With `prefetchRankStart=1024`, `TopK=2048`, and four queries, the current rank-major loop visits exactly `(2048-1024) * 4 = 4,096` query/rank positions. In this run, every visited position was either a newly discovered cold token or a duplicate; 1,735 of the 1,863 unique cold candidates were then discarded by the 128-token admission budget.
+
+### 13.2 Confirmed candidate-generation work amplification
+
+`BuildColdPrefetchCandidates` currently:
+1. Clears all `(history+31)/32 = 4,096` bitmap words using scalar volatile GM stores.
+2. Serially traverses all 4,096 rank-major query positions on the Q0 post lane.
+3. Performs token-map, pending-map, and bitmap checks and exports all 1,863 unique candidates.
+4. Only after returning does `RunPrefetchPostScoreChunk` compute the queue-aware budget and reduce the usable set to 128.
+
+The Q1–Q3 post lanes wait at `PrefetchComplete` while Q0 performs this work. This is a strong, source-backed performance hypothesis for the 2.56 ms fused-path regression, not yet a measured attribution.
+
+### 13.3 Confirmed redundant bitmap initialization
+
+The host `lifetch_v2_prefetch_launch` always launches `lifetch_v2_reset_prefetch` before the Prefetch operator. That reset kernel zeros the full candidate-state allocation, including the bitmap. `BuildColdPrefetchCandidates` then clears the same 4,096 bitmap words again.
+
+This duplicate clear is avoidable under the current host-launch contract. Remove it only while preserving the reset-before-prefetch launch invariant and adding a regression that exercises repeated graph replay.
+
+The reset kernel also zeros the entire slot-record allocation (2,048 × 16 words = 128 KiB) and queue-ledger allocation. The current check reads only the first `admittedCount` slot records, and the queue record is populated before use. These clears are additional optimization candidates, but should be removed only after auditing all failure and no-admission paths.
+
+### 13.4 Timing interpretation
+
+The ON/OFF fused means differ by 2,560.49 us. Native-chain P50 is 376.36 us ON versus 403.19 us OFF; OFF native-chain mean is distorted by a single 1,824.88 us sample. The dominant regression is therefore isolated to the measured fused prototype path, not demonstrated in the separate native-chain timing.
+
+### 13.5 Environment/source provenance is not yet clean
+
+The user sourced `/tmp/KVIP-prefetch-runtime-20261205/scripts/env.sh`; it returned 1 with `Build KVIP first`. The script requires exactly one `csrc/operators/lidu/_custom_opp/vendors/*/op_api/lib/libcust_opapi.so` under that worktree. The inherited `ASCEND_CUSTOM_OPP_PATH` instead points to `/tmp/KVIP-prefetch-device-integration-20261205/...`.
+
+The benchmark itself may have been launched from a different worktree than the manually checked `WT`; `run_v2_bench` builds/loads the LIFetchV2 bridge from the invoking source root and prints its absolute library path and SHA-256 in `cases/bench/worker.log`. Until that log and `cases/bench/config.json` are checked, do not claim the timed binary and LIDU vendor library came from one pinned worktree. The measured result is valid as an observed run, but source provenance remains unverified.
+
+### 13.6 Next engineering gate
+
+1. Recover `cases/bench/worker.log` and `cases/bench/config.json`; record the exact source root, branch, HEAD, LIFetchV2 bridge path/SHA, and all loaded LIDU vendor paths.
+2. Make environment initialization succeed for the exact source root; do not silently reuse a different worktree's OPP library.
+3. Add opt-in per-stage device-cycle counters using the existing `PrefetchCandidateState::reserved[5]` and `PostTrace::reserved` storage (no ABI-size change): candidate build, previous-queue drain, budget, address validation/reservation, WQE build/submit, and Q-lane wait.
+4. Rebuild and run the same BS1 fixture with diagnostic tracing. Keep trace disabled in the measured performance replay.
+5. After attribution, optimize candidate scan: preserve rank-major order but stop once a safe upper bound on the token allowance has been collected. The upper bound must include candidate/slot/request/transport/window limits and post-drain SQ/CQ capacity; do not simply hard-code 128.
+6. Remove the redundant bitmap clear only under the verified reset-launch contract. Then repeat OFF/ON with more measured replays before expanding the matrix.
+
+**Decision:** correctness PASS and positive Prefetch admission are confirmed. Keep the feature opt-in and PR draft. Do not merge until the source-provenance, staged timing, and repeated-run performance gates pass.
