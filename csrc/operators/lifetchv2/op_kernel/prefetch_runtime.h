@@ -189,7 +189,9 @@ __aicore__ inline bool ReservePrefetchSlots(
     __gm__ uint32_t* uniqueTokens,
     __gm__ uint32_t* destinations,
     __gm__ uint32_t* cursor,
-    uint32_t& slotBase) {
+    uint32_t& slotBase,
+    bool trace,
+    uint32_t addressValidationTicks) {
     auto candidates = reinterpret_cast<__gm__ uint32_t*>(ext->candidateBuffer) +
         uint64_t(row) * ext->candidateCapacity;
     auto records = GetPrefetchSlotRecords(ext, row);
@@ -198,7 +200,12 @@ __aicore__ inline bool ReservePrefetchSlots(
         return false;
     }
 
+    // The first slot record's reserved words carry trace-only sub-stage
+    // timings. They remain zero in normal (untraced) execution.
+    if (trace) records[0].reserved[0] = addressValidationTicks;
+
     // Validate the entire reservation before changing any pending state.
+    uint64_t traceBegin = trace ? GetSystemCycle() : 0;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t token = PrefetchLoadU32(candidates, i);
         const uint32_t physical = PrefetchLoadU32(lru, slotBase + i);
@@ -213,7 +220,9 @@ __aicore__ inline bool ReservePrefetchSlots(
             return false;
         }
     }
+    if (trace) records[0].reserved[1] = uint32_t(GetSystemCycle() - traceBegin);
 
+    traceBegin = trace ? GetSystemCycle() : 0;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t token = PrefetchLoadU32(candidates, i);
         const uint32_t physical = PrefetchLoadU32(lru, slotBase + i);
@@ -235,7 +244,9 @@ __aicore__ inline bool ReservePrefetchSlots(
         CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(pendingSlots + token),
             sizeof(uint32_t));
     }
+    if (trace) records[0].reserved[2] = uint32_t(GetSystemCycle() - traceBegin);
 
+    traceBegin = trace ? GetSystemCycle() : 0;
     PrefetchStoreU32(cursor, 0, slotBase + count);
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(cursor), sizeof(uint32_t));
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(uniqueTokens + slotBase),
@@ -244,6 +255,7 @@ __aicore__ inline bool ReservePrefetchSlots(
         uint64_t(count) * sizeof(uint32_t));
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(records),
         uint64_t(count) * sizeof(PrefetchSlotRecord));
+    if (trace) records[0].reserved[3] = uint32_t(GetSystemCycle() - traceBegin);
     return true;
 }
 
