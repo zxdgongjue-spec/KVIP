@@ -438,45 +438,67 @@ set +o pipefail
 
 WT=/tmp/KVIP-prefetch-runtime-20261205
 BRANCH=work/lifetchv2-prefetch-runtime-20261205
-EXPECTED=39afedeace1ce866b2e1fd9b1a2c0db398347632
+CODE_GATE=5fee168bd3495605efade63566d3fc1dfd831041
 KVAF=/tmp/KVAF-prefetch-p1-pinned-54b5fd0-20261205
 KVAF_REV=54b5fd0b4703ed849467f357cfaca9f499236798
 CANN=/usr/local/Ascend/cann-9.2.1
 PY=/usr/local/python3.12.13/bin/python3
 FLA=/usr/local/python3.12.13/lib/python3.12/site-packages/fla_npu/opp/vendors/fla_npu_transformer
 
-git -C "$WT" status --short
-git -C "$WT" fetch origin "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
-git -C "$WT" merge --ff-only "origin/$BRANCH"
-test "$(git -C "$WT" rev-parse HEAD)" = "$EXPECTED"
-test "$(git -C "$KVAF" rev-parse HEAD)" = "$KVAF_REV"
-test -f "$KVAF/build-npu/bin/kvaf_execute_batch_get_kernels.o"
-test -f "$KVAF/build-npu/bin/kvaf_execute_batch_put_kernels.o"
-test -d "$FLA"
-
-source "$CANN/set_env.sh"
-CANN_RC=$?
-if [ "$CANN_RC" -ne 0 ]; then
-    echo "STOP: CANN_ENV_FAILED=$CANN_RC"
+DIRTY=$(git -C "$WT" status --porcelain)
+if [ -n "$DIRTY" ]; then
+    echo "STOP: RUNTIME_WORKTREE_DIRTY"
 else
-    export PATH="$(dirname "$PY"):$PATH"
-    export ASCEND_CUSTOM_OPP_PATH="$FLA:$FLA/op_api/lib"
-    PYTHON="$PY" "$PY" "$WT/scripts/build.py"         --kvaf-root "$KVAF" --skip-kvaf-build         --cann "$CANN" --soc Ascend950DT_9582 --jobs 8
-    BUILD_RC=$?
-    echo "KVIP_BUILD_RC=$BUILD_RC"
-fi
+    git -C "$WT" fetch origin "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+    FETCH_RC=$?
+    if [ "$FETCH_RC" -eq 0 ]; then
+        git -C "$WT" merge --ff-only "origin/$BRANCH"
+        MERGE_RC=$?
+    else
+        MERGE_RC=99
+    fi
 
-if [ "$CANN_RC" -eq 0 ] && [ "$BUILD_RC" -eq 0 ]; then
-    echo "===== LOCAL LIDU OPP ====="
-    find "$WT/csrc/operators/lidu/_custom_opp/vendors"         -path '*/op_api/lib/libcust_opapi.so' -type f -print
-    find "$WT/csrc/operators/lidu/_custom_opp/vendors"         -path '*/op_api/lib/libcust_opapi.so' -type f -exec sha256sum {} \;
+    CURRENT_BRANCH=$(git -C "$WT" branch --show-current)
+    CURRENT_HEAD=$(git -C "$WT" rev-parse HEAD)
+    git -C "$WT" merge-base --is-ancestor "$CODE_GATE" HEAD
+    CODE_GATE_RC=$?
 
-    source "$WT/scripts/env.sh"
-    echo "KVIP_ENV_RC=$?"
-    echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"
-    echo "===== LIFETCHV2 BRIDGE ====="
-    find "$WT/build/lifetch" -name liblifetchv2_bridge.so -type f -print
-    find "$WT/build/lifetch" -name liblifetchv2_bridge.so -type f -exec sha256sum {} \;
+    KVAF_HEAD=$(git -C "$KVAF" rev-parse HEAD 2>/dev/null)
+    if [ "$FETCH_RC" -ne 0 ] || [ "$MERGE_RC" -ne 0 ] ||
+       [ "$CURRENT_BRANCH" != "$BRANCH" ] || [ "$CODE_GATE_RC" -ne 0 ] ||
+       [ "$KVAF_HEAD" != "$KVAF_REV" ] ||
+       [ ! -f "$KVAF/build-npu/bin/kvaf_execute_batch_get_kernels.o" ] ||
+       [ ! -f "$KVAF/build-npu/bin/kvaf_execute_batch_put_kernels.o" ] ||
+       [ ! -d "$FLA" ]; then
+        echo "STOP: SOURCE_OR_KVAF_PREFLIGHT_FAILED"
+        echo "BRANCH=$CURRENT_BRANCH HEAD=$CURRENT_HEAD KVAF_HEAD=$KVAF_HEAD"
+    else
+        source "$CANN/set_env.sh"
+        CANN_RC=$?
+        if [ "$CANN_RC" -ne 0 ]; then
+            echo "STOP: CANN_ENV_FAILED=$CANN_RC"
+        else
+            export PATH="$(dirname "$PY"):$PATH"
+            export ASCEND_CUSTOM_OPP_PATH="$FLA:$FLA/op_api/lib"
+            PYTHON="$PY" "$PY" "$WT/scripts/build.py" --kvaf-root "$KVAF" --skip-kvaf-build --cann "$CANN" --soc Ascend950DT_9582 --jobs 8
+            BUILD_RC=$?
+            echo "KVIP_BUILD_RC=$BUILD_RC"
+
+            if [ "$BUILD_RC" -eq 0 ]; then
+                echo "===== LOCAL LIDU OPP ====="
+                find "$WT/csrc/operators/lidu/_custom_opp/vendors" -path '*/op_api/lib/libcust_opapi.so' -type f -print
+                find "$WT/csrc/operators/lidu/_custom_opp/vendors" -path '*/op_api/lib/libcust_opapi.so' -type f -exec sha256sum {} +
+
+                source "$WT/scripts/env.sh"
+                ENV_RC=$?
+                echo "KVIP_ENV_RC=$ENV_RC"
+                echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"
+                echo "===== LIFETCHV2 BRIDGE ====="
+                find "$WT/build/lifetch" -name liblifetchv2_bridge.so -type f -print
+                find "$WT/build/lifetch" -name liblifetchv2_bridge.so -type f -exec sha256sum {} +
+            fi
+        fi
+    fi
 fi
 )
 ```
@@ -499,20 +521,12 @@ if [ -e "$OUT" ]; then
     echo "STOP: OUTPUT_ALREADY_EXISTS=$OUT"
 else
     cd "$WT"
-    PYTHONUNBUFFERED=1 "$PY" tests/operators/lifetch/test_lifetch.py diagnose \
-        --operator lifetchv2 --transport urma --input synthetic \
-        --kvaf-root "$KVAF" --kvaf-server "$SERVER" --device 4 \
-        --batches 1 --batch-per-round 8 --post-aiv-count 8 \
-        --queries 4 --index-heads 32 --history 131072 --resident 16384 \
-        --miss-percent 100 --prefetch-tokens 128 --prefetch-rank-start 1024 \
-        --warmup 1 --iterations 3 --level 1 \
-        --output "$OUT" --timeout-seconds 900
+    PYTHONUNBUFFERED=1 "$PY" tests/operators/lifetch/test_lifetch.py diagnose --operator lifetchv2 --transport urma --input synthetic --kvaf-root "$KVAF" --kvaf-server "$SERVER" --device 4 --batches 1 --batch-per-round 8 --post-aiv-count 8 --queries 4 --index-heads 32 --history 131072 --resident 16384 --miss-percent 100 --prefetch-tokens 128 --prefetch-rank-start 1024 --warmup 1 --iterations 3 --level 1 --output "$OUT" --timeout-seconds 900
     echo "DIAG_RC=$?"
 fi
 
 echo "===== PROVENANCE ====="
-grep -R -nE 'Running LIFetchV2|KVIP_LIDU_OPAPI|KVIP_ASCEND_CUSTOM_OPP_PATH|LOADED_RUNTIME_MAPS' \
-    "$OUT" --include='worker.log' 2>/dev/null
+grep -R -nE 'Running LIFetchV2|KVIP_LIDU_OPAPI|KVIP_ASCEND_CUSTOM_OPP_PATH|LOADED_RUNTIME_MAPS' "$OUT" --include='worker.log' 2>/dev/null
 
 echo "===== DIAGNOSTIC ARTIFACTS ====="
 find "$OUT" -type f \( -name report.json -o -name v2_timeline.json -o -name worker.log \) -print
