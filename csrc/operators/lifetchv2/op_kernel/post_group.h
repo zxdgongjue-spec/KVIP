@@ -177,17 +177,67 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
     state->generation = ext->generation;
     state->epoch = 0;
     state->status = 0;
+    auto cursor = reinterpret_cast<__gm__ uint32_t*>(args->postState) +
+        uint64_t(row) * kStateWords + kCursorLine * kPostWords;
+    const uint32_t slotsReserved = PrefetchLoadU32(cursor);
+    const uint32_t slotCapacity = ext->slotCapacity < args->lruCount
+        ? ext->slotCapacity : args->lruCount;
+
+    // Predict the safe allowance after reclaiming this Jetty's tracked queue
+    // window. DrainQueue retires every pending batch, so post-drain SQ/CQ usage
+    // is zero. This upper bound lets the rank-major scan stop at the exact
+    // prefix that can be admitted; the queue is still drained only if candidates
+    // were found, preserving the no-candidate fast path.
+    uint32_t budgetTicks = 0;
     uint64_t stageBegin = trace ? GetSystemCycle() : 0;
+    const prefetch_policy::BudgetInput scanBudgetInput{
+        ext->candidateCapacity,
+        slotsReserved,
+        state->admittedCount,
+        state->admittedCount,
+        ext->candidateCapacity,
+        slotCapacity,
+        ext->requestLimit,
+        ext->transportLimit,
+        ext->windowLimit,
+        entity->sq_depth,
+        0,
+        ext->finalFetchSqReserve,
+        entity->cq_depth,
+        lifetchv2_queue_detail::kQueueRequestWindow,
+        0,
+        0,
+        ext->finalFetchCqReserve,
+        queue->poisoned != 0
+    };
+    const auto scanBudget = prefetch_policy::ComputeBudget(scanBudgetInput);
+    if (trace) budgetTicks += uint32_t(GetSystemCycle() - stageBegin);
+    if (!scanBudget.valid) {
+        if (trace) state->reserved[2] = budgetTicks;
+        state->status = static_cast<uint32_t>(LiduStatus::QueueCapacity);
+        CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+        return state->status;
+    }
+    if (!scanBudget.prefetchBatchAllowance || !scanBudget.tokenAllowance) {
+        if (trace) state->reserved[2] = budgetTicks;
+        CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+        return 0;
+    }
+
+    stageBegin = trace ? GetSystemCycle() : 0;
     const uint32_t candidateCount = BuildColdPrefetchCandidates(
         ext, row, history, args->resident, kTopK, selected,
-        queryLengths, keyLengths, queryEnds, tokenToSlot, pendingSlots);
+        queryLengths, keyLengths, queryEnds, tokenToSlot, pendingSlots,
+        scanBudget.tokenAllowance);
     if (trace) state->reserved[0] = uint32_t(GetSystemCycle() - stageBegin);
     if (state->invalidCount) {
         state->status = static_cast<uint32_t>(LiduStatus::InvalidCandidate);
+        if (trace) state->reserved[2] = budgetTicks;
         CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
         return state->status;
     }
     if (!candidateCount) {
+        if (trace) state->reserved[2] = budgetTicks;
         CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
         return 0;
     }
@@ -205,7 +255,10 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
             CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
             MarkPrefetchGroupRecords(ext, schedule.batch, history, group,
                 PrefetchLedgerState::Failed);
-            if (trace) state->reserved[1] = uint32_t(GetSystemCycle() - stageBegin);
+            if (trace) {
+                state->reserved[1] = uint32_t(GetSystemCycle() - stageBegin);
+                state->reserved[2] = budgetTicks;
+            }
             state->status = static_cast<uint32_t>(LiduStatus::TransportFailure);
             CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
             return state->status;
@@ -218,11 +271,6 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
     }
     if (trace) state->reserved[1] = uint32_t(GetSystemCycle() - stageBegin);
 
-    auto cursor = reinterpret_cast<__gm__ uint32_t*>(args->postState) +
-        uint64_t(row) * kStateWords + kCursorLine * kPostWords;
-    const uint32_t slotsReserved = PrefetchLoadU32(cursor);
-    const uint32_t slotCapacity = ext->slotCapacity < args->lruCount
-        ? ext->slotCapacity : args->lruCount;
     const prefetch_policy::BudgetInput budgetInput{
         candidateCount,
         slotsReserved,
@@ -245,7 +293,7 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
     };
     stageBegin = trace ? GetSystemCycle() : 0;
     const auto budget = prefetch_policy::ComputeBudget(budgetInput);
-    if (trace) state->reserved[2] = uint32_t(GetSystemCycle() - stageBegin);
+    if (trace) state->reserved[2] = budgetTicks + uint32_t(GetSystemCycle() - stageBegin);
     if (!budget.valid) {
         state->status = static_cast<uint32_t>(LiduStatus::QueueCapacity);
         CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
