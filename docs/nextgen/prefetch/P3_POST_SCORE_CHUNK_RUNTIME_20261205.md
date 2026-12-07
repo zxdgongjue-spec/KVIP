@@ -997,7 +997,7 @@ python3 tests/operators/lifetch/experiments/nextgen_prefetch_reserve_fusion_cont
 
 It checks the fused address predicate, token bounds before address dereference, LRU bounds before slot reads, no reservation writes before validation completion, typed error mapping, parser field naming, and unchanged ABI size assertions.
 
-Current experiment HEAD: `3ab3819b88b4016e2710dd7125cdfe03320a1326`.
+R6 implementation + runner snapshot: `3ab3819b88b4016e2710dd7125cdfe03320a1326` (subsequent commits update this report only).
 
 A repeatable A5 runner is also committed:
 
