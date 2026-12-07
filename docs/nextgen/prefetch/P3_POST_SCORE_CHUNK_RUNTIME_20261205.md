@@ -359,3 +359,43 @@ The following diagnostics were added without changing the size or offsets of the
 Instrumentation is guarded by the existing optional `postTrace` pointer. Normal performance runs with tracing disabled should not execute the added cycle reads or write the stage counters.
 
 **Not yet A5-compiled or runtime-verified.** The next run must use the exact source root identified from the previous `worker.log`, verify the built `liblifetchv2_bridge.so` path/SHA and LIDU vendor path, then run one BS1 `diagnose --level 1` case. Diagnostic timings are for attribution only; rerun the ordinary untraced benchmark for performance acceptance.
+
+## 15. Source provenance result from the 2026-12-05 BS1 Prefetch ON run
+
+**Evidence:** the user-provided `config.json` and `worker.log`.
+
+The measured ON run used:
+- batch = 1; batch_per_round = 8; post_aiv_count = 8
+- history = 131072; resident = 16384; miss_percent = 100
+- prefetch_tokens = 128; prefetch_rank_start = 1024
+- warmup = 1; iterations = 3
+- KVAF root = `/tmp/KVAF-prefetch-p1-pinned-54b5fd0-20261205`
+- KVAF server = `127.0.0.1:54735`
+
+The actual loaded LIFetchV2 bridge was:
+`/tmp/KVIP-prefetch-runtime-20261205/build/lifetch/be843d086436dee6caa5/liblifetchv2_bridge.so`
+
+Its logged SHA256 and independently computed SHA256 both equal:
+`80aadb2d182904a25e289b043eb48e77d6f7012de363003ea475c276f51a652a`
+
+The bridge's source root was the expected runtime Worktree, branch `work/lifetchv2-prefetch-runtime-20261205`, at HEAD:
+`99e2fca27ca0238bdad5b99ff0725ad1d0e16b3d`
+
+The Worktree was clean. GitHub comparison confirms that this tested HEAD is an ancestor of the current trace-instrumentation branch; the branch is 7 commits ahead, with the functional source changes limited to the trace additions/field rename and their diagnostic JSON export. The earlier timing therefore belongs to the expected runtime branch's pre-instrumentation implementation, not to the device-integration Worktree's LIFetchV2 bridge.
+
+### Remaining OPP provenance gap
+
+The runtime Worktree contained zero local `libcust_opapi.so` files at the time of this audit. Its inherited `ASCEND_CUSTOM_OPP_PATH` contained the separate `lifetchv2-prefetch-device-integration-20261205` vendor directory. The supplied output does not show the actual `libcust_opapi.so` path mapped into the worker process.
+
+Consequently:
+- LIFetchV2 bridge provenance: **confirmed**.
+- LIDU custom OPP provenance: **not confirmed**.
+- Whole-process binary provenance: **not yet closed**.
+
+The worker's `run_worker()` explicitly prepends the current Worktree's local LIDU vendor directories to `ASCEND_CUSTOM_OPP_PATH`, but the pre-run worker had no local vendor artifact. Build the runtime Worktree's own LIDU OPP before the next test. Keep only the required FLA vendor paths inherited, then source this Worktree's `scripts/env.sh`; do not retain the device-integration Worktree's OPP directory.
+
+### Rebuild and diagnostic gate
+
+Reuse the pinned, already-built KVAF checkout from the recorded config and rebuild KVIP's LIDU and LIFetch libraries from this Worktree. Then verify exactly one local LIDU `libcust_opapi.so`, its SHA256, the resulting bridge path/SHA, and the worker's effective OPP path.
+
+Only after that provenance gate passes, run one BS1 Prefetch ON `diagnose --level 1` case using the same geometry and admission settings. Preserve the generated `v2_timeline.json`, `report.json`, `worker.log`, and the exact bridge/OPP SHA256 values. The diagnostic replay is for attribution only; performance acceptance still requires a separate untraced OFF/ON replay with more samples.
