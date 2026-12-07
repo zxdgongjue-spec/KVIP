@@ -25,6 +25,7 @@ struct CandidateUnionResult {
     uint32_t mappedSlotHitCount;
     uint32_t reservedCount;
     uint32_t truncatedCount;
+    bool scanLimited;
 };
 
 // Stable rank-major candidate union. The caller supplies the existing token map,
@@ -44,8 +45,9 @@ inline CandidateUnionResult BuildColdCandidateUnion(
     uint32_t* seenBitmap,
     uint32_t bitmapWords,
     uint32_t capacity,
-    uint32_t* output) {
-    CandidateUnionResult result{false, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t* output,
+    uint32_t scanLimit = UINT32_MAX) {
+    CandidateUnionResult result{false, 0, 0, 0, 0, 0, 0, 0, false};
     const uint32_t requiredWords = (history + 31U) / 32U;
     if (!queryCandidates || !queryCounts || !tokenToSlot || !seenBitmap ||
         (!output && capacity) || queryCount > 4 || resident > slotCapacity ||
@@ -66,8 +68,15 @@ inline CandidateUnionResult BuildColdCandidateUnion(
     for (uint32_t q = 0; q < queryCount; ++q) {
         if (queryCounts[q] > maxCount) maxCount = queryCounts[q];
     }
-    for (uint32_t rank = 0; rank < maxCount; ++rank) {
+    const bool boundedScan = scanLimit < capacity;
+    bool stopScan = false;
+    for (uint32_t rank = 0; rank < maxCount && !stopScan; ++rank) {
         for (uint32_t q = 0; q < queryCount; ++q) {
+            if (boundedScan && result.count >= scanLimit) {
+                result.scanLimited = true;
+                stopScan = true;
+                break;
+            }
             if (rank >= queryCounts[q]) continue;
             const uint32_t token = queryCandidates[q * queryStride + rank];
             if (token >= history) {
