@@ -489,6 +489,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     candidates=int(header[2]), admitted=admitted,
                     completed=int(header[8]), duplicates=int(header[5]),
                     truncated=int(header[6]),
+                    scan_limited=bool(int(header[9]) & (1 << 31)),
                 ))
             return summary
 
