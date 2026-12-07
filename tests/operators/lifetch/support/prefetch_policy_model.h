@@ -72,12 +72,12 @@ inline CandidateUnionResult BuildColdCandidateUnion(
     bool stopScan = false;
     for (uint32_t rank = 0; rank < maxCount && !stopScan; ++rank) {
         for (uint32_t q = 0; q < queryCount; ++q) {
+            if (rank >= queryCounts[q]) continue;
             if (boundedScan && result.count >= scanLimit) {
                 result.scanLimited = true;
                 stopScan = true;
                 break;
             }
-            if (rank >= queryCounts[q]) continue;
             const uint32_t token = queryCandidates[q * queryStride + rank];
             if (token >= history) {
                 ++result.invalidCount;
