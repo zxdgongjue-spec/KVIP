@@ -326,31 +326,21 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
         CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
         return state->status;
     }
-    auto candidateIds = reinterpret_cast<__gm__ uint32_t*>(ext->candidateBuffer) +
-        uint64_t(row) * ext->candidateCapacity;
     const uint64_t remoteBase = entity->remote_host_ddr_address;
     const uint64_t maxRemoteOffset = entity->remote_host_ddr_size - args->tokenBytes;
-    for (uint32_t i = 0; i < allowance; ++i) {
-        const uint32_t token = PrefetchLoadU32(candidateIds, i);
-        const uint64_t address = PrefetchLoadU64(addresses, token);
-        if (address < remoteBase || address - remoteBase > maxRemoteOffset) {
-            if (trace) state->reserved[3] = uint32_t(GetSystemCycle() - stageBegin);
-            state->status = static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
-            CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
-            return state->status;
-        }
-    }
-    const uint32_t addressValidationTicks = trace
-        ? uint32_t(GetSystemCycle() - stageBegin) : 0;
 
     uint32_t slotBase = 0;
-    if (!ReservePrefetchSlots(ext, row, history, args->resident, slotCapacity,
-            ext->generation, 0, allowance, lru,
-            tokenToSlot, pendingSlots, slotToToken,
-            uniqueTokens, destinations, cursor, slotBase,
-            trace, addressValidationTicks)) {
+    const auto reserveResult = ReservePrefetchSlots(ext, row, history,
+        args->resident, slotCapacity, ext->generation, 0, allowance,
+        addresses, remoteBase, maxRemoteOffset, lru,
+        tokenToSlot, pendingSlots, slotToToken,
+        uniqueTokens, destinations, cursor, slotBase, trace);
+    if (reserveResult != PrefetchSlotReserveResult::Success) {
         if (trace) state->reserved[3] = uint32_t(GetSystemCycle() - stageBegin);
-        state->status = static_cast<uint32_t>(LiduStatus::InsufficientSlots);
+        state->status = static_cast<uint32_t>(
+            reserveResult == PrefetchSlotReserveResult::InvalidAddress
+                ? LiduStatus::InvalidTransportAddress
+                : LiduStatus::InsufficientSlots);
         CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
         return state->status;
     }
