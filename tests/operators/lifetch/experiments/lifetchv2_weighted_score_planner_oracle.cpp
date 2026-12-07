@@ -36,6 +36,14 @@ struct Part {
     uint64_t total = 0;
 };
 
+struct ResourcePart {
+    std::array<uint64_t, B> aicM64{};
+    std::array<uint64_t, B> aiv0Rows{};
+    std::array<uint64_t, B> aiv1Rows{};
+    std::array<uint64_t, B> scoreOutputBytes{};
+    std::array<uint32_t, B> nonemptyRanges{};
+};
+
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
@@ -124,6 +132,72 @@ Part partition(const RoundSchedule& s, uint32_t r,
     }
 
     return p;
+}
+
+// Experimental candidate: balance the paired AIC/AIV critical compute
+// geometry (M/64 == AIV-0 rows == ceil(activeQ/2)). Keep the real activeQ
+// separately for the three-dimensional resource accounting below.
+Part partitionPairGeometry(const RoundSchedule& s, uint32_t r,
+                           const uint32_t* l, const uint32_t* q,
+                           uint32_t h) {
+    Part p;
+    const uint32_t n = s.RowCount(r);
+    const uint32_t first = s.FirstRow(r);
+    const uint32_t cores = s.ScoreCores(r);
+    const uint32_t preferredBias = ScoreAlignmentBias(r);
+    uint32_t pairQ[B]{};
+    for (uint32_t i = 0; i < n; ++i) {
+        pairQ[i] = (clipq(q[i]) + 1) / 2;
+    }
+
+    WeightedScoreRow ordered[B]{};
+    p.total = OrderWeightedScoreRows(s, r, l, pairQ, h, ordered);
+    uint64_t cutTargets[B]{};
+    const uint32_t bias = SelectWeightedScoreBias(
+        p.total, cores, ordered, n, preferredBias, cutTargets);
+
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t local = ordered[i].row - first;
+        uint32_t previous = 0;
+        for (uint32_t core = 0; core < cores; ++core) {
+            const uint32_t next = WeightedScoreBoundaryAtTarget(
+                cutTargets[core], ordered[i], bias);
+            check(next >= previous, "pair-geometry range regressed");
+            p.ranges[local][core] = {previous, next};
+            if (next > previous) {
+                p.work[core] += uint64_t(next - previous) * pairQ[local];
+            }
+            previous = next;
+        }
+        check(previous == (pairQ[local] == 0 ? 0 : ordered[i].tiles),
+              "pair-geometry row coverage mismatch");
+    }
+
+    uint64_t sum = 0;
+    for (uint32_t core = 0; core < cores; ++core) sum += p.work[core];
+    check(sum == p.total, "pair-geometry work conservation");
+    return p;
+}
+
+ResourcePart measureResources(const Part& part, const uint32_t* activeQ,
+                              uint32_t rows, uint32_t cores) {
+    ResourcePart result{};
+    for (uint32_t row = 0; row < rows; ++row) {
+        const uint32_t q = clipq(activeQ[row]);
+        for (uint32_t core = 0; core < cores; ++core) {
+            const Range range = part.ranges[row][core];
+            const uint32_t rangeTiles = range.end - range.begin;
+            if (!rangeTiles) continue;
+            const ScoreResourceWork work =
+                ScoreResourceWorkForTiles(rangeTiles, q);
+            result.aicM64[core] += work.aicM64Units;
+            result.aiv0Rows[core] += work.aiv0Rows;
+            result.aiv1Rows[core] += work.aiv1Rows;
+            result.scoreOutputBytes[core] += work.scoreOutputBytes;
+            ++result.nonemptyRanges[core];
+        }
+    }
+    return result;
 }
 
 uint64_t producerMask(const Part& p, uint32_t local, uint32_t cores) {
@@ -336,6 +410,99 @@ void testAlignmentBiasSelection() {
               << " selected_max=" << selectedMax << '\n';
 }
 
+void testResourceGeometry() {
+    const uint64_t expectedAic[] = {0, 1, 1, 2, 2};
+    const uint64_t expectedAiv0[] = {0, 1, 1, 2, 2};
+    const uint64_t expectedAiv1[] = {0, 0, 1, 1, 2};
+    const uint64_t expectedBytes[] = {0, 256, 512, 768, 1024};
+
+    for (uint32_t q = 0; q <= Q; ++q) {
+        const auto one = ScoreResourceWorkForTiles(1, q);
+        check(one.aicM64Units == expectedAic[q], "AIC M/64 geometry mismatch");
+        check(one.aiv0Rows == expectedAiv0[q], "AIV-0 row geometry mismatch");
+        check(one.aiv1Rows == expectedAiv1[q], "AIV-1 row geometry mismatch");
+        check(one.scoreOutputBytes == expectedBytes[q], "Score output byte geometry mismatch");
+
+        const auto thirtyTwo = ScoreResourceWorkForTiles(32, q);
+        check(thirtyTwo.aicM64Units == 32 * expectedAic[q],
+              "AIC geometry did not scale with Tile count");
+        check(thirtyTwo.aiv0Rows == 32 * expectedAiv0[q],
+              "AIV-0 geometry did not scale with Tile count");
+        check(thirtyTwo.aiv1Rows == 32 * expectedAiv1[q],
+              "AIV-1 geometry did not scale with Tile count");
+        check(thirtyTwo.scoreOutputBytes == 32 * expectedBytes[q],
+              "output bytes did not scale with Tile count");
+    }
+
+    const auto clipped = ScoreResourceWorkForTiles(1, 99);
+    const auto q4 = ScoreResourceWorkForTiles(1, 4);
+    check(clipped.aicM64Units == q4.aicM64Units &&
+          clipped.aiv0Rows == q4.aiv0Rows &&
+          clipped.aiv1Rows == q4.aiv1Rows &&
+          clipped.scoreOutputBytes == q4.scoreOutputBytes,
+          "resource geometry did not clip activeQ to Q4");
+
+    std::cout << "MODEL score_resource_geometry Q1..Q4=PASS\\n";
+}
+
+void testThreeDimensionalModelTradeoff() {
+    RoundSchedule s{};
+    check(MakeRoundSchedule(16, 16, 32, 16, s),
+          "resource-model schedule invalid");
+
+    const uint32_t lengths[16] = {
+        524288,262144,131072,131072,65536,65536,32768,16384,
+        8192,4096,2048,262144,131072,65536,32768,16384
+    };
+    const uint32_t activeQ[16] = {
+        4,3,2,1,4,2,4,1,4,2,1,0,3,2,1,4
+    };
+
+    const Part weighted = partition(s, 0, lengths, activeQ, 524288, true);
+    const Part pair = partitionPairGeometry(s, 0, lengths, activeQ, 524288);
+    const ResourcePart weightedResources =
+        measureResources(weighted, activeQ, 16, s.ScoreCores(0));
+    const ResourcePart pairResources =
+        measureResources(pair, activeQ, 16, s.ScoreCores(0));
+
+    const auto maxAic = [&](const ResourcePart& p) {
+        return *std::max_element(p.aicM64.begin(),
+                                 p.aicM64.begin() + s.ScoreCores(0));
+    };
+    const auto maxAiv0 = [&](const ResourcePart& p) {
+        return *std::max_element(p.aiv0Rows.begin(),
+                                 p.aiv0Rows.begin() + s.ScoreCores(0));
+    };
+    const auto maxAiv1 = [&](const ResourcePart& p) {
+        return *std::max_element(p.aiv1Rows.begin(),
+                                 p.aiv1Rows.begin() + s.ScoreCores(0));
+    };
+    const auto maxBytes = [&](const ResourcePart& p) {
+        return *std::max_element(p.scoreOutputBytes.begin(),
+                                 p.scoreOutputBytes.begin() + s.ScoreCores(0));
+    };
+
+    check(maxAic(weightedResources) == 1024 && maxAic(pairResources) == 640,
+          "resource-model AIC tradeoff fixture changed");
+    check(maxAiv0(weightedResources) == 1024 && maxAiv0(pairResources) == 640,
+          "resource-model AIV-0 tradeoff fixture changed");
+    check(maxAiv1(weightedResources) == 576 && maxAiv1(pairResources) == 640,
+          "resource-model AIV-1 tradeoff fixture changed");
+    check(maxBytes(weightedResources) == 294912 &&
+          maxBytes(pairResources) == 327680,
+          "resource-model output-byte tradeoff fixture changed");
+
+    std::cout << "MODEL score_resource_tradeoff"
+              << " weighted_max_aic=" << maxAic(weightedResources)
+              << " pair_max_aic=" << maxAic(pairResources)
+              << " weighted_max_aiv1=" << maxAiv1(weightedResources)
+              << " pair_max_aiv1=" << maxAiv1(pairResources)
+              << " weighted_max_output_bytes=" << maxBytes(weightedResources)
+              << " pair_max_output_bytes=" << maxBytes(pairResources)
+              << '\\n';
+    std::cout << "NOTE: resource geometry is a CPU model, not an A5 latency result.\\n";
+}
+
 void testExample() {
     RoundSchedule s{};
     check(MakeRoundSchedule(16, 16, 32, 16, s),
@@ -372,6 +539,8 @@ int main() {
         testUniform();
         testMixed();
         testAlignmentBiasSelection();
+        testResourceGeometry();
+        testThreeDimensionalModelTradeoff();
         testExample();
 
         std::cout << "LIFETCHV2_WEIGHTED_SCORE_ORACLE_PASS "

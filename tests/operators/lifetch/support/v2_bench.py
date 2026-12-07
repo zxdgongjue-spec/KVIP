@@ -307,7 +307,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             raw = torch.rand(shape).to(torch.float8_e4m3fn).view(torch.uint8)
             return raw.to(device).view(torch.float8_e4m3fn)
 
-        qlength = scratch((batch,), QUERIES)
+        active_q_values = getattr(config, "active_q_per_row", None)
+        if active_q_values is None:
+            active_q_values = [QUERIES] * batch
+        if len(active_q_values) != batch or any(
+            value < 1 or value > QUERIES for value in active_q_values
+        ):
+            raise ValueError("active_q_per_row must contain one Q1..Q4 value per request")
+        qlength = torch.tensor(active_q_values, dtype=torch.int32, device=device)
         query_ends = None
         sparse_mode = 0
         if replay is None:
@@ -355,6 +362,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             query_ends = upload(visible.astype(np.int32))
             klength = upload(lengths.reshape(-1).astype(np.int32))
             page_table = torch.arange(batch * pages, dtype=torch.int32, device=device).reshape(batch, pages)
+        if any(value < QUERIES for value in active_q_values):
+            visible = np.array(visible, copy=True)
+            for row, active_count in enumerate(active_q_values):
+                visible[row, active_count:] = 0
         scores = torch.empty((batch, QUERIES, history), dtype=torch.int16, device=device)
         ready = torch.empty((batch, 2 * config.aic_count, 16),
                             dtype=torch.int64, device=device)
@@ -528,7 +539,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         with config.library.open("rb") as library:
             digest = hashlib.file_digest(library, "sha256").hexdigest()
         print(f"Running LIFetchV2, library={config.library.resolve()}, sha256={digest}, "
-              f"BS={batch}, score AICs={config.aic_count - lanes // 2}, post AIVs={lanes}")
+              f"BS={batch}, activeQ={active_q_values}, score AICs={config.aic_count - lanes // 2}, post AIVs={lanes}")
         reset()
         report_runtime_provenance("v2_before_first_lifetchv2_submit")
         submit(stream)
@@ -571,6 +582,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 raise AssertionError(f"row {row} contains an invalid token ID")
             for query_index, ids in enumerate(selected[row]):
                 ids = ids[ids >= 0].long()
+                if query_index >= active_q_values[row]:
+                    if ids.numel():
+                        raise AssertionError(f"row {row}, inactive Q{query_index + 1} produced TopK IDs")
+                    continue
                 expected = sortable_scores[row, query_index, :visible[row, query_index]].topk(TOPK).values
                 actual = sortable_scores[row, query_index][ids].sort(descending=True).values
                 if (ids.unique().numel() != expected.numel() or bool((ids >= visible[row, query_index]).any())
@@ -579,7 +594,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             slot = slots[row][active].long()
             if not torch.all(slots[row][~active] == -1):
                 raise AssertionError(f"row {row} contains a slot for a padded TopK entry")
-            if (token.numel() != QUERIES * min(history, TOPK) or not torch.all(token < history)
+            if (token.numel() != active_q_values[row] * min(history, TOPK) or not torch.all(token < history)
                     or not torch.all((slot >= 0) & (slot < resident))
                     or counts[row] != token[initial_map[row][token] < 0].unique().numel()
                     or not torch.equal(output[row][slot], payload[row, token])
@@ -614,6 +629,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             trace_counts = check_status("diagnostic replay")
             trace_values = trace.cpu().tolist()
             detail = v2_timeline(trace_values, visible.tolist(), trace_counts, size, groups)
+            detail["active_q_per_row"] = list(active_q_values)
             if prefetch_enabled:
                 state_words = prefetch_resources["state"].cpu().numpy().view(np.uint32)
                 state_words = state_words.reshape(
