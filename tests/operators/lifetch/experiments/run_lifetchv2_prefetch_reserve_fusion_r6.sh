@@ -135,6 +135,31 @@ verify_kvaf_source_snapshot() {
   return 0
 }
 
+# scripts/build.py calls prepare_dependency() even with --skip-kvaf-build.
+# Require its URMA source patches to be already applied so that this R6 run
+# cannot mutate the pinned KVAF checkout while preparing the KVIP build.
+verify_kvaf_prepare_is_noop() {
+  local patch patch_rc
+  for patch in \
+    "$ROOT/scripts/patches/kvaf-main-fused-device.patch" \
+    "$ROOT/scripts/patches/kvaf-prepared-get-lease.patch"
+  do
+    if [ ! -f "$patch" ]; then
+      echo "STOP: KVAF_PREPARE_PATCH_MISSING=$patch" >&2
+      return 1
+    fi
+    git -C "$KVAF_ROOT" apply --reverse --check "$patch"
+    patch_rc=$?
+    echo "KVAF_PATCH_ALREADY_APPLIED=$patch RC=$patch_rc"
+    if [ "$patch_rc" -ne 0 ]; then
+      echo "STOP: KVAF_PREPARE_WOULD_MUTATE_SOURCE patch=$patch" >&2
+      return 1
+    fi
+  done
+  echo "KVAF_PREPARE_NOOP_PASS"
+  return 0
+}
+
 DEVICE="${DEVICE:-4}"
 FLA="${FLA:-/usr/local/python3.12.13/lib/python3.12/site-packages/fla_npu/opp/vendors/fla_npu_transformer}"
 OUT_ROOT="${OUT_ROOT:-$(mktemp -d /tmp/lifetchv2-prefetch-reserve-fusion-r6.XXXXXX)}"
@@ -182,6 +207,12 @@ echo "KVAF_SOURCE_PRE_RC=$KVAF_SOURCE_PRE_RC"
 if [ "$KVAF_SOURCE_PRE_RC" -ne 0 ]; then
   exit 4
 fi
+verify_kvaf_prepare_is_noop
+KVAF_PREPARE_NOOP_RC=$?
+echo "KVAF_PREPARE_NOOP_RC=$KVAF_PREPARE_NOOP_RC"
+if [ "$KVAF_PREPARE_NOOP_RC" -ne 0 ]; then
+  exit 4
+fi
 
 source "$CANN_ROOT/set_env.sh"
 CANN_RC=$?
@@ -220,6 +251,7 @@ export ASCEND_CUSTOM_OPP_PATH="$FLA:$FLA/op_api/lib"
 PYTHON="$PYTHON" "$PYTHON" "$ROOT/scripts/build.py" \
   --kvaf-root "$KVAF_ROOT" \
   --skip-kvaf-build \
+  --transport urma \
   --cann "$CANN_ROOT" \
   --soc "$SOC_VERSION" \
   --jobs "$JOBS"
