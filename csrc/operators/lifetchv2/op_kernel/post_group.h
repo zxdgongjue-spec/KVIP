@@ -618,6 +618,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     if (!q) CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
     auto groupCompletion = allState + group * kStateWords;
     uint32_t cqError = uint32_t(completion.error);
+    if (!q && !cqError && queue->poisoned) cqError = uint32_t(queue->last_error);
     if (!q) {
         PublishPost(groupCompletion, Completed, rowErrors[group], rowMisses[group], cqError);
     } else {
@@ -646,7 +647,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 }
                 if (!q) {
                     Simt::VF_CALL<PublishServiceStatus>(Simt::Dim3{32,1,1},
-                        reinterpret_cast<__gm__ uint32_t*>(ownerState->statusOutput) + decodeRows[row], status);
+                        reinterpret_cast<__gm__ uint32_t*>(ownerState->statusOutput) + decodeRows[row],
+                        status | ((status & static_cast<uint32_t>(LiduStatus::TransportFailure)) ?
+                            (cqError & 0xffffU) << 16 : 0U));
                     PipeBarrier<PIPE_ALL>();
                 }
             }
