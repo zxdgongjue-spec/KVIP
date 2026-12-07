@@ -163,9 +163,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     import kvaf
     import torch
     import torch_npu
-    from execution import gather_access_table, upload_kv_pages
+    from execution import gather_access_table, report_runtime_provenance, upload_kv_pages
     from performance import replay_graph_samples
 
+    report_runtime_provenance("v2_after_torch_npu_import")
     torch.npu.set_device(config.device)
     if replay is None:
         torch.manual_seed(config.seed)
@@ -181,6 +182,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     page_count = pages if replay is None else replay_pages.page_count
 
     library_handle = ctypes.CDLL(str(config.library.resolve()))
+    report_runtime_provenance("v2_after_bridge_load")
     launch = library_handle.lifetch_v2_launch
     launch.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_uint32] * 5
     launch.restype = ctypes.c_int
@@ -231,6 +233,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         return gather_access_table(view, page_ids, valid=valid)
 
     runtime = create_runtime()
+    report_runtime_provenance("v2_after_kvaf_runtime_create")
     if not callable(getattr(runtime, "get_graph_urma_resources", None)):
         raise RuntimeError("Use the KVAF build with KVIP's URMA graph-resource binding")
     lease = table = graph = None
@@ -245,6 +248,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             payload = ReplayPayload(torch, replay_pages)
             page_ids = torch.from_numpy(replay_pages.page_indices.astype(np.int64)).to(device)
         table = upload_pages(runtime)
+        report_runtime_provenance("v2_after_kvaf_upload_pages")
         expanded = request_table(runtime, table)
         offsets = torch.arange(PAGE, dtype=torch.int64, device=device) * TOKEN_BYTES
         page_addresses = expanded.addresses.to(torch.int64).reshape(-1, 1) + offsets
@@ -513,8 +517,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         print(f"Running LIFetchV2, library={config.library.resolve()}, sha256={digest}, "
               f"BS={batch}, score AICs={config.aic_count - lanes // 2}, post AIVs={lanes}")
         reset()
+        report_runtime_provenance("v2_before_first_lifetchv2_submit")
         submit(stream)
         stream.synchronize()
+        report_runtime_provenance("v2_after_first_lifetchv2_submit")
         check_status("first warmup")
         capture = torch.npu.Stream(device=device)
         graph = torch.npu.NPUGraph()
