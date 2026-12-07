@@ -131,6 +131,39 @@ void TestCandidateUnionStableAndColdOnly() {
     assert(output[19] == 25);
 }
 
+void TestCandidateScanLimitPreservesRankMajorPrefix() {
+    constexpr uint32_t history = 128;
+    constexpr uint32_t stride = 8;
+    uint32_t candidates[4 * stride] = {
+        5, 6, 7, 8, 9, 10, 11, 12,
+        6, 20, 21, 22, 23, 24, 25, 26,
+        5, 30, 31, 32, 33, 34, 35, 36,
+        40, 41, 42, 43, 44, 45, 46, 47
+    };
+    uint32_t counts[4] = {8, 8, 8, 8};
+    uint32_t mapping[history];
+    uint32_t reserved[history / 32]{};
+    uint32_t fullSeen[history / 32]{};
+    uint32_t limitedSeen[history / 32]{};
+    uint32_t fullOutput[32]{};
+    uint32_t limitedOutput[32]{};
+    for (uint32_t i = 0; i < history; ++i) mapping[i] = UINT32_MAX;
+
+    const auto full = BuildColdCandidateUnion(
+        candidates, counts, 4, stride, history, 16, 8192, mapping, reserved,
+        fullSeen, history / 32, 32, fullOutput);
+    const auto limited = BuildColdCandidateUnion(
+        candidates, counts, 4, stride, history, 16, 8192, mapping, reserved,
+        limitedSeen, history / 32, 32, limitedOutput, 3);
+
+    assert(full.valid && full.count > 3 && !full.scanLimited);
+    assert(limited.valid && limited.count == 3 && limited.scanLimited);
+    assert(limited.truncatedCount == 0);
+    for (uint32_t i = 0; i < limited.count; ++i) {
+        assert(limitedOutput[i] == fullOutput[i]);
+    }
+}
+
 void TestCandidateCapacityAndInvalidIds() {
     constexpr uint32_t history = 64;
     uint32_t candidates[8] = {1, 2, 3, 4, 5, 6, 7, 8};
@@ -224,6 +257,7 @@ int main() {
     TestFinalFetchCqReserveAndMixedBatches();
     TestPoisonAndInvalidGeometry();
     TestCandidateUnionStableAndColdOnly();
+    TestCandidateScanLimitPreservesRankMajorPrefix();
     TestCandidateCapacityAndInvalidIds();
     TestSlotCommitGatingAndGeneration();
     TestQueuePoisonFailsOnlyInflightCurrentGeneration();
