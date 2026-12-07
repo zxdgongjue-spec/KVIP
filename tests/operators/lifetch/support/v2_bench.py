@@ -173,8 +173,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     device = torch.device(f"npu:{config.device}")
     stream = torch.npu.current_stream(device)
     batch, history, size = config.batch, config.history, config.batch_per_round
-    lanes = config.post_aiv_count
     round_size = min(batch, size)
+    requested_lanes = config.post_aiv_count
+    # One Post group services one request's four Q lanes. Additional groups
+    # beyond the round width are idle and would unnecessarily reserve AICs.
+    lanes = min(requested_lanes, QUERIES * round_size)
+    if lanes < QUERIES or lanes % QUERIES:
+        raise ValueError("LIFetchV2 requires at least one complete four-Q Post group")
     groups = lanes // QUERIES
     resident = config.resident
     pages = history // PAGE
@@ -411,7 +416,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
         prefetch_resources = None
         if prefetch_enabled:
-            candidate_capacity = TOPK
+            candidate_capacity = min(TOPK, prefetch_tokens + 1)
             bitmap_words = (history + 31) // 32
             state_stride_words = 16 + ((bitmap_words + 15) // 16) * 16
             candidate_buffer = torch.empty((batch, candidate_capacity), dtype=torch.int32, device=device)
@@ -818,8 +823,14 @@ def run_v2_bench(config, directory):
     torch.npu.set_device(config.device)
     cann, _ = kvaf_build_paths(config.kvaf_root / "build-npu")
     aics = query_device_resources(cann, config.device)["effective_aic"]
-    if config.post_aiv_count >= 2 * aics:
-        raise ValueError(f"lifetchv2 needs score AICs after reserving {config.post_aiv_count} post AIVs; device has {aics} AICs")
+
+    def validate_post_lanes(batch):
+        effective_lanes = min(config.post_aiv_count, QUERIES * min(batch, config.batch_per_round))
+        if effective_lanes >= 2 * aics:
+            raise ValueError(
+                f"lifetchv2 needs score AICs after reserving {effective_lanes} effective post AIVs; "
+                f"device has {aics} AICs"
+            )
     (library,) = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, soc=acl.get_soc_name(),
                                  operator="lifetchv2")
     if config.mode == "check" and config.operation == "real":
@@ -834,6 +845,7 @@ def run_v2_bench(config, directory):
             misses = config.miss_percent if isinstance(config.miss_percent, list) else [config.miss_percent]
             for miss in misses:
                 for batch in config.batches:
+                    validate_post_lanes(batch)
                     yield f"miss{miss:g}/case-b{batch}", dict(batch=batch, miss_percent=miss), None, None
             return
         pages = ReplayPagePlan(sequence)
@@ -842,6 +854,7 @@ def run_v2_bench(config, directory):
             if geometry["token_bytes"] != TOKEN_BYTES:
                 raise ValueError("lifetchv2 real replay requires 656-byte KV slots")
             batch, history = geometry["batch"], geometry["history"]
+            validate_post_lanes(batch)
             validate_v2_geometry((batch,), history, geometry["resident"], geometry["heads"])
             # V2 consumes a free-slot suffix. Preserve captured resident token
             # membership and provision room for this round's four TopK lists.
@@ -861,6 +874,9 @@ def run_v2_bench(config, directory):
         case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library})
         report = dict(batch=case.batch, miss_percent=case.miss_percent, operator="lifetchv2", input=case.input,
                       history=case.history, resident=case.resident, post_aiv_count=case.post_aiv_count,
+                      effective_post_aiv_count=min(
+                          case.post_aiv_count, QUERIES * min(case.batch, case.batch_per_round)
+                      ),
                       batch_per_round=case.batch_per_round,
                       key_lengths=(
                           list(case.key_lengths)

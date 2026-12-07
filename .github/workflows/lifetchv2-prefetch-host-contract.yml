@@ -10,10 +10,12 @@ on:
     paths:
       - "csrc/operators/lifetchv2/include/prefetch_contract.h"
       - "csrc/operators/lifetchv2/include/prefetch_policy.h"
+      - "csrc/operators/lifetchv2/include/round_schedule.h"
       - "csrc/operators/lifetchv2/op_kernel/**"
       - "csrc/operators/lifetchv2/op_host/**"
       - "csrc/operators/lifetchv2/op_kernel/urma/queue_ledger.h"
       - "tests/operators/lifetch/**"
+      - "docs/nextgen/dynamic/**"
       - ".github/workflows/lifetchv2-prefetch-host-contract.yml"
 
 permissions:

@@ -13,8 +13,8 @@ if [ "$ROOT_RC" -ne 0 ] || [ -z "$ROOT" ]; then
   exit 2
 fi
 
-EXPECTED_BRANCH="experiment/lifetchv2-prefetch-address-slot-validation-fusion"
-EXPECTED_CODE_COMMIT="3ab3819b88b4016e2710dd7125cdfe03320a1326"
+EXPECTED_BRANCH="${EXPECTED_BRANCH:-experiment/lifetchv2-prefetch-address-slot-validation-fusion}"
+EXPECTED_CODE_COMMIT="${EXPECTED_CODE_COMMIT:-3ab3819b88b4016e2710dd7125cdfe03320a1326}"
 ACTUAL_BRANCH="$(git -C "$ROOT" branch --show-current)"
 HEAD="$(git -C "$ROOT" rev-parse HEAD)"
 echo "ROOT=$ROOT"
