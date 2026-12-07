@@ -865,7 +865,7 @@ The aggregate R4 counter cannot yet identify which of these sub-stages dominates
 
 ### 22.5 Follow-up diagnostic instrumentation committed after R4
 
-Latest branch HEAD is now `ca1d1ced044253c27c2f44dac992c101d62ff2dc` (the trace instrumentation itself was introduced in `710aa575fa478ca19323369aed0fe6461020d501`). It adds trace-only timing fields:
+The trace-instrumentation code is in `710aa575fa478ca19323369aed0fe6461020d501`; `ca1d1ced044253c27c2f44dac992c101d62ff2dc` documents the reserved-word usage and records the passing Host CI result. The subsequent branch-head changes only refresh this handover document. The instrumentation adds trace-only timing fields:
 
 - `address_validation_ticks`;
 - `slot_validation_ticks`;
@@ -874,7 +874,7 @@ Latest branch HEAD is now `ca1d1ced044253c27c2f44dac992c101d62ff2dc` (the trace 
 
 These counters are stored in the first `PrefetchSlotRecord`'s existing reserved words and read from the slot buffer after the diagnostic replay. The existing aggregate `address_reserve_ticks` is retained. The PrefetchSlotRecord size and alignment are unchanged; normal untraced execution does not write these trace counters.
 
-At HEAD `ca1d1ced044253c27c2f44dac992c101d62ff2dc`:
+At code-bearing commit `ca1d1ced044253c27c2f44dac992c101d62ff2dc`:
 - `host-contract`: PASS.
 - `kvaf-sqcq-host-model`: PASS.
 - The slot-record size/alignment assertions remain unchanged.
