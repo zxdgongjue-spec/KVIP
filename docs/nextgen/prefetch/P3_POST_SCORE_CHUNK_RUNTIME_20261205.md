@@ -410,3 +410,18 @@ The isolated worker now emits:
 - `LOADED_RUNTIME_MAPS`: paths for `libcust_opapi.so` and `liblifetchv2_bridge.so` still mapped in the worker after the LIFetchV2 run.
 
 This closes the previous logging gap without changing the operator ABI or device kernel. A successful diagnostic run must show the runtime Worktree's vendor directory first in the effective path; if a mapped `libcust_opapi.so` is reported, its path must resolve to that same Worktree. If no OPP mapping appears, retain the configured path/hash and treat actual OPP loading as unproven rather than inferring it.
+
+## 17. Corrected isolated-worker OPP pinning for the V2 path
+
+Commit: `5fee168bd3495605efade63566d3fc1dfd831041`.
+
+A follow-up control-flow review found that V2 synthetic tests take the dedicated `run_config()` → `run_v2_bench()` branch and do **not** pass through the older `run_worker()` setup. Therefore logging only inside `run_worker()` would not have closed the V2 provenance gap.
+
+The OPP setup is now centralized in `configure_lidu_opp()` and invoked by both paths, including immediately before `run_v2_bench()`. It:
+1. Requires exactly one local LIDU `libcust_opapi.so` in this Worktree.
+2. Resolves the local vendor directory and computes the library SHA256.
+3. Removes inherited OPP entries belonging to any KVIP LIDU vendor tree, preventing a stale sibling Worktree from taking precedence.
+4. Preserves unrelated custom OPP entries (for example FLA) and prepends this Worktree's own vendor.
+5. Logs the exact library path/hash and effective `ASCEND_CUSTOM_OPP_PATH`.
+
+The V2 worker also reports mapped `libcust_opapi.so` / `liblifetchv2_bridge.so` paths after the run. This correction is necessary before the next diagnostic can be considered source-pinned. It is Python worker setup only; no device ABI or kernel behavior changes.
