@@ -188,7 +188,7 @@ __aicore__ inline PrefetchSlotReserveResult ReservePrefetchSlots(
     uint32_t generation,
     uint32_t epoch,
     uint32_t count,
-    __gm__ uint64_t* addresses,
+    const __gm__ uint64_t* addresses,
     uint64_t remoteBase,
     uint64_t maxRemoteOffset,
     __gm__ uint32_t* lru,
