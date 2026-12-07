@@ -199,6 +199,7 @@ __aicore__ inline PrefetchSlotReserveResult ReservePrefetchSlots(
     __gm__ uint32_t* destinations,
     __gm__ uint32_t* cursor,
     uint32_t& slotBase,
+    uint64_t validationStartCycle,
     bool trace) {
     auto candidates = reinterpret_cast<__gm__ uint32_t*>(ext->candidateBuffer) +
         uint64_t(row) * ext->candidateCapacity;
@@ -211,7 +212,6 @@ __aicore__ inline PrefetchSlotReserveResult ReservePrefetchSlots(
     // The first slot record's reserved words carry trace-only sub-stage
     // timings. The fused address+slot validation occupies reserved[0];
     // reserved[1] is zero. Normal (untraced) execution does not write them.
-    uint64_t traceBegin = trace ? AscendC::GetSystemCycle() : 0;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t token = PrefetchLoadU32(candidates, i);
         if (token >= history) {
@@ -227,7 +227,7 @@ __aicore__ inline PrefetchSlotReserveResult ReservePrefetchSlots(
         if (address < remoteBase || address - remoteBase > maxRemoteOffset) {
             if (trace) {
                 records[0].reserved[0] =
-                    uint32_t(AscendC::GetSystemCycle() - traceBegin);
+                    uint32_t(AscendC::GetSystemCycle() - validationStartCycle);
                 records[0].reserved[1] = 0;
             }
             return PrefetchSlotReserveResult::InvalidAddress;
@@ -252,12 +252,13 @@ __aicore__ inline PrefetchSlotReserveResult ReservePrefetchSlots(
         }
     }
     if (trace) {
-        records[0].reserved[0] = uint32_t(AscendC::GetSystemCycle() - traceBegin);
+        records[0].reserved[0] =
+            uint32_t(AscendC::GetSystemCycle() - validationStartCycle);
         records[0].reserved[1] = 0;
     }
     if (!reservationValid) return PrefetchSlotReserveResult::InsufficientSlots;
 
-    traceBegin = trace ? AscendC::GetSystemCycle() : 0;
+    uint64_t traceBegin = trace ? AscendC::GetSystemCycle() : 0;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t token = PrefetchLoadU32(candidates, i);
         const uint32_t physical = PrefetchLoadU32(lru, slotBase + i);
