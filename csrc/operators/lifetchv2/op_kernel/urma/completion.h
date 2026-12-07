@@ -62,7 +62,8 @@ __aicore__ inline CqDrainResult DrainCq(Access& access, uint64_t consumer,
             ready = true;
             ++consumer;
             if (word >> 16) {
-                result.error = cqError;
+                // The upper half of the CQE carries the hardware status and substatus.
+                result.error = cqError | (word & 0xffff0000U);
             } else {
                 ++result.completed;
             }

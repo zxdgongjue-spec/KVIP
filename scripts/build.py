@@ -57,6 +57,7 @@ def prepare_dependency(root, transport):
         raise RuntimeError(f"Expected KVAF main revision {REVISION}, found {head}")
     patches = [
         (ROOT / "scripts/patches/kvaf-main-fused-device.patch", ()),
+        (ROOT / "scripts/patches/kvaf-transport-failure-details.patch", ()),
     ]
     lease_fix = ROOT / "scripts/patches/kvaf-prepared-get-lease.patch"
     lease_command = ["git", "-C", str(root), "apply"]

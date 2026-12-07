@@ -278,7 +278,10 @@ class V2Selector(VllmIndexSelector):
                          query_scale.data_ptr(), pages.data_ptr(), inputs.row_sources.data_ptr(),
                          weights.stride(0), pages.stride(0), self.tail_bounds.stride(0), *geometry)
         if code:
-            raise RuntimeError(f"LIFetchV2 launch failed ({code})")
+            raise RuntimeError(
+                f"LIFetchV2 launch failed: native={code} batch={batch} history={self.history} "
+                f"query_rows={weights.shape[0]} post_aivs={self.lanes} follower_descriptors={gather is not None}"
+            )
 
     def attention_slots(self, token_count):
         return self.sfa[:token_count]

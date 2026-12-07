@@ -655,8 +655,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 if (!q) {
                     Simt::VF_CALL<PublishServiceStatus>(Simt::Dim3{32,1,1},
                         reinterpret_cast<__gm__ uint32_t*>(ownerState->statusOutput) + decodeRows[row],
-                        status | ((status & static_cast<uint32_t>(LiduStatus::TransportFailure)) ?
-                            (cqError & 0xffffU) << 16 : 0U));
+                        status | (((total && cqError) || (rowErrors[row] & 0xffU) ==
+                            static_cast<uint32_t>(LiduStatus::TransportFailure)) ?
+                            ((cqError & 0x7fU) << 9) | (cqError & 0xffff0000U) : 0U));
                     PipeBarrier<PIPE_ALL>();
                 }
             }

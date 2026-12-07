@@ -1,0 +1,262 @@
+diff --git a/access_operator/algorithms/get/gather/urma_aicpu/host/batch_get_host.cc b/access_operator/algorithms/get/gather/urma_aicpu/host/batch_get_host.cc
+index 6445d46..c7a6160 100644
+--- a/access_operator/algorithms/get/gather/urma_aicpu/host/batch_get_host.cc
++++ b/access_operator/algorithms/get/gather/urma_aicpu/host/batch_get_host.cc
+@@ -2,6 +2,9 @@
+ #include <cstdlib>
+ #include <cstdio>
+ #include <utility>
++#include <sstream>
++#include <string_view>
++#include <vector>
+ 
+ #include "get/common/aicpu/include/kvaf_aicpu_batch_get.h"
+ #include "batch_get_args.h"
+@@ -49,6 +52,54 @@ struct BatchGetTransport::Impl {
+   std::optional<std::uint32_t> peer_gather_capabilities;
+   Status Drain(const char* stage = "drain", bool check_status = true);
+ };
++static std::string GatherReports(const GatherReadStatus* reports, unsigned workers,
++                                 std::uint64_t last_checked) {
++  std::ostringstream out;
++  out << " last_checked_sequence=" << last_checked;
++  for (unsigned worker = 0; worker < workers; ++worker) {
++    const auto& r = reports[worker];
++    out << " [worker=" << worker;
++    if (r.magic != kGatherStatusMagic) {
++      out << " report=unavailable]";
++      continue;
++    }
++    out << " sequence=" << r.sequence << " result=" << r.result << " phase=" << r.phase
++        << " completed_requests=" << r.completed_requests << " failed_request=" << r.failed_request
++        << " ack=0x" << std::hex << r.ack_seen << " cqe=0x" << r.cqe_word << std::dec << "]";
++  }
++  return out.str();
++}
++
++static std::string GatherFailure(const GatherLaunchView& view, const AicpuGetInvocation& call,
++                                  const char* stage, int acl_code) {
++  const char* acl_detail = aclGetRecentErrMsg();
++  // Save the original ACL error before attempting any diagnostic copies.
++  const std::string detail = acl_detail ? acl_detail : "unavailable";
++  std::ostringstream out;
++  out << "GatherRead failed: stage=" << stage << " acl=" << acl_code
++      << " workers=" << view.options.workers
++      << " source_mode=" << (view.direct_addresses ? "direct" : "table")
++      << " token_bytes=" << view.options.token_bytes << " window_capacity=" << view.options.window_capacity
++      << " request_capacity=" << call.prepared_input.request_capacity
++      << " table_capacity=" << call.prepared_input.table_capacity;
++  const bool capture_launch = call.prepared_capturing && std::string_view(stage) == "launch";
++  if (!capture_launch && view.completion.device && view.options.workers &&
++      view.completion.bytes == view.options.workers * sizeof(GatherReadStatus)) {
++    std::vector<GatherReadStatus> snapshot(view.options.workers);
++    const auto rc = aclrtMemcpy(snapshot.data(), view.completion.bytes, view.completion.device,
++                               view.completion.bytes, ACL_MEMCPY_DEVICE_TO_HOST);
++    out << " worker_snapshot_acl=" << rc;
++    if (rc == ACL_SUCCESS) out << GatherReports(snapshot.data(), view.options.workers, call.sequence);
++  }
++  if (!capture_launch && view.control) {
++    GatherExecutionControl control{};
++    const auto rc = aclrtMemcpy(&control, sizeof(control), view.control, sizeof(control), ACL_MEMCPY_DEVICE_TO_HOST);
++    out << " control_snapshot_acl=" << rc;
++    if (rc == ACL_SUCCESS) out << " claimed=" << control.claimed << " failed=" << control.failed;
++  }
++  return out.str() + "; buffers retained; detail=" + detail;
++}
++
+ static Status ValidateGather(const GatherLaunchView& view, AicpuGetInvocation& call) {
+   const auto* reports = static_cast<const GatherReadStatus*>(view.completion.host);
+   const auto sequence = reports[0].sequence;
+@@ -61,13 +112,12 @@ static Status ValidateGather(const GatherLaunchView& view, AicpuGetInvocation& c
+   // Preserve the actual worker error before reporting stale slots from a partial launch.
+   for (unsigned worker = 0; worker < view.options.workers; ++worker)
+     if (reports[worker].magic == kGatherStatusMagic && reports[worker].result)
+-      return call.failure = Internal("GatherRead worker " + std::to_string(worker) +
+-          " failed: sequence=" + std::to_string(reports[worker].sequence) +
+-          " phase=" + std::to_string(reports[worker].phase) +
+-          " result=" + std::to_string(reports[worker].result));
++      return call.failure = Internal("GatherRead worker failure:" +
++          GatherReports(reports, view.options.workers, call.sequence));
+   for (unsigned worker = 0; worker < view.options.workers; ++worker)
+     if (reports[worker].magic != kGatherStatusMagic || !sequence || reports[worker].sequence != sequence)
+-      return call.failure = Internal("GatherRead worker status is stale or incomplete");
++      return call.failure = Internal("GatherRead worker status is stale or incomplete:" +
++          GatherReports(reports, view.options.workers, call.sequence));
+   call.sequence = sequence;
+   return Status::OK();
+ }
+@@ -78,18 +128,13 @@ static Status DrainGather(const GatherLaunchView& view, AicpuGetInvocation& call
+   bool capturing = false;
+   auto allowed = kvaf::detail::BatchGetCapture(stream, true, false, &capturing);
+   if (!allowed.ok()) return allowed;
+-  if (check_status && call.failure.ok() && call.submitted && !completion_enqueued &&
+-      aclrtMemcpyAsync(view.completion.host, view.completion.bytes, view.completion.device,
+-                       view.completion.bytes, ACL_MEMCPY_DEVICE_TO_HOST, stream) != ACL_SUCCESS)
+-    return Internal("GatherRead status enqueue failed; resources retained");
+-  const auto result = aclrtSynchronizeStream(stream);
+-  if (result != ACL_SUCCESS) {
+-    const char* detail = aclGetRecentErrMsg();
+-    return Internal("GatherRead stream synchronization failed: acl=" + std::to_string(result) +
+-                    " stage=" + stage + " workers=" + std::to_string(view.options.workers) +
+-                    " source_mode=" + (view.direct_addresses ? "direct" : "table") +
+-                    "; buffers retained; detail=" + (detail ? detail : "unavailable"));
++  if (check_status && call.failure.ok() && call.submitted && !completion_enqueued) {
++    const auto copy = aclrtMemcpyAsync(view.completion.host, view.completion.bytes, view.completion.device,
++                                     view.completion.bytes, ACL_MEMCPY_DEVICE_TO_HOST, stream);
++    if (copy != ACL_SUCCESS) return Internal(GatherFailure(view, call, "status_enqueue", copy));
+   }
++  const auto result = aclrtSynchronizeStream(stream);
++  if (result != ACL_SUCCESS) return Internal(GatherFailure(view, call, stage, result));
+   call.pending = nullptr;
+   if (!check_status || !call.submitted) return Status::OK();
+   if (!call.failure.ok()) return call.failure;
+@@ -133,7 +178,9 @@ GatherLaunchView BatchGetTransport::View() const {
+ }
+ Status BatchGetTransport::Impl::Drain(const char* stage, bool check_status) {
+   GatherLaunchView view;
+-  view.options.workers = session.config().workers; view.direct_addresses = direct_addresses;
++  view.options = {session.config().workers, token_bytes, window_capacity, read_wave_wrs};
++  view.direct_addresses = direct_addresses;
++  view.control = control;
+   const auto* report = invocation->graph_completion.get();
+   view.completion = {report ? report->device : execution.status,
+                      report ? report->host : status_host, execution.status_bytes};
+@@ -197,8 +244,8 @@ Status BatchGetTransport::FinishGraph(void* stream, bool discard) {
+   bool capturing = false;
+   auto ready = kvaf::detail::BatchGetCapture(static_cast<aclrtStream>(stream), true, false, &capturing);
+   if (!ready.ok()) return ready;
+-  if (aclrtSynchronizeStream(static_cast<aclrtStream>(stream)) != ACL_SUCCESS)
+-    return Status::CompletionUnknown("Gather graph completion unresolved; resources retained");
++  const auto sync = aclrtSynchronizeStream(static_cast<aclrtStream>(stream));
++  if (sync != ACL_SUCCESS) return Status::CompletionUnknown(GatherFailure(View(), call, "graph_finish", sync));
+   if (!call.failure.ok()) return call.failure;
+   bool replay_completed = false;
+   if (call.captured_stream) {
+@@ -486,8 +533,8 @@ Status BatchGetTransport::LaunchPrepared(const BatchGetExecRequest& exec,
+   if (call.prepared_capturing) call.captured_stream = stream;
+   auto stamp = profile ? BatchGetProfileNowNs() : 0U;
+   if (profile) profile->prepare_ns = stamp - begin;
+-  if (LaunchBatchGet(&launch, stream))
+-    return call.failure = Internal("UMDK BatchGet launch failed; shutdown required");
++  const auto launch_code = LaunchBatchGet(&launch, stream);
++  if (launch_code) return call.failure = Internal(GatherFailure(view, call, "launch", launch_code));
+   call.submitted = true;
+   call.profile_submitted = args.profile != 0;
+   call.profile_complete = false;
+@@ -499,10 +546,9 @@ Status BatchGetTransport::LaunchPrepared(const BatchGetExecRequest& exec,
+     stamp = now;
+   }
+   if (!exec.execution.synchronize) return Status::OK();
+-  if (aclrtMemcpyAsync(view.completion.host, view.completion.bytes, view.completion.device,
+-                       view.completion.bytes, ACL_MEMCPY_DEVICE_TO_HOST,
+-                       stream) != ACL_SUCCESS)
+-    return Internal("BatchGet status enqueue failed");
++  const auto status_copy = aclrtMemcpyAsync(view.completion.host, view.completion.bytes, view.completion.device,
++                                           view.completion.bytes, ACL_MEMCPY_DEVICE_TO_HOST, stream);
++  if (status_copy != ACL_SUCCESS) return Internal(GatherFailure(view, call, "status_enqueue", status_copy));
+   if (profile) {
+     if (aclrtMemcpyAsync(view.profile.host, profile_bytes, view.profile.device,
+                          profile_bytes, ACL_MEMCPY_DEVICE_TO_HOST, stream) != ACL_SUCCESS)
+diff --git a/access_operator/providers/urma_aiv/access_operator.cc b/access_operator/providers/urma_aiv/access_operator.cc
+index 8e772f0..fad445c 100644
+--- a/access_operator/providers/urma_aiv/access_operator.cc
++++ b/access_operator/providers/urma_aiv/access_operator.cc
+@@ -1,3 +1,4 @@
++#include <sstream>
+ #include "aiv_execution_resources.h"
+ 
+ #include <algorithm>
+@@ -45,6 +46,41 @@ bool FitsU32(std::uint64_t value) {
+   return value <= std::numeric_limits<std::uint32_t>::max();
+ }
+ 
++void AppendCqStatus(std::ostringstream&, const KvafBatchGetCoreStatus&) {}
++#if defined(KVAF_ENABLE_AIV_BATCH_PUT)
++void AppendCqStatus(std::ostringstream& out, const KvafBatchPutCoreStatus& r) {
++  out << " cq_status=" << r.cq_status << " cq_sub_status=" << r.cq_sub_status;
++}
++#endif
++
++template <typename Report>
++std::string AivReports(const Report* reports, std::size_t count, std::uint64_t magic) {
++  std::ostringstream out;
++  std::size_t reported = 0;
++  for (std::size_t core = 0; core < count; ++core) {
++    const auto& r = reports[core];
++    if (r.magic != magic) continue;
++    if (!r.result) {
++      ++reported;
++      continue;
++    }
++    out << " [core=" << core << " result=" << r.result
++        << " processed=" << r.processed_request_count << " failed_request=" << r.failed_request_index
++        << " sq=" << r.sq_producer_index << " cq=" << r.cq_consumer_index
++        << " last_wqe=0x" << std::hex << r.last_wqe_protocol << std::dec;
++    AppendCqStatus(out, r);
++    out << "]";
++    ++reported;
++  }
++  out << " worker_reports=" << reported << "/" << count;
++  return out.str();
++}
++
++std::string AclDetail() {
++  const char* detail = aclGetRecentErrMsg();
++  return detail ? detail : "unavailable";
++}
++
+ Status BuildBatchGetKernelArgs(const BatchGetExecRequest& exec,
+                                std::uint32_t npu_core_count,
+                                std::uint32_t jettys_per_core,
+@@ -365,7 +401,8 @@ Status UrmaAivGetOperator::Launch(const BatchGetExecRequest& exec, UrmaAivGetVie
+   const int32_t launch_result = KvafExecuteBatchGetLaunch(&arguments, stream);
+   GetHostTimingRecord(exec.host_timing, &GetProviderTiming::aiv_kernel_launch_ns, launch_started);
+   if (launch_result != KVAF_BATCH_GET_SUCCESS) {
+-    return Internal("failed to launch BatchGet");
++    return Internal("AIV BatchGet launch failed: native=" + std::to_string(launch_result) +
++                    " request_capacity=" + std::to_string(arguments.request_capacity) + " detail=" + AclDetail());
+   }
+   GetHostTimingRecord(exec.host_timing, &GetProviderTiming::submit_ns, submit_started);
+   const auto completion_started = GetHostTimingStart(exec.host_timing);
+@@ -380,8 +417,18 @@ Status UrmaAivGetOperator::Drain(UrmaAivGetView view, AivInvocation& invocation)
+     return InvalidArgument("AIV invocation does not match resource view");
+   if (!view.common.ready()) return Status::CompletionUnknown("AIV transport is closing; retry Shutdown");
+   if (!invocation.pending_get) return Status::OK();
+-  if (aclrtSynchronizeStream(invocation.pending_get) != ACL_SUCCESS)
+-    return Status::CompletionUnknown("BatchGet stream completion failed; resources retained");
++  const auto sync = aclrtSynchronizeStream(invocation.pending_get);
++  if (sync != ACL_SUCCESS) {
++    const auto detail = AclDetail();
++    const auto cores = view.workspace.status_bytes / sizeof(KvafBatchGetCoreStatus);
++    std::vector<KvafBatchGetCoreStatus> reports(cores);
++    const auto copy = aclrtMemcpy(reports.data(), view.workspace.status_bytes, view.workspace.status,
++                                 view.workspace.status_bytes, ACL_MEMCPY_DEVICE_TO_HOST);
++    return Status::CompletionUnknown("AIV BatchGet stream completion failed: acl=" + std::to_string(sync) +
++        " request_capacity=" + std::to_string(invocation.get_capacity) + " snapshot_acl=" + std::to_string(copy) +
++        (copy == ACL_SUCCESS ? AivReports(reports.data(), cores, KVAF_AIV_BATCH_GET_STATUS_MAGIC) : "") +
++        "; resources retained; detail=" + detail);
++  }
+   if (invocation.pending_buffer != invocation.output_buffer &&
+       KvafBatchGetLocalBufferRetire(invocation.pending_buffer) != KVAF_BATCH_GET_SUCCESS)
+     return Internal("failed to retire Get registration; resources retained");
+@@ -681,14 +728,17 @@ Status UrmaAivPutOperator::Execute(const BatchPutExecRequest& exec, UrmaAivPutVi
+         local_buffer, &arguments, stream, execution.host_core_status,
+         static_cast<std::uint32_t>(execution.host_core_status_count));
+     if (result != KVAF_BATCH_PUT_SUCCESS) {
++      const auto detail = AclDetail();
+       PutHostTimingScope completion(timing, &PutProviderTiming::completion_ns);
+       // The metadata upload may have been accepted even when launch or status
+       // setup subsequently failed. Do not reuse its pinned source buffer until
+       // the stream has stopped reading it.
+-      (void)aclrtSynchronizeStream(stream);
++      const auto sync = aclrtSynchronizeStream(stream);
++      return Status::CompletionUnknown("AIV BatchPut execution failed: native=" + std::to_string(result) +
++          " rows=" + std::to_string(arguments.row_count) + " cleanup_acl=" + std::to_string(sync) +
++          AivReports(execution.host_core_status, execution.host_core_status_count, KVAF_AIV_BATCH_PUT_STATUS_MAGIC) +
++          "; session retained for shutdown; detail=" + detail);
+     }
+-    if (result != KVAF_BATCH_PUT_SUCCESS)
+-      return Status::CompletionUnknown("AIV BatchPut execution failed; session retained for shutdown");
+     PutHostTimingScope cleanup(timing, &PutProviderTiming::cleanup_ns);
+     // The explicit lease owns the only registration reference across calls.
+     if (local_buffer != invocation.input_buffer) {
