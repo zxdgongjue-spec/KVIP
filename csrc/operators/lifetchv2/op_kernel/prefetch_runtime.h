@@ -65,7 +65,8 @@ __aicore__ inline uint32_t BuildColdPrefetchCandidates(
     const __gm__ uint32_t* keyLengths,
     const __gm__ uint32_t* queryEnds,
     const __gm__ uint32_t* tokenToSlot,
-    const __gm__ uint32_t* pendingSlots) {
+    const __gm__ uint32_t* pendingSlots,
+    uint32_t scanLimit) {
     auto state = GetPrefetchCandidateState(ext, row, history);
     auto bitmap = reinterpret_cast<__gm__ uint32_t*>(state) + 16;
     auto candidates = reinterpret_cast<__gm__ uint32_t*>(ext->candidateBuffer) +
@@ -96,10 +97,20 @@ __aicore__ inline uint32_t BuildColdPrefetchCandidates(
         if (validCounts[q] > maxValid) maxValid = validCounts[q];
     }
 
-    // Rank-major traversal prevents the bounded candidate buffer from
-    // starving Q1..Q3 when the admission budget is smaller than the union.
-    for (uint32_t rank = ext->prefetchRankStart; rank < maxValid; ++rank) {
+    // Rank-major traversal preserves the exact admitted prefix. When the
+    // safe queue/slot budget is smaller than candidateCapacity, stop as soon
+    // as that many cold candidates have been collected instead of scanning
+    // the remainder of all four TopK tails.
+    const uint32_t boundedLimit = scanLimit < ext->candidateCapacity
+        ? scanLimit : ext->candidateCapacity;
+    const bool boundedScan = boundedLimit < ext->candidateCapacity;
+    bool scanLimited = false;
+    for (uint32_t rank = ext->prefetchRankStart; rank < maxValid && !scanLimited; ++rank) {
         for (uint32_t q = 0; q < 4; ++q) {
+            if (boundedScan && count >= boundedLimit) {
+                scanLimited = true;
+                break;
+            }
             if (rank >= validCounts[q]) continue;
             const uint32_t token = PrefetchLoadU32(selected, (uint64_t(row) * 4 + q) * topk + rank);
             if (token >= history) {
@@ -148,7 +159,10 @@ __aicore__ inline uint32_t BuildColdPrefetchCandidates(
     state->duplicateCount = duplicates;
     state->truncatedCount = truncated;
     state->bitmapWords = bitmapWords;
-    state->flags = (residentHits & 0xffffU) | ((reservedHits & 0xffffU) << 16);
+    // Each query contributes at most TopK=2048 entries, so reservedHits
+    // fits in 15 bits and bit 31 remains available for scanLimited.
+    state->flags = (residentHits & 0xffffU) | ((reservedHits & 0x7fffU) << 16) |
+        (scanLimited ? kPrefetchScanLimitedFlag : 0U);
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
     if (count) {
         CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(candidates), uint64_t(count) * sizeof(uint32_t));
