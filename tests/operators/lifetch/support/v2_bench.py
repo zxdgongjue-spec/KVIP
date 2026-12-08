@@ -426,6 +426,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                          TOKEN_BYTES | (resident << 32), resident | (lru_count << 32)])
 
         prefetch_resources = None
+        prefetch_scan_mode = getattr(config, "prefetch_scan_mode", "serial")
+        parallel_scan = prefetch_scan_mode == "qparallel"
         if prefetch_enabled:
             candidate_capacity = min(TOPK, prefetch_tokens + 1)
             bitmap_words = (history + 31) // 32
@@ -434,10 +436,16 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             candidate_state = torch.empty((batch, state_stride_words), dtype=torch.int32, device=device)
             slot_records = torch.empty((batch, candidate_capacity, 16), dtype=torch.int32, device=device)
             queue_ledger = torch.empty((batch, 1, 16), dtype=torch.int32, device=device)
+            class_scratch_words = 16 + 4 * 256 * 2
+            class_scratch = (
+                torch.empty((batch, class_scratch_words), dtype=torch.int32, device=device)
+                if parallel_scan else None
+            )
             prefetch_bindings = torch.empty((32,), dtype=torch.int32, device=device)
             extension = bytearray(128)
+            extension_version = 2 if parallel_scan else 1
             struct.pack_into("<8I", extension, 0,
-                             0x3246504C, 1, 128, 0, 1, 1, 0, 0)
+                             0x3246504C, extension_version, 128, 0, 1, 1, 0, 0)
             struct.pack_into("<6Q", extension, 32,
                              0, 0, candidate_buffer.data_ptr(), candidate_state.data_ptr(),
                              slot_records.data_ptr(), queue_ledger.data_ptr())
@@ -446,13 +454,16 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             struct.pack_into("<4I", extension, 96,
                              prefetch_tokens, 64, 1, 1)
             struct.pack_into("<2IQ", extension, 112,
-                             1, int(getattr(config, "prefetch_rank_start", 1024)), 0)
+                             1, int(getattr(config, "prefetch_rank_start", 1024)),
+                             class_scratch.data_ptr() if class_scratch is not None else 0)
             prefetch_bindings.copy_(
                 torch.from_numpy(np.frombuffer(extension, dtype=np.int32).copy()).to(device)
             )
             prefetch_resources = dict(
                 extension=prefetch_bindings, candidates=candidate_buffer,
                 state=candidate_state, slots=slot_records, ledger=queue_ledger,
+                class_scratch=class_scratch, class_scratch_words=class_scratch_words,
+                scan_mode=prefetch_scan_mode,
                 candidate_capacity=candidate_capacity, state_stride_words=state_stride_words,
             )
 
@@ -916,7 +927,8 @@ def run_v2_bench(config, directory):
             report["v2_misses"] = counts
             if prefetch_summary is not None:
                 report["prefetch"] = dict(
-                    enabled=True, rank_start=int(getattr(case, "prefetch_rank_start", 1024)),
+                    enabled=True, scan_mode=getattr(case, "prefetch_scan_mode", "serial"),
+                    rank_start=int(getattr(case, "prefetch_rank_start", 1024)),
                     token_limit=int(getattr(case, "prefetch_tokens", 0)),
                     requests=prefetch_summary,
                 )
@@ -933,7 +945,8 @@ def run_v2_bench(config, directory):
         report.update(execution="COMPLETED", correctness="PASS", serial_misses=counts)
         if prefetch_summary is not None:
             report["prefetch"] = dict(
-                enabled=True, rank_start=int(getattr(case, "prefetch_rank_start", 1024)),
+                enabled=True, scan_mode=getattr(case, "prefetch_scan_mode", "serial"),
+                rank_start=int(getattr(case, "prefetch_rank_start", 1024)),
                 token_limit=int(getattr(case, "prefetch_tokens", 0)),
                 requests=prefetch_summary,
             )
