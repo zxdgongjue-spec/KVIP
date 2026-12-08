@@ -50,8 +50,9 @@ The per-group `--history` is the maximum key length in that group;
 - Miss ratios: 5%, 10%, 20% (full run)
 - Warmup: 4
 - Iterations: 20
-- Prefetch: OFF. MAIN has no Prefetch path in this baseline; NEXTGEN explicitly
-  receives `--prefetch-tokens 0`.
+- Prefetch: OFF in both comparisons. MAIN uses the frozen baseline path without
+  a Prefetch override; NEXTGEN explicitly receives `--prefetch-tokens 0`.
+- This run evaluates Prefetch-OFF only. Prefetch-ON is a separate follow-up.
 
 ## Prepare worktrees
 
