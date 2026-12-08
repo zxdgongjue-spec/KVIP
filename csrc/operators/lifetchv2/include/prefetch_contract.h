@@ -8,7 +8,21 @@ namespace lifetchv2 {
 // "LPF2" in little-endian byte order. The extension is intentionally separate
 // from ScoreBindings so the existing 224-byte Native ABI remains unchanged.
 constexpr uint32_t kPrefetchExtensionMagic = 0x3246504cU;
-constexpr uint32_t kPrefetchExtensionVersion = 1;
+constexpr uint32_t kPrefetchExtensionLegacyVersion = 1;
+constexpr uint32_t kPrefetchExtensionVersion = 2;
+
+// Version 2 uses one bounded classification window per Query. Each record
+// stores {token, class}; the four disjoint Query slices follow a 16-word header.
+constexpr uint32_t kPrefetchScanWindow = 256;
+constexpr uint32_t kPrefetchClassScratchHeaderWords = 16;
+constexpr uint32_t kPrefetchClassScratchQueryCount = 4;
+constexpr uint32_t kPrefetchClassScratchRecordWords = 2;
+constexpr uint32_t kPrefetchClassScratchRowWords =
+    kPrefetchClassScratchHeaderWords +
+    kPrefetchClassScratchQueryCount * kPrefetchScanWindow *
+        kPrefetchClassScratchRecordWords;
+static_assert((kPrefetchClassScratchRowWords * sizeof(uint32_t)) % 64U == 0,
+    "Q-parallel Prefetch scratch rows must be cache-line aligned");
 
 // Set when the rank-major scan stops after collecting the safe admission prefix.
 constexpr uint32_t kPrefetchScanLimitedFlag = 1U << 31;
@@ -182,7 +196,8 @@ struct alignas(128) PrefetchBindingsExt {
 
     uint32_t generation;
     uint32_t prefetchRankStart;
-    uint64_t reserved;
+    // Version 1 requires zero. Version 2 points to [batch][scratchRowWords].
+    uint64_t candidateClassScratch;
 };
 static_assert(sizeof(PrefetchBindingsExt) == 128);
 static_assert(alignof(PrefetchBindingsExt) == 128);
@@ -191,5 +206,6 @@ static_assert(offsetof(PrefetchBindingsExt, queueLedger) == 72);
 static_assert(offsetof(PrefetchBindingsExt, candidateCapacity) == 80);
 static_assert(offsetof(PrefetchBindingsExt, generation) == 112);
 static_assert(offsetof(PrefetchBindingsExt, prefetchRankStart) == 116);
+static_assert(offsetof(PrefetchBindingsExt, candidateClassScratch) == 120);
 
 }  // namespace lifetchv2
