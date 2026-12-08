@@ -62,10 +62,11 @@ def test_cli_accepts_per_request_key_lengths():
         "--history", str(max(lengths)),
         "--resident", "16384",
         "--index-heads", "32",
-        "--miss-percent", "10",
+        "--miss-percent", "5,10,20",
         "--warmup", "0",
         "--iterations", "1",
         "--output", "/tmp/lifetchv2-49var-parser-only",
     ])
     assert tuple(config.key_lengths) == tuple(lengths)
     assert config.batches == (9,)
+    assert tuple(config.miss_percent) == (5.0, 10.0, 20.0)
