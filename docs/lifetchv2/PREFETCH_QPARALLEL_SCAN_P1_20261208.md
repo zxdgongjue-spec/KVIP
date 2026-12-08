@@ -89,7 +89,17 @@ The P1 implementation must preserve the serial Device scan contract:
 - Candidate capacity truncation and diagnostic counters retain their existing meaning.
 - Reservation, WQE submission, CQ retirement, slot state transitions and mapping commit remain on the existing path.
 
-The host oracle already contains windowed-vs-serial equivalence tests, including deterministic randomized cases and cutoff/rank-start boundaries. Device validation must still confirm that the AICore implementation follows the same contract.
+The current host contract suite covers the Prefetch ABI, queue ledger,
+budget policy and Weighted Score planner. It does **not** contain an independent
+Candidate Scan oracle or a host-side windowed-vs-serial equivalence test. We do not
+claim that this part has already passed host-oracle validation.
+
+For P1, the established Serial Device path is the reference implementation. The
+new report comparator checks the exact Candidate Build and admitted token/slot
+sequences produced by the Serial and Q-parallel Device runs. This is a strong
+differential test, but it is not an independent absolute oracle; a dedicated
+host Candidate Scan model remains a possible follow-up if the device A/B exposes
+a discrepancy or if an independent model is required before production rollout.
 
 ## 6. Benchmark switch
 
