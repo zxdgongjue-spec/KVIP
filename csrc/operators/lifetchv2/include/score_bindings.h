@@ -22,7 +22,28 @@ static_assert(sizeof(PostTrace) == 128);
 
 constexpr uint32_t kPostLineWords = 32;
 enum PostWord : uint32_t { Stage, Error, MissCount, CqError, TraceLoadTicks, TraceSubmitTicks };
-enum PostStage : uint32_t { TopKReady = 1, PrefetchComplete = 2, Validated = 3, Posted, Completed, MappingCommitted };
+enum PostStage : uint32_t {
+    TopKReady = 1,
+    PrefetchBudgetReady = 2,
+    PrefetchClassifiedBase = 3,
+    PrefetchMergedBase = 4,
+    PrefetchComplete = 32,
+    Validated = 33,
+    Posted = 34,
+    Completed = 35,
+    MappingCommitted = 36,
+};
+
+constexpr uint32_t PrefetchClassifiedStage(uint32_t window) {
+    return PrefetchClassifiedBase + 2U * window;
+}
+
+constexpr uint32_t PrefetchMergedStage(uint32_t window) {
+    return PrefetchMergedBase + 2U * window;
+}
+
+static_assert(PrefetchMergedStage(7) < PrefetchComplete,
+    "all eight Prefetch scan windows must precede PrefetchComplete");
 
 struct ScoreBindings {
     uint64_t query;
