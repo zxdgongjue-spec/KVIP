@@ -626,14 +626,120 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 WaitPost(state, TopKReady, kQueries, control);
                 const uint64_t prefetchBegin = timings ? GetSystemCycle() : 0;
                 uint32_t prefetchStatus = 0;
-                if (!q) {
-                    prefetchStatus = RunPrefetchPostScoreChunk(prefetchExt, args, schedule,
-                        group, row, history, queryLengths, keyLengths, queryEnds,
-                        reinterpret_cast<__gm__ uint32_t*>(args->selected),
-                        map, pending, lru, tokens, destinations, inverse, addresses,
-                        jetty, entity, queue, queueLedger, workspace, lo, hi, dest, cfg,
-                        templateWords, windowError, timings != nullptr);
+                const bool parallelScan =
+                    prefetchExt->version == kPrefetchExtensionVersion;
+
+                if (!parallelScan) {
+                    if (!q) {
+                        const auto scanPlan = ComputePrefetchScanPlan(
+                            prefetchExt, args, row, history, queryLengths,
+                            keyLengths, queryEnds, entity, queue, timings != nullptr);
+                        prefetchStatus = scanPlan.status;
+                        if (!prefetchStatus && scanPlan.scanLimit && scanPlan.windowCount) {
+                            BuildColdPrefetchCandidates(
+                                prefetchExt, row, history, args->resident, kTopK,
+                                reinterpret_cast<__gm__ uint32_t*>(args->selected),
+                                queryLengths, keyLengths, queryEnds, map, pending,
+                                scanPlan.scanLimit);
+                        }
+                        if (!prefetchStatus) {
+                            prefetchStatus = RunPrefetchPostScoreChunk(
+                                prefetchExt, args, schedule, group, row, history,
+                                queryLengths, keyLengths, queryEnds,
+                                reinterpret_cast<__gm__ uint32_t*>(args->selected),
+                                map, pending, lru, tokens, destinations, inverse, addresses,
+                                jetty, entity, queue, queueLedger, workspace, lo, hi, dest, cfg,
+                                templateWords, scanPlan.budgetTicks, windowError,
+                                timings != nullptr);
+                        }
+                    }
+                } else {
+                    if (!q) {
+                        const auto scanPlan = ComputePrefetchScanPlan(
+                            prefetchExt, args, row, history, queryLengths,
+                            keyLengths, queryEnds, entity, queue, timings != nullptr);
+                        prefetchStatus = scanPlan.status;
+                        PublishPost(own, PrefetchBudgetReady,
+                            scanPlan.status, scanPlan.scanLimit);
+                    } else {
+                        // Q0 is the sole planner. Other Q lanes mirror its
+                        // status and allowance before entering window barriers.
+                        WaitPost(state, PrefetchBudgetReady, 1, control);
+                        const uint32_t planStatus = control.GetValue(0);
+                        const uint32_t scanLimit = control.GetValue(4);
+                        PublishPost(own, PrefetchBudgetReady, planStatus, scanLimit);
+                    }
+
+                    WaitPost(state, PrefetchBudgetReady, kQueries, control);
+                    uint32_t planStatus = 0;
+                    for (uint32_t i = 0; i < kQueries; ++i) {
+                        planStatus |= control.GetValue(i);
+                    }
+                    const uint32_t scanLimit = control.GetValue(4);
+                    prefetchStatus = planStatus;
+
+                    if (!planStatus && scanLimit) {
+                        auto scratchRow = GetPrefetchClassScratchRow(prefetchExt, row);
+                        const uint32_t windowCount = PrefetchLoadU32(scratchRow, 1);
+                        const uint32_t maxValid = PrefetchLoadU32(scratchRow, 2);
+                        uint32_t validCounts[kQueries]{};
+                        for (uint32_t query = 0; query < kQueries; ++query) {
+                            validCounts[query] = PrefetchQueryValidCount(
+                                queryLengths, keyLengths, queryEnds,
+                                row, query, history, kTopK);
+                        }
+
+                        if (windowCount) {
+                            if (!q) {
+                                ResetPrefetchCandidateScanState(
+                                    prefetchExt, row, history);
+                            }
+                            for (uint32_t window = 0; window < windowCount; ++window) {
+                                const uint32_t rankBegin =
+                                    prefetchExt->prefetchRankStart +
+                                    window * kPrefetchScanWindow;
+                                const uint32_t remaining = maxValid - rankBegin;
+                                const uint32_t rankCount =
+                                    remaining < kPrefetchScanWindow
+                                        ? remaining : kPrefetchScanWindow;
+
+                                ClassifyColdPrefetchCandidateWindow(
+                                    prefetchExt, row, q, rankBegin, rankCount,
+                                    validCounts[q], history, args->resident, kTopK,
+                                    reinterpret_cast<__gm__ uint32_t*>(args->selected),
+                                    map, pending);
+                                PublishPost(own, PrefetchClassifiedStage(window), 0, 0);
+                                WaitPost(state, PrefetchClassifiedStage(window),
+                                    kQueries, control);
+
+                                if (!q) {
+                                    MergeColdPrefetchCandidateWindow(
+                                        prefetchExt, row, rankBegin, rankCount,
+                                        validCounts, history, scanLimit);
+                                }
+                                PublishPost(own, PrefetchMergedStage(window), 0,
+                                    !q ? GetPrefetchCandidateState(
+                                        prefetchExt, row, history)->candidateCount : 0);
+                                WaitPost(state, PrefetchMergedStage(window),
+                                    kQueries, control);
+                                if (PrefetchLoadU32(scratchRow, 4)) break;
+                            }
+                        }
+                    }
+
+                    if (!q && !planStatus) {
+                        prefetchStatus = RunPrefetchPostScoreChunk(
+                            prefetchExt, args, schedule, group, row, history,
+                            queryLengths, keyLengths, queryEnds,
+                            reinterpret_cast<__gm__ uint32_t*>(args->selected),
+                            map, pending, lru, tokens, destinations, inverse, addresses,
+                            jetty, entity, queue, queueLedger, workspace, lo, hi, dest, cfg,
+                            templateWords,
+                            PrefetchLoadU32(scratchRow, 5),
+                            windowError, timings != nullptr);
+                    }
                 }
+
                 PublishPost(own, PrefetchComplete, prefetchStatus, 0);
                 WaitPost(state, PrefetchComplete, kQueries, control);
                 if (timings) timings->prefetchTicks = GetSystemCycle() - prefetchBegin;
@@ -641,7 +747,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     status |= control.GetValue(i);
                 }
                 if (prefetchExt->candidateState) {
-                    const auto prefetchState = GetPrefetchCandidateState(prefetchExt, row, history);
+                    const auto prefetchState =
+                        GetPrefetchCandidateState(prefetchExt, row, history);
                     prefetchCount = prefetchState->admittedCount;
                 }
             }
