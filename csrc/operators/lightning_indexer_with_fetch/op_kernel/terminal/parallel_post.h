@@ -20,6 +20,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
  __gm__ uint32_t* mapping,__ubuf__ uint32_t* ids,__ubuf__ uint32_t* counter,__ubuf__ uint32_t* bits,__gm__ rotating::Row* row,__gm__ uint64_t* addresses,__ubuf__ uint32_t* lo,__ubuf__ uint32_t* hi,uint32_t resident,__ubuf__ uint32_t* slots,__gm__ uint32_t* lru,uint32_t slotCapacity,bool preclaimed,bool capacityProbe,__gm__ uint32_t* headers,uint32_t priorSlots,__gm__ uint32_t* changes,__gm__ uint32_t* changeSlots,uint64_t tailRange,uint32_t tailCapacity,__gm__ uint32_t* boundTemplate,__gm__ KvafExecuteBatchGetKernelArgs* qArgs,__ubuf__ uint32_t* fullIds,__ubuf__ uint32_t* outputSlots,__ubuf__ uint32_t* error,__gm__ uint64_t* logical,__gm__ uint32_t* flags,uint32_t generation,uint32_t history,__gm__ uint32_t* selected,uint32_t outputBase,__gm__ uint64_t* update,uint32_t batch,uint32_t query){
  uint32_t tailBegin=uint32_t(tailRange),tailEnd=uint32_t(tailRange>>32);
  uint32_t counts[4]={n0,n1,n2,n3},tid=threadIdx.x,lane=tid%32;
+ // counter[8] is the Pack error word. The caller must place the counter block
+ // after both OutputSlots[0..kTop) and the history bitmap to prevent scratch aliasing.
  // error is an OR-accumulated status word. Reset it before any writer runs;
  // the block rendezvous below publishes this initialization to all lanes.
  if(!tid)error[0]=0;
