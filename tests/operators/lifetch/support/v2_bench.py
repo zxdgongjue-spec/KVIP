@@ -842,7 +842,7 @@ def run_v2_bench(config, directory):
 
     def cases():
         if sequence is None:
-            misses = config.miss_percent if isinstance(config.miss_percent, list) else [config.miss_percent]
+            misses = config.miss_percent if isinstance(config.miss_percent, (list, tuple)) else [config.miss_percent]
             for miss in misses:
                 for batch in config.batches:
                     validate_post_lanes(batch)
