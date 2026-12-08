@@ -9,8 +9,9 @@ from pathlib import Path
 
 
 METADATA_FIELDS = (
-    "batch", "miss_percent", "history", "resident",
-    "key_lengths", "active_q_per_row",
+    "batch", "miss_percent", "device", "seed", "index_heads",
+    "history", "resident", "post_aiv_count", "effective_post_aiv_count",
+    "batch_per_round", "key_lengths", "active_q_per_row",
 )
 REQUEST_FIELDS = (
     "candidates", "candidate_tokens", "admitted", "admitted_tokens",
@@ -43,6 +44,13 @@ def compare(serial_path: Path, parallel_path: Path) -> int:
             mismatches.append(
                 f"metadata.{field}: serial={serial.get(field)!r} "
                 f"qparallel={parallel.get(field)!r}"
+            )
+
+    for field in ("rank_start", "token_limit"):
+        if serial["prefetch"].get(field) != parallel["prefetch"].get(field):
+            mismatches.append(
+                f"prefetch.{field}: serial={serial['prefetch'].get(field)!r} "
+                f"qparallel={parallel['prefetch'].get(field)!r}"
             )
 
     if serial.get("v2_misses") != parallel.get("v2_misses"):
