@@ -64,6 +64,13 @@ __aicore__ inline void PublishPost(__gm__ uint32_t* state, uint32_t stage,
 }
 
 #include "terminal_pack.h"
+__simt_callee__ inline uint64_t V2OutputSlot(__gm__ int32_t* pages, uint32_t slot,
+    uint32_t base, uint32_t step) {
+    constexpr uint32_t pageTokens = 128;
+    if (!pages) return uint64_t(base) + uint64_t(slot) * step;
+    const int32_t page = asc_ldcg(pages + slot / pageTokens);
+    return page < 0 ? UINT64_MAX : (uint64_t(page) * pageTokens + slot % pageTokens) * step;
+}
 #include "follower_gather.h"
 
 // Same ABC ring addressing as V1's DirectTailSlot.
@@ -78,9 +85,10 @@ __simt_callee__ inline uint32_t V2TailSlot(uint32_t token, uint32_t resident, Ta
     return UINT32_MAX;
 }
 
+template<typename Slot>
 __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PrepareV2Misses(
     __ubuf__ uint32_t* ids, uint32_t valid, uint32_t length, uint32_t resident, uint32_t mapLength,
-    __gm__ uint32_t* residentMap, __gm__ uint32_t* lruBitmap, TailRange tail, __ubuf__ uint32_t* input,
+    __gm__ Slot* residentMap, __gm__ uint32_t* lruBitmap, TailRange tail, __ubuf__ uint32_t* input,
     __ubuf__ uint32_t* counter) {
     const uint32_t thread = AscendC::Simt::GetThreadIdx();
     const uint32_t lane = thread % 32;
@@ -106,9 +114,10 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PrepareV2Misses(
 
 // Adapt V1's protected-slot bitmap: keep the candidate prefix and add
 // slots that neither belong to it nor hold a selected resident token.
+template<typename Slot>
 __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ExtendV2Lru(
     __gm__ uint32_t* selected, const __gm__ uint32_t* modelRows, uint32_t row,
-    __gm__ uint32_t* map, uint32_t history,
+    __gm__ Slot* map, uint32_t history,
     __gm__ uint32_t* lru, uint32_t capacity, uint32_t resident, uint32_t unique, TailRange tail,
     __gm__ uint32_t* tokens, __gm__ uint32_t* destinations, __gm__ uint32_t* pending,
     __ubuf__ uint32_t* bitmap, __ubuf__ uint32_t* status) {
@@ -148,13 +157,22 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void ExtendV2Lru(
     }
 }
 
+__simt_callee__ inline uint64_t V2DdrAddress(__gm__ uint64_t* addresses, uint32_t token,
+    uint32_t ddrTokenStride) {
+    if (!ddrTokenStride) return asc_ldcg(addresses + token);
+    constexpr uint32_t pageTokens = 128;
+    const uint64_t base = asc_ldcg(addresses + token / pageTokens);
+    return base ? base + uint64_t(token % pageTokens) * ddrTokenStride : 0;
+}
+
 // Resolve output slots and validate the packed read addresses in one pass.
 template<bool Interleaved>
 __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
     __ubuf__ uint32_t* ids, uint32_t valid, __gm__ uint32_t* mapping,
     uint32_t owned, __gm__ uint32_t* tokens, __gm__ uint64_t* addresses, __ubuf__ uint32_t* status,
     uint64_t remoteBase, uint64_t maxOffset, uint32_t invalid,
-    __ubuf__ uint32_t* sfa, uint32_t width, uint32_t lane) {
+    __ubuf__ uint32_t* sfa, uint32_t width, uint32_t lane,
+    __gm__ int32_t* pages, __gm__ uint32_t* destinations, uint32_t step, uint64_t outputCapacity, uint32_t ddrTokenStride) {
     for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < kTopK; i += 512) {
         uint32_t entry = i < valid ? ids[i] : UINT32_MAX;
         if (entry != UINT32_MAX && (entry & lifetchv2::kMissTokenTag)) {
@@ -164,8 +182,9 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
         if constexpr (Interleaved) sfa[i] = entry == UINT32_MAX ? entry : entry * width + lane;
         if (i < owned) {
             const uint32_t token = asc_ldcg(tokens + i);
-            const uint64_t address = asc_ldcg(addresses + token);
-            if (address < remoteBase || address - remoteBase > maxOffset) {
+            const uint64_t address = V2DdrAddress(addresses, token, ddrTokenStride);
+            if (!address || address < remoteBase || address - remoteBase > maxOffset ||
+                (pages && V2OutputSlot(pages, asc_ldcg(destinations + i), 0, step) >= outputCapacity)) {
                 asc_atomic_or(status, invalid);
             }
         }
@@ -175,11 +194,11 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void LoadPostChunk(
     __gm__ uint32_t* tokens, __gm__ uint32_t* destinations, __gm__ uint64_t* addresses,
-    uint32_t count, uint32_t outputBase, uint32_t slotStep, __ubuf__ uint32_t* slots,
-    __ubuf__ uint32_t* lo, __ubuf__ uint32_t* hi) {
+    uint32_t count, uint32_t outputBase, uint32_t slotStep, __gm__ int32_t* pages, __ubuf__ uint32_t* slots,
+    __ubuf__ uint32_t* lo, __ubuf__ uint32_t* hi, uint32_t ddrTokenStride) {
     for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < count; i += 256) {
-        const uint64_t address = asc_ldcg(addresses + asc_ldcg(tokens + i));
-        slots[i] = outputBase + asc_ldcg(destinations + i) * slotStep;
+        const uint64_t address = V2DdrAddress(addresses, asc_ldcg(tokens + i), ddrTokenStride);
+        slots[i] = uint32_t(V2OutputSlot(pages, asc_ldcg(destinations + i), outputBase, slotStep));
         lo[i] = uint32_t(address);
         hi[i] = uint32_t(address >> 32);
     }
@@ -201,10 +220,11 @@ __aicore__ inline void WriteServiceSlots(const __gm__ lifetchv2::OwnerStateLayou
     }
 }
 
+template<typename Slot>
 __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const __gm__ lifetchv2::GatherBindings* gather,
     const __gm__ lifetchv2::OwnerStateLayout* ownerState,
-    const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history, uint32_t tailStride = 2) {
+    const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history, uint32_t tailStride, const __gm__ uint32_t* sources) {
     using namespace AscendC;
     using namespace lifetchv2;
     const uint32_t group = lane / kQueries, q = lane % kQueries;
@@ -217,10 +237,22 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         gatherConfig = {gather->indices, gather->offsets, gather->outputIndices, gather->count,
             gather->capacity, gather->layerGroups, gather->ownerGroup, gather->qcap};
     }
-    const uint32_t mapStride = ownerState ? ownerState->tokenStride : history;
+    const uint32_t mapStride = ownerState ? (ownerState->tokenStride & ~kCompactTokenMap) : history;
     const uint32_t mapLength = ownerState ? ownerState->tokenCapacity : history;
     const uint32_t inverseStride = ownerState ? ownerState->slotStride : args->resident;
-    const uint32_t addressStride = ownerState ? ownerState->addressStride : history;
+    const uint32_t addressStride = ownerState ? (ownerState->addressStride & ~(kPagedTarget | kPagedDdr)) : history;
+    const auto paged = ownerState && (ownerState->addressStride & kPagedTarget) ?
+        reinterpret_cast<__gm__ const PagedOwnerStateLayout*>(ownerState) : nullptr;
+    const uint32_t ddrTokenStride = ownerState && (ownerState->addressStride & kPagedDdr) ?
+        uint32_t(reinterpret_cast<__gm__ const PagedOwnerStateLayout*>(ownerState)->ddrTokenStride) : 0;
+    const auto pageTable = paged ? reinterpret_cast<__gm__ int32_t*>(paged->blockTable) : nullptr;
+    const auto entries = paged ? reinterpret_cast<__gm__ const int32_t*>(paged->entries) : nullptr;
+    const auto sourceRows = paged && sources ? sources + schedule.batch : nullptr;
+    uint32_t decodeRows[kMaxBatch];
+    for (uint32_t row = 0; row < schedule.batch; ++row) {
+        const uint32_t original = sourceRows ? sourceRows[row] >> 16 : 0;
+        decodeRows[row] = original ? original - 1 : row;
+    }
     constexpr uint32_t tile = kScoreTileTokens;
     const uint64_t stride = uint64_t((history + tile - 1) / tile) * tile;
 
@@ -260,8 +292,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     auto entity = reinterpret_cast<__gm__ const UrmaEntity*>(jetty->entity);
     const auto leaderEntity = reinterpret_cast<__gm__ const UrmaEntity*>((jetty - q)->entity);
     auto queue = reinterpret_cast<__gm__ UrmaQueueState*>(jetty->queue);
-    CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
-    const uint64_t initialHead = queue->sq_producer_index;
+    if (!q) CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
+    const uint64_t initialHead = q ? 0 : queue->sq_producer_index;
+    bool queueInitialized = q || queue->initialized;
     // V1 packs one request per Jetty. V2 owns this SQ across multiple
     // requests. Keep its authoritative head on the submitting AIV; the
     // packer's SIMT GM load is not ordered with scalar queue-head stores.
@@ -350,35 +383,37 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
 
             const uint32_t owner = rowOwners ? rowOwners[row] : row;
             const uint32_t tableRow = ownerState ? owner : row;
-            auto map = reinterpret_cast<__gm__ uint32_t*>(args->tokenToSlot) + uint64_t(tableRow) * mapStride;
+            auto map = reinterpret_cast<__gm__ Slot*>(args->tokenToSlot) + uint64_t(tableRow) * mapStride;
             auto pending = reinterpret_cast<__gm__ uint32_t*>(args->pendingSlots) + mapBase;
             auto tokens = reinterpret_cast<__gm__ uint32_t*>(args->uniqueTokens) + rowBase;
             auto destinations = reinterpret_cast<__gm__ uint32_t*>(args->destinations) + rowBase;
-            auto lru = reinterpret_cast<__gm__ uint32_t*>(args->lru) + uint64_t(row) * args->lruCount;
+            auto lru = reinterpret_cast<__gm__ uint32_t*>(args->lru) + uint64_t(decodeRows[row]) * args->lruCount;
             auto addresses = reinterpret_cast<__gm__ uint64_t*>(args->addresses) +
                 uint64_t(tableRow) * addressStride;
             const uint32_t slotStep = args->outputSlotStep ? uint32_t(args->outputSlotStep) : 1U;
-            const uint64_t outputBase = uint64_t(owner) * args->outputStride * slotStep;
+            const auto pages = pageTable ? pageTable + uint64_t(decodeRows[row]) * paged->blockStride : nullptr;
+            const bool residentRow = entries && entries[decodeRows[row]] == -1;
+            const uint64_t outputBase = pages ? 0 : uint64_t(owner) * args->outputStride * slotStep;
             TailRange tail{};
-            if (tailBounds && queryLengths[row]) {
-                tail = {tailBounds[row * tailStride], tailBounds[row * tailStride + 1],
+            if (!residentRow && tailBounds && queryLengths[row]) {
+                tail = {tailBounds[decodeRows[row] * tailStride], tailBounds[decodeRows[row] * tailStride + 1],
                         args->outputStride > args->resident ? args->outputStride - args->resident : 0U};
             }
             const uint32_t tokenBytes = args->tokenBytes;
             const uint32_t capacity = args->lruCount;
             const auto bitmap = args->lruBitmap ?
                 reinterpret_cast<__gm__ uint32_t*>(args->lruBitmap) +
-                    uint64_t(row) * ((args->resident + 31) / 32) : nullptr;
+                    uint64_t(decodeRows[row]) * ((args->resident + 31) / 32) : nullptr;
             Duplicate(control, 0U, 16);
             PipeBarrier<PIPE_ALL>();
             auto workers = Simt::Dim3{512,1,1};
-            Simt::VF_CALL<PrepareV2Misses>(workers, idsUb, valid, visible, args->resident, mapLength, map, bitmap, tail,
+            if (!residentRow) Simt::VF_CALL<PrepareV2Misses<Slot>>(workers, idsUb, valid, visible, args->resident, mapLength, map, bitmap, tail,
                 reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), controlUb);
             PipeBarrier<PIPE_ALL>();
             uint32_t status = control.GetValue(8);
             const uint64_t outputEnd = outputBase + uint64_t(tail.begin < tail.end ? args->outputStride : args->resident) * slotStep;
-            if (outputEnd > UINT32_MAX || (tail.begin < tail.end &&
-                    (!tail.capacity || !tokenBytes || outputEnd > leaderEntity->local_hbm_size / tokenBytes))) {
+            if (!pages && (outputEnd > UINT32_MAX || (tail.begin < tail.end &&
+                    (!tail.capacity || !tokenBytes || outputEnd > leaderEntity->local_hbm_size / tokenBytes)))) {
                 status |= static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
             }
             const uint32_t misses = status ? 0 : control.GetValue(0);
@@ -399,7 +434,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             // miss no longer determines which Jetty sends or commits it.
             if (unique > capacity) {
                 if (!q) {
-                    Simt::VF_CALL<ExtendV2Lru>(workers,
+                    Simt::VF_CALL<ExtendV2Lru<Slot>>(workers,
                         selectedBase, modelRows, row, map, mapLength,
                         lru, capacity, args->resident, unique, tail, tokens, destinations, pending,
                         reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), controlUb + 8);
@@ -424,8 +459,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     used >= depth || unique >= depth - used) {
                     status = static_cast<uint32_t>(lifetchv2::LiduStatus::QueueCapacity);
                 } else if (!tokenBytes || args->resident > args->outputStride ||
-                           outputEnd > entity->local_hbm_size / tokenBytes ||
-                           outputEnd > UINT32_MAX / tokenBytes || entity->remote_host_ddr_size < tokenBytes) {
+                           (!pages && (outputEnd > entity->local_hbm_size / tokenBytes ||
+                           outputEnd > UINT32_MAX / tokenBytes)) || entity->remote_host_ddr_size < tokenBytes) {
                     status = invalid;
                 }
             }
@@ -438,14 +473,17 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 const uint64_t remoteSize = leaderEntity->remote_host_ddr_size;
                 const uint64_t maxOffset = remoteSize >= tokenBytes ? remoteSize - tokenBytes : 0;
                 constexpr auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
+                const uint64_t outputCapacity = tokenBytes ?
+                    (leaderEntity->local_hbm_size < UINT32_MAX ? leaderEntity->local_hbm_size : UINT32_MAX) / tokenBytes : 0;
                 if (modelRows && ownerState->sfaOutput) {
                     Simt::VF_CALL<EmitV2Slots<true>>(workers, idsUb, valid, pending,
                         count, tokens + begin, addresses, controlUb + 8, remoteBase, maxOffset, invalid,
-                        reinterpret_cast<__ubuf__ uint32_t*>(post.GetPhyAddr()), ownerState->sfaWidth, ownerState->sfaLane);
+                        reinterpret_cast<__ubuf__ uint32_t*>(post.GetPhyAddr()), ownerState->sfaWidth, ownerState->sfaLane,
+                        pages, destinations + begin, slotStep, outputCapacity, ddrTokenStride);
                 } else {
                     Simt::VF_CALL<EmitV2Slots<false>>(workers, idsUb, valid, pending,
                         count, tokens + begin, addresses, controlUb + 8, remoteBase, maxOffset, invalid,
-                        nullptr, 0U, 0U);
+                        nullptr, 0U, 0U, pages, destinations + begin, slotStep, outputCapacity, ddrTokenStride);
                 }
                 PipeBarrier<PIPE_ALL>();
                 status = control.GetValue(8);
@@ -478,7 +516,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     (round + 1 == schedule.RoundCount() || group >= schedule.RowCount(round + 1));
                 const uint32_t finalGroups = finalRow ? activeGroups : 0U;
                 if (BuildFollowerRow(gatherConfig, allState, tokens, destinations, row, schedule.batch,
-                    owner, uint32_t(outputBase), slotStep, unique, status, finalGroups,
+                    owner, uint32_t(outputBase), slotStep, pages, unique, status, finalGroups,
                     activeGroups == 1 ? &localGatherPrefix : nullptr, control)) {
                     status |= static_cast<uint32_t>(LiduStatus::GatherCapacity);
                 }
@@ -491,13 +529,19 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             if (installFollowerSlots) {
                 const auto threads = Simt::Dim3{kLiduThreads,1,1};
-                Simt::VF_CALL<ClearLiduVictims>(threads, map, inverse, destinations + begin, count, mapLength, bitmap != nullptr);
+                Simt::VF_CALL<ClearLiduVictims<Slot>>(threads, map, inverse, destinations + begin, count, mapLength, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
-                Simt::VF_CALL<InstallLiduSlots>(threads, map, inverse, tokens + begin, destinations + begin, count,
+                Simt::VF_CALL<InstallLiduSlots<Slot>>(threads, map, inverse, tokens + begin, destinations + begin, count,
                     args->resident, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
             }
             if (!status && !q && unique) {
+                // Ordinary AIV Get shares these cursors and resets them on first use.
+                if (!queueInitialized) {
+                    queue->magic = kQueueMagic;
+                    queue->initialized = 1;
+                    queueInitialized = true;
+                }
                 const bool stageOnly = pendingCompletions == requestWindow;
                 const uint64_t requestHead = nextHead;
                 uint32_t sent = 0;
@@ -505,10 +549,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     const uint32_t chunk = Shorter(unique - sent, kTopK);
                     const uint64_t loadBegin = timings ? GetSystemCycle() : 0;
                     Simt::VF_CALL<LoadPostChunk>(Simt::Dim3{256,1,1}, tokens + sent, destinations + sent,
-                        addresses, chunk, uint32_t(outputBase), slotStep,
+                        addresses, chunk, uint32_t(outputBase), slotStep, pages,
                         reinterpret_cast<__ubuf__ uint32_t*>(dest.GetPhyAddr()),
                         reinterpret_cast<__ubuf__ uint32_t*>(lo.GetPhyAddr()),
-                        reinterpret_cast<__ubuf__ uint32_t*>(hi.GetPhyAddr()));
+                        reinterpret_cast<__ubuf__ uint32_t*>(hi.GetPhyAddr()), ddrTokenStride);
                     PipeBarrier<PIPE_ALL>();
                     const uint64_t submitBegin = timings ? GetSystemCycle() : 0;
                     if (timings) loadTicks += submitBegin - loadBegin;
@@ -548,9 +592,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             if (!status && !q && count) {
                 const auto threads = Simt::Dim3{kLiduThreads,1,1};
-                Simt::VF_CALL<ClearLiduVictims>(threads, map, inverse, destinations + begin, count, mapLength, bitmap != nullptr);
+                Simt::VF_CALL<ClearLiduVictims<Slot>>(threads, map, inverse, destinations + begin, count, mapLength, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
-                Simt::VF_CALL<InstallLiduSlots>(threads, map, inverse, tokens + begin, destinations + begin, count,
+                Simt::VF_CALL<InstallLiduSlots<Slot>>(threads, map, inverse, tokens + begin, destinations + begin, count,
                     args->resident, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
             }
@@ -571,16 +615,17 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         const uint32_t row = schedule.FirstRow(round) + last;
         WaitPost(allState + row * kStateWords, Posted, kQueries, control);
     }
-    const auto completion = windowError ? CqDrainResult{windowError, 0, 0} :
+    const auto completion = q || windowError ? CqDrainResult{windowError, 0, 0} :
         DrainQueue(entity, queue, pendingCompletions);
     const uint64_t cqDone = trace ? GetSystemCycle() : 0;
     if (completion.error) {
         queue->poisoned = 1;
         queue->last_error = completion.error;
     }
-    CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
+    if (!q) CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
     auto groupCompletion = allState + group * kStateWords;
     uint32_t cqError = uint32_t(completion.error);
+    if (!q && !cqError && queue->poisoned) cqError = uint32_t(queue->last_error);
     if (!q) {
         PublishPost(groupCompletion, Completed, rowErrors[group], rowMisses[group], cqError);
     } else {
@@ -609,7 +654,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 }
                 if (!q) {
                     Simt::VF_CALL<PublishServiceStatus>(Simt::Dim3{32,1,1},
-                        reinterpret_cast<__gm__ uint32_t*>(ownerState->statusOutput) + row, status);
+                        reinterpret_cast<__gm__ uint32_t*>(ownerState->statusOutput) + decodeRows[row],
+                        status | (((total && cqError) || (rowErrors[row] & 0xffU) ==
+                            static_cast<uint32_t>(LiduStatus::TransportFailure)) ?
+                            ((cqError & 0x7fU) << 9) | (cqError & 0xffff0000U) : 0U));
                     PipeBarrier<PIPE_ALL>();
                 }
             }

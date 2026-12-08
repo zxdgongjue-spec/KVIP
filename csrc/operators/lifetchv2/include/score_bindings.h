@@ -40,12 +40,25 @@ static_assert(sizeof(GatherBindings) == 6 * sizeof(uint64_t));
 // If sfaOutput is null, SFA and LRU share lruOutput. Otherwise, SFA stores the
 // interleaved slot numbers and LRU stores request-local slots. statusOutput
 // is a compact int32[batch] with final statuses in graph-row order.
+// Bits 0–8 carry post status, bits 9–15 the CQ error, and bits 16–31 the CQE status bytes.
+// tokenStride stores element stride and reserves its high bit for int16 maps.
+constexpr uint32_t kCompactTokenMap = 1U << 31;
 struct OwnerStateLayout {
     uint32_t tokenStride, slotStride, addressStride, tokenCapacity;
     uint64_t modelRows, logicalOutput, lruOutput, sfaOutput, statusOutput;
     uint32_t sfaWidth, sfaLane;
 };
 static_assert(sizeof(OwnerStateLayout) == 64);
+
+// A flag in addressStride marks service launches with graph-row Target pages.
+constexpr uint32_t kPagedTarget = 1U << 31;
+constexpr uint32_t kPagedDdr = 1U << 30;
+struct PagedOwnerStateLayout {
+    OwnerStateLayout owner;
+    uint64_t blockTable, entries;
+    uint64_t blockStride;
+    uint64_t ddrTokenStride;  // Present when kPagedDdr is set.
+};
 
 struct ScoreBindings {
     uint64_t query;

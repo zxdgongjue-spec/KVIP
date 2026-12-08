@@ -192,10 +192,11 @@ static_assert(
 static_assert(SLOT_SELECT_SCAN_PREFIX_OFFSET >= MAX_SLOT_SELECT_SCAN_WORDS,
               "wrapped bitmap word counts must not overlap their prefixes");
 
+template <typename Slot>
 __simt_vf__ __aicore__ LAUNCH_BOUND(SIMT_THREADS) inline void
 ClassifyTopkSimt(
     __ubuf__ int32_t *topk,
-    __gm__ int32_t *tokenToSlot,
+    __gm__ Slot *tokenToSlot,
     __ubuf__ uint32_t *missSlotMembership,
     __ubuf__ int32_t *classification,
     int32_t candidateLen,
@@ -347,11 +348,12 @@ MergeHitSlotsSimt(
 using kvip_hot_slots::CountAvailableBitmapWordsSimt;
 using kvip_hot_slots::WriteAvailableBitmapSlotsSimt;
 
+template <typename Slot>
 __simt_vf__ __aicore__ LAUNCH_BOUND(SIMT_THREADS) inline void
 ClearVictimsSimt(
     __gm__ int32_t *inputMissSlots,
     __gm__ int32_t *resolvedMissSlots,
-    __gm__ int32_t *tokenToSlot,
+    __gm__ Slot *tokenToSlot,
     __gm__ int32_t *slotToToken,
     uint32_t missCount,
     bool useResolvedSlots,
@@ -380,7 +382,7 @@ ClearVictimsSimt(
             tokenToSlot[victim] == static_cast<int32_t>(slot)) {
             // Keep the map handoff out of the SIMT Data Cache.  The cache may
             // still contain classification's old mapping across later VFs.
-            asc_stcg(tokenToSlot + victim, static_cast<int32_t>(-1));
+            asc_stcg(tokenToSlot + victim, static_cast<Slot>(-1));
         }
     }
     // Publish every thread's forward-map stores before the caller performs
@@ -388,12 +390,13 @@ ClearVictimsSimt(
     asc_threadfence();
 }
 
+template <typename Slot>
 __simt_vf__ __aicore__ LAUNCH_BOUND(SIMT_THREADS) inline void
 InstallMapsSimt(
     __gm__ int32_t *sourceIds,
     __gm__ int32_t *inputMissSlots,
     __gm__ int32_t *resolvedMissSlots,
-    __gm__ int32_t *tokenToSlot,
+    __gm__ Slot *tokenToSlot,
     __gm__ int32_t *slotToToken,
     uint32_t missCount,
     bool useResolvedSlots,
@@ -415,7 +418,7 @@ InstallMapsSimt(
             static_cast<uint32_t>(slot) < residentCapacity;
         if (slotValid && token >= static_cast<int32_t>(forwardBegin) &&
             token < static_cast<int32_t>(forwardEnd)) {
-            asc_stcg(tokenToSlot + token, slot);
+            asc_stcg(tokenToSlot + token, static_cast<Slot>(slot));
         }
         if (slotValid && slot >= static_cast<int32_t>(reverseBegin) &&
             slot < static_cast<int32_t>(reverseEnd)) {
@@ -428,10 +431,11 @@ InstallMapsSimt(
     asc_threadfence();
 }
 
+template <typename Slot>
 __simt_vf__ __aicore__ LAUNCH_BOUND(SIMT_THREADS) inline void
 RefillMissPrefixesSimt(
     __gm__ int32_t *compactedTokens,
-    __gm__ int32_t *tokenToSlot,
+    __gm__ Slot *tokenToSlot,
     __gm__ int32_t *destinationSlots,
     __ubuf__ int32_t *queryMissCounts,
     uint32_t queryCount,
@@ -546,6 +550,7 @@ GenerateCompactDescriptorsSimt(
     }
 }
 
+template <typename Slot>
 class A5LiduFusedBatchGetPrepareMtpKernel {
 public:
     __aicore__ inline A5LiduFusedBatchGetPrepareMtpKernel(
@@ -586,7 +591,7 @@ public:
         reqPoolEntriesGm_.SetGlobalBuffer(
             (__gm__ int32_t *)reqPoolEntries, tiling_->batchSize);
         tokenToSlotPoolGm_.SetGlobalBuffer(
-            (__gm__ int32_t *)tokenToSlotPool,
+            (__gm__ Slot *)tokenToSlotPool,
             static_cast<uint64_t>(tiling_->poolSize) *
                 tiling_->sourceCapacity);
         slotToTokenPoolGm_.SetGlobalBuffer(
@@ -707,20 +712,22 @@ public:
         int32_t poolRow = 0;
         const bool validRow = IsValidRow(
             row, budget, candidateLen, poolRow);
+        const bool residentRow = poolRow == -1 && budget == 0 && candidateLen == 0 &&
+            logicalSeqLengthsGm_.GetValue(row) > 0;
         const bool paddingRow = IsMtpGraphPaddingRow(
             row, budget, candidateLen, poolRow);
-        int32_t status = (validRow || paddingRow)
+        int32_t status = (validRow || paddingRow || residentRow)
             ? STATUS_OK
             : ERROR_ROW_METADATA;
         const uint64_t membershipStart = ProfileStart();
-        if (status == STATUS_OK && !paddingRow) {
+        if (status == STATUS_OK && !paddingRow && !residentRow) {
             LoadMissSlotMembership(row);
         }
         ProfileSet(timing.membership, membershipStart);
 
         // Each lane classifies and compacts the queries it owns in one pass,
         // then publishes the per-query miss count for the leader.
-        if (status == STATUS_OK && !paddingRow) {
+        if (status == STATUS_OK && !paddingRow && !residentRow) {
             for (uint32_t localQuery = lane; localQuery < queryCount;
                  localQuery += tiling_->coresPerRequest) {
                 const uint32_t missCount = ClassifyAndCompactQuery(
@@ -732,7 +739,9 @@ public:
         GlobalSync();
 
         if (lane == 0) {
-            if (paddingRow) {
+            if (residentRow) {
+                PrepareResidentRow(row, queryBegin, queryCount);
+            } else if (paddingRow) {
                 PrepareMtpGraphPaddingRow(
                     row, queryBegin, queryCount);
             } else {
@@ -1022,20 +1031,22 @@ private:
         int32_t poolRow = 0;
         const bool validRow = IsValidRow(
             row, budget, candidateLen, poolRow);
+        const bool residentRow = poolRow == -1 && budget == 0 && candidateLen == 0 &&
+            logicalSeqLengthsGm_.GetValue(row) > 0;
         const bool paddingRow = IsMtpGraphPaddingRow(
             row, budget, candidateLen, poolRow);
-        int32_t status = (validRow || paddingRow)
+        int32_t status = (validRow || paddingRow || residentRow)
             ? STATUS_OK
             : ERROR_ROW_METADATA;
 
         const uint64_t membershipStart = ReadCycle();
-        if (status == STATUS_OK && !paddingRow) {
+        if (status == STATUS_OK && !paddingRow && !residentRow) {
             LoadMissSlotMembership(row);
         }
         timing.membership = ReadCycle() - membershipStart;
 
         uint32_t queryMissCounts[MAX_QUERIES_PER_REQUEST] = {0, 0, 0, 0};
-        if (status == STATUS_OK && !paddingRow) {
+        if (status == STATUS_OK && !paddingRow && !residentRow) {
             for (uint32_t localQuery = 0;
                  localQuery < queryCount;
                  ++localQuery) {
@@ -1044,7 +1055,9 @@ private:
                     candidateLen, budget, poolRow, timing);
             }
         }
-        if (paddingRow) {
+        if (residentRow) {
+            PrepareResidentRow(row, queryBegin, queryCount);
+        } else if (paddingRow) {
             PrepareMtpGraphPaddingRow(row, queryBegin, queryCount);
         } else {
             PrepareRequestAfterClassification(
@@ -1135,7 +1148,7 @@ private:
             const int32_t poolRow = reqPoolEntriesGm_.GetValue(row);
             const bool paddingRow = IsMtpGraphPaddingRow(row);
             for (uint32_t previousRow = 0; previousRow < row; ++previousRow) {
-                if (poolRow == reqPoolEntriesGm_.GetValue(previousRow) &&
+                if (poolRow != -1 && poolRow == reqPoolEntriesGm_.GetValue(previousRow) &&
                     !(paddingRow && IsMtpGraphPaddingRow(previousRow))) {
                     status = ERROR_DUPLICATE_POOL_ROW;
                 }
@@ -1396,10 +1409,10 @@ private:
         SanitizeGraphDummyTopk(topk, candidateLen);
         const uint64_t tokenBase =
             static_cast<uint64_t>(poolRow) * tiling_->sourceCapacity;
-        Simt::VF_CALL<ClassifyTopkSimt>(
+        Simt::VF_CALL<ClassifyTopkSimt<Slot>>(
             Simt::Dim3{SIMT_THREADS, 1, 1},
             (__ubuf__ int32_t *)topk.GetPhyAddr(),
-            (__gm__ int32_t *)tokenToSlotPoolGm_[tokenBase].GetPhyAddr(),
+            (__gm__ Slot *)tokenToSlotPoolGm_[tokenBase].GetPhyAddr(),
             (__ubuf__ uint32_t *)membership.GetPhyAddr(),
             (__ubuf__ int32_t *)classification.GetPhyAddr(),
             candidateLen, budget);
@@ -1835,6 +1848,26 @@ private:
             RowControlBase(row), control, REQUEST_CONTROL_WORDS);
     }
 
+    __aicore__ inline void PrepareResidentRow(
+        uint32_t row, uint32_t queryBegin, uint32_t queryCount)
+    {
+        LocalTensor<int32_t> topk = outputSlotsBuf_.Get<int32_t>();
+        const DataCopyExtParams copy{
+            1, SPARSE_COUNT * sizeof(int32_t), 0, 0, 0};
+        for (uint32_t query = queryBegin; query < queryBegin + queryCount; ++query) {
+            LoadTopk(query, topk);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID3);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID3);
+            DataCopyPad<int32_t, PaddingMode::Normal>(
+                destinationSlotsGm_[QueryBase(query)], topk, copy);
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
+        }
+        const uint32_t queryMissCounts[MAX_QUERIES_PER_REQUEST] = {0, 0, 0, 0};
+        StoreRowControl(row, STATUS_OK, 0, queryBegin, queryCount,
+                        queryMissCounts, false, -1);
+    }
+
     __aicore__ inline void PrepareMtpGraphPaddingRow(
         uint32_t row, uint32_t queryBegin, uint32_t queryCount)
     {
@@ -1876,11 +1909,11 @@ private:
         if (forwardEnd > candidateCount) {
             forwardEnd = candidateCount;
         }
-        Simt::VF_CALL<ClearVictimsSimt>(
+        Simt::VF_CALL<ClearVictimsSimt<Slot>>(
             Simt::Dim3{SIMT_THREADS, 1, 1},
             (__gm__ int32_t *)missSlotsGm_[missBase].GetPhyAddr(),
             (__gm__ int32_t *)workspaceGm_[resolvedBase].GetPhyAddr(),
-            (__gm__ int32_t *)
+            (__gm__ Slot *)
                 tokenToSlotPoolGm_[tokenBase].GetPhyAddr(),
             (__gm__ int32_t *)
                 slotToTokenPoolGm_[slotBase].GetPhyAddr(),
@@ -1929,12 +1962,12 @@ private:
             reverseEnd = budget;
         }
 
-        Simt::VF_CALL<InstallMapsSimt>(
+        Simt::VF_CALL<InstallMapsSimt<Slot>>(
             Simt::Dim3{SIMT_THREADS, 1, 1},
             (__gm__ int32_t *)workspaceGm_[sourceBase].GetPhyAddr(),
             (__gm__ int32_t *)missSlotsGm_[missBase].GetPhyAddr(),
             (__gm__ int32_t *)workspaceGm_[resolvedBase].GetPhyAddr(),
-            (__gm__ int32_t *)
+            (__gm__ Slot *)
                 tokenToSlotPoolGm_[tokenBase].GetPhyAddr(),
             (__gm__ int32_t *)
                 slotToTokenPoolGm_[slotBase].GetPhyAddr(),
@@ -1955,11 +1988,11 @@ private:
         const uint64_t start = ProfileStart();
         const uint64_t tokenBase =
             static_cast<uint64_t>(poolRow) * tiling_->sourceCapacity;
-        Simt::VF_CALL<RefillMissPrefixesSimt>(
+        Simt::VF_CALL<RefillMissPrefixesSimt<Slot>>(
             Simt::Dim3{SIMT_THREADS, 1, 1},
             (__gm__ int32_t *)workspaceGm_[
                 CompactedTokenBase(row, 0)].GetPhyAddr(),
-            (__gm__ int32_t *)
+            (__gm__ Slot *)
                 tokenToSlotPoolGm_[tokenBase].GetPhyAddr(),
             (__gm__ int32_t *)destinationSlotsGm_[
                 QueryBase(queryBegin)].GetPhyAddr(),
@@ -2408,7 +2441,7 @@ private:
     GlobalTensor<int32_t> topkIndicesGm_;
     GlobalTensor<int32_t> actualSeqLengthsQueryGm_;
     GlobalTensor<int32_t> reqPoolEntriesGm_;
-    GlobalTensor<int32_t> tokenToSlotPoolGm_;
+    GlobalTensor<Slot> tokenToSlotPoolGm_;
     GlobalTensor<int32_t> slotToTokenPoolGm_;
     GlobalTensor<int32_t> evictionCursorsGm_;
     GlobalTensor<int32_t> cacheTokensGm_;
@@ -2474,7 +2507,12 @@ extern "C" __global__ __aicore__ void a5_lidu_fused_batch_get_prepare_mtp(
     REGISTER_TILING_DEFAULT(A5LiduFusedBatchGetPrepareMtpTilingData);
     GET_TILING_DATA(tilingData, tiling);
     TPipe pipe;
-    A5LiduFusedBatchGetPrepareMtpKernel op(&pipe, &tilingData);
+#ifdef DTYPE_TOKEN_TO_SLOT_POOL
+    using TokenSlot = DTYPE_TOKEN_TO_SLOT_POOL;
+#else
+    using TokenSlot = int32_t;
+#endif
+    A5LiduFusedBatchGetPrepareMtpKernel<TokenSlot> op(&pipe, &tilingData);
     op.Init(
         topkIndices, actualSeqLengthsQuery, reqPoolEntries,
         tokenToSlotPool, slotToTokenPool, evictionCursors, cacheTokens,
