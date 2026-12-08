@@ -132,6 +132,38 @@ Keep all other inputs identical: device, batch, history, resident capacity, miss
 8. All-hit, all-miss, mixed resident/pending/cold and varying key lengths.
 9. Verify final mapping, inverse mapping, slot records, admission/completion counts and miss counts against the serial path.
 
+### Device Candidate Build parity evidence
+
+The V2 host checker now exports the actual Device-produced sequence in each
+`report.json` under `prefetch.requests`:
+
+- `candidate_tokens`: the complete rank-major, deduplicated Candidate Build list.
+- `admitted_tokens`: tokens recorded by the slot-reservation path.
+- `admitted_slots`: physical slots assigned to those tokens.
+
+The checker also enforces:
+
+- Candidate count does not exceed the allocated candidate buffer.
+- Candidate IDs are in range and unique.
+- Admitted count does not exceed the candidate count or configured budgets.
+- `admitted_tokens == candidate_tokens[:admitted]`, preserving the Candidate
+  Build prefix through reservation.
+
+The report records device, seed, index-head count, batch/post geometry,
+key lengths and active Query counts. Use the comparison helper after both
+same-condition runs:
+
+```bash
+python3 tests/operators/lifetch/experiments/compare_prefetch_scan_reports.py \\
+  /path/to/serial/report.json \\
+  /path/to/qparallel/report.json
+```
+
+The helper checks the run geometry, Prefetch rank/token budgets, miss counts,
+Candidate Build sequence, admitted token/slot sequence and diagnostic counters.
+This is host-side validation after graph timing has completed; it does not add
+work to the measured Device graph.
+
 ### Performance gates
 
 Record and compare:
