@@ -19,6 +19,13 @@ DIM = 128
 ENTITY_BYTES = 192
 QUEUE_BYTES = 64
 POST_TRACE_WORD = 23
+PREFETCH_SCAN_WINDOW = 256
+PREFETCH_CLASS_SCRATCH_HEADER_WORDS = 16
+PREFETCH_CLASS_SCRATCH_RECORD_WORDS = 2
+PREFETCH_CLASS_SCRATCH_WORDS = (
+    PREFETCH_CLASS_SCRATCH_HEADER_WORDS
+    + QUERIES * PREFETCH_SCAN_WINDOW * PREFETCH_CLASS_SCRATCH_RECORD_WORDS
+)
 
 
 class ReplayPayload:
@@ -436,7 +443,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             candidate_state = torch.empty((batch, state_stride_words), dtype=torch.int32, device=device)
             slot_records = torch.empty((batch, candidate_capacity, 16), dtype=torch.int32, device=device)
             queue_ledger = torch.empty((batch, 1, 16), dtype=torch.int32, device=device)
-            class_scratch_words = 16 + 4 * 256 * 2
+            class_scratch_words = PREFETCH_CLASS_SCRATCH_WORDS
             class_scratch = (
                 torch.empty((batch, class_scratch_words), dtype=torch.int32, device=device)
                 if parallel_scan else None
