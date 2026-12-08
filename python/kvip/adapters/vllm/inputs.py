@@ -65,7 +65,7 @@ class QueryInputs:
             ) if t is not None
         )
 
-    def prepare(self, query_counts, *, query_starts=None, query_owners=None, source_rows=None):
+    def prepare(self, query_counts, *, query_starts=None, query_owners=None, source_rows=None, output_starts=None):
         """Input preparation, outside capture; no device-dependent branching.
 
         The caller invokes this after the previous forward has been enqueued on
@@ -85,6 +85,12 @@ class QueryInputs:
         source_rows = tuple(range(len(counts))) if source_rows is None else tuple(source_rows)
         if len(source_rows) != len(counts) or any(type(row) is not int or not 0 <= row < (1 << 31) for row in source_rows):
             raise ValueError("Indexer source rows must match request rows and fit nonnegative int32")
+        if output_starts is not None and (
+            self.key_lengths is None or len(output_starts) != len(counts)
+            or sorted(index for start, count in zip(output_starts, counts) for index in range(start, start + count))
+            != list(range(sum(counts)))
+        ):
+            raise ValueError("Decode output starts must cover the original compact query rows")
         ring = self.turn % 2
         event = self.host_events[ring]
         if event is not None and not event.query():
@@ -110,7 +116,12 @@ class QueryInputs:
         # Invert the packed output order. Unused Qs own the padding suffix.
         output_rows = words[self.batch:source_offset]
         active = values[2, :begin]
-        output_rows[active] = np.arange(begin)
+        if output_starts is None:
+            output_rows[active] = np.arange(begin)
+        else:
+            for row, (start, count) in enumerate(zip(output_starts, counts)):
+                first = row * QUERIES_PER_REQUEST
+                output_rows[first:first + count] = np.arange(start, start + count)
         padding = np.flatnonzero(values[1] == 0)
         output_rows[padding] = np.arange(begin, begin + padding.size)
         self.token_count = begin

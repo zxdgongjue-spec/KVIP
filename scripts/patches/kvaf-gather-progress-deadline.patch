@@ -1,0 +1,119 @@
+diff --git a/access_operator/algorithms/get/gather/urma_aicpu/kernel/gather_read.cc b/access_operator/algorithms/get/gather/urma_aicpu/kernel/gather_read.cc
+index 648505f..826d6c7 100644
+--- a/access_operator/algorithms/get/gather/urma_aicpu/kernel/gather_read.cc
++++ b/access_operator/algorithms/get/gather/urma_aicpu/kernel/gather_read.cc
+@@ -13,6 +13,21 @@ namespace kvaf::aicpu_urma {
+ namespace {
+ using namespace detail;
+ 
++constexpr std::uint64_t kCpuProgressTimeoutNs = 1000000000ULL;
++constexpr unsigned kDeadlineCheckPolls = 64;
++
++// Count time since progress, independently of control READ latency.
++struct CpuProgressDeadline {
++  std::uint64_t start{};
++  unsigned polls{};
++
++  void Reset() { polls = 0; }
++  bool Expired() {
++    if (polls++ == 0) start = NowNs();
++    return polls % kDeadlineCheckPolls == 0 && NowNs() - start >= kCpuProgressTimeoutNs;
++  }
++};
++
+ 
+ template <typename T>
+ void EnsureSlots(std::vector<T>& slots, std::size_t count) {
+@@ -381,7 +396,8 @@ bool ReadBatches(Queue& worker, GroupedRequest& grouped, const AicpuBatchGetInpu
+     DataWaveTails data_tails{args, start, jettys, posts_this_wave};
+     std::array<PendingBatches, kUmdkMaxDataJettys> pending{};
+     std::uint32_t next_jetty = 0;
+-    std::uint32_t submitted = 0, polls = 0;
++    std::uint32_t submitted = 0;
++    CpuProgressDeadline deadline;
+     while (submitted < queue.wr_count || (first < last && queue.wr_count < wave_wrs)) {
+       // Submit complete WRs as soon as their entire source range is ready.
+       // PostBatch temporarily terminates the chain; the rest stays encoded.
+@@ -431,7 +447,7 @@ bool ReadBatches(Queue& worker, GroupedRequest& grouped, const AicpuBatchGetInpu
+           ++profile->post_calls;
+         }
+         submitted = ready_end;
+-        polls = 0;
++        deadline.Reset();
+         continue;
+       }
+ 
+@@ -446,7 +462,7 @@ bool ReadBatches(Queue& worker, GroupedRequest& grouped, const AicpuBatchGetInpu
+                          (prepared || prefix.ready_bytes < remote_offset + batch_bound);
+       if (query) {
+         BatchGetProfileScope timer(profile ? &profile->ready_wait_ns : nullptr);
+-        if (++polls > 10000U) {
++        if (deadline.Expired()) {
+           status.result = kGatherTimeout;
+           status.ack_seen = prefix.ready_bytes;
+           errno = ETIMEDOUT;
+@@ -494,11 +510,13 @@ bool ReadBatches(Queue& worker, GroupedRequest& grouped, const AicpuBatchGetInpu
+           }
+           tail_pending = true;
+         }
++        const auto previous_ready = prefix.ready_bytes;
+         bool ready;
+         {
+           BatchGetProfileScope timer(profile ? &profile->ready_wait_ns : nullptr);
+           ready = prefix.Finish(error);
+         }
++        if (ready && prefix.ready_bytes != previous_ready) deadline.Reset();
+         if (!ready) {
+           UmdkControlStatus cleanup{};
+           if (!control->poisoned) retire_tail(cleanup);
+@@ -565,7 +583,8 @@ void Flush(const void* address, std::uint64_t bytes) { FlushUmdkCache(address, b
+ 
+ void WaitAck(const GatherReadArgs& args, GatherReadStatus& status) {
+   const UmdkTransfer transfer{args.remote_ack, args.scratch + 8U, 8U};
+-  for (unsigned poll = 0; poll < 10000U; ++poll) {
++  CpuProgressDeadline deadline;
++  while (!deadline.Expired()) {
+     status.result = TransferControlSync(false, &transfer, 1U, args.worker_index);
+     if (status.result) return;
+     // READ DMA replaced the ACK word in this running kernel, without a CANN handoff.
+diff --git a/tests/aicpu_gather_window_test.cc b/tests/aicpu_gather_window_test.cc
+index fdb57c1..d0c533e 100644
+--- a/tests/aicpu_gather_window_test.cc
++++ b/tests/aicpu_gather_window_test.cc
+@@ -39,6 +39,8 @@ struct Fixture {
+   UmdkBatchGetArgs args{};
+   int32_t count{};
+   uint64_t launches{}, fail_at{};
++  uint32_t hold_ready_reads{};
++  std::array<uint32_t, 8> ready_reads{};
+   Fixture(uint32_t n, uint32_t w, uint32_t c, uint32_t bytes = 7, uint32_t jettys = 1)
+       : capacity(n), workers(w), window(c), token(bytes),
+         local(GatherWorkspaceBytes(w, c) / 64), remote(GatherRemoteWorkspaceBytes(bytes, w, c) / 64),
+@@ -215,7 +217,16 @@ static std::uint32_t ControlWorker(Queue& q) {
+ }
+ bool PostOne(Queue& q, bool write, const UmdkTransfer& transfer, UmdkControlStatus&, bool) {
+   q.single_wr.user_ctx = ++q.sequence;
+-  TransferControlSync(write, &transfer, 1, ControlWorker(q));
++  const auto worker = ControlWorker(q);
++  const auto ready_word = current->args.gather.remote_descriptor +
++      worker * GatherLaneDescriptorBytes(current->workers, current->window) +
++      offsetof(peer::GatherDescriptorHeader, ready_bytes);
++  if (!write && transfer.remote == ready_word &&
++      ++current->ready_reads[worker] <= current->hold_ready_reads) {
++    *reinterpret_cast<std::uint64_t*>(transfer.local) = 0;
++  } else {
++    TransferControlSync(write, &transfer, 1, worker);
++  }
+   q.completed = q.single_wr.user_ctx;
+   q.completions.push_back(q.completed);
+   std::this_thread::yield();
+@@ -239,6 +250,9 @@ int main() {
+   }
+   { Fixture f(1000000, 5, 4096); f.Run(1000000); }
+   { Fixture f(8193, 5, 4096, 656); f.Run(8193); }
++  // A CPU lane can remain idle past the old count limit without timing out.
++  { Fixture f(4096, 5, 65536, 656); f.hold_ready_reads = 10032; f.Run(4043);
++    for (auto worker = 0U; worker < f.workers; ++worker) CHECK(f.ready_reads[worker] > f.hold_ready_reads); }
+   { Fixture f(8193, 5, 4096, 4096); f.Run(8193); }
+   // Cross the former 6*token <= 64 KiB gate, including a token larger than
+   // 64 KiB. Retain full-token SGEs, arbitrary output rows and Jetty tail CQEs.

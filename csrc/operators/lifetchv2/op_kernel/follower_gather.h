@@ -26,7 +26,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void ReserveFollowerRow(
 __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void WriteFollowerGather(
     __gm__ uint32_t* tokens, __gm__ uint32_t* slots, uint32_t count,
     __gm__ uint32_t* indices, __gm__ uint32_t* offsets, __gm__ uint32_t* output,
-    uint32_t pageBase, uint32_t slotBase, uint32_t slotStep,
+    uint32_t pageBase, uint32_t slotBase, uint32_t slotStep, __gm__ int32_t* pages,
     __gm__ uint32_t* complete, __gm__ uint32_t* last, uint32_t finalGroups,
     __gm__ uint32_t* publishedCount, uint32_t localTotal) {
     const uint32_t thread = AscendC::Simt::GetThreadIdx();
@@ -36,7 +36,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void WriteFollowerGather(
             const uint32_t slot = asc_ldcg(slots + i);
             asc_stcg(indices + i, pageBase + token / 128);
             asc_stcg(offsets + i, (token % 128) * 656);
-            asc_stcg(output + i, slotBase + slot * slotStep);
+            asc_stcg(output + i, uint32_t(V2OutputSlot(pages, slot, slotBase, slotStep)));
         }
         asc_threadfence();
         asc_syncthreads();
@@ -57,7 +57,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void WriteFollowerGather(
 __aicore__ inline uint32_t BuildFollowerRow(
     const lifetchv2::GatherBindings& gather, __gm__ uint32_t* state,
     __gm__ uint32_t* tokens, __gm__ uint32_t* slots, uint32_t row, uint32_t rows,
-    uint32_t owner, uint32_t outputBase, uint32_t step, uint32_t count, uint32_t status,
+    uint32_t owner, uint32_t outputBase, uint32_t step, __gm__ int32_t* pages, uint32_t count, uint32_t status,
     uint32_t finalGroups, uint32_t* localPrefix,
     AscendC::LocalTensor<uint32_t> scratch) {
     using namespace AscendC;
@@ -88,7 +88,7 @@ __aicore__ inline uint32_t BuildFollowerRow(
         reinterpret_cast<__gm__ uint32_t*>(gather.indices) + at,
         reinterpret_cast<__gm__ uint32_t*>(gather.offsets) + at,
         reinterpret_cast<__gm__ uint32_t*>(gather.outputIndices) + at,
-        pageBase, outputBase, step, state + kGatherControlLine * kPostWords,
+        pageBase, outputBase, step, pages, state + kGatherControlLine * kPostWords,
         first + (rows - 1) * kStateWords, finalGroups, reinterpret_cast<__gm__ uint32_t*>(gather.count),
         skip ? 0U : at + count);
     PipeBarrier<PIPE_ALL>();

@@ -101,6 +101,8 @@ inline void *ResolveSymbol(const char *name)
 inline aclDataType ToAclDataType(at::ScalarType dtype)
 {
     switch (dtype) {
+        case at::kShort:
+            return ACL_INT16;
         case at::kInt:
             return ACL_INT32;
         case at::kLong:
@@ -108,8 +110,7 @@ inline aclDataType ToAclDataType(at::ScalarType dtype)
         default:
             TORCH_CHECK(
                 false,
-                "A5LiduFusedBatchGetPrepareMtp supports only int32 state tensors and "
-                "int64 profiling, got ", dtype);
+                "A5LiduFusedBatchGetPrepareMtp cannot convert tensor dtype ", dtype);
     }
 }
 

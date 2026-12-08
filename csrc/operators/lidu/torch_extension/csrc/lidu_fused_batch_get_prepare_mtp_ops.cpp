@@ -125,9 +125,14 @@ void CheckInputs(
             static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
         "A5LiduFusedBatchGetPrepareMtp AccessTable geometry is invalid");
 
+    const auto forwardType = tokenToSlotPool.scalar_type();
+    TORCH_CHECK(
+        forwardType == at::kInt || (forwardType == at::kShort &&
+            slotToTokenPool.size(1) <= 32768 && tokenToSlotPool.size(1) % 32 == 0),
+        "LIDU int16 maps require at most 32768 slots and cache-line aligned token rows");
     for (const at::Tensor *tensor : {
             &topkIndices, &actualSeqLengthsQuery, &reqPoolEntries,
-            &tokenToSlotPool, &slotToTokenPool, &evictionCursors,
+            &slotToTokenPool, &evictionCursors,
             &cacheTokens, &candidateLens, &missSlots, &missSlotBitmap,
             &residentBlockTable, &logicalSeqLengths, &profileEnabled}) {
         TORCH_CHECK(

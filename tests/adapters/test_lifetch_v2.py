@@ -57,3 +57,79 @@ class StateBindingTest(unittest.TestCase):
             plan.indices.data_ptr(), plan.offsets.data_ptr(), plan.destinations.data_ptr(),
             plan.count.data_ptr(), 16384 | (8 << 32), 4 | (16 << 32),
         ])
+
+
+    def test_paged_selector_binds_existing_graph_row_tables(self):
+        from types import SimpleNamespace as NS
+
+        import torch
+
+        page_table = torch.tensor([[4, 0], [3, 1]], dtype=torch.int32)
+        entries = torch.tensor([-1, 1], dtype=torch.int32)
+        forward = torch.full((3, 256), -1, dtype=torch.int16)
+        inverse = torch.full((3, 256), -1, dtype=torch.int32)
+        addresses = torch.zeros((3, 2, 2), dtype=torch.int64)
+        metadata = torch.zeros((2,), dtype=torch.int32)
+        scratch = torch.zeros((8,), dtype=torch.int32)
+        policy = NS(
+            resident_threshold=32768, resident_tables=page_table, inputs={"entries": entries},
+            fused_history=256,
+            fused_index_caches=((torch.empty((2, 128, 1, 128), dtype=torch.float8_e4m3fn),
+                                 torch.empty((2, 128, 1, 1), dtype=torch.float32)),),
+            pool=NS(max_requests=3, names=("target",), views={"target": NS(token_to_slot=forward, slot_to_token=inverse)}),
+            plan_members={0: (0,)}, plan_rows={0: 0}, map_groups={0: 0},
+            slot_capacity=256, history_capacity=128, fused_setup=NS(aics=16),
+            abc_descriptors=torch.zeros((1, 2, 4), dtype=torch.int32),
+            spare_slots=torch.zeros((1, 2, 128), dtype=torch.int32),
+            fused_candidate_bitmap=torch.zeros((1, 2, 4), dtype=torch.int32),
+            addresses=addresses, writer=NS(packed_members={0: (0, 1, 2, 3)}), fused_outputs=torch.zeros((1, 2, 8, 2048), dtype=torch.int32),
+            fused_errors=torch.zeros((1, 2), dtype=torch.int32),
+            destinations=torch.zeros((1, 8, 2048), dtype=torch.int32),
+            hbm=NS(widths=(1,), offsets=(0,), strides=(1,)),
+        )
+        inputs = NS(batch=2, row_owners=metadata, model_output_rows=scratch,
+                    query_lengths=metadata, key_lengths=metadata, query_ends=scratch)
+        workspace = NS(lanes=8, device="cpu", scores=scratch, ready=scratch, pending=scratch,
+                       tokens=scratch, destinations=scratch, status=scratch, misses=scratch, post_state=scratch)
+        selector = binding.V2Selector(
+            torch, policy, workspace, inputs, 0, NS(runtime=NS(batch_get_token_bytes=656)), (scratch, scratch)
+        )
+        state = selector.owner_state.tolist()
+        self.assertEqual(state[1], addresses.stride(0) | (3 << 30) | (256 << 32))
+        self.assertEqual(state[8:], [page_table.data_ptr(), entries.data_ptr(), page_table.stride(0), 2624])
+
+    def test_paged_selector_schedules_offload_before_resident_in_original_output_order(self):
+        from types import SimpleNamespace as NS
+
+        import torch
+
+        inputs = binding.QueryInputs(torch, 4, torch.device("cpu"), index_heads=32, model_layout=True, pin_memory=False)
+        selector = NS(inputs=inputs, paged_target=True, owner_count=5)
+        resident = NS(decode=True, resident=True, owner=3, begin=0, stop=2)
+        prefill = NS(decode=False, begin=2, stop=9)
+        offload = NS(decode=True, resident=False, owner=1, begin=9, stop=12)
+        binding.V2Selector.prepare(selector, (resident, prefill, offload))
+        self.assertEqual(inputs.row_owners.tolist(), [1, 3, 2, 4])
+        self.assertEqual(inputs.query_lengths.tolist(), [3, 2, 0, 0])
+        self.assertEqual(inputs.row_sources.tolist(), [9, 0, 0, 0, 2 | (2 << 16), 1 << 16, 0, 0])
+        self.assertEqual(inputs.model_output_rows[:6].tolist(), [2, 3, 4, 5, 0, 1])
+        inputs.bind_positions(torch.arange(12, dtype=torch.int64))
+        self.assertEqual(inputs.key_lengths.tolist(), [12, 2, 0, 0])
+
+
+    def test_four_leaders_share_queue_bindings_with_their_query_lanes(self):
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock, patch
+
+        import torch
+
+        copy = Mock(return_value=0)
+        context = dict(worker_count=2, jettys_per_core=2, device_channel_entity=4096, device_queue_state=8192)
+        with patch.object(binding.ctypes, "CDLL", return_value=NS(aclrtMemcpy=copy)):
+            jettys, templates = binding.queue_bindings(torch, context, 16, 656, "cpu")
+        self.assertEqual(copy.call_args.args[1], 4 * binding.ENTITY_BYTES)
+        self.assertEqual(jettys.view(4, 4, 2)[:, 0].tolist(), [
+            [4096 + i * binding.ENTITY_BYTES, 8192 + i * binding.QUEUE_BYTES] for i in range(4)
+        ])
+        self.assertTrue(torch.equal(jettys.view(4, 4, 2), jettys.view(4, 4, 2)[:, :1].expand(-1, 4, -1)))
+        self.assertEqual(templates.numel(), 16 * 32)

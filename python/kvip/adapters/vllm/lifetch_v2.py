@@ -35,10 +35,11 @@ def graph_row_owners(request_owners, batch, owner_count):
 
 def queue_bindings(torch, context, lanes, token_bytes, device):
     jettys_per_core = context["jettys_per_core"]
-    if context["worker_count"] < lanes or jettys_per_core < 1:
-        raise RuntimeError("LIFetchV2 requires one exclusive Jetty per post AIV")
+    leaders = (lanes + QUERIES - 1) // QUERIES
+    if context["worker_count"] * jettys_per_core < leaders:
+        raise RuntimeError("LIFetchV2 requires one exclusive Jetty per request leader")
     entities, queues = context["device_channel_entity"], context["device_queue_state"]
-    snapshot = ctypes.create_string_buffer(lanes * jettys_per_core * ENTITY_BYTES)
+    snapshot = ctypes.create_string_buffer(leaders * ENTITY_BYTES)
     copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
     copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     copy.restype = ctypes.c_int
@@ -49,7 +50,7 @@ def queue_bindings(torch, context, lanes, token_bytes, device):
     jettys = []
     templates = bytearray(lanes * 128)
     for lane in range(lanes):
-        queue = lane * jettys_per_core
+        queue = lane // QUERIES
         offset = queue * ENTITY_BYTES
         jettys.extend((entities + offset, queues + queue * QUEUE_BYTES))
         entity = struct.unpack_from("<24Q", snapshot, offset)
@@ -82,7 +83,7 @@ class V2Workspace:
         ):
             raise ValueError("Unsupported LIFetchV2 service geometry")
         self.device = policy.pool.device
-        self.lanes = min(16, 4 * batch, 4 * ((aics - 1) // 2))
+        self.lanes = min(16, 4 * batch, 4 * ((aics - 1) // 2), QUERIES * setup.workers * 2)
         self.inputs_by_batch = {
             batch: QueryInputs(torch, batch, self.device, index_heads=index_heads, model_layout=True),
         }
@@ -129,6 +130,7 @@ class FollowerPlan:
 class V2Selector(VllmIndexSelector):
     def __init__(self, torch, policy, workspace, inputs, group, lease, queues):
         self.torch, self.inputs = torch, inputs
+        self.paged_target = bool(policy.resident_threshold)
         self.storage = None  # The model's indexer owns and fills the paged cache.
         self.history = policy.fused_history
         self.keys, self.scales = policy.fused_index_caches[group]
@@ -157,22 +159,42 @@ class V2Selector(VllmIndexSelector):
         self.lru_bitmap = policy.fused_candidate_bitmap[policy.plan_rows[group], :batch]
         maps = policy.pool.views[policy.pool.names[policy.map_groups[group]]]
         forward, inverse = maps.token_to_slot, maps.slot_to_token
-        addresses = policy.fused_addresses[group]
+        addresses = policy.addresses[:, group]
+        packed_width = len(policy.writer.packed_members.get(group, ())) or 1
         if (any(t.ndim != 2 or t.shape[0] < self.owner_count or t.stride(1) != 1
                 for t in (forward, inverse, addresses))
-                or inverse.shape[1] < resident or addresses.shape[1] < history):
+                or inverse.shape[1] < resident or addresses.shape[1] * 128 < history
+                or addresses.dtype != torch.int64 or addresses.stride(0) >= 1 << 30):
             raise ValueError("Invalid LIFetchV2 persistent owner table geometry")
+        compact_map = forward.dtype == torch.int16
+        if (forward.dtype not in (torch.int16, torch.int32) or inverse.dtype != torch.int32
+                or forward.stride(0) >= 1 << 31
+                or (compact_map and (forward.stride(0) % 2 or forward.data_ptr() % 4
+                                     or self.output_stride > 1 << 15))):
+            raise ValueError("Invalid LIFetchV2 token/slot map dtype, stride or capacity")
+        token_stride = forward.stride(0) | ((1 << 31) if compact_map else 0)
         self.logical, self.sfa = policy.fused_outputs[group, :, :batch * QUERIES].unbind(0)
         self.physical = policy.destinations[group, :batch * QUERIES]
         self.errors = policy.fused_errors[group, :batch]
         width, lane = policy.hbm.widths[group], policy.hbm.offsets[group]
         if width == 1:
             self.sfa = self.physical
+        address_stride = addresses.stride(0) | (1 << 30)
+        page_words = (0, 0, 0)
+        if self.paged_target:
+            pages, entries = policy.resident_tables, policy.inputs["entries"]
+            if (pages.dtype != torch.int32 or entries.dtype != torch.int32 or pages.stride(1) != 1
+                    or not entries.is_contiguous() or pages.shape[0] < batch or entries.numel() < batch
+                    or pages.shape[1] * 128 < self.output_stride):
+                raise ValueError("Invalid LIFetchV2 graph-row Target page table")
+            address_stride |= 1 << 31
+            page_words = (pages.data_ptr(), entries.data_ptr(), pages.stride(0))
         self.owner_state = torch.tensor(
-            [forward.stride(0) | (inverse.stride(0) << 32),
-             addresses.stride(0) | (min(history, forward.shape[1]) << 32),
+            [token_stride | (inverse.stride(0) << 32),
+             address_stride | (min(history, forward.shape[1]) << 32),
              inputs.model_output_rows.data_ptr(), self.logical.data_ptr(), self.physical.data_ptr(),
-             self.sfa.data_ptr() if width != 1 else 0, self.errors.data_ptr(), width | (lane << 32)],
+             self.sfa.data_ptr() if width != 1 else 0, self.errors.data_ptr(), width | (lane << 32),
+             *page_words, packed_width * lease.runtime.batch_get_token_bytes],
             dtype=torch.int64, device=workspace.device,
         )
         jettys, templates = queues
@@ -198,13 +220,30 @@ class V2Selector(VllmIndexSelector):
         self.plans = tuple(plans)
         self.decodes = tuple(plan for plan in self.plans if plan.decode)
         if prepare_inputs:
-            counts = [int(plan.stop - plan.begin) for plan in self.decodes]
-            starts = [int(plan.begin) for plan in self.decodes]
-            owners = graph_row_owners([int(plan.owner) for plan in self.decodes], self.inputs.batch, self.owner_count)
-            padding = [0] * (self.inputs.batch - len(counts))
-            source_rows = [row for row, plan in enumerate(self.plans) if plan.decode]
+            rows = []
+            output_start = 0
+            for source_row, plan in enumerate(self.plans):
+                if not plan.decode:
+                    continue
+                count = int(plan.stop - plan.begin)
+                rows.append((plan, count, source_row, output_start, len(rows)))
+                output_start += count
+            if self.paged_target:
+                # Stable partition only the operator's work. Model input rows,
+                # compact output rows and the Target page-table rows stay put.
+                rows.sort(key=lambda row: row[0].resident)
+            counts = [count for _, count, _, _, _ in rows]
+            starts = [int(plan.begin) for plan, _, _, _, _ in rows]
+            owners = graph_row_owners([int(plan.owner) for plan, _, _, _, _ in rows],
+                                      self.inputs.batch, self.owner_count)
+            padding = [0] * (self.inputs.batch - len(rows))
+            source_rows = [source for _, _, source, _, _ in rows]
+            output_starts = None
+            if self.paged_target:
+                source_rows = [source | ((decode_row + 1) << 16) for _, _, source, _, decode_row in rows]
+                output_starts = [start for _, _, _, start, _ in rows] + padding
             self.inputs.prepare(counts + padding, query_starts=starts + padding, query_owners=owners,
-                                source_rows=source_rows + padding)
+                                source_rows=source_rows + padding, output_starts=output_starts)
 
     tail_source = None
 
@@ -239,7 +278,10 @@ class V2Selector(VllmIndexSelector):
                          query_scale.data_ptr(), pages.data_ptr(), inputs.row_sources.data_ptr(),
                          weights.stride(0), pages.stride(0), self.tail_bounds.stride(0), *geometry)
         if code:
-            raise RuntimeError(f"LIFetchV2 launch failed ({code})")
+            raise RuntimeError(
+                f"LIFetchV2 launch failed: native={code} batch={batch} history={self.history} "
+                f"query_rows={weights.shape[0]} post_aivs={self.lanes} follower_descriptors={gather is not None}"
+            )
 
     def attention_slots(self, token_count):
         return self.sfa[:token_count]
