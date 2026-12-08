@@ -63,6 +63,11 @@ def compare(serial_path: Path, parallel_path: Path) -> int:
     right = parallel["prefetch"]["requests"]
     if len(left) != len(right):
         mismatches.append(f"request rows differ: serial={len(left)} qparallel={len(right)}")
+    if len(left) != serial["batch"] or len(right) != parallel["batch"]:
+        mismatches.append(
+            f"request count must equal batch: serial={len(left)}/{serial['batch']} "
+            f"qparallel={len(right)}/{parallel['batch']}"
+        )
 
     for row, (serial_row, parallel_row) in enumerate(zip(left, right)):
         for field in REQUEST_FIELDS:
