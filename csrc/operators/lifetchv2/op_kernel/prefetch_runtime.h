@@ -254,8 +254,8 @@ __aicore__ inline void ClassifyColdPrefetchCandidateWindow(
                 }
             }
         }
-        PrefetchStoreU32(scratch, uint64_t(offset) * kPrefetchClassScratchRecordWords, token);
-        PrefetchStoreU32(scratch, uint64_t(offset) * kPrefetchClassScratchRecordWords + 1, kind);
+        PrefetchStoreU32(scratch, uint64_t(offset) * kPrefetchClassScratchRecordWords + kPrefetchScratchRecordTokenWord, token);
+        PrefetchStoreU32(scratch, uint64_t(offset) * kPrefetchClassScratchRecordWords + kPrefetchScratchRecordClassWord, kind);
     }
     if (rankCount) {
         CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(scratch),
@@ -302,10 +302,10 @@ __aicore__ inline bool MergeColdPrefetchCandidateWindow(
             auto queryScratch = rowScratch + kPrefetchClassScratchHeaderWords +
                 uint64_t(query) * kPrefetchScanWindow * kPrefetchClassScratchRecordWords;
             const uint32_t token = PrefetchLoadU32(
-                queryScratch, uint64_t(offset) * kPrefetchClassScratchRecordWords);
+                queryScratch, uint64_t(offset) * kPrefetchClassScratchRecordWords + kPrefetchScratchRecordTokenWord);
             const auto kind = static_cast<PrefetchCandidateClassKind>(
                 PrefetchLoadU32(
-                    queryScratch, uint64_t(offset) * kPrefetchClassScratchRecordWords + 1));
+                    queryScratch, uint64_t(offset) * kPrefetchClassScratchRecordWords + kPrefetchScratchRecordClassWord));
             switch (kind) {
                 case PrefetchCandidateClassKind::Inactive:
                     break;
@@ -351,7 +351,7 @@ __aicore__ inline bool MergeColdPrefetchCandidateWindow(
             uint64_t(count - oldCount) * sizeof(uint32_t));
     }
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
-    PrefetchStoreU32(rowScratch, 4, stopScan ? 1U : 0U);
+    PrefetchStoreU32(rowScratch, kPrefetchScratchStopScanWord, stopScan ? 1U : 0U);
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(rowScratch),
         kPrefetchClassScratchHeaderWords * sizeof(uint32_t));
     return stopScan;
