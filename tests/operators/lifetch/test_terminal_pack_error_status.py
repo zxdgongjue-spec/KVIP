@@ -40,11 +40,39 @@ def test_pack_error_word_is_reset_before_any_writer_and_early_return():
     assert mask == 0x0B, f"unexpected pack-error mask: 0x{mask:x}"
     assert 392 & (0xFFFFFFFF ^ mask)
 
-    assert re.search(r"postScratch\s*\[\s*bitmapWords\s*\+\s*8\s*\]\.GetPhyAddr\(\)", kernel)
+    assert re.search(r"postScratch\s*\[\s*scratchBase\s*\+\s*8\s*\]\.GetPhyAddr\(\)", kernel)
     call = kernel.index("Simt::VF_CALL<PackUniqueLocal>")
     fence = kernel.index(
         "SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);",
         call,
     )
-    read = kernel.index("uint32_t packError=postScratch.GetValue(bitmapWords+8);", call)
+    read = kernel.index("uint32_t packError=postScratch.GetValue(scratchBase+8);", call)
     assert call < fence < read
+
+
+def test_terminal_scratch_metadata_does_not_alias_output_slots():
+    kernel = (TERMINAL / "kernel.cpp").read_text()
+
+    assert re.search(
+        r"uint32_t\s+scratchBase\s*=\s*bitmapWords\s*>\s*terminal_runtime::kTop"
+        r"\s*\?\s*bitmapWords\s*:\s*terminal_runtime::kTop\s*;",
+        kernel,
+    )
+    assert "postScratch[bitmapWords]" not in kernel
+    assert "postScratch[bitmapWords+" not in kernel
+    assert "postScratch.GetValue(bitmapWords)" not in kernel
+    assert "postScratch.GetValue(bitmapWords+" not in kernel
+
+    # OutputSlots occupies [0, 2048); metadata needs 19 words and must also
+    # begin after the history bitmap. Cover the R13 fixture and supported bounds.
+    for history in (12288, 16384, 65536, 131072):
+        bitmap_words = history // 32
+        scratch_base = max(bitmap_words, 2048)
+        metadata = range(scratch_base, scratch_base + 19)
+        assert scratch_base >= 2048
+        assert scratch_base >= bitmap_words
+        assert set(metadata).isdisjoint(range(2048))
+        assert set(metadata).isdisjoint(range(bitmap_words))
+
+    # R13: history=12288 -> bitmapWords=384; error is safely relocated to 2056.
+    assert max(12288 // 32, 2048) + 8 == 2056
