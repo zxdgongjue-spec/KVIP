@@ -162,7 +162,10 @@ extern "C" __global__ __aicore__ void lifetch_v2_reset_prefetch(
         if (row >= rows) return;
         auto ext = reinterpret_cast<__gm__ const lifetchv2::PrefetchBindingsExt*>(prefetchBindings);
         if (!ext || ext->magic != lifetchv2::kPrefetchExtensionMagic ||
-            ext->version != lifetchv2::kPrefetchExtensionVersion ||
+            (ext->version != lifetchv2::kPrefetchExtensionLegacyVersion &&
+             ext->version != lifetchv2::kPrefetchExtensionVersion) ||
+            (ext->version == lifetchv2::kPrefetchExtensionVersion &&
+             !ext->candidateClassScratch) ||
             ext->bytes != sizeof(lifetchv2::PrefetchBindingsExt) ||
             !ext->candidateState || !ext->slotRecords || !ext->queueLedger ||
             !ext->candidateCapacity || !ext->maxEpochs) {
