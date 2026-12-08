@@ -236,13 +236,13 @@ __aicore__ inline PrefetchScanPlan ComputePrefetchScanPlan(
 
     if (parallelVersion) {
         auto scratch = GetPrefetchClassScratchRow(ext, row);
-        PrefetchStoreU32(scratch, 0, plan.scanLimit);
-        PrefetchStoreU32(scratch, 1, plan.windowCount);
-        PrefetchStoreU32(scratch, 2, plan.maxValid);
-        PrefetchStoreU32(scratch, 3, plan.status);
-        PrefetchStoreU32(scratch, 4, 0);
-        PrefetchStoreU32(scratch, 5, plan.budgetTicks);
-        PrefetchStoreU32(scratch, 6, 0);
+        PrefetchStoreU32(scratch, kPrefetchScratchScanLimitWord, plan.scanLimit);
+        PrefetchStoreU32(scratch, kPrefetchScratchWindowCountWord, plan.windowCount);
+        PrefetchStoreU32(scratch, kPrefetchScratchMaxValidWord, plan.maxValid);
+        PrefetchStoreU32(scratch, kPrefetchScratchPlanStatusWord, plan.status);
+        PrefetchStoreU32(scratch, kPrefetchScratchStopScanWord, 0);
+        PrefetchStoreU32(scratch, kPrefetchScratchBudgetTicksWord, plan.budgetTicks);
+        PrefetchStoreU32(scratch, kPrefetchScratchRankBeginWord, 0);
         CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(scratch),
             kPrefetchClassScratchHeaderWords * sizeof(uint32_t));
     }
@@ -697,8 +697,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     const uint64_t buildBegin =
                         (!q && timings) ? GetSystemCycle() : 0;
                     if (!planStatus && scanLimit) {
-                        const uint32_t windowCount = PrefetchLoadU32(scratchRow, 1);
-                        const uint32_t maxValid = PrefetchLoadU32(scratchRow, 2);
+                        const uint32_t windowCount = PrefetchLoadU32(scratchRow, kPrefetchScratchWindowCountWord);
+                        const uint32_t maxValid = PrefetchLoadU32(scratchRow, kPrefetchScratchMaxValidWord);
                         uint32_t validCounts[kQueries]{};
                         for (uint32_t query = 0; query < kQueries; ++query) {
                             validCounts[query] = PrefetchQueryValidCount(
@@ -739,7 +739,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                                         prefetchExt, row, history)->candidateCount : 0);
                                 WaitPost(state, PrefetchMergedStage(window),
                                     kQueries, control);
-                                if (PrefetchLoadU32(scratchRow, 4)) break;
+                                if (PrefetchLoadU32(scratchRow, kPrefetchScratchStopScanWord)) break;
                             }
                         }
                     }
@@ -761,7 +761,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                             map, pending, lru, tokens, destinations, inverse, addresses,
                             jetty, entity, queue, queueLedger, workspace, lo, hi, dest, cfg,
                             templateWords,
-                            PrefetchLoadU32(scratchRow, 5),
+                            PrefetchLoadU32(scratchRow, kPrefetchScratchBudgetTicksWord),
                             windowError, timings != nullptr);
                     }
                 }
