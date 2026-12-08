@@ -678,8 +678,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     const uint32_t scanLimit = control.GetValue(4);
                     prefetchStatus = planStatus;
 
+                    __gm__ uint32_t* scratchRow = !planStatus
+                        ? GetPrefetchClassScratchRow(prefetchExt, row) : nullptr;
                     if (!planStatus && scanLimit) {
-                        auto scratchRow = GetPrefetchClassScratchRow(prefetchExt, row);
                         const uint32_t windowCount = PrefetchLoadU32(scratchRow, 1);
                         const uint32_t maxValid = PrefetchLoadU32(scratchRow, 2);
                         uint32_t validCounts[kQueries]{};
