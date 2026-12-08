@@ -247,6 +247,7 @@ __aicore__ inline PrefetchScanPlan ComputePrefetchScanPlan(
             kPrefetchClassScratchHeaderWords * sizeof(uint32_t));
     }
     state->status = plan.status;
+    if (trace && plan.status) state->reserved[2] = plan.budgetTicks;
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
     return plan;
 }
