@@ -170,6 +170,212 @@ __aicore__ inline uint32_t BuildColdPrefetchCandidates(
     return invalid ? 0 : count;
 }
 
+enum class PrefetchCandidateClassKind : uint32_t {
+    Inactive = 0,
+    InvalidToken = 1,
+    InvalidMapping = 2,
+    Resident = 3,
+    Reserved = 4,
+    Cold = 5,
+};
+
+__aicore__ inline __gm__ uint32_t* GetPrefetchClassScratchRow(
+    const __gm__ PrefetchBindingsExt* ext, uint32_t row) {
+    return reinterpret_cast<__gm__ uint32_t*>(ext->candidateClassScratch) +
+        uint64_t(row) * kPrefetchClassScratchRowWords;
+}
+
+__aicore__ inline uint32_t PrefetchQueryValidCount(
+    const __gm__ uint32_t* queryLengths,
+    const __gm__ uint32_t* keyLengths,
+    const __gm__ uint32_t* queryEnds,
+    uint32_t row,
+    uint32_t query,
+    uint32_t history,
+    uint32_t topk) {
+    const uint32_t activeQueries = queryLengths[row] < kPrefetchClassScratchQueryCount
+        ? queryLengths[row] : kPrefetchClassScratchQueryCount;
+    if (query >= activeQueries) return 0;
+    const uint32_t keyLength = keyLengths[row] < history ? keyLengths[row] : history;
+    const uint32_t visible = queryEnds
+        ? (keyLength < queryEnds[row * kPrefetchClassScratchQueryCount + query]
+            ? keyLength : queryEnds[row * kPrefetchClassScratchQueryCount + query])
+        : keyLength;
+    return visible < topk ? visible : topk;
+}
+
+// Each Post Q lane classifies only its own Query slice. This phase is
+// side-effect-free with respect to the shared dedup bitmap and candidate list.
+__aicore__ inline void ClassifyColdPrefetchCandidateWindow(
+    const __gm__ PrefetchBindingsExt* ext,
+    uint32_t row,
+    uint32_t query,
+    uint32_t rankBegin,
+    uint32_t rankCount,
+    uint32_t validCount,
+    uint32_t history,
+    uint32_t resident,
+    uint32_t topk,
+    const __gm__ uint32_t* selected,
+    const __gm__ uint32_t* tokenToSlot,
+    const __gm__ uint32_t* pendingSlots) {
+    if (query >= kPrefetchClassScratchQueryCount ||
+        rankCount > kPrefetchScanWindow) {
+        return;
+    }
+    auto scratch = GetPrefetchClassScratchRow(ext, row) +
+        kPrefetchClassScratchHeaderWords +
+        uint64_t(query) * kPrefetchScanWindow * kPrefetchClassScratchRecordWords;
+    const uint64_t selectedBase =
+        (uint64_t(row) * kPrefetchClassScratchQueryCount + query) * topk;
+    for (uint32_t offset = 0; offset < rankCount; ++offset) {
+        const uint32_t rank = rankBegin + offset;
+        uint32_t token = 0;
+        uint32_t kind = static_cast<uint32_t>(PrefetchCandidateClassKind::Inactive);
+        if (rank < validCount) {
+            token = PrefetchLoadU32(selected, selectedBase + rank);
+            if (token >= history) {
+                kind = static_cast<uint32_t>(PrefetchCandidateClassKind::InvalidToken);
+            } else {
+                const uint32_t mapped = PrefetchLoadU32(tokenToSlot, token);
+                if (mapped != kUnmapped) {
+                    kind = mapped >= resident
+                        ? static_cast<uint32_t>(PrefetchCandidateClassKind::InvalidMapping)
+                        : static_cast<uint32_t>(PrefetchCandidateClassKind::Resident);
+                } else {
+                    const uint32_t pending = PrefetchLoadU32(pendingSlots, token);
+                    if (pending != kUnmapped) {
+                        kind = pending >= resident
+                            ? static_cast<uint32_t>(PrefetchCandidateClassKind::InvalidMapping)
+                            : static_cast<uint32_t>(PrefetchCandidateClassKind::Reserved);
+                    } else {
+                        kind = static_cast<uint32_t>(PrefetchCandidateClassKind::Cold);
+                    }
+                }
+            }
+        }
+        PrefetchStoreU32(scratch, uint64_t(offset) * kPrefetchClassScratchRecordWords, token);
+        PrefetchStoreU32(scratch, uint64_t(offset) * kPrefetchClassScratchRecordWords + 1, kind);
+    }
+    if (rankCount) {
+        CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(scratch),
+            uint64_t(rankCount) * kPrefetchClassScratchRecordWords * sizeof(uint32_t));
+    }
+}
+
+// Q0 performs the stable Rank-Major merge after all four Query slices are
+// visible. This is the only phase that mutates global dedup state/counters.
+__aicore__ inline bool MergeColdPrefetchCandidateWindow(
+    const __gm__ PrefetchBindingsExt* ext,
+    uint32_t row,
+    uint32_t rankBegin,
+    uint32_t rankCount,
+    const uint32_t* validCounts,
+    uint32_t history,
+    uint32_t scanLimit) {
+    auto state = GetPrefetchCandidateState(ext, row, history);
+    auto bitmap = reinterpret_cast<__gm__ uint32_t*>(state) + 16;
+    auto candidates = reinterpret_cast<__gm__ uint32_t*>(ext->candidateBuffer) +
+        uint64_t(row) * ext->candidateCapacity;
+    auto rowScratch = GetPrefetchClassScratchRow(ext, row);
+
+    uint32_t count = state->candidateCount;
+    uint32_t invalid = state->invalidCount;
+    uint32_t duplicates = state->duplicateCount;
+    uint32_t residentHits = state->flags & 0xffffU;
+    uint32_t reservedHits = (state->flags >> 16) & 0x7fffU;
+    uint32_t truncated = state->truncatedCount;
+    const uint32_t boundedLimit = scanLimit < ext->candidateCapacity
+        ? scanLimit : ext->candidateCapacity;
+    const bool boundedScan = boundedLimit < ext->candidateCapacity;
+    bool stopScan = false;
+    const uint32_t oldCount = count;
+
+    for (uint32_t offset = 0; offset < rankCount && !stopScan; ++offset) {
+        const uint32_t rank = rankBegin + offset;
+        for (uint32_t query = 0; query < kPrefetchClassScratchQueryCount; ++query) {
+            if (rank >= validCounts[query]) continue;
+            if (boundedScan && count >= boundedLimit) {
+                stopScan = true;
+                break;
+            }
+            auto queryScratch = rowScratch + kPrefetchClassScratchHeaderWords +
+                uint64_t(query) * kPrefetchScanWindow * kPrefetchClassScratchRecordWords;
+            const uint32_t token = PrefetchLoadU32(
+                queryScratch, uint64_t(offset) * kPrefetchClassScratchRecordWords);
+            const auto kind = static_cast<PrefetchCandidateClassKind>(
+                PrefetchLoadU32(
+                    queryScratch, uint64_t(offset) * kPrefetchClassScratchRecordWords + 1));
+            switch (kind) {
+                case PrefetchCandidateClassKind::Inactive:
+                    break;
+                case PrefetchCandidateClassKind::InvalidToken:
+                case PrefetchCandidateClassKind::InvalidMapping:
+                    ++invalid;
+                    break;
+                case PrefetchCandidateClassKind::Resident:
+                    ++residentHits;
+                    break;
+                case PrefetchCandidateClassKind::Reserved:
+                    ++reservedHits;
+                    break;
+                case PrefetchCandidateClassKind::Cold: {
+                    const uint32_t word = token >> 5;
+                    const uint32_t bit = uint32_t{1} << (token & 31U);
+                    const uint32_t seen = PrefetchLoadU32(bitmap, word);
+                    if (seen & bit) {
+                        ++duplicates;
+                    } else {
+                        PrefetchStoreU32(bitmap, word, seen | bit);
+                        if (count < ext->candidateCapacity) {
+                            PrefetchStoreU32(candidates, count++, token);
+                        } else {
+                            ++truncated;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    state->candidateCount = count;
+    state->invalidCount = invalid;
+    state->duplicateCount = duplicates;
+    state->truncatedCount = truncated;
+    state->bitmapWords = PrefetchBitmapWordsDevice(history);
+    state->flags = (residentHits & 0xffffU) | ((reservedHits & 0x7fffU) << 16) |
+        (stopScan ? kPrefetchScanLimitedFlag : 0U);
+    if (count > oldCount) {
+        CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(candidates + oldCount),
+            uint64_t(count - oldCount) * sizeof(uint32_t));
+    }
+    CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+    PrefetchStoreU32(rowScratch, 4, stopScan ? 1U : 0U);
+    CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(rowScratch),
+        kPrefetchClassScratchHeaderWords * sizeof(uint32_t));
+    return stopScan;
+}
+
+__aicore__ inline void ResetPrefetchCandidateScanState(
+    const __gm__ PrefetchBindingsExt* ext, uint32_t row, uint32_t history) {
+    auto state = GetPrefetchCandidateState(ext, row, history);
+    auto bitmap = reinterpret_cast<__gm__ uint32_t*>(state) + 16;
+    const uint32_t bitmapWords = PrefetchBitmapWordsDevice(history);
+    for (uint32_t word = 0; word < bitmapWords; ++word) {
+        PrefetchStoreU32(bitmap, word, 0);
+    }
+    state->candidateCount = 0;
+    state->invalidCount = 0;
+    state->duplicateCount = 0;
+    state->truncatedCount = 0;
+    state->flags = 0;
+    state->bitmapWords = bitmapWords;
+    CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(bitmap),
+        uint64_t(bitmapWords) * sizeof(uint32_t));
+    CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+}
+
 // Reserve slots in the same row-wide LRU cursor used by FinalMiss. The
 // authoritative tokenToSlot/slotToToken maps are deliberately not committed
 // here; pendingSlots keeps these reservations invisible until CQ succeeds.
