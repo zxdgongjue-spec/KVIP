@@ -164,6 +164,199 @@ void TestCandidateScanLimitPreservesRankMajorPrefix() {
     }
 }
 
+bool SameCandidateUnionResult(
+    const CandidateUnionResult& lhs, const CandidateUnionResult& rhs) {
+    return lhs.valid == rhs.valid && lhs.count == rhs.count &&
+        lhs.invalidCount == rhs.invalidCount &&
+        lhs.duplicateCount == rhs.duplicateCount &&
+        lhs.residentHitCount == rhs.residentHitCount &&
+        lhs.mappedSlotHitCount == rhs.mappedSlotHitCount &&
+        lhs.reservedCount == rhs.reservedCount &&
+        lhs.truncatedCount == rhs.truncatedCount &&
+        lhs.scanLimited == rhs.scanLimited;
+}
+
+void TestCandidateUnionRankStart() {
+    constexpr uint32_t history = 64;
+    constexpr uint32_t stride = 4;
+    const uint32_t candidates[4 * stride] = {
+        1, 2, 3, 4,
+        5, 6, 7, 8,
+        9, 10, 11, 12,
+        13, 14, 15, 16
+    };
+    const uint32_t counts[4] = {4, 4, 4, 4};
+    uint32_t mapping[history];
+    uint32_t reserved[history / 32]{};
+    uint32_t serialSeen[history / 32]{};
+    uint32_t windowSeen[history / 32]{};
+    uint32_t serialOutput[16]{};
+    uint32_t windowOutput[16]{};
+    for (uint32_t i = 0; i < history; ++i) mapping[i] = UINT32_MAX;
+
+    const auto serial = BuildColdCandidateUnion(
+        candidates, counts, 4, stride, history, 16, 64, mapping, reserved,
+        serialSeen, history / 32, 16, serialOutput, UINT32_MAX, 2);
+    const auto windowed = BuildColdCandidateUnionWindowed(
+        candidates, counts, 4, stride, history, 16, 64, mapping, reserved,
+        windowSeen, history / 32, 16, windowOutput, UINT32_MAX, 2, 1);
+
+    assert(SameCandidateUnionResult(serial, windowed));
+    const uint32_t expected[8] = {3, 7, 11, 15, 4, 8, 12, 16};
+    assert(serial.count == 8);
+    for (uint32_t i = 0; i < 8; ++i) {
+        assert(serialOutput[i] == expected[i]);
+        assert(windowOutput[i] == expected[i]);
+    }
+}
+
+void TestCandidateUnionProductionRankStart1024() {
+    constexpr uint32_t history = 8192;
+    constexpr uint32_t stride = 2048;
+    constexpr uint32_t capacity = 65;
+    constexpr uint32_t scanLimit = 64;
+    uint32_t candidates[4 * stride];
+    uint32_t counts[4] = {stride, stride, stride, stride};
+    uint32_t mapping[history];
+    uint32_t serialSeen[history / 32]{};
+    uint32_t windowSeen[history / 32]{};
+    uint32_t serialOutput[capacity]{};
+    uint32_t windowOutput[capacity]{};
+    for (uint32_t q = 0; q < 4; ++q) {
+        for (uint32_t rank = 0; rank < stride; ++rank) {
+            candidates[q * stride + rank] = q * stride + rank;
+        }
+    }
+    for (uint32_t i = 0; i < history; ++i) mapping[i] = UINT32_MAX;
+
+    const auto serial = BuildColdCandidateUnion(
+        candidates, counts, 4, stride, history, 2048, history, mapping, nullptr,
+        serialSeen, history / 32, capacity, serialOutput, scanLimit, 1024);
+    const auto windowed = BuildColdCandidateUnionWindowed(
+        candidates, counts, 4, stride, history, 2048, history, mapping, nullptr,
+        windowSeen, history / 32, capacity, windowOutput,
+        scanLimit, 1024, 256);
+
+    assert(SameCandidateUnionResult(serial, windowed));
+    assert(serial.valid && serial.count == scanLimit && serial.scanLimited);
+    for (uint32_t i = 0; i < scanLimit; ++i) {
+        const uint32_t rank = 1024 + i / 4;
+        const uint32_t query = i % 4;
+        const uint32_t expected = query * stride + rank;
+        assert(serialOutput[i] == expected);
+        assert(windowOutput[i] == expected);
+    }
+}
+
+void TestCandidateUnionWindowedCutoffEdges() {
+    constexpr uint32_t history = 64;
+    constexpr uint32_t stride = 4;
+    uint32_t candidates[4 * stride] = {
+        5, 6, UINT32_MAX, 8,
+        9, 10, 11, 12,
+        13, 14, 15, 16,
+        17, 18, 19, 20
+    };
+    uint32_t mapping[history];
+    uint32_t seen[history / 32]{};
+    uint32_t output[8]{};
+    for (uint32_t i = 0; i < history; ++i) mapping[i] = UINT32_MAX;
+
+    // Reaching the limit on the final active item is not scan-limited:
+    // there is no next active (rank, Query) position to reject.
+    uint32_t oneCount[4] = {1, 0, 0, 0};
+    auto exactEnd = BuildColdCandidateUnionWindowed(
+        candidates, oneCount, 4, stride, history, 16, 64, mapping, nullptr,
+        seen, history / 32, 8, output, 1, 0, 1);
+    assert(exactEnd.valid && exactEnd.count == 1 && !exactEnd.scanLimited);
+
+    // A next active item causes scanLimited before that item is classified
+    // into the visible result. The invalid token at rank 2 is beyond cutoff.
+    uint32_t twoCount[4] = {3, 0, 0, 0};
+    auto beforeInvalid = BuildColdCandidateUnionWindowed(
+        candidates, twoCount, 4, stride, history, 16, 64, mapping, nullptr,
+        seen, history / 32, 8, output, 1, 0, 1);
+    assert(beforeInvalid.valid && beforeInvalid.count == 1);
+    assert(beforeInvalid.invalidCount == 0 && beforeInvalid.scanLimited);
+
+    // Cutoff can occur at the first active item of a later Query in the same
+    // rank. Rank-Major ordering must be preserved across Query lanes.
+    uint32_t fourCounts[4] = {1, 1, 1, 1};
+    auto crossQueryCutoff = BuildColdCandidateUnionWindowed(
+        candidates, fourCounts, 4, stride, history, 16, 64, mapping, nullptr,
+        seen, history / 32, 8, output, 1, 0, 2);
+    assert(crossQueryCutoff.valid && crossQueryCutoff.count == 1);
+    assert(crossQueryCutoff.scanLimited && crossQueryCutoff.invalidCount == 0);
+}
+
+uint32_t NextDeterministic(uint32_t& state) {
+    state = state * 1664525U + 1013904223U;
+    return state;
+}
+
+void TestCandidateUnionWindowedMatchesSerialRandomized() {
+    constexpr uint32_t history = 128;
+    constexpr uint32_t stride = 32;
+    constexpr uint32_t capacity = 16;
+    constexpr uint32_t bitmapWords = history / 32;
+    const uint32_t windows[] = {1, 3, 7, 16, 31, 64};
+    uint32_t rng = 0x51f15eedU;
+
+    for (uint32_t iteration = 0; iteration < 10000; ++iteration) {
+        uint32_t candidates[4 * stride];
+        uint32_t counts[4];
+        uint32_t mapping[history];
+        uint32_t reserved[bitmapWords];
+        uint32_t serialSeen[bitmapWords];
+        uint32_t windowSeen[bitmapWords];
+        uint32_t serialOutput[capacity];
+        uint32_t windowOutput[capacity];
+
+        for (uint32_t i = 0; i < 4 * stride; ++i) {
+            candidates[i] = NextDeterministic(rng) % (history + 8);
+        }
+        for (uint32_t q = 0; q < 4; ++q) {
+            counts[q] = NextDeterministic(rng) % (stride + 1);
+        }
+        for (uint32_t token = 0; token < history; ++token) {
+            const uint32_t choice = NextDeterministic(rng) % 4;
+            mapping[token] = choice == 0
+                ? NextDeterministic(rng) % 80
+                : UINT32_MAX;
+        }
+        for (uint32_t word = 0; word < bitmapWords; ++word) {
+            reserved[word] = NextDeterministic(rng);
+            serialSeen[word] = 0xa5a5a5a5U;
+            windowSeen[word] = 0x5a5a5a5aU;
+        }
+        for (uint32_t i = 0; i < capacity; ++i) {
+            serialOutput[i] = 0xdeadbeefU;
+            windowOutput[i] = 0xdeadbeefU;
+        }
+
+        const uint32_t scanLimit = NextDeterministic(rng) % (capacity + 2);
+        const uint32_t rankStart = NextDeterministic(rng) % (stride + 1);
+        const uint32_t windowSize = windows[
+            NextDeterministic(rng) % (sizeof(windows) / sizeof(windows[0]))];
+
+        const auto serial = BuildColdCandidateUnion(
+            candidates, counts, 4, stride, history, 16, 64, mapping, reserved,
+            serialSeen, bitmapWords, capacity, serialOutput, scanLimit, rankStart);
+        const auto windowed = BuildColdCandidateUnionWindowed(
+            candidates, counts, 4, stride, history, 16, 64, mapping, reserved,
+            windowSeen, bitmapWords, capacity, windowOutput,
+            scanLimit, rankStart, windowSize);
+
+        assert(SameCandidateUnionResult(serial, windowed));
+        for (uint32_t i = 0; i < capacity; ++i) {
+            assert(serialOutput[i] == windowOutput[i]);
+        }
+        for (uint32_t word = 0; word < bitmapWords; ++word) {
+            assert(serialSeen[word] == windowSeen[word]);
+        }
+    }
+}
+
 void TestCandidateCapacityAndInvalidIds() {
     constexpr uint32_t history = 64;
     uint32_t candidates[8] = {1, 2, 3, 4, 5, 6, 7, 8};
@@ -258,6 +451,10 @@ int main() {
     TestPoisonAndInvalidGeometry();
     TestCandidateUnionStableAndColdOnly();
     TestCandidateScanLimitPreservesRankMajorPrefix();
+    TestCandidateUnionRankStart();
+    TestCandidateUnionProductionRankStart1024();
+    TestCandidateUnionWindowedCutoffEdges();
+    TestCandidateUnionWindowedMatchesSerialRandomized();
     TestCandidateCapacityAndInvalidIds();
     TestSlotCommitGatingAndGeneration();
     TestQueuePoisonFailsOnlyInflightCurrentGeneration();
