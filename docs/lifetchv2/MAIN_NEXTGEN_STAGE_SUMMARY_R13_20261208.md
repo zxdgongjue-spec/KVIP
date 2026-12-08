@@ -30,7 +30,10 @@
 | bf19d36d / 9d0a9122 | R10 Profile OFF、R11 Profile ON 单请求诊断用例 | 建立单请求设备侧验证入口 |
 | 0250599f | OPP 路径导入追踪测试 | 排查自定义 OPP / Python Loader 路径 |
 | 89f25772 | A5 LIDU 编译、部署与运行时验证指南 | 固化构建环境、产物归属及 Graph Debug 约束 |
-| 892ef9e1 | 初始化 Terminal Pack Error 状态字 | 第一阶段修复；后续发现仅清零不足以解决地址别名 |\n| 56ebb26e | Terminal counter/error metadata 移到不重叠的 Scratch 区域 | 修复 OutputSlots[392] 覆盖 error[0] 的根因 |\n| a886d15f | 明确 PackUniqueLocal counter[8] 错误字布局约束 | 防止后续调用方再次传入重叠 Scratch 指针 |\n| ddf88ce9 | 增加 Terminal Scratch 布局契约测试 | 覆盖 History=12K/16K/64K/128K 的偏移不重叠约束 |
+| 892ef9e1 | 初始化 Terminal Pack Error 状态字 | 第一阶段修复；后续发现仅清零不足以解决地址别名 |
+| 56ebb26e | Terminal counter/error metadata 移到不重叠的 Scratch 区域 | 修复 OutputSlots[392] 覆盖 error[0] 的根因 |
+| a886d15f | 明确 PackUniqueLocal counter[8] 错误字布局约束 | 防止后续调用方再次传入重叠 Scratch 指针 |
+| ddf88ce9 | 增加 Terminal Scratch 布局契约测试 | 覆盖 History=12K/16K/64K/128K 的偏移不重叠约束 |
 
 以上提交均位于当前 main-nextgen 的祖先历史中，不需要另行 cherry-pick 或重复合入。
 
@@ -75,7 +78,9 @@ R13 对应 Legacy Stateful NPU/Prefetch 阶段的 Stateful 检查项，不是 Gi
 - tests/operators/lifetch/support/correctness.py：stateful_inputs、require_stateful_round。
 - tests/operators/lifetch/support/execution.py：run_stateful。
 - csrc/operators/lightning_indexer_with_fetch/op_kernel/terminal/kernel.cpp：PackUniqueLocal 调用及 packError 读取。
-- csrc/operators/lightning_indexer_with_fetch/op_kernel/terminal/parallel_post.h：PackUniqueLocal 错误位写入。
+- csrc/operators/lightning_indexer_with_fetch/op_kernel/terminal/kernel.cpp：定义 scratchBase，并统一迁移 counter/error/masks/capacity 元数据偏移。
+- csrc/operators/lightning_indexer_with_fetch/op_kernel/terminal/parallel_post.h：初始化 error[0]，并明确 counter[8] 的 Scratch 布局契约。
+- tests/operators/lifetch/test_terminal_pack_error_status.py：源码契约回归。：PackUniqueLocal 错误位写入。
 - csrc/operators/lightning_indexer_with_fetch/op_kernel/terminal/emit.h：Emit 错误位写入。
 
 Stateful fixture 固定条件：
