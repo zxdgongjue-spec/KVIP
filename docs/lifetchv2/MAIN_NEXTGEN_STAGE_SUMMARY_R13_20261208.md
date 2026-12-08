@@ -216,59 +216,117 @@ python3 -m pytest -q tests/operators/lifetch/test_terminal_pack_error_status.py
 
 先运行第 6.2 节的 pytest。失败则停止，不进入设备构建。
 
-### 第二步：只构建 LIFetch，不重建 KVAF / LIDU
+### 第二步：只构建一次 LIFetch，不重建 KVAF / LIDU
 
-R13 修改的是 lightning_indexer_with_fetch 的 AscendC Terminal Kernel。使用现有 pinned KVAF build-npu 的 CMakeCache 和头文件，直接调用 KVIP 的 build_libraries，只构建 operator=lifetch 对应的 v9_bridge。
+R13 修改的是 KVIP 的 AscendC Terminal Kernel。当前 R13 测试运行器在 fused path 中调用：
+
+`build_libraries(cache_dir=KVAF_ROOT/build-npu/lifetch, ...)`
+
+因此，手工预构建必须使用**同一个 cache_dir**，否则测试运行器会把它视为另一套缓存并再次编译。不要使用 `WT/build/lifetch`。
+
+当前已确认的 pinned KVAF：
+
+- Root：`/tmp/KVAF-prefetch-p1-pinned-54b5fd0-20261205`
+- Revision：`54b5fd0b4703ed849467f357cfaca9f499236798`
+- NPU 物理 ordinal：4
+- Python：`/usr/local/python3.12.13/bin/python3`
+- CANN：`/usr/local/Ascend/cann-9.2.1`
+
+执行一次定向构建：
 
 ~~~bash
 set +e
 set +u
 set +o pipefail
 
-WT=/path/to/KVIP
-KVAF_ROOT=/path/to/pinned-KVAF-54b5fd0
+WT=/tmp/KVIP-main-nextgen-postmerge-20261207
+KVAF_ROOT=/tmp/KVAF-prefetch-p1-pinned-54b5fd0-20261205
+EXPECTED_KVAF=54b5fd0b4703ed849467f357cfaca9f499236798
+PY=/usr/local/python3.12.13/bin/python3
 CANN=/usr/local/Ascend/cann-9.2.1
-SOC=Ascend950PR_9599
+DEVICE=4
 
+echo "===== SOURCE / PINNED DEPENDENCY ====="
+git -C "$WT" rev-parse HEAD
+git -C "$KVAF_ROOT" rev-parse HEAD
+git -C "$KVAF_ROOT" status --short
+
+if [ "$(git -C "$KVAF_ROOT" rev-parse HEAD)" != "$EXPECTED_KVAF" ]; then
+    echo "STOP: KVAF_REVISION_MISMATCH"
+    exit 2
+fi
+
+if [ ! -f "$KVAF_ROOT/build-npu/CMakeCache.txt" ]; then
+    echo "STOP: PINNED_KVAF_BUILD_CACHE_MISSING"
+    exit 3
+fi
+
+if [ ! -f "$KVAF_ROOT/build-npu/bin/kvaf_execute_batch_get_kernels.o" ] ||
+   [ ! -f "$KVAF_ROOT/build-npu/bin/kvaf_execute_batch_put_kernels.o" ]; then
+    echo "STOP: PINNED_KVAF_KERNELS_MISSING"
+    exit 4
+fi
+
+echo
+echo "===== LOAD CANN / PYTHON ====="
 source "$CANN/set_env.sh"
 CANN_RC=$?
 if [ "$CANN_RC" -ne 0 ]; then
     echo "STOP: CANN_ENV_FAILED"
-    exit 2
+    exit 5
 fi
 
-export PYTHONPATH="$WT/python:$PYTHONPATH"
-export WT KVAF_ROOT SOC
+export PATH="$(dirname "$PY"):$PATH"
+export PYTHONPATH="$WT/python:${PYTHONPATH:-}"
+export WT KVAF_ROOT PY DEVICE
 
-python3 - <<'PY'
+echo
+echo "===== BUILD KVIP LIFETCH ONCE; DO NOT BUILD KVAF ====="
+"$PY" - <<'PY'
 import os
 from pathlib import Path
+import acl
+import torch
+import torch_npu  # noqa: F401
 from kvip.runtime.build import build_libraries, kvaf_build_paths
 
 wt = Path(os.environ["WT"]).resolve()
-kvaf_build = Path(os.environ["KVAF_ROOT"]).resolve() / "build-npu"
+kvaf_root = Path(os.environ["KVAF_ROOT"]).resolve()
+device = int(os.environ["DEVICE"])
+
+torch.npu.set_device(device)
+soc = acl.get_soc_name()
+kvaf_build = kvaf_root / "build-npu"
 cann, headers = kvaf_build_paths(kvaf_build)
 
-libraries = build_libraries(
-    cache_dir=wt / "build/lifetch",
+print("DEVICE=", device)
+print("SOC_VERSION=", soc)
+print("CANN=", cann)
+print("KVAF_HEADERS=", headers)
+print("LIFETCH_CACHE=", kvaf_build / "lifetch")
+
+(library,) = build_libraries(
+    cache_dir=kvaf_build / "lifetch",
     cann=cann,
     headers=headers,
-    soc=os.environ["SOC"],
+    soc=soc,
     operator="lifetch",
     jobs=4,
 )
-print("LIFETCH_BUILD_PASS", [str(p) for p in libraries])
+print("LIFETCH_BUILD_PASS=", library)
+print("LIFETCH_SHA256=", __import__("hashlib").sha256(library.read_bytes()).hexdigest())
 PY
+BUILD_RC=$?
+echo "LIFETCH_BUILD_RC=$BUILD_RC"
 ~~~
 
-注意：
+重要边界：
 
-- SOC 必须使用当前 A5 工程实际采用的编译目标；示例值需与现有部署基线一致。
-- 不执行 scripts/build.py 全量构建。
-- 不运行 KVAF build.sh。
-- 不重建 LIDU Torch Extension。
-- 不修改 KVAF 工作树。
-- build_libraries 会根据源码和工具链摘要选择新的缓存目录，构建 v9_bridge；其 CMake 目标包含 parallel_terminal_kernel。
+- 只编译 KVIP 的 `v9_bridge`，包含 `parallel_terminal_kernel`。
+- 不执行 KVAF 的 `build.sh`，不更新、不 checkout、不修改 KVAF 源码，不重编译 KVAF Kernel。
+- 构建缓存放在 pinned KVAF 的 `build-npu/lifetch`，这是 R13 运行器本身使用的 KVIP LIFetch 缓存位置；不会改变 KVAF Git revision。
+- SoC 通过与 R13 运行器相同的 `acl.get_soc_name()` 获取，不手工猜测 `Ascend950DT_9582` 或 `Ascend950PR_9599`。
+- 如果构建失败，先看该缓存目录下的 `build.log` 第一处编译错误，不重复构建。
 
 ### 第三步：只运行 R13 Stateful NPU 回归
 
