@@ -924,6 +924,9 @@ def run_v2_bench(config, directory):
         progress(directory, f"LIFetchV2 {name}")
         case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library})
         report = dict(batch=case.batch, miss_percent=case.miss_percent, operator="lifetchv2", input=case.input,
+                      device=int(getattr(case, "device", config.device)),
+                      seed=int(getattr(case, "seed", 43)),
+                      index_heads=int(getattr(case, "index_heads", 32)),
                       history=case.history, resident=case.resident, post_aiv_count=case.post_aiv_count,
                       effective_post_aiv_count=min(
                           case.post_aiv_count, QUERIES * min(case.batch, case.batch_per_round)
