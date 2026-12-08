@@ -122,6 +122,7 @@ echo "===== 4. NPU4 AND KVAF SERVICE PREFLIGHT ====="
     export KVAF_BATCH_GET_KERNEL="$KVAF_ROOT/build-npu/bin/kvaf_execute_batch_get_kernels.o"
     export KVAF_BATCH_PUT_KERNEL="$KVAF_ROOT/build-npu/bin/kvaf_execute_batch_put_kernels.o"
     export KVAF_SERVER_ADDR="$SERVER"
+    export KVAF_TEST_DEVICE="$DEVICE"
     "$PY" - <<'PY'
 import os
 import socket
@@ -131,7 +132,7 @@ import kvaf
 
 print("KVAF_MODULE:", kvaf.__file__)
 print("NPU_COUNT:", torch.npu.device_count())
-device = 4
+device = int(os.environ["KVAF_TEST_DEVICE"])
 if torch.npu.device_count() <= device:
     raise RuntimeError(f"NPU{device} unavailable")
 torch.npu.set_device(device)
@@ -139,7 +140,7 @@ torch.npu.synchronize()
 host, port = os.environ["KVAF_SERVER_ADDR"].rsplit(":", 1)
 with socket.create_connection((host, int(port)), timeout=5):
     pass
-print("NPU4_PASS")
+print(f"NPU{device}_PASS")
 print("KVAF_CPU_SERVICE_PASS")
 PY
 ) || exit $?
@@ -220,7 +221,7 @@ run_one() {
         echo "===== RUN $NAME GROUP=$G MISS=$MISSES ====="
         echo "BATCH=$BATCH HISTORY=$HISTORY RESIDENT=$RESIDENT"
         echo "KEY_LENGTHS=$LENGTHS"
-        echo "PREFETCH=$([ "$NAME" = "NEXTGEN" ] && echo OFF || echo LEGACY_BASELINE)"
+        echo "PREFETCH=$([ "$NAME" = "NEXTGEN" ] && echo OFF || echo OFF_BASELINE)"
 
         "$PY" -u "$WT/tests/operators/lifetch/test_lifetch.py" bench \
             --operator lifetchv2 \
