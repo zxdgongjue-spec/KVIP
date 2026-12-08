@@ -121,7 +121,9 @@ echo "===== 4. NPU4 AND KVAF SERVICE PREFLIGHT ====="
     export PYTHONPATH="$KVAF_ROOT/build-npu/python:$NEXTGEN_WT/python:$NEXTGEN_WT/csrc/operators/lidu/torch_extension:$NEXTGEN_WT/tests/operators/lifetch/support:${PYTHONPATH:-}"
     export KVAF_BATCH_GET_KERNEL="$KVAF_ROOT/build-npu/bin/kvaf_execute_batch_get_kernels.o"
     export KVAF_BATCH_PUT_KERNEL="$KVAF_ROOT/build-npu/bin/kvaf_execute_batch_put_kernels.o"
+    export KVAF_SERVER_ADDR="$SERVER"
     "$PY" - <<'PY'
+import os
 import socket
 import torch
 import torch_npu
@@ -134,7 +136,8 @@ if torch.npu.device_count() <= device:
     raise RuntimeError(f"NPU{device} unavailable")
 torch.npu.set_device(device)
 torch.npu.synchronize()
-with socket.create_connection(("127.0.0.1", 54735), timeout=5):
+host, port = os.environ["KVAF_SERVER_ADDR"].rsplit(":", 1)
+with socket.create_connection((host, int(port)), timeout=5):
     pass
 print("NPU4_PASS")
 print("KVAF_CPU_SERVICE_PASS")
