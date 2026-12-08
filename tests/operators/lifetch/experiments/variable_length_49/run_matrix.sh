@@ -60,7 +60,12 @@ check_worktree() {
         case "$F" in
             tests/operators/lifetch/experiments/variable_length_49/*)
                 ;;
-            tests/operators/lifetch/support/workloads.py|tests/operators/lifetch/support/v2_bench.py)
+            tests/operators/lifetch/support/v2_bench.py)
+                # The shared LIFetchV2 benchmark accepts tuple-valued miss percentages
+                # on both baselines; this one-line compatibility change is expected.
+                ;;
+            tests/operators/lifetch/support/workloads.py)
+                # Only MAIN needs the per-request --key-lengths CLI extension.
                 if [ "$ALLOW_HARNESS_PATCH" != "yes" ]; then BAD="$BAD $F"; fi
                 ;;
             *)
