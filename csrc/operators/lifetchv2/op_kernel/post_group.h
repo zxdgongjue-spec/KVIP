@@ -129,6 +129,127 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void LoadPostChunk(
     }
 }
 
+struct PrefetchScanPlan {
+    uint32_t status;
+    uint32_t scanLimit;
+    uint32_t budgetTicks;
+    uint32_t maxValid;
+    uint32_t windowCount;
+};
+
+__aicore__ inline PrefetchScanPlan ComputePrefetchScanPlan(
+    const __gm__ lifetchv2::PrefetchBindingsExt* ext,
+    const __gm__ lifetchv2::ScoreBindings* args,
+    uint32_t row,
+    uint32_t history,
+    const __gm__ uint32_t* queryLengths,
+    const __gm__ uint32_t* keyLengths,
+    const __gm__ uint32_t* queryEnds,
+    const __gm__ lifetchv2::UrmaEntity* entity,
+    const __gm__ lifetchv2::UrmaQueueState* queue,
+    bool trace) {
+    using namespace AscendC;
+    using namespace lifetchv2;
+    PrefetchScanPlan plan{};
+    const bool legacyVersion =
+        ext && ext->version == kPrefetchExtensionLegacyVersion;
+    const bool parallelVersion =
+        ext && ext->version == kPrefetchExtensionVersion;
+    if (!ext || ext->magic != kPrefetchExtensionMagic ||
+        (!legacyVersion && !parallelVersion) ||
+        ext->bytes != sizeof(PrefetchBindingsExt) ||
+        ext->schedulerMode > static_cast<uint32_t>(PrefetchSchedulerMode::NextGen) ||
+        ext->prefetchMode != static_cast<uint32_t>(PrefetchMode::PostScoreChunk) ||
+        !ext->candidateBuffer || !ext->candidateState || !ext->slotRecords ||
+        !ext->queueLedger ||
+        (parallelVersion && !ext->candidateClassScratch) ||
+        !ext->candidateCapacity || ext->candidateCapacity > kTopK ||
+        !ext->requestLimit || !ext->transportLimit ||
+        !ext->windowLimit || !ext->maxEpochs || !ext->generation ||
+        ext->prefetchRankStart > kTopK) {
+        plan.status = static_cast<uint32_t>(LiduStatus::InvalidCandidate);
+        return plan;
+    }
+    if (queue->poisoned) {
+        plan.status = static_cast<uint32_t>(LiduStatus::TransportFailure);
+        return plan;
+    }
+
+    auto state = GetPrefetchCandidateState(ext, row, history);
+    state->generation = ext->generation;
+    state->epoch = 0;
+    state->status = 0;
+    state->candidateCount = 0;
+    state->invalidCount = 0;
+    state->duplicateCount = 0;
+    state->truncatedCount = 0;
+    state->flags = 0;
+    state->bitmapWords = PrefetchBitmapWordsDevice(history);
+
+    auto cursor = reinterpret_cast<__gm__ uint32_t*>(args->postState) +
+        uint64_t(row) * kStateWords + kCursorLine * kPostWords;
+    const uint32_t slotsReserved = PrefetchLoadU32(cursor);
+    const uint32_t slotCapacity = ext->slotCapacity < args->lruCount
+        ? ext->slotCapacity : args->lruCount;
+
+    const uint64_t stageBegin = trace ? GetSystemCycle() : 0;
+    const prefetch_policy::BudgetInput input{
+        ext->candidateCapacity,
+        slotsReserved,
+        state->admittedCount,
+        state->admittedCount,
+        ext->candidateCapacity,
+        slotCapacity,
+        ext->requestLimit,
+        ext->transportLimit,
+        ext->windowLimit,
+        entity->sq_depth,
+        0,
+        ext->finalFetchSqReserve,
+        entity->cq_depth,
+        lifetchv2_queue_detail::kQueueRequestWindow,
+        0,
+        0,
+        ext->finalFetchCqReserve,
+        queue->poisoned != 0
+    };
+    const auto budget = prefetch_policy::ComputeBudget(input);
+    if (trace) plan.budgetTicks = uint32_t(GetSystemCycle() - stageBegin);
+    if (!budget.valid) {
+        plan.status = static_cast<uint32_t>(LiduStatus::QueueCapacity);
+    } else if (budget.prefetchBatchAllowance) {
+        plan.scanLimit = budget.tokenAllowance;
+    }
+
+    if (!plan.status && plan.scanLimit) {
+        for (uint32_t query = 0; query < kQueries; ++query) {
+            const uint32_t valid = PrefetchQueryValidCount(
+                queryLengths, keyLengths, queryEnds, row, query, history, kTopK);
+            if (valid > plan.maxValid) plan.maxValid = valid;
+        }
+        if (plan.maxValid > ext->prefetchRankStart) {
+            const uint32_t remaining = plan.maxValid - ext->prefetchRankStart;
+            plan.windowCount =
+                (remaining + kPrefetchScanWindow - 1) / kPrefetchScanWindow;
+        }
+    }
+
+    if (parallelVersion) {
+        auto scratch = GetPrefetchClassScratchRow(ext, row);
+        PrefetchStoreU32(scratch, 0, plan.scanLimit);
+        PrefetchStoreU32(scratch, 1, plan.windowCount);
+        PrefetchStoreU32(scratch, 2, plan.maxValid);
+        PrefetchStoreU32(scratch, 3, plan.status);
+        PrefetchStoreU32(scratch, 4, 0);
+        PrefetchStoreU32(scratch, 5, plan.budgetTicks);
+        PrefetchStoreU32(scratch, 6, 0);
+        CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(scratch),
+            kPrefetchClassScratchHeaderWords * sizeof(uint32_t));
+    }
+    CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
+    return plan;
+}
+
 __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
     __gm__ const lifetchv2::PrefetchBindingsExt* ext,
     __gm__ const lifetchv2::ScoreBindings* args,
@@ -155,11 +276,15 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
     LocalTensor<uint32_t> dest,
     LocalTensor<uint32_t> cfg,
     __gm__ uint32_t* templateWords,
+    uint32_t initialBudgetTicks,
     uint64_t& windowError, bool trace) {
     using namespace AscendC;
     using namespace lifetchv2;
     if (!ext || ext->magic != kPrefetchExtensionMagic ||
-        ext->version != kPrefetchExtensionVersion || ext->bytes != sizeof(PrefetchBindingsExt) ||
+        (ext->version != kPrefetchExtensionLegacyVersion &&
+         ext->version != kPrefetchExtensionVersion) ||
+        (ext->version == kPrefetchExtensionVersion && !ext->candidateClassScratch) ||
+        ext->bytes != sizeof(PrefetchBindingsExt) ||
         ext->schedulerMode > static_cast<uint32_t>(PrefetchSchedulerMode::NextGen) ||
         ext->prefetchMode != static_cast<uint32_t>(PrefetchMode::PostScoreChunk) ||
         !ext->candidateBuffer || !ext->candidateState || !ext->slotRecords || !ext->queueLedger ||
@@ -183,53 +308,8 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
     const uint32_t slotCapacity = ext->slotCapacity < args->lruCount
         ? ext->slotCapacity : args->lruCount;
 
-    // Predict the safe allowance after reclaiming this Jetty's tracked queue
-    // window. DrainQueue retires every pending batch, so post-drain SQ/CQ usage
-    // is zero. This upper bound lets the rank-major scan stop at the exact
-    // prefix that can be admitted; the queue is still drained only if candidates
-    // were found, preserving the no-candidate fast path.
-    uint32_t budgetTicks = 0;
-    uint64_t stageBegin = trace ? GetSystemCycle() : 0;
-    const prefetch_policy::BudgetInput scanBudgetInput{
-        ext->candidateCapacity,
-        slotsReserved,
-        state->admittedCount,
-        state->admittedCount,
-        ext->candidateCapacity,
-        slotCapacity,
-        ext->requestLimit,
-        ext->transportLimit,
-        ext->windowLimit,
-        entity->sq_depth,
-        0,
-        ext->finalFetchSqReserve,
-        entity->cq_depth,
-        lifetchv2_queue_detail::kQueueRequestWindow,
-        0,
-        0,
-        ext->finalFetchCqReserve,
-        queue->poisoned != 0
-    };
-    const auto scanBudget = prefetch_policy::ComputeBudget(scanBudgetInput);
-    if (trace) budgetTicks += uint32_t(GetSystemCycle() - stageBegin);
-    if (!scanBudget.valid) {
-        if (trace) state->reserved[2] = budgetTicks;
-        state->status = static_cast<uint32_t>(LiduStatus::QueueCapacity);
-        CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
-        return state->status;
-    }
-    if (!scanBudget.prefetchBatchAllowance || !scanBudget.tokenAllowance) {
-        if (trace) state->reserved[2] = budgetTicks;
-        CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
-        return 0;
-    }
-
-    stageBegin = trace ? GetSystemCycle() : 0;
-    const uint32_t candidateCount = BuildColdPrefetchCandidates(
-        ext, row, history, args->resident, kTopK, selected,
-        queryLengths, keyLengths, queryEnds, tokenToSlot, pendingSlots,
-        scanBudget.tokenAllowance);
-    if (trace) state->reserved[0] = uint32_t(GetSystemCycle() - stageBegin);
+    const uint32_t budgetTicks = initialBudgetTicks;
+    const uint32_t candidateCount = state->candidateCount;
     if (state->invalidCount) {
         state->status = static_cast<uint32_t>(LiduStatus::InvalidCandidate);
         if (trace) state->reserved[2] = budgetTicks;
