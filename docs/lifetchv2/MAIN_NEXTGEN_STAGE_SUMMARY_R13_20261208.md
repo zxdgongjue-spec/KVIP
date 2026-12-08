@@ -3,13 +3,13 @@
 > 日期：2026-12-08  
 > 仓库：zxdgongjue-spec/KVIP  
 > 集成分支：main-nextgen  
-> 当前代码基线：892ef9e1f87a33fd7a9bd258f7c20e6230f6af24  
+> 当前代码基线：ddf88ce9821dd76f0671994dd02abe02dd87d778  
 > KVAF 固定基线：54b5fd0b4703ed849467f357cfaca9f499236798  
 > 约束：只修改 KVIP；不修改 KVAF；保留原有 LIFetchV2 / QLI / Score / PostGroup / URMA / Prefetch 行为边界。
 
 ## 1. 阶段结论
 
-本阶段已完成 NextGen 动态 Score 与 Prefetch R6 运行时集成、A5 构建/运行环境梳理，以及 R13 Stateful 融合路径故障的源码定位和针对性修复。
+本阶段已完成 NextGen 动态 Score 与 Prefetch R6 运行时集成、A5 构建/运行环境梳理。R13 Stateful 首轮设备回归进一步定位出 Terminal Scratch 地址别名；此前仅清零 error word 的修复不足以消除该问题。
 
 当前必须区分三种状态：
 
@@ -17,9 +17,9 @@
 |---|---|---|
 | 动态 Score / Prefetch 集成 | 已合入 main-nextgen | Prefetch 保持 opt-in，不代表性能验收完成 |
 | R7 / R10 / R11 历史设备验证 | 已有 PASS 记录 | 不等价于 R13 通过 |
-| R13 pack-error 初始化修复 | 源码修复已提交 | 尚待 A5 NPU Stateful 定向回归，不标记为设备 PASS |
+| R13 Terminal Scratch 布局修复 | 源码修复已提交 | 已定位并修复 392 与 OutputSlots 的地址别名；尚待 A5 NPU Stateful 定向回归 |
 
-不再以反复编译作为排障方法。R13 已有明确错误字段、写入位置和可证伪的错误位模型；后续只执行一次针对性 LIFetch Kernel 构建，再运行唯一的 Stateful 回归。
+不再以反复编译作为排障方法。R13 已明确定位到 UB Scratch 地址重叠，并已提交 KVIP 源码修复与契约测试。下一轮 Stateful 测试由运行器按源码 digest 触发一次增量构建，不需要先单独重复执行构建。
 
 ## 2. main-nextgen 已合入内容
 
@@ -30,7 +30,7 @@
 | bf19d36d / 9d0a9122 | R10 Profile OFF、R11 Profile ON 单请求诊断用例 | 建立单请求设备侧验证入口 |
 | 0250599f | OPP 路径导入追踪测试 | 排查自定义 OPP / Python Loader 路径 |
 | 89f25772 | A5 LIDU 编译、部署与运行时验证指南 | 固化构建环境、产物归属及 Graph Debug 约束 |
-| 892ef9e1 | 初始化 Terminal Pack Error 状态字 | R13 源码修复 |
+| 892ef9e1 | 初始化 Terminal Pack Error 状态字 | 第一阶段修复；后续发现仅清零不足以解决地址别名 |\n| 56ebb26e | Terminal counter/error metadata 移到不重叠的 Scratch 区域 | 修复 OutputSlots[392] 覆盖 error[0] 的根因 |\n| a886d15f | 明确 PackUniqueLocal counter[8] 错误字布局约束 | 防止后续调用方再次传入重叠 Scratch 指针 |\n| ddf88ce9 | 增加 Terminal Scratch 布局契约测试 | 覆盖 History=12K/16K/64K/128K 的偏移不重叠约束 |
 
 以上提交均位于当前 main-nextgen 的祖先历史中，不需要另行 cherry-pick 或重复合入。
 
@@ -116,8 +116,8 @@ Serial 四轮已通过；Fused 路径在 Stateful 检查中失败，观测到 co
 
 kernel.cpp 将以下地址传给 PackUniqueLocal：
 
-- Producer：postScratch[bitmapWords + 8]。
-- Consumer：PackUniqueLocal 返回并经过 VF 完成同步后，读取 postScratch.GetValue(bitmapWords + 8)。
+- Producer：postScratch[scratchBase + 8]。
+- Consumer：PackUniqueLocal 返回并经过 VF 完成同步后，读取 postScratch.GetValue(scratchBase + 8)。
 
 该字是 UB scratch 中的 OR 累积错误状态，不是天然清零的局部变量。
 
@@ -137,7 +137,7 @@ R13 观测值：
 
 **392 decimal = 0x188**
 
-0x188 不属于上述合法错误位的任何组合。只要这些定义的写入者正常执行，未初始化或被复用的错误字就可能把历史 UB 内容传播为本轮 packError。
+0x188 不属于上述合法错误位的任何组合。设备回归后确认，不能仅凭该值判断为历史 UB 残留；R13 的 history=12288 时，bitmapWords=384，error 地址恰好落在 OutputSlots[392]，属于 Scratch 地址别名。
 
 ### 5.2 修复位置和同步顺序
 
@@ -161,9 +161,44 @@ asc_syncthreads();
 2. 初始化位于 capacityProbe early-return 之前，提前返回也不会遗留旧错误字。
 3. 所有 atomic OR 写入者以及后续 Emit 都在初始化后的同步边界之后运行。
 
-错误字由真正拥有并写入该 UB scratch 的设备任务负责初始化，不需要 Host 侧清理 Workspace。
+错误字由真正拥有并写入该 UB scratch 的设备任务负责初始化，不需要 Host 侧清理 Workspace。但初始化只解决旧值残留；如果 error 指针与 OutputSlots 区域别名，后续 OutputSlots 写入仍会覆盖它，因此必须同时修正 Scratch 布局。
 
-### 5.3 修复范围
+### 5.3 第二阶段根因：Terminal Scratch 地址别名
+
+R13 的固定 History=12288，因此：
+
+```text
+bitmapWords = history / 32 = 384
+OutputSlots = postScratch[0..2047]
+counter      = postScratch[bitmapWords] = postScratch[384]
+error        = counter[8] = postScratch[392]
+```
+
+`PackUniqueLocal` 同时将 `outputSlots` 指向 `postScratch[0]`，并为全部 2048 个 TopK 位置写入 `outputSlots[i]`。因此：
+
+**`error[0]` 与 `outputSlots[392]` 是同一个 UB 地址。**
+
+thread 0 虽然先执行 `error[0]=0`，但后续 `outputSlots[392]` 会再次覆盖它。本次日志中的 `packError=392` 与这一地址别名完全吻合。相同问题还会覆盖 counter[0..14] 中位于 OutputSlots 范围内的字段，以及 masks / capacity 元数据，不能只修 error 一个字。
+
+修复后的统一布局：
+
+```cpp
+uint32_t scratchBase =
+    bitmapWords > terminal_runtime::kTop
+        ? bitmapWords
+        : terminal_runtime::kTop;
+```
+
+- OutputSlots 保持 `postScratch[0..2047]`。
+- history bitmap 区域长度为 `bitmapWords`。
+- counter 从 `postScratch[scratchBase]` 开始。
+- error 使用 `postScratch[scratchBase + 8]`，即 counter[8]。
+- masks、total、capacity probe 的所有读写统一使用 `scratchBase + offset`。
+- 因此 metadata 区间从 `max(bitmapWords, 2048)` 开始，与 OutputSlots 和 bitmap 区间均不重叠。
+
+R13 下 `scratchBase=2048`，error word 移至 2056；History=131072 时 `bitmapWords=4096`，scratchBase=4096。该修复不改变 TopK、Slot、WQE、CQ 或 KVAF ABI。
+
+### 5.4 修复范围
 
 当前修复只修改 KVIP：
 
@@ -185,7 +220,7 @@ Commit：892ef9e1f87a33fd7a9bd258f7c20e6230f6af24
 
 Message：fix(lifetch): initialize terminal pack error status
 
-改动：terminal/parallel_post.h 新增 3 行，在 PackUniqueLocal 的第一处 block rendezvous 前清零 error[0]。
+改动：terminal/parallel_post.h 新增 3 行，在 PackUniqueLocal 的第一处 block rendezvous 前清零 error[0]。这是必要的初始化修复，但不是最终根因修复；后续设备回归证明 error 指针仍会被 OutputSlots 写入覆盖。
 
 ### 6.2 源码契约回归测试
 
@@ -198,9 +233,10 @@ tests/operators/lifetch/test_terminal_pack_error_status.py
 1. PackUniqueLocal 每次调用都会初始化错误字。
 2. 初始化先于 block barrier、capacityProbe early return 和错误写入。
 3. Emit 在初始化同步边界之后运行。
-4. 错误位定义仍为 0x0B，392 不属于合法错误位组合。
-5. Producer / Consumer 使用相同 scratch 偏移。
-6. packError 读取发生在 VF 完成同步之后。
+4. 错误位定义仍为 0x0B。
+5. counter/error 元数据从 max(bitmapWords, 2048) 开始，不与 OutputSlots[0..2047] 或 history bitmap 重叠。
+6. R13 History=12288 时 error word 为 scratchBase+8=2056，而不是 OutputSlots[392]。
+7. Producer / Consumer 使用相同 scratch 偏移，packError 读取发生在 VF 完成同步之后。
 
 执行：
 
@@ -209,6 +245,14 @@ python3 -m pytest -q tests/operators/lifetch/test_terminal_pack_error_status.py
 ~~~
 
 这是源码结构回归，不替代 NPU 正确性验证。
+
+### 6.3 Terminal Scratch 地址修复提交
+
+- `56ebb26e`：修改 `terminal/kernel.cpp`，统一采用 `scratchBase=max(bitmapWords, terminal_runtime::kTop)`，将 counter、error、masks、total 和 capacity probe 元数据放到 OutputSlots 与 history bitmap 之后。
+- `a886d15f`：在 `parallel_post.h` 明确 `counter[8]` 是 Pack error word，调用方不得让 counter 区域与 OutputSlots / bitmap 重叠。
+- `ddf88ce9`：扩展 `test_terminal_pack_error_status.py`，检查源代码偏移和 History=12288、16384、65536、131072 的 Scratch 不重叠条件。
+
+这三项均已提交 `main-nextgen`。源码契约测试尚待在 A5 工作树执行；NPU Stateful 结果仍未通过。
 
 ## 7. 后续只执行一次的验证流程
 
@@ -222,7 +266,7 @@ R13 修改的是 KVIP 的 AscendC Terminal Kernel。当前 R13 测试运行器�
 
 `build_libraries(cache_dir=KVAF_ROOT/build-npu/lifetch, ...)`
 
-因此，手工预构建必须使用**同一个 cache_dir**，否则测试运行器会把它视为另一套缓存并再次编译。不要使用 `WT/build/lifetch`。
+因此，如果选择手工预构建，必须使用**同一个 cache_dir**，否则测试运行器会把它视为另一套缓存。不要使用 `WT/build/lifetch`。本轮推荐直接运行一次 Stateful 测试：`run_path` 自己会调用 `build_libraries`，源码 digest 已变化时会在该 cache_dir 下触发一次新构建；不要再额外单独构建一遍。
 
 当前已确认的 pinned KVAF：
 
@@ -339,9 +383,9 @@ set +o pipefail
 
 WT=/path/to/KVIP
 KVAF_ROOT=/path/to/pinned-KVAF-54b5fd0
-KVAF_SERVER=127.0.0.1:PORT
+KVAF_SERVER=127.0.0.1:54735
 DEVICE=4
-OUT=/tmp/lifetch-r13-stateful-20261208
+OUT=/tmp/lifetch-r13-stateful-20261208-r2
 
 source /usr/local/Ascend/cann-9.2.1/set_env.sh
 source "$WT/scripts/env.sh"
@@ -390,4 +434,4 @@ KVAF_SERVER 和 DEVICE 使用当前机器已经验证可用的服务地址及设
 | KVAF | 始终保持 54b5fd0，不修改 |
 | Prefetch 性能 | 另行验收，不因 R13 通过而自动宣告完成 |
 
-**当前准确状态：R13 的源码根因已定位，修复已提交；源码契约测试已加入；A5 NPU Stateful 回归仍是唯一待确认门槛。**
+**当前准确状态：R13 Terminal Scratch 地址别名已定位并修复，代码与源码契约测试已提交 main-nextgen；源码契约测试和 A5 NPU Stateful 回归仍待本机复验，不能标记为设备 PASS。**
