@@ -246,6 +246,7 @@ __aicore__ inline PrefetchScanPlan ComputePrefetchScanPlan(
         CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(scratch),
             kPrefetchClassScratchHeaderWords * sizeof(uint32_t));
     }
+    state->status = plan.status;
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(state), sizeof(*state));
     return plan;
 }
@@ -308,6 +309,7 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
     const uint32_t slotCapacity = ext->slotCapacity < args->lruCount
         ? ext->slotCapacity : args->lruCount;
 
+    uint64_t stageBegin = 0;
     const uint32_t budgetTicks = initialBudgetTicks;
     const uint32_t candidateCount = state->candidateCount;
     if (state->invalidCount) {
