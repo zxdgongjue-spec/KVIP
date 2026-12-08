@@ -9,7 +9,7 @@
 
 ## 1. 阶段结论
 
-本阶段已完成 NextGen 动态 Score 与 Prefetch R6 运行时集成、A5 构建/运行环境梳理。R13 Stateful 首轮设备回归进一步定位出 Terminal Scratch 地址别名；此前仅清零 error word 的修复不足以消除该问题。
+本阶段已完成 NextGen 动态 Score 与 Prefetch R6 运行时集成、A5 构建/运行环境梳理。R13 Terminal Scratch 地址别名已完成源码修复，并于 2026-12-08 在 A5 设备完成 Stateful 最终回归：Serial/Fused 两条路径均为 2/2 完成、正确性 PASS，四轮状态流转符合预期。性能统计仍需单独分析，不因正确性通过而宣称性能收益。
 
 当前必须区分三种状态：
 
@@ -17,9 +17,9 @@
 |---|---|---|
 | 动态 Score / Prefetch 集成 | 已合入 main-nextgen | Prefetch 保持 opt-in，不代表性能验收完成 |
 | R7 / R10 / R11 历史设备验证 | 已有 PASS 记录 | 不等价于 R13 通过 |
-| R13 Terminal Scratch 布局修复 | 源码修复已提交 | 已定位并修复 392 与 OutputSlots 的地址别名；尚待 A5 NPU Stateful 定向回归 |
+| R13 Terminal Scratch 布局修复 | <badge>已完成</badge> | Scratch 地址别名修复已提交；源码契约测试 2 passed；A5 NPU Stateful Serial/Fused 双路径通过 |
 
-不再以反复编译作为排障方法。R13 已明确定位到 UB Scratch 地址重叠，并已提交 KVIP 源码修复与契约测试。下一轮 Stateful 测试由运行器按源码 digest 触发一次增量构建，不需要先单独重复执行构建。
+不再以反复编译作为排障方法。R13 已明确定位到 UB Scratch 地址重叠，KVIP 源码修复与契约测试已提交，且 A5 Stateful 设备回归已通过。本轮验证已经完成，不需要再次构建或重复运行 R13；后续转入结果归档与性能数据分析。
 
 ## 2. main-nextgen 已合入内容
 
@@ -258,9 +258,11 @@ python3 -m pytest -q tests/operators/lifetch/test_terminal_pack_error_status.py
 - `a886d15f`：在 `parallel_post.h` 明确 `counter[8]` 是 Pack error word，调用方不得让 counter 区域与 OutputSlots / bitmap 重叠。
 - `ddf88ce9`：扩展 `test_terminal_pack_error_status.py`，检查源代码偏移和 History=12288、16384、65536、131072 的 Scratch 不重叠条件。
 
-这三项均已提交 `main-nextgen`。源码契约测试尚待在 A5 工作树执行；NPU Stateful 结果仍未通过。
+这三项均已提交 `main-nextgen`。A5 工作树执行源码契约测试结果为 `2 passed`；随后 R13 Stateful NPU 回归 Serial/Fused 均 PASS，详细证据见第 9 节。
 
-## 7. 后续只执行一次的验证流程
+## 7. R13 执行流程记录（已完成；本节命令仅作复现留档）
+
+> 本节记录当时采用的验证步骤。R13 设备回归现已通过，不要再次执行构建或重复跑同一 Stateful 用例；最终结果以第 9 节为准。
 
 ### 第一步：源码契约测试
 
@@ -440,4 +442,94 @@ KVAF_SERVER 和 DEVICE 使用当前机器已经验证可用的服务地址及设
 | KVAF | 始终保持 54b5fd0，不修改 |
 | Prefetch 性能 | 另行验收，不因 R13 通过而自动宣告完成 |
 
-**当前准确状态：R13 Terminal Scratch 地址别名已定位并修复，代码与源码契约测试已提交 main-nextgen；源码契约测试和 A5 NPU Stateful 回归仍待本机复验，不能标记为设备 PASS。**
+**当前准确状态：R13 Terminal Scratch 地址别名已修复并提交 main-nextgen；源码契约测试 2 passed；A5 NPU Stateful Serial/Fused 双路径均通过，四轮 Final Reads 符合 2048 → 0 → 4096 → 2048。R13 正确性验收关闭。现有控制台性能分布显示 N=0，性能收益尚未得到有效统计，必须读取已有 JSON 样本后再作结论。**
+
+
+## 9. R13 A5 Stateful 最终设备验收记录（2026-12-08）
+
+### 9.1 验证基线与执行条件
+
+| 项目 | 实际值 |
+|---|---|
+| KVIP 分支 | `main-nextgen` |
+| 设备验证代码基线 | `57ca36f25effa66bde100679017ef68714ca4356` |
+| SoC / NPU | A5 / 物理 NPU 4（进程内逻辑 device 0） |
+| CANN | 9.2.1 |
+| Python | 3.12.13 |
+| KVAF | 固定 `54b5fd0b4703ed849467f357cfaca9f499236798` |
+| KVAF Server | `127.0.0.1:54735` |
+| Suite / Cases | `stateful / stateful` |
+| Batch / History / Resident | 2 / 12288 / 4096 |
+| Prefetch Tokens | 0 |
+| 输出目录 | `/tmp/lifetch-r13-stateful-20261208-r2/20261208_141044_99940_360080` |
+
+执行命令使用 `--operator lifetch --transport urma --device 4 --suite stateful --cases stateful --timeout-seconds 300`，KVAF 使用已固定版本和正在运行的服务。本轮没有修改 KVAF，也没有切换 KVAF ABI 或传输实现。
+
+### 9.2 源码契约测试
+
+执行：
+
+```bash
+python3 -m pytest -q tests/operators/lifetch/test_terminal_pack_error_status.py
+```
+
+结果：
+
+```text
+..                                                                       [100%]
+2 passed in 0.02s
+```
+
+源码契约测试 PASS。该测试是源码布局和错误状态协议回归，不替代设备端测试；设备端结果见下节。
+
+### 9.3 A5 Stateful 设备端结果
+
+运行器最终结果：
+
+```text
+PASS: exit_code=0; elapsed=156.9s; stage=REPLAY fused: graph warmup and measurement
+Completed: 2/2; correctness PASS: 2/2
+R13_STATEFUL_RC=0
+```
+
+Serial 与 Fused 两条路径的四轮数据：
+
+| Round | 场景 | Serial Final Reads / Request | Fused Final Reads / Request | Prefetch Reads / Request |
+|---|---|---:|---:|---:|
+| R1 | load_A | 2048 | 2048 | 0 |
+| R2 | hit_A | 0 | 0 | 0 |
+| R3 | evict_A_with_BC / fallback | 4096 | 4096 | 0 |
+| R4 | reload_A | 2048 | 2048 | 0 |
+
+以上数值是每个请求的读取数，Batch=2。Serial/Fused 每轮 `hot_valid=[4096,4096]`，两条路径的状态行为一致。R3 的 4096/request 证明 A 被 B+C 驱逐后发生回源；R4 的 2048/request 证明 A 能够重新补拉。R2 的 0/request 证明 A 驻留时命中，不发生重复读取。
+
+证据来源：
+
+- `worker.log`：Serial 四轮和 Fused 四轮状态日志。
+- `worker-result.json`：`exit_code=0`。
+- `checks.json`：记录 A load/hit、B+C eviction/fallback、A reload，且跨轮不重置状态。
+- `stateful_results.json`、`stateful_coverage.json`：运行器结构化结果和覆盖记录。
+- 本轮未发现 `completion_failure.json`。
+
+### 9.4 验收结论与性能边界
+
+**R13 Stateful 正确性验收通过，可以关闭。**
+
+已确认：
+
+1. Serial 和 Fused 均完成 2/2，正确性 PASS。
+2. 四轮 Final Reads 符合 2048 → 0 → 4096 → 2048。
+3. Prefetch Reads 每轮均为 0；本 fixture 的 Prefetch Tokens=0，因此本测试不验证 Prefetch WQE 吞吐或 Prefetch ON 性能。
+4. R3 驱逐与 fallback、R4 reload 均按预期发生。
+5. Worker 正常退出，`exit_code=0`。
+
+**性能结论暂不通过/暂不判定。** 本轮控制台的 Invocation Distribution 中 Serial/Fused 的统计项均显示 `N=0`、avg/p50/p90/p99 为 `-`。尽管执行阶段到达 Fused Graph Warmup and Measurement 且整个 worker 成功退出，这些汇总字段仍不足以支持 Serial/Fused 的性能比较或 speedup 声明。必须直接读取本轮已生成的 `serial/samples.json`、`fused/samples.json`、两侧 `path_result.json` 和 `stateful_results.json`，确认是否存在有效计时样本及其统计口径。
+
+不要为提取这些结果重新构建或重新运行 R13。若 JSON 中也没有有效计时样本，则将性能统计标记为缺失/待修复的测试观测问题，不得把 N=0 解释为 0 延迟或性能回退。
+
+### 9.5 后续工作顺序
+
+1. **R13 归档完成**：本节作为最终设备验收记录；不再重复 R13 构建和 Stateful 回归。
+2. **性能数据只读分析**：解析本轮已有 JSON，确认样本数、单位、统计字段、Serial/Fused 对齐关系。若样本确实缺失，单独定位测试结果采集/汇总链路，不修改算子业务代码。
+3. **转入 NextGen 联合验收**：在独立测试矩阵中验证动态分核 + Prefetch Admission + Post Group 一致性；先保证原始 LIFetchV2 路径不变，再进行同条件性能对比。
+4. **KVAF 继续冻结**：固定 `54b5fd0`，本阶段不修改 KVAF 源码、SQ/CQ Host Model 或 ABI。
