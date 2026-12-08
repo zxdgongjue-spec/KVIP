@@ -638,11 +638,22 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                             keyLengths, queryEnds, entity, queue, timings != nullptr);
                         prefetchStatus = scanPlan.status;
                         if (!prefetchStatus && scanPlan.scanLimit && scanPlan.windowCount) {
+                            const uint64_t buildBegin =
+                                timings ? GetSystemCycle() : 0;
                             BuildColdPrefetchCandidates(
                                 prefetchExt, row, history, args->resident, kTopK,
                                 reinterpret_cast<__gm__ uint32_t*>(args->selected),
                                 queryLengths, keyLengths, queryEnds, map, pending,
                                 scanPlan.scanLimit);
+                            if (timings) {
+                                auto prefetchState =
+                                    GetPrefetchCandidateState(prefetchExt, row, history);
+                                prefetchState->reserved[0] =
+                                    uint32_t(GetSystemCycle() - buildBegin);
+                                CleanCacheLines(
+                                    reinterpret_cast<__gm__ uint8_t*>(prefetchState),
+                                    sizeof(*prefetchState));
+                            }
                         }
                         if (!prefetchStatus) {
                             prefetchStatus = RunPrefetchPostScoreChunk(
@@ -682,6 +693,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
 
                     __gm__ uint32_t* scratchRow = !planStatus
                         ? GetPrefetchClassScratchRow(prefetchExt, row) : nullptr;
+                    const uint64_t buildBegin =
+                        (!q && timings) ? GetSystemCycle() : 0;
                     if (!planStatus && scanLimit) {
                         const uint32_t windowCount = PrefetchLoadU32(scratchRow, 1);
                         const uint32_t maxValid = PrefetchLoadU32(scratchRow, 2);
@@ -728,6 +741,15 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                                 if (PrefetchLoadU32(scratchRow, 4)) break;
                             }
                         }
+                    }
+                    if (!q && timings && !planStatus) {
+                        auto prefetchState =
+                            GetPrefetchCandidateState(prefetchExt, row, history);
+                        prefetchState->reserved[0] =
+                            uint32_t(GetSystemCycle() - buildBegin);
+                        CleanCacheLines(
+                            reinterpret_cast<__gm__ uint8_t*>(prefetchState),
+                            sizeof(*prefetchState));
                     }
 
                     if (!q && !planStatus) {
