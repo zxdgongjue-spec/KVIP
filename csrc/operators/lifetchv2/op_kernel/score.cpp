@@ -165,7 +165,7 @@ extern "C" __global__ __aicore__ void lifetch_v2_reset_prefetch(
             (ext->version != lifetchv2::kPrefetchExtensionLegacyVersion &&
              ext->version != lifetchv2::kPrefetchExtensionVersion) ||
             (ext->version == lifetchv2::kPrefetchExtensionVersion &&
-             !ext->candidateClassScratch) ||
+             (!ext->candidateClassScratch || (ext->candidateClassScratch & 63U))) ||
             ext->bytes != sizeof(lifetchv2::PrefetchBindingsExt) ||
             !ext->candidateState || !ext->slotRecords || !ext->queueLedger ||
             !ext->candidateCapacity || !ext->maxEpochs) {
