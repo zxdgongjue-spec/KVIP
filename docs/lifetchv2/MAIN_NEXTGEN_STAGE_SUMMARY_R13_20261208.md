@@ -77,11 +77,10 @@ R13 对应 Legacy Stateful NPU/Prefetch 阶段的 Stateful 检查项，不是 Gi
 
 - tests/operators/lifetch/support/correctness.py：stateful_inputs、require_stateful_round。
 - tests/operators/lifetch/support/execution.py：run_stateful。
-- csrc/operators/lightning_indexer_with_fetch/op_kernel/terminal/kernel.cpp：PackUniqueLocal 调用及 packError 读取。
-- csrc/operators/lightning_indexer_with_fetch/op_kernel/terminal/kernel.cpp：定义 scratchBase，并统一迁移 counter/error/masks/capacity 元数据偏移。
-- csrc/operators/lightning_indexer_with_fetch/op_kernel/terminal/parallel_post.h：初始化 error[0]，并明确 counter[8] 的 Scratch 布局契约。
-- tests/operators/lifetch/test_terminal_pack_error_status.py：源码契约回归。：PackUniqueLocal 错误位写入。
+- csrc/operators/lightning_indexer_with_fetch/op_kernel/terminal/kernel.cpp：PackUniqueLocal 调用、Scratch 布局和 packError 读取。
+- csrc/operators/lightning_indexer_with_fetch/op_kernel/terminal/parallel_post.h：PackUniqueLocal 错误位写入、error[0] 初始化及 counter[8] 布局契约。
 - csrc/operators/lightning_indexer_with_fetch/op_kernel/terminal/emit.h：Emit 错误位写入。
+- tests/operators/lifetch/test_terminal_pack_error_status.py：源码契约回归。
 
 Stateful fixture 固定条件：
 
@@ -207,7 +206,9 @@ R13 下 `scratchBase=2048`，error word 移至 2056；History=131072 时 `bitmap
 
 当前修复只修改 KVIP：
 
-- csrc/operators/lightning_indexer_with_fetch/op_kernel/terminal/parallel_post.h
+- csrc/operators/lightning_indexer_with_fetch/op_kernel/terminal/kernel.cpp：定义 scratchBase，并统一迁移 counter/error/masks/capacity 元数据偏移。
+- csrc/operators/lightning_indexer_with_fetch/op_kernel/terminal/parallel_post.h：初始化 error[0]，并明确 counter[8] 的 Scratch 布局契约。
+- tests/operators/lifetch/test_terminal_pack_error_status.py：源码契约回归。
 
 不修改：
 
