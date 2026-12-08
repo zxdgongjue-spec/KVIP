@@ -496,6 +496,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             state_words = state_words.reshape(batch, prefetch_resources["state_stride_words"])
             slot_words = prefetch_resources["slots"].cpu().numpy().view(np.uint32)
             slot_words = slot_words.reshape(batch, prefetch_resources["candidate_capacity"], 16)
+            candidate_words = prefetch_resources["candidates"].cpu().numpy().view(np.int32)
+            candidate_words = candidate_words.reshape(batch, prefetch_resources["candidate_capacity"])
             summary = []
             for row in range(batch):
                 header = state_words[row]
@@ -503,24 +505,39 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     raise AssertionError(f"row {row} has an invalid Prefetch state header")
                 if int(header[7]) != 0:
                     raise AssertionError(f"row {row} Prefetch runtime status={int(header[7])}")
+                candidate_count = int(header[2])
+                if candidate_count < 0 or candidate_count > prefetch_resources["candidate_capacity"]:
+                    raise AssertionError(f"row {row} candidate count exceeds its buffer capacity")
+                candidate_tokens = candidate_words[row, :candidate_count].astype(np.int64)
+                if (np.any(candidate_tokens < 0) or np.any(candidate_tokens >= history) or
+                        np.unique(candidate_tokens).size != candidate_count):
+                    raise AssertionError(f"row {row} Candidate Build emitted invalid or duplicate tokens")
                 admitted = int(header[3])
-                if admitted > prefetch_tokens or admitted > lru_count:
-                    raise AssertionError(f"row {row} exceeded Prefetch token/slot budget")
+                if admitted > prefetch_tokens or admitted > lru_count or admitted > candidate_count:
+                    raise AssertionError(f"row {row} exceeded Prefetch token/slot/candidate budget")
                 if int(header[8]) != admitted:
                     raise AssertionError(f"row {row} CQ-completed count differs from admitted count")
+                admitted_tokens = np.empty(0, dtype=np.int64)
+                admitted_slots = np.empty(0, dtype=np.int64)
                 if admitted:
                     records = slot_words[row, :admitted, :]
                     if np.any(records[:, 5] != 5):
                         raise AssertionError(f"row {row} has a Prefetch slot that is not consumable")
-                    token_ids = records[:, 0].astype(np.int64)
-                    slot_ids = records[:, 1].astype(np.int64)
-                    if (np.any(token_ids < 0) or np.any(token_ids >= history) or
-                            np.any(slot_ids < 0) or np.any(slot_ids >= resident) or
-                            not np.array_equal(final_map[row, token_ids].astype(np.int64), slot_ids) or
-                            not np.array_equal(final_inverse[row, slot_ids].astype(np.int64), token_ids)):
+                    admitted_tokens = records[:, 0].astype(np.int64)
+                    admitted_slots = records[:, 1].astype(np.int64)
+                    if not np.array_equal(candidate_tokens[:admitted], admitted_tokens):
+                        raise AssertionError(f"row {row} admitted token order differs from Candidate Build prefix")
+                    if (np.any(admitted_tokens < 0) or np.any(admitted_tokens >= history) or
+                            np.any(admitted_slots < 0) or np.any(admitted_slots >= resident) or
+                            not np.array_equal(final_map[row, admitted_tokens].astype(np.int64), admitted_slots) or
+                            not np.array_equal(final_inverse[row, admitted_slots].astype(np.int64), admitted_tokens)):
                         raise AssertionError(f"row {row} Prefetch mapping/slot commit mismatch")
                 summary.append(dict(
-                    candidates=int(header[2]), admitted=admitted,
+                    candidates=candidate_count,
+                    candidate_tokens=candidate_tokens.tolist(),
+                    admitted=admitted,
+                    admitted_tokens=admitted_tokens.tolist(),
+                    admitted_slots=admitted_slots.tolist(),
                     completed=int(header[8]), duplicates=int(header[5]),
                     truncated=int(header[6]),
                     scan_limited=bool(int(header[9]) & (1 << 31)),
