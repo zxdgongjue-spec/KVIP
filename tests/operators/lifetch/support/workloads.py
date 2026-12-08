@@ -174,6 +174,9 @@ def configuration(argv=None):
             command.add_argument('--prefetch-tokens', type=int)
             command.add_argument('--prefetch-rank-start', type=int,
                                  help='URMA initial admission rank (1..2048); progresses to 2048 by per-Q coverage')
+            command.add_argument('--prefetch-scan-mode', choices=('serial', 'qparallel'),
+                                 default='serial',
+                                 help='LIFetchV2 Prefetch candidate scan implementation')
             command.add_argument('--intermediate-fetches', type=int)
             command.add_argument('--warmup', type=int, default=4, help='whole-graph warmup repetitions')
             command.add_argument('--iterations', type=int, default=20, help='independent complete invocations captured in one measured graph')
@@ -197,6 +200,8 @@ def configuration(argv=None):
             parser.error('lifetchv2 requires batch-per-round in 1..32 and post-aiv-count in groups of four (4..60)')
     elif args.batch_per_round is not None or args.post_aiv_count is not None:
         parser.error('batch-per-round and post-aiv-count apply only to lifetchv2')
+    elif getattr(args, 'prefetch_scan_mode', 'serial') != 'serial':
+        parser.error('prefetch-scan-mode applies only to lifetchv2')
     if args.mode == 'check':
         if 'all' in args.suite and len(args.suite) != 1:
             parser.error('suite all cannot be combined with individual suites')
@@ -269,6 +274,8 @@ def configuration(argv=None):
             if (not 0 <= args.prefetch_tokens <= 2048 or
                     not 1 <= args.prefetch_rank_start <= 2048):
                 parser.error('lifetchv2 Prefetch requires tokens in 0..2048 and rank-start in 1..2048')
+            if args.prefetch_scan_mode == 'qparallel' and args.prefetch_tokens == 0:
+                parser.error('qparallel Prefetch scan requires --prefetch-tokens greater than zero')
             if args.warmup < 0 or args.iterations <= 0:
                 parser.error('invalid timing configuration')
             if args.mode == 'diagnose':
