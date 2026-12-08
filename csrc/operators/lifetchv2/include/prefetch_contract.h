@@ -21,6 +21,17 @@ constexpr uint32_t kPrefetchClassScratchRowWords =
     kPrefetchClassScratchHeaderWords +
     kPrefetchClassScratchQueryCount * kPrefetchScanWindow *
         kPrefetchClassScratchRecordWords;
+constexpr uint32_t kPrefetchScratchScanLimitWord = 0;
+constexpr uint32_t kPrefetchScratchWindowCountWord = 1;
+constexpr uint32_t kPrefetchScratchMaxValidWord = 2;
+constexpr uint32_t kPrefetchScratchPlanStatusWord = 3;
+constexpr uint32_t kPrefetchScratchStopScanWord = 4;
+constexpr uint32_t kPrefetchScratchBudgetTicksWord = 5;
+constexpr uint32_t kPrefetchScratchRankBeginWord = 6;
+constexpr uint32_t kPrefetchScratchRecordTokenWord = 0;
+constexpr uint32_t kPrefetchScratchRecordClassWord = 1;
+static_assert(kPrefetchClassScratchRowWords == 2064U,
+    "Q-parallel Prefetch scratch geometry changed; update the host allocator");
 static_assert((kPrefetchClassScratchRowWords * sizeof(uint32_t)) % 64U == 0,
     "Q-parallel Prefetch scratch rows must be cache-line aligned");
 
