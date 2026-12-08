@@ -162,7 +162,8 @@ __aicore__ inline PrefetchScanPlan ComputePrefetchScanPlan(
         ext->prefetchMode != static_cast<uint32_t>(PrefetchMode::PostScoreChunk) ||
         !ext->candidateBuffer || !ext->candidateState || !ext->slotRecords ||
         !ext->queueLedger ||
-        (parallelVersion && !ext->candidateClassScratch) ||
+        (parallelVersion &&
+            (!ext->candidateClassScratch || (ext->candidateClassScratch & 63U))) ||
         !ext->candidateCapacity || ext->candidateCapacity > kTopK ||
         !ext->requestLimit || !ext->transportLimit ||
         !ext->windowLimit || !ext->maxEpochs || !ext->generation ||
@@ -285,7 +286,8 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
     if (!ext || ext->magic != kPrefetchExtensionMagic ||
         (ext->version != kPrefetchExtensionLegacyVersion &&
          ext->version != kPrefetchExtensionVersion) ||
-        (ext->version == kPrefetchExtensionVersion && !ext->candidateClassScratch) ||
+        (ext->version == kPrefetchExtensionVersion &&
+            (!ext->candidateClassScratch || (ext->candidateClassScratch & 63U))) ||
         ext->bytes != sizeof(PrefetchBindingsExt) ||
         ext->schedulerMode > static_cast<uint32_t>(PrefetchSchedulerMode::NextGen) ||
         ext->prefetchMode != static_cast<uint32_t>(PrefetchMode::PostScoreChunk) ||
