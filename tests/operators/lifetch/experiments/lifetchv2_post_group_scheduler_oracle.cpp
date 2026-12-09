@@ -515,7 +515,12 @@ void TestPostAndFinalObjectiveTradeoff() {
         rows, 2, 4, 0, ScheduleObjective::kFinalFirst);
     const auto lex = GreedyObjective(
         rows, 2, 4, 0, ScheduleObjective::kLexicographic);
+    const auto legacyPost = GreedyLpt(rows, 2, 4, 0, true);
 
+    Check(post.groups == legacyPost.groups &&
+          post.postFinish == legacyPost.postFinish &&
+          post.finish == legacyPost.finish,
+          "POST_FIRST must preserve the existing Release-LPT behavior");
     Check(post.postMakespan < final.postMakespan,
           "objective fixture: Final-first should expose Post regression");
     Check(final.makespan < post.makespan,
