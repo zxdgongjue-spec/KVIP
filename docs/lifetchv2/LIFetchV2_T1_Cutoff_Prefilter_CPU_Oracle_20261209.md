@@ -312,3 +312,27 @@ A later measurement patch must add stage counters without changing the existing 
 | Per-stage latency and end-to-end speedup | PENDING |
 
 The official AscendC API reference documents `Squeeze<STORE_REG>` plus `StoreUnAlign` as a stable compact-store sequence and requires those operations to alternate. It documents AR as the valid-byte count and `GetSpr<AR>()` as an AICore-side read after a `V_S` event wait. These pages identify Ascend 950PR/950DT as supported, but host-20 CANN 9.2.1 compilation remains the authoritative compatibility gate.
+
+
+## 13. T1.3 post-compile memory-ordering audit
+
+After the first successful CANN 9.2.1 compile, a source-level consumer audit identified an additional UB visibility requirement:
+
+- Candidate-score compaction writes UB through `StoreUnAlignPost`; the existing Radix selector subsequently reads that range on the vector pipe.
+- Offset compaction writes UB through `StoreUnAlignPost`; the index-remap VF subsequently reads that range on the vector pipe.
+
+The existing TopK implementation already uses `Reg::LocalMemBar<VEC_STORE, VEC_LOAD>()` between vector-store and vector-load phases (for example, after `StoreUnAlignPost` in the histogram/index helper). The two new compaction helpers now use the same local-memory barrier after `StoreUnAlignPost`.
+
+This is a correctness fix, not a performance optimization. It adds no TBuf and does not change the selector algorithm. The successful build at revision `9cde611bf05a` predates this barrier fix and therefore does **not** validate the latest source.
+
+Latest source commit: `2a2632a3ca88fb9fa44dfbd44068882122a14655`.
+
+Required next gates:
+
+1. Re-run the LIFetchV2-only CANN 9.2.1 build against the latest commit.
+2. Run one minimal NPU correctness case with Prefetch disabled.
+3. Run a small multi-Chunk variable-length case to exercise both compaction and remap.
+4. Run tie-heavy and dense-candidate cases; verify valid IDs, no duplicates, TopK score multiset, and exact old/new Token ID behavior where tie order is observable.
+5. Only after correctness passes, measure compaction, selector, remap, and end-to-end Select cost.
+
+The existing V2 test currently checks valid IDs, uniqueness, and TopK score multisets; it explicitly permits any token at a tied cutoff. Therefore it is not, by itself, an exact old/new tie-order equivalence test. The CPU oracle remains the exact-order semantic model, and a device-side old/new ID comparison is still required for tie-heavy inputs.
