@@ -824,7 +824,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             PublishPost(state + q * kPostWords, MappingCommitted,
                 status, rowMisses[row], uint32_t(completion.error));
             WaitPost(state, MappingCommitted, kQueries, control);
-            if (prefetchExt && !q && prefetchExt->candidateState && prefetchExt->slotRecords) {
+            if (prefetchEnabled && !q && prefetchExt->candidateState && prefetchExt->slotRecords) {
                 FinalizePrefetchRow(prefetchExt, row, history, status);
             }
 
