@@ -4,7 +4,7 @@
 // before any change to RunPost, URMA queues, or Score resource allocation.
 //
 // CSV timing extraction contract (Prefetch-OFF PostTrace, same test iteration):
-//   score_ready = max_q(ready_q), normalized by the CSV loader;
+//   score_ready = max_q(ready_q) - min(scoreBegin), relative to launch origin;
 //   topk_q      = topkDone_q - start_q;
 //   lidu_q      = liduDone_q - topkDone_q;
 //   wqe_q       = postDone_q - max_q(liduDone_q), so Validated wait is not
@@ -70,7 +70,7 @@ uint64_t PostWork(const RowCost& row) {
     for (uint32_t q = 0; q < kQ; ++q) {
         preWqe[q] = row.topk[q] + row.lidu[q];
     }
-    return Max4(row.dispatch) + Max4(preWqe) + Max4(row.wqe) + row.commit;
+    return Max4(row.dispatch) + Max4(preWqe) + Max4(row.wqe);
 }
 
 // Model the current Prefetch-OFF group pipeline:
@@ -210,8 +210,8 @@ PlanResult GreedyLpt(const std::vector<RowCost>& rows,
 
             for (uint32_t g = 0; g < activeGroups; ++g) {
                 groups[g].push_back(rowId);
-                const uint64_t finish = SimulateGroup(
-                    groups[g], rows, useScoreRelease, cqDrainTicks);
+                const uint64_t finish = SimulateGroupDetailed(
+                    groups[g], rows, useScoreRelease, cqDrainTicks).postFinish;
                 groups[g].pop_back();
 
                 if (finish < bestFinish) {
@@ -300,13 +300,9 @@ std::vector<RowCost> LoadCsv(const std::string& path) {
         Check(rows[i - 1].row != rows[i].row, "duplicate row id in CSV");
     }
 
-    const uint64_t minReady = std::min_element(
-        rows.begin(), rows.end(),
-        [](const RowCost& a, const RowCost& b) {
-            return a.scoreReady < b.scoreReady;
-        })->scoreReady;
-    for (auto& row : rows) row.scoreReady -= minReady;
-
+    // scoreReady is already relative to the earliest ScoreBegin timestamp.
+    // Preserve this launch-origin offset so reported percentage gains are
+    // comparable to v2_timeline's published_at / Last Post values.
     return rows;
 }
 
@@ -443,7 +439,7 @@ void RunBuiltInTests() {
     TestRoundBoundaryMatchesRunPost();
     std::cout << "POSTGROUP_SCHEDULER_ORACLE_TESTS_PASS "
                  "uniform=1 skewed=1 release=1 geometry=1 qlane=1 "
-                 "dispatch=1 rounds=1\n";
+                 "dispatch=1 post_objective=1 rounds=1\n";
 }
 
 void PrintPlan(const PlanResult& result, const std::vector<RowCost>& rows) {
@@ -485,14 +481,14 @@ void PrintUsage(const char* argv0) {
                  "lidu_q0,lidu_q1,lidu_q2,lidu_q3,"
                  "wqe_q0,wqe_q1,wqe_q2,wqe_q3,commit\n"
               << "All timing values are integer device ticks. score_ready is "
-                 "normalized to the earliest row.\n"
+                 "relative to the earliest ScoreBegin launch timestamp.\n"
               << "Legacy 15-column CSV is accepted with dispatch_q=0.\n"
               << "For 19 columns derive dispatch_q from start_q - "
                  "max(previous_post_q, ready_q), topk_q from topkDone_q - start_q, "
                  "lidu_q from liduDone_q - topkDone_q, and wqe_q from "
                  "postDone_q - max_q(liduDone_q).\n"
-              << "cq-drain-ticks is a uniform per-group approximation; "
-                 "post_makespan is reported separately.\n";
+              << "Greedy mapping minimizes Post makespan; final_makespan adds "
+                 "commit and a uniform CQ-drain approximation.\n";
 }
 
 }  // namespace
