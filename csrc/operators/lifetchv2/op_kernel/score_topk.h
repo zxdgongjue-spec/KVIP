@@ -2,6 +2,10 @@
 
 #include "arch35/vf/quant_lightning_indexer_topk.h"
 
+#ifndef LIFETCHV2_ENABLE_TOPK_CUTOFF_PREFILTER
+#define LIFETCHV2_ENABLE_TOPK_CUTOFF_PREFILTER 1
+#endif
+
 namespace lifetchv2 {
 
 __simd_vf__ inline void ChunkMax(__ubuf__ uint16_t* data, __ubuf__ uint16_t* result, uint32_t length) {
@@ -76,21 +80,75 @@ public:
             }
             if (timing) timing[0] += GetSystemCycle() - loadBegin;
             bool keep = false;
+            bool usePrefilter = false;
+            uint32_t candidateCount = 0;
+            uint32_t candidateAligned = 0;
             if (i) {
+#if LIFETCHV2_ENABLE_TOPK_CUTOFF_PREFILTER
+                // One stable GT compaction replaces the separate ChunkMax scan.
+                // AR contains the compacted byte count and is read only after V_S.
+                const uint16_t cutoff = topk_.Cutoff();
+                const uint16_t vfLoop = static_cast<uint16_t>(aligned / 128);
+                topkb16gather::CompactGTValueVFImpl(
+                    reinterpret_cast<__ubuf__ uint16_t*>(merged[prefix].GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint16_t*>(current.GetPhyAddr()),
+                    cutoff, vfLoop);
+                SetFlag<HardEvent::V_S>(EVENT_ID0);
+                WaitFlag<HardEvent::V_S>(EVENT_ID0);
+                const int64_t scoreBytes = GetSpr<SpecialPurposeReg::AR>();
+
+                if (scoreBytes >= 0 && (scoreBytes % static_cast<int64_t>(sizeof(uint16_t))) == 0) {
+                    candidateCount = static_cast<uint32_t>(scoreBytes / sizeof(uint16_t));
+                    if (candidateCount == 0) {
+                        // No current element can displace the retained History[K].
+                        keep = true;
+                    } else if (candidateCount <= size) {
+                        candidateAligned = (candidateCount + kAlignment - 1) / kAlignment * kAlignment;
+                        // No selector input reduction, or insufficient room for both
+                        // compact scores and offsets: retain the original full-Chunk path.
+                        if (candidateAligned < aligned &&
+                            candidateAligned + candidateCount <= kChunk) {
+                            auto candidateOffsets = merged[prefix + candidateAligned];
+                            topkb16gather::CompactGTOffsetVFImpl(
+                                reinterpret_cast<__ubuf__ uint16_t*>(candidateOffsets.GetPhyAddr()),
+                                reinterpret_cast<__ubuf__ uint16_t*>(current.GetPhyAddr()),
+                                cutoff, vfLoop);
+                            SetFlag<HardEvent::V_S>(EVENT_ID0);
+                            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+                            const int64_t offsetBytes = GetSpr<SpecialPurposeReg::AR>();
+                            usePrefilter = (offsetBytes == scoreBytes);
+                        }
+                    }
+                }
+#else
                 auto maximum = indices[kCount].ReinterpretCast<uint16_t>();
                 ChunkMax(reinterpret_cast<__ubuf__ uint16_t*>(current.GetPhyAddr()),
                          reinterpret_cast<__ubuf__ uint16_t*>(maximum.GetPhyAddr()), aligned);
                 SetFlag<HardEvent::V_S>(EVENT_ID0);
                 WaitFlag<HardEvent::V_S>(EVENT_ID0);
                 keep = maximum.GetValue(0) < topk_.Cutoff();
+#endif
             }
             if (keep) {
                 topk_.KeepPrevious(i, i + 1 == chunks);
             } else {
                 if (i) DataCopy(merged, scores, kCount);
-                DataCopy(merged[prefix], current, aligned);
-                PipeBarrier<PIPE_V>();
-                topk_(merged, indices, scores, prefix + aligned, i, chunks, timing ? timing + 1 : nullptr);
+                if (usePrefilter) {
+                    if (candidateAligned > candidateCount) {
+                        Duplicate(merged[prefix + candidateCount], uint16_t{0},
+                                  candidateAligned - candidateCount);
+                    }
+                    PipeBarrier<PIPE_V>();
+                    auto candidateOffsets = merged[prefix + candidateAligned];
+                    topk_.Prefilter(merged, indices, scores, candidateOffsets,
+                                    prefix + candidateAligned, i, chunks,
+                                    timing ? timing + 1 : nullptr);
+                } else {
+                    DataCopy(merged[prefix], current, aligned);
+                    PipeBarrier<PIPE_V>();
+                    topk_(merged, indices, scores, prefix + aligned, i, chunks,
+                          timing ? timing + 1 : nullptr);
+                }
             }
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
