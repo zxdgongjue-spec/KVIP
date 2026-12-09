@@ -227,6 +227,48 @@ PlanResult GreedyLpt(const std::vector<RowCost>& rows,
                     std::move(groups), rows, true, cqDrainTicks);
 }
 
+// Exact 4! (or up to 8!) search for the second request slot while preserving
+// the first row assigned to each Group by the current row%groups mapping.
+// This is the conservative BS8/Groups4 experiment described by the R3/R4
+// offline analysis; it avoids remapping the first service wave.
+PlanResult EnumerateSecondSlot(
+    const std::vector<RowCost>& rows,
+    uint32_t groupCount,
+    uint32_t batchPerRound,
+    uint64_t cqDrainTicks) {
+    Check(groupCount > 0 && groupCount <= 8,
+          "second-slot enumeration supports 1..8 Groups");
+    Check(rows.size() == 2 * groupCount,
+          "second-slot enumeration requires exactly two rows per Group");
+    Check(batchPerRound >= rows.size(),
+          "second-slot enumeration requires one RoundSchedule round");
+
+    std::vector<uint32_t> secondRows(groupCount);
+    std::iota(secondRows.begin(), secondRows.end(), groupCount);
+
+    PlanResult best;
+    bool haveBest = false;
+    do {
+        GroupRows groups(groupCount);
+        for (uint32_t group = 0; group < groupCount; ++group) {
+            groups[group].push_back(group);
+            groups[group].push_back(secondRows[group]);
+        }
+        auto candidate = Finalize(
+            "EXACT_SECOND_SLOT", std::move(groups), rows, true, cqDrainTicks);
+        if (!haveBest ||
+            candidate.postMakespan < best.postMakespan ||
+            (candidate.postMakespan == best.postMakespan &&
+             candidate.makespan < best.makespan)) {
+            best = std::move(candidate);
+            haveBest = true;
+        }
+    } while (std::next_permutation(secondRows.begin(), secondRows.end()));
+
+    Check(haveBest, "second-slot enumeration produced no candidate");
+    return best;
+}
+
 std::string Trim(std::string value) {
     const auto first = value.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) return {};
@@ -405,6 +447,21 @@ void TestDispatchResidualAffectsPostFinish() {
           "per-Q dispatch residual was not included in Post finish");
 }
 
+void TestSecondSlotEnumerationPreservesFirstSlot() {
+    std::vector<RowCost> rows;
+    for (uint32_t i = 0; i < 8; ++i) {
+        rows.push_back(MakeWorkRow(i, 0, 10 + i));
+    }
+    const auto exact = EnumerateSecondSlot(rows, 4, 8, 0);
+    Check(exact.groups.size() == 4,
+          "second-slot enumeration returned wrong Group count");
+    for (uint32_t group = 0; group < 4; ++group) {
+        Check(exact.groups[group].size() == 2 &&
+              exact.groups[group][0] == group,
+              "second-slot enumeration changed the first Group row");
+    }
+}
+
 void TestRoundBoundaryMatchesRunPost() {
     std::vector<RowCost> rows;
     for (uint32_t i = 0; i < 10; ++i) {
@@ -436,10 +493,11 @@ void RunBuiltInTests() {
     TestSmallAndLargeGroupCounts();
     TestPerQLaneBarrierModel();
     TestDispatchResidualAffectsPostFinish();
+    TestSecondSlotEnumerationPreservesFirstSlot();
     TestRoundBoundaryMatchesRunPost();
     std::cout << "POSTGROUP_SCHEDULER_ORACLE_TESTS_PASS "
                  "uniform=1 skewed=1 release=1 geometry=1 qlane=1 "
-                 "dispatch=1 post_objective=1 rounds=1\n";
+                 "dispatch=1 post_objective=1 second_slot=1 rounds=1\n";
 }
 
 void PrintPlan(const PlanResult& result, const std::vector<RowCost>& rows) {
@@ -488,7 +546,9 @@ void PrintUsage(const char* argv0) {
                  "lidu_q from liduDone_q - topkDone_q, and wqe_q from "
                  "postDone_q - max_q(liduDone_q).\n"
               << "Greedy mapping minimizes Post makespan; final_makespan adds "
-                 "commit and a uniform CQ-drain approximation.\n";
+                 "commit and a uniform CQ-drain approximation.\n"
+              << "For exactly 2 rows per Group, also enumerate all second-slot "
+                 "permutations while preserving each Group's first row.\n";
 }
 
 }  // namespace
@@ -539,6 +599,9 @@ int main(int argc, char** argv) {
                 rows, groups, batchPerRound, cqDrainTicks, false);
             const auto release = GreedyLpt(
                 rows, groups, batchPerRound, cqDrainTicks, true);
+            const bool canEnumerateSecondSlot =
+                groups <= 8 && rows.size() == 2 * groups &&
+                batchPerRound >= rows.size();
 
             std::cout << "INPUT rows=" << rows.size()
                       << " groups=" << groups
@@ -547,6 +610,11 @@ int main(int argc, char** argv) {
             PrintPlan(rr, rows);
             PrintPlan(lpt, rows);
             PrintPlan(release, rows);
+            if (canEnumerateSecondSlot) {
+                const auto exact = EnumerateSecondSlot(
+                    rows, groups, batchPerRound, cqDrainTicks);
+                PrintPlan(exact, rows);
+            }
 
             const auto gain = [&](uint64_t baseline, uint64_t candidate) {
                 return baseline
@@ -563,7 +631,16 @@ int main(int argc, char** argv) {
                       << " FINAL_LPT_vs_RR="
                       << gain(rr.makespan, lpt.makespan)
                       << " FINAL_RELEASE_LPT_vs_RR="
-                      << gain(rr.makespan, release.makespan) << '\n';
+                      << gain(rr.makespan, release.makespan);
+            if (canEnumerateSecondSlot) {
+                const auto exact = EnumerateSecondSlot(
+                    rows, groups, batchPerRound, cqDrainTicks);
+                std::cout << " POST_EXACT_SECOND_SLOT_vs_RR="
+                          << gain(rr.postMakespan, exact.postMakespan)
+                          << " FINAL_EXACT_SECOND_SLOT_vs_RR="
+                          << gain(rr.makespan, exact.makespan);
+            }
+            std::cout << '\n';
             std::cout << "NOTE: CPU scheduling model only; not NPU latency.\n";
         }
 
