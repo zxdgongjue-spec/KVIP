@@ -2,6 +2,20 @@
 // CPU-only oracle for deterministic LIFetchV2 PostGroup row scheduling.
 // This model is intentionally isolated from device code: it compares mappings
 // before any change to RunPost, URMA queues, or Score resource allocation.
+//
+// CSV timing extraction contract (Prefetch-OFF PostTrace, same test iteration):
+//   score_ready = max_q(ready_q), normalized by the CSV loader;
+//   topk_q      = topkDone_q - start_q;
+//   lidu_q      = liduDone_q - topkDone_q;
+//   wqe_q       = postDone_q - max_q(liduDone_q), so Validated wait is not
+//                 counted twice by the per-Q WQE phase;
+//   commit      = max_q(commitDone_row_q) - commitStart, where commitStart is
+//                 max_q(cqDone_q) for the first group row, then the previous
+//                 group's row max(commitDone_q);
+//   cqDrain     = cqDone - max_q(postDone_last_group_row_q). Supply the
+//                 baseline median group CQ drain with --cq-drain-ticks.
+// All values are device system ticks. This is a deterministic approximation;
+// Score-ready times and per-stage costs are held fixed while mappings change.
 
 #include <algorithm>
 #include <array>
@@ -309,6 +323,7 @@ void TestScoreReleaseAwareness() {
     rows.push_back(MakeWorkRow(3, 0, 70));
 
     const auto rr = RoundRobin(rows, 2, 4, 0);
+    const auto rr = RoundRobin(rows, 2, 4, 0);
     const auto lpt = GreedyLpt(rows, 2, 4, 0, false);
     const auto release = GreedyLpt(rows, 2, 4, 0, true);
     const auto lptActual = Finalize(
@@ -316,6 +331,8 @@ void TestScoreReleaseAwareness() {
 
     Check(release.makespan < lptActual.makespan,
           "Score release awareness did not improve predicted makespan");
+    Check(release.makespan < rr.makespan,
+          "Score release-aware planner did not beat RR in release fixture");
     Check(release.makespan < rr.makespan,
           "Score release-aware planner did not beat RR in release fixture");
 }
@@ -363,6 +380,14 @@ void TestRoundBoundaryMatchesRunPost() {
           "RR partial final round mapping mismatch");
     Check(rr.groups[3] == std::vector<uint32_t>({3, 7}),
           "RR partial final round mapping mismatch");
+
+    const auto release = GreedyLpt(rows, 4, 8, 0, true);
+    for (uint32_t g : {2U, 3U}) {
+        for (uint32_t rowId : release.groups[g]) {
+            Check(rowId < 8,
+                  "LPT assigned a partial-round row to an inactive Group");
+        }
+    }
 }
 
 void RunBuiltInTests() {
@@ -411,7 +436,9 @@ void PrintUsage(const char* argv0) {
                  "lidu_q0,lidu_q1,lidu_q2,lidu_q3,"
                  "wqe_q0,wqe_q1,wqe_q2,wqe_q3,commit\n"
               << "All timing values are integer device ticks. score_ready is "
-                 "normalized to the earliest row.\n";
+                 "normalized to the earliest row.\n"
+              << "Derive wqe_q from postDone_q - max_q(liduDone_q); "
+                 "cq-drain-ticks is the baseline median group drain.\n";
 }
 
 }  // namespace
@@ -472,8 +499,10 @@ int main(int argc, char** argv) {
             PrintPlan(release, rows);
 
             const auto gain = [&](uint64_t baseline, uint64_t candidate) {
-                return baseline > candidate
-                    ? static_cast<double>(baseline - candidate) * 100.0 / baseline
+                return baseline
+                    ? (static_cast<double>(baseline) -
+                       static_cast<double>(candidate)) * 100.0 /
+                          static_cast<double>(baseline)
                     : 0.0;
             };
             std::cout << "MODEL_GAIN_PERCENT"
