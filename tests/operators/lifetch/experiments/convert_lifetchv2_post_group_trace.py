@@ -110,7 +110,7 @@ def load_trace(path: Path, groups: int, batch_per_round: int):
 
     output_rows = []
     for row_id, q_lanes in enumerate(raw):
-        score_ready = max(int(q[0]) for q in q_lanes)
+        score_ready = max(int(q[0]) for q in q_lanes) - origin
         topk = [int(q[2]) - int(q[1]) for q in q_lanes]
         lidu = [int(q[3]) - int(q[2]) for q in q_lanes]
         max_lidu_done = max(int(q[3]) for q in q_lanes)
@@ -163,7 +163,7 @@ def main():
         "CQ_DRAIN_TICKS_MIN_MEDIAN_MAX="
         + repr((min(cq_drains), int(statistics.median(cq_drains)), max(cq_drains)))
     )
-    print("NOTE: pass CQ_DRAIN_TICKS=0 for the primary Post-only scheduling comparison.")
+    print("NOTE: score_ready is relative to min(scoreBegin); pass CQ_DRAIN_TICKS=0 for Post-only comparison.")
     return 0
 
 
