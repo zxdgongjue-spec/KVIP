@@ -248,3 +248,67 @@ The proposed buffer ownership is:
 - T1.3 CANN 9.2.1 compile: **PENDING host-20**.
 - T1.3 NPU exact-index test: **PENDING host-20**.
 - T1.4 independent Q1-Q4 visible lengths: **NOT STARTED**.
+
+
+## 12. T1.3 experimental AscendC patch — implementation snapshot
+
+The first device-side prototype has now been authored on the same isolated branch. It is **not yet compiled or device-validated**.
+
+Modified kernel files:
+
+- `csrc/operators/lifetchv2/op_kernel/score_topk.h`
+- `csrc/operators/lifetchv2/op_kernel/score/attention/quant_lightning_indexer/op_kernel/arch35/vf/quant_lightning_indexer_topk.h`
+- `csrc/operators/lifetchv2/op_kernel/score/attention/lightning_indexer/op_kernel/arch35/vf/common/vf_topk_16_gather.h`
+
+### 12.1 Device dataflow
+
+For each later Chunk:
+
+1. Stable-compact `score > cutoff` values from `current` into `merge_[K...]`.
+2. Wait for `V_S`, then read `GetSpr<AR>()`; AR is interpreted as bytes and divided by `sizeof(uint16_t)`.
+3. If M=0, call the existing `KeepPrevious` path. This also handles the old-cutoff equality case.
+4. Compute `alignedM = Align(M, 256)`.
+5. If `alignedM >= alignedChunk`, or `alignedM + M > Chunk`, retain the original full-Chunk selector path.
+6. Otherwise stable-compact original Chunk-local offsets into `merge_[K + alignedM ...]`.
+7. Verify offset AR bytes exactly equal score AR bytes. A mismatch falls back to the original path; the source Chunk remains intact.
+8. Zero-pad compact scores to `alignedM`, then run the existing Radix TopK over `History[K] + Candidate[alignedM]`.
+9. Remap selected compact indices through the offset map before the existing `LiTopKGatherVF` history/current global-index conversion.
+
+The offset map is stored in the unused tail of the existing `merge_` TBuf. The capacity condition is:
+
+`alignedM + M <= kChunk`
+
+No new TBuf, ABI field, Score scheduling, PostGroup, Prefetch, URMA, or KVAF change is introduced.
+
+### 12.2 Fallback and switch
+
+The experimental branch defaults to enabling the prefilter through:
+
+`LIFETCHV2_ENABLE_TOPK_CUTOFF_PREFILTER=1`
+
+Compile with `-DLIFETCHV2_ENABLE_TOPK_CUTOFF_PREFILTER=0` to compile the original ChunkMax + full-Chunk path instead.
+
+The current fallback is capacity/crossover-neutral: it falls back when compaction does not reduce the aligned selector input or when the existing merge buffer cannot hold both compact scores and offsets. A more aggressive candidate-count threshold is deliberately deferred until NPU stage timings are available.
+
+### 12.3 Timing interpretation
+
+The existing timing layout is preserved:
+
+- TopK selector time remains in the existing selector slot.
+- Index remap is included in the existing merge/gather slot.
+- Candidate score compaction and offset compaction are not yet separately exposed.
+
+A later measurement patch must add stage counters without changing the existing end-to-end timing window or the original selector timing semantics.
+
+### 12.4 Validation status
+
+| Gate | Status |
+|---|---|
+| CPU exact-index oracle on host-20 | PASS, 288 cases |
+| Source/API design review | PASS with CANN 9.1 official API references for 950DT |
+| CANN 9.2.1 compile of modified kernel | PENDING |
+| NPU exact Token ID comparison | PENDING |
+| NPU tie / tail / dense fallback tests | PENDING |
+| Per-stage latency and end-to-end speedup | PENDING |
+
+The official AscendC API reference documents `Squeeze<STORE_REG>` plus `StoreUnAlign` as a stable compact-store sequence and requires those operations to alternate. It documents AR as the valid-byte count and `GetSpr<AR>()` as an AICore-side read after a `V_S` event wait. These pages identify Ascend 950PR/950DT as supported, but host-20 CANN 9.2.1 compilation remains the authoritative compatibility gate.
