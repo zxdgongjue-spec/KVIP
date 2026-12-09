@@ -749,7 +749,14 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             rowErrors[row] = status;
             rowMisses[row] = !q && !status ? unique : 0;
             PublishPost(own, Posted, status, rowMisses[row]);
-            WaitPost(state, Posted, kQueries, control);
+            // Prefetch-OFF Q lanes own disjoint Jettys and row-local buffers.
+            // Let each lane enter its next row as soon as its own WQEs are posted;
+            // the group-level last-row barrier below still joins all lanes before
+            // their independent CQ drains. Keep the row barrier for Prefetch's Q0
+            // leader path, whose service state is shared by the four Q lanes.
+            if (prefetchEnabled) {
+                WaitPost(state, Posted, kQueries, control);
+            }
         }
     }
 
