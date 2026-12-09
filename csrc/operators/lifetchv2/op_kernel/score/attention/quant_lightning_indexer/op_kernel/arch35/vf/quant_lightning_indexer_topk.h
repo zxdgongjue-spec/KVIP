@@ -122,6 +122,53 @@ public:
         }
     }
 
+
+    // Compact-candidate variant. The caller has already selected scores from
+    // History[K] + Candidate[alignedM], and candidateOffsets maps compact
+    // candidate positions back to original offsets in the current Chunk.
+    __aicore__ inline void Prefilter(
+        LocalTensor<uint16_t> &mrgValueLocal, LocalTensor<uint32_t> &qliIndicesOut,
+        LocalTensor<uint16_t> &hisValueLocal, LocalTensor<uint16_t> &candidateOffsets,
+        uint32_t s2SeqLen, uint32_t loopIdx, uint32_t s2LoopNum, uint64_t* timing = nullptr)
+    {
+        const uint64_t selectBegin = timing ? AscendC::GetSystemCycle() : 0;
+        topkb16gather::LiTopKVF<true>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal,
+                                      idxHighLocal, idxLowLocal, nkValueLocal, qliTopKCount, s2SeqLen);
+        AscendC::PipeBarrier<PIPE_V>();
+        if (timing) {
+            AscendC::PipeBarrier<PIPE_ALL>();
+            timing[0] += AscendC::GetSystemCycle() - selectBegin;
+        }
+
+        const uint64_t mergeBegin = timing ? AscendC::GetSystemCycle() : 0;
+        topkb16gather::RemapCandidateIndexVFImpl(
+            reinterpret_cast<__ubuf__ uint16_t*>(tmpIndexLocal.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint16_t*>(candidateOffsets.GetPhyAddr()),
+            static_cast<uint16_t>(qliTopKCount),
+            static_cast<uint16_t>((qliTopKCount + 127) / 128));
+        AscendC::PipeBarrier<PIPE_V>();
+
+        topkb16gather::LiTopKGatherVF(
+            hisIndexLocal[(loopIdx + 1) % 2], hisValueLocal, mrgValueLocal,
+            tmpIndexLocal, hisIndexLocal[loopIdx % 2], qliTopKCount,
+            loopIdx * qliTrunkLength - QLICommon::Align(qliTopKCount, (uint32_t)256),
+            s2SeqLen);
+        if (timing) {
+            AscendC::PipeBarrier<PIPE_ALL>();
+            timing[1] += AscendC::GetSystemCycle() - mergeBegin;
+        }
+
+        if (loopIdx == s2LoopNum - 1) {
+            AscendC::PipeBarrier<PIPE_V>();
+            if ((loopIdx + 1) % 2 == 1) {
+                AscendC::DataCopy(
+                    qliIndicesOut,
+                    hisIndexLocal[(loopIdx + 1) % 2],
+                    QLICommon::Align(qliTopKCount, (uint32_t)256));
+            }
+        }
+    }
+
 private:
     LocalTensor<uint32_t> hisIndexLocal[2]; // 每trunkLen长度的s2选出的topK个索引
     LocalTensor<uint32_t> histogramsLocal;  // 直方图的临时Buf 256 * 4B
