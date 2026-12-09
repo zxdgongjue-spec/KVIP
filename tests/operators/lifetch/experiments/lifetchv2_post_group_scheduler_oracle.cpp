@@ -323,7 +323,6 @@ void TestScoreReleaseAwareness() {
     rows.push_back(MakeWorkRow(3, 0, 70));
 
     const auto rr = RoundRobin(rows, 2, 4, 0);
-    const auto rr = RoundRobin(rows, 2, 4, 0);
     const auto lpt = GreedyLpt(rows, 2, 4, 0, false);
     const auto release = GreedyLpt(rows, 2, 4, 0, true);
     const auto lptActual = Finalize(
@@ -331,8 +330,6 @@ void TestScoreReleaseAwareness() {
 
     Check(release.makespan < lptActual.makespan,
           "Score release awareness did not improve predicted makespan");
-    Check(release.makespan < rr.makespan,
-          "Score release-aware planner did not beat RR in release fixture");
     Check(release.makespan < rr.makespan,
           "Score release-aware planner did not beat RR in release fixture");
 }
