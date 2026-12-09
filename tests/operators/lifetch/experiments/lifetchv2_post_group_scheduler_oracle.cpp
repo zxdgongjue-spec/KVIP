@@ -401,6 +401,15 @@ void TestScoreReleaseAwareness() {
     const auto lptActual = Finalize(
         "LPT_ACTUAL_RELEASE", lpt.groups, rows, true, 0);
 
+    // GreedyLpt(false) may ignore Score release while choosing a Group,
+    // but its reported result must still be finalized against actual release
+    // timing. Keep this equality as a regression guard for that contract.
+    Check(lpt.postFinish == lptActual.postFinish &&
+          lpt.finish == lptActual.finish &&
+          lpt.postMakespan == lptActual.postMakespan &&
+          lpt.makespan == lptActual.makespan,
+          "LPT result must use actual Score release timing");
+
     Check(release.makespan < lptActual.makespan,
           "Score release awareness did not improve predicted makespan");
     Check(release.makespan < rr.makespan,
@@ -497,7 +506,7 @@ void RunBuiltInTests() {
     TestRoundBoundaryMatchesRunPost();
     std::cout << "POSTGROUP_SCHEDULER_ORACLE_TESTS_PASS "
                  "uniform=1 skewed=1 release=1 geometry=1 qlane=1 "
-                 "dispatch=1 post_objective=1 second_slot=1 rounds=1\n";
+                 "dispatch=1 post_objective=1 finalize=1 second_slot=1 rounds=1\n";
 }
 
 void PrintPlan(const PlanResult& result, const std::vector<RowCost>& rows) {
