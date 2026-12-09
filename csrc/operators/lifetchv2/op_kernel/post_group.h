@@ -7,8 +7,9 @@ constexpr uint32_t kReadyThreads = 64;
 constexpr uint32_t kTopK = lifetchv2::ScoreTopK::kCount;
 constexpr uint32_t kPostWords = lifetchv2::kPostLineWords;
 
-// As in V1 terminal/parallel_post.h, four Q lanes publish private results,
-// claim misses by lowest query index, and only the winning lane emits WQEs.
+// Four Q lanes publish private results and claim a dense row-wide miss list.
+// Prefetch uses Q0 for its service path; Prefetch-OFF FinalMiss can be split
+// across the four Q lanes' exclusive Jettys.
 __simt_vf__ __aicore__ LAUNCH_BOUND(kReadyThreads) inline void ReadScoreReady(
     __gm__ uint64_t* flags, uint32_t producers, __ubuf__ uint64_t* clocks, bool trace, uint64_t activeMask) {
     const uint32_t producer = AscendC::Simt::GetThreadIdx();
