@@ -300,6 +300,97 @@ __simd_vf__ void FindIdxEQOutputVFImpl(__ubuf__ uint16_t *outputIdxBuf, __ubuf__
 }
 
 /**
+ * Compact uint16 scores strictly greater than the retained-history cutoff.
+ * The output order is stable and AR records the compacted byte count.
+ */
+__simd_vf__ void CompactGTValueVFImpl(__ubuf__ uint16_t *outputValueBuf,
+                                      __ubuf__ uint16_t *inputValueBuf,
+                                      uint16_t cutoff, uint16_t vfLoop)
+{
+    Reg::MaskReg maskRegB16 = Reg::CreateMask<uint16_t, Reg::MaskPattern::ALL>();
+    Reg::MaskReg poutGT;
+    Reg::RegTensor<uint16_t> cutoffReg;
+    Reg::RegTensor<uint16_t> inputValue;
+    Reg::RegTensor<uint16_t> compactValue;
+    Reg::UnalignRegForStore alignValue;
+
+    Reg::Duplicate(cutoffReg, cutoff);
+    Reg::ClearSpr<AscendC::SpecialPurposeReg::AR>();
+
+    for (uint16_t i = 0; i < vfLoop; ++i) {
+        Reg::LoadAlign<uint16_t, Reg::LoadDist::DIST_NORM>(inputValue, inputValueBuf + i * 128);
+        Reg::Compare<uint16_t, CMPMODE::GT>(poutGT, inputValue, cutoffReg, maskRegB16);
+        Reg::Squeeze<uint16_t, Reg::GatherMaskMode::STORE_REG>(compactValue, inputValue, poutGT);
+        Reg::StoreUnAlign<uint16_t, Reg::PostLiteral::POST_MODE_UPDATE>(
+            outputValueBuf, compactValue, alignValue);
+    }
+    Reg::StoreUnAlignPost(outputValueBuf, alignValue);
+}
+
+/**
+ * Compact the original uint16 offsets for scores strictly greater than cutoff.
+ * This is a separate output buffer: the source Chunk remains intact for fallback.
+ */
+__simd_vf__ void CompactGTOffsetVFImpl(__ubuf__ uint16_t *outputOffsetBuf,
+                                       __ubuf__ uint16_t *inputValueBuf,
+                                       uint16_t cutoff, uint16_t vfLoop)
+{
+    Reg::MaskReg maskRegB16 = Reg::CreateMask<uint16_t, Reg::MaskPattern::ALL>();
+    Reg::MaskReg poutGT;
+    Reg::RegTensor<uint16_t> cutoffReg;
+    Reg::RegTensor<uint16_t> inputValue;
+    Reg::RegTensor<int16_t> idxC;
+    Reg::RegTensor<uint16_t> compactOffset;
+    Reg::UnalignRegForStore alignOffset;
+
+    Reg::Duplicate(cutoffReg, cutoff);
+    Reg::ClearSpr<AscendC::SpecialPurposeReg::AR>();
+
+    for (uint16_t i = 0; i < vfLoop; ++i) {
+        Reg::Arange(idxC, i * 128);
+        Reg::LoadAlign<uint16_t, Reg::LoadDist::DIST_NORM>(inputValue, inputValueBuf + i * 128);
+        Reg::Compare<uint16_t, CMPMODE::GT>(poutGT, inputValue, cutoffReg, maskRegB16);
+        Reg::Squeeze<uint16_t, Reg::GatherMaskMode::STORE_REG>(
+            compactOffset, (Reg::RegTensor<uint16_t> &)idxC, poutGT);
+        Reg::StoreUnAlign<uint16_t, Reg::PostLiteral::POST_MODE_UPDATE>(
+            outputOffsetBuf, compactOffset, alignOffset);
+    }
+    Reg::StoreUnAlignPost(outputOffsetBuf, alignOffset);
+}
+
+/**
+ * Convert compact selector indices [topK, topK + M) back to original
+ * Chunk-local indices before the existing history/current global-index gather.
+ */
+__simd_vf__ void RemapCandidateIndexVFImpl(__ubuf__ uint16_t *tmpIdxBuf,
+                                           __ubuf__ uint16_t *candidateOffsetBuf,
+                                           uint16_t topK, uint16_t vfLoop)
+{
+    Reg::MaskReg maskRegB16 = Reg::CreateMask<uint16_t, Reg::MaskPattern::ALL>();
+    Reg::MaskReg isCandidate;
+    Reg::RegTensor<uint16_t> topKReg;
+    Reg::RegTensor<uint16_t> topKMinusOneReg;
+    Reg::RegTensor<uint16_t> selectedIdx;
+    Reg::RegTensor<uint16_t> compactIdx;
+    Reg::RegTensor<uint16_t> originalOffset;
+    Reg::RegTensor<uint16_t> remappedIdx;
+    Reg::RegTensor<uint16_t> outputIdx;
+
+    Reg::Duplicate(topKReg, topK);
+    Reg::Duplicate(topKMinusOneReg, static_cast<uint16_t>(topK - 1));
+
+    for (uint16_t i = 0; i < vfLoop; ++i) {
+        Reg::LoadAlign<uint16_t, Reg::LoadDist::DIST_NORM>(selectedIdx, tmpIdxBuf + i * 128);
+        Reg::Compare<uint16_t, CMPMODE::GT>(isCandidate, selectedIdx, topKMinusOneReg, maskRegB16);
+        Reg::Sub(compactIdx, selectedIdx, topKReg, maskRegB16);
+        Reg::Gather(originalOffset, candidateOffsetBuf, compactIdx, isCandidate);
+        Reg::Adds(remappedIdx, originalOffset, topK, maskRegB16);
+        Reg::Select(outputIdx, remappedIdx, selectedIdx, isCandidate);
+        Reg::StoreAlign<uint16_t, Reg::StoreDist::DIST_NORM>(tmpIdxBuf + i * 128, outputIdx, maskRegB16);
+    }
+}
+
+/**
     输出最终的Value
  */
 __simd_vf__ void FindValueOutputVFImpl(__ubuf__ uint16_t *outputValueBuf, __ubuf__ uint16_t *inputValueBuf,
