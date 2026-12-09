@@ -37,6 +37,7 @@ constexpr uint32_t kQ = 4;
 struct RowCost {
     uint32_t row = 0;
     uint64_t scoreReady = 0;
+    std::array<uint64_t, kQ> dispatch{};
     std::array<uint64_t, kQ> topk{};
     std::array<uint64_t, kQ> lidu{};
     std::array<uint64_t, kQ> wqe{};
@@ -48,7 +49,9 @@ using GroupRows = std::vector<std::vector<uint32_t>>;
 struct PlanResult {
     std::string name;
     GroupRows groups;
+    std::vector<uint64_t> postFinish;
     std::vector<uint64_t> finish;
+    uint64_t postMakespan = 0;
     uint64_t makespan = 0;
 };
 
@@ -67,7 +70,7 @@ uint64_t PostWork(const RowCost& row) {
     for (uint32_t q = 0; q < kQ; ++q) {
         preWqe[q] = row.topk[q] + row.lidu[q];
     }
-    return Max4(preWqe) + Max4(row.wqe) + row.commit;
+    return Max4(row.dispatch) + Max4(preWqe) + Max4(row.wqe) + row.commit;
 }
 
 // Model the current Prefetch-OFF group pipeline:
@@ -76,10 +79,20 @@ uint64_t PostWork(const RowCost& row) {
 //   * WQE submission is per-Q and lanes may enter the next row independently;
 //   * after the final row, the group drains CQ once;
 //   * Mapping Commit is row-ordered and has a four-Q rendezvous per row.
-uint64_t SimulateGroup(const std::vector<uint32_t>& rowIds,
-                       const std::vector<RowCost>& rows,
-                       bool useScoreRelease,
-                       uint64_t cqDrainTicks) {
+struct GroupSimulation {
+    uint64_t postFinish = 0;
+    uint64_t finalFinish = 0;
+};
+
+// Dispatch is a per-Q residual measured after max(previous Q-lane PostDone,
+// this row's ScoreReady). Keeping it separate prevents the oracle from
+// silently dropping the observed scheduler/launch gap between readiness and
+// TopK start.
+GroupSimulation SimulateGroupDetailed(
+    const std::vector<uint32_t>& rowIds,
+    const std::vector<RowCost>& rows,
+    bool useScoreRelease,
+    uint64_t cqDrainTicks) {
     std::array<uint64_t, kQ> laneReady{};
 
     for (uint32_t rowId : rowIds) {
@@ -88,7 +101,8 @@ uint64_t SimulateGroup(const std::vector<uint32_t>& rowIds,
 
         for (uint32_t q = 0; q < kQ; ++q) {
             const uint64_t release = useScoreRelease ? row.scoreReady : 0;
-            const uint64_t topkStart = std::max(laneReady[q], release);
+            const uint64_t topkStart =
+                std::max(laneReady[q], release) + row.dispatch[q];
             validatedAt[q] = topkStart + row.topk[q] + row.lidu[q];
         }
 
@@ -114,7 +128,15 @@ uint64_t SimulateGroup(const std::vector<uint32_t>& rowIds,
         }
     }
 
-    return *std::max_element(laneReady.begin(), laneReady.end());
+    return {lastPosted, *std::max_element(laneReady.begin(), laneReady.end())};
+}
+
+uint64_t SimulateGroup(const std::vector<uint32_t>& rowIds,
+                       const std::vector<RowCost>& rows,
+                       bool useScoreRelease,
+                       uint64_t cqDrainTicks) {
+    return SimulateGroupDetailed(
+        rowIds, rows, useScoreRelease, cqDrainTicks).finalFinish;
 }
 
 PlanResult Finalize(const std::string& name, GroupRows groups,
@@ -123,6 +145,7 @@ PlanResult Finalize(const std::string& name, GroupRows groups,
     PlanResult result;
     result.name = name;
     result.groups = std::move(groups);
+    result.postFinish.resize(result.groups.size(), 0);
     result.finish.resize(result.groups.size(), 0);
 
     std::vector<uint32_t> seen(rows.size(), 0);
@@ -131,8 +154,12 @@ PlanResult Finalize(const std::string& name, GroupRows groups,
             Check(rowId < rows.size(), "planner emitted an invalid row id");
             ++seen[rowId];
         }
-        result.finish[g] = SimulateGroup(
+        const auto simulated = SimulateGroupDetailed(
             result.groups[g], rows, useScoreRelease, cqDrainTicks);
+        result.postFinish[g] = simulated.postFinish;
+        result.finish[g] = simulated.finalFinish;
+        result.postMakespan = std::max(
+            result.postMakespan, result.postFinish[g]);
         result.makespan = std::max(result.makespan, result.finish[g]);
     }
     for (uint32_t count : seen) {
@@ -242,19 +269,27 @@ std::vector<RowCost> LoadCsv(const std::string& path) {
         const auto f = SplitCsv(line);
         if (!f.empty() && f[0] == "row") continue;
 
-        Check(f.size() == 15,
+        Check(f.size() == 15 || f.size() == 19,
               "CSV line " + std::to_string(lineNumber) +
-              " must have 15 columns");
+              " must have 15 legacy columns or 19 columns including dispatch_q");
 
         RowCost row;
         row.row = static_cast<uint32_t>(ParseU64(f[0], "row"));
         row.scoreReady = ParseU64(f[1], "score_ready");
-        for (uint32_t q = 0; q < kQ; ++q) {
-            row.topk[q] = ParseU64(f[2 + q], "topk_q" + std::to_string(q));
-            row.lidu[q] = ParseU64(f[6 + q], "lidu_q" + std::to_string(q));
-            row.wqe[q] = ParseU64(f[10 + q], "wqe_q" + std::to_string(q));
+        size_t offset = 2;
+        if (f.size() == 19) {
+            for (uint32_t q = 0; q < kQ; ++q) {
+                row.dispatch[q] = ParseU64(
+                    f[offset + q], "dispatch_q" + std::to_string(q));
+            }
+            offset += kQ;
         }
-        row.commit = ParseU64(f[14], "commit");
+        for (uint32_t q = 0; q < kQ; ++q) {
+            row.topk[q] = ParseU64(f[offset + q], "topk_q" + std::to_string(q));
+            row.lidu[q] = ParseU64(f[offset + 4 + q], "lidu_q" + std::to_string(q));
+            row.wqe[q] = ParseU64(f[offset + 8 + q], "wqe_q" + std::to_string(q));
+        }
+        row.commit = ParseU64(f[offset + 12], "commit");
         rows.push_back(row);
     }
 
@@ -363,6 +398,17 @@ void TestPerQLaneBarrierModel() {
           "per-Q Validated/WQE/CQ/Commit barrier model changed");
 }
 
+void TestDispatchResidualAffectsPostFinish() {
+    RowCost row;
+    row.row = 0;
+    row.dispatch = {1, 2, 3, 4};
+    row.topk.fill(10);
+    const auto simulated = SimulateGroupDetailed(
+        {0}, std::vector<RowCost>{row}, true, 0);
+    Check(simulated.postFinish == 14,
+          "per-Q dispatch residual was not included in Post finish");
+}
+
 void TestRoundBoundaryMatchesRunPost() {
     std::vector<RowCost> rows;
     for (uint32_t i = 0; i < 10; ++i) {
@@ -393,9 +439,11 @@ void RunBuiltInTests() {
     TestScoreReleaseAwareness();
     TestSmallAndLargeGroupCounts();
     TestPerQLaneBarrierModel();
+    TestDispatchResidualAffectsPostFinish();
     TestRoundBoundaryMatchesRunPost();
     std::cout << "POSTGROUP_SCHEDULER_ORACLE_TESTS_PASS "
-                 "uniform=1 skewed=1 release=1 geometry=1 qlane=1 rounds=1\n";
+                 "uniform=1 skewed=1 release=1 geometry=1 qlane=1 "
+                 "dispatch=1 rounds=1\n";
 }
 
 void PrintPlan(const PlanResult& result, const std::vector<RowCost>& rows) {
@@ -407,7 +455,8 @@ void PrintPlan(const PlanResult& result, const std::vector<RowCost>& rows) {
         ? 0.0 : static_cast<double>(sum) / result.finish.size();
 
     std::cout << result.name
-              << " makespan=" << result.makespan
+              << " post_makespan=" << result.postMakespan
+              << " final_makespan=" << result.makespan
               << " min_group_finish=" << minFinish
               << " avg_group_finish=" << std::fixed << std::setprecision(2)
               << average
@@ -416,7 +465,9 @@ void PrintPlan(const PlanResult& result, const std::vector<RowCost>& rows) {
               << '\n';
 
     for (size_t g = 0; g < result.groups.size(); ++g) {
-        std::cout << "  G" << g << " finish=" << result.finish[g] << " rows=";
+        std::cout << "  G" << g
+                  << " post_finish=" << result.postFinish[g]
+                  << " final_finish=" << result.finish[g] << " rows=";
         for (size_t i = 0; i < result.groups[g].size(); ++i) {
             if (i) std::cout << ',';
             std::cout << rows.at(result.groups[g][i]).row;
@@ -429,13 +480,19 @@ void PrintUsage(const char* argv0) {
     std::cout << "Usage: " << argv0
               << " [--input trace.csv] [--groups 4] [--batch-per-round 8] [--cq-drain-ticks N]\n"
               << "CSV columns:\n"
-              << "row,score_ready,topk_q0,topk_q1,topk_q2,topk_q3,"
+              << "row,score_ready,dispatch_q0,dispatch_q1,dispatch_q2,dispatch_q3,"
+                 "topk_q0,topk_q1,topk_q2,topk_q3,"
                  "lidu_q0,lidu_q1,lidu_q2,lidu_q3,"
                  "wqe_q0,wqe_q1,wqe_q2,wqe_q3,commit\n"
               << "All timing values are integer device ticks. score_ready is "
                  "normalized to the earliest row.\n"
-              << "Derive wqe_q from postDone_q - max_q(liduDone_q); "
-                 "cq-drain-ticks is the baseline median group drain.\n";
+              << "Legacy 15-column CSV is accepted with dispatch_q=0.\n"
+              << "For 19 columns derive dispatch_q from start_q - "
+                 "max(previous_post_q, ready_q), topk_q from topkDone_q - start_q, "
+                 "lidu_q from liduDone_q - topkDone_q, and wqe_q from "
+                 "postDone_q - max_q(liduDone_q).\n"
+              << "cq-drain-ticks is a uniform per-group approximation; "
+                 "post_makespan is reported separately.\n";
 }
 
 }  // namespace
@@ -503,8 +560,13 @@ int main(int argc, char** argv) {
                     : 0.0;
             };
             std::cout << "MODEL_GAIN_PERCENT"
-                      << " LPT_vs_RR=" << gain(rr.makespan, lpt.makespan)
-                      << " RELEASE_LPT_vs_RR="
+                      << " POST_LPT_vs_RR="
+                      << gain(rr.postMakespan, lpt.postMakespan)
+                      << " POST_RELEASE_LPT_vs_RR="
+                      << gain(rr.postMakespan, release.postMakespan)
+                      << " FINAL_LPT_vs_RR="
+                      << gain(rr.makespan, lpt.makespan)
+                      << " FINAL_RELEASE_LPT_vs_RR="
                       << gain(rr.makespan, release.makespan) << '\n';
             std::cout << "NOTE: CPU scheduling model only; not NPU latency.\n";
         }
