@@ -151,3 +151,100 @@ Do not freeze a fallback threshold from the CPU element-count model. Determine t
 | T1.5 | Select adaptive fallback threshold | Repeatable NPU latency improvement |
 
 **Current status: T1.2 CPU semantic oracle PASS. T1.3 device implementation has not started.**
+
+
+## 10. T1.3 AscendC API audit — implementation path refined
+
+A second source/API audit found that the candidate count does not require a separate reduction or a new count buffer.
+
+The current `vf_topk_16_gather.h` already uses the required pattern in `FindIdxGTOutputVFImpl`:
+
+- `ClearSpr<AR>()` before the loop;
+- `Squeeze<..., GatherMaskMode::STORE_REG>` for stable masked compaction;
+- `StoreUnAlign` after each `Squeeze`;
+- `StoreUnAlignPost` at the end.
+
+The Ascend C API documentation describes the following behavior:
+
+1. `Squeeze(..., STORE_REG)` records the total valid output bytes in AR.
+2. `GetSpr<SpecialPurposeReg::AR>()` reads that byte count outside the VF function.
+3. `GetSpr` must be called after the VF work has completed; the documented example uses a `V_S` event wait.
+4. `Squeeze` in `STORE_REG` mode and `StoreUnAlign` must alternate.
+5. The documented `Squeeze`, `ClearSpr`, and `GetSpr` APIs list Ascend 950PR/950DT support.
+
+API references:
+
+- [Squeeze](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/basic_api/reg_vector_compute/compare_and_select/Squeeze.md)
+- [GetSpr](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/basic_api/special_register_access/GetSpr.md)
+- [ClearSpr](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/basic_api/reg_vector_compute/system_variable_access/ClearSpr.md)
+- [Gather](https://asc.gitcode.com/api/SIMD-API/basic_api/reg_vector_compute/scatter_operations/Gather.html)
+
+These are API references found for the 950PR/950DT family. They are not a substitute for compiling against the actual host-20 CANN 9.2.1 installation; that compile remains a mandatory gate.
+
+### 10.1 Revised device dataflow
+
+The first NPU prototype should use two stable compaction passes and the existing UB buffers:
+
+**Pass A — compact candidate scores and obtain M**
+
+- Input: current Chunk score buffer.
+- Predicate: unsigned `score > cutoff`.
+- Output: `merged[K ... K+M)`.
+- Use `Squeeze<STORE_REG> + StoreUnAlign`.
+- After `V_S` synchronization, read `GetSpr<AR>()`; for uint16 scores, `M = arBytes / sizeof(uint16_t)`.
+- The original current Chunk remains intact, so a high-candidate fallback can still copy the full Chunk into `merged[K ...]`.
+
+**Decision**
+
+- M=0: keep the previous TopK history.
+- M above the experimentally selected threshold: restore/copy the full current Chunk and call the original selector.
+- Otherwise continue with compact selection.
+
+**Pass B — compact original offsets**
+
+- Re-scan the untouched current Chunk with the same `score > cutoff` predicate.
+- Squeeze the original offsets in increasing order into `current[0 ... M)`.
+- Read AR again after `V_S` and check that the offset byte count equals the score byte count.
+- This reuses the current Chunk buffer as the Offset Map; it does not allocate another 32KB buffer.
+
+**Exact selection and remap**
+
+- Set `alignedM = Align(M, 256)`.
+- Zero-pad the compact score tail through `alignedM`.
+- Run the existing Radix selector over `History[K] + Candidate[alignedM]`.
+- Before the existing `LiTopKGatherVF` history/current mapping, remap each selected compact candidate index `K+j` to `K+OffsetMap[j]`.
+- Keep history indices `[0,K)` unchanged.
+- The existing `LiTopKGatherVF` then applies its existing per-chunk base offset and history-bank mapping.
+
+The documented UB-source `Gather` API supports b16 source/destination data with uint16 indices on Ascend 950PR/950DT. The exact overload and mask form must still be compile-checked in CANN 9.2.1.
+
+### 10.2 Why this avoids a new count buffer
+
+AR is the count accumulator supplied by the existing Squeeze/StoreUnAlign mechanism. The first pass both emits candidate scores and obtains M. The second pass emits the Offset Map. No extra count TBuf is needed.
+
+The proposed buffer ownership is:
+
+| Buffer | T1.3 use |
+|---|---|
+| `current` staging buffer | Input scores, then compact Offset Map after Pass A |
+| `merged[K ...]` | Compact candidate scores; full Chunk restored only for fallback |
+| `merged[0 ... K)` | Existing History scores |
+| AR special register | Compacted byte count, read outside VF |
+| `indices_` / `scores_` / `scratch_` | Existing TopK ownership; no planned size change |
+
+### 10.3 T1.3 device risks still open
+
+- **CANN 9.2.1 API compile:** the official API pages found are for the 9.1 documentation set; host-20 must compile the exact overloads against its installed 9.2.1 headers.
+- **In-place Offset Map:** writing offsets back into the current Chunk is expected to be safe because the compacted destination never advances beyond the number of source elements already consumed. This is a design argument, not yet a device proof. Test candidate densities 0%, sparse, mixed, and 100%, including the 16K full-block boundary.
+- **AR state:** each compaction VF call must clear AR independently. The second pass must verify `offsetBytes == scoreBytes`.
+- **Synchronization:** call `GetSpr` only after the VF result is visible to the scalar pipeline using the required `V_S` event.
+- **Index remap:** test history-only, candidate-only, and mixed selected indices; verify every mapped index is in `[0, K+M)` before the existing gather.
+- **Fallback:** no threshold is frozen. It must be selected from NPU timing, not CPU candidate-volume counts.
+
+## 11. Updated status
+
+- T1.2 CPU exact-index oracle: **PASS**, 288 cases, including sanitizer run.
+- T1.3 AscendC API/design audit: **DESIGNED**, no device source changed.
+- T1.3 CANN 9.2.1 compile: **PENDING host-20**.
+- T1.3 NPU exact-index test: **PENDING host-20**.
+- T1.4 independent Q1-Q4 visible lengths: **NOT STARTED**.
