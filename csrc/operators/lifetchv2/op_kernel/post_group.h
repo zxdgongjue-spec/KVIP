@@ -736,14 +736,15 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         }
     }
 
-    // All groups finish submission before the single terminal drain per Jetty.
-    for (uint32_t g = 0; g < groups && g < schedule.batchPerRound; ++g) {
-        uint32_t round = schedule.RoundCount() - 1;
-        if (g >= schedule.RowCount(round)) --round;
-        const uint32_t last = g + (schedule.RowCount(round) - 1 - g) / groups * groups;
-        const uint32_t row = schedule.FirstRow(round) + last;
-        WaitPost(allState + row * kStateWords, Posted, kQueries, control);
-    }
+    // Each Post group owns an independent Jetty/SQ/CQ. Wait only for this
+    // group's final row before draining it; a global barrier here serializes
+    // unrelated Jetty completion and status progress across groups.
+    uint32_t finalRound = schedule.RoundCount() - 1;
+    if (group >= schedule.RowCount(finalRound)) --finalRound;
+    const uint32_t finalRoundRows = schedule.RowCount(finalRound);
+    const uint32_t lastLocal = group + (finalRoundRows - 1 - group) / groups * groups;
+    const uint32_t lastRow = schedule.FirstRow(finalRound) + lastLocal;
+    WaitPost(allState + lastRow * kStateWords, Posted, kQueries, control);
     const auto completion = windowError ? CqDrainResult{windowError, 0, 0} :
         DrainQueue(entity, queue, queueLedger.pendingCount);
     if (prefetchExt && !q && prefetchExt->candidateState &&
