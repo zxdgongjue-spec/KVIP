@@ -325,6 +325,8 @@ __simd_vf__ void CompactGTValueVFImpl(__ubuf__ uint16_t *outputValueBuf,
             outputValueBuf, compactValue, alignValue);
     }
     Reg::StoreUnAlignPost(outputValueBuf, alignValue);
+    // The following selector reads the compacted UB range on the vector pipe.
+    Reg::LocalMemBar<AscendC::Reg::MemType::VEC_STORE, AscendC::Reg::MemType::VEC_LOAD>();
 }
 
 /**
@@ -356,6 +358,8 @@ __simd_vf__ void CompactGTOffsetVFImpl(__ubuf__ uint16_t *outputOffsetBuf,
             outputOffsetBuf, compactOffset, alignOffset);
     }
     Reg::StoreUnAlignPost(outputOffsetBuf, alignOffset);
+    // The index-remap VF reads this Offset Map on the vector pipe.
+    Reg::LocalMemBar<AscendC::Reg::MemType::VEC_STORE, AscendC::Reg::MemType::VEC_LOAD>();
 }
 
 /**
