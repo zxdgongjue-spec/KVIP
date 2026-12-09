@@ -227,6 +227,86 @@ PlanResult GreedyLpt(const std::vector<RowCost>& rows,
                     std::move(groups), rows, true, cqDrainTicks);
 }
 
+enum class ScheduleObjective {
+    kPostFirst,
+    kFinalFirst,
+    kLexicographic,
+};
+
+const char* ObjectiveName(ScheduleObjective objective) {
+    switch (objective) {
+        case ScheduleObjective::kPostFirst: return "POST_FIRST";
+        case ScheduleObjective::kFinalFirst: return "FINAL_FIRST";
+        case ScheduleObjective::kLexicographic: return "LEXICOGRAPHIC";
+    }
+    return "UNKNOWN";
+}
+
+// All variants use identical row priority (descending PostWork) and actual
+// Score release timing. Only the Group-selection objective changes.
+// Strict comparisons retain the lower Group id on an exact objective tie.
+PlanResult GreedyObjective(const std::vector<RowCost>& rows,
+                           uint32_t groupCount, uint32_t batchPerRound,
+                           uint64_t cqDrainTicks,
+                           ScheduleObjective objective) {
+    GroupRows groups(groupCount);
+
+    for (uint32_t first = 0; first < rows.size(); first += batchPerRound) {
+        const uint32_t count = std::min<uint32_t>(
+            batchPerRound, static_cast<uint32_t>(rows.size()) - first);
+        std::vector<uint32_t> order(count);
+        std::iota(order.begin(), order.end(), first);
+        std::stable_sort(order.begin(), order.end(),
+            [&](uint32_t a, uint32_t b) {
+                const uint64_t wa = PostWork(rows[a]);
+                const uint64_t wb = PostWork(rows[b]);
+                if (wa != wb) return wa > wb;
+                return rows[a].row < rows[b].row;
+            });
+
+        const uint32_t activeGroups = std::min(groupCount, count);
+        for (uint32_t rowId : order) {
+            uint32_t bestGroup = 0;
+            GroupSimulation best{};
+            bool haveBest = false;
+
+            for (uint32_t g = 0; g < activeGroups; ++g) {
+                groups[g].push_back(rowId);
+                const auto candidate = SimulateGroupDetailed(
+                    groups[g], rows, true, cqDrainTicks);
+                groups[g].pop_back();
+
+                bool better = !haveBest;
+                if (haveBest) {
+                    switch (objective) {
+                        case ScheduleObjective::kPostFirst:
+                            better = candidate.postFinish < best.postFinish;
+                            break;
+                        case ScheduleObjective::kFinalFirst:
+                            better = candidate.finalFinish < best.finalFinish;
+                            break;
+                        case ScheduleObjective::kLexicographic:
+                            better =
+                                candidate.postFinish < best.postFinish ||
+                                (candidate.postFinish == best.postFinish &&
+                                 candidate.finalFinish < best.finalFinish);
+                            break;
+                    }
+                }
+                if (better) {
+                    best = candidate;
+                    bestGroup = g;
+                    haveBest = true;
+                }
+            }
+            groups[bestGroup].push_back(rowId);
+        }
+    }
+
+    return Finalize(ObjectiveName(objective), std::move(groups),
+                    rows, true, cqDrainTicks);
+}
+
 // Exact 4! (or up to 8!) search for the second request slot while preserving
 // the first row assigned to each Group by the current row%groups mapping.
 // This is the conservative BS8/Groups4 experiment described by the R3/R4
@@ -416,6 +496,42 @@ void TestScoreReleaseAwareness() {
           "Score release-aware planner did not beat RR in release fixture");
 }
 
+void TestPostAndFinalObjectiveTradeoff() {
+    // Heterogeneous Commit costs create a real trade-off: Post-first gives
+    // the shortest Post makespan, while Final-first accepts a longer Post
+    // makespan to reduce the end-to-end makespan.
+    const uint64_t work[] = {15, 83, 83, 36};
+    const uint64_t commit[] = {74, 192, 23, 9};
+    std::vector<RowCost> rows;
+    for (uint32_t i = 0; i < 4; ++i) {
+        auto row = MakeWorkRow(i, 0, work[i]);
+        row.commit = commit[i];
+        rows.push_back(row);
+    }
+
+    const auto post = GreedyObjective(
+        rows, 2, 4, 0, ScheduleObjective::kPostFirst);
+    const auto final = GreedyObjective(
+        rows, 2, 4, 0, ScheduleObjective::kFinalFirst);
+    const auto lex = GreedyObjective(
+        rows, 2, 4, 0, ScheduleObjective::kLexicographic);
+
+    Check(post.postMakespan < final.postMakespan,
+          "objective fixture: Final-first should expose Post regression");
+    Check(final.makespan < post.makespan,
+          "objective fixture: Final-first should improve final makespan");
+    Check(lex.postMakespan == post.postMakespan,
+          "objective fixture: lexicographic must preserve best Post makespan");
+    Check(lex.groups != post.groups,
+          "objective fixture: lexicographic tie-break was not exercised");
+    CheckDeterministic(post, GreedyObjective(
+        rows, 2, 4, 0, ScheduleObjective::kPostFirst));
+    CheckDeterministic(final, GreedyObjective(
+        rows, 2, 4, 0, ScheduleObjective::kFinalFirst));
+    CheckDeterministic(lex, GreedyObjective(
+        rows, 2, 4, 0, ScheduleObjective::kLexicographic));
+}
+
 void TestSmallAndLargeGroupCounts() {
     std::vector<RowCost> rows;
     for (uint32_t i = 0; i < 3; ++i) {
@@ -499,6 +615,7 @@ void RunBuiltInTests() {
     TestUniformNoRegression();
     TestSkewedWorkloadLptImproves();
     TestScoreReleaseAwareness();
+    TestPostAndFinalObjectiveTradeoff();
     TestSmallAndLargeGroupCounts();
     TestPerQLaneBarrierModel();
     TestDispatchResidualAffectsPostFinish();
@@ -506,7 +623,7 @@ void RunBuiltInTests() {
     TestRoundBoundaryMatchesRunPost();
     std::cout << "POSTGROUP_SCHEDULER_ORACLE_TESTS_PASS "
                  "uniform=1 skewed=1 release=1 geometry=1 qlane=1 "
-                 "dispatch=1 post_objective=1 finalize=1 second_slot=1 rounds=1\n";
+                 "dispatch=1 post_objective=1 finalize=1 objectives=1 second_slot=1 rounds=1\n";
 }
 
 void PrintPlan(const PlanResult& result, const std::vector<RowCost>& rows) {
@@ -608,6 +725,15 @@ int main(int argc, char** argv) {
                 rows, groups, batchPerRound, cqDrainTicks, false);
             const auto release = GreedyLpt(
                 rows, groups, batchPerRound, cqDrainTicks, true);
+            const auto postFirst = GreedyObjective(
+                rows, groups, batchPerRound, cqDrainTicks,
+                ScheduleObjective::kPostFirst);
+            const auto finalFirst = GreedyObjective(
+                rows, groups, batchPerRound, cqDrainTicks,
+                ScheduleObjective::kFinalFirst);
+            const auto lexicographic = GreedyObjective(
+                rows, groups, batchPerRound, cqDrainTicks,
+                ScheduleObjective::kLexicographic);
             const bool canEnumerateSecondSlot =
                 groups <= 8 && rows.size() == 2 * groups &&
                 batchPerRound >= rows.size();
@@ -619,6 +745,9 @@ int main(int argc, char** argv) {
             PrintPlan(rr, rows);
             PrintPlan(lpt, rows);
             PrintPlan(release, rows);
+            PrintPlan(postFirst, rows);
+            PrintPlan(finalFirst, rows);
+            PrintPlan(lexicographic, rows);
             if (canEnumerateSecondSlot) {
                 const auto exact = EnumerateSecondSlot(
                     rows, groups, batchPerRound, cqDrainTicks);
@@ -640,7 +769,19 @@ int main(int argc, char** argv) {
                       << " FINAL_LPT_vs_RR="
                       << gain(rr.makespan, lpt.makespan)
                       << " FINAL_RELEASE_LPT_vs_RR="
-                      << gain(rr.makespan, release.makespan);
+                      << gain(rr.makespan, release.makespan)
+                      << " POST_FIRST_POST_vs_RR="
+                      << gain(rr.postMakespan, postFirst.postMakespan)
+                      << " POST_FIRST_FINAL_vs_RR="
+                      << gain(rr.makespan, postFirst.makespan)
+                      << " FINAL_FIRST_POST_vs_RR="
+                      << gain(rr.postMakespan, finalFirst.postMakespan)
+                      << " FINAL_FIRST_FINAL_vs_RR="
+                      << gain(rr.makespan, finalFirst.makespan)
+                      << " LEX_POST_vs_RR="
+                      << gain(rr.postMakespan, lexicographic.postMakespan)
+                      << " LEX_FINAL_vs_RR="
+                      << gain(rr.makespan, lexicographic.makespan);
             if (canEnumerateSecondSlot) {
                 const auto exact = EnumerateSecondSlot(
                     rows, groups, batchPerRound, cqDrainTicks);
