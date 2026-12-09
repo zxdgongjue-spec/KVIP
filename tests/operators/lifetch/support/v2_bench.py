@@ -648,10 +648,20 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                         ],
                     ))
             if config.level == 3:
-                # Only the leader posts WQEs. Save counters from this replay.
-                post_breakdown = post_state[:, 0, 4:6].cpu().tolist()
-                for row, (load, submit_ticks) in zip(detail["rows"], post_breakdown):
-                    row.update(descriptor_load_ticks=load, wqe_submit_ticks=submit_ticks)
+                # Preserve per-Q costs: Prefetch-OFF FinalMiss uses each Q lane's
+                # exclusive Jetty; Prefetch-ON remains leader-owned.
+                post_breakdown = post_state[:, :QUERIES, 4:6].cpu().tolist()
+                for row, per_q in zip(detail["rows"], post_breakdown):
+                    load_by_q = [int(values[0]) for values in per_q]
+                    submit_by_q = [int(values[1]) for values in per_q]
+                    row.update(
+                        descriptor_load_ticks=max(load_by_q),
+                        wqe_submit_ticks=max(submit_by_q),
+                        descriptor_load_ticks_total=sum(load_by_q),
+                        wqe_submit_ticks_total=sum(submit_by_q),
+                        descriptor_load_ticks_by_q=load_by_q,
+                        wqe_submit_ticks_by_q=submit_by_q,
+                    )
                 # Read the same replay as the post timeline, before reset replaces the flags.
                 origin = min(q[7] for row in detail["raw"] for q in row)
                 flags = ready[:, :, :3].cpu().tolist()
