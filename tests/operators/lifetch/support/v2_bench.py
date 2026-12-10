@@ -4,6 +4,7 @@
 import ctypes
 import hashlib
 import struct
+import subprocess
 import sys
 
 import numpy as np
@@ -211,6 +212,15 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     lanes = config.post_aiv_count
     fetch_cores = config.fetch_aiv_count
     aicpu_fetch = fetch_cores == 0
+    if aicpu_fetch:
+        revision = subprocess.check_output(
+            ["git", "-C", str(config.kvaf_root), "rev-parse", "HEAD"], text=True,
+        ).strip()
+        if revision != "d797ca7c811e9769ab50e0c3f11e754cae6a14fb":
+            raise RuntimeError(
+                f"AICPU streamed Gather requires KVAF d797ca7c8, selected {revision} at {config.kvaf_root}"
+            )
+        print(f"AICPU streamed Gather KVAF={revision} import={kvaf.__file__}", flush=True)
     fetch_jettys = config.fetch_jettys_per_core
     groups = lanes // QUERIES
     resident = config.resident
@@ -542,8 +552,17 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 gather_produced.record(on_stream)
                 gather_stream.wait_event(gather_produced)
                 with torch.npu.stream(gather_stream):
-                    runtime.batch_get(expanded.addresses, expanded.valid, indices, offsets, progress,
-                                      output_indices, output, gather_stream)
+                    try:
+                        runtime.batch_get(expanded.addresses, expanded.valid, indices, offsets, progress,
+                                          output_indices, output, gather_stream)
+                    except ValueError as error:
+                        tensors = (expanded.addresses, expanded.valid, indices, offsets,
+                                   progress, output_indices, output)
+                        layout = ", ".join(f"{tuple(t.shape)} {t.dtype}" for t in tensors)
+                        raise ValueError(
+                            f"AICPU Gather argument validation: {error}; "
+                            f"addresses, valid, indices, offsets, progress, destinations, output: {layout}"
+                        ) from error
                     gather_done.record(gather_stream)
             model = (model_query.data_ptr(), model_weights.data_ptr(), model_scale.data_ptr(),
                      model_pages.data_ptr(), model_sources.data_ptr(), model_weights.stride(0),
