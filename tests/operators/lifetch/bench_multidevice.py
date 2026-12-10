@@ -3,6 +3,7 @@
 """Run the existing LIFetchV2 URMA bench concurrently on local devices."""
 
 import argparse
+from html import escape
 import json
 import os
 import signal
@@ -12,20 +13,48 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "support"))
 
 
-def summarize(root, devices, servers):
+def write_timelines(root, devices, folders):
+    sections = []
+    for name in sorted(folders[0]):
+        cards = []
+        for device, cases in zip(devices, folders):
+            timeline = cases[name] / "v2_core_timeline.html"
+            if not timeline.is_file():
+                raise RuntimeError(f"Missing device {device} timeline for {name}: {timeline}")
+            url = quote(timeline.relative_to(root).as_posix())
+            cards.append(f'<section><h3>Device {device}</h3><a href="{url}">Open full timeline</a>'
+                         f'<iframe title="Device {device} timeline" loading="lazy" src="{url}"></iframe></section>')
+        sections.append(f'<h2>{escape(name)}</h2><div class="cards">{"".join(cards)}</div>')
+    page = root / "timelines.html"
+    page.write_text(
+        '<!doctype html><html lang="en"><meta charset="utf-8"><title>LIFetchV2 device timelines</title>'
+        '<style>body{font:16px system-ui;margin:24px}.cards{display:grid;gap:16px;'
+        'grid-template-columns:repeat(auto-fit,minmax(min(660px,100%),1fr))}'
+        'iframe{display:block;width:100%;height:690px;border:1px solid #aaa;margin-top:8px}</style>'
+        '<h1>LIFetchV2 device timelines</h1>'
+        '<p>Each timeline uses its own device clock and a separate diagnostic replay.</p>'
+        + "".join(sections) + '</html>',
+        encoding="utf-8",
+    )
+    print(f"Device timelines: {page}")
+
+
+def summarize(root, devices, servers, *, mode="bench"):
     from reporting import atomic_json, timing_summary
 
-    reports = []
+    folders, reports = [], []
     for device in devices:
         folder = root / f"device-{device}"
-        reports.append({str(path.parent.relative_to(bench)): json.loads(path.read_text())
-                        for bench in folder.glob("*/cases/bench")
-                        for path in bench.rglob("report.json")})
+        paths = {str(path.parent.relative_to(run)): path.parent
+                 for run in folder.glob(f"*/cases/{mode}") for path in run.rglob("report.json")}
+        folders.append(paths)
+        reports.append({name: json.loads((path / "report.json").read_text()) for name, path in paths.items()})
     case_names = set(reports[0])
     if not case_names or any(set(report) != case_names for report in reports):
         raise RuntimeError("Device workers did not report the same benchmark cases")
@@ -62,15 +91,45 @@ def summarize(root, devices, servers):
             p50s = ", ".join(f"{device}={timing['p50_us']:.2f}" for device, timing in zip(devices, timings))
             print(f"{name} | {phase} | {p50s} | {worst['p50_us']:.2f}/{worst['p90_us']:.2f} "
                   f"| {median(skews):.2f}/{max(skews):.2f}")
-    atomic_json(root / "summary.json", dict(devices=list(devices), servers=servers, cases=cases))
+    print("\nCase | Path | Device | Avg | p50 | p90 | p99 | Min | Max | N (µs except N)")
+    for name, phases in cases.items():
+        for phase, timings in phases.items():
+            for device, stats in timings["per_device"].items():
+                columns = " | ".join(f"{stats[field + '_us']:.2f}"
+                                     for field in ("mean", "p50", "p90", "p99", "min", "max"))
+                print(f"{name} | {phase} | {device} | {columns} | {stats['samples']}")
+    print("\nCase | Device | V2 avg gain | V2 p50 gain")
+    for name, phases in cases.items():
+        for device in devices:
+            serial = phases["serial"]["per_device"][device]
+            fused = phases["fused"]["per_device"][device]
+            print(f"{name} | {device} | {1 - fused['mean_us'] / serial['mean_us']:+.2%} "
+                  f"| {1 - fused['p50_us'] / serial['p50_us']:+.2%}")
+    if mode == "diagnose":
+        write_timelines(root, devices, folders)
+    atomic_json(root / "summary.json", dict(devices=list(devices), servers=servers, mode=mode, cases=cases))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--devices", required=True, help="comma-separated logical device IDs")
-    parser.add_argument("--kvaf-servers", required=True, help="comma-separated KVAF endpoints in device order")
+    parser.add_argument("--devices", help="comma-separated logical device IDs")
+    parser.add_argument("--kvaf-servers", help="comma-separated KVAF endpoints in device order")
     parser.add_argument("--output", type=Path, default=HERE.parents[1] / "results" / "lifetch")
+    parser.add_argument("--diagnose", action="store_true", help="also collect a level-3 device timeline on each card")
+    parser.add_argument("--summarize", type=Path, help="print per-device statistics for a completed multi-device run")
     options, args = parser.parse_known_args()
+    if options.summarize is not None:
+        if args or options.devices or options.kvaf_servers or options.diagnose:
+            parser.error("--summarize takes an existing run directory only")
+        try:
+            previous = json.loads((options.summarize / "summary.json").read_text())
+            summarize(options.summarize, previous["devices"], previous["servers"], mode=previous.get("mode", "bench"))
+        except (OSError, ValueError, RuntimeError) as error:
+            print(f"FAIL: {error}", file=sys.stderr)
+            return 1
+        return 0
+    if options.devices is None or options.kvaf_servers is None:
+        parser.error("--devices and --kvaf-servers are required for a new run")
     try:
         devices = [int(item.strip()) for item in options.devices.replace("，", ",").split(",")]
     except ValueError:
@@ -79,11 +138,14 @@ def main():
     if (len(devices) < 2 or min(devices) < 0 or len(set(devices)) != len(devices)
             or len(servers) != len(devices) or any(not item for item in servers)):
         parser.error("provide at least two distinct devices and one KVAF endpoint per device")
-    if any(arg.split("=")[0] in {"--device", "--kvaf-server", "--operator", "--transport", "--output"} for arg in args):
-        parser.error("device, endpoint, output, operator and transport are set by this launcher")
+    if any(arg.split("=")[0] in {"--device", "--kvaf-server", "--operator", "--transport", "--output", "--level"} for arg in args):
+        parser.error("device, endpoint, output, operator, transport and diagnostic level are set by this launcher")
     from workloads import configuration
 
-    bench_args = ["bench", "--operator", "lifetchv2", "--transport", "urma", *args]
+    mode = "diagnose" if options.diagnose else "bench"
+    bench_args = [mode, "--operator", "lifetchv2", "--transport", "urma", *args]
+    if options.diagnose:
+        bench_args.extend(("--level", "3"))
     config = configuration([*bench_args, "--device", str(devices[0]), "--kvaf-server", servers[0]])
     options.output.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="multi-", dir=options.output.resolve()))
@@ -109,7 +171,7 @@ def main():
         failed = [device for device, worker in zip(devices, workers) if worker.poll() != 0]
         if failed:
             raise RuntimeError(f"Bench failed or was interrupted on devices {failed}")
-        summarize(root, devices, servers)
+        summarize(root, devices, servers, mode=mode)
     except (OSError, RuntimeError, KeyboardInterrupt) as error:
         print(f"FAIL: {error}. Per-device logs: {root}/device-*.log", file=sys.stderr)
         return 1

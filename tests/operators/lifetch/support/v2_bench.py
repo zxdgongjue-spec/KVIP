@@ -5,6 +5,7 @@ import ctypes
 import hashlib
 import struct
 import sys
+import time
 
 import numpy as np
 from functools import partial
@@ -765,9 +766,21 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             trace = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device)
             # The measured graph has been destroyed. Enable trace only for this extra replay.
             binding[POST_TRACE_WORD] = trace.data_ptr()
-            reset()
-            submit(stream)
-            stream.synchronize()
+            trace_barrier = replay_barrier(getattr(config, "replay_case", None), "fused-diagnostic")
+
+            def replay_trace(step):
+                reset()
+                if trace_barrier is None:
+                    submit(stream)
+                else:
+                    stream.synchronize()
+                    record_launch = trace_barrier(step, False)
+                    begin = time.monotonic_ns()
+                    submit(stream)
+                    record_launch(begin, time.monotonic_ns())
+                stream.synchronize()
+
+            replay_trace(0)
             trace_counts = check_status("diagnostic replay")
             detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups)
             if gather_output is not None:
@@ -811,9 +824,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 write_v2_core_timeline(timeline, detail)
                 print(f"V2 per-core timeline: {timeline}", flush=True)
                 trace[:, :, 15].fill_(1)
-                reset()
-                submit(stream)
-                stream.synchronize()
+                replay_trace(1)
                 check_status("TopK diagnostic replay")
                 detail["topk_detail_ticks"] = [
                     [q[9:13] for q in row] for row in trace.cpu().tolist()
