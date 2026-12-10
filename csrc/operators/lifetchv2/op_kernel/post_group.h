@@ -1,49 +1,68 @@
 #pragma once
 
 // Included by score.cpp's device implementation.
-constexpr uint32_t kReadyThreads = 64;
 constexpr uint32_t kTopK = lifetchv2::ScoreTopK::kCount;
 constexpr uint32_t kPostWords = lifetchv2::kPostLineWords;
+constexpr uint32_t kChunkFirstCoreWord = 33;
+constexpr uint32_t kChunkMaskWord = kChunkFirstCoreWord + 32;
 
-// As in V1 terminal/parallel_post.h, four Q lanes publish private results,
-// claim misses by lowest query index, then publish a row-wide read plan.
-__simt_vf__ __aicore__ LAUNCH_BOUND(kReadyThreads) inline void PollScoreChunk(
-    __gm__ uint64_t* flags, uint32_t producers, __ubuf__ uint32_t* bounds,
-    uint32_t begin, uint32_t end) {
-    const uint32_t lane = AscendC::Simt::GetThreadIdx();
-    bool ready = true;
-    if (lane < producers) {
-        const uint32_t shardBegin = bounds[lane / 2], shardEnd = bounds[lane / 2 + 1];
-        if (shardBegin < shardEnd && shardBegin < end && shardEnd > begin) {
-            const uint32_t required = shardEnd < end ? shardEnd : end;
-            ready = asc_ldcg(flags + lane * lifetchv2::kReadyWords) >= required;
-        }
+__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void PollReadyChunks(
+    __gm__ uint64_t* flags, __ubuf__ uint32_t* bounds, uint32_t cores,
+    uint32_t tiles, uint32_t remaining) {
+    using namespace lifetchv2;
+    const uint32_t chunk = AscendC::Simt::GetThreadIdx();
+    const uint32_t begin = chunk * kScoreChunkTiles;
+    const uint32_t limit = begin + kScoreChunkTiles;
+    const uint32_t end = limit < tiles ? limit : tiles;
+    bool ready = (remaining & (uint32_t{1} << chunk)) != 0;
+    for (uint32_t core = ready ? bounds[kChunkFirstCoreWord + chunk] : cores;
+         ready && core < cores && bounds[core] < end; ++core) {
+        const uint32_t lo = bounds[core], hi = bounds[core + 1];
+        if (lo == hi || hi <= begin) continue;
+        const uint32_t required = hi < end ? hi : end;
+        const uint32_t lane = 2 * core;
+        ready = asc_ldcg(flags + lane * kReadyWords) >= required &&
+                asc_ldcg(flags + (lane + 1) * kReadyWords) >= required;
     }
     const uint32_t mask = asc_ballot(ready);
-    if (lane % 32 == 0) bounds[33 + lane / 32] = mask;
+    if (!chunk) bounds[kChunkMaskWord] = mask;
 }
 
 struct ScoreChunkProgress {
     __gm__ uint64_t* flags;
     AscendC::LocalTensor<uint32_t> bounds;
-    uint32_t producers, tiles;
+    uint32_t cores, tiles;
     __gm__ lifetchv2::PostTrace* trace;
+    uint32_t ready = 0;
 
-    __aicore__ bool Ready(uint32_t chunk) {
+    __aicore__ uint32_t TakeReady(uint32_t remaining) {
         using namespace AscendC;
-        const uint32_t begin = chunk * lifetchv2::kScoreChunkTiles;
-        Simt::VF_CALL<PollScoreChunk>(Simt::Dim3{kReadyThreads,1,1}, flags, producers,
-            reinterpret_cast<__ubuf__ uint32_t*>(bounds.GetPhyAddr()), begin,
-            Shorter(tiles, begin + lifetchv2::kScoreChunkTiles));
-        PipeBarrier<PIPE_ALL>();
-        return bounds.GetValue(33) == UINT32_MAX && bounds.GetValue(34) == UINT32_MAX;
+        ready &= remaining;
+        if (!ready && remaining) {
+            Simt::VF_CALL<PollReadyChunks>(Simt::Dim3{32,1,1}, flags,
+                reinterpret_cast<__ubuf__ uint32_t*>(bounds.GetPhyAddr()), cores, tiles, remaining);
+            PipeBarrier<PIPE_ALL>();
+            ready = bounds.GetValue(kChunkMaskWord);
+        }
+        if (!ready) return UINT32_MAX;
+        const uint32_t index = __builtin_ctz(ready);
+        ready &= ready - 1;
+        return index;
     }
 
-    __aicore__ void Wait(uint32_t chunk) {
-        while (!Ready(chunk)) {}
-        if (trace && !chunk) {
+    __aicore__ uint32_t WaitReady(uint32_t remaining) {
+        uint32_t index;
+        do {
+            index = TakeReady(remaining);
+        } while (index == UINT32_MAX);
+        return index;
+    }
+
+    __aicore__ void Start(uint32_t chunk) {
+        if (trace) {
             trace->ready = AscendC::GetSystemCycle();
             trace->start = trace->ready;
+            trace->firstChunk = chunk;
         }
     }
 };
@@ -315,7 +334,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     ScoreTopK select;
     select.Init(pipe);
     TBuf<TPosition::VECCALC> work, postBuffer;
-    pipe.InitBuffer(work, (2 * kReadyThreads + 2) * sizeof(uint64_t));
+    pipe.InitBuffer(work, 112 * sizeof(uint32_t));
     // TopK stages a full score chunk here before LIDU reuses the buffer.
     constexpr uint32_t scoreChunkBytes = ScoreTopK::kChunk * sizeof(uint16_t);
     constexpr uint32_t postScratchBytes = 3 * kTopK * sizeof(uint32_t);
@@ -351,7 +370,6 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
         const uint32_t scoreCores = schedule.scoreCores;
         const uint32_t bias = ScoreAlignmentBias(round);
-        const uint32_t producers = scoreCores * lifetchv2::kVectorsPerCube;
         uint32_t lengths[kMaxBatch];
         ScoreRow ordered[kMaxBatch];
         for (uint32_t i = 0; i < n; ++i) lengths[i] = Shorter(keyLengths[first + i], history);
@@ -370,6 +388,13 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 for (uint32_t core = 0; core <= scoreCores; ++core) {
                     bounds.SetValue(core, ScoreBoundary(total, scoreCores, core, ordered[rank], bias));
                 }
+                const uint32_t chunks = (visible + kScoreChunkTokens - 1) / kScoreChunkTokens;
+                uint32_t core = 0;
+                for (uint32_t chunk = 0; chunk < chunks; ++chunk) {
+                    const uint32_t begin = chunk * kScoreChunkTiles;
+                    while (core < scoreCores && bounds.GetValue(core + 1) <= begin) ++core;
+                    bounds.SetValue(kChunkFirstCoreWord + chunk, core);
+                }
                 PipeBarrier<PIPE_ALL>();
             }
             if (timings) {
@@ -381,7 +406,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 timings->scoreEnd = now;
             }
             ScoreChunkProgress progress{readyFlags + schedule.ReadyWord(row, 0), bounds,
-                producers, (visible + tile - 1) / tile, timings};
+                scoreCores, (visible + tile - 1) / tile, timings};
             const uint32_t valid = Shorter(visible, kTopK);
             const uint64_t qBase = uint64_t(index) * kTopK;
             const uint64_t selectedBaseOffset = modelRows ? uint64_t(modelRows[index]) * kTopK : qBase;

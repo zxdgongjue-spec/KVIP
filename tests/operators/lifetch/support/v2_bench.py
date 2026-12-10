@@ -50,7 +50,7 @@ def bind_score_trace(trace, flags, visible):
         first_chunk = max(first for _, _, first in intervals)
         for q, phase in enumerate(trace[row]):
             phase[7:9] = score_start, score_end
-            if visible[row][q] >= SCORE_CHUNK_TOKENS and first_chunk:
+            if visible[row][q] >= SCORE_CHUNK_TOKENS and first_chunk and phase[14] == 0:
                 phase[0] = first_chunk
 
 
@@ -81,6 +81,8 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups):
                          topk_after_score=max(0, topk - score_end),
                          fifo_at=fifo_at - origin if fifo_at else None,
                          fifo_after_score=fifo_at - score_end if fifo_at else None,
+                         first_selected_chunks=[q[14] if length > TOPK else None
+                                                for q, length in zip(queries, visible[index])],
                          start_at=start - origin, first_chunk_to_topk=start - ready,
                          queue=max(0, previous_post[group] - ready),
                          dispatch=start - available, topk=topk - start, lidu=lidu - topk,

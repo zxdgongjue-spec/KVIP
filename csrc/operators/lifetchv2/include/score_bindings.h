@@ -11,7 +11,7 @@ struct alignas(128) PostTrace {
     uint64_t ready, start, topkDone, liduDone, postDone, cqDone, commitDone;
     uint64_t scoreBegin, scoreEnd;
     uint64_t topkLoad, topkSelect, topkMerge, topkWrite;
-    uint64_t fifoAt, reserved, topkDetail;
+    uint64_t fifoAt, firstChunk, topkDetail;
 };
 static_assert(sizeof(PostTrace) == 128);
 
