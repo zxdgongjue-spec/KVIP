@@ -78,7 +78,7 @@ struct FetchSchedule {
 };
 
 __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
-    const __gm__ lifetchv2::FetchBindings* fetch, uint32_t workers, uint32_t core) {
+    const __gm__ lifetchv2::FetchBindings* fetch, uint32_t workers, uint32_t core, uint32_t rows) {
     using namespace AscendC;
     using namespace lifetchv2;
     using namespace kvaf_device;
@@ -135,6 +135,11 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
     }
     const uint32_t capacity = perJetty ? perJetty * jettys : 1;
     FetchSchedule flow{{}, depth, budget, jettys};
+    GlobalTensor<uint32_t> sfaCompletion;
+    if (args->sfaDependencies) {
+        sfaCompletion.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->sfaDependencies) +
+                                      (rows + core) * kPostWords);
+    }
     uint32_t ticket = 0, completedJettys = 0, cqPolls = 0;
     uint64_t usedJettys = 0, unused = 0, lastWqe = 0;
     bool eof = false;
@@ -148,7 +153,7 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
             if (value) {
                 eof = (value >> 31) != 0;
                 const uint32_t total = (value & ~(1U << 31)) - 1;
-                flow.end = total / workers + (core < total % workers);
+                flow.end = FetchLaneEnd(total, workers, core);
                 ++ticket;
                 // Coalesce already-published tickets before launching a group.
                 if (!eof && flow.end - flow.cursor < kvaf_batch_get::kWqesPerPost) continue;
@@ -179,6 +184,11 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
             if (ProbeFetchCq(entities + jetty, queues + jetty, error)) {
                 cqPolls = 0;
                 if (++completedJettys == used) {
+                    if (!error && args->sfaDependencies) {
+                        sfaCompletion.SetValue(0, group.begin + group.count);
+                        DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE,
+                            DcciDst::CACHELINE_OUT>(sfaCompletion[0]);
+                    }
                     flow.Completed();
                     completedJettys = 0;
                 }
@@ -186,6 +196,11 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
                 error = kCqTimeout;
             }
         }
+    }
+    if (error && args->sfaDependencies) {
+        sfaCompletion.SetValue(0, kSfaDependencyFailed);
+        DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE,
+            DcciDst::CACHELINE_OUT>(sfaCompletion[0]);
     }
     timeline.Enter(0);
     if (trace && timeline.count) CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(trace), timeline.count * 32);

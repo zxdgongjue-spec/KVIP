@@ -3,6 +3,7 @@
 #if defined(__CCE_AICORE__)
 #include "round_schedule.h"
 #include "score_bindings.h"
+#include "sfa_dependencies.h"
 #include "simt_api/device_functions.h"
 #define KVIP_KVAF_LIVE_DESCRIPTORS
 #include "kvaf_batch_get_device.h"
@@ -20,6 +21,9 @@ struct QLITilingData {
 #include "lidu.h"
 #include "simt_api/asc_simt.h"
 #include "simt_api/device_atomic_functions.h"
+#ifdef KVIP_ENABLE_SFA_PIPELINE
+#include "sfa_pipeline.h"
+#endif
 
 namespace {
 constexpr uint32_t kQueries = 4;
@@ -113,11 +117,18 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         }
     }
     pipe.Destroy();
+#ifdef KVIP_ENABLE_SFA_PIPELINE
+    if (args->sfaBindings && core < schedule.scoreCores && core < batch * kQueries) {
+        lifetchv2::RunC8Attention(args,
+            reinterpret_cast<const __gm__ lifetchv2::FetchBindings*>(fetchBindings), schedule);
+        return;
+    }
+#endif
     if ASCEND_IS_AIV {
         const auto fetch = reinterpret_cast<__gm__ const lifetchv2::FetchBindings*>(fetchBindings);
         if (block >= schedule.FirstFetchVector()) {
             const uint32_t lane = block - schedule.FirstFetchVector();
-            if (lane < fetchAivs) RunFetch(args, fetch, fetchAivs, lane);
+            if (lane < fetchAivs) RunFetch(args, fetch, fetchAivs, lane, batch);
         } else if (block >= schedule.FirstPostVector()) {
             const auto owners = reinterpret_cast<__gm__ const lifetchv2::OwnerStateLayout*>(ownerState);
             const auto descriptors = reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather);
@@ -159,6 +170,11 @@ extern "C" __global__ __aicore__ void lifetch_v2_reset_ready(
             const auto fetch = reinterpret_cast<__gm__ const lifetchv2::FetchBindings*>(fetchBindings);
             output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(fetch->fifo));
             DataCopy(output[row * kPostWords], zeros, kPostWords);
+            if (args->sfaDependencies) {
+                output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->sfaDependencies));
+                DataCopy(output[row * kPostWords], zeros, kPostWords);
+                if (!row) DataCopy(output[rows * kPostWords], zeros, fetchAivs * kPostWords);
+            }
             if (!row) {
                 output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(fetch->tail));
                 DataCopy(output, zeros, kPostWords);

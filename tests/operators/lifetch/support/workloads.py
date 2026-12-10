@@ -109,7 +109,7 @@ def configuration(argv=None):
     for mode in ('all', 'check', 'bench', 'diagnose'):
         command = commands.add_parser(mode)
         command.add_argument('--with-sfa', action='store_true', help='append native C8 SFA to both V2 benchmark paths')
-        command.add_argument('--operator', choices=('lifetch', 'lifetchv2'), default='lifetch')
+        command.add_argument('--operator', choices=('lifetch', 'lifetchv2', 'li_fetchv2_sfa'), default='lifetch')
         command.add_argument('--batch-per-round', type=int, help='LI requests per round (V2 default: 2)')
         command.add_argument('--post-aiv-count', type=int)
         command.add_argument('--fetch-aiv-count', type=int)
@@ -159,8 +159,17 @@ def configuration(argv=None):
     args = parser.parse_args(argv)
     if args.mode == 'convert-trace':
         return args
+    args.fused_sfa = args.operator == 'li_fetchv2_sfa'
+    if args.fused_sfa:
+        if (args.mode not in ('bench', 'diagnose') or args.input != 'synthetic'
+                or args.service_output or args.follower_gather):
+            parser.error('li_fetchv2_sfa requires synthetic bench/diagnose and request-major KV output')
+        args.operator = 'lifetchv2'  # Reuse the V2 worker and case validation.
+        args.with_sfa = True
+        if args.mode == 'diagnose':
+            args.level = 3
     v2_synthetic_bench = args.mode == 'bench' and args.operator == 'lifetchv2' and args.input == 'synthetic'
-    if args.with_sfa and (not v2_synthetic_bench or args.service_output or args.follower_gather):
+    if args.with_sfa and not args.fused_sfa and (not v2_synthetic_bench or args.service_output or args.follower_gather):
         parser.error('--with-sfa requires a synthetic lifetchv2 bench with request-major KV output')
     if args.device is None:
         args.device = 7 if v2_synthetic_bench else 0

@@ -49,8 +49,8 @@ def build_libraries(*, cache_dir, cann, soc, headers=None, operator="lifetch", j
         source = root / "lightning_indexer_with_fetch"
         target = "v9_bridge"
         inputs = (source, root / "common", Path(headers))
-    elif operator == "lifetchv2":
-        source = root / operator
+    elif operator in ("lifetchv2", "li_fetchv2_sfa"):
+        source = root / "lifetchv2"
         target = "lifetchv2_bridge"
         inputs = (source, Path(headers))
     else:
@@ -61,6 +61,9 @@ def build_libraries(*, cache_dir, cann, soc, headers=None, operator="lifetch", j
         SOC_VERSION=soc,
     )
     options["KVAF_INCLUDE"] = str(headers)
+    if operator == "li_fetchv2_sfa":
+        options["KVIP_ENABLE_SFA_PIPELINE"] = "ON"
+        inputs += (root / "li_fetchv2_sfa" / "upstream",)
     digest = hashlib.sha256(json.dumps(options, sort_keys=True).encode())
     for relative in (
         "version.info",

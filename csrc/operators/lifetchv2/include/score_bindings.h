@@ -21,6 +21,25 @@ constexpr uint32_t kFetchRequestsPerRow = 4 * 2048;
 // Post reserves a ticket and global descriptor range in one atomic operation.
 constexpr uint32_t kFetchOffsetBits = 19;
 constexpr uint32_t kFetchOffsetMask = (1U << kFetchOffsetBits) - 1;
+// Convert the end of a global striped descriptor range into this lane's
+// exclusive completion cursor. FIFO positions start at zero per invocation.
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+constexpr uint32_t FetchLaneEnd(uint32_t end, uint32_t lanes, uint32_t lane) {
+    return end / lanes + (lane < end % lanes);
+}
+
+// A lane participates only if the row actually placed a descriptor on it.
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+constexpr bool FetchLaneCoversRow(uint32_t first, uint32_t end, uint32_t lanes,
+                                  uint32_t lane, uint32_t completed) {
+    const uint32_t required = FetchLaneEnd(end, lanes, lane);
+    return required == FetchLaneEnd(first, lanes, lane) || completed >= required;
+}
+
 constexpr uint32_t kFetchTraceCapacity = 4096;
 enum FetchPhase : uint64_t { FifoWait = 1, SubmitReads, WaitCq, SubmitGap };
 
@@ -72,6 +91,14 @@ struct PagedOwnerStateLayout {
     uint64_t ddrTokenStride;  // Present when kPagedDdr is set.
 };
 
+// Initial fused C8 ABI uses dense request-local pages and full Q4.
+struct SfaBindings {
+    uint64_t query, pageTable, queryEnds, output, trace;
+    float scale;
+    uint32_t reserved;
+};
+static_assert(sizeof(SfaBindings) == 48);
+
 struct ScoreBindings {
     uint64_t query;
     uint64_t key;
@@ -95,10 +122,12 @@ struct ScoreBindings {
     uint64_t missCounts;
     uint64_t addresses;   // Canonical DDR address per row and history position.
     uint64_t slotToToken;
-    uint64_t reservedTransport;
+    uint64_t sfaBindings;  // Optional SfaBindings pointer.
     uint64_t postTrace;  // Optional PostTrace[batch][4].
     uint64_t postState;  // uint32[batch][29][32].
-    uint64_t reservedTemplates;
+    uint64_t sfaDependencies;  // Optional uint32[(batch + fetchAivs) * kPostLineWords].
+    // Each row line is {one-based global READ end, one-based READ count}.
+    // Each subsequent Fetch lane line contains its exclusive completed READ cursor.
     uint32_t tokenBytes;
     uint32_t outputStride;
     uint32_t resident;    // At most 65,536 slots per request.

@@ -29,6 +29,7 @@
 #include "kv_quant_sparse_flash_attention_service_vector_mla_arch35.h"
 #include "kv_quant_sparse_flash_attention_common_arch35.h"
 #include "kv_quant_sparse_flash_attention_kvcache.h"
+#include "sfa_dependencies.h"
 #include "../../../common/op_kernel/CopyInL1.h"
 #include "../../../common/op_kernel/matmul.h"
 #include "../../../common/op_kernel/FixpipeOut.h"
@@ -60,6 +61,9 @@ public:
                                 __gm__ uint8_t *workspace,
                                 const KvQuantSparseFlashAttentionTilingDataMla *__restrict tiling, TPipe *tPipe);
 #endif
+    __aicore__ inline void SetStreaming(lifetchv2::SfaHandoff handoff) {
+        streaming = handoff;
+    }
     __aicore__ inline void Process();
     __aicore__ inline void FreeEvent();
 
@@ -134,6 +138,7 @@ private:
     VecBlockType vecBlock;
 
     uint32_t crossCoreSyncBufId = 0;
+    lifetchv2::SfaHandoff streaming;
 };
 
 template <typename CubeBlockType, typename VecBlockType>
@@ -206,7 +211,14 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
     this->InitGlobalBuffer(query, key, value, sparseIndices, blockTable, actualSeqLengthsQ, actualSeqLengths, workspace,
                            tiling, tPipe); // gm设置
 #endif
-    this->InitCalcParamsEach();
+    if (streaming.state) {
+        usedCoreNum = streaming.scoreCores;
+        constInfo.bN2Start = constInfo.gS1Start = 0;
+        constInfo.bN2End = streaming.rows - 1;
+        constInfo.gS1End = lifetchv2::kSfaQueries - 1;
+    } else {
+        this->InitCalcParamsEach();
+    }
     if ASCEND_IS_AIV {
         if constexpr (IS_VEC_S2PHYADDR) {
             uint32_t hasLoad = (aicIdx < usedCoreNum) ? 1U : 0U;
@@ -642,6 +654,8 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
             }
 
             if (notLastTwoLoop) {
+                const uint32_t query = qsfaBnIdx * lifetchv2::kSfaQueries + gS1Index;
+                if (streaming.state && query % streaming.scoreCores != aicIdx) continue;
                 this->ComputeAxisIdxByBnAndGs1(qsfaBnIdx, gS1Index, runParam);
                 bool s1NoNeedCalc =
                     ComputeParamS1<TEMPLATE_INTF_ARGS>(runParam, this->constInfo, gS1Index, this->actualSeqQlenAddr);
@@ -652,6 +666,11 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
                 }
                 if constexpr (IS_SPLIT_G) {
                     maxS2LoopCnt -= runParam.s2LoopEndIdx;
+                }
+                if (streaming.state) {
+                    streaming.Stamp(query, 0);
+                    streaming.Wait(qsfaBnIdx);
+                    streaming.Stamp(query, 1);
                 }
                 s2LoopLimit = runParam.s2LoopEndIdx - 1;
             } else {
@@ -695,6 +714,11 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
                     if ASCEND_IS_AIV {
                         RunInfo &qsfaRunInfo3 = runInfo[(taskId + 1) % 3];
                         this->vecBlock.ProcessVec2(this->bmm2Buffers.Get(), qsfaRunInfo3, this->constInfo);
+                        if (streaming.state && qsfaRunInfo3.s2LoopCount == qsfaRunInfo3.s2LoopLimit) {
+                            PipeBarrier<PIPE_ALL>();
+                            streaming.Stamp(qsfaRunInfo3.boIdx * lifetchv2::kSfaQueries +
+                                            qsfaRunInfo3.s1oIdx, 2);
+                        }
                     }
                 }
                 ++taskId;

@@ -17,6 +17,15 @@ ascendc_include_directories(lifetchv2 PRIVATE
 ascendc_compile_options(lifetchv2 PRIVATE -O2 -g --cce-auto-sync=off
     -mllvm -user-reserved-ub-size=223232)
 
+option(KVIP_ENABLE_SFA_PIPELINE "Build the experimental device-side C8 SFA handoff" OFF)
+if(KVIP_ENABLE_SFA_PIPELINE)
+    set(SFA_UPSTREAM "${CMAKE_CURRENT_SOURCE_DIR}/../li_fetchv2_sfa/upstream")
+    ascendc_include_directories(lifetchv2 PRIVATE
+        "${SFA_UPSTREAM}/attention/kv_quant_sparse_flash_attention/op_kernel/arch35"
+        "${SFA_UPSTREAM}/common/include/op_kernel")
+    ascendc_compile_options(lifetchv2 PRIVATE -DKVIP_ENABLE_SFA_PIPELINE)
+endif()
+
 add_library(lifetchv2_bridge SHARED op_host/launch.cpp)
 target_include_directories(lifetchv2_bridge PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include" "${ASCEND_CANN_PACKAGE_PATH}/include")

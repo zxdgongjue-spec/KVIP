@@ -26,3 +26,29 @@ The synthetic Q4 benchmark times two graphs with the same input.
 The serial path runs native LI, LIDU, BatchGet and SFA. The fused column
 runs LIFetchV2 followed by SFA. Both check the fetched KV and compare
 attention output using each path's own request-relative slot IDs.
+
+## Device-side fusion
+
+Use the standard LIFetch command with `--operator li_fetchv2_sfa` to build
+and test the fused kernel. This experiment accepts synthetic Q4, dense
+request-local C8 KV and URMA. Score cores switch to SFA after their last LI
+shard, then take flattened Qs round-robin across the scoring AICs. Post
+publishes each request's range in the striped Fetch FIFO. Each Fetch lane
+publishes its completed descriptor prefix after consuming successful CQEs
+for all jettys in that group. SFA waits for the row publication and the
+relevant lane prefixes before reading slots.
+
+```bash
+source scripts/env.sh
+python -u tests/operators/lifetch/test_lifetch.py diagnose \
+  --operator li_fetchv2_sfa --transport urma --input synthetic \
+  --device 7 --kvaf-server 127.0.0.1:29887 \
+  --batches 28 --history 131072 --resident 16384 --miss-percent 20 --level 3
+```
+
+The first run builds the fused library on demand from the configured KVAF
+and CANN build inputs. Replace `diagnose` with `bench` and omit `--level 3`
+for the measured fusion comparison. Diagnostics show the measured wait
+and attention writeback of both vectors in each score core group in
+`v2_core_timeline.html`. The fused result is also checked against native
+SFA on the same output slots and KV.

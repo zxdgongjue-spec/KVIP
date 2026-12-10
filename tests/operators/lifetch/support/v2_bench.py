@@ -90,6 +90,19 @@ def attach_fetch_timeline(detail, spans, receipts, first_aiv):
                       first_wqe_to_last_cq=cq - first)
 
 
+def decode_sfa_trace(traces, cores, origin):
+    tasks = []
+    for query, lanes in enumerate(traces):
+        for subcore, stamps in enumerate(lanes):
+            wait, start, end = stamps[:3]
+            if not (origin <= wait <= start <= end and end):
+                raise ValueError(f"Invalid SFA timestamps for Q{query + 1}, AIV half {subcore}: {stamps[:3]}")
+            tasks.append(dict(core=query % cores, subcore=subcore, request=query // QUERIES + 1,
+                              q=query % QUERIES + 1, wait=wait - origin, start=start - origin,
+                              end=end - origin))
+    return tasks
+
+
 def write_v2_core_timeline(path, detail):
     """Draw individual score producers and the four-Q post service intervals."""
     rows = detail["rows"]
@@ -97,7 +110,8 @@ def write_v2_core_timeline(path, detail):
     core_count = detail["score_aics"]
     group_count = max(row["service"] for row in rows)
     width, left, track = 1420, 170, 1230
-    end = detail["last_commit"]
+    sfa_tasks = detail.get("sfa_tasks", [])
+    end = max(detail["last_commit"], max((task["end"] for task in sfa_tasks), default=0))
     fetch_tasks = detail.get("fetch_tasks", [])
     fetch_lanes = sorted({task["aiv"] for task in fetch_tasks})
     height = 144 + (core_count + group_count + len(fetch_lanes)) * 27
@@ -129,6 +143,16 @@ def write_v2_core_timeline(path, detail):
                              10, "#255db0" if lane % 2 == 0 else "#287e76",
                              str(request), f'AIV {lane} · 请求 #{request} · tile [{task.get("tile_begin", "?")}, '
                              f'{task.get("tile_end", "?")}) · 分片开工到分数发布'))
+        for task in sfa_tasks:
+            if task["core"] != core:
+                continue
+            lane_y = y + 11 * task["subcore"]
+            label = f'{task["request"]}/{task["q"]}'
+            if task["wait"] < task["start"]:
+                chart.append(bar(task["wait"], task["start"], lane_y, 10, "#697588", "",
+                                 f"请求/Q {label} · SFA 等 KV"))
+            chart.append(bar(task["start"], task["end"], lane_y, 10, "#8e3696", label,
+                             f"请求/Q {label} · SFA 开始到写回"))
     for group in range(1, group_count + 1):
         y = 54 + (core_count + group - 1) * 27
         chart.append(f'<text x="10" y="{y + 12}">Post 组 {group}</text>')
@@ -165,8 +189,8 @@ def write_v2_core_timeline(path, detail):
     if last_post < last_cq:
         chart.append(bar(last_post, last_cq, y, 14, "#376786", "等 CQ",
                          "最后一条 WQE 发布到最后一个 CQ 完成"))
-    if last_cq < end:
-        chart.append(bar(last_cq, end, y, 14, "#505e71", "提交",
+    if last_cq < detail["last_commit"]:
+        chart.append(bar(last_cq, detail["last_commit"], y, 14, "#505e71", "提交",
                          "最后一个 CQ 完成到最后一次状态发布"))
     chart.append("</svg>")
     path.write_text(
@@ -284,6 +308,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             valid = torch.from_numpy(published).to(device=device, dtype=view.valid.dtype)
         return gather_access_table(view, page_ids, valid=valid)
 
+    fused_sfa = getattr(config, "fused_sfa", False)
     attention = None
     if getattr(config, "with_sfa", False):
         from sfa_baseline import C8Attention
@@ -508,12 +533,21 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             source_rows = model_row_order.to(torch.int32)
             model_sources = torch.cat((source_rows * QUERIES, source_rows))
 
+        sfa_binding = sfa_dependencies = sfa_trace = None
+        if fused_sfa:
+            sfa_result = torch.empty((batch * QUERIES, attention.query.shape[1], 512),
+                                     device=device, dtype=attention.query.dtype)
+            sfa_dependencies = scratch((batch + fetch_cores, 32), fill=0)
+            scale_bits = struct.unpack("<I", struct.pack("<f", attention.scale))[0]
+            sfa_binding = words([attention.query.data_ptr(), attention.block_table.data_ptr(),
+                                 attention.query_ends.data_ptr(), sfa_result.data_ptr(), 0, scale_bits])
+
         inputs = (query, key, weights, qscale, kscale, qlength, klength, page_table, scores, ready, selected)
         work = (mapping, lru, pending, tokens, destinations, slots, status, misses, addresses, inverse)
         binding = words([*(tensor.data_ptr() for tensor in inputs), query_ends.data_ptr() if query_ends is not None else 0,
                          *(tensor.data_ptr() for tensor in work),
-                         0, 0,
-                         post_state.data_ptr(), 0,
+                         sfa_binding.data_ptr() if fused_sfa else 0, 0,
+                         post_state.data_ptr(), sfa_dependencies.data_ptr() if fused_sfa else 0,
                          TOKEN_BYTES | (output_stride << 32), resident | (lru_count << 32),
                          candidate_bitmap.data_ptr() if candidate_bitmap is not None else 0,
                          row_owners.data_ptr() if row_owners is not None else 0,
@@ -541,7 +575,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                           *model, 2, batch, size, history, config.aic_count, lanes, fetch_binding.data_ptr(), fetch_cores)
             if code:
                 raise RuntimeError(f"LIFetchV2 launch failed ({code})")
-            if attention is not None:
+            if fused_sfa:
+                attention_output = sfa_result
+            elif attention is not None:
                 attention_output = attention(output, slots)
 
         def reset():
@@ -642,6 +678,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if any(retained):
                 raise AssertionError("V2 fetched tokens again after committing the first replay")
             validate_gather(retained)
+        if fused_sfa:
+            native_attention = attention(output, slots)
+            torch.testing.assert_close(sfa_result.float().cpu(), native_attention.float().cpu(),
+                                       atol=0.006, rtol=0.025)
         if service_output:
             output_order = output_rows.long()
             selected = logical_out.cpu()[output_order].reshape(batch, QUERIES, TOPK)
@@ -655,9 +695,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         raw_output = output.cpu().reshape(-1, output_stride, slot_step, TOKEN_BYTES)
         if slot_step > 1 and bool(raw_output[:, :, 1:].any()):
             raise AssertionError("V2 wrote another layer's HBM lane")
-        output = raw_output[:, :, 0]
-        flat_output = output.reshape(-1, TOKEN_BYTES)
-        if owner_addressed and bool(output[1].any()):
+        checked_output = raw_output[:, :, 0]
+        flat_output = checked_output.reshape(-1, TOKEN_BYTES)
+        if owner_addressed and bool(checked_output[1].any()):
             raise AssertionError("URMA wrote into an unowned output partition")
         final_map = mapping.cpu()
         final_inverse = inverse.cpu()
@@ -774,6 +814,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             trace = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device)
             # The measured graph has been destroyed. Enable trace only for this extra replay.
             binding[POST_TRACE_WORD] = trace.data_ptr()
+            if fused_sfa:
+                sfa_trace = torch.zeros((batch * QUERIES, 2, 16), dtype=torch.int64, device=device)
+                sfa_binding[4] = sfa_trace.data_ptr()
             def replay_trace():
                 reset()
                 submit(stream)
@@ -816,6 +859,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     for lane, (published, begin, end, tile_begin, tile_end) in enumerate(values)
                     if published and origin <= begin <= end
                 ]
+                if sfa_trace is not None:
+                    cores = config.aic_count - lanes // 2 - (fetch_cores + 1) // 2
+                    detail["sfa_tasks"] = decode_sfa_trace(sfa_trace.cpu().tolist(), cores, origin)
                 timeline = diagnostic_folder / "v2_core_timeline.html"
                 write_v2_core_timeline(timeline, detail)
                 print(f"V2 per-core timeline: {timeline}", flush=True)
@@ -979,7 +1025,8 @@ def run_v2_bench(config, directory):
     if config.post_aiv_count + 2 * ((config.fetch_aiv_count + 1) // 2) >= 2 * aics:
         raise ValueError(f"lifetchv2 needs score AICs after reserving {config.post_aiv_count} Post AIVs and {config.fetch_aiv_count} Fetch AIVs; device has {aics} AICs")
     (library,) = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, headers=headers, soc=acl.get_soc_name(),
-                                 operator="lifetchv2")
+                                 operator="li_fetchv2_sfa" if getattr(config, "fused_sfa", False)
+                                 else "lifetchv2")
     if config.mode == "check" and config.operation == "real":
         sequence = ReplaySequence.from_snapshot(config.snapshot, max_batch=32)
     elif config.input == "real":
@@ -1017,7 +1064,7 @@ def run_v2_bench(config, directory):
         folder = directory / name
         progress(directory, f"LIFetchV2 {name}")
         case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library})
-        report = dict(with_sfa=getattr(case, "with_sfa", False), batch=case.batch, miss_percent=case.miss_percent, operator="lifetchv2", input=case.input,
+        report = dict(with_sfa=getattr(case, "with_sfa", False), batch=case.batch, miss_percent=case.miss_percent, operator="li_fetchv2_sfa" if getattr(case, "fused_sfa", False) else "lifetchv2", input=case.input,
                       history=case.history, resident=case.resident, post_aiv_count=case.post_aiv_count,
                       fetch_aiv_count=case.fetch_aiv_count, fetch_jettys_per_core=case.fetch_jettys_per_core,
                       fetch_inflight_total=case.fetch_inflight_total, fetch_pipeline_depth=case.fetch_pipeline_depth,

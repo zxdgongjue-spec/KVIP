@@ -578,6 +578,17 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                         reinterpret_cast<__gm__ uint32_t*>(ownerState->statusOutput) + decodeRows[row], status);
                     PipeBarrier<PIPE_ALL>();
                 }
+                if (args->sfaDependencies) {
+                    GlobalTensor<uint32_t> dependency;
+                    dependency.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->sfaDependencies) +
+                                               row * kPostWords);
+                    const uint32_t reads = control.GetValue(4);
+                    const uint32_t first = control.GetValue(16) & lifetchv2::kFetchOffsetMask;
+                    dependency.SetValue(1, reads + 1);
+                    dependency.SetValue(0, status ? lifetchv2::kSfaDependencyFailed : first + reads + 1);
+                    DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE,
+                        DcciDst::CACHELINE_OUT>(dependency[0]);
+                }
                 statusOut.SetValue(row * 32, status);
                 DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(statusOut[row * 32]);
                 countOut.SetValue(row * 32, status ? 0 : control.GetValue(4));
