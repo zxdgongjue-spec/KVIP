@@ -82,17 +82,36 @@ struct ScoreRow {
     uint64_t start;
 };
 
+LIFETCH_V2_DEVICE inline uint32_t ScoreTiles(uint32_t length) {
+    return length <= kLifetchTopK ? 0 : (length + kScoreTileTokens - 1) / kScoreTileTokens;
+}
+
+LIFETCH_V2_DEVICE inline uint32_t ScoreWaveTiles(uint32_t remaining) {
+    // Spread the first six chunks over three waves. Publish each of the last
+    // two chunks in its own wave, leaving a single chunk on the TopK tail.
+    return remaining > 2 * kScoreChunkTiles ? 2 * kScoreChunkTiles : kScoreChunkTiles;
+}
+
+LIFETCH_V2_DEVICE inline uint32_t MaxScoreTiles(uint32_t count, const uint32_t* lengths) {
+    uint32_t maxTiles = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t tiles = ScoreTiles(lengths[i]);
+        if (maxTiles < tiles) maxTiles = tiles;
+    }
+    return maxTiles;
+}
+
 // Stable shortest-first ordering from the balanced LIFetch score launch.
 // Keep the input lengths in row order so score and postprocessing use the same row IDs.
 LIFETCH_V2_DEVICE inline uint64_t OrderScoreRows(const RoundSchedule& schedule,
-    uint32_t round, const uint32_t* lengths, ScoreRow* ordered) {
+    uint32_t round, const uint32_t* lengths, ScoreRow* ordered,
+    uint32_t waveBegin, uint32_t waveTiles) {
     const uint32_t count = schedule.RowCount(round);
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t length = lengths[i];
-        // Every visible token is selected for short rows. Both the score
-        // producer and Post use this plan, so Post won't wait for a score.
-        const uint32_t tiles = length <= kLifetchTopK ? 0 :
-            length / kScoreTileTokens + (length % kScoreTileTokens != 0);
+        const uint32_t totalTiles = ScoreTiles(length);
+        const uint32_t remaining = totalTiles > waveBegin ? totalTiles - waveBegin : 0;
+        const uint32_t tiles = remaining < waveTiles ? remaining : waveTiles;
         uint32_t rank = i;
         while (rank && ordered[rank - 1].tiles > tiles) {
             ordered[rank] = ordered[rank - 1];
@@ -112,13 +131,13 @@ LIFETCH_V2_DEVICE inline uint64_t OrderScoreRows(const RoundSchedule& schedule,
 // adjacent cores share the same cut and the final tile is clipped by scoring.
 // Rotate the rounding of shared cuts so repeated shapes distribute the
 // alignment remainder without sorting or accumulating per-core load.
-LIFETCH_V2_DEVICE inline uint32_t ScoreAlignmentBias(uint32_t round) {
+LIFETCH_V2_DEVICE inline uint32_t ScoreAlignmentBias(uint32_t round, uint32_t align) {
     const uint32_t phase = round % 3;
-    return phase == 0 ? kScoreAlignmentTiles / 2 : phase == 1 ? 0 : kScoreAlignmentTiles - 1;
+    return phase == 0 ? align / 2 : phase == 1 ? 0 : align - 1;
 }
 
 LIFETCH_V2_DEVICE inline uint32_t ScoreBoundary(uint64_t total, uint32_t cores, uint32_t cut,
-    const ScoreRow& row, uint32_t bias) {
+    const ScoreRow& row, uint32_t bias, uint32_t align) {
     const uint64_t target = total * cut / cores;
     if (target <= row.start) {
         return 0;
@@ -127,7 +146,7 @@ LIFETCH_V2_DEVICE inline uint32_t ScoreBoundary(uint64_t total, uint32_t cores, 
         return row.tiles;
     }
     const uint64_t snapped =
-        (target - row.start + bias) / kScoreAlignmentTiles * kScoreAlignmentTiles;
+        (target - row.start + bias) / align * align;
     return snapped < row.tiles ? static_cast<uint32_t>(snapped) : row.tiles;
 }
 

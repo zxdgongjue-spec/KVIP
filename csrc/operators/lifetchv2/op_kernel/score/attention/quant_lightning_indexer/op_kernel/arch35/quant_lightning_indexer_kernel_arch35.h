@@ -354,7 +354,8 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScoreRange(
                         progress.SetValue(progressWord + 2, tick);
                         if (completed == lifetchv2::kScoreChunkTiles) progress.SetValue(progressWord + 3, tick);
                     }
-                    progress.SetValue(progressWord, completed);
+                    const uint32_t chunk = completed / lifetchv2::kScoreChunkTiles - 1;
+                    progress.SetValue(progressWord, progress.GetValue(progressWord) | (uint64_t{1} << chunk));
                     AscendC::DataCacheCleanAndInvalid<uint64_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
                         AscendC::DcciDst::CACHELINE_OUT>(progress[progressWord]);
                 }
