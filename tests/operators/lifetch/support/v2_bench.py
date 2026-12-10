@@ -41,8 +41,8 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups):
     previous_post = [origin] * groups
     rows = []
     for index, queries in enumerate(trace):
-        round_index, local = divmod(index, batch_per_round)
-        group = local % groups
+        round_index = index // batch_per_round
+        group = index % groups
         for phase in queries:
             ready, start, topk, lidu, post, cq, commit, score_start, score_end = phase[:9]
             if not 0 < score_start <= score_end == ready <= start <= topk <= lidu <= post <= cq <= commit:
@@ -816,8 +816,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 detail["follower_gather"] = dict(
                     group_ticks=[
                         sum(int(end - start) for row, (start, end) in enumerate(stamps)
-                            if (row % size) % groups == group)
-                        for group in range(min(groups, batch, size))
+                            if row % groups == group)
+                        for group in range(min(groups, batch))
                     ],
                     wqe_to_gather_done_ticks=(int(stamps[:, 1].max()) - last_wqe
                                               if last_wqe is not None else None),
