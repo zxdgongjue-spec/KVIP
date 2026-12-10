@@ -16,10 +16,10 @@ def test_post_groups_continue_across_score_rounds():
 def test_sfa_trace_rotates_requests_and_extends_chart(tmp_path):
     from v2_bench import decode_sfa_trace, sfa_overlap_summary, write_v2_core_timeline
 
-    stamps = [[[125 + q, 130 + q, 210 + q]] * 2 for q in range(8)]
+    stamps = [[[125 + 3*q, 130 + 3*q, 210 + q]] * 2 for q in range(8)]
     tasks = decode_sfa_trace(stamps, cores=3, origin=100)
     assert [task["core"] for task in tasks[::2]] == [0, 1, 2, 0, 1, 2, 0, 1]
-    assert tasks[-1] == dict(core=1, subcore=1, request=2, q=4, wait=32, start=37, end=117)
+    assert tasks[-1] == dict(core=1, subcore=1, request=2, q=4, wait=46, start=51, end=117)
 
     result = v2_timeline([[[105, 110, 115, 120, 125, 170, 180, 100, 105]] * 4],
                          [[4096] * 4], [0], batch_per_round=2, groups=4)
@@ -27,10 +27,12 @@ def test_sfa_trace_rotates_requests_and_extends_chart(tmp_path):
     timeline = tmp_path / "timeline.html"
     write_v2_core_timeline(timeline, result)
     html = timeline.read_text()
-    assert "请求/Q 2/4 · SFA 开始到写回 · 37 → 117" in html
+    assert "请求/Q 2/4 · SFA 开始到写回 · 51 → 117" in html
     assert "最后一个 CQ 完成到最后一次状态发布 · 70 → 80" in html
 
     overlap = sfa_overlap_summary(tasks, [{"published_at": 29}], cq_end=114)
+    assert overlap["q_launch_interval_p50"] == 9
+    assert overlap["q_launch_interval_no_wait_p50"] == 4
     assert (overlap["cores_started_before_cq"], overlap["q_started_before_cq"],
             overlap["q_finished_before_cq"], overlap["cq_to_last_sfa"]) == (3, 8, 5, 3)
 

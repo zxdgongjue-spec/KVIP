@@ -138,6 +138,10 @@ def summarize_v2(directory, config):
             lines.append(f"SFA on {role} groups | Q={stats['queries']} | "
                          f"first start={stats['first_sfa']} | last write={stats['last_sfa']} | "
                          f"per-Q wait/span p50={stats['q_wait_p50']}/{stats['q_span_p50']} ticks")
+            if stats["q_launch_interval_p50"] is not None:
+                lines.append(f"SFA on {role} groups | same-lane Q launch interval p50="
+                             f"{stats['q_launch_interval_p50']} ticks | "
+                             f"excluding next KV wait={stats['q_launch_interval_no_wait_p50']} ticks")
         if native_sfa := trace.get("native_sfa_only_graph"):
             lines.append(f"Native SFA only graph (µs) | p50={native_sfa['p50_us']:.2f} | "
                          f"p90={native_sfa['p90_us']:.2f} | N={native_sfa['samples']}")

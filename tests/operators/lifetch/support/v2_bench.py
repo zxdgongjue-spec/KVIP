@@ -116,6 +116,15 @@ def sfa_overlap_summary(tasks, score_producers, cq_end):
     li_end = max((producer["published_at"] for producer in score_producers), default=0)
     start = min(task["start"] for task in tasks)
     end = max(task["end"] for task in tasks)
+    by_lane = {}
+    for task in tasks:
+        by_lane.setdefault((task["core"], task["subcore"]), []).append(task)
+    launch_gaps, launch_gaps_without_wait = [], []
+    for lane_tasks in by_lane.values():
+        ordered = sorted(lane_tasks, key=lambda task: (task["request"], task["q"]))
+        for previous, current in zip(ordered, ordered[1:]):
+            launch_gaps.append(current["start"] - previous["start"])
+            launch_gaps_without_wait.append(current["wait"] - previous["start"])
     return dict(
         li_end=li_end, cq_end=cq_end, first_sfa=start, last_sfa=end, queries=len(queries),
         q_started_before_cq=sum(max(task["start"] for task in q) < cq_end for q in queries.values()),
@@ -123,6 +132,9 @@ def sfa_overlap_summary(tasks, score_producers, cq_end):
         cores_started_before_cq=len({q[0]["core"] for q in queries.values()
                                     if max(task["start"] for task in q) < cq_end}),
         cq_to_last_sfa=max(0, end - cq_end),
+        q_launch_interval_p50=int(np.median(launch_gaps)) if launch_gaps else None,
+        q_launch_interval_no_wait_p50=int(np.median(launch_gaps_without_wait))
+        if launch_gaps_without_wait else None,
         q_span_p50=int(np.median([max(t["end"] for t in q) - min(t["start"] for t in q)
                                   for q in queries.values()])),
         q_wait_p50=int(np.median([max(t["start"] - t["wait"] for t in q)
