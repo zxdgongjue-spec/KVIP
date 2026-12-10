@@ -233,28 +233,6 @@ def launch(config, directory):
                      environment=environment, show_case_details=config.mode not in ('bench', 'diagnose'))
 
 
-def configure_serial_lidu_vendor():
-    """Register the vendor beside the selected LIDU extension before CANN loads."""
-    module = "nanovllm_dsa_lidu_fused_batch_get_prepare_mtp"
-    spec = importlib.util.find_spec(module)
-    package = Path(spec.origin).resolve() if spec is not None and spec.origin else None
-    if package is None:
-        raise RuntimeError(f"Missing {module}. Build KVIP and source scripts/env.sh from that checkout.")
-    vendors = package.parents[2] / "_custom_opp" / "vendors"
-    libraries = list(vendors.glob("*/op_api/lib/libcust_opapi.so"))
-    if len(libraries) != 1:
-        raise RuntimeError(f"Expected one LIDU op-api library under {vendors} for {package}")
-    vendor = libraries[0].parents[2]
-    if not any("A5LiduFusedBatchGetPrepareMtp" in metadata.read_text()
-               for metadata in vendor.rglob("binary_info_config.json")):
-        raise RuntimeError(f"LIDU binary_info_config.json is missing the operator under {vendor}")
-    inherited = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
-    os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(
-        [str(vendor), *(path for path in inherited if path and Path(path).resolve() != vendor)]
-    )
-    print(f"Serial LIDU package={package} vendor={vendor}", flush=True)
-
-
 def run_config(path, shared_pool=None):
     """Internal worker protocol; the sole user-facing entry remains test_lifetch."""
     import json
@@ -312,8 +290,6 @@ def run_config(path, shared_pool=None):
         atomic_json(path.parent / 'checks.json', checks)
         atomic_json(path.parent / 'worker-result.json', dict(exit_code=code))
         return code
-    if getattr(config, "operator", "lifetch") == "lifetchv2" and config.mode in {"bench", "diagnose"}:
-        configure_serial_lidu_vendor()
     # This worker is already isolated and has selected packages in PYTHONPATH.
     import kvaf
     expected = config.kvaf_root / 'build-npu/python/kvaf'
@@ -436,14 +412,7 @@ def dispatch(config):
                         print(f'CHECK COVERAGE {name}: padding={phases.get("padding", "not_requested")} '
                               f'transfer={phases.get("transfer", [])}; source={source}', flush=True)
             stopped = not (directory / 'worker-result.json').is_file()
-            if getattr(job, "serial_get_backend", None):
-                for row in records:
-                    bandwidth = row.get("get_bandwidth", {})
-                    message = (f"{bandwidth['bytes']} B / {bandwidth['fetch_span_us']:.2f} µs = "
-                               f"{bandwidth['effective_gbps']:.2f} GB/s") if bandwidth else "N/A"
-                    if row.get("accepted"):
-                        print(f"{row['case']} | {job.serial_get_backend} | Get bandwidth {message}", flush=True)
-            if job.mode == 'diagnose' and not getattr(job, "serial_get_backend", None):
+            if job.mode == 'diagnose':
                 from diagnostics import summarize
                 diagnostic = summarize(directory, job)
                 if diagnostic['trace'] not in ('COMPLETE', 'UNAVAILABLE'):

@@ -5,22 +5,18 @@ import ctypes
 import hashlib
 import struct
 import sys
-import time
 
 import numpy as np
 from contextlib import contextmanager
 from types import SimpleNamespace
 
-from replay_barrier import replay_barrier
 from reporting import atomic_json, record_case_failure, timing_summary
 from workloads import BLOCK as PAGE, QUERIES, ROOT, TOKEN_BYTES, TOPK
-from workloads import ReplayPagePlan, ReplaySequence, SERIAL_GET_BACKENDS, configuration, validate_v2_geometry
+from workloads import ReplayPagePlan, ReplaySequence, configuration, validate_v2_geometry
 
 HEADS = 32
 DIM = 128
 POST_TRACE_WORD = 23
-GATHER_WORKERS = 5
-GATHER_WINDOW_CAPACITY = 65536
 
 
 class ReplayPayload:
@@ -244,40 +240,25 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             return owners[row] * output_stride + slots
         return target_pages[row, slots // PAGE].long() * PAGE + slots % PAGE
 
-    backend = getattr(config, "serial_get_backend", None)
-    if not backend:
-        launch = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch_model_fetch
-        launch.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_uint32] * 8 + [ctypes.c_void_p, ctypes.c_uint32]
-        launch.restype = ctypes.c_int
-        copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
-        copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
-                         ctypes.c_size_t, ctypes.c_int]
-        copy.restype = ctypes.c_int
-
+    launch = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch_model_fetch
+    launch.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_uint32] * 8 + [ctypes.c_void_p, ctypes.c_uint32]
+    launch.restype = ctypes.c_int
+    copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
+    copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+                     ctypes.c_size_t, ctypes.c_int]
+    copy.restype = ctypes.c_int
     get = kvaf.GetExecutionConfig("urma", "aiv", "direct")
     put = kvaf.PutExecutionConfig("urma", "aiv")
     binary_root = config.kvaf_root / "build-npu" / "bin"
 
-    def create_runtime(*, gather_read=False):
-        if backend:
-            transport, executor, algorithm = SERIAL_GET_BACKENDS[backend]
-            serial_get = kvaf.GetExecutionConfig(transport, executor, algorithm)
-            serial_put = kvaf.PutExecutionConfig(transport, "aiv")
-            return kvaf.NpuRuntime(
-                batch_get_token_bytes=TOKEN_BYTES, batch_get_tokens_per_block=PAGE,
-                device_id=config.device, transport_mode=transport, default_get=serial_get, default_put=serial_put,
-                get_resources=[(serial_get, kvaf.ExecutionResources())],
-            )
-        execution = kvaf.GetExecutionConfig("urma", "aicpu", "gather") if gather_read else get
-        resources = (kvaf.ExecutionResources(
-            cores=GATHER_WORKERS, request_capacity=min(batch * QUERIES * TOPK, GATHER_WINDOW_CAPACITY))
-            if gather_read else kvaf.ExecutionResources(
-                cores=fetch_cores, jettys=fetch_jettys,
-                kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o")))
+    def create_runtime(*, fused=True):
         return kvaf.NpuRuntime(
             batch_get_token_bytes=TOKEN_BYTES, batch_get_tokens_per_block=PAGE,
-            device_id=config.device, transport_mode="urma", default_get=execution, default_put=put,
-            get_resources=[(execution, resources)],
+            device_id=config.device, transport_mode="urma", default_get=get, default_put=put,
+            get_resources=[(get, kvaf.ExecutionResources(
+                cores=fetch_cores if fused else (2 if mixed else lanes),
+                jettys=fetch_jettys if fused else (2 if mixed else 1),
+                kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o")))],
             put_resources=[(put, kvaf.ExecutionResources(
                 cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_put_kernels.o")))],
         )
@@ -303,7 +284,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         return gather_access_table(view, page_ids, valid=valid)
 
     runtime = create_runtime()
-    if not backend and not callable(getattr(runtime, "get_graph_urma_resources", None)):
+    if not callable(getattr(runtime, "get_graph_urma_resources", None)):
         raise RuntimeError("Use the KVAF build with KVIP's URMA graph-resource binding")
     lease = table = graph = None
     cleanup_safe = True
@@ -318,20 +299,19 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             page_ids = torch.from_numpy(replay_pages.page_indices.astype(np.int64)).to(device)
         table = upload_pages(runtime)
         expanded = request_table(runtime, table)
-        if not backend:
-            offsets = torch.arange(PAGE, dtype=torch.int64, device=device) * TOKEN_BYTES
-            page_addresses = expanded.addresses.to(torch.int64).reshape(-1, 1) + offsets
-            addresses = page_addresses.masked_fill(expanded.valid.reshape(-1, 1) == 0, 0).reshape(batch, history)
-            if tail_capacity:
-                addresses[:, tail_begin:tail_end].zero_()
-            if mixed:
-                addresses[resident_row].zero_()
-            output = torch.zeros(((max(owners) + 1) * output_stride * slot_step, TOKEN_BYTES),
-                                 dtype=torch.uint8, device=device)
-            row_owners = (torch.tensor(owners, dtype=torch.int32, device=device)
-                          if owner_addressed or service_output else None)
-            tail_bounds = (torch.tensor([[tail_begin, tail_end]] * batch, dtype=torch.int32, device=device)
-                           if tail_capacity else None)
+        offsets = torch.arange(PAGE, dtype=torch.int64, device=device) * TOKEN_BYTES
+        page_addresses = expanded.addresses.to(torch.int64).reshape(-1, 1) + offsets
+        addresses = page_addresses.masked_fill(expanded.valid.reshape(-1, 1) == 0, 0).reshape(batch, history)
+        if tail_capacity:
+            addresses[:, tail_begin:tail_end].zero_()
+        if mixed:
+            addresses[resident_row].zero_()
+        output = torch.zeros(((max(owners) + 1) * output_stride * slot_step, TOKEN_BYTES),
+                             dtype=torch.uint8, device=device)
+        row_owners = (torch.tensor(owners, dtype=torch.int32, device=device)
+                      if owner_addressed or service_output else None)
+        tail_bounds = (torch.tensor([[tail_begin, tail_end]] * batch, dtype=torch.int32, device=device)
+                       if tail_capacity else None)
         def words(values):
             return torch.tensor(values, dtype=torch.int64, device=device)
 
@@ -415,21 +395,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             initial_map[row, ids] = torch.arange(count, dtype=torch.int32)
             initial_inverse[row, :count] = ids.to(torch.int32)
             max_seeded_slots = max(max_seeded_slots, count)
-            if not backend:
-                base = owners[row] * output_stride
-                output[base * slot_step:(base + count) * slot_step:slot_step].copy_(payload[row, ids].to(device))
-                if tail_capacity:
-                    tail_tokens = torch.arange(tail_begin, tail_end)
-                    tail_slots = (base + resident + tail_tokens % tail_capacity).to(device)
-                    output[tail_slots * slot_step] = payload[row, tail_tokens].to(device)
-        if backend:
-            serial = serial_benchmark(
-                config, torch, torch_npu, runtime, expanded, device, payload,
-                (query, key, weights, qscale, kscale, qlength, klength, page_table),
-                initial_map.to(device), initial_inverse.to(device), max_seeded_slots, resident, sparse_mode,
-                diagnostic_folder=diagnostic_folder,
-            )
-            return serial["timing"], serial["counts"]
+            base = owners[row] * output_stride
+            output[base * slot_step:(base + count) * slot_step:slot_step].copy_(payload[row, ids].to(device))
+            if tail_capacity:
+                tail_tokens = torch.arange(tail_begin, tail_end)
+                tail_slots = (base + resident + tail_tokens % tail_capacity).to(device)
+                output[tail_slots * slot_step] = payload[row, tail_tokens].to(device)
         scores = torch.empty((batch, QUERIES, history), dtype=torch.int16, device=device)
         ready = torch.empty((batch, 2 * config.aic_count, 16),
                             dtype=torch.int64, device=device)
@@ -641,16 +612,11 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         with torch.npu.graph(graph, stream=capture):
             submit(capture)
         capture.synchronize()
-        barrier = replay_barrier(getattr(config, "replay_case", None), "fused")
-        if barrier is None:
-            for _ in range(config.warmup):
-                reset()
-                graph.replay()
-                stream.synchronize()
-            times = replay_graph_samples(torch, graph, stream, reset, config.iterations)
-        else:
-            times = replay_graph_samples(torch, graph, stream, reset, config.warmup + config.iterations,
-                                         barrier=barrier, warmup=config.warmup)[config.warmup:]
+        for _ in range(config.warmup):
+            reset()
+            graph.replay()
+            stream.synchronize()
+        times = replay_graph_samples(torch, graph, stream, reset, config.iterations)
 
         counts = check_status("measured replay")
         validate_gather(counts)
@@ -790,21 +756,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             trace = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device)
             # The measured graph has been destroyed. Enable trace only for this extra replay.
             binding[POST_TRACE_WORD] = trace.data_ptr()
-            trace_barrier = replay_barrier(getattr(config, "replay_case", None), "fused-diagnostic")
-
-            def replay_trace(step):
+            def replay_trace():
                 reset()
-                if trace_barrier is None:
-                    submit(stream)
-                else:
-                    stream.synchronize()
-                    record_launch = trace_barrier(step, False)
-                    begin = time.monotonic_ns()
-                    submit(stream)
-                    record_launch(begin, time.monotonic_ns())
+                submit(stream)
                 stream.synchronize()
 
-            replay_trace(0)
+            replay_trace()
             trace_counts = check_status("diagnostic replay", diagnostic=True)
             detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups)
             first_fetch_aiv = 2 * (config.aic_count - (fetch_cores + 1) // 2)
@@ -842,7 +799,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 write_v2_core_timeline(timeline, detail)
                 print(f"V2 per-core timeline: {timeline}", flush=True)
                 trace[:, :, 15].fill_(1)
-                replay_trace(1)
+                replay_trace()
                 check_status("TopK diagnostic replay", diagnostic=True)
                 detail["topk_detail_ticks"] = [
                     [q[9:13] for q in row] for row in trace.cpu().tolist()
@@ -857,7 +814,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         # These cases validate V2 against an explicit slot layout or candidate list.
         if mixed or slot_case in {"candidate_hit", "extend_candidates", "owner_stride", "owner_interleaved", "abc_without_ddr", "short_decode"}:
             return None, None
-        runtime = create_runtime(gather_read=True)
+        runtime = create_runtime(fused=False)
         table = upload_pages(runtime)
         expanded = request_table(runtime, table)
         serial = serial_benchmark(
@@ -925,25 +882,9 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
         native.preferred[row].copy_(preferred)
         seed_native_bitmap(torch, native, row, policy.bitmap[0])
 
-    backend = getattr(config, "serial_get_backend", None)
-    acl_graph_factory = None
-    if backend:
-        from kvaf import AclGraph
-        acl_graph_factory = AclGraph
-    check_get = backend is None or backend not in {"aiv_direct", "ubmem_direct"}
     selected = None
     counts = None
-    bandwidth = {}
     initial_cpu = initial_map.cpu()
-    gather_stream = torch.npu.Stream(device=device)
-    resources = None
-
-    @contextmanager
-    def capture_scope(stream, submit):
-        nonlocal resources
-        with capture_native_get(runtime, stream, submit) as owner:
-            resources = owner
-            yield owner
 
     def call():
         nonlocal selected
@@ -971,11 +912,6 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
 
     def validate():
         nonlocal counts
-        if resources is None:
-            runtime.drain_get()
-        elif check_get:
-            for graph_lease in resources.leases:
-                runtime.check_batch_get_status(stream=gather_stream, graph_lease=graph_lease)
         counts = native.verify(selected, describe_mismatch=describe_mismatch)[:-1]
         rows = selected.cpu().reshape(config.batch, -1).long()
         demand = [ids[initial_cpu[row, ids] < 0].unique().numel() for row, ids in enumerate(rows)]
@@ -987,52 +923,18 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
         torch.npu.current_stream().synchronize()
         folder = diagnostic_folder / "serial"
         try:
-            profile = profile_graph_batch(torch, graph, calls=1, folder=folder, serial=True,
-                                          raw_accounting=bool(backend),
-                                          barrier=replay_barrier(config.replay_case, "serial-bandwidth") if backend else None)
-            verify()
-            if backend:
-                intervals = profile["intervals_us"].get("fetch", [])
-                if intervals:
-                    span = max(end for _, end in intervals) - min(begin for begin, _ in intervals)
-                    if span > 0:
-                        payload_bytes = sum(counts) * TOKEN_BYTES
-                        bandwidth.update(bytes=payload_bytes, fetch_span_us=span,
-                                         effective_gbps=payload_bytes / (1000 * span))
-                if not bandwidth:
-                    print(f"{backend}: no attributable Get device span; see {folder / 'trace.json'}", flush=True)
+            profile_graph_batch(torch, graph, calls=1, folder=folder, serial=True)
         except ValueError as error:
             atomic_json(folder / "profile_error.json", dict(error=str(error)))
-            verify()
+        verify()
 
-    # Gather graph resources are stream-bound. Keep prepare, capture, replay and
-    # status checks on one non-default stream.
-    torch.npu.current_stream().synchronize()
-    with torch.npu.stream(gather_stream):
-        result = measure_graph(torch, call, native.reset, validate, warmup=config.warmup,
-                               iterations=config.iterations, validate_each=False,
-                               capture_scope=capture_scope, capture_stream=gather_stream,
-                               acl_graph_factory=acl_graph_factory,
-                               barrier=replay_barrier(getattr(config, "replay_case", None), "serial"),
-                               diagnose=diagnose if diagnostic_folder is not None else None)
+    result = measure_graph(torch, call, native.reset, validate, warmup=config.warmup,
+                           iterations=config.iterations, validate_each=False,
+                           capture_scope=partial(capture_native_get, runtime),
+                           diagnose=diagnose if diagnostic_folder is not None else None)
     if result["correctness"] != "PASS":
         raise AssertionError(f"serial correctness failed: {result['failures']}")
-    if backend:
-        result["timing"]["get_bandwidth"] = bandwidth
-        if bandwidth:
-            print(f"{backend}: {bandwidth['bytes']} B / {bandwidth['fetch_span_us']:.2f} µs "
-                  f"= {bandwidth['effective_gbps']:.2f} GB/s (Get span, separate replay)", flush=True)
     return dict(timing=result["timing"], counts=counts)
-
-
-def require_serial_gather_build(kvaf_root):
-    cache = kvaf_root / "build-npu" / "CMakeCache.txt"
-    if cache.is_file() and "KVAF_ENABLE_AICPU_URMA:BOOL=OFF" in cache.read_text().splitlines():
-        raise RuntimeError(
-            f"Serial baseline requires URMA AICPU Gather Read, but {cache} has "
-            "KVAF_ENABLE_AICPU_URMA=OFF. Rebuild with "
-            "bash scripts/build.sh --with-aicpu --kvaf-root <KVAF checkout>."
-        )
 
 
 def run_v2_bench(config, directory):
@@ -1043,18 +945,13 @@ def run_v2_bench(config, directory):
     from kvip.runtime.build import build_libraries, kvaf_build_paths
     from kvip.runtime.device import query_device_resources
 
-    backend = getattr(config, "serial_get_backend", None)
-    if (backend is None or backend.startswith("aicpu")) and config.mode in {"bench", "diagnose"}:
-        require_serial_gather_build(config.kvaf_root)
     torch.npu.set_device(config.device)
-    aics = library = None
-    if not backend:
-        cann, headers = kvaf_build_paths(config.kvaf_root / "build-npu")
-        aics = query_device_resources(cann, config.device)["effective_aic"]
-        if config.post_aiv_count + 2 * ((config.fetch_aiv_count + 1) // 2) >= 2 * aics:
-            raise ValueError(f"lifetchv2 needs score AICs after reserving {config.post_aiv_count} Post AIVs and {config.fetch_aiv_count} Fetch AIVs; device has {aics} AICs")
-        (library,) = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, headers=headers, soc=acl.get_soc_name(),
-                                     operator="lifetchv2")
+    cann, headers = kvaf_build_paths(config.kvaf_root / "build-npu")
+    aics = query_device_resources(cann, config.device)["effective_aic"]
+    if config.post_aiv_count + 2 * ((config.fetch_aiv_count + 1) // 2) >= 2 * aics:
+        raise ValueError(f"lifetchv2 needs score AICs after reserving {config.post_aiv_count} Post AIVs and {config.fetch_aiv_count} Fetch AIVs; device has {aics} AICs")
+    (library,) = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, headers=headers, soc=acl.get_soc_name(),
+                                 operator="lifetchv2")
     if config.mode == "check" and config.operation == "real":
         sequence = ReplaySequence.from_snapshot(config.snapshot, max_batch=32)
     elif config.input == "real":
@@ -1091,7 +988,7 @@ def run_v2_bench(config, directory):
     for name, values, replay, pages in cases():
         folder = directory / name
         progress(directory, f"LIFetchV2 {name}")
-        case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library, "replay_case": name})
+        case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library})
         report = dict(batch=case.batch, miss_percent=case.miss_percent, operator="lifetchv2", input=case.input,
                       history=case.history, resident=case.resident, post_aiv_count=case.post_aiv_count,
                       fetch_aiv_count=case.fetch_aiv_count, fetch_jettys_per_core=case.fetch_jettys_per_core,
@@ -1112,12 +1009,11 @@ def run_v2_bench(config, directory):
         try:
             serial, counts = measure_v2_case(case, publish_v2, replay=replay, replay_pages=pages,
                                             stateful=getattr(config, "check_suite", None) == "stateful",
-                                            diagnostic_folder=folder if config.mode == "diagnose" or backend else None)
+                                            diagnostic_folder=folder if config.mode == "diagnose" else None)
         except Exception as error:
             record_case_failure(folder, error)
             raise
         if serial is not None:
-            report["serial_get_backend"] = backend or "urma_aicpu_gather"
             report["timing"]["native_chain"] = serial
             report["serial_misses"] = counts
         report.update(execution="COMPLETED", correctness="PASS")
