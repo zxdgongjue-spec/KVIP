@@ -14,8 +14,9 @@ constexpr uint32_t kMaxBatch = 32;
 constexpr uint32_t kScoreTileTokens = 128;
 constexpr uint32_t kScoreChunkTokens = 16384;
 constexpr uint32_t kScoreChunkTiles = kScoreChunkTokens / kScoreTileTokens;
+constexpr uint32_t kScoreChunksPerWave = 4;
 constexpr uint32_t kLifetchTopK = 2048;
-constexpr uint32_t kScoreAlignmentTiles = 16;
+constexpr uint32_t kScoreAlignmentTiles = 8;
 constexpr uint32_t kVectorsPerCube = 2;
 constexpr uint32_t kReadyWords = 16;  // One cache line per scoring AIV.
 
@@ -87,9 +88,12 @@ LIFETCH_V2_DEVICE inline uint32_t ScoreTiles(uint32_t length) {
 }
 
 LIFETCH_V2_DEVICE inline uint32_t ScoreWaveTiles(uint32_t remaining) {
-    // Spread the first six chunks over three waves. Publish each of the last
-    // two chunks in its own wave, leaving a single chunk on the TopK tail.
-    return remaining > 2 * kScoreChunkTiles ? 2 * kScoreChunkTiles : kScoreChunkTiles;
+    // Keep longer score ranges on the same pipeline. Separate only the
+    // final TopK block so Post can process the earlier blocks before it.
+    if (remaining <= kScoreChunkTiles) return kScoreChunkTiles;
+    const uint32_t beforeTail = (remaining - 1) / kScoreChunkTiles * kScoreChunkTiles;
+    constexpr uint32_t maxWave = kScoreChunksPerWave * kScoreChunkTiles;
+    return beforeTail < maxWave ? beforeTail : maxWave;
 }
 
 LIFETCH_V2_DEVICE inline uint32_t MaxScoreTiles(uint32_t count, const uint32_t* lengths) {

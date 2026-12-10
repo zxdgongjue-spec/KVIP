@@ -358,26 +358,28 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 const uint32_t tiles = (visible + tile - 1) / tile;
                 for (uint32_t wave = 0, start = 0; start < tiles; ++wave) {
                     const uint32_t width = ScoreWaveTiles(maxTiles - start);
-                    const uint32_t alignment = width == kScoreChunkTiles ?
-                        kScoreAlignmentTiles / 2 : kScoreAlignmentTiles;
+                    constexpr uint32_t alignment = kScoreAlignmentTiles;
                     const uint32_t bias = ScoreAlignmentBias(round + wave, alignment);
                     const uint64_t total = OrderScoreRows(schedule, round, lengths, ordered, start, width);
                     uint32_t rank = 0;
                     while (ordered[rank].row != row) ++rank;
-                    uint32_t masks[2]{};
+                    const uint32_t firstChunk = start / kScoreChunkTiles;
+                    const uint32_t limit = Shorter(start + width, tiles);
+                    const uint32_t lastChunk = (limit - 1) / kScoreChunkTiles;
+                    uint32_t masks[kScoreChunksPerWave]{};
                     uint32_t begin = 0;
                     for (uint32_t core = 0; core < scoreCores; ++core) {
                         const uint32_t end = ScoreBoundary(total, scoreCores, core + 1, ordered[rank], bias, alignment);
-                        if (end > begin && start + begin < tiles) {
-                            if (begin < kScoreChunkTiles) masks[0] |= 1U << core;
-                            if (end > kScoreChunkTiles && start + kScoreChunkTiles < tiles) masks[1] |= 1U << core;
+                        const uint32_t clippedEnd = Shorter(start + end, limit);
+                        if (clippedEnd > start + begin) {
+                            const uint32_t last = (clippedEnd - 1) / kScoreChunkTiles;
+                            for (uint32_t chunk = (start + begin) / kScoreChunkTiles; chunk <= last; ++chunk)
+                                masks[chunk - firstChunk] |= 1U << core;
                         }
                         begin = end;
                     }
-                    const uint32_t chunk = start / kScoreChunkTiles;
-                    bounds.SetValue(chunk, masks[0]);
-                    if (width > kScoreChunkTiles && start + kScoreChunkTiles < tiles)
-                        bounds.SetValue(chunk + 1, masks[1]);
+                    for (uint32_t chunk = firstChunk; chunk <= lastChunk; ++chunk)
+                        bounds.SetValue(chunk, masks[chunk - firstChunk]);
                     start += width;
                 }
                 PipeBarrier<PIPE_ALL>();

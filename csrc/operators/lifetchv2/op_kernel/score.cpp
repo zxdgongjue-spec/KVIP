@@ -104,8 +104,7 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         const uint32_t maxTiles = lifetchv2::MaxScoreTiles(count, lengths);
         for (uint32_t wave = 0, start = 0; start < maxTiles; ++wave) {
             const uint32_t width = lifetchv2::ScoreWaveTiles(maxTiles - start);
-            const uint32_t alignment = width == lifetchv2::kScoreChunkTiles ?
-                lifetchv2::kScoreAlignmentTiles / 2 : lifetchv2::kScoreAlignmentTiles;
+            constexpr uint32_t alignment = lifetchv2::kScoreAlignmentTiles;
             const uint32_t bias = lifetchv2::ScoreAlignmentBias(round + wave, alignment);
             const uint64_t total = lifetchv2::OrderScoreRows(schedule, round, lengths, rows, start, width);
             for (uint32_t i = 0; i < count; ++i) {
