@@ -24,7 +24,7 @@ __simd_vf__ inline void ChunkMax(__ubuf__ uint16_t* data, __ubuf__ uint16_t* res
 class ScoreTopK {
 public:
     static constexpr uint32_t kCount = kLifetchTopK;
-    static constexpr uint32_t kChunk = kScoreChunkTokens;
+    static constexpr uint32_t kChunk = 16384;
     static constexpr uint32_t kAlignment = 256;
 
     __aicore__ inline void Init(AscendC::TPipe& pipe) {
@@ -40,9 +40,8 @@ public:
         topk_.InitBuffers(storage, indices);
     }
 
-    template<class Progress>
     __aicore__ inline AscendC::LocalTensor<uint32_t> Select(
-        AscendC::GlobalTensor<uint16_t> input, uint32_t length, uint64_t* timing, AscendC::LocalTensor<uint16_t> firstChunk, Progress& progress) {
+        AscendC::GlobalTensor<uint16_t> input, uint32_t length, uint64_t* timing, AscendC::LocalTensor<uint16_t> firstChunk) {
         using namespace AscendC;
         auto indices = indices_.Get<uint32_t>();
         if (length <= kCount) {
@@ -59,24 +58,19 @@ public:
         auto scores = scores_.Get<uint16_t>();
         const uint32_t chunks = 1 + (length - 1) / kChunk;
         LocalTensor<uint16_t> staging[2]{firstChunk, otherChunk_.Get<uint16_t>()};
-        progress.Wait(0);
         SubmitCopy(input, length, 0, staging[0]);
-        bool prefetched = true;
         for (uint32_t i = 0; i < chunks; ++i) {
             auto current = staging[i % 2];
             const uint32_t remaining = length - i * kChunk;
             const uint32_t size = remaining < kChunk ? remaining : kChunk;
             const uint32_t prefix = i ? kCount : 0;
             const uint32_t aligned = (size + kAlignment - 1) / kAlignment * kAlignment;
-            if (!prefetched) {
-                progress.Wait(i);
-                SubmitCopy(input, length, i, current);
-            }
             const uint64_t loadBegin = timing ? GetSystemCycle() : 0;
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
             // Load the next block while the vector pipe reads this one.
-            prefetched = i + 1 < chunks && progress.Ready(i + 1);
-            if (prefetched) SubmitCopy(input, length, i + 1, staging[(i + 1) % 2]);
+            if (i + 1 < chunks) {
+                SubmitCopy(input, length, i + 1, staging[(i + 1) % 2]);
+            }
             if (size != aligned) {
                 const uint32_t copied = (size + 15) / 16 * 16;
                 if (copied < aligned) Duplicate(current[copied], uint16_t{0}, aligned - copied);

@@ -51,25 +51,6 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     auto args = reinterpret_cast<__gm__ const lifetchv2::ScoreBindings*>(bindings);
     const auto keyLengths = reinterpret_cast<__gm__ const uint32_t*>(args->keyLengths);
     const auto sources = reinterpret_cast<__gm__ const uint32_t*>(rowSources);
-    if (core >= schedule.scoreCores) {
-        if ASCEND_IS_AIV {
-            const auto fetch = reinterpret_cast<__gm__ const lifetchv2::FetchBindings*>(fetchBindings);
-            if (block >= schedule.FirstFetchVector()) {
-                const uint32_t lane = block - schedule.FirstFetchVector();
-                if (lane < fetchAivs) RunFetch(args, fetch, fetchAivs, lane);
-            } else if (block >= schedule.FirstPostVector()) {
-                const auto owners = reinterpret_cast<__gm__ const lifetchv2::OwnerStateLayout*>(ownerState);
-                const auto descriptors = reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather);
-                const uint32_t lane = block - schedule.FirstPostVector();
-                if (owners && (owners->tokenStride & lifetchv2::kCompactTokenMap)) {
-                    RunPost<int16_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch);
-                } else {
-                    RunPost<uint32_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch);
-                }
-            }
-        }
-        return;
-    }
     constexpr uint32_t heads = 32;
     constexpr uint32_t tile = lifetchv2::kScoreTileTokens;
     const QLITilingData tiling{batch, batch * kQueries, heads, kQueries, history, tile,
@@ -93,7 +74,9 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     }
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
-        const uint32_t scoreCores = schedule.scoreCores;
+        const uint32_t scoreCores = schedule.ScoreCores(round);
+        const uint32_t bias = lifetchv2::ScoreAlignmentBias(round);
+        if (core >= scoreCores) break;
         uint32_t lengths[lifetchv2::kMaxBatch];
         lifetchv2::ScoreRow rows[lifetchv2::kMaxBatch];
         const uint32_t count = schedule.RowCount(round);
@@ -101,46 +84,48 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         for (uint32_t i = 0; i < count; ++i) {
             lengths[i] = Shorter(keyLengths[first + i], history);
         }
-        const uint32_t maxTiles = lifetchv2::MaxScoreTiles(count, lengths);
-        for (uint32_t wave = 0, start = 0; start < maxTiles; ++wave) {
-            const uint32_t width = lifetchv2::ScoreWaveTiles(maxTiles - start);
-            constexpr uint32_t alignment = lifetchv2::kScoreAlignmentTiles;
-            const uint32_t bias = lifetchv2::ScoreAlignmentBias(round + wave, alignment);
-            const uint64_t total = lifetchv2::OrderScoreRows(schedule, round, lengths, rows, start, width);
-            for (uint32_t i = 0; i < count; ++i) {
-                const uint32_t begin = start + lifetchv2::ScoreBoundary(total, scoreCores, core, rows[i], bias, alignment);
-                const uint32_t end = start + lifetchv2::ScoreBoundary(total, scoreCores, core + 1, rows[i], bias, alignment);
-                if (begin == end) continue;
-                const uint32_t row = rows[i].row;
-                const uint32_t word = schedule.ReadyWord(row, block);
-                uint64_t scoreBegin = 0;
-                if ASCEND_IS_AIV {
-                    if (args->postTrace) {
-                        scoreBegin = ready.GetValue(word + 1);
-                        if (!scoreBegin) scoreBegin = GetSystemCycle();
-                    }
-                }
-                const uint32_t queryStart = sources ? sources[row] : row * kQueries;
-                const uint64_t pageBase = sources ? uint64_t(sources[batch + row] & 0xffffU) * pageStride :
-                    uint64_t(row) * tiling.maxBlockNumPerBatch;
-                score.ScoreRange(row, begin, end, queryStart, pageBase, weightStride, ready, word, scoreBegin);
-                if ASCEND_IS_AIV {
-                    if (args->postTrace) {
-                        const uint64_t tick = GetSystemCycle();
-                        ready.SetValue(word + 1, scoreBegin);
-                        ready.SetValue(word + 2, tick);
-                        if (end <= lifetchv2::kScoreChunkTiles) ready.SetValue(word + 3, tick);
-                    }
-                    const uint32_t chunk = (end - 1) / lifetchv2::kScoreChunkTiles;
-                    ready.SetValue(word, ready.GetValue(word) | (uint64_t{1} << chunk));
-                    DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(ready[word]);
-                }
+        const uint64_t total = lifetchv2::OrderScoreRows(schedule, round, lengths, rows);
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t begin = lifetchv2::ScoreBoundary(total, scoreCores, core, rows[i], bias);
+            const uint32_t end = lifetchv2::ScoreBoundary(total, scoreCores, core + 1, rows[i], bias);
+            if (begin == end) continue;
+            uint64_t scoreBegin = 0;
+            if ASCEND_IS_AIV {
+                if (args->postTrace) scoreBegin = GetSystemCycle();
             }
-            start += width;
+            const uint32_t row = rows[i].row;
+            const uint32_t queryStart = sources ? sources[row] : row * kQueries;
+            const uint64_t pageBase = sources ? uint64_t(sources[batch + row] & 0xffffU) * pageStride :
+                uint64_t(row) * tiling.maxBlockNumPerBatch;
+            score.ScoreRange(row, begin, end, queryStart, pageBase, weightStride);
+            if ASCEND_IS_AIV {
+                const uint32_t word = schedule.ReadyWord(rows[i].row, block);
+                if (args->postTrace) {
+                    ready.SetValue(word + 1, scoreBegin);
+                    ready.SetValue(word + 2, GetSystemCycle());
+                }
+                ready.SetValue(word, 1);
+                DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(ready[word]);
+            }
         }
     }
     pipe.Destroy();
-
+    if ASCEND_IS_AIV {
+        const auto fetch = reinterpret_cast<__gm__ const lifetchv2::FetchBindings*>(fetchBindings);
+        if (block >= schedule.FirstFetchVector()) {
+            const uint32_t lane = block - schedule.FirstFetchVector();
+            if (lane < fetchAivs) RunFetch(args, fetch, fetchAivs, lane);
+        } else if (block >= schedule.FirstPostVector()) {
+            const auto owners = reinterpret_cast<__gm__ const lifetchv2::OwnerStateLayout*>(ownerState);
+            const auto descriptors = reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather);
+            const uint32_t lane = block - schedule.FirstPostVector();
+            if (owners && (owners->tokenStride & lifetchv2::kCompactTokenMap)) {
+                RunPost<int16_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch);
+            } else {
+                RunPost<uint32_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch);
+            }
+        }
+    }
 #endif
 }
 

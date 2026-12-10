@@ -1,44 +1,25 @@
 #pragma once
 
 // Included by score.cpp's device implementation.
+constexpr uint32_t kReadyThreads = 64;
 constexpr uint32_t kTopK = lifetchv2::ScoreTopK::kCount;
 constexpr uint32_t kPostWords = lifetchv2::kPostLineWords;
-constexpr uint32_t kChunkMaskWord = 32;
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void PollScoreChunk(
-    __gm__ uint64_t* flags, __ubuf__ uint32_t* coreMasks, uint32_t chunk) {
-    const uint32_t core = AscendC::Simt::GetThreadIdx();
-    const uint32_t bit = uint32_t{1} << chunk;
-    bool ready = true;
-    if (coreMasks[chunk] & (uint32_t{1} << core)) {
-        const uint32_t words = lifetchv2::kReadyWords;
-        ready = (asc_ldcg(flags + 2 * core * words) & asc_ldcg(flags + (2 * core + 1) * words) & bit) != 0;
-    }
+// As in V1 terminal/parallel_post.h, four Q lanes publish private results,
+// claim misses by lowest query index, then publish a row-wide read plan.
+__simt_vf__ __aicore__ LAUNCH_BOUND(kReadyThreads) inline void ReadScoreReady(
+    __gm__ uint64_t* flags, uint32_t producers, __ubuf__ uint64_t* clocks, bool trace, uint64_t activeMask) {
+    const uint32_t producer = AscendC::Simt::GetThreadIdx();
+    const bool active = producer < producers && (activeMask & (uint64_t{1} << producer));
+    auto line = flags + producer * lifetchv2::kReadyWords;
+    const bool ready = !active || asc_ldcg(line) != 0;
     const uint32_t mask = asc_ballot(ready);
-    if (!core) coreMasks[kChunkMaskWord] = mask;
+    if (producer % 32 == 0) clocks[2 * producers + producer / 32] = mask;
+    if (trace && active && ready) {
+        clocks[2 * producer] = asc_ldcg(line + 1);
+        clocks[2 * producer + 1] = asc_ldcg(line + 2);
+    }
 }
-
-struct ScoreChunkProgress {
-    __gm__ uint64_t* flags;
-    AscendC::LocalTensor<uint32_t> bounds;
-    __gm__ lifetchv2::PostTrace* trace;
-
-    __aicore__ bool Ready(uint32_t chunk) {
-        using namespace AscendC;
-        Simt::VF_CALL<PollScoreChunk>(Simt::Dim3{32,1,1}, flags,
-            reinterpret_cast<__ubuf__ uint32_t*>(bounds.GetPhyAddr()), chunk);
-        PipeBarrier<PIPE_ALL>();
-        return bounds.GetValue(kChunkMaskWord) == UINT32_MAX;
-    }
-
-    __aicore__ void Wait(uint32_t chunk) {
-        while (!Ready(chunk)) {}
-        if (trace && !chunk) {
-            trace->ready = AscendC::GetSystemCycle();
-            trace->start = trace->ready;
-        }
-    }
-};
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void AwaitPostStage(
     __gm__ uint32_t* state, uint32_t stage, uint32_t lanes, __ubuf__ uint32_t* control) {
@@ -307,14 +288,14 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     ScoreTopK select;
     select.Init(pipe);
     TBuf<TPosition::VECCALC> work, postBuffer;
-    pipe.InitBuffer(work, 96 * sizeof(uint32_t));
+    pipe.InitBuffer(work, (2 * kReadyThreads + 2) * sizeof(uint64_t));
     // TopK stages a full score chunk here before LIDU reuses the buffer.
     constexpr uint32_t scoreChunkBytes = ScoreTopK::kChunk * sizeof(uint16_t);
     constexpr uint32_t postScratchBytes = 3 * kTopK * sizeof(uint32_t);
     pipe.InitBuffer(postBuffer, scoreChunkBytes > postScratchBytes ? scoreChunkBytes : postScratchBytes);
     auto control = work.Get<uint32_t>();
     auto controlUb = reinterpret_cast<__ubuf__ uint32_t*>(control.GetPhyAddr());
-    auto bounds = control[32];
+    auto clocks = work.Get<uint64_t>();
     auto post = postBuffer.Get<uint32_t>();
     auto packed = post[2 * kTopK];
     auto workspace = select.MissBitmap();
@@ -341,65 +322,62 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
-        const uint32_t scoreCores = schedule.scoreCores;
+        const uint32_t scoreCores = schedule.ScoreCores(round);
+        const uint32_t bias = ScoreAlignmentBias(round);
+        const uint32_t producers = scoreCores * lifetchv2::kVectorsPerCube;
         uint32_t lengths[kMaxBatch];
         ScoreRow ordered[kMaxBatch];
         for (uint32_t i = 0; i < n; ++i) lengths[i] = Shorter(keyLengths[first + i], history);
-        const uint32_t maxTiles = MaxScoreTiles(n, lengths);
+        const uint64_t total = OrderScoreRows(schedule, round, lengths, ordered);
         for (uint32_t local = group; local < n; local += groups) {
             const uint32_t row = first + local, index = row * kQueries + q;
             const uint32_t length = lengths[local];
             auto state = allState + row * kStateWords;
             auto own = state + q * kPostWords;
             auto timings = trace ? trace + index : nullptr;
-            const uint32_t visible = q < queryLengths[row] ?
-                (queryEnds ? Shorter(length, queryEnds[index]) : length) : 0;
-            if (visible > kTopK) {
-                const uint32_t tiles = (visible + tile - 1) / tile;
-                for (uint32_t wave = 0, start = 0; start < tiles; ++wave) {
-                    const uint32_t width = ScoreWaveTiles(maxTiles - start);
-                    constexpr uint32_t alignment = kScoreAlignmentTiles;
-                    const uint32_t bias = ScoreAlignmentBias(round + wave, alignment);
-                    const uint64_t total = OrderScoreRows(schedule, round, lengths, ordered, start, width);
-                    uint32_t rank = 0;
-                    while (ordered[rank].row != row) ++rank;
-                    const uint32_t firstChunk = start / kScoreChunkTiles;
-                    const uint32_t limit = Shorter(start + width, tiles);
-                    const uint32_t lastChunk = (limit - 1) / kScoreChunkTiles;
-                    uint32_t masks[kScoreChunksPerWave]{};
-                    uint32_t begin = 0;
-                    for (uint32_t core = 0; core < scoreCores; ++core) {
-                        const uint32_t end = ScoreBoundary(total, scoreCores, core + 1, ordered[rank], bias, alignment);
-                        const uint32_t clippedEnd = Shorter(start + end, limit);
-                        if (clippedEnd > start + begin) {
-                            const uint32_t last = (clippedEnd - 1) / kScoreChunkTiles;
-                            for (uint32_t chunk = (start + begin) / kScoreChunkTiles; chunk <= last; ++chunk)
-                                masks[chunk - firstChunk] |= 1U << core;
-                        }
-                        begin = end;
-                    }
-                    for (uint32_t chunk = firstChunk; chunk <= lastChunk; ++chunk)
-                        bounds.SetValue(chunk, masks[chunk - firstChunk]);
-                    start += width;
-                }
-                PipeBarrier<PIPE_ALL>();
+            uint32_t rank = 0;
+            while (ordered[rank].row != row) ++rank;
+            // Match the scorer's snapped boundaries, including empty shards.
+            uint64_t active = 0;
+            uint32_t previous = 0;
+            for (uint32_t core = 0; core < scoreCores; ++core) {
+                const uint32_t next = ScoreBoundary(total, scoreCores, core + 1, ordered[rank], bias);
+                if (previous != next) active |= uint64_t{3} << (2 * core);
+                previous = next;
+            }
+            if (active) {
+                do {
+                    Simt::VF_CALL<ReadScoreReady>(Simt::Dim3{kReadyThreads,1,1},
+                        readyFlags + schedule.ReadyWord(row, 0), producers,
+                        reinterpret_cast<__ubuf__ uint64_t*>(clocks.GetPhyAddr()), timings != nullptr, active);
+                    PipeBarrier<PIPE_ALL>();
+                } while (clocks.GetValue(2 * producers) != UINT32_MAX ||
+                         clocks.GetValue(2 * producers + 1) != UINT32_MAX);
             }
             if (timings) {
                 const uint64_t now = GetSystemCycle();
-                timings->ready = now;
-                timings->start = now;
-                // The diagnostic reader replaces these using final producer timestamps.
-                timings->scoreBegin = now;
-                timings->scoreEnd = now;
+                uint64_t start = now, end = 0;
+                for (uint32_t producer = 0; producer < producers; ++producer) {
+                    if (!(active & (uint64_t{1} << producer))) continue;
+                    const uint64_t low = clocks.GetValue(2 * producer);
+                    const uint64_t high = clocks.GetValue(2 * producer + 1);
+                    if (low < start) start = low;
+                    if (high > end) end = high;
+                }
+                timings->ready = end ? end : now;
+                timings->scoreBegin = start;
+                timings->scoreEnd = timings->ready;
+                timings->start = GetSystemCycle();
             }
-            ScoreChunkProgress progress{readyFlags + schedule.ReadyWord(row, 0), bounds, timings};
+            const uint32_t visible = q < queryLengths[row] ?
+                (queryEnds ? Shorter(length, queryEnds[index]) : length) : 0;
             const uint32_t valid = Shorter(visible, kTopK);
             const uint64_t qBase = uint64_t(index) * kTopK;
             const uint64_t selectedBaseOffset = modelRows ? uint64_t(modelRows[index]) * kTopK : qBase;
             if (modelRows) modelBases[row] = selectedBaseOffset;
             const bool topkDetail = timings && timings->topkDetail;
             uint64_t topkTicks[3]{};
-            auto ids = select.Select(scores[uint64_t(index) * stride], visible, topkDetail ? topkTicks : nullptr, post.ReinterpretCast<uint16_t>(), progress);
+            auto ids = select.Select(scores[uint64_t(index) * stride], visible, topkDetail ? topkTicks : nullptr, post.ReinterpretCast<uint16_t>());
             const auto writeBegin = topkDetail ? GetSystemCycle() : 0;
             const auto idsUb = reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr());
             const uint64_t rowBase = uint64_t(row) * kRowTopK;
@@ -567,7 +545,6 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     addresses, status ? 0U : unique, uint32_t(outputBase), slotStep, pages, ddrTokenStride,
                     fetch, schedule.fetchAivs, schedule.batch, controlUb + 16);
                 PipeBarrier<PIPE_ALL>();
-                if (timings) timings->fifoAt = GetSystemCycle();
             }
             if (!status && !q && count) {
                 const auto threads = Simt::Dim3{kLiduThreads,1,1};

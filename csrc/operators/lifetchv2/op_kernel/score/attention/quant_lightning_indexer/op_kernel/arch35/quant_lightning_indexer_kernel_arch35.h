@@ -62,8 +62,7 @@ public:
                                 __gm__ uint8_t *workspace,
                                 const QLITilingData *__restrict tiling, TPipe *tPipe);
     __aicore__ inline void ScoreRange(uint32_t row, uint32_t begin, uint32_t end,
-        uint32_t queryStart, uint64_t pageTableOffset, uint32_t weightStride, AscendC::GlobalTensor<uint64_t> progress,
-        uint32_t progressWord, uint64_t scoreBegin);
+        uint32_t queryStart, uint64_t pageTableOffset, uint32_t weightStride);
 
 
     // =================================类型定义区=================================
@@ -306,8 +305,7 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::CalcRunInfo(uint32_t l
 
 template <typename QLIT>
 __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScoreRange(
-    uint32_t row, uint32_t begin, uint32_t end, uint32_t queryStart, uint64_t pageTableOffset, uint32_t weightStride, AscendC::GlobalTensor<uint64_t> progress,
-        uint32_t progressWord, uint64_t scoreBegin)
+    uint32_t row, uint32_t begin, uint32_t end, uint32_t queryStart, uint64_t pageTableOffset, uint32_t weightStride)
 {
     sourceQueryStart = queryStart;
     sourcePageTableOffset = pageTableOffset;
@@ -345,20 +343,6 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScoreRange(
                 matmulService.ComputeMm1(info);
             } else {
                 vectorService.ProcessVec1(info);
-                const uint32_t completed = tile + 1;
-                if (group == lastGroup && completed < end && completed % lifetchv2::kScoreChunkTiles == 0) {
-                    PipeBarrier<PIPE_ALL>();
-                    if (scoreBegin) {
-                        const uint64_t tick = AscendC::GetSystemCycle();
-                        progress.SetValue(progressWord + 1, scoreBegin);
-                        progress.SetValue(progressWord + 2, tick);
-                        if (completed == lifetchv2::kScoreChunkTiles) progress.SetValue(progressWord + 3, tick);
-                    }
-                    const uint32_t chunk = completed / lifetchv2::kScoreChunkTiles - 1;
-                    progress.SetValue(progressWord, progress.GetValue(progressWord) | (uint64_t{1} << chunk));
-                    AscendC::DataCacheCleanAndInvalid<uint64_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
-                        AscendC::DcciDst::CACHELINE_OUT>(progress[progressWord]);
-                }
             }
         }
     }

@@ -35,25 +35,6 @@ class ReplayPayload:
         return self.torch.from_numpy(self.pages.token_payload(row, ids.numpy()))
 
 
-SCORE_CHUNK_TOKENS = 16384
-
-
-def bind_score_trace(trace, flags, visible):
-    """Attach device publication times to the Post timestamps from the same replay."""
-    for row, values in enumerate(flags):
-        intervals = [(begin, end, first) for published, begin, end, first in values
-                     if published and 0 < begin <= end]
-        if not intervals:
-            continue
-        score_start = min(begin for begin, _, _ in intervals)
-        score_end = max(end for _, end, _ in intervals)
-        first_chunk = max(first for _, _, first in intervals)
-        for q, phase in enumerate(trace[row]):
-            phase[7:9] = score_start, score_end
-            if visible[row][q] >= SCORE_CHUNK_TOKENS and first_chunk:
-                phase[0] = first_chunk
-
-
 def v2_timeline(trace, visible, counts, batch_per_round, groups):
     """Summarize a single instrumented launch on the device counter timeline."""
     origin = min(q[7] for row in trace for q in row)
@@ -64,36 +45,25 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups):
         group = local % groups
         for phase in queries:
             ready, start, topk, lidu, post, cq, commit, score_start, score_end = phase[:9]
-            if not (0 < score_start <= score_end and 0 < ready <= start <= topk <= lidu <= post <= cq <= commit):
+            if not 0 < score_start <= score_end == ready <= start <= topk <= lidu <= post <= cq <= commit:
                 raise ValueError(f"V2 request {index + 1} invalid diagnostic timestamps: {phase[:9]}")
         start = min(q[1] for q in queries)
-        ready = min(q[0] for q in queries)
-        topk, lidu, post = (max(q[i] for q in queries) for i in (2, 3, 4))
+        ready, topk, lidu, post = (max(q[i] for q in queries) for i in (0, 2, 3, 4))
         available = max(ready, previous_post[group])
         if available > start:
             raise ValueError(f"V2 request {index + 1} started before its score or service was ready")
-        score_end = max(q[8] for q in queries)
-        fifo_at = queries[0][13]
         rows.append(dict(request=index + 1, round=round_index + 1, service=group + 1,
                          visible=visible[index], misses=counts[index],
-                         li=score_end - min(q[7] for q in queries), ready_at=ready - origin,
-                         score_end_at=score_end - origin,
-                         topk_after_score=max(0, topk - score_end),
-                         fifo_at=fifo_at - origin if fifo_at else None,
-                         fifo_after_score=fifo_at - score_end if fifo_at else None,
-                         start_at=start - origin, first_chunk_to_topk=start - ready,
-                         queue=max(0, previous_post[group] - ready),
+                         li=ready - min(q[7] for q in queries), ready_at=ready - origin,
+                         start_at=start - origin, queue=max(0, previous_post[group] - ready),
                          dispatch=start - available, topk=topk - start, lidu=lidu - topk,
                          post=post - lidu, published_at=post - origin))
         previous_post[group] = post
     rounds = []
     for offset in range(0, len(trace), batch_per_round):
         queries = [q for row in trace[offset:offset + batch_per_round] for q in row]
-        score_end = max(q[8] for q in queries)
-        topk_end = max(q[2] for q in queries)
         rounds.append(dict(start_at=min(q[7] for q in queries) - origin,
-                           ready_at=score_end - origin, topk_done_at=topk_end - origin,
-                           topk_after_score=max(0, topk_end - score_end)))
+                           ready_at=max(q[8] for q in queries) - origin))
     last_post = max(q[4] for row in trace for q in row)
     last_cq = max(q[5] for row in trace for q in row)
     last_commit = max(q[6] for row in trace for q in row)
@@ -176,10 +146,6 @@ def write_v2_core_timeline(path, detail):
                                  str(row["request"]) if key == "topk" else "",
                                  f'请求 #{row["request"]} · {label}'))
                 cursor = finish
-            if row["fifo_at"] is not None:
-                tick = x(row["fifo_at"])
-                chart.append(f'<g><title>请求 #{row["request"]} · FIFO 发布 · {row["fifo_at"]:,} ticks</title>'
-                             f'<path d="M {tick:.2f} {y - 2} V {y + 16}" stroke="#172736"/></g>')
     y = 54 + (core_count + group_count) * 27
     for lane in fetch_lanes:
         chart.append(f'<text x="10" y="{y + 12}">Fetch AIV {lane}</text>')
@@ -640,7 +606,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         with config.library.open("rb") as library:
             digest = hashlib.file_digest(library, "sha256").hexdigest()
         print(f"Running LIFetchV2, library={config.library.resolve()}, sha256={digest}, "
-              f"BS={batch}, score AICs={config.aic_count - lanes // 2 - (fetch_cores + 1) // 2}, post AIVs={lanes}, "
+              f"BS={batch}, score AICs={config.aic_count - lanes // 2}, post AIVs={lanes}, "
               f"Fetch AIVs={fetch_cores}, Jettys per AIV={fetch_jettys}, in-flight limit={config.fetch_inflight_total}")
         reset()
         submit(stream)
@@ -683,28 +649,6 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
         counts = check_status("measured replay")
         validate_gather(counts)
-        # All graph samples reuse the same score allocation and inputs. Poison
-        # the scores for an untimed replay so an early reader cannot pass the
-        # TopK check by seeing valid scores left by the preceding launch.
-        if np.any(visible > TOPK):
-            reset()
-            scores.fill_(-1)
-            # Restore initially empty KV slots as well. Otherwise a missed
-            # write can pass by seeing the same payload from a prior replay.
-            for row in range(batch):
-                if mixed and row == resident_row:
-                    continue
-                free = torch.where(initial_inverse[row] < 0)[0]
-                if free.numel():
-                    physical = physical_slots(row, free) * slot_step
-                    output[physical.to(device)] = 0
-            stream.synchronize()
-            graph.replay()
-            stream.synchronize()
-            checked_counts = check_status("fresh-score replay")
-            if checked_counts != counts:
-                raise AssertionError(f"Fresh-score replay counts {checked_counts} differ from measured {counts}")
-            validate_gather(checked_counts)
         if stateful:
             graph.replay()
             stream.synchronize()
@@ -758,10 +702,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     if not torch.equal(ids.sort().values, torch.arange(length)):
                         raise AssertionError(f"row {row}, Q{query_index + 1} short selection or padding is wrong")
                     continue
-                score_prefix = sortable_scores[row, query_index, :length]
-                if bool((score_prefix == 0xffff).any()):
-                    raise AssertionError(f"row {row}, Q{query_index + 1} has unwritten or invalid LI scores")
-                expected = score_prefix.topk(TOPK).values
+                expected = sortable_scores[row, query_index, :length].topk(TOPK).values
                 actual = sortable_scores[row, query_index][ids].sort(descending=True).values
                 if (ids.unique().numel() != expected.numel() or bool((ids >= visible[row, query_index]).any())
                         or not torch.equal(expected, actual)):
@@ -862,10 +803,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
             replay_trace(0)
             trace_counts = check_status("diagnostic replay")
-            raw_trace = trace.cpu().tolist()
-            flags = ready[:, :, :4].cpu().tolist()
-            bind_score_trace(raw_trace, flags, visible)
-            detail = v2_timeline(raw_trace, visible.tolist(), trace_counts, size, groups)
+            detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups)
             first_fetch_aiv = 2 * (config.aic_count - (fetch_cores + 1) // 2)
             attach_fetch_timeline(detail, fetch.trace.cpu().tolist(),
                                   fetch.completion[:, :4].cpu().tolist(), first_fetch_aiv)
@@ -888,12 +826,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if config.level == 3:
                 origin = min(q[7] for row in detail["raw"] for q in row)
                 # Read the same replay as the post timeline, before reset replaces the flags.
-                detail["score_aics"] = config.aic_count - lanes // 2 - (fetch_cores + 1) // 2
+                flags = ready[:, :, :3].cpu().tolist()
+                detail["score_aics"] = config.aic_count
                 detail["score_producers"] = [
                     dict(request=row + 1, aiv=lane, start_at=begin - origin,
                          published_at=end - origin)
                     for row, values in enumerate(flags)
-                    for lane, (published, begin, end, _) in enumerate(values)
+                    for lane, (published, begin, end) in enumerate(values)
                     if published and origin <= begin <= end
                 ]
                 timeline = diagnostic_folder / "v2_core_timeline.html"

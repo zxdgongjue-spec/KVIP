@@ -104,18 +104,15 @@ def summarize_v2(directory, config):
             measured = json.loads(report.read_text())
             lines.append(f"Measured unique misses | serial={sum(measured['serial_misses'])} | "
                          f"V2={sum(measured['v2_misses'])}")
-        lines.append('Round | Request | Service | Visible Q1/Q2/Q3/Q4 | Miss | LI span | First chunk ready | Start at | '
-                     'Queued behind prior Post | Dispatch gap | TopK+write | LIDU | Validate+plan | Plan at | Score end at | TopK after score | FIFO after score')
+        lines.append('Round | Request | Service | Visible Q1/Q2/Q3/Q4 | Miss | LI span | Ready at | Start at | '
+                     'Queued behind prior Post | Dispatch gap | TopK+write | LIDU | Validate+plan | Plan at')
         for row in trace['rows']:
             fields = [row['round'], row['request'], row['service'], '/'.join(map(str, row['visible'])),
                       *[row[name] for name in ('misses', 'li', 'ready_at', 'start_at', 'queue', 'dispatch',
-                                               'topk', 'lidu', 'post', 'published_at', 'score_end_at', 'topk_after_score', 'fifo_after_score')]]
+                                               'topk', 'lidu', 'post', 'published_at')]]
             lines.append(' | '.join(map(str, fields)))
         lines.append('LI rounds (start → ready): ' + ', '.join(
             f"{row['start_at']}→{row['ready_at']}" for row in trace['rounds']))
-        if all('topk_after_score' in row for row in trace['rounds']):
-            lines.append('TopK tail after LI per round (ticks): ' + ', '.join(
-                str(row['topk_after_score']) for row in trace['rounds']))
         lines.append(f"Last WQE at {trace['last_post']} | WQE→last CQ {trace['cq_tail']} | "
                      f"CQ→last status {trace['commit_tail']} | Last status at {trace['last_commit']}")
         if "first_wqe_to_last_cq" in trace:
