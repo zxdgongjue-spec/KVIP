@@ -140,7 +140,7 @@ def configuration(argv=None):
             command.add_argument('--input', choices=('synthetic', 'real'), default='synthetic')
             command.add_argument(
                 '--post-group-policy', choices=('rr', 'second-slot-lpt'), default='rr',
-                help='LIFetchV2 PostGroup mapping; second-slot-lpt is restricted to B8/BPR8/PostAIV16 Prefetch-OFF',
+                help='LIFetchV2 PostGroup mapping; second-slot-lpt supports B8/BPR4 or BPR8/PostAIV16 Prefetch-OFF',
             )
             # None distinguishes absent arguments from explicitly supplied defaults on real input.
             command.add_argument('--miss-percent', type=miss_values if mode == 'bench' else float)
@@ -253,10 +253,10 @@ def configuration(argv=None):
             if (args.mode in ('bench', 'diagnose') and
                     args.post_group_policy == 'second-slot-lpt'):
                 if (args.input != 'synthetic' or args.batches != (8,) or
-                        args.batch_per_round != 8 or args.post_aiv_count != 16 or
+                        args.batch_per_round not in (4, 8) or args.post_aiv_count != 16 or
                         args.prefetch_tokens != 0 or args.key_lengths is None):
                     parser.error(
-                        'second-slot-lpt requires synthetic B8, BPR8, PostAIV16, '
+                        'second-slot-lpt requires synthetic B8, BPR4/BPR8, PostAIV16, '
                         'explicit key-lengths, and Prefetch-OFF'
                     )
                 if any(

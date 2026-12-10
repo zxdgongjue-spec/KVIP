@@ -108,10 +108,16 @@ LIFETCH_V2_POST_DEVICE inline bool BuildSecondSlotLptMap(
 
 LIFETCH_V2_POST_DEVICE inline bool IsSecondSlotLptGeometry(
     const RoundSchedule& schedule) {
-    return schedule.batch == kPostGroupLptRowCount &&
+    const bool bpr4 =
+        schedule.batchPerRound == kPostGroupLptGroupCount &&
+        schedule.RoundCount() == 2;
+    const bool bpr8 =
         schedule.batchPerRound == kPostGroupLptRowCount &&
-        schedule.postAivs == kPostGroupLptGroupCount * kScoreMaxQueries &&
         schedule.RoundCount() == 1;
+
+    return schedule.batch == kPostGroupLptRowCount &&
+        (bpr4 || bpr8) &&
+        schedule.postAivs == kPostGroupLptGroupCount * kScoreMaxQueries;
 }
 
 }  // namespace lifetchv2

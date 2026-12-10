@@ -17,6 +17,29 @@ void Check(bool ok, const char* message) {
 }  // namespace
 
 int main() {
+    lifetchv2::RoundSchedule bpr4{};
+    Check(lifetchv2::MakeRoundSchedule(8, 4, 32, 16, bpr4),
+          "B8/BPR4 schedule must be accepted");
+    Check(lifetchv2::IsSecondSlotLptGeometry(bpr4),
+          "B8/BPR4 must enable Second Slot LPT");
+    Check(bpr4.RoundCount() == 2,
+          "BPR4 must execute two rounds");
+    Check(bpr4.ScoreCores(0) == 32 &&
+          bpr4.ScoreCores(1) == 24,
+          "BPR4 Score AIC allocation mismatch");
+
+    lifetchv2::RoundSchedule bpr8{};
+    Check(lifetchv2::MakeRoundSchedule(8, 8, 32, 16, bpr8),
+          "B8/BPR8 schedule must be accepted");
+    Check(lifetchv2::IsSecondSlotLptGeometry(bpr8),
+          "B8/BPR8 must preserve original LPT geometry");
+
+    lifetchv2::RoundSchedule bpr2{};
+    Check(lifetchv2::MakeRoundSchedule(8, 2, 32, 16, bpr2),
+          "BPR2 base schedule must remain legal");
+    Check(!lifetchv2::IsSecondSlotLptGeometry(bpr2),
+          "BPR2 must not enable Second Slot LPT");
+
     const uint32_t visible[8][4] = {
         {131072, 131072, 131072, 131072},
         {65536, 65536, 65536, 65536},
@@ -65,6 +88,7 @@ int main() {
           "out-of-range visibility must trigger RR fallback");
 
     std::cout << "POST_GROUP_LPT_TESTS_PASS h16_second_slot=1 "
+                 "bpr4_geometry=1 bpr8_geometry=1 bpr2_rejected=1 "
                  "uniform_rr_fallback=1 range_guard=1\n";
     return 0;
 }
