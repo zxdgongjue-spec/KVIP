@@ -262,7 +262,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     select.Init(pipe);
     TBuf<TPosition::VECCALC> work, postBuffer;
     pipe.InitBuffer(work, (2 * kReadyThreads + 2) * sizeof(uint64_t));
-    pipe.InitBuffer(postBuffer, 3 * kTopK * sizeof(uint32_t));
+    // TopK stages a full score chunk here before LIDU reuses the buffer.
+    constexpr uint32_t scoreChunkBytes = ScoreTopK::kChunk * sizeof(uint16_t);
+    constexpr uint32_t postScratchBytes = 3 * kTopK * sizeof(uint32_t);
+    pipe.InitBuffer(postBuffer, scoreChunkBytes > postScratchBytes ? scoreChunkBytes : postScratchBytes);
     auto control = work.Get<uint32_t>();
     auto controlUb = reinterpret_cast<__ubuf__ uint32_t*>(control.GetPhyAddr());
     auto clocks = work.Get<uint64_t>();

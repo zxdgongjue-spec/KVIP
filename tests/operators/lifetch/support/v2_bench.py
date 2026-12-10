@@ -749,12 +749,50 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             miss = initial_map[row][hot_tokens] < 0
             if candidate_bitmap is not None:
                 miss |= torch.isin(initial_map[row][hot_tokens], candidates)
-            if (token.numel() != np.minimum(visible[row], TOPK).sum() or not torch.all(token < history)
-                    or not torch.all((hot_slots >= 0) & (hot_slots < resident))
-                    or counts[row] != hot_tokens[miss].unique().numel()
-                    or not torch.equal(flat_output[physical_slots(row, slot)], payload[row, token])
-                    or not torch.equal(final_map[row][hot_tokens].long(), hot_slots)):
-                raise AssertionError(f"row {row} failed TopK bounds, deduplication or fetched KV check")
+            expected_entries = int(np.minimum(visible[row], TOPK).sum())
+            if token.numel() != expected_entries:
+                raise AssertionError(f"row {row} TopK entries: got {token.numel()}, expected {expected_entries}")
+            if not torch.all((hot_slots >= 0) & (hot_slots < resident)):
+                bad = hot_slots[(hot_slots < 0) | (hot_slots >= resident)]
+                raise AssertionError(f"row {row} invalid hot slots: {bad[:8].tolist()}")
+            expected_misses = hot_tokens[miss].unique().numel()
+            if counts[row] != expected_misses:
+                raise AssertionError(f"row {row} deduplicated reads: got {counts[row]}, expected {expected_misses}")
+            if not torch.equal(final_map[row][hot_tokens].long(), hot_slots):
+                raise AssertionError(f"row {row} committed token-to-slot differs from Post output")
+            physical = physical_slots(row, slot)
+            wrong = (flat_output[physical] != payload[row, token]).any(dim=-1)
+            if bool(wrong.any()):
+                round_index = row // size
+                count = counts[row]
+                round_first = round_index * size
+                start = sum(counts[round_first:row])
+                packed = slice(start, start + count)
+                round_plan = fetch.compact_remote.flatten().narrow(
+                    0, round_first * QUERIES * TOPK, (min(batch, round_first + size) - round_first) * QUERIES * TOPK)
+                round_slots = fetch.compact_slots.flatten().narrow(0, round_first * QUERIES * TOPK, round_plan.numel())
+                ids = tokens[row].flatten()[:count].cpu().long()
+                assigned = destinations[row].flatten()[:count].cpu().long()
+                expected_slots = physical_slots(row, assigned) * slot_step
+                row_addresses = addresses[owners[row] if owner_state is not None else row]
+                if mixed:
+                    expected_addresses = row_addresses[ids // PAGE].cpu() + ids.remainder(PAGE) * TOKEN_BYTES
+                else:
+                    expected_addresses = row_addresses[ids].cpu()
+                plan_slots = fetch.slots[row, :count].cpu().long()
+                plan_remote = fetch.remote[row, :count].cpu()
+                completed = fetch.completion[round_index, :, 1:3].cpu().tolist()
+                first_bad = torch.where(wrong)[0][:8]
+                bad_items = list(zip(token[first_bad].tolist(), slot[first_bad].tolist()))
+                raise AssertionError(
+                    f"row {row} fetched KV differs for {int(wrong.sum())}/{token.numel()} entries; "
+                    f"sample (token, slot)={bad_items}; expected_misses={expected_misses}; "
+                    f"HBM plan source={torch.equal(plan_remote, expected_addresses)}, "
+                    f"destination={torch.equal(plan_slots, expected_slots)}; "
+                    f"Direct compact source={torch.equal(round_plan[packed].cpu(), plan_remote)}, "
+                    f"destination={torch.equal(round_slots[packed].cpu().long(), plan_slots)}; "
+                    f"Fetch receipts (error, reads)={completed}"
+                )
             unique_tokens = hot_tokens.unique()
             assigned = final_map[row][unique_tokens].long()
             prior_slots = initial_map[row][unique_tokens]
