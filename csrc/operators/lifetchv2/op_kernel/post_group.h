@@ -6,7 +6,7 @@ constexpr uint32_t kTopK = lifetchv2::ScoreTopK::kCount;
 constexpr uint32_t kPostWords = lifetchv2::kPostLineWords;
 
 // As in V1 terminal/parallel_post.h, four Q lanes publish private results,
-// claim misses by lowest query index, and only the winning lane emits WQEs.
+// claim misses by lowest query index, then publish a row-wide read plan.
 __simt_vf__ __aicore__ LAUNCH_BOUND(kReadyThreads) inline void ReadScoreReady(
     __gm__ uint64_t* flags, uint32_t producers, __ubuf__ uint64_t* clocks, bool trace, uint64_t activeMask) {
     const uint32_t producer = AscendC::Simt::GetThreadIdx();
@@ -192,16 +192,16 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
     asc_threadfence();
 }
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void LoadPostChunk(
+// A prepared read contains the fields that do not depend on a particular SQ.
+__simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void StoreFetchPlan(
     __gm__ uint32_t* tokens, __gm__ uint32_t* destinations, __gm__ uint64_t* addresses,
-    uint32_t count, uint32_t outputBase, uint32_t slotStep, __gm__ int32_t* pages, __ubuf__ uint32_t* slots,
-    __ubuf__ uint32_t* lo, __ubuf__ uint32_t* hi, uint32_t ddrTokenStride) {
+    uint32_t count, uint32_t outputBase, uint32_t slotStep, __gm__ int32_t* pages,
+    uint32_t ddrTokenStride, __gm__ uint64_t* remote, __gm__ uint32_t* outputSlots) {
     for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < count; i += 256) {
-        const uint64_t address = V2DdrAddress(addresses, asc_ldcg(tokens + i), ddrTokenStride);
-        slots[i] = uint32_t(V2OutputSlot(pages, asc_ldcg(destinations + i), outputBase, slotStep));
-        lo[i] = uint32_t(address);
-        hi[i] = uint32_t(address >> 32);
+        asc_stcg(remote + i, V2DdrAddress(addresses, asc_ldcg(tokens + i), ddrTokenStride));
+        asc_stcg(outputSlots + i, uint32_t(V2OutputSlot(pages, asc_ldcg(destinations + i), outputBase, slotStep)));
     }
+    asc_threadfence();
 }
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void PublishServiceStatus(
@@ -220,26 +220,12 @@ __aicore__ inline void WriteServiceSlots(const __gm__ lifetchv2::OwnerStateLayou
     }
 }
 
-__aicore__ inline uint64_t DrainPostRequest(
-    __gm__ const lifetchv2::UrmaEntity* entity, __gm__ lifetchv2::UrmaQueueState* queue,
-    __gm__ lifetchv2::PostTrace* receipt) {
-    const auto completion = DrainQueue(entity, queue, 1);
-    if (receipt) {
-        receipt->requestCq = AscendC::GetSystemCycle();
-        lifetchv2::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(receipt), sizeof(*receipt));
-    }
-    if (completion.error) {
-        queue->poisoned = 1;
-        queue->last_error = completion.error;
-    }
-    return completion.error;
-}
-
 template<typename Slot>
 __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const __gm__ lifetchv2::GatherBindings* gather,
     const __gm__ lifetchv2::OwnerStateLayout* ownerState,
-    const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history, uint32_t tailStride, const __gm__ uint32_t* sources) {
+    const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history, uint32_t tailStride,
+    const __gm__ uint32_t* sources, const __gm__ lifetchv2::FetchBindings* fetch) {
     using namespace AscendC;
     using namespace lifetchv2;
     const uint32_t group = lane / kQueries, q = lane % kQueries;
@@ -276,15 +262,13 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     select.Init(pipe);
     TBuf<TPosition::VECCALC> work, postBuffer;
     pipe.InitBuffer(work, (2 * kReadyThreads + 2) * sizeof(uint64_t));
-    pipe.InitBuffer(postBuffer, (4 * kTopK + 32) * sizeof(uint32_t));
+    pipe.InitBuffer(postBuffer, 3 * kTopK * sizeof(uint32_t));
     auto control = work.Get<uint32_t>();
     auto controlUb = reinterpret_cast<__ubuf__ uint32_t*>(control.GetPhyAddr());
     auto clocks = work.Get<uint64_t>();
     auto post = postBuffer.Get<uint32_t>();
-    auto lo = post, hi = post[kTopK], dest = post[2 * kTopK], cfg = post[3 * kTopK];
-    auto packed = post[3 * kTopK + 32];
+    auto packed = post[2 * kTopK];
     auto workspace = select.MissBitmap();
-    auto templateWords = reinterpret_cast<__gm__ uint32_t*>(args->templates) + lane * 32;
 
     GlobalTensor<uint16_t> scores;
     scores.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(args->scores));
@@ -303,19 +287,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     auto readyFlags = reinterpret_cast<__gm__ uint64_t*>(args->ready);
     auto allState = reinterpret_cast<__gm__ uint32_t*>(args->postState);
     auto trace = reinterpret_cast<__gm__ PostTrace*>(args->postTrace);
-    auto jetty = reinterpret_cast<__gm__ const JettyBinding*>(args->jettys) + lane;
-    auto entity = reinterpret_cast<__gm__ const UrmaEntity*>(jetty->entity);
-    const auto leaderEntity = reinterpret_cast<__gm__ const UrmaEntity*>((jetty - q)->entity);
-    auto queue = reinterpret_cast<__gm__ UrmaQueueState*>(jetty->queue);
-    if (!q) CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
-    const uint64_t initialHead = q ? 0 : queue->sq_producer_index;
-    bool queueInitialized = q || queue->initialized;
-    // V1 packs one request per Jetty. V2 owns this SQ across multiple
-    // requests. Keep its authoritative head on the submitting AIV; the
-    // packer's SIMT GM load is not ordered with scalar queue-head stores.
-    uint64_t nextHead = initialHead;
-    uint64_t retiredHead = initialHead, windowError = 0;
-    uint32_t pendingRow = kMaxBatch;
+    const auto leaderEntity = reinterpret_cast<__gm__ const KvafBatchGetDirectUrmaEntity*>(fetch->entities);
     uint32_t rowErrors[kMaxBatch]{}, rowMisses[kMaxBatch]{};
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
@@ -438,7 +410,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), misses, q, pending,
                     reinterpret_cast<__ubuf__ uint32_t*>(packed.GetPhyAddr()), controlUb,
                     state + kCursorLine * kPostWords, lru, capacity, args->resident, tokens, destinations,
-                    templateWords, reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()), state);
+                    state);
                 PipeBarrier<PIPE_ALL>();
                 unique = control.GetValue(13);
                 status |= control.GetValue(8);
@@ -461,21 +433,12 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             const uint32_t begin = unique * q / kQueries;
             const uint32_t count = unique * (q + 1) / kQueries - begin;
-            if (!status && !q && queue->poisoned) {
-                status = static_cast<uint32_t>(lifetchv2::LiduStatus::TransportFailure);
-            }
-            if (!status && !q && unique) {
-                const uint32_t depth = entity->sq_depth;
-                const uint64_t used = nextHead - retiredHead;
-                const auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
-                if (depth < 2 || (depth & (depth - 1)) || entity->cq_depth < 2 ||
-                    used >= depth || unique >= depth - used) {
-                    status = static_cast<uint32_t>(lifetchv2::LiduStatus::QueueCapacity);
-                } else if (!tokenBytes || args->resident > args->outputStride ||
-                           (!pages && (outputEnd > entity->local_hbm_size / tokenBytes ||
-                           outputEnd > UINT32_MAX / tokenBytes)) || entity->remote_host_ddr_size < tokenBytes) {
-                    status = invalid;
-                }
+            if (!status && !q && unique &&
+                (!tokenBytes || args->resident > args->outputStride ||
+                 (!pages && (outputEnd > leaderEntity->local_hbm_size / tokenBytes ||
+                             outputEnd > UINT32_MAX / tokenBytes)) ||
+                 leaderEntity->remote_host_ddr_size < tokenBytes)) {
+                status = static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
             }
             // PackUniqueLocal already joins mapping publication across the Q lanes.
             // Output slots are scratch until all lanes validate and submit.
@@ -511,18 +474,17 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 }
             }
             if (timings) timings->liduDone = GetSystemCycle();
-            // Do not overwrite a victim if any of this row's queues or addresses
-            // are invalid. All four lanes validate before any rings its doorbell.
+            // Every lane validates its assigned addresses before the row
+            // becomes available to Fetch.
             PublishPost(own, Validated, status, count);
             WaitPost(state, Validated, kQueries, control);
             for (uint32_t i = 0; i < kQueries; ++i) status |= control.GetValue(i);
-            // The leader sends the dense list. Each lane installs its own
-            // slice after validation; final status is gated on leader CQ.
+            // Each lane installs its own slice. Fetch owns the queues, and
+            // final status is gated on the round's completion receipts.
             auto inverse = reinterpret_cast<__gm__ uint32_t*>(args->slotToToken) + uint64_t(tableRow) * inverseStride;
-            uint64_t firstWqe = 0, loadTicks = 0, submitTicks = 0;
             const bool installFollowerSlots = !status && q && count;
             // Descriptor conversion reads the validated plan. Start it alongside
-            // the leader's WQE construction before installing this lane's map slice.
+            // the leader's HBM plan writes before installing this lane's map slice.
             if (gather && q == 1) {
                 const auto start = trace ? GetSystemCycle() : 0;
                 const bool finalRow = local + groups >= n &&
@@ -548,71 +510,13 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     args->resident, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
             }
-            const bool waitPreviousRound = !q && round && local == group;
-            const bool stageOnly = waitPreviousRound || pendingRow != kMaxBatch;
-            const uint64_t requestHead = nextHead;
             if (!status && !q && unique) {
-                // Ordinary AIV Get shares these cursors and resets them on first use.
-                if (!queueInitialized) {
-                    queue->magic = kQueueMagic;
-                    queue->initialized = 1;
-                    queueInitialized = true;
-                }
-                uint32_t sent = 0;
-                while (sent < unique) {
-                    const uint32_t chunk = Shorter(unique - sent, kTopK);
-                    const uint64_t loadBegin = timings ? GetSystemCycle() : 0;
-                    Simt::VF_CALL<LoadPostChunk>(Simt::Dim3{256,1,1}, tokens + sent, destinations + sent,
-                        addresses, chunk, uint32_t(outputBase), slotStep, pages,
-                        reinterpret_cast<__ubuf__ uint32_t*>(dest.GetPhyAddr()),
-                        reinterpret_cast<__ubuf__ uint32_t*>(lo.GetPhyAddr()),
-                        reinterpret_cast<__ubuf__ uint32_t*>(hi.GetPhyAddr()), ddrTokenStride);
-                    PipeBarrier<PIPE_ALL>();
-                    const uint64_t submitBegin = timings ? GetSystemCycle() : 0;
-                    if (timings) loadTicks += submitBegin - loadBegin;
-                    SubmitTerminalWqes(jetty, tokenBytes, dest, workspace, lo, hi,
-                        cfg, requestHead + sent, chunk, sent + chunk == unique,
-                        !stageOnly, timings ? &firstWqe : nullptr);
-                    if (timings) submitTicks += GetSystemCycle() - submitBegin;
-                    sent += chunk;
-                }
-            }
-            const uint64_t stagedAt = timings && !q && !status && unique && stageOnly ? GetSystemCycle() : 0;
-            // Staged SQ writes are invisible to the NIC until the doorbell.
-            if (!q && pendingRow != kMaxBatch && (waitPreviousRound || (!status && unique))) {
-                windowError = DrainPostRequest(entity, queue, trace ? trace + pendingRow * kQueries : nullptr);
-                pendingRow = kMaxBatch;
-                if (!windowError) retiredHead = nextHead;
-            }
-            if (waitPreviousRound) {
-                const uint32_t prev = schedule.FirstRow(round - 1);
-                const uint32_t prevCount = schedule.RowCount(round - 1);
-                const uint32_t last = prev + group + (prevCount - 1 - group) / groups * groups;
-                PublishPost(allState + last * kStateWords, RoundDrained, rowErrors[last], rowMisses[last],
-                            uint32_t(windowError));
-                for (uint32_t g = 0; g < groups && g < prevCount; ++g) {
-                    const uint32_t peer = prev + g + (prevCount - 1 - g) / groups * groups;
-                    WaitPost(allState + peer * kStateWords, RoundDrained, 1, control);
-                }
-            }
-            if (!q && windowError && !status) status = static_cast<uint32_t>(LiduStatus::TransportFailure);
-            if (!status && !q && unique) {
-                if (stageOnly) {
-                    PublishStagedWqes(entity, queue, requestHead, unique, timings ? &firstWqe : nullptr);
-                }
-                nextHead = requestHead + unique;
-                pendingRow = row;
-            }
-            if (timings) {
-                timings->postDone = GetSystemCycle();
-                timings->firstWqe = firstWqe;
-                timings->requestCq = 0;
-                GlobalTensor<uint32_t> line;
-                line.SetGlobalBuffer(own);
-                line.SetValue(TraceLoadTicks, uint32_t(loadTicks));
-                line.SetValue(TraceSubmitTicks, uint32_t(submitTicks));
-                line.SetValue(TraceStagedLow, uint32_t(stagedAt));
-                line.SetValue(TraceStagedHigh, uint32_t(stagedAt >> 32));
+                const uint32_t offset = row * kFetchRequestsPerRow;
+                Simt::VF_CALL<StoreFetchPlan>(Simt::Dim3{256,1,1}, tokens, destinations,
+                    addresses, unique, uint32_t(outputBase), slotStep, pages, ddrTokenStride,
+                    reinterpret_cast<__gm__ uint64_t*>(fetch->plan.remoteAddresses) + offset,
+                    reinterpret_cast<__gm__ uint32_t*>(fetch->plan.outputSlots) + offset);
+                PipeBarrier<PIPE_ALL>();
             }
             if (!status && !q && count) {
                 const auto threads = Simt::Dim3{kLiduThreads,1,1};
@@ -622,37 +526,28 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     args->resident, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
             }
+            if (timings) {
+                timings->postDone = GetSystemCycle();
+            }
             PublishPost(own, Posted, status, !q && !status ? unique : 0);
             WaitPost(state, Posted, kQueries, control);
             rowErrors[row] = control.GetValue(0) | control.GetValue(1) |
                 control.GetValue(2) | control.GetValue(3);
-            // The leader owns all WQEs for this request.
+            // The leader publishes the number of valid reads for this row.
             rowMisses[row] = control.GetValue(4);
-        }
-        // Leaders without a next-round row must still publish this receipt.
-        if (!q && group < n && (round + 1 == schedule.RoundCount() || group >= schedule.RowCount(round + 1))) {
-            if (pendingRow != kMaxBatch) {
-                windowError = DrainPostRequest(entity, queue, trace ? trace + pendingRow * kQueries : nullptr);
-                pendingRow = kMaxBatch;
-                if (!windowError) retiredHead = nextHead;
-            }
-            const uint32_t last = first + group + (n - 1 - group) / groups * groups;
-            PublishPost(allState + last * kStateWords, RoundDrained, rowErrors[last], rowMisses[last],
-                        uint32_t(windowError));
         }
     }
 
-    const uint64_t cqDone = trace ? GetSystemCycle() : 0;
-    if (!q) CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
-    auto groupCompletion = allState + group * kStateWords;
-    uint32_t cqError = uint32_t(windowError);
-    if (!q && !cqError && queue->poisoned) cqError = uint32_t(queue->last_error);
-    if (!q) {
-        PublishPost(groupCompletion, Completed, rowErrors[group], rowMisses[group], cqError);
-    } else {
-        WaitPost(groupCompletion, Completed, 1, control);
-        cqError = control.GetValue(8);
+    uint32_t fetchErrors[kMaxBatch]{};
+    auto receipts = reinterpret_cast<__gm__ uint32_t*>(fetch->completion);
+    for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
+        for (uint32_t core = 0; core < schedule.fetchAivs; ++core) {
+            WaitPost(receipts + (round * schedule.fetchAivs + core) * kPostWords, Completed, 1, control);
+            const uint32_t error = control.GetValue(0);
+            if (!fetchErrors[round]) fetchErrors[round] = error;
+        }
     }
+    const uint64_t cqDone = trace ? GetSystemCycle() : 0;
     GlobalTensor<uint32_t> statusOut, countOut;
     statusOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->rowStatus));
     countOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->missCounts));
@@ -660,10 +555,11 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
         for (uint32_t local = group; local < n; local += groups) {
             const uint32_t row = first + local, index = row * kQueries + q;
+            const uint32_t cqError = fetchErrors[round];
             const uint32_t total = rowMisses[row];
             uint32_t status = rowErrors[row];
             if (total && cqError) status |= static_cast<uint32_t>(LiduStatus::TransportFailure);
-            if (!q && row != group) {
+            if (!q) {
                 PublishPost(allState + row * kStateWords, Completed, rowErrors[row], total, cqError);
             }
             if (modelRows) {
@@ -685,7 +581,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             if (trace) {
                 trace[index].cqDone = cqDone;
                 trace[index].commitDone = GetSystemCycle();
-                CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(trace + index), sizeof(*trace));
+                GlobalTensor<uint64_t> line;
+                line.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(trace + index));
+                DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(line[0]);
             }
             if (!q) {
                 statusOut.SetValue(row * 32, status);

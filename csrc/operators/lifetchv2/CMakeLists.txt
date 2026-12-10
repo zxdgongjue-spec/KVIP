@@ -11,7 +11,7 @@ set(ASCEND_CANN_PACKAGE_PATH /usr/local/Ascend/cann CACHE PATH "CANN installatio
 include("${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
 ascendc_library(lifetchv2 STATIC op_kernel/score.cpp)
 ascendc_include_directories(lifetchv2 PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${KVAF_INCLUDE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/op_kernel/score/attention/quant_lightning_indexer/op_kernel")
 # The SIMD VF call stack must sit beyond the TPipe-owned UB tensors.
 ascendc_compile_options(lifetchv2 PRIVATE -O2 -g --cce-auto-sync=off

@@ -67,26 +67,46 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups):
     last_post = max(q[4] for row in trace for q in row)
     last_cq = max(q[5] for row in trace for q in row)
     last_commit = max(q[6] for row in trace for q in row)
-    wqe_rounds = []
-    previous_cq = origin
-    for offset in range(0, len(trace), batch_per_round):
-        leaders = [row[0] for row in trace[offset:offset + batch_per_round] if row[0][13]]
-        if not leaders:
-            continue
-        first_wqe = min(q[13] for q in leaders)
-        last_wqe = max(q[4] for q in leaders)
-        last_round_cq = max(q[14] for q in leaders)
-        if any(not q[13] <= q[4] <= q[14] for q in leaders) or first_wqe < previous_cq:
-            raise ValueError(f"V2 WQE round {offset // batch_per_round + 1} overlaps the preceding CQ")
-        previous_cq = last_round_cq
-        wqe_rounds.append(dict(round=offset // batch_per_round + 1, requests=len(leaders),
-                               misses=sum(counts[offset:offset + batch_per_round]), first_wqe=first_wqe - origin, last_wqe=last_wqe - origin,
-                               last_cq=last_round_cq - origin, issue_ticks=last_wqe - first_wqe,
-                               cq_tail_ticks=last_round_cq - last_wqe, span_ticks=last_round_cq - first_wqe))
-    return dict(unit="ticks", rows=rows, rounds=rounds, wqe_rounds=wqe_rounds,
+    return dict(unit="ticks", rows=rows, rounds=rounds, wqe_rounds=[],
                 last_post=last_post - origin, cq_tail=last_cq - last_post,
                 commit_tail=last_commit - last_cq, last_commit=last_commit - origin, raw=trace,
-                first_wqe_to_last_cq=wqe_rounds[-1]["last_cq"] - wqe_rounds[0]["first_wqe"] if wqe_rounds else 0)
+                first_wqe_to_last_cq=0)
+
+
+def attach_fetch_timeline(detail, profiles, completions, first_aiv):
+    origin = min(q[7] for row in detail["raw"] for q in row)
+    tasks = []
+    for round_index, (profile_rows, receipts) in enumerate(zip(profiles, completions)):
+        for lane, (profile, receipt) in enumerate(zip(profile_rows, receipts)):
+            if not (receipt[1] & 0xffffffff):
+                continue
+            # First eight words are the Direct result, followed by its profile.
+            start, first_wqe, last_wqe, last_cq = (profile[i] for i in (9, 12, 13, 14))
+            wait_begin, plan_ready = receipt[2:4]
+            if not 0 < wait_begin <= plan_ready <= start <= first_wqe <= last_wqe <= last_cq:
+                raise ValueError(f"Invalid KVAF Fetch timestamps in round {round_index + 1}, core {lane}")
+            tasks.append(dict(round=round_index + 1, aiv=first_aiv + lane,
+                              start_at=start - origin, first_wqe=first_wqe - origin,
+                              last_wqe=last_wqe - origin, last_cq=last_cq - origin,
+                              misses=receipt[1] & 0xffffffff, wait_begin=max(0, wait_begin - origin),
+                              plan_ready=plan_ready - origin))
+    detail["fetch_tasks"] = tasks
+    for round_number in sorted({task["round"] for task in tasks}):
+        wave = [task for task in tasks if task["round"] == round_number]
+        first = min(task["first_wqe"] for task in wave)
+        last = max(task["last_wqe"] for task in wave)
+        cq = max(task["last_cq"] for task in wave)
+        detail["wqe_rounds"].append(dict(round=round_number,
+            requests=sum(row["misses"] > 0 for row in detail["rows"] if row["round"] == round_number),
+            misses=sum(task["misses"] for task in wave), first_wqe=first, last_wqe=last, last_cq=cq,
+            issue_ticks=last - first, cq_tail_ticks=cq - last, span_ticks=cq - first))
+    if tasks:
+        first_wqe = min(task["first_wqe"] for task in tasks)
+        last_wqe = max(task["last_wqe"] for task in tasks)
+        last_cq = max(task["last_cq"] for task in tasks)
+        detail.update(last_post=last_wqe, cq_tail=last_cq - last_wqe,
+                      commit_tail=detail["last_commit"] - last_cq,
+                      first_wqe_to_last_cq=last_cq - first_wqe)
 
 
 def write_v2_core_timeline(path, detail):
@@ -97,7 +117,9 @@ def write_v2_core_timeline(path, detail):
     group_count = max(row["service"] for row in rows)
     width, left, track = 1420, 170, 1230
     end = detail["last_commit"]
-    height = 144 + (core_count + group_count) * 27
+    fetch_tasks = detail.get("fetch_tasks", [])
+    fetch_lanes = sorted({task["aiv"] for task in fetch_tasks})
+    height = 144 + (core_count + group_count + len(fetch_lanes)) * 27
 
     def x(tick):
         return left + tick * track / end
@@ -134,13 +156,30 @@ def write_v2_core_timeline(path, detail):
             cursor = row["start_at"]
             for key, color, label in (("topk", "#5946a8", "TopK + 写回"),
                                       ("lidu", "#057367", "LIDU"),
-                                      ("post", "#9a5410", "校验 + WQE")):
+                                      ("post", "#9a5410", "校验 + HBM 写入" if fetch_lanes else "校验 + WQE")):
                 finish = cursor + row[key]
                 chart.append(bar(cursor, finish, y, 14, color,
                                  str(row["request"]) if key == "topk" else "",
                                  f'请求 #{row["request"]} · {label}'))
                 cursor = finish
     y = 54 + (core_count + group_count) * 27
+    for lane in fetch_lanes:
+        chart.append(f'<text x="10" y="{y + 12}">Fetch AIV {lane}</text>')
+        for task in fetch_tasks:
+            if task["aiv"] != lane:
+                continue
+            for start_key, end_key, color, label in (
+                ("wait_begin", "plan_ready", "#697588", "等 Post"),
+                ("plan_ready", "start_at", "#6c4a82", "整理读计划"),
+                ("start_at", "first_wqe", "#80775d", "准备 SQ"),
+                ("first_wqe", "last_wqe", "#9a5410", "WQE 发布与流控"),
+                ("last_wqe", "last_cq", "#376786", "等 CQ"),
+            ):
+                start, finish = task[start_key], task[end_key]
+                if start < finish:
+                    chart.append(bar(start, finish, y, 14, color, label,
+                                     f'轮 {task["round"]} · {label}'))
+        y += 27
     chart.append(f'<text x="10" y="{y + 12}">WQE → CQ</text>')
     for wave in detail.get("wqe_rounds", []):
         number = wave["round"]
@@ -166,7 +205,7 @@ def write_v2_core_timeline(path, detail):
         '<h1>LIFetchV2 逐核时间线</h1>'
         '<p>横轴为设备 ticks，编号为请求。每个 AIC 下两条线分别使用配套 AIV '
         '的实测分片开工和分数发布时间。悬停查看精确时间。</p>'
-        '<p>Post 三段依次为 TopK + 写回、LIDU、校验 + WQE。'
+        '<p>Post 三段依次为 TopK + 写回、LIDU 和校验后的写入。'
         'Post 使用四个 Q 的阶段汇总。各核在校验通过后提交映射，末尾单独标出 CQ 和状态收尾。</p>'
         '<section>' + "".join(chart) + '</section></html>', encoding="utf-8")
 
@@ -187,7 +226,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     import torch
     import torch_npu
     from execution import gather_access_table, upload_kv_pages
-    from kvip.adapters.vllm.lifetch_v2 import QUEUE_BYTES, queue_bindings
+    from kvip.adapters.vllm.lifetch_v2 import FetchWorkspace
     from performance import replay_graph_samples
 
     torch.npu.set_device(config.device)
@@ -197,7 +236,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     stream = torch.npu.current_stream(device)
     batch, history, size = config.batch, config.history, config.batch_per_round
     lanes = config.post_aiv_count
-    round_size = min(batch, size)
+    fetch_cores = config.fetch_aiv_count
+    fetch_jettys = config.fetch_jettys_per_core
     groups = lanes // QUERIES
     resident = config.resident
     slot_case = getattr(config, "slot_case", None)
@@ -230,8 +270,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
     backend = getattr(config, "serial_get_backend", None)
     if not backend:
-        launch = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch
-        launch.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_uint32] * 5
+        launch = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch_model_fetch
+        launch.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_uint32] * 8 + [ctypes.c_void_p, ctypes.c_uint32]
         launch.restype = ctypes.c_int
         copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
         copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
@@ -256,7 +296,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         resources = (kvaf.ExecutionResources(
             cores=GATHER_WORKERS, request_capacity=min(batch * QUERIES * TOPK, GATHER_WINDOW_CAPACITY))
             if gather_read else kvaf.ExecutionResources(
-                cores=2 if mixed else lanes, jettys=2 if mixed else 1,
+                cores=fetch_cores, jettys=fetch_jettys,
                 kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o")))
         return kvaf.NpuRuntime(
             batch_get_token_bytes=TOKEN_BYTES, batch_get_tokens_per_block=PAGE,
@@ -430,8 +470,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
         lease = runtime.begin_get_graph(get, output, 1, stream)
         resources = runtime.get_graph_urma_resources(lease)
-        queues = resources["device_queue_state"]
-        jettys, templates = queue_bindings(torch, resources, lanes, TOKEN_BYTES, device)
+        fetch = FetchWorkspace(torch, batch, fetch_cores, device)
+        fetch_binding = fetch.bind(torch, resources, output, config.fetch_inflight_total)
 
         if mixed:
             logical = torch.arange(TOPK)
@@ -509,16 +549,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             model_pages.copy_(page_table[model_row_order])
             source_rows = model_row_order.to(torch.int32)
             model_sources = torch.cat((source_rows * QUERIES, source_rows))
-            launch_model = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch_model
-            launch_model.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_uint32] * 8
-            launch_model.restype = ctypes.c_int
 
         inputs = (query, key, weights, qscale, kscale, qlength, klength, page_table, scores, ready, selected)
-        work = (mapping, lru, pending, tokens, destinations, slots, status, misses, addresses, inverse, jettys)
+        work = (mapping, lru, pending, tokens, destinations, slots, status, misses, addresses, inverse)
         binding = words([*(tensor.data_ptr() for tensor in inputs), query_ends.data_ptr() if query_ends is not None else 0,
                          *(tensor.data_ptr() for tensor in work),
-                         0,
-                         post_state.data_ptr(), templates.data_ptr(),
+                         0, 0,
+                         post_state.data_ptr(), 0,
                          TOKEN_BYTES | (output_stride << 32), resident | (lru_count << 32),
                          candidate_bitmap.data_ptr() if candidate_bitmap is not None else 0,
                          row_owners.data_ptr() if row_owners is not None else 0,
@@ -532,23 +569,15 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                              scratch((capacity,)), scratch((1,)))
             gather_binding = words([*(column.data_ptr() for column in gather_output),
                                     capacity | (layer_groups << 32), owner_group | (pages << 32)])
-            launch_gather = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch_with_gather
-            launch_gather.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint32] * 5
-            launch_gather.restype = ctypes.c_int
 
         def submit(on_stream):
-            stream_ptr, binding_ptr = on_stream.npu_stream, binding.data_ptr()
-            geometry = (batch, size, history, config.aic_count, lanes)
-            if owner_state is not None:
-                code = launch_model(stream_ptr, binding_ptr,
-                                    gather_binding.data_ptr() if gather_output is not None else None,
-                                    owner_state.data_ptr(), model_query.data_ptr(), model_weights.data_ptr(),
-                                    model_scale.data_ptr(), model_pages.data_ptr(), model_sources.data_ptr(),
-                                    model_weights.stride(0), model_pages.stride(0), 2, *geometry)
-            elif gather_output is None:
-                code = launch(stream_ptr, binding_ptr, *geometry)
-            else:
-                code = launch_gather(stream_ptr, binding_ptr, gather_binding.data_ptr(), *geometry)
+            model = (model_query.data_ptr(), model_weights.data_ptr(), model_scale.data_ptr(),
+                     model_pages.data_ptr(), model_sources.data_ptr(), model_weights.stride(0),
+                     model_pages.stride(0)) if owner_state is not None else (None,) * 5 + (32, 0)
+            code = launch(on_stream.npu_stream, binding.data_ptr(),
+                          gather_binding.data_ptr() if gather_output is not None else None,
+                          owner_state.data_ptr() if owner_state is not None else None,
+                          *model, 2, batch, size, history, config.aic_count, lanes, fetch_binding.data_ptr(), fetch_cores)
             if code:
                 raise RuntimeError(f"LIFetchV2 launch failed ({code})")
 
@@ -566,24 +595,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             states = status[:, 0].cpu().tolist()
             if any(states):
                 lanes_state = post_state[:, :QUERIES, 1:4].cpu().tolist()
-                queue_snapshot = ctypes.create_string_buffer(groups * QUEUE_BYTES)
-                queue_read = copy(queue_snapshot, len(queue_snapshot), queues, len(queue_snapshot), 2)
-                details = []
-                for row, value in enumerate(states):
-                    if not value:
-                        continue
-                    _, local = divmod(row, round_size)
-                    group = local % groups
-                    for q, (error, count, cq_error) in enumerate(lanes_state[row]):
-                        if error or (count and cq_error):
-                            jetty = group
-                            queue_state = {} if queue_read else dict(zip(
-                                ("sq_producer", "cq_consumer", "completed", "last_error", "poisoned"),
-                                struct.unpack_from("<5Q", queue_snapshot, jetty * QUEUE_BYTES + 8),
-                            ))
-                            details.append(dict(request=row + 1, q=q + 1, jetty=jetty,
-                                                post_error=error, posted=count,
-                                                cq_error=cq_error, queue=queue_state))
+                receipts = fetch.completion[:, :, 1:3].cpu().tolist()
+                details = [dict(request=row + 1, lanes=lanes_state[row],
+                                fetch=receipts[row // size])
+                           for row, value in enumerate(states) if value]
                 print(f"LIFetchV2 {phase} failure. All failed lanes: {details}")
                 raise RuntimeError(f"LIFetchV2 {phase} row status={states}, misses={counts}")
             return counts
@@ -616,7 +631,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             digest = hashlib.file_digest(library, "sha256").hexdigest()
         print(f"Running LIFetchV2, library={config.library.resolve()}, sha256={digest}, "
               f"BS={batch}, score AICs={config.aic_count - lanes // 2}, post AIVs={lanes}, "
-              f"leader Jettys={list(range(min(groups, round_size)))}")
+              f"Fetch AIVs={fetch_cores}, Jettys per AIV={fetch_jettys}, in-flight limit={config.fetch_inflight_total}")
         reset()
         submit(stream)
         stream.synchronize()
@@ -624,22 +639,19 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         if mixed and any(first_counts):
             # KVAF's first ordinary Get must recognize the cursors advanced by
             # this V2 launch, even if it has never used the Jetty before.
-            leader_count = lanes // QUERIES
-            snapshot = ctypes.create_string_buffer(leader_count * QUEUE_BYTES)
-            result = copy(snapshot, len(snapshot), queues, len(snapshot), 2)
+            queue_bytes = 64  # KVAF_AIV_BATCH_GET_QUEUE_STATE_BYTES
+            snapshot = ctypes.create_string_buffer(fetch_cores * fetch_jettys * queue_bytes)
+            result = copy(snapshot, len(snapshot), resources["device_queue_state"], len(snapshot), 2)
             if result:
                 raise RuntimeError(f"Unable to read shared URMA queue state ({result})")
-            posted = [0] * leader_count
-            for row, count in enumerate(first_counts):
-                posted[(row % round_size) % leader_count] += count
-            for leader, count in enumerate(posted):
-                if not count:
-                    continue
-                magic, initialized, sq_head, cq_head = struct.unpack_from(
-                    "<IIQQ", snapshot, leader * QUEUE_BYTES
-                )
-                if (magic, initialized) != (0x4B564151, 1) or sq_head < count or not cq_head:
-                    raise AssertionError(f"V2 did not publish initialized SQ/CQ state for Jetty {leader}")
+            posted = 0
+            for jetty in range(fetch_cores * fetch_jettys):
+                magic, initialized, sq_head, cq_head = struct.unpack_from("<IIQQ", snapshot, jetty * queue_bytes)
+                if sq_head and ((magic, initialized) != (0x4B564151, 1) or not cq_head):
+                    raise AssertionError(f"V2 did not publish initialized SQ/CQ state for Jetty {jetty}")
+                posted += sq_head
+            if posted != sum(first_counts):
+                raise AssertionError(f"KVAF SQ cursors account for {posted} of {sum(first_counts)} misses")
         validate_gather(first_counts, fresh=True)
         capture = torch.npu.Stream(device=device)
         graph = torch.npu.NPUGraph()
@@ -800,15 +812,22 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             replay_trace(0)
             trace_counts = check_status("diagnostic replay")
             detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups)
+            receipt_rounds = (batch + size - 1) // size
+            first_fetch_aiv = 2 * (config.aic_count - (fetch_cores + 1) // 2)
+            attach_fetch_timeline(detail, fetch.status[:receipt_rounds, :, :15].cpu().tolist(),
+                                  fetch.completion.view(torch.int64)[:receipt_rounds, :, :4].cpu().tolist(), first_fetch_aiv)
             if gather_output is not None:
                 stamps = post_state[:, 1, 8:12].cpu().numpy()
                 stamps = np.ascontiguousarray(stamps).view(np.int64)
-                last_wqe = max((row[0][4] for row in detail["raw"] if row[0][13]), default=None)
+                origin = min(q[7] for row in detail["raw"] for q in row)
+                last_wqe = max((origin + task["last_wqe"] for task in detail["fetch_tasks"]), default=None)
+                wqe_by_round = {wave["round"]: origin + wave["last_wqe"] for wave in detail["wqe_rounds"]}
                 last_cq = max(row[0][5] for row in detail["raw"])
                 per_request = [
-                    dict(request=row + 1, ticks=int(end - start), wqe_delta_ticks=int(end) - detail["raw"][row][0][4])
+                    dict(request=row + 1, ticks=int(end - start),
+                         wqe_delta_ticks=int(end) - wqe_by_round[row // size + 1])
                     for row, (start, end) in enumerate(stamps)
-                    if end > start and detail["raw"][row][0][13]
+                    if end > start and trace_counts[row] and row // size + 1 in wqe_by_round
                 ]
                 detail["follower_gather"] = dict(
                     per_request=per_request,
@@ -822,17 +841,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     cq_to_gather_done_ticks=int(stamps[:, 1].max()) - last_cq,
                 )
             if config.level == 3:
-                # Only the leader posts WQEs. Save counters from this replay.
-                post_breakdown = post_state[:, 0, 4:8].cpu().tolist()
                 origin = min(q[7] for row in detail["raw"] for q in row)
-                for row, (load, submit_ticks, low, high) in zip(detail["rows"], post_breakdown):
-                    staged = ((high & 0xffffffff) << 32) | (low & 0xffffffff)
-                    row.update(descriptor_load_ticks=load, wqe_submit_ticks=submit_ticks,
-                               wqe_staged_at=staged - origin if staged else None)
-                for wave in detail["wqe_rounds"]:
-                    staged = [row["wqe_staged_at"] for row in detail["rows"]
-                              if row["round"] == wave["round"] and row["wqe_staged_at"] is not None]
-                    wave["first_staged"] = min(staged, default=None)
                 # Read the same replay as the post timeline, before reset replaces the flags.
                 flags = ready[:, :, :3].cpu().tolist()
                 detail["score_aics"] = config.aic_count
@@ -1048,11 +1057,11 @@ def run_v2_bench(config, directory):
     torch.npu.set_device(config.device)
     aics = library = None
     if not backend:
-        cann, _ = kvaf_build_paths(config.kvaf_root / "build-npu")
+        cann, headers = kvaf_build_paths(config.kvaf_root / "build-npu")
         aics = query_device_resources(cann, config.device)["effective_aic"]
-        if config.post_aiv_count >= 2 * aics:
-            raise ValueError(f"lifetchv2 needs score AICs after reserving {config.post_aiv_count} post AIVs; device has {aics} AICs")
-        (library,) = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, soc=acl.get_soc_name(),
+        if config.post_aiv_count + 2 * ((config.fetch_aiv_count + 1) // 2) >= 2 * aics:
+            raise ValueError(f"lifetchv2 needs score AICs after reserving {config.post_aiv_count} Post AIVs and {config.fetch_aiv_count} Fetch AIVs; device has {aics} AICs")
+        (library,) = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, headers=headers, soc=acl.get_soc_name(),
                                      operator="lifetchv2")
     if config.mode == "check" and config.operation == "real":
         sequence = ReplaySequence.from_snapshot(config.snapshot, max_batch=32)
@@ -1093,6 +1102,8 @@ def run_v2_bench(config, directory):
         case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library, "replay_case": name})
         report = dict(batch=case.batch, miss_percent=case.miss_percent, operator="lifetchv2", input=case.input,
                       history=case.history, resident=case.resident, post_aiv_count=case.post_aiv_count,
+                      fetch_aiv_count=case.fetch_aiv_count, fetch_jettys_per_core=case.fetch_jettys_per_core,
+                      fetch_inflight_total=case.fetch_inflight_total,
                       batch_per_round=case.batch_per_round, execution="INCOMPLETE", correctness="NOT_RUN", timing={})
         if replay is not None:
             report.update(source_round=replay.source_round, source_paths=list(replay.source_paths),

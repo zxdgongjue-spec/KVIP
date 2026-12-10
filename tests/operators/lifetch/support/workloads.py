@@ -122,6 +122,9 @@ def configuration(argv=None):
         command.add_argument('--operator', choices=('lifetch', 'lifetchv2'), default='lifetch')
         command.add_argument('--batch-per-round', type=int)
         command.add_argument('--post-aiv-count', type=int)
+        command.add_argument('--fetch-aiv-count', type=int)
+        command.add_argument('--fetch-jettys-per-core', type=int, choices=(1, 2))
+        command.add_argument('--fetch-inflight-total', type=int)
         command.add_argument('--follower-gather', action='store_true', help='measure V2 Gather descriptor output')
         command.add_argument('--service-output', action='store_true', help='measure V2 owner tables and model-order output')
         command.add_argument('--transport', choices=('urma', 'ubmem'), default='urma')
@@ -173,6 +176,15 @@ def configuration(argv=None):
         args.post_aiv_count = 16 if args.post_aiv_count is None else args.post_aiv_count
         if not 1 <= args.batch_per_round <= 32 or not 4 <= args.post_aiv_count <= 60 or args.post_aiv_count % 4:
             parser.error('lifetchv2 requires batch-per-round in 1..32 and post-aiv-count in groups of four (4..60)')
+        args.fetch_aiv_count = 4 if args.fetch_aiv_count is None else args.fetch_aiv_count
+        args.fetch_jettys_per_core = args.fetch_jettys_per_core or 1
+        args.fetch_inflight_total = 1280 if args.fetch_inflight_total is None else args.fetch_inflight_total
+        if not 1 <= args.fetch_aiv_count <= 48 or (args.fetch_inflight_total != 0 and
+                not 2 * args.fetch_aiv_count <= args.fetch_inflight_total <= 0x7fffffff):
+            parser.error('lifetchv2 requires fetch-aiv-count in 1..48 and an in-flight limit of zero or at least twice the fetch AIV count')
+    elif any(value is not None for value in
+             (args.fetch_aiv_count, args.fetch_jettys_per_core, args.fetch_inflight_total)):
+        parser.error('Fetch resource options apply only to lifetchv2')
     elif args.follower_gather or args.service_output:
         parser.error('follower-gather and service-output apply only to lifetchv2')
     elif args.batch_per_round is not None or args.post_aiv_count is not None:
