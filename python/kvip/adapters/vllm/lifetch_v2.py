@@ -51,7 +51,9 @@ class FetchWorkspace:
         self.completion = empty(cores, STATUS_WORDS)
         self.trace = empty(cores, 4096, 4, dtype=torch.int64)
 
-    def bind(self, torch, resources, output, inflight_total, pipeline_depth=2):
+    def bind(self, torch, resources, output, inflight_total, pipeline_depth=2, submit_gap_ticks=0):
+        if not 0 <= submit_gap_ticks <= 0x7fffff:
+            raise ValueError("Fetch submit gap must be in 0..8388607 ticks")
         if not 1 <= pipeline_depth <= 8 or (inflight_total != 0 and
                 not pipeline_depth * self.cores <= inflight_total <= 0x7fffffff):
             raise ValueError("Fetch requires pipeline depth in 1..8 and enough credits for one WQE per in-flight group")
@@ -63,7 +65,7 @@ class FetchWorkspace:
         return torch.tensor([
             *(column.data_ptr() for column in columns),
             resources["device_channel_entity"], resources["device_queue_state"], output.data_ptr(),
-            jettys | (inflight_total << 32), self.lane_stride | (pipeline_depth << 32),
+            jettys | (inflight_total << 32), self.lane_stride | (pipeline_depth << 32) | (submit_gap_ticks << 40),
         ], dtype=torch.int64, device=self.device)
 
 

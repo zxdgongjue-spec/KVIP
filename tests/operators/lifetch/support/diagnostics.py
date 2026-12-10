@@ -118,11 +118,11 @@ def summarize_v2(directory, config):
         if "first_wqe_to_last_cq" in trace:
             lines.append(f"URMA | first WQE→last CQ {trace['first_wqe_to_last_cq']} ticks")
         if tasks := trace.get("fetch_tasks"):
-            lines.append("Fetch AIV | FIFO wait | WQE submit | CQ wait (ticks)")
+            lines.append("Fetch AIV | FIFO wait | WQE submit | CQ wait | Submit gap (ticks)")
             for lane in sorted({task["aiv"] for task in tasks}):
                 spans = [sum(task["end"] - task["start"] for task in tasks
                              if task["aiv"] == lane and task["phase"] == phase)
-                         for phase in (1, 2, 3)]
+                         for phase in (1, 2, 3, 4)]
                 lines.append(" | ".join(map(str, (lane, *spans))))
         if gather := trace.get("follower_gather"):
             lines.append(f"Follower Gather AIV2 spans (ticks): {gather['group_ticks']} | "

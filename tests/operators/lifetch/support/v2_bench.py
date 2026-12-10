@@ -78,7 +78,7 @@ def attach_fetch_timeline(detail, spans, receipts, first_aiv):
     tasks = []
     for lane, (records, receipt) in enumerate(zip(spans, receipts)):
         for phase, start, end, _ in records[:receipt[3]]:
-            if phase not in (1, 2, 3) or end < start:
+            if phase not in (1, 2, 3, 4) or end < start:
                 raise ValueError(f"Invalid Fetch trace on lane {lane}: {[phase, start, end]}")
             tasks.append(dict(aiv=first_aiv + lane, phase=phase, start=max(0, start - origin),
                               end=max(0, end - origin)))
@@ -156,6 +156,7 @@ def write_v2_core_timeline(path, detail):
                 1: ("#697588", "等 FIFO"),
                 2: ("#9a5410", "WQE 下发"),
                 3: ("#376786", "等 CQ"),
+                4: ("#795495", "等下发间隔"),
             }[task["phase"]]
             if task["start"] < task["end"]:
                 chart.append(bar(task["start"], task["end"], y, 14, color, label, label))
@@ -445,7 +446,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         lease = runtime.begin_get_graph(get, output, 1, stream)
         resources = runtime.get_graph_urma_resources(lease)
         fetch = FetchWorkspace(torch, batch, fetch_cores, device)
-        fetch_binding = fetch.bind(torch, resources, output, config.fetch_inflight_total, config.fetch_pipeline_depth)
+        fetch_binding = fetch.bind(torch, resources, output, config.fetch_inflight_total,
+                                  config.fetch_pipeline_depth, config.fetch_submit_gap_ticks)
 
         if mixed:
             logical = torch.arange(TOPK)
@@ -608,7 +610,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         print(f"Running LIFetchV2, library={config.library.resolve()}, sha256={digest}, "
               f"BS={batch}, score AICs={config.aic_count - lanes // 2}, post AIVs={lanes}, "
               f"Fetch AIVs={fetch_cores}, Jettys per AIV={fetch_jettys}, in-flight limit={config.fetch_inflight_total}, "
-              f"pipeline depth={config.fetch_pipeline_depth}")
+              f"pipeline depth={config.fetch_pipeline_depth}, submit gap={config.fetch_submit_gap_ticks} ticks")
         reset()
         submit(stream)
         stream.synchronize()
@@ -1088,6 +1090,7 @@ def run_v2_bench(config, directory):
                       history=case.history, resident=case.resident, post_aiv_count=case.post_aiv_count,
                       fetch_aiv_count=case.fetch_aiv_count, fetch_jettys_per_core=case.fetch_jettys_per_core,
                       fetch_inflight_total=case.fetch_inflight_total, fetch_pipeline_depth=case.fetch_pipeline_depth,
+                      fetch_submit_gap_ticks=case.fetch_submit_gap_ticks,
                       batch_per_round=case.batch_per_round, execution="INCOMPLETE", correctness="NOT_RUN", timing={})
         if replay is not None:
             report.update(source_round=replay.source_round, source_paths=list(replay.source_paths),

@@ -122,7 +122,10 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
     FetchTimeline timeline{trace};
     const uint32_t budget = kvaf_batch_get::CoreBudget(fetch->inflightTotal, workers, core);
     // Older bindings leave the final word zero.
-    const uint32_t depth = fetch->pipelineDepth ? fetch->pipelineDepth : 2;
+    const uint32_t configuredDepth = fetch->pipelineConfig & 0xffU;
+    const uint32_t depth = configuredDepth ? configuredDepth : 2;
+    const uint32_t submitGap = fetch->pipelineConfig >> 8;
+    uint64_t nextSubmit = 0;
     if (depth > kMaxFetchPipelineDepth || (budget && budget < depth)) error = kInvalidEntity;
     uint32_t perJetty = UINT32_MAX;
     for (uint32_t j = 0; !error && j < jettys; ++j) {
@@ -137,7 +140,7 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
     bool eof = false;
     while (!error && (!eof || flow.cursor < flow.end || flow.pending)) {
         if (!eof && flow.pending < flow.depth) {
-            if (!flow.pending) timeline.Enter(FifoWait);
+            if (!flow.pending && (!submitGap || flow.cursor == flow.end)) timeline.Enter(FifoWait);
             GlobalTensor<uint32_t> entry;
             entry.SetGlobalBuffer(fifo + ticket * kPostWords);
             DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(entry[0]);
@@ -151,12 +154,16 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
                 if (!eof && flow.end - flow.cursor < kvaf_batch_get::kWqesPerPost) continue;
             }
         }
-        if (flow.cursor < flow.end && flow.pending < flow.depth) {
+        const bool canSubmit = flow.cursor < flow.end && flow.pending < flow.depth;
+        const bool pacing = canSubmit && submitGap && nextSubmit && GetSystemCycle() < nextSubmit;
+        if (pacing) timeline.Enter(SubmitGap);
+        if (canSubmit && !pacing) {
             const auto group = flow.Next(capacity);
             if (flow.Fits(group, entities)) {
                 timeline.Enter(SubmitReads);
                 PostDirectRequests(indices, slots, offsets, remote, group.begin, group.count,
                     group.first_jetty, args->tokenBytes, jettys, entities, queues, 0, &unused, &lastWqe);
+                if (submitGap) nextSubmit = GetSystemCycle() + submitGap;
                 const uint32_t used = Shorter(kvaf_batch_get::PostCount(group.count), jettys);
                 for (uint32_t j = 0; j < used; ++j) usedJettys |= 1ULL << ((group.first_jetty + j) % jettys);
                 flow.Posted(group);
@@ -165,7 +172,7 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
             if (!flow.pending) error = kQueueFull;
         }
         if (!error && flow.pending) {
-            timeline.Enter(WaitCq);
+            if (!pacing) timeline.Enter(WaitCq);
             const auto& group = flow.groups[flow.oldest];
             const uint32_t used = Shorter(kvaf_batch_get::PostCount(group.count), jettys);
             const uint32_t jetty = (group.first_jetty + completedJettys) % jettys;

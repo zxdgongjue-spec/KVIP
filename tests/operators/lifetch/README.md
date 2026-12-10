@@ -150,6 +150,9 @@ URMA bridges in the same cache.
 AIV (1–8, default 2). A positive `--fetch-inflight-total` is split across
 the Fetch AIVs and then their in-flight groups. For example, four Fetch
 AIVs and 1280 credits at depth 4 allow up to 80 WQEs per group.
+`--fetch-submit-gap-ticks 1000` spaces groups on each Fetch AIV by at least
+1000 device ticks from the end of one submission to the start of the next.
+The first group has no pacing delay. The default gap is zero.
 
 The four lanes may update mapping state before the leader checks CQ. Use
 output slots and retained mappings only after successful status. A transport

@@ -22,13 +22,13 @@ constexpr uint32_t kFetchRequestsPerRow = 4 * 2048;
 constexpr uint32_t kFetchOffsetBits = 19;
 constexpr uint32_t kFetchOffsetMask = (1U << kFetchOffsetBits) - 1;
 constexpr uint32_t kFetchTraceCapacity = 4096;
-enum FetchPhase : uint64_t { FifoWait = 1, SubmitReads, WaitCq };
+enum FetchPhase : uint64_t { FifoWait = 1, SubmitReads, WaitCq, SubmitGap };
 
 struct FetchBindings {
     uint64_t remote, slots, indices, offsets;
     uint64_t tail, fifo, completion, trace;
     uint64_t entities, queues, output;
-    uint32_t jettysPerCore, inflightTotal, laneStride, pipelineDepth;
+    uint32_t jettysPerCore, inflightTotal, laneStride, pipelineConfig; // Low 8 bits: depth. Upper 24 bits: submit gap in ticks.
 };
 static_assert(sizeof(FetchBindings) == 104);
 

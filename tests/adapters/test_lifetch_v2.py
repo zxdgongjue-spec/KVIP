@@ -136,3 +136,7 @@ class StateBindingTest(unittest.TestCase):
             workspace.bind(torch, dict(context, worker_count=3), output, 1280)
         with self.assertRaises(ValueError):
             workspace.bind(torch, context, output, 31, pipeline_depth=8)
+        paced = workspace.bind(torch, context, output, 1280, pipeline_depth=4, submit_gap_ticks=1000)
+        self.assertEqual(paced[-1].item(), 4096 | (4 << 32) | (1000 << 40))
+        with self.assertRaises(ValueError):
+            workspace.bind(torch, context, output, 1280, submit_gap_ticks=-1)
