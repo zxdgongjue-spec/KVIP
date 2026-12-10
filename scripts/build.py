@@ -11,6 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 REVISION = "54b5fd0b4703ed849467f357cfaca9f499236798"
+URMA_REVISION = "cd93420bf68ac229aeee98d908a6f8ceddb6f0f8"
+PREVIOUS_URMA_REVISION = "feb72f858cd79ba13708cb6acde02312ceeb6f7d"
 
 
 def call(command, cwd=None, env=None):
@@ -51,15 +53,17 @@ def prepare_dependency(root, transport):
         root.parent.mkdir(parents=True, exist_ok=True)
         call(["git", "clone", "--no-checkout", "--branch", "main",
               "https://gitcode.com/CacheOS/KVAF.git", root])
-        call(["git", "checkout", "--detach", REVISION], cwd=root)
+        call(["git", "checkout", "--detach", URMA_REVISION if transport == "urma" else REVISION], cwd=root)
     head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
-    if head != REVISION:
-        raise RuntimeError(f"Expected KVAF main revision {REVISION}, found {head}")
-    patches = [
-        (ROOT / "scripts/patches/kvaf-main-fused-device.patch", ()),
-        (ROOT / "scripts/patches/kvaf-transport-failure-details.patch", ()),
-        (ROOT / "scripts/patches/kvaf-gather-progress-deadline.patch", ()),
-    ]
+    supported = (URMA_REVISION, PREVIOUS_URMA_REVISION, REVISION) if transport == "urma" else (REVISION,)
+    if head not in supported:
+        raise RuntimeError(f"Expected KVAF revision {' or '.join(supported)} for {transport}, found {head}")
+    patches = [(ROOT / "scripts/patches/kvaf-main-fused-device.patch", ())]
+    if head == REVISION:
+        patches.extend([
+            (ROOT / "scripts/patches/kvaf-transport-failure-details.patch", ()),
+            (ROOT / "scripts/patches/kvaf-gather-progress-deadline.patch", ()),
+        ])
     lease_fix = ROOT / "scripts/patches/kvaf-prepared-get-lease.patch"
     lease_command = ["git", "-C", str(root), "apply"]
     lease_fixed = subprocess.run(
@@ -80,6 +84,11 @@ def prepare_dependency(root, transport):
         call(command)
     if not lease_fixed:
         call([*lease_command, lease_fix])
+    live_descriptors = ROOT / "scripts/patches/kvaf-live-descriptors.patch"
+    if subprocess.run([*lease_command, "--reverse", "--check", live_descriptors],
+                      capture_output=True).returncode != 0:
+        call([*lease_command, live_descriptors])
+    return head
 
 
 def main():
@@ -99,10 +108,10 @@ def main():
     if not args.prepare_only:
         runtime_preflight()
     dependency = (args.kvaf_root or ROOT / "third_party/KVAF").resolve()
-    prepare_dependency(dependency, args.transport)
+    revision = prepare_dependency(dependency, args.transport)
     (ROOT / "build").mkdir(exist_ok=True)
     build_dir = dependency / "build-npu"
-    state = dict(kvaf=str(dependency), revision=REVISION, transport=args.transport, kvaf_build_dir=str(build_dir))
+    state = dict(kvaf=str(dependency), revision=revision, transport=args.transport, kvaf_build_dir=str(build_dir))
     if args.prepare_only:
         # Preparing source must not switch a working Python environment to an
         # unbuilt dependency. Select it only after the build succeeds.

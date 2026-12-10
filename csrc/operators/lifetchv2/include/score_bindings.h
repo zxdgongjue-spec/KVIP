@@ -6,22 +6,34 @@ namespace lifetchv2 {
 
 // All addresses are device pointers. Keep ready storage private to each
 // in-flight invocation and zero it before launch, including graph replay.
-struct JettyBinding {
-    uint64_t entity;
-    uint64_t queue;
-};
-
 // A cache line per Q avoids sharing flags or trace writes across AIVs.
 struct alignas(128) PostTrace {
     uint64_t ready, start, topkDone, liduDone, postDone, cqDone, commitDone;
     uint64_t scoreBegin, scoreEnd;
     uint64_t topkLoad, topkSelect, topkMerge, topkWrite;
-    uint64_t firstWqe, reserved, topkDetail;
+    uint64_t reserved[2], topkDetail;
 };
 static_assert(sizeof(PostTrace) == 128);
 
+// One row can contribute at most one miss per selected entry in the four Qs.
+constexpr uint32_t kFetchRequestsPerRow = 4 * 2048;
+
+// Post reserves a ticket and global descriptor range in one atomic operation.
+constexpr uint32_t kFetchOffsetBits = 19;
+constexpr uint32_t kFetchOffsetMask = (1U << kFetchOffsetBits) - 1;
+constexpr uint32_t kFetchTraceCapacity = 4096;
+enum FetchPhase : uint64_t { FifoWait = 1, SubmitReads, WaitCq, SubmitGap };
+
+struct FetchBindings {
+    uint64_t remote, slots, indices, offsets;
+    uint64_t tail, fifo, completion, trace;
+    uint64_t entities, queues, output;
+    uint32_t jettysPerCore, inflightTotal, laneStride, pipelineConfig; // Low 8 bits: depth. Upper 24 bits: submit gap in ticks.
+};
+static_assert(sizeof(FetchBindings) == 104);
+
 constexpr uint32_t kPostLineWords = 32;
-enum PostWord : uint32_t { Stage, Error, MissCount, CqError, TraceLoadTicks, TraceSubmitTicks };
+enum PostWord : uint32_t { Stage, Error, MissCount, CqError, };
 enum PostStage : uint32_t { SlotsExpanded = 1, Validated = 3, Posted, Completed };
 
 // Device pointers. Each output column is int32[capacity], count is int32[1].
@@ -83,10 +95,10 @@ struct ScoreBindings {
     uint64_t missCounts;
     uint64_t addresses;   // Canonical DDR address per row and history position.
     uint64_t slotToToken;
-    uint64_t jettys;      // Exactly one JettyBinding per post AIV.
+    uint64_t reservedTransport;
     uint64_t postTrace;  // Optional PostTrace[batch][4].
     uint64_t postState;  // uint32[batch][29][32].
-    uint64_t templates;     // Per-AIV V1 WQE templates.
+    uint64_t reservedTemplates;
     uint32_t tokenBytes;
     uint32_t outputStride;
     uint32_t resident;    // At most 65,536 slots per request.

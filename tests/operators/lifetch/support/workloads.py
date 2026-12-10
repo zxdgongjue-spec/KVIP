@@ -109,12 +109,19 @@ def configuration(argv=None):
     for mode in ('all', 'check', 'bench', 'diagnose'):
         command = commands.add_parser(mode)
         command.add_argument('--operator', choices=('lifetch', 'lifetchv2'), default='lifetch')
-        command.add_argument('--batch-per-round', type=int)
+        command.add_argument('--batch-per-round', type=int, help='LI requests per round (V2 default: 2)')
         command.add_argument('--post-aiv-count', type=int)
+        command.add_argument('--fetch-aiv-count', type=int)
+        command.add_argument('--fetch-jettys-per-core', type=int, choices=(1, 2))
+        command.add_argument('--fetch-inflight-total', type=int)
+        command.add_argument('--fetch-pipeline-depth', type=int, choices=range(1, 9),
+                             help='maximum in-flight WQE groups per Fetch AIV (default: 4)')
+        command.add_argument('--fetch-submit-gap-ticks', type=int,
+                             help='minimum ticks between one Fetch group finishing submission and the next starting')
         command.add_argument('--follower-gather', action='store_true', help='measure V2 Gather descriptor output')
         command.add_argument('--service-output', action='store_true', help='measure V2 owner tables and model-order output')
         command.add_argument('--transport', choices=('urma', 'ubmem'), default='urma')
-        command.add_argument('--device', type=int, default=0)
+        command.add_argument('--device', type=int)
         command.add_argument('--kvaf-root', type=Path, default=ROOT / 'third_party/KVAF')
         command.add_argument('--kvaf-server')
         command.add_argument('--output', type=Path, default=ROOT / 'tests/results/lifetch')
@@ -151,15 +158,34 @@ def configuration(argv=None):
     args = parser.parse_args(argv)
     if args.mode == 'convert-trace':
         return args
+    v2_synthetic_bench = args.mode == 'bench' and args.operator == 'lifetchv2' and args.input == 'synthetic'
+    if args.device is None:
+        args.device = 7 if v2_synthetic_bench else 0
+    if v2_synthetic_bench and args.kvaf_server is None:
+        args.kvaf_server = '127.0.0.1:29887'
     if args.device < 0 or args.timeout_seconds <= 0:
         parser.error('device must be nonnegative and timeout positive')
     if args.operator == 'lifetchv2':
         if args.transport != 'urma':
             parser.error('lifetchv2 requires URMA')
-        args.batch_per_round = 4 if args.batch_per_round is None else args.batch_per_round
+        args.batch_per_round = 2 if args.batch_per_round is None else args.batch_per_round
         args.post_aiv_count = 16 if args.post_aiv_count is None else args.post_aiv_count
         if not 1 <= args.batch_per_round <= 32 or not 4 <= args.post_aiv_count <= 60 or args.post_aiv_count % 4:
             parser.error('lifetchv2 requires batch-per-round in 1..32 and post-aiv-count in groups of four (4..60)')
+        args.fetch_aiv_count = 4 if args.fetch_aiv_count is None else args.fetch_aiv_count
+        args.fetch_jettys_per_core = args.fetch_jettys_per_core or 1
+        args.fetch_inflight_total = 1280 if args.fetch_inflight_total is None else args.fetch_inflight_total
+        args.fetch_pipeline_depth = args.fetch_pipeline_depth or 4
+        args.fetch_submit_gap_ticks = args.fetch_submit_gap_ticks or 0
+        if not 0 <= args.fetch_submit_gap_ticks <= 0x7fffff:
+            parser.error('fetch-submit-gap-ticks must be in 0..8388607')
+        if not 1 <= args.fetch_aiv_count <= 48 or (args.fetch_inflight_total != 0 and
+                not args.fetch_pipeline_depth * args.fetch_aiv_count <= args.fetch_inflight_total <= 0x7fffffff):
+            parser.error('lifetchv2 requires fetch-aiv-count in 1..48 and an in-flight limit of zero or at least fetch-aiv-count times fetch-pipeline-depth')
+    elif any(value is not None for value in
+             (args.fetch_aiv_count, args.fetch_jettys_per_core, args.fetch_inflight_total,
+              args.fetch_pipeline_depth, args.fetch_submit_gap_ticks)):
+        parser.error('Fetch resource options apply only to lifetchv2')
     elif args.follower_gather or args.service_output:
         parser.error('follower-gather and service-output apply only to lifetchv2')
     elif args.batch_per_round is not None or args.post_aiv_count is not None:
@@ -176,6 +202,8 @@ def configuration(argv=None):
     if args.mode in ('bench', 'diagnose'):
         synthetic = dict(miss_percent=10., queries=4, batches=DEFAULT_BATCHES, seed=43,
                          history=131072, resident=16384, index_heads=32)
+        if v2_synthetic_bench:
+            synthetic.update(batches=(16, 24, 32), miss_percent=(5., 10., 20.))
         real = ('trace_root', 'group', 'round_range')
         if args.input == 'real':
             if any(getattr(args, key) is not None for key in synthetic):

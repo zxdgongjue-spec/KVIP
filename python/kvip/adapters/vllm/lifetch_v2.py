@@ -3,7 +3,6 @@
 
 import ctypes
 import logging
-import struct
 from pathlib import Path
 
 from .inputs import QueryInputs
@@ -13,8 +12,6 @@ from kvip.runtime.build import build_libraries
 QUERIES = 4
 BATCH_PER_ROUND = 4
 TOPK = 2048
-ENTITY_BYTES = 192
-QUEUE_BYTES = 64
 POST_STATE_LINES = 29
 STATUS_WORDS = 32
 
@@ -33,41 +30,44 @@ def graph_row_owners(request_owners, batch, owner_count):
     return owners + tuple(next(unused) for _ in range(batch - len(owners)))
 
 
-def queue_bindings(torch, context, lanes, token_bytes, device):
-    jettys_per_core = context["jettys_per_core"]
-    leaders = (lanes + QUERIES - 1) // QUERIES
-    if context["worker_count"] * jettys_per_core < leaders:
-        raise RuntimeError("LIFetchV2 requires one exclusive Jetty per request leader")
-    entities, queues = context["device_channel_entity"], context["device_queue_state"]
-    snapshot = ctypes.create_string_buffer(leaders * ENTITY_BYTES)
-    copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
-    copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
-    copy.restype = ctypes.c_int
-    code = copy(snapshot, len(snapshot), entities, len(snapshot), 2)
-    if code:
-        raise RuntimeError(f"LIFetchV2 could not read KVAF channel entities ({code})")
+class FetchWorkspace:
+    """Fixed read plans, Direct scratch, and receipts for graph replay."""
 
-    jettys = []
-    templates = bytearray(lanes * 128)
-    for lane in range(lanes):
-        queue = lane // QUERIES
-        offset = queue * ENTITY_BYTES
-        jettys.extend((entities + offset, queues + queue * QUEUE_BYTES))
-        entity = struct.unpack_from("<24Q", snapshot, offset)
-        fields = struct.unpack_from("<48I", snapshot, offset)
-        delta = entity[17] - entity[1] if entity[17] else 0
-        base = lane * 128
-        struct.pack_into(
-            "<9I", templates, base + 4, 6 << 8, (fields[20] & 0xFFFFFF) | 0x1000000,
-            fields[6] & 0xFFFFF, *fields[22:26], fields[7], 0,
-        )
-        struct.pack_into("<QIIQ", templates, base + 40, delta % (1 << 64), token_bytes, fields[12], entity[4])
-        struct.pack_into("<I", templates, base + 68, fields[19])
-        struct.pack_into("<Q", templates, base + 96, entity[7])
-    return (
-        torch.tensor(jettys, dtype=torch.int64, device=device),
-        torch.frombuffer(templates, dtype=torch.int32).to(device),
-    )
+    def __init__(self, torch, batch, cores, device):
+        self.cores, self.device = cores, device
+
+        def empty(*shape, dtype=torch.int32):
+            return torch.empty(shape, dtype=dtype, device=device)
+
+        lane_capacity = (batch * QUERIES * TOPK + cores - 1) // cores
+        self.lane_stride = (lane_capacity + STATUS_WORDS - 1) // STATUS_WORDS * STATUS_WORDS
+        shape = (cores, self.lane_stride)
+        self.remote = empty(*shape, dtype=torch.int64)
+        self.slots = empty(*shape)
+        self.indices = empty(*shape)
+        self.offsets = empty(*shape)
+        self.tail = empty(STATUS_WORDS)
+        self.fifo = empty(batch, STATUS_WORDS)
+        self.completion = empty(cores, STATUS_WORDS)
+        self.trace = empty(cores, 4096, 4, dtype=torch.int64)
+
+    def bind(self, torch, resources, output, inflight_total, pipeline_depth=4, submit_gap_ticks=0):
+        if not 0 <= submit_gap_ticks <= 0x7fffff:
+            raise ValueError("Fetch submit gap must be in 0..8388607 ticks")
+        if not 1 <= pipeline_depth <= 8 or (inflight_total != 0 and
+                not pipeline_depth * self.cores <= inflight_total <= 0x7fffffff):
+            raise ValueError("Fetch requires pipeline depth in 1..8 and enough credits for one WQE per in-flight group")
+        jettys = resources["jettys_per_core"]
+        if jettys not in (1, 2) or resources["worker_count"] < self.cores:
+            raise ValueError("LIFetchV2 requires enough KVAF workers with one or two Jettys each")
+        columns = (self.remote, self.slots, self.indices, self.offsets, self.tail,
+                   self.fifo, self.completion, self.trace)
+        return torch.tensor([
+            *(column.data_ptr() for column in columns),
+            resources["device_channel_entity"], resources["device_queue_state"], output.data_ptr(),
+            jettys | (inflight_total << 32), self.lane_stride | (pipeline_depth << 32) | (submit_gap_ticks << 40),
+        ], dtype=torch.int64, device=self.device)
+
 
 
 class V2Workspace:
@@ -83,11 +83,16 @@ class V2Workspace:
         ):
             raise ValueError("Unsupported LIFetchV2 service geometry")
         self.device = policy.pool.device
-        self.lanes = min(16, 4 * batch, 4 * ((aics - 1) // 2), QUERIES * setup.workers * 2)
+        fetch_cores = min(4, setup.workers, 2 * (aics - 3))
+        if fetch_cores < 1:
+            raise ValueError("LIFetchV2 requires AIC capacity for score, Post and Fetch")
+        self.fetch = FetchWorkspace(torch, batch, fetch_cores, self.device)
+        max_post_groups = (aics - (fetch_cores + 1) // 2 - 1) // 2
+        self.lanes = min(16, 4 * batch, 4 * max_post_groups)
         self.inputs_by_batch = {
             batch: QueryInputs(torch, batch, self.device, index_heads=index_heads, model_layout=True),
         }
-        self.queues = {}
+        self.fetch_bindings = {}
         self.launch = None
 
         def empty(*shape, dtype=torch.int32):
@@ -107,7 +112,10 @@ class V2Workspace:
         return sum(
             value.numel() * value.element_size()
             for value in vars(self).values() if hasattr(value, "element_size")
-        ) + sum(inputs.nbytes for inputs in self.inputs_by_batch.values())
+        ) + sum(inputs.nbytes for inputs in self.inputs_by_batch.values()) + sum(
+            value.numel() * value.element_size()
+            for value in vars(self.fetch).values() if hasattr(value, "element_size")
+        )
 
 
 class FollowerPlan:
@@ -128,7 +136,7 @@ class FollowerPlan:
 
 
 class V2Selector(VllmIndexSelector):
-    def __init__(self, torch, policy, workspace, inputs, group, lease, queues):
+    def __init__(self, torch, policy, workspace, inputs, group, lease, fetch_binding):
         self.torch, self.inputs = torch, inputs
         self.paged_target = bool(policy.resident_threshold)
         self.storage = None  # The model's indexer owns and fills the paged cache.
@@ -197,14 +205,14 @@ class V2Selector(VllmIndexSelector):
              *page_words, packed_width * lease.runtime.batch_get_token_bytes],
             dtype=torch.int64, device=workspace.device,
         )
-        jettys, templates = queues
+        self.fetch_binding = fetch_binding
         fields = (
             None, self.keys, None, None, self.scales,
             inputs.query_lengths, inputs.key_lengths, None,
             workspace.scores, workspace.ready, None, inputs.query_ends,
             forward, self.lru, workspace.pending, workspace.tokens,
             workspace.destinations, None, workspace.status, workspace.misses,
-            addresses, inverse, jettys, None, workspace.post_state, templates,
+            addresses, inverse, None, None, workspace.post_state, None,
         )
         words = [tensor.data_ptr() if tensor is not None else 0 for tensor in fields]
         words.extend((
@@ -276,7 +284,8 @@ class V2Selector(VllmIndexSelector):
         code = ws.launch(stream.npu_stream, self.bindings.data_ptr(), gather,
                          self.owner_state.data_ptr(), query.data_ptr(), weights.data_ptr(),
                          query_scale.data_ptr(), pages.data_ptr(), inputs.row_sources.data_ptr(),
-                         weights.stride(0), pages.stride(0), self.tail_bounds.stride(0), *geometry)
+                         weights.stride(0), pages.stride(0), self.tail_bounds.stride(0), *geometry,
+                         self.fetch_binding.data_ptr(), ws.fetch.cores)
         if code:
             raise RuntimeError(
                 f"LIFetchV2 launch failed: native={code} batch={batch} history={self.history} "
@@ -292,27 +301,27 @@ def bind_v2_selectors(torch, policy, config, batch, *, bind_runtime):
     cache_dir = Path(config.build_dir) / "lifetch"
     if ws.launch is None:
         (v1_library,) = build_libraries(cache_dir=cache_dir, cann=setup.cann, headers=setup.headers, soc=setup.soc)
-        (library,) = build_libraries(cache_dir=cache_dir, cann=setup.cann, soc=setup.soc, operator="lifetchv2")
+        (library,) = build_libraries(cache_dir=cache_dir, cann=setup.cann, headers=setup.headers, soc=setup.soc, operator="lifetchv2")
         bridge = ctypes.CDLL(str(library))
         binding_words = getattr(bridge, "lifetch_v2_binding_words", None)
-        launch_service = getattr(bridge, "lifetch_v2_launch_model", None)
+        launch_service = getattr(bridge, "lifetch_v2_launch_model_fetch", None)
         if binding_words is None or launch_service is None:
             raise RuntimeError("Reinstall KVIP with the LIFetchV2 model input ABI")
         binding_words.restype = ctypes.c_uint32
         if binding_words() != 32:
             raise RuntimeError("LIFetchV2 requires the 32-word KVIP binding ABI")
         ws.launch = launch_service
-        ws.launch.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_uint32] * 8
+        ws.launch.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_uint32] * 8 + [ctypes.c_void_p, ctypes.c_uint32]
         ws.launch.restype = ctypes.c_int
         for group in policy.plan_layers:
             layer = policy.writer.groups[group]
             output = policy.bytes_outputs[group]
             lease = bind_runtime(policy.writer, layer.runtime_key, v1_library, output)
             context = lease.register_output(output)
-            ws.queues[group] = queue_bindings(torch, context, ws.lanes, layer.geometry[0], ws.device)
+            ws.fetch_bindings[group] = ws.fetch.bind(torch, context, output, 1280)
         logging.getLogger("vllm").info(
-            "KVAF decode backend=LIFetchV2 transport=urma groups=%d batch_capacity=%d post_aivs=%d",
-            len(ws.queues), setup.batch, ws.lanes,
+            "KVAF decode backend=LIFetchV2 transport=urma groups=%d batch_capacity=%d post_aivs=%d fetch_aivs=%d",
+            len(ws.fetch_bindings), setup.batch, ws.lanes, ws.fetch.cores,
         )
     if batch not in ws.inputs_by_batch:
         ws.inputs_by_batch[batch] = QueryInputs(
@@ -322,7 +331,7 @@ def bind_v2_selectors(torch, policy, config, batch, *, bind_runtime):
     return {
         group: V2Selector(
             torch, policy, ws, inputs, group,
-            policy.writer.runtimes[policy.writer.groups[group].runtime_key].lease, ws.queues[group],
+            policy.writer.runtimes[policy.writer.groups[group].runtime_key].lease, ws.fetch_bindings[group],
         )
         for group in policy.plan_layers
     }
