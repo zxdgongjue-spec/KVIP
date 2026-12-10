@@ -67,46 +67,30 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups):
     last_post = max(q[4] for row in trace for q in row)
     last_cq = max(q[5] for row in trace for q in row)
     last_commit = max(q[6] for row in trace for q in row)
-    return dict(unit="ticks", rows=rows, rounds=rounds, wqe_rounds=[],
+    return dict(unit="ticks", rows=rows, rounds=rounds,
                 last_post=last_post - origin, cq_tail=last_cq - last_post,
                 commit_tail=last_commit - last_cq, last_commit=last_commit - origin, raw=trace,
                 first_wqe_to_last_cq=0)
 
 
-def attach_fetch_timeline(detail, profiles, completions, first_aiv):
+def attach_fetch_timeline(detail, spans, receipts, first_aiv):
     origin = min(q[7] for row in detail["raw"] for q in row)
     tasks = []
-    for round_index, (profile_rows, receipts) in enumerate(zip(profiles, completions)):
-        for lane, (profile, receipt) in enumerate(zip(profile_rows, receipts)):
-            if not (receipt[1] & 0xffffffff):
-                continue
-            # First eight words are the Direct result, followed by its profile.
-            start, first_wqe, last_wqe, last_cq = (profile[i] for i in (9, 12, 13, 14))
-            wait_begin, plan_ready = receipt[2:4]
-            if not 0 < wait_begin <= plan_ready <= start <= first_wqe <= last_wqe <= last_cq:
-                raise ValueError(f"Invalid KVAF Fetch timestamps in round {round_index + 1}, core {lane}")
-            tasks.append(dict(round=round_index + 1, aiv=first_aiv + lane,
-                              start_at=start - origin, first_wqe=first_wqe - origin,
-                              last_wqe=last_wqe - origin, last_cq=last_cq - origin,
-                              misses=receipt[1] & 0xffffffff, wait_begin=max(0, wait_begin - origin),
-                              plan_ready=plan_ready - origin))
+    for lane, (records, receipt) in enumerate(zip(spans, receipts)):
+        for phase, start, end, _ in records[:receipt[3]]:
+            if phase not in (1, 2, 3) or end < start:
+                raise ValueError(f"Invalid Fetch trace on lane {lane}: {[phase, start, end]}")
+            tasks.append(dict(aiv=first_aiv + lane, phase=phase, start=max(0, start - origin),
+                              end=max(0, end - origin)))
     detail["fetch_tasks"] = tasks
-    for round_number in sorted({task["round"] for task in tasks}):
-        wave = [task for task in tasks if task["round"] == round_number]
-        first = min(task["first_wqe"] for task in wave)
-        last = max(task["last_wqe"] for task in wave)
-        cq = max(task["last_cq"] for task in wave)
-        detail["wqe_rounds"].append(dict(round=round_number,
-            requests=sum(row["misses"] > 0 for row in detail["rows"] if row["round"] == round_number),
-            misses=sum(task["misses"] for task in wave), first_wqe=first, last_wqe=last, last_cq=cq,
-            issue_ticks=last - first, cq_tail_ticks=cq - last, span_ticks=cq - first))
-    if tasks:
-        first_wqe = min(task["first_wqe"] for task in tasks)
-        last_wqe = max(task["last_wqe"] for task in tasks)
-        last_cq = max(task["last_cq"] for task in tasks)
-        detail.update(last_post=last_wqe, cq_tail=last_cq - last_wqe,
-                      commit_tail=detail["last_commit"] - last_cq,
-                      first_wqe_to_last_cq=last_cq - first_wqe)
+    posts = [task for task in tasks if task["phase"] == 2]
+    completions = [task for task in tasks if task["phase"] == 3]
+    if posts and completions:
+        first = min(task["start"] for task in posts)
+        last = max(task["end"] for task in posts)
+        cq = max(task["end"] for task in completions)
+        detail.update(last_post=last, cq_tail=cq - last, commit_tail=detail["last_commit"] - cq,
+                      first_wqe_to_last_cq=cq - first)
 
 
 def write_v2_core_timeline(path, detail):
@@ -168,24 +152,14 @@ def write_v2_core_timeline(path, detail):
         for task in fetch_tasks:
             if task["aiv"] != lane:
                 continue
-            for start_key, end_key, color, label in (
-                ("wait_begin", "plan_ready", "#697588", "等 Post"),
-                ("plan_ready", "start_at", "#6c4a82", "整理读计划"),
-                ("start_at", "first_wqe", "#80775d", "准备 SQ"),
-                ("first_wqe", "last_wqe", "#9a5410", "WQE 发布与流控"),
-                ("last_wqe", "last_cq", "#376786", "等 CQ"),
-            ):
-                start, finish = task[start_key], task[end_key]
-                if start < finish:
-                    chart.append(bar(start, finish, y, 14, color, label,
-                                     f'轮 {task["round"]} · {label}'))
+            color, label = {
+                1: ("#697588", "等 FIFO"),
+                2: ("#9a5410", "WQE 下发"),
+                3: ("#376786", "等 CQ"),
+            }[task["phase"]]
+            if task["start"] < task["end"]:
+                chart.append(bar(task["start"], task["end"], y, 14, color, label, label))
         y += 27
-    chart.append(f'<text x="10" y="{y + 12}">WQE → CQ</text>')
-    for wave in detail.get("wqe_rounds", []):
-        number = wave["round"]
-        chart.append(bar(wave["first_wqe"], wave["last_cq"], y, 14, "#376786",
-                         f"轮 {number}", f"轮 {number} · 首条 WQE 发布到最后观测 CQ"))
-    y += 27
     chart.append(f'<text x="10" y="{y + 12}">CQ / 状态收尾</text>')
     last_post = detail["last_post"]
     last_cq = last_post + detail["cq_tail"]
@@ -472,7 +446,6 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         resources = runtime.get_graph_urma_resources(lease)
         fetch = FetchWorkspace(torch, batch, fetch_cores, device)
         fetch_binding = fetch.bind(torch, resources, output, config.fetch_inflight_total)
-        output_address = output.data_ptr()
 
         if mixed:
             logical = torch.arange(TOPK)
@@ -591,74 +564,19 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     mapping[owner, :history].copy_(initial_map_device[row])
                     inverse[owner, :resident].copy_(initial_inverse_device[row])
 
-        def inspect_fetch_sq(round_index, wanted_slots, wanted_addresses):
-            # The SQ retains the WQEs from the measured replay until its ring
-            # wraps. Recover the exact round on a single-Jetty Fetch lane.
-            if fetch_jettys != 1:
-                return "SQ inspection requires one Jetty per Fetch AIV"
-            def read_device(address, size):
-                blob = ctypes.create_string_buffer(size)
-                result = copy(blob, size, address, size, 2)
-                if result:
-                    raise RuntimeError(f"aclrtMemcpy={result}")
-                return blob.raw
-
-            try:
-                entity_bytes, queue_bytes, wqe_bytes = 192, 64, 64
-                entities = read_device(resources["device_channel_entity"], fetch_cores * entity_bytes)
-                queues = read_device(resources["device_queue_state"], fetch_cores * queue_bytes)
-                receipts = fetch.completion[:(batch + size - 1) // size, :, 2].cpu().tolist()
-                requested = set(wanted_slots)
-                observed = {}
-                cursors = fetch.status[:len(receipts), :, 4].cpu().tolist()
-                for core in range(fetch_cores):
-                    entity = core * entity_bytes
-                    remote_base = struct.unpack_from("<Q", entities, entity + 8)[0]
-                    sq_base = struct.unpack_from("<Q", entities, entity + 56)[0]
-                    depth = struct.unpack_from("<I", entities, entity + 76)[0]
-                    registered = struct.unpack_from("<Q", entities, entity + 136)[0]
-                    software_head = struct.unpack_from("<Q", queues, core * queue_bytes + 8)[0]
-                    if not receipts[round_index][core]:
-                        continue
-                    last_round = max(index for index, wave in enumerate(receipts) if wave[core])
-                    head = cursors[last_round][core]
-                    end = cursors[round_index][core]
-                    begin = end - receipts[round_index][core]
-                    if not depth or begin < max(0, head - depth) or end > head:
-                        return dict(core=core, depth=depth, begin=begin, end=end,
-                                    direct_head=head, queue_head=software_head)
-                    if head != software_head:
-                        return dict(core=core, depth=depth, direct_head=head, queue_head=software_head)
-                    ring = read_device(sq_base, depth * wqe_bytes)
-                    for ordinal in range(begin, end):
-                        wqe = ordinal % depth * wqe_bytes
-                        remote = struct.unpack_from("<Q", ring, wqe + 40)[0]
-                        length = struct.unpack_from("<I", ring, wqe + 48)[0]
-                        local = struct.unpack_from("<Q", ring, wqe + 56)[0]
-                        slot, misalignment = divmod(local - output_address, TOKEN_BYTES)
-                        if not misalignment and slot in requested:
-                            observed.setdefault(slot, []).append((remote - registered + remote_base, length))
-                expected = dict(zip(wanted_slots, wanted_addresses))
-                return dict(found=len(observed),
-                            wrong_source=sum(all(source != expected[slot] for source, _ in entries)
-                                             for slot, entries in observed.items()),
-                            wrong_length=sum(any(length != TOKEN_BYTES for _, length in entries)
-                                             for entries in observed.values()),
-                            duplicated=sum(len(entries) > 1 for entries in observed.values()))
-            except (RuntimeError, struct.error) as error:
-                return f"SQ inspection unavailable ({error})"
-
         def check_status(phase):
             counts = misses[:, 0].cpu().tolist()
             states = status[:, 0].cpu().tolist()
+            receipts = fetch.completion[:, 1:3].cpu().tolist()
             if any(states):
                 lanes_state = post_state[:, :QUERIES, 1:4].cpu().tolist()
-                receipts = fetch.completion[:, :, 1:3].cpu().tolist()
                 details = [dict(request=row + 1, lanes=lanes_state[row],
-                                fetch=receipts[row // size])
+                                fetch=receipts)
                            for row, value in enumerate(states) if value]
                 print(f"LIFetchV2 {phase} failure. All failed lanes: {details}")
                 raise RuntimeError(f"LIFetchV2 {phase} row status={states}, misses={counts}")
+            if any(error for error, _ in receipts) or sum(reads for _, reads in receipts) != sum(counts):
+                raise AssertionError(f"LIFetchV2 {phase} Fetch receipts {receipts} disagree with row counts {counts}")
             return counts
 
         def validate_gather(counts, *, fresh=False):
@@ -821,46 +739,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             physical = physical_slots(row, slot)
             wrong = (flat_output[physical] != payload[row, token]).any(dim=-1)
             if bool(wrong.any()):
-                round_index = row // size
-                count = counts[row]
-                round_first = round_index * size
-                start = sum(counts[round_first:row])
-                packed = slice(start, start + count)
-                round_plan = fetch.compact_remote.flatten().narrow(
-                    0, round_first * QUERIES * TOPK, (min(batch, round_first + size) - round_first) * QUERIES * TOPK)
-                round_slots = fetch.compact_slots.flatten().narrow(0, round_first * QUERIES * TOPK, round_plan.numel())
-                compact_base = round_first * QUERIES * TOPK + start
-                direct_indices = fetch.indices.flatten()[compact_base:compact_base + count].cpu()
-                direct_offsets = fetch.offsets.flatten()[compact_base:compact_base + count].cpu()
-                indices_ok = torch.equal(direct_indices, torch.arange(start, start + count, dtype=torch.int32))
-                offsets_ok = not bool(direct_offsets.any())
-                ids = tokens[row].flatten()[:count].cpu().long()
-                assigned = destinations[row].flatten()[:count].cpu().long()
-                expected_slots = physical_slots(row, assigned) * slot_step
-                row_addresses = addresses[owners[row] if owner_state is not None else row]
-                if mixed:
-                    expected_addresses = row_addresses[ids // PAGE].cpu() + ids.remainder(PAGE) * TOKEN_BYTES
-                else:
-                    expected_addresses = row_addresses[ids].cpu()
-                plan_slots = fetch.slots[row, :count].cpu().long()
-                plan_remote = fetch.remote[row, :count].cpu()
-                completed = fetch.completion[round_index, :, 1:3].cpu().tolist()
                 first_bad = torch.where(wrong)[0][:8]
-                wrong_slots = set((physical[wrong] * slot_step).tolist())
-                bad_reads = [(slot_id, address) for slot_id, address in
-                             zip(expected_slots.tolist(), expected_addresses.tolist()) if slot_id in wrong_slots]
-                sampled_slots, sampled_addresses = map(list, zip(*bad_reads)) if bad_reads else ([], [])
-                sq_check = inspect_fetch_sq(round_index, sampled_slots, sampled_addresses)
                 bad_items = list(zip(token[first_bad].tolist(), slot[first_bad].tolist()))
+                receipts = fetch.completion[:, 1:3].cpu().tolist()
                 raise AssertionError(
                     f"row {row} fetched KV differs for {int(wrong.sum())}/{token.numel()} entries; "
                     f"sample (token, slot)={bad_items}; expected_misses={expected_misses}; "
-                    f"HBM plan source={torch.equal(plan_remote, expected_addresses)}, "
-                    f"destination={torch.equal(plan_slots, expected_slots)}; "
-                    f"Direct compact source={torch.equal(round_plan[packed].cpu(), plan_remote)}, "
-                    f"destination={torch.equal(round_slots[packed].cpu().long(), plan_slots)}, "
-                    f"indices={indices_ok}, offsets={offsets_ok}; "
-                    f"Fetch receipts (error, reads)={completed}; bad miss slots={len(bad_reads)}, SQ={sq_check}"
+                    f"Fetch receipts (error, reads)={receipts}"
                 )
             unique_tokens = hot_tokens.unique()
             assigned = final_map[row][unique_tokens].long()
@@ -919,25 +804,16 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             replay_trace(0)
             trace_counts = check_status("diagnostic replay")
             detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups)
-            receipt_rounds = (batch + size - 1) // size
             first_fetch_aiv = 2 * (config.aic_count - (fetch_cores + 1) // 2)
-            attach_fetch_timeline(detail, fetch.status[:receipt_rounds, :, :15].cpu().tolist(),
-                                  fetch.completion.view(torch.int64)[:receipt_rounds, :, :4].cpu().tolist(), first_fetch_aiv)
+            attach_fetch_timeline(detail, fetch.trace.cpu().tolist(),
+                                  fetch.completion[:, :4].cpu().tolist(), first_fetch_aiv)
             if gather_output is not None:
                 stamps = post_state[:, 1, 8:12].cpu().numpy()
                 stamps = np.ascontiguousarray(stamps).view(np.int64)
                 origin = min(q[7] for row in detail["raw"] for q in row)
-                last_wqe = max((origin + task["last_wqe"] for task in detail["fetch_tasks"]), default=None)
-                wqe_by_round = {wave["round"]: origin + wave["last_wqe"] for wave in detail["wqe_rounds"]}
-                last_cq = max(row[0][5] for row in detail["raw"])
-                per_request = [
-                    dict(request=row + 1, ticks=int(end - start),
-                         wqe_delta_ticks=int(end) - wqe_by_round[row // size + 1])
-                    for row, (start, end) in enumerate(stamps)
-                    if end > start and trace_counts[row] and row // size + 1 in wqe_by_round
-                ]
+                last_wqe = max((origin + task["end"] for task in detail["fetch_tasks"]
+                                if task["phase"] == 2), default=None)
                 detail["follower_gather"] = dict(
-                    per_request=per_request,
                     group_ticks=[
                         sum(int(end - start) for row, (start, end) in enumerate(stamps)
                             if (row % size) % groups == group)

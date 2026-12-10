@@ -126,8 +126,8 @@ class StateBindingTest(unittest.TestCase):
         for jettys in (1, 2):
             context = dict(worker_count=4, jettys_per_core=jettys, device_channel_entity=4096, device_queue_state=8192)
             bound = workspace.bind(torch, context, output, 1280)
-            self.assertEqual(bound.tolist()[-4:], [4096, 8192, output.data_ptr(), jettys | (1280 << 32)])
-            self.assertEqual(workspace.completion.shape, (2, 4, 32))
-            self.assertEqual(workspace.status.stride(1) * workspace.status.element_size(), 1216)
+            self.assertEqual(bound.tolist()[-5:], [4096, 8192, output.data_ptr(), jettys | (1280 << 32), 4096])
+            self.assertEqual(workspace.completion.shape, (4, 32))
+            self.assertEqual(workspace.fifo.shape, (2, 32))
         with self.assertRaises(ValueError):
             workspace.bind(torch, dict(context, worker_count=3), output, 1280)

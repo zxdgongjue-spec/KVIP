@@ -1,96 +1,145 @@
 #pragma once
 
-// Included after post_group.h to share the device handoff primitives.
-__simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void CopyFetchShard(
-    __gm__ uint64_t* source, __gm__ uint32_t* slots, uint32_t count,
-    uint32_t offset, __gm__ uint64_t* address, __gm__ uint32_t* output,
-    __gm__ uint32_t* indices, __gm__ uint32_t* offsets) {
-    for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < count; i += 256) {
-        const uint32_t entry = offset + i;
-        asc_stcg(address + entry, asc_ldcg(source + i));
-        asc_stcg(output + entry, asc_ldcg(slots + i));
-        asc_stcg(indices + entry, entry);
-        asc_stcg(offsets + entry, 0U);
-    }
-    asc_threadfence();
+// Same owner, status and consumer doorbell protocol as KVAF WaitForCompletion.
+// Probe once so an outstanding CQ cannot prevent consumption of new FIFO work.
+__aicore__ inline bool ProbeFetchCq(const __gm__ KvafBatchGetDirectUrmaEntity* entity,
+    __gm__ KvafBatchGetQueueState* queue, uint32_t& error) {
+    using namespace kvaf_device;
+    const uint64_t cursor = queue->cq_consumer_index;
+    auto address = reinterpret_cast<__gm__ uint8_t*>(entity->cq_va) +
+        cursor % entity->cq_depth * entity->cqe_size;
+    CleanCacheLines(address, kCqeProbeBytes);
+    const auto word = *reinterpret_cast<volatile __gm__ uint32_t*>(address);
+    if (((word >> 2U) & 1U) == ((cursor / entity->cq_depth) & 1U)) return false;
+    queue->cq_consumer_index = cursor + 1;
+    st_dev(uint32_t(cursor + 1) & kCqConsumerMask, reinterpret_cast<__gm__ uint32_t*>(entity->cq_db_va), 0);
+    if (word >> 16U) error = kCqError;
+    return true;
 }
 
+struct FetchTimeline {
+    __gm__ uint64_t* entries;
+    uint32_t count = 0;
+    uint64_t phase = 0, start = 0;
+
+    __aicore__ void Enter(uint64_t next) {
+        if (!entries || phase == next) return;
+        const uint64_t now = AscendC::GetSystemCycle();
+        if (phase && count < lifetchv2::kFetchTraceCapacity) {
+            auto item = entries + count++ * 4;
+            item[0] = phase;
+            item[1] = start;
+            item[2] = now;
+        }
+        phase = next;
+        start = now;
+    }
+};
+
 __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
-    const __gm__ lifetchv2::FetchBindings* fetch, const lifetchv2::RoundSchedule& schedule, uint32_t core) {
+    const __gm__ lifetchv2::FetchBindings* fetch, uint32_t workers, uint32_t core) {
     using namespace AscendC;
     using namespace lifetchv2;
-    const auto state = reinterpret_cast<__gm__ uint32_t*>(args->postState);
-    for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
-        const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
-        const uint64_t waitBegin = args->postTrace ? GetSystemCycle() : 0;
-        uint32_t prefix[kMaxBatch + 1]{};
-        TPipe pipe;
-        TBuf<TPosition::VECCALC> buffer;
-        pipe.InitBuffer(buffer, 128);
-        auto control = buffer.Get<uint32_t>();
-        for (uint32_t i = 0; i < n; ++i) {
-            WaitPost(state + (first + i) * kStateWords, Posted, 1, control);
-            prefix[i + 1] = prefix[i] + control.GetValue(4);
+    using namespace kvaf_device;
+    const uint32_t jettys = fetch->jettysPerCore;
+    auto entities = reinterpret_cast<const __gm__ KvafBatchGetDirectUrmaEntity*>(fetch->entities) + core * jettys;
+    auto queues = reinterpret_cast<__gm__ KvafBatchGetQueueState*>(fetch->queues) + core * jettys;
+    const uint32_t queueBytes = jettys * sizeof(KvafBatchGetQueueState);
+    CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queues), queueBytes);
+    uint32_t error = 0;
+    for (uint32_t jetty = 0; jetty < jettys; ++jetty) {
+        auto entity = entities + jetty;
+        auto queue = queues + jetty;
+        if (entity->magic != kEntityMagic || entity->version != kEntityVersion ||
+            entity->local_hbm_address != fetch->output || !entity->registered_base ||
+            entity->sq_depth != kSqDepthWqebbs || entity->wqe_size != kWqeBytes ||
+            !entity->cq_depth || entity->cqe_size < kCqeProbeBytes ||
+            !entity->sq_va || !entity->sq_db_va || !entity->cq_va || !entity->cq_db_va) {
+            error = kInvalidEntity;
+        } else if (queue->initialized && (queue->magic != kQueueMagic || queue->poisoned)) {
+            error = kInvalidQueue;
+        } else if (!queue->initialized) {
+            queue->magic = kQueueMagic;
+            queue->initialized = 1;
+            queue->sq_producer_index = 0;
+            queue->cq_consumer_index = 0;
+            queue->completed_batch_count = 0;
+            queue->last_error = 0;
+            queue->poisoned = 0;
         }
-        const uint64_t planReady = args->postTrace ? GetSystemCycle() : 0;
-        const uint32_t total = prefix[n], workers = schedule.fetchAivs;
-        const uint32_t begin = total * core / workers, end = total * (core + 1) / workers;
-        const uint32_t base = first * kFetchRequestsPerRow;
-        auto remote = reinterpret_cast<__gm__ uint64_t*>(fetch->compactRemote) + base;
-        auto output = reinterpret_cast<__gm__ uint32_t*>(fetch->compactSlots) + base;
-        auto indices = reinterpret_cast<__gm__ uint32_t*>(fetch->indices) + base;
-        auto offsets = reinterpret_cast<__gm__ uint32_t*>(fetch->offsets) + base;
-        auto source = reinterpret_cast<__gm__ uint64_t*>(fetch->plan.remoteAddresses);
-        auto slots = reinterpret_cast<__gm__ uint32_t*>(fetch->plan.outputSlots);
-        for (uint32_t i = 0; i < n; ++i) {
-            const uint32_t lo = begin > prefix[i] ? begin : prefix[i];
-            const uint32_t hi = Shorter(end, prefix[i + 1]);
-            if (lo < hi) {
-                const uint32_t src = (first + i) * kFetchRequestsPerRow + lo - prefix[i];
-                Simt::VF_CALL<CopyFetchShard>(Simt::Dim3{256,1,1}, source + src, slots + src,
-                    hi - lo, lo, remote, output, indices, offsets);
+    }
+    ConfigureUbToGmCopy();
+
+    const uint32_t base = core * fetch->laneStride;
+    auto remote = reinterpret_cast<const __gm__ uint64_t*>(fetch->remote) + base;
+    auto slots = reinterpret_cast<const __gm__ int32_t*>(fetch->slots) + base;
+    auto indices = reinterpret_cast<const __gm__ int32_t*>(fetch->indices) + base;
+    auto offsets = reinterpret_cast<const __gm__ int32_t*>(fetch->offsets) + base;
+    auto fifo = reinterpret_cast<__gm__ uint32_t*>(fetch->fifo);
+    auto trace = args->postTrace ? reinterpret_cast<__gm__ uint64_t*>(fetch->trace) +
+        core * kFetchTraceCapacity * 4 : nullptr;
+    FetchTimeline timeline{trace};
+    const uint32_t budget = kvaf_batch_get::CoreBudget(fetch->inflightTotal, workers, core);
+    kvaf_batch_get::Schedule flow{{}, 0, 0, budget, jettys, 0, 0, 0};
+    const uint32_t capacity = kvaf_batch_get::QueueGroupCapacity(jettys, entities);
+    uint32_t ticket = 0, completedJettys = 0, cqPolls = 0;
+    uint64_t usedJettys = 0, unused = 0, lastWqe = 0;
+    bool eof = false;
+    while (!error && (!eof || flow.cursor < flow.end || flow.pending)) {
+        if (!eof && flow.pending < 2) {
+            if (!flow.pending) timeline.Enter(FifoWait);
+            GlobalTensor<uint32_t> entry;
+            entry.SetGlobalBuffer(fifo + ticket * kPostWords);
+            DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(entry[0]);
+            const uint32_t value = entry.GetValue(0);
+            if (value) {
+                eof = (value >> 31) != 0;
+                const uint32_t total = (value & ~(1U << 31)) - 1;
+                flow.end = total / workers + (core < total % workers);
+                ++ticket;
+                // Coalesce already-published tickets before launching a group.
+                if (!eof && flow.end - flow.cursor < kvaf_batch_get::kWqesPerPost) continue;
             }
         }
-        PipeBarrier<PIPE_ALL>();
-        pipe.Destroy();
-
-        const uint32_t receipt = round * workers + core;
-        GlobalTensor<uint32_t> count;
-        count.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(fetch->counts) + receipt * kPostWords);
-        count.SetValue(0, total);
-        DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(count[0]);
-
-        auto statuses = reinterpret_cast<__gm__ KvafBatchGetCoreStatus*>(fetch->coreStatus) + round * workers;
-        uint32_t error = 0;
-        if (begin != end) {
-            statuses[core].profile.magic = args->postTrace ? KVAF_AIV_BATCH_GET_PROFILE_MAGIC : 0;
-            const uint32_t capacity = n * kFetchRequestsPerRow;
-            KvafExecuteBatchGetKernelArgs get{
-                reinterpret_cast<uint64_t>(remote), reinterpret_cast<uint64_t>(remote),
-                reinterpret_cast<uint64_t>(indices), reinterpret_cast<uint64_t>(offsets),
-                fetch->counts + uint64_t(receipt) * kPostWords * sizeof(uint32_t),
-                reinterpret_cast<uint64_t>(output), fetch->output, reinterpret_cast<uint64_t>(statuses),
-                fetch->entities, fetch->queues, capacity, capacity, UINT32_MAX,
-                args->tokenBytes, 1, workers, fetch->jettysPerCore, fetch->inflightTotal};
-            auto queues = reinterpret_cast<__gm__ uint8_t*>(fetch->queues) +
-                uint64_t(core) * fetch->jettysPerCore * sizeof(KvafBatchGetQueueState);
-            const uint32_t queueBytes = fetch->jettysPerCore * sizeof(KvafBatchGetQueueState);
-            // The standalone helper returns at a kernel boundary. Here the same
-            // queue state survives several calls inside the mixed kernel.
-            kvaf_device::CleanCacheLines(queues, queueBytes);
-            kvaf_device::KvafBatchGetDevice(get, core);
-            kvaf_device::CleanCacheLines(queues, queueBytes);
-            const uint32_t statusBytes = args->postTrace ? sizeof(KvafBatchGetCoreStatus) : 64;
-            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(statuses + core), statusBytes);
-            error = uint32_t(statuses[core].result);
+        if (flow.CanPost()) {
+            auto group = flow.Next();
+            if (!budget && group.count > capacity) group.count = capacity;
+            const auto outstanding = flow.pending ? &flow.groups[flow.oldest] : nullptr;
+            if (kvaf_batch_get::FitsQueues(group, outstanding, jettys, entities)) {
+                timeline.Enter(SubmitReads);
+                PostDirectRequests(indices, slots, offsets, remote, group.begin, group.count,
+                    group.first_jetty, args->tokenBytes, jettys, entities, queues, 0, &unused, &lastWqe);
+                const uint32_t used = Shorter(kvaf_batch_get::PostCount(group.count), jettys);
+                for (uint32_t j = 0; j < used; ++j) usedJettys |= 1ULL << ((group.first_jetty + j) % jettys);
+                flow.Posted(group);
+                continue;
+            }
+            if (!flow.pending) error = kQueueFull;
         }
-        auto completion = reinterpret_cast<__gm__ uint32_t*>(fetch->completion) + receipt * kPostWords;
-        if (args->postTrace) {
-            GlobalTensor<uint64_t> stamps;
-            stamps.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(completion));
-            stamps.SetValue(2, waitBegin);
-            stamps.SetValue(3, planReady);
+        if (!error && flow.pending) {
+            timeline.Enter(WaitCq);
+            const auto& group = flow.groups[flow.oldest];
+            const uint32_t used = Shorter(kvaf_batch_get::PostCount(group.count), jettys);
+            const uint32_t jetty = (group.first_jetty + completedJettys) % jettys;
+            if (ProbeFetchCq(entities + jetty, queues + jetty, error)) {
+                cqPolls = 0;
+                if (++completedJettys == used) {
+                    flow.Completed();
+                    completedJettys = 0;
+                }
+            } else if (++cqPolls == kMaxCqPolls) {
+                error = kCqTimeout;
+            }
         }
-        PublishPost(completion, Completed, error, end - begin);
     }
+    timeline.Enter(0);
+    if (trace && timeline.count) CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(trace), timeline.count * 32);
+    for (uint32_t j = 0; j < jettys; ++j) {
+        if (error && flow.pending) queues[j].poisoned = 1;
+        if (!error && (usedJettys & (1ULL << j))) ++queues[j].completed_batch_count;
+        queues[j].last_error = error;
+    }
+    CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queues), queueBytes);
+    auto completion = reinterpret_cast<__gm__ uint32_t*>(fetch->completion) + core * kPostWords;
+    PublishPost(completion, Completed, error, flow.cursor, timeline.count);
 }

@@ -18,21 +18,17 @@ static_assert(sizeof(PostTrace) == 128);
 // One row can contribute at most one miss per selected entry in the four Qs.
 constexpr uint32_t kFetchRequestsPerRow = 4 * 2048;
 
-// Row-major compact plans. Each row occupies kFetchRequestsPerRow elements
-// in each column. Its published miss count gives the valid prefix. Fetch
-// combines the valid prefixes of a round into the Direct BatchGet columns.
-struct FetchPlan {
-    uint64_t remoteAddresses;
-    uint64_t outputSlots;
-};
-static_assert(sizeof(FetchPlan) == 16);
+// Post reserves a ticket and global descriptor range in one atomic operation.
+constexpr uint32_t kFetchOffsetBits = 19;
+constexpr uint32_t kFetchOffsetMask = (1U << kFetchOffsetBits) - 1;
+constexpr uint32_t kFetchTraceCapacity = 4096;
+enum FetchPhase : uint64_t { FifoWait = 1, SubmitReads, WaitCq };
 
 struct FetchBindings {
-    FetchPlan plan;
-    uint64_t compactRemote, compactSlots, indices, offsets;
-    uint64_t counts, completion, coreStatus;
+    uint64_t remote, slots, indices, offsets;
+    uint64_t tail, fifo, completion, trace;
     uint64_t entities, queues, output;
-    uint32_t jettysPerCore, inflightTotal;
+    uint32_t jettysPerCore, inflightTotal, laneStride;
 };
 static_assert(sizeof(FetchBindings) == 104);
 

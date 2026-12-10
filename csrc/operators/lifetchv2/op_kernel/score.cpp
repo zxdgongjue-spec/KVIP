@@ -110,7 +110,7 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         const auto fetch = reinterpret_cast<__gm__ const lifetchv2::FetchBindings*>(fetchBindings);
         if (block >= schedule.FirstFetchVector()) {
             const uint32_t lane = block - schedule.FirstFetchVector();
-            if (lane < fetchAivs) RunFetch(args, fetch, schedule, lane);
+            if (lane < fetchAivs) RunFetch(args, fetch, fetchAivs, lane);
         } else if (block >= schedule.FirstPostVector()) {
             const auto owners = reinterpret_cast<__gm__ const lifetchv2::OwnerStateLayout*>(ownerState);
             const auto descriptors = reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather);
@@ -150,9 +150,14 @@ extern "C" __global__ __aicore__ void lifetch_v2_reset_ready(
         DataCopy(output[row * stateWords], zeros, stateWords);
         if (fetchBindings) {
             const auto fetch = reinterpret_cast<__gm__ const lifetchv2::FetchBindings*>(fetchBindings);
-            output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(fetch->completion));
-            const uint32_t receiptWords = fetchAivs * kPostWords;
-            DataCopy(output[row * receiptWords], zeros, receiptWords);
+            output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(fetch->fifo));
+            DataCopy(output[row * kPostWords], zeros, kPostWords);
+            if (!row) {
+                output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(fetch->tail));
+                DataCopy(output, zeros, kPostWords);
+                output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(fetch->completion));
+                DataCopy(output, zeros, fetchAivs * kPostWords);
+            }
         }
         PipeBarrier<PIPE_ALL>();
         Duplicate(zeros, UINT32_MAX, zeroWords);

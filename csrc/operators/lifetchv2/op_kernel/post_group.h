@@ -192,16 +192,43 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
     asc_threadfence();
 }
 
-// A prepared read contains the fields that do not depend on a particular SQ.
-__simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void StoreFetchPlan(
+// Reserve FIFO position and descriptor range together. Striped READs have
+// independent contiguous address tables on the Fetch lanes.
+__simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void PushFetchPlan(
     __gm__ uint32_t* tokens, __gm__ uint32_t* destinations, __gm__ uint64_t* addresses,
     uint32_t count, uint32_t outputBase, uint32_t slotStep, __gm__ int32_t* pages,
-    uint32_t ddrTokenStride, __gm__ uint64_t* remote, __gm__ uint32_t* outputSlots) {
-    for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < count; i += 256) {
-        asc_stcg(remote + i, V2DdrAddress(addresses, asc_ldcg(tokens + i), ddrTokenStride));
-        asc_stcg(outputSlots + i, uint32_t(V2OutputSlot(pages, asc_ldcg(destinations + i), outputBase, slotStep)));
+    uint32_t ddrTokenStride, const __gm__ lifetchv2::FetchBindings* fetch,
+    uint32_t lanes, uint32_t rows, __ubuf__ uint32_t* reservation) {
+    using namespace lifetchv2;
+    const uint32_t thread = AscendC::Simt::GetThreadIdx();
+    if (!thread) {
+        *reservation = asc_atomic_add(reinterpret_cast<__gm__ uint32_t*>(fetch->tail),
+                                      (1U << kFetchOffsetBits) + count);
+    }
+    asc_syncthreads();
+    const uint32_t first = *reservation & kFetchOffsetMask;
+    const uint32_t ticket = *reservation >> kFetchOffsetBits;
+    auto remote = reinterpret_cast<__gm__ uint64_t*>(fetch->remote);
+    auto output = reinterpret_cast<__gm__ uint32_t*>(fetch->slots);
+    auto indices = reinterpret_cast<__gm__ uint32_t*>(fetch->indices);
+    auto offsets = reinterpret_cast<__gm__ uint32_t*>(fetch->offsets);
+    for (uint32_t i = thread; i < count; i += 256) {
+        const uint32_t ordinal = first + i;
+        const uint32_t index = ordinal / lanes;
+        const uint32_t position = (ordinal % lanes) * fetch->laneStride + index;
+        asc_stcg(remote + position, V2DdrAddress(addresses, asc_ldcg(tokens + i), ddrTokenStride));
+        asc_stcg(output + position, uint32_t(V2OutputSlot(pages, asc_ldcg(destinations + i), outputBase, slotStep)));
+        asc_stcg(indices + position, index);
+        asc_stcg(offsets + position, 0U);
     }
     asc_threadfence();
+    asc_syncthreads();
+    if (!thread) {
+        auto entry = reinterpret_cast<__gm__ uint32_t*>(fetch->fifo) + ticket * kPostWords;
+        // A single store publishes both the end and EOF bit. Zero is empty.
+        asc_stcg(entry, (first + count + 1) | (uint32_t(ticket + 1 == rows) << 31));
+        asc_threadfence();
+    }
 }
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void PublishServiceStatus(
@@ -513,12 +540,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     args->resident, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
             }
-            if (!status && !q && unique) {
-                const uint32_t offset = row * kFetchRequestsPerRow;
-                Simt::VF_CALL<StoreFetchPlan>(Simt::Dim3{256,1,1}, tokens, destinations,
-                    addresses, unique, uint32_t(outputBase), slotStep, pages, ddrTokenStride,
-                    reinterpret_cast<__gm__ uint64_t*>(fetch->plan.remoteAddresses) + offset,
-                    reinterpret_cast<__gm__ uint32_t*>(fetch->plan.outputSlots) + offset);
+            if (!q) {
+                Simt::VF_CALL<PushFetchPlan>(Simt::Dim3{256,1,1}, tokens, destinations,
+                    addresses, status ? 0U : unique, uint32_t(outputBase), slotStep, pages, ddrTokenStride,
+                    fetch, schedule.fetchAivs, schedule.batch, controlUb + 16);
                 PipeBarrier<PIPE_ALL>();
             }
             if (!status && !q && count) {
@@ -541,14 +566,12 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         }
     }
 
-    uint32_t fetchErrors[kMaxBatch]{};
+    uint32_t cqError = 0;
     auto receipts = reinterpret_cast<__gm__ uint32_t*>(fetch->completion);
-    for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
-        for (uint32_t core = 0; core < schedule.fetchAivs; ++core) {
-            WaitPost(receipts + (round * schedule.fetchAivs + core) * kPostWords, Completed, 1, control);
-            const uint32_t error = control.GetValue(0);
-            if (!fetchErrors[round]) fetchErrors[round] = error;
-        }
+    for (uint32_t core = 0; core < schedule.fetchAivs; ++core) {
+        WaitPost(receipts + core * kPostWords, Completed, 1, control);
+        const uint32_t error = control.GetValue(0);
+        if (!cqError) cqError = error;
     }
     const uint64_t cqDone = trace ? GetSystemCycle() : 0;
     GlobalTensor<uint32_t> statusOut, countOut;
@@ -558,7 +581,6 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
         for (uint32_t local = group; local < n; local += groups) {
             const uint32_t row = first + local, index = row * kQueries + q;
-            const uint32_t cqError = fetchErrors[round];
             const uint32_t total = rowMisses[row];
             uint32_t status = rowErrors[row];
             if (total && cqError) status |= static_cast<uint32_t>(LiduStatus::TransportFailure);

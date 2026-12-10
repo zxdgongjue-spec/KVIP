@@ -39,29 +39,30 @@ class FetchWorkspace:
         def empty(*shape, dtype=torch.int32):
             return torch.empty(shape, dtype=dtype, device=device)
 
-        shape = (batch, QUERIES * TOPK)
+        lane_capacity = (batch * QUERIES * TOPK + cores - 1) // cores
+        self.lane_stride = (lane_capacity + STATUS_WORDS - 1) // STATUS_WORDS * STATUS_WORDS
+        shape = (cores, self.lane_stride)
         self.remote = empty(*shape, dtype=torch.int64)
         self.slots = empty(*shape)
-        self.compact_remote = empty(*shape, dtype=torch.int64)
-        self.compact_slots = empty(*shape)
         self.indices = empty(*shape)
         self.offsets = empty(*shape)
-        self.counts = empty(batch, cores, STATUS_WORDS)
-        self.completion = empty(batch, cores, STATUS_WORDS)
-        # KVAF_AIV_BATCH_GET_STATUS_BYTES, including opt-in Direct profiling.
-        self.status = empty(batch, cores, 152, dtype=torch.int64)
+        self.tail = empty(STATUS_WORDS)
+        self.fifo = empty(batch, STATUS_WORDS)
+        self.completion = empty(cores, STATUS_WORDS)
+        self.trace = empty(cores, 4096, 4, dtype=torch.int64)
 
     def bind(self, torch, resources, output, inflight_total):
         jettys = resources["jettys_per_core"]
         if jettys not in (1, 2) or resources["worker_count"] < self.cores:
             raise ValueError("LIFetchV2 requires enough KVAF workers with one or two Jettys each")
-        columns = (self.remote, self.slots, self.compact_remote, self.compact_slots,
-                   self.indices, self.offsets, self.counts, self.completion, self.status)
+        columns = (self.remote, self.slots, self.indices, self.offsets, self.tail,
+                   self.fifo, self.completion, self.trace)
         return torch.tensor([
             *(column.data_ptr() for column in columns),
             resources["device_channel_entity"], resources["device_queue_state"], output.data_ptr(),
-            jettys | (inflight_total << 32),
+            jettys | (inflight_total << 32), self.lane_stride,
         ], dtype=torch.int64, device=self.device)
+
 
 
 class V2Workspace:
