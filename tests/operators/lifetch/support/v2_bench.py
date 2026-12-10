@@ -741,9 +741,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         raw_output = output.cpu().reshape(-1, output_stride, slot_step, TOKEN_BYTES)
         if slot_step > 1 and bool(raw_output[:, :, 1:].any()):
             raise AssertionError("V2 wrote another layer's HBM lane")
-        output = raw_output[:, :, 0]
-        flat_output = output.reshape(-1, TOKEN_BYTES)
-        if owner_addressed and bool(output[1].any()):
+        checked_output = raw_output[:, :, 0]
+        flat_output = checked_output.reshape(-1, TOKEN_BYTES)
+        if owner_addressed and bool(checked_output[1].any()):
             raise AssertionError("URMA wrote into an unowned output partition")
         final_map = mapping.cpu()
         final_inverse = inverse.cpu()
