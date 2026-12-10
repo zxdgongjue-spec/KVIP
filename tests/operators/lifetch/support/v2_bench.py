@@ -680,6 +680,19 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
         counts = check_status("measured replay")
         validate_gather(counts)
+        # All graph samples reuse the same score allocation and inputs. Poison
+        # the scores for an untimed replay so an early reader cannot pass the
+        # TopK check by seeing valid scores left by the preceding launch.
+        if np.any(visible > TOPK):
+            reset()
+            scores.fill_(-1)
+            stream.synchronize()
+            graph.replay()
+            stream.synchronize()
+            checked_counts = check_status("fresh-score replay")
+            if checked_counts != counts:
+                raise AssertionError(f"Fresh-score replay counts {checked_counts} differ from measured {counts}")
+            validate_gather(checked_counts)
         if stateful:
             graph.replay()
             stream.synchronize()
@@ -733,7 +746,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     if not torch.equal(ids.sort().values, torch.arange(length)):
                         raise AssertionError(f"row {row}, Q{query_index + 1} short selection or padding is wrong")
                     continue
-                expected = sortable_scores[row, query_index, :length].topk(TOPK).values
+                score_prefix = sortable_scores[row, query_index, :length]
+                if bool((score_prefix == 0xffff).any()):
+                    raise AssertionError(f"row {row}, Q{query_index + 1} has unwritten or invalid LI scores")
+                expected = score_prefix.topk(TOPK).values
                 actual = sortable_scores[row, query_index][ids].sort(descending=True).values
                 if (ids.unique().numel() != expected.numel() or bool((ids >= visible[row, query_index]).any())
                         or not torch.equal(expected, actual)):
