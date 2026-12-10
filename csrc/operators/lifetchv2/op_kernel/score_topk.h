@@ -59,32 +59,24 @@ public:
         auto scores = scores_.Get<uint16_t>();
         const uint32_t chunks = 1 + (length - 1) / kChunk;
         LocalTensor<uint16_t> staging[2]{firstChunk, otherChunk_.Get<uint16_t>()};
-        uint32_t remainingChunks = UINT32_MAX >> (32 - chunks);
-        // An undersized tail needs candidates from a full chunk first.
-        const uint32_t tail = length % kChunk;
-        const uint32_t firstMask = tail && tail < kCount ? remainingChunks >> 1 : remainingChunks;
-        uint32_t chunk = progress.WaitReady(firstMask);
-        progress.Start(chunk);
-        remainingChunks &= ~(uint32_t{1} << chunk);
-        SubmitCopy(input, length, chunk, staging[0]);
+        progress.Wait(0);
+        SubmitCopy(input, length, 0, staging[0]);
+        bool prefetched = true;
         for (uint32_t i = 0; i < chunks; ++i) {
             auto current = staging[i % 2];
-            if (chunk == UINT32_MAX) {
-                chunk = progress.WaitReady(remainingChunks);
-                remainingChunks &= ~(uint32_t{1} << chunk);
-                SubmitCopy(input, length, chunk, current);
-            }
-            const uint32_t remaining = length - chunk * kChunk;
+            const uint32_t remaining = length - i * kChunk;
             const uint32_t size = remaining < kChunk ? remaining : kChunk;
             const uint32_t prefix = i ? kCount : 0;
             const uint32_t aligned = (size + kAlignment - 1) / kAlignment * kAlignment;
+            if (!prefetched) {
+                progress.Wait(i);
+                SubmitCopy(input, length, i, current);
+            }
             const uint64_t loadBegin = timing ? GetSystemCycle() : 0;
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            const uint32_t next = progress.TakeReady(remainingChunks);
-            if (next != UINT32_MAX) {
-                remainingChunks &= ~(uint32_t{1} << next);
-                SubmitCopy(input, length, next, staging[(i + 1) % 2]);
-            }
+            // Load the next block while the vector pipe reads this one.
+            prefetched = i + 1 < chunks && progress.Ready(i + 1);
+            if (prefetched) SubmitCopy(input, length, i + 1, staging[(i + 1) % 2]);
             if (size != aligned) {
                 const uint32_t copied = (size + 15) / 16 * 16;
                 if (copied < aligned) Duplicate(current[copied], uint16_t{0}, aligned - copied);
@@ -106,11 +98,10 @@ public:
                 if (i) DataCopy(merged, scores, kCount);
                 DataCopy(merged[prefix], current, aligned);
                 PipeBarrier<PIPE_V>();
-                topk_(merged, indices, scores, prefix + aligned, i, chunks, chunk * kChunk, timing ? timing + 1 : nullptr);
+                topk_(merged, indices, scores, prefix + aligned, i, chunks, timing ? timing + 1 : nullptr);
             }
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-            chunk = next;
         }
         PipeBarrier<PIPE_ALL>();
         return indices;

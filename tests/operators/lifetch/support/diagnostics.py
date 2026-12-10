@@ -104,14 +104,12 @@ def summarize_v2(directory, config):
             measured = json.loads(report.read_text())
             lines.append(f"Measured unique misses | serial={sum(measured['serial_misses'])} | "
                          f"V2={sum(measured['v2_misses'])}")
-        lines.append('Round | Request | Service | Visible Q1/Q2/Q3/Q4 | Miss | LI span | First selected chunk ready or observed | Start at | '
-                     'Queued behind prior Post | Dispatch gap | TopK+write | LIDU | Validate+plan | Plan at | Score end at | TopK after score | FIFO after score | First blocks Q1–Q4')
+        lines.append('Round | Request | Service | Visible Q1/Q2/Q3/Q4 | Miss | LI span | First chunk ready | Start at | '
+                     'Queued behind prior Post | Dispatch gap | TopK+write | LIDU | Validate+plan | Plan at | Score end at | TopK after score | FIFO after score')
         for row in trace['rows']:
             fields = [row['round'], row['request'], row['service'], '/'.join(map(str, row['visible'])),
                       *[row[name] for name in ('misses', 'li', 'ready_at', 'start_at', 'queue', 'dispatch',
                                                'topk', 'lidu', 'post', 'published_at', 'score_end_at', 'topk_after_score', 'fifo_after_score')]]
-            fields.append('/'.join('-' if block is None else str(block)
-                                   for block in row['first_selected_chunks']))
             lines.append(' | '.join(map(str, fields)))
         lines.append('LI rounds (start → ready): ' + ', '.join(
             f"{row['start_at']}→{row['ready_at']}" for row in trace['rounds']))

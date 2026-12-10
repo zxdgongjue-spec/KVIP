@@ -25,16 +25,3 @@ def test_score_trace_retains_first_chunk_publication_across_later_shards(tmp_pat
     output = tmp_path / "timeline.html"
     write_v2_core_timeline(output, detail)
     assert "FIFO 发布" in output.read_text()
-
-
-def test_ready_first_timeline_allows_a_later_score_block_to_start_first():
-    queries = [[110, 110, 150, 160, 170, 180, 190, 110, 110, 0, 0, 0, 0, 169, 1, 0]
-               for _ in range(4)]
-    visibility = [[32768] * 4]
-    flags = [[(128, 100, 140, 140), (256, 100, 108, 0)]]
-    bind_score_trace([queries], flags, visibility)
-    row = v2_timeline([queries], visibility, [1], 4, 4)["rows"][0]
-    assert row["start_at"] == 10
-    assert row["score_end_at"] == 40
-    assert row["topk_after_score"] == 10
-    assert row["first_selected_chunks"] == [1, 1, 1, 1]

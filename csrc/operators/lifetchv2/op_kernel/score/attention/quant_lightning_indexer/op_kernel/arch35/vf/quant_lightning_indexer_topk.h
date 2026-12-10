@@ -67,7 +67,7 @@ public:
 
     __aicore__ inline void operator()(LocalTensor<uint16_t> &mrgValueLocal, LocalTensor<uint32_t> &qliIndicesOut,
                                       LocalTensor<uint16_t> &hisValueLocal, uint32_t s2SeqLen, uint32_t loopIdx,
-                                      uint32_t s2LoopNum, uint32_t tokenStart, uint64_t* timing = nullptr)
+                                      uint32_t s2LoopNum, uint64_t* timing = nullptr)
     {
         const uint64_t selectBegin = timing ? AscendC::GetSystemCycle() : 0;
         if (s2LoopNum == 1) {
@@ -90,12 +90,8 @@ public:
                 PipeBarrier<PIPE_ALL>();
                 timing[0] += AscendC::GetSystemCycle() - selectBegin;
             }
-            Cast(hisIndexLocal[1], tmpIndexLocal, RoundMode::CAST_NONE, qliTopKCount);
-            if (tokenStart) {
-                PipeBarrier<PIPE_V>();
-                auto ids = hisIndexLocal[1].template ReinterpretCast<int32_t>();
-                AscendC::Adds(ids, ids, int32_t(tokenStart), qliTopKCount);
-            } // 2: 双缓冲的“对侧”Bank
+            Cast(hisIndexLocal[(loopIdx + 1) % 2], tmpIndexLocal, RoundMode::CAST_NONE,
+                 qliTopKCount); // 2: 双缓冲的“对侧”Bank
         } else {
             topkb16gather::LiTopKVF<true>(tmpIndexLocal, hisValueLocal, mrgValueLocal, histogramsLocal, idxHighLocal,
                                           idxLowLocal, nkValueLocal, qliTopKCount, s2SeqLen);
@@ -108,7 +104,7 @@ public:
             topkb16gather::LiTopKGatherVF(hisIndexLocal[(loopIdx + 1) % 2], hisValueLocal, // 2: 双缓冲的Bank
                                           mrgValueLocal, tmpIndexLocal, hisIndexLocal[loopIdx % 2], // 2: 双缓冲的Bank
                                           qliTopKCount,
-                                          tokenStart - QLICommon::Align(qliTopKCount, (uint32_t)256),
+                                          loopIdx * qliTrunkLength - QLICommon::Align(qliTopKCount, (uint32_t)256),
                                           s2SeqLen); // 256: 硬件对齐粒度
             if (timing) {
                 PipeBarrier<PIPE_ALL>();

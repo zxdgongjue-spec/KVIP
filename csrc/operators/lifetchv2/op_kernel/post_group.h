@@ -5,56 +5,37 @@ constexpr uint32_t kTopK = lifetchv2::ScoreTopK::kCount;
 constexpr uint32_t kPostWords = lifetchv2::kPostLineWords;
 constexpr uint32_t kChunkMaskWord = 32;
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void PollReadyChunks(
-    __gm__ uint64_t* flags, __ubuf__ uint32_t* coreMasks, uint32_t remaining) {
-    const uint32_t chunk = AscendC::Simt::GetThreadIdx();
+__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void PollScoreChunk(
+    __gm__ uint64_t* flags, __ubuf__ uint32_t* coreMasks, uint32_t chunk) {
+    const uint32_t core = AscendC::Simt::GetThreadIdx();
     const uint32_t bit = uint32_t{1} << chunk;
-    bool ready = (remaining & bit) != 0;
-    uint32_t cores = ready ? coreMasks[chunk] : 0;
-    while (ready && cores) {
-        const uint32_t lane = 2 * __builtin_ctz(cores);
+    bool ready = true;
+    if (coreMasks[chunk] & (uint32_t{1} << core)) {
         const uint32_t words = lifetchv2::kReadyWords;
-        ready = (asc_ldcg(flags + lane * words) & asc_ldcg(flags + (lane + 1) * words) & bit) != 0;
-        cores &= cores - 1;
+        ready = (asc_ldcg(flags + 2 * core * words) & asc_ldcg(flags + (2 * core + 1) * words) & bit) != 0;
     }
     const uint32_t mask = asc_ballot(ready);
-    if (!chunk) coreMasks[kChunkMaskWord] = mask;
+    if (!core) coreMasks[kChunkMaskWord] = mask;
 }
 
 struct ScoreChunkProgress {
     __gm__ uint64_t* flags;
     AscendC::LocalTensor<uint32_t> bounds;
     __gm__ lifetchv2::PostTrace* trace;
-    uint32_t ready = 0;
 
-    __aicore__ uint32_t TakeReady(uint32_t remaining) {
+    __aicore__ bool Ready(uint32_t chunk) {
         using namespace AscendC;
-        ready &= remaining;
-        if (!ready && remaining) {
-            Simt::VF_CALL<PollReadyChunks>(Simt::Dim3{32,1,1}, flags,
-                reinterpret_cast<__ubuf__ uint32_t*>(bounds.GetPhyAddr()), remaining);
-            PipeBarrier<PIPE_ALL>();
-            ready = bounds.GetValue(kChunkMaskWord);
-        }
-        if (!ready) return UINT32_MAX;
-        const uint32_t index = __builtin_ctz(ready);
-        ready &= ready - 1;
-        return index;
+        Simt::VF_CALL<PollScoreChunk>(Simt::Dim3{32,1,1}, flags,
+            reinterpret_cast<__ubuf__ uint32_t*>(bounds.GetPhyAddr()), chunk);
+        PipeBarrier<PIPE_ALL>();
+        return bounds.GetValue(kChunkMaskWord) == UINT32_MAX;
     }
 
-    __aicore__ uint32_t WaitReady(uint32_t remaining) {
-        uint32_t index;
-        do {
-            index = TakeReady(remaining);
-        } while (index == UINT32_MAX);
-        return index;
-    }
-
-    __aicore__ void Start(uint32_t chunk) {
-        if (trace) {
+    __aicore__ void Wait(uint32_t chunk) {
+        while (!Ready(chunk)) {}
+        if (trace && !chunk) {
             trace->ready = AscendC::GetSystemCycle();
             trace->start = trace->ready;
-            trace->firstChunk = chunk;
         }
     }
 };
