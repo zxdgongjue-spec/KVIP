@@ -18,8 +18,6 @@ from workloads import ReplayPagePlan, ReplaySequence, SERIAL_GET_BACKENDS, confi
 
 HEADS = 32
 DIM = 128
-ENTITY_BYTES = 192
-QUEUE_BYTES = 64
 POST_TRACE_WORD = 23
 GATHER_WORKERS = 5
 GATHER_WINDOW_CAPACITY = 65536
@@ -189,6 +187,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     import torch
     import torch_npu
     from execution import gather_access_table, upload_kv_pages
+    from kvip.adapters.vllm.lifetch_v2 import QUEUE_BYTES, queue_bindings
     from performance import replay_graph_samples
 
     torch.npu.set_device(config.device)
@@ -431,39 +430,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
         lease = runtime.begin_get_graph(get, output, 1, stream)
         resources = runtime.get_graph_urma_resources(lease)
-        if resources["worker_count"] != lanes or resources["jettys_per_core"] != 1:
-            raise RuntimeError("V2 requires one exclusive Jetty per post AIV")
-
-        if mixed:
-            from kvip.adapters.vllm.lifetch_v2 import queue_bindings
-
-            jettys, templates = queue_bindings(torch, resources, lanes, TOKEN_BYTES, device)
-        else:
-            entities = resources["device_channel_entity"]
-            queues = resources["device_queue_state"]
-            snapshot = ctypes.create_string_buffer(lanes * ENTITY_BYTES)
-            code = copy(snapshot, len(snapshot), entities, len(snapshot), 2)
-            if code:
-                raise RuntimeError(f"KVAF entity read failed ({code})")
-            jetty_fields, template_bytes = [], bytearray()
-            for lane in range(lanes):
-                entity = struct.unpack_from("<24Q", snapshot, lane * ENTITY_BYTES)
-                delta = entity[17] - entity[1] if entity[17] else 0
-                entity_address = entities + lane * ENTITY_BYTES
-                queue_address = queues + lane * QUEUE_BYTES
-                jetty_fields.extend([entity_address, queue_address])
-                fields = struct.unpack_from("<48I", snapshot, lane * ENTITY_BYTES)
-                template = bytearray(128)
-                struct.pack_into("<9I", template, 4, 6 << 8,
-                                 (fields[20] & 0xffffff) | 0x1000000, fields[6] & 0xfffff,
-                                 *fields[22:26], fields[7], 0)
-                struct.pack_into("<QIIQ", template, 40, delta & ((1 << 64) - 1),
-                                 TOKEN_BYTES, fields[12], entity[4])
-                struct.pack_into("<I", template, 68, fields[19])
-                struct.pack_into("<Q", template, 96, entity[7])
-                template_bytes.extend(template)
-            jettys = words(jetty_fields)
-            templates = torch.frombuffer(template_bytes, dtype=torch.int32).to(device)
+        queues = resources["device_queue_state"]
+        jettys, templates = queue_bindings(torch, resources, lanes, TOKEN_BYTES, device)
 
         if mixed:
             logical = torch.arange(TOPK)
@@ -598,7 +566,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             states = status[:, 0].cpu().tolist()
             if any(states):
                 lanes_state = post_state[:, :QUERIES, 1:4].cpu().tolist()
-                queue_snapshot = ctypes.create_string_buffer(lanes * QUEUE_BYTES)
+                queue_snapshot = ctypes.create_string_buffer(groups * QUEUE_BYTES)
                 queue_read = copy(queue_snapshot, len(queue_snapshot), queues, len(queue_snapshot), 2)
                 details = []
                 for row, value in enumerate(states):
@@ -608,7 +576,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     group = local % groups
                     for q, (error, count, cq_error) in enumerate(lanes_state[row]):
                         if error or (count and cq_error):
-                            jetty = group * QUERIES + q
+                            jetty = group
                             queue_state = {} if queue_read else dict(zip(
                                 ("sq_producer", "cq_consumer", "completed", "last_error", "poisoned"),
                                 struct.unpack_from("<5Q", queue_snapshot, jetty * QUEUE_BYTES + 8),
@@ -647,7 +615,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         with config.library.open("rb") as library:
             digest = hashlib.file_digest(library, "sha256").hexdigest()
         print(f"Running LIFetchV2, library={config.library.resolve()}, sha256={digest}, "
-              f"BS={batch}, score AICs={config.aic_count - lanes // 2}, post AIVs={lanes}")
+              f"BS={batch}, score AICs={config.aic_count - lanes // 2}, post AIVs={lanes}, "
+              f"leader Jettys={list(range(min(groups, round_size)))}")
         reset()
         submit(stream)
         stream.synchronize()
