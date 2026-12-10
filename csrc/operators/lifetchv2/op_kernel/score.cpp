@@ -3,6 +3,7 @@
 #if defined(__CCE_AICORE__)
 #include "round_schedule.h"
 #include "score_bindings.h"
+#include "post_group_lpt.h"
 #include "prefetch_contract.h"
 
 struct QLITilingData {
@@ -32,7 +33,8 @@ namespace {
 
 __aicore__ inline void RunLifetchV2Core(
     GM_ADDR bindings, GM_ADDR prefetchBindings,
-    uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t postAivs) {
+    uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t postAivs,
+    uint32_t postGroupPolicy) {
     using namespace AscendC;
     lifetchv2::RoundSchedule schedule;
     if (!lifetchv2::MakeRoundSchedule(batch, batchPerRound, GetBlockNum(), postAivs, schedule)) {
@@ -113,7 +115,8 @@ __aicore__ inline void RunLifetchV2Core(
     pipe.Destroy();
     if ASCEND_IS_AIV {
         if (block >= schedule.FirstPostVector()) {
-            RunPost(args, schedule, block - schedule.FirstPostVector(), history, prefetchExt);
+            RunPost(args, schedule, block - schedule.FirstPostVector(), history,
+                prefetchExt, postGroupPolicy);
         }
     }
 }
@@ -121,10 +124,12 @@ __aicore__ inline void RunLifetchV2Core(
 }  // namespace
 
 extern "C" __global__ __aicore__ void lifetch_v2(
-    GM_ADDR bindings, uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t postAivs) {
+    GM_ADDR bindings, uint32_t batch, uint32_t batchPerRound, uint32_t history,
+    uint32_t postAivs, uint32_t postGroupPolicy) {
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    RunLifetchV2Core(bindings, nullptr, batch, batchPerRound, history, postAivs);
+    RunLifetchV2Core(bindings, nullptr, batch, batchPerRound, history,
+        postAivs, postGroupPolicy);
 #endif
 }
 
@@ -133,7 +138,8 @@ extern "C" __global__ __aicore__ void lifetch_v2_prefetch(
     uint32_t batchPerRound, uint32_t history, uint32_t postAivs) {
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    RunLifetchV2Core(bindings, prefetchBindings, batch, batchPerRound, history, postAivs);
+    RunLifetchV2Core(bindings, prefetchBindings, batch, batchPerRound, history,
+        postAivs, static_cast<uint32_t>(lifetchv2::PostGroupPolicy::RoundRobin));
 #endif
 }
 

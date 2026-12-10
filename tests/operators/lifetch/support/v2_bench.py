@@ -33,14 +33,77 @@ class ReplayPayload:
         return self.torch.from_numpy(self.pages.token_payload(row, ids.numpy()))
 
 
-def v2_timeline(trace, visible, counts, batch_per_round, groups):
-    """Summarize a single instrumented launch on the device counter timeline."""
+def _second_slot_lpt_group_rows(visible, groups):
+    """Mirror the frozen integer Model A and stable four-Group LPT mapping."""
+    if groups != 4 or len(visible) != 8:
+        return None
+    costs = []
+    for row_visible in visible:
+        if len(row_visible) != QUERIES:
+            return None
+        lane_costs = []
+        for value in row_visible:
+            value = int(value)
+            if value < 16384 or value > 131072:
+                return None
+            chunks = (value + 16384 - 1) // 16384
+            lane_costs.append(677795 + 2768471 * chunks + 10999000)
+        costs.append(max(lane_costs) + 6815500)
+
+    group_loads = costs[:4]
+    assigned = set()
+    second_rows = [None] * 4
+    for _ in range(4):
+        row = max(
+            (candidate for candidate in range(4, 8) if candidate not in assigned),
+            key=lambda candidate: (costs[candidate], -candidate),
+        )
+        group = min(range(4), key=lambda candidate: (group_loads[candidate], candidate))
+        second_rows[group] = row
+        group_loads[group] += costs[row]
+        assigned.add(row)
+    return [[group, second_rows[group]] for group in range(4)]
+
+
+def v2_timeline(trace, visible, counts, batch_per_round, groups,
+                post_group_policy="rr"):
+    """Summarize a single instrumented launch using the executed Group row map."""
+    if post_group_policy not in ("rr", "second-slot-lpt"):
+        raise ValueError(f"unknown PostGroup policy: {post_group_policy}")
+
+    if post_group_policy == "second-slot-lpt":
+        group_rows = _second_slot_lpt_group_rows(visible, groups)
+        if group_rows is None:
+            # The device has the same geometry/range guard and safely falls back to RR.
+            post_group_policy_applied = "rr"
+            group_rows = [[] for _ in range(groups)]
+            for offset in range(0, len(trace), batch_per_round):
+                for local in range(min(batch_per_round, len(trace) - offset)):
+                    group_rows[local % groups].append(offset + local)
+        else:
+            post_group_policy_applied = "second-slot-lpt"
+    else:
+        post_group_policy_applied = "rr"
+        group_rows = [[] for _ in range(groups)]
+        for offset in range(0, len(trace), batch_per_round):
+            for local in range(min(batch_per_round, len(trace) - offset)):
+                group_rows[local % groups].append(offset + local)
+
+    group_by_row = [None] * len(trace)
+    for group, mapped_rows in enumerate(group_rows):
+        for row in mapped_rows:
+            if row >= len(trace) or group_by_row[row] is not None:
+                raise ValueError("PostGroup row map contains an invalid or duplicate row")
+            group_by_row[row] = group
+    if any(group is None for group in group_by_row):
+        raise ValueError("PostGroup row map does not cover every request")
+
     origin = min(q[7] for row in trace for q in row)
     previous_post = [origin] * groups
     rows = []
     for index, queries in enumerate(trace):
-        round_index, local = divmod(index, batch_per_round)
-        group = local % groups
+        round_index = index // batch_per_round
+        group = group_by_row[index]
         for phase in queries:
             ready, start, topk, lidu, post, cq, commit, score_start, score_end = phase[:9]
             if not 0 < score_start <= score_end == ready <= start <= topk <= lidu <= post <= cq <= commit:
@@ -52,10 +115,12 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups):
             raise ValueError(f"V2 request {index + 1} started before its score or service was ready")
         rows.append(dict(request=index + 1, round=round_index + 1, service=group + 1,
                          visible=visible[index], misses=counts[index],
-                         li=ready - min(q[7] for q in queries), ready_at=ready - origin,
-                         start_at=start - origin, queue=max(0, previous_post[group] - ready),
-                         dispatch=start - available, topk=topk - start, lidu=lidu - topk,
-                         post=post - lidu, published_at=post - origin))
+                         li=ready - min(q[7] for q in queries),
+                         ready_at=ready - origin, start_at=start - origin,
+                         queue=max(0, previous_post[group] - ready),
+                         dispatch=start - available, topk=topk - start,
+                         lidu=lidu - topk, post=post - lidu,
+                         published_at=post - origin))
         previous_post[group] = post
     rounds = []
     for offset in range(0, len(trace), batch_per_round):
@@ -69,6 +134,12 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups):
     return dict(unit="ticks", rows=rows, rounds=rounds, last_post=last_post - origin,
                 cq_tail=last_cq - last_post, commit_tail=last_commit - last_cq,
                 last_commit=last_commit - origin, raw=trace,
+                post_group_policy_requested=post_group_policy,
+                post_group_policy_applied=post_group_policy_applied,
+                post_group_rows=[
+                    dict(group=group + 1, requests=[row + 1 for row in mapped_rows])
+                    for group, mapped_rows in enumerate(group_rows)
+                ],
                 first_wqe_to_last_cq=last_cq - min(first_wqes) if first_wqes else 0)
 
 
@@ -191,8 +262,18 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     launch = library_handle.lifetch_v2_launch
     launch.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_uint32] * 5
     launch.restype = ctypes.c_int
+    post_group_policy = getattr(config, "post_group_policy", "rr")
+    if post_group_policy not in ("rr", "second-slot-lpt"):
+        raise ValueError(f"unknown PostGroup policy: {post_group_policy}")
     prefetch_tokens = int(getattr(config, "prefetch_tokens", 0) or 0)
     prefetch_enabled = prefetch_tokens > 0
+    if post_group_policy == "second-slot-lpt" and prefetch_enabled:
+        raise ValueError("second-slot-lpt is Prefetch-OFF only")
+    launch_policy = None
+    if post_group_policy == "second-slot-lpt":
+        launch_policy = library_handle.lifetch_v2_launch_policy
+        launch_policy.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_uint32] * 6
+        launch_policy.restype = ctypes.c_int
     prefetch_launch = None
     if prefetch_enabled:
         prefetch_launch = library_handle.lifetch_v2_prefetch_launch
@@ -450,6 +531,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 code = prefetch_launch(on_stream.npu_stream, binding.data_ptr(),
                                        prefetch_resources["extension"].data_ptr(),
                                        batch, size, history, config.aic_count, lanes)
+            elif post_group_policy == "second-slot-lpt":
+                code = launch_policy(on_stream.npu_stream, binding.data_ptr(),
+                                     batch, size, history, config.aic_count, lanes, 1)
             else:
                 code = launch(on_stream.npu_stream, binding.data_ptr(),
                               batch, size, history, config.aic_count, lanes)
@@ -613,7 +697,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             stream.synchronize()
             trace_counts = check_status("diagnostic replay")
             trace_values = trace.cpu().tolist()
-            detail = v2_timeline(trace_values, visible.tolist(), trace_counts, size, groups)
+            detail = v2_timeline(
+                trace_values, visible.tolist(), trace_counts, size, groups,
+                post_group_policy=post_group_policy,
+            )
             if prefetch_enabled:
                 state_words = prefetch_resources["state"].cpu().numpy().view(np.uint32)
                 state_words = state_words.reshape(

@@ -126,6 +126,10 @@ def configuration(argv=None):
         command.add_argument('--operator', choices=('lifetch', 'lifetchv2'), default='lifetch')
         command.add_argument('--batch-per-round', type=int)
         command.add_argument('--post-aiv-count', type=int)
+        command.add_argument(
+            '--post-group-policy', choices=('rr', 'second-slot-lpt'), default='rr',
+            help='LIFetchV2 PostGroup mapping; second-slot-lpt is restricted to B8/BPR8/PostAIV16 Prefetch-OFF',
+        )
         command.add_argument('--transport', choices=('urma', 'ubmem'), default='urma')
         command.add_argument('--device', type=int, default=0)
         command.add_argument('--kvaf-root', type=Path, default=ROOT / 'third_party/KVAF')
@@ -244,6 +248,21 @@ def configuration(argv=None):
             if (not 0 <= args.prefetch_tokens <= 2048 or
                     not 1 <= args.prefetch_rank_start <= 2048):
                 parser.error('lifetchv2 Prefetch requires tokens in 0..2048 and rank-start in 1..2048')
+            if args.post_group_policy == 'second-slot-lpt':
+                if (args.input != 'synthetic' or args.batches != (8,) or
+                        args.batch_per_round != 8 or args.post_aiv_count != 16 or
+                        args.prefetch_tokens != 0 or args.key_lengths is None):
+                    parser.error(
+                        'second-slot-lpt requires synthetic B8, BPR8, PostAIV16, '
+                        'explicit key-lengths, and Prefetch-OFF'
+                    )
+                if any(
+                    length < 16384 or length > min(131072, args.history)
+                    for length in args.key_lengths
+                ):
+                    parser.error(
+                        'second-slot-lpt frozen Model A supports visible lengths in 16K..128K'
+                    )
             if args.warmup < 0 or args.iterations <= 0:
                 parser.error('invalid timing configuration')
             if args.mode == 'diagnose':

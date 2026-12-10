@@ -397,7 +397,8 @@ __aicore__ inline uint32_t RunPrefetchPostScoreChunk(
 
 __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history,
-    __gm__ const lifetchv2::PrefetchBindingsExt* prefetchExt) {
+    __gm__ const lifetchv2::PrefetchBindingsExt* prefetchExt,
+    uint32_t postGroupPolicy) {
     using namespace AscendC;
     using namespace lifetchv2;
     const uint32_t group = lane / kQueries, q = lane % kQueries;
@@ -447,6 +448,56 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     uint64_t windowError = 0;
     uint32_t rowErrors[kMaxBatch]{}, rowMisses[kMaxBatch]{};
     uint32_t rowBegins[kMaxBatch]{}, rowCounts[kMaxBatch]{};
+    uint32_t groupRows[kMaxBatch]{};
+    uint32_t groupRowCount = 0;
+    bool useSecondSlotLpt = false;
+
+    if (postGroupPolicy == static_cast<uint32_t>(PostGroupPolicy::SecondSlotLpt) &&
+        !prefetchEnabled && groups == kPostGroupLptGroupCount &&
+        IsSecondSlotLptGeometry(schedule)) {
+        uint64_t rowCosts[kPostGroupLptRowCount]{};
+        bool supported = true;
+        for (uint32_t row = 0; row < kPostGroupLptRowCount; ++row) {
+            uint32_t visibleQ[kQueries]{};
+            const uint32_t length = Shorter(keyLengths[row], history);
+            if (queryLengths[row] != kQueries) {
+                supported = false;
+            }
+            for (uint32_t query = 0; query < kQueries; ++query) {
+                const uint32_t index = row * kQueries + query;
+                visibleQ[query] = query < queryLengths[row]
+                    ? (queryEnds ? Shorter(length, queryEnds[index]) : length)
+                    : 0;
+            }
+            if (!EstimatePostWorkMilliTicks(visibleQ, &rowCosts[row])) {
+                supported = false;
+            }
+        }
+
+        uint32_t secondRows[kPostGroupLptGroupCount]{};
+        if (supported && BuildSecondSlotLptMap(rowCosts, secondRows)) {
+            groupRows[0] = group;
+            groupRows[1] = secondRows[group];
+            groupRowCount = 2;
+            useSecondSlotLpt = true;
+        }
+    }
+
+    // One immutable per-Group row order drives Post, Group Drain and Commit.
+    // The fallback reproduces the original RR order across all RoundSchedule rounds.
+    if (!useSecondSlotLpt) {
+        for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
+            const uint32_t first = schedule.FirstRow(round);
+            const uint32_t n = schedule.RowCount(round);
+            for (uint32_t local = group; local < n; local += groups) {
+                groupRows[groupRowCount++] = first + local;
+            }
+        }
+    }
+    if (!groupRowCount) {
+        pipe.Destroy();
+        return;
+    }
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
@@ -465,8 +516,11 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         uint64_t cutTargets[kMaxBatch]{};
         const uint32_t bias = SelectWeightedScoreBias(
             total, scoreCores, ordered, n, preferredBias, cutTargets);
-        for (uint32_t local = group; local < n; local += groups) {
-            const uint32_t row = first + local, index = row * kQueries + q;
+        for (uint32_t slot = 0; slot < groupRowCount; ++slot) {
+            const uint32_t row = groupRows[slot];
+            if (row < first || row >= first + n) continue;
+            const uint32_t local = row - first;
+            const uint32_t index = row * kQueries + q;
             const uint32_t length = lengths[local];
             auto state = allState + row * kStateWords;
             auto own = state + q * kPostWords;
@@ -763,11 +817,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     // Each Post group owns an independent Jetty/SQ/CQ. Wait only for this
     // group's final row before draining it; a global barrier here serializes
     // unrelated Jetty completion and status progress across groups.
-    uint32_t finalRound = schedule.RoundCount() - 1;
-    if (group >= schedule.RowCount(finalRound)) --finalRound;
-    const uint32_t finalRoundRows = schedule.RowCount(finalRound);
-    const uint32_t lastLocal = group + (finalRoundRows - 1 - group) / groups * groups;
-    const uint32_t lastRow = schedule.FirstRow(finalRound) + lastLocal;
+    const uint32_t lastRow = groupRows[groupRowCount - 1];
     WaitPost(allState + lastRow * kStateWords, Posted, kQueries, control);
     const auto completion = windowError ? CqDrainResult{windowError, 0, 0} :
         DrainQueue(entity, queue, queueLedger.pendingCount);
@@ -787,8 +837,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     countOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->missCounts));
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
-        for (uint32_t local = group; local < n; local += groups) {
-            const uint32_t row = first + local, index = row * kQueries + q;
+        for (uint32_t slot = 0; slot < groupRowCount; ++slot) {
+            const uint32_t row = groupRows[slot];
+            if (row < first || row >= first + n) continue;
+            const uint32_t index = row * kQueries + q;
             auto state = allState + row * kStateWords;
             PublishPost(state + q * kPostWords, Completed, rowErrors[row], rowMisses[row], uint32_t(completion.error));
             WaitPost(state, Completed, kQueries, control);

@@ -1,10 +1,12 @@
 #include <acl/acl.h>
 
 #include "round_schedule.h"
+#include "post_group_lpt.h"
 
 extern "C" uint32_t aclrtlaunch_lifetch_v2(
     uint32_t blockDim, void* stream, void* bindings, uint32_t batch,
-    uint32_t batchPerRound, uint32_t history, uint32_t postAivs);
+    uint32_t batchPerRound, uint32_t history, uint32_t postAivs,
+    uint32_t postGroupPolicy);
 
 extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_ready(
     uint32_t blockDim, void* stream, void* bindings, uint32_t wordsPerRow, uint32_t rows, uint32_t history);
@@ -19,11 +21,15 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_prefetch(
 // Bindings and workspaces remain at fixed addresses during captured replay.
 // The reset kernel is captured on the same stream, giving each invocation fresh
 // ready flags on the same stream.
-extern "C" int lifetch_v2_launch(
+namespace {
+int LaunchLifetchV2(
     void* stream, void* bindings, uint32_t batch,
-    uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs) {
+    uint32_t batchPerRound, uint32_t history, uint32_t cubeCores,
+    uint32_t postAivs, uint32_t postGroupPolicy) {
     lifetchv2::RoundSchedule schedule;
-    if (!bindings || !history || history % 128 || history > 524288 || cubeCores > 32 ||
+    if (!bindings || !history || history % 128 || history > 524288 ||
+        cubeCores > 32 ||
+        postGroupPolicy > static_cast<uint32_t>(lifetchv2::PostGroupPolicy::SecondSlotLpt) ||
         !lifetchv2::MakeRoundSchedule(batch, batchPerRound, cubeCores, postAivs, schedule)) {
         return ACL_ERROR_INVALID_PARAM;
     }
@@ -34,7 +40,27 @@ extern "C" int lifetch_v2_launch(
         return result;
     }
     return static_cast<int>(aclrtlaunch_lifetch_v2(
-        cubeCores, stream, bindings, batch, batchPerRound, history, postAivs));
+        cubeCores, stream, bindings, batch, batchPerRound, history, postAivs,
+        postGroupPolicy));
+}
+}  // namespace
+
+// Backward-compatible entry point: legacy callers always retain RR.
+extern "C" int lifetch_v2_launch(
+    void* stream, void* bindings, uint32_t batch,
+    uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs) {
+    return LaunchLifetchV2(stream, bindings, batch, batchPerRound, history,
+        cubeCores, postAivs,
+        static_cast<uint32_t>(lifetchv2::PostGroupPolicy::RoundRobin));
+}
+
+// Explicit policy entry point used only by the Host16 Second Slot experiment.
+extern "C" int lifetch_v2_launch_policy(
+    void* stream, void* bindings, uint32_t batch,
+    uint32_t batchPerRound, uint32_t history, uint32_t cubeCores,
+    uint32_t postAivs, uint32_t postGroupPolicy) {
+    return LaunchLifetchV2(stream, bindings, batch, batchPerRound, history,
+        cubeCores, postAivs, postGroupPolicy);
 }
 
 extern "C" int lifetch_v2_prefetch_launch(
