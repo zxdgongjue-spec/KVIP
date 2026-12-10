@@ -77,6 +77,7 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         const uint32_t scoreCores = schedule.ScoreCores(round);
         const uint32_t bias = lifetchv2::ScoreAlignmentBias(round);
         if (core >= scoreCores) break;
+        const uint32_t cut = (core + lifetchv2::ScoreCoreShift(round, scoreCores)) % scoreCores;
         uint32_t lengths[lifetchv2::kMaxBatch];
         lifetchv2::ScoreRow rows[lifetchv2::kMaxBatch];
         const uint32_t count = schedule.RowCount(round);
@@ -86,8 +87,8 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         }
         const uint64_t total = lifetchv2::OrderScoreRows(schedule, round, lengths, rows);
         for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t begin = lifetchv2::ScoreBoundary(total, scoreCores, core, rows[i], bias);
-            const uint32_t end = lifetchv2::ScoreBoundary(total, scoreCores, core + 1, rows[i], bias);
+            const uint32_t begin = lifetchv2::ScoreBoundary(total, scoreCores, cut, rows[i], bias);
+            const uint32_t end = lifetchv2::ScoreBoundary(total, scoreCores, cut + 1, rows[i], bias);
             if (begin == end) continue;
             uint64_t scoreBegin = 0;
             if ASCEND_IS_AIV {
@@ -103,6 +104,8 @@ extern "C" __global__ __aicore__ void lifetch_v2(
                 if (args->postTrace) {
                     ready.SetValue(word + 1, scoreBegin);
                     ready.SetValue(word + 2, GetSystemCycle());
+                    ready.SetValue(word + 3, begin);
+                    ready.SetValue(word + 4, end);
                 }
                 ready.SetValue(word, 1);
                 DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(ready[word]);

@@ -51,7 +51,7 @@ class FetchWorkspace:
         self.completion = empty(cores, STATUS_WORDS)
         self.trace = empty(cores, 4096, 4, dtype=torch.int64)
 
-    def bind(self, torch, resources, output, inflight_total, pipeline_depth=2, submit_gap_ticks=0):
+    def bind(self, torch, resources, output, inflight_total, pipeline_depth=8, submit_gap_ticks=0):
         if not 0 <= submit_gap_ticks <= 0x7fffff:
             raise ValueError("Fetch submit gap must be in 0..8388607 ticks")
         if not 1 <= pipeline_depth <= 8 or (inflight_total != 0 and

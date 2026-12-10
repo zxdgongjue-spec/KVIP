@@ -327,6 +327,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         if (firstLocal >= n) continue;
         const uint32_t scoreCores = schedule.ScoreCores(round);
         const uint32_t bias = ScoreAlignmentBias(round);
+        const uint32_t shift = ScoreCoreShift(round, scoreCores);
         const uint32_t producers = scoreCores * lifetchv2::kVectorsPerCube;
         uint32_t lengths[kMaxBatch];
         ScoreRow ordered[kMaxBatch];
@@ -345,7 +346,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             uint32_t previous = 0;
             for (uint32_t core = 0; core < scoreCores; ++core) {
                 const uint32_t next = ScoreBoundary(total, scoreCores, core + 1, ordered[rank], bias);
-                if (previous != next) active |= uint64_t{3} << (2 * core);
+                if (previous != next) {
+                    const uint32_t physical = (core + scoreCores - shift) % scoreCores;
+                    active |= uint64_t{3} << (2 * physical);
+                }
                 previous = next;
             }
             if (active) {

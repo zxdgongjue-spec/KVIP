@@ -130,7 +130,8 @@ def write_v2_core_timeline(path, detail):
             request = task["request"]
             chart.append(bar(task["start_at"], task["published_at"], y + 11 * (lane % 2),
                              10, "#255db0" if lane % 2 == 0 else "#287e76",
-                             str(request), f'AIV {lane} · 请求 #{request} · 分片开工到分数发布'))
+                             str(request), f'AIV {lane} · 请求 #{request} · tile [{task.get("tile_begin", "?")}, '
+                             f'{task.get("tile_end", "?")}) · 分片开工到分数发布'))
     for group in range(1, group_count + 1):
         y = 54 + (core_count + group - 1) * 27
         chart.append(f'<text x="10" y="{y + 12}">Post 组 {group}</text>')
@@ -828,13 +829,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if config.level == 3:
                 origin = min(q[7] for row in detail["raw"] for q in row)
                 # Read the same replay as the post timeline, before reset replaces the flags.
-                flags = ready[:, :, :3].cpu().tolist()
+                flags = ready[:, :, :5].cpu().tolist()
                 detail["score_aics"] = config.aic_count
                 detail["score_producers"] = [
                     dict(request=row + 1, aiv=lane, start_at=begin - origin,
-                         published_at=end - origin)
+                         published_at=end - origin, tile_begin=tile_begin, tile_end=tile_end)
                     for row, values in enumerate(flags)
-                    for lane, (published, begin, end) in enumerate(values)
+                    for lane, (published, begin, end, tile_begin, tile_end) in enumerate(values)
                     if published and origin <= begin <= end
                 ]
                 timeline = diagnostic_folder / "v2_core_timeline.html"

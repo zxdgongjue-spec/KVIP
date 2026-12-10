@@ -147,12 +147,14 @@ V2 rejects UBmem and V1 prefetch options. The default build produces both
 URMA bridges in the same cache.
 
 `--fetch-pipeline-depth` sets the maximum in-flight WQE groups per Fetch
-AIV (1–8, default 2). A positive `--fetch-inflight-total` is split across
+AIV (1–8, default 8). A positive `--fetch-inflight-total` is split across
 the Fetch AIVs and then their in-flight groups. For example, four Fetch
 AIVs and 1280 credits at depth 4 allow up to 80 WQEs per group.
 `--fetch-submit-gap-ticks 1000` spaces groups on each Fetch AIV by at least
 1000 device ticks from the end of one submission to the start of the next.
 The first group has no pacing delay. The default gap is zero.
+For V2 synthetic bench, the default sweep is BS16/24/32 at 5/10/20% miss,
+on device 7 with KVAF at 127.0.0.1:29887. Explicit options override these defaults.
 
 Post writes row outputs while Fetch drains CQ. Consume output slots and
 retained mappings only after successful kernel completion and row status.

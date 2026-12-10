@@ -126,13 +126,13 @@ def configuration(argv=None):
         command.add_argument('--fetch-jettys-per-core', type=int, choices=(1, 2))
         command.add_argument('--fetch-inflight-total', type=int)
         command.add_argument('--fetch-pipeline-depth', type=int, choices=range(1, 9),
-                             help='maximum in-flight WQE groups per Fetch AIV (default: 2)')
+                             help='maximum in-flight WQE groups per Fetch AIV (default: 8)')
         command.add_argument('--fetch-submit-gap-ticks', type=int,
                              help='minimum ticks between one Fetch group finishing submission and the next starting')
         command.add_argument('--follower-gather', action='store_true', help='measure V2 Gather descriptor output')
         command.add_argument('--service-output', action='store_true', help='measure V2 owner tables and model-order output')
         command.add_argument('--transport', choices=('urma', 'ubmem'), default='urma')
-        command.add_argument('--device', type=int, default=0)
+        command.add_argument('--device', type=int)
         command.add_argument('--kvaf-root', type=Path, default=ROOT / 'third_party/KVAF')
         command.add_argument('--kvaf-server')
         command.add_argument('--output', type=Path, default=ROOT / 'tests/results/lifetch')
@@ -171,6 +171,11 @@ def configuration(argv=None):
     args = parser.parse_args(argv)
     if args.mode == 'convert-trace':
         return args
+    v2_synthetic_bench = args.mode == 'bench' and args.operator == 'lifetchv2' and args.input == 'synthetic'
+    if args.device is None:
+        args.device = 7 if v2_synthetic_bench else 0
+    if v2_synthetic_bench and args.kvaf_server is None:
+        args.kvaf_server = '127.0.0.1:29887'
     if args.device < 0 or args.timeout_seconds <= 0:
         parser.error('device must be nonnegative and timeout positive')
     if args.operator == 'lifetchv2':
@@ -183,7 +188,7 @@ def configuration(argv=None):
         args.fetch_aiv_count = 4 if args.fetch_aiv_count is None else args.fetch_aiv_count
         args.fetch_jettys_per_core = args.fetch_jettys_per_core or 1
         args.fetch_inflight_total = 1280 if args.fetch_inflight_total is None else args.fetch_inflight_total
-        args.fetch_pipeline_depth = args.fetch_pipeline_depth or 2
+        args.fetch_pipeline_depth = args.fetch_pipeline_depth or 8
         args.fetch_submit_gap_ticks = args.fetch_submit_gap_ticks or 0
         if not 0 <= args.fetch_submit_gap_ticks <= 0x7fffff:
             parser.error('fetch-submit-gap-ticks must be in 0..8388607')
@@ -212,6 +217,8 @@ def configuration(argv=None):
             parser.error('--serial-get-backend requires lifetchv2')
         synthetic = dict(miss_percent=10., queries=4, batches=DEFAULT_BATCHES, seed=43,
                          history=131072, resident=16384, index_heads=32)
+        if v2_synthetic_bench:
+            synthetic.update(batches=(16, 24, 32), miss_percent=(5., 10., 20.))
         real = ('trace_root', 'group', 'round_range')
         if args.input == 'real':
             if any(getattr(args, key) is not None for key in synthetic):

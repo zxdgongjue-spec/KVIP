@@ -115,6 +115,12 @@ LIFETCH_V2_DEVICE inline uint32_t ScoreAlignmentBias(uint32_t round) {
     return phase == 0 ? kScoreAlignmentTiles / 2 : phase == 1 ? 0 : kScoreAlignmentTiles - 1;
 }
 
+// Rotate the snapped cuts across physical cores. Vary the step so that
+// cores at row boundaries do not repeatedly pay for two ScoreRange calls.
+LIFETCH_V2_DEVICE inline uint32_t ScoreCoreShift(uint32_t round, uint32_t cores) {
+    return round ? (round * (round - 1) / 2) % cores : 0;
+}
+
 LIFETCH_V2_DEVICE inline uint32_t ScoreBoundary(uint64_t total, uint32_t cores, uint32_t cut,
     const ScoreRow& row, uint32_t bias) {
     const uint64_t target = total * cut / cores;
