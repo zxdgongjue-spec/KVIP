@@ -124,3 +124,128 @@ TopK Select 独立通过后，再与 hostIP-16 PostGroup 动态调度结果交�
 新会话先阅读本文，并检查 HEAD/status/diff。当前可直接接续任务是：**在 HEAD a6fdb30b7b24f831b5b8a02db700b5ded3692601 上，审计 vf_topk_16_gather.h 中真实 kth threshold 和 GT/EQ extraction 实现，再设计 D9-A。**
 
 不得重放此前失败的 Patch；不得把 CPU Oracle 模型、worker elapsed 或 N=1 bench 当作 NPU 性能结论；不得在 TopK Select 会话修改 hostIP-16 的 PostGroup 调度。
+
+
+---
+
+## 14. 2026-12-10 Addendum：低层 Selector 审计与 D9-A 计时方案
+
+### 14.1 当前仓库状态
+
+- 仓库：`zxdgongjue-spec/KVIP`
+- 分支：`experiment/main-nextgen-topk-cutoff-prefilter-20261209`
+- 当前 HEAD：`564189585864cca4bf954f4ff14d00bcb8756f3d`
+- 相对上一源码基线 `a6fdb30b7b24f831b5b8a02db700b5ded3692601`：ahead 1，唯一提交是本进展文档（docs-only），没有代码提交。
+- 用户机器验证：分支已切换并与 origin 同步；`git status --short` 为空；低层 Selector 文件的工作树 hash 与 HEAD blob 一致。
+- 环境基线仍为 KVAF `54b5fd0`、CANN 9.2.1、Python 3.12.13、NPU device 4。
+- D7 compaction-only / forced-native-fallback / BS1：BUILD_RC=0、NPU_RC=0、RESTORE_RC=0，Correctness PASS。该报告的 serial/fused 样本数均为 0，故没有可用性能数据；31.4s 是 worker elapsed，不是 kernel latency。
+- D9-A 先前 Patch 在 Python assertion 阶段失败；trap 恢复 PASS。没有进入编译和设备执行，不能将其记为 Selector 功能失败。
+
+### 14.2 当前确认的真实调用链
+
+低层 16-bit Selector 的实际实现文件是：
+
+`csrc/operators/lifetchv2/op_kernel/score/attention/lightning_indexer/op_kernel/arch35/vf/common/vf_topk_16_gather.h`
+
+调用层次：
+
+1. `score_topk.h::ScoreTopK::Select` 负责 Chunk 读取、Ping-Pong staging、cutoff 判断和 Selector 输入准备。
+2. `quant_lightning_indexer_topk.h::LITopk<uint16_t>` 负责 History 双缓冲、Selector 调用和历史 TopK 合并。
+3. `vf_topk_16_gather.h::LiTopKVF` 执行 kth threshold 和 Index Extraction。
+4. `LiTopKGatherVF` 将本 Chunk 结果映射为历史/全局 Index。
+
+`LiTopKVF` 内部真实阶段顺序：
+
+| 顺序 | 函数 | 职责 |
+|---|---|---|
+| 1 | `HistogramsHighVFImpl` | 扫描输入，统计高 8 bit Histogram |
+| 2 | `FindHighTargetBinVFImpl` | 从高位 Histogram 定位目标桶 |
+| 3 | `HistogramsLowVFImpl` | 扫描输入，统计目标高位桶内低 8 bit Histogram |
+| 4 | `FindKthVFImpl` | 从低位 Histogram 确定 kth value |
+| 5 | `FindIdxGTOutputVFImpl` | 按输入顺序输出 score > kth 的 Index |
+| 6 | `FindIdxEQOutputVFImpl` | 按输入顺序追加 score == kth 的 Index |
+| 7 | `FindValueOutputVFImpl` | 仅 `ISOUTVALUE=true` 时 gather TopK Value |
+
+GT/EQ 状态契约必须保留：GT 显式 `ClearSpr<AR>()`；EQ 不再清 AR，而是延续 GT 的追加位置。两个阶段都使用 `Squeeze<STORE_REG>`、`StoreUnAlign` 和 `StoreUnAlignPost`。D9-A 不改 GT/EQ，不在二者之间增加 AR 清零，也不改变输出顺序。
+
+### 14.3 现有计时链与发现的问题
+
+当前粗粒度计时已经存在，不需要重建：
+
+- `ScoreTopK::Select` 的 `timing[0]`：Chunk Load / 等待及相关准备。
+- 它把 `timing + 1` 传给 `LITopk`。
+- `LITopk::operator()` 的内部 `timing[0]`：Selector；内部 `timing[1]`：History Gather/Merge。
+- `post_group.h` 将三个外层槽写入 `PostTrace` 的 `topkLoad`、`topkSelect`、`topkMerge`；另有 `topkWrite`。
+- `PostTrace` 当前为 16 个 uint64，`alignas(128)`，大小 128 bytes；`topkDetail` 位于 word 15。
+- `v2_bench.py` 已有单独 TopK Diagnostic Replay：trace tensor 当前形状为 `(batch, QUERIES, 16))，在单独 replay 前将 word 15 设为 1，读取 word 9:13 作为 Load / Select / Merge / Write。
+
+**重要计时语义差异：**
+
+- 原生路径的粗粒度 `topkMerge` 只包围 `LiTopKGatherVF`。
+- Prefilter 路径的粗粒度 `topkMerge` 包围 `RemapCandidateIndexVFImpl + LiTopKGatherVF`。
+
+所以两种路径的 `topkMerge` 不能直接视为同一个纯 History Gather 指标。后续 D9-D/E 必须把 Remap 与 History Gather 分开，但保留原粗粒度字段以便历史数据兼容。
+
+### 14.4 D9-A：只测 Histogram + kth threshold
+
+D9-A 按原阶段计划保持最小范围，只增加以下四个内部计时：
+
+1. `hist_high`：`HistogramsHighVFImpl`
+2. `find_high_bin`：`FindHighTargetBinVFImpl`
+3. `hist_low`：`HistogramsLowVFImpl`
+4. `find_kth`：`FindKthVFImpl`
+
+暂不测 GT/EQ、FindValue、Remap、History Gather，也不修改任何 TopK 算法或候选语义。
+
+建议的数据流：
+
+- 仅在现有 `topkDetail` 开启时传入可选的 detail timing 指针。
+- 复用 `LITopk` 已有的 `timing + 1` 传递关系；四个新槽位从外层 `topkTicks[3:7]` 开始。
+- `PostTrace` 在原有 16 个字段后增加四个 uint64 字段，依次对应上述四个阶段。
+- 因 `PostTrace` 保持 `alignas(128)`，20 个 uint64 字段会使结构体大小向上取整到 256 bytes；因此 Python trace tensor 必须从 16 words 改为 32 words，不能只改成 20 words。
+- 保持 word 15 的 `topkDetail` 开关不变；新计时结果位于 word 16:20。
+- 保留原 `topk_detail_ticks = q[9:13]`，另增独立的 `topk_kth_stage_ticks = q[16:20]`，不改变既有 JSON 字段含义。
+- 更新 `diagnostics.py`，对四个阶段分别输出非零样本的 median / max；没有执行的阶段显示 N/A，不把未执行的 0 当作有效样本。
+
+需要同步审计的文件：
+
+| 文件 | D9-A 修改 |
+|---|---|
+| `include/score_bindings.h` | PostTrace 增加四个字段，更新 sizeof static_assert |
+| `op_kernel/.../vf_topk_16_gather.h` | LiTopKVF 增加可选计时指针，只包围四个目标函数 |
+| `op_kernel/.../quant_lightning_indexer_topk.h` | 在 operator 和 Prefilter 两条 Selector 调用路径传递 detail 指针 |
+| `op_kernel/post_group.h` | topkTicks 从 3 槽扩为 7 槽，并回填四个 PostTrace 字段 |
+| `tests/operators/lifetch/support/v2_bench.py` | trace shape 16 → 32；解析 word 16:20 |
+| `tests/operators/lifetch/support/diagnostics.py` | 输出四阶段统计 |
+
+`ScoreBindings` 本身不增加字段，kernel launch 参数布局不变；但可选 PostTrace 的内部记录 stride 和诊断 tensor shape 必须同步扩展。不得只扩大 C++ 结构体而遗漏 Python tensor 分配。
+
+### 14.5 诊断计时的解释边界
+
+VF 函数中的向量操作可能尚未在标量读取 cycle counter 前完成。若要得到阶段完成时间，阶段边界必须使用适当的 pipe synchronization。D9-A 仅在独立 Diagnostic Replay 中启用阶段同步和计时：
+
+- 正式 Graph 的测量和执行路径不启用 detail timing。
+- 诊断阶段计时包含阶段完成同步开销。
+- 四阶段时间用于识别 Histogram / kth 的相对成本，不应简单相加后当成原始 Selector latency。
+- 同一轮仍保留原粗粒度 `topkSelect`，但带阶段屏障的诊断 replay，其粗粒度 Select 不用于与未插桩正式 Graph 做绝对性能比较。
+- 必须确认阶段屏障不会改变 AR、GT/EQ 追加状态或 UB 可见性；D9-A 不触碰 GT/EQ，但仍需设备 correctness 回归。
+
+### 14.6 D9-A 验收门
+
+1. 源码 guard：HEAD 必须是 `564189585864cca4bf954f4ff14d00bcb8756f3d`，工作树干净。
+2. 只修改上表六个文件，不改 Score 分核、PostGroup 调度算法、Prefetch、URMA、KVAF。
+3. CANN 9.2.1 仅构建 LIFetchV2。
+4. 先跑 BS1、visible length > 2048 的 correctness；再跑 BS4 多 Chunk 变长 correctness。
+5. 运行已有 level-3 Diagnostic Replay，确认四个阶段字段有合法值，且不同 Q 的 trace stride 无错位。
+6. 对照未插桩正式 Graph，确认正式 timing 数据没有被诊断阶段屏障污染。
+7. 任一 AIVEC/AICore/UB/AR 错误立即停止，不进入 D9-B。
+
+D9-A 完成后再依次执行 D9-B（GT/EQ）、D9-C（FindValue）、D9-D（Remap）、D9-E（History Gather）。每一阶段独立 patch、独立 correctness gate。
+
+### 14.7 当前接续点
+
+**当前状态：低层调用链和现有计时通道已确认；D9-A 的目标函数、数据槽和诊断 replay 入口已明确；尚未实施 D9-A 计时 patch。**
+
+下一步不是重试旧的 assertion patch，也不是修改 TopK 算法，而是基于当前 HEAD `564189585864cca4bf954f4ff14d00bcb8756f3d` 实施上述四阶段诊断计时，并首先审计 `PostTrace` 结构体扩容与 Python trace stride 的一致性。
+
+本节为 2026-12-10 状态更新；若与前文中的旧 HEAD / “D9-A 尚待低层调用链审计”描述冲突，以本节当前状态为准。
