@@ -10,6 +10,7 @@ import numpy as np
 from functools import partial
 from types import SimpleNamespace
 
+from replay_barrier import replay_barrier
 from reporting import atomic_json, record_case_failure, timing_summary
 from workloads import BLOCK as PAGE, QUERIES, ROOT, TOKEN_BYTES, TOPK
 from workloads import ReplayPagePlan, ReplaySequence, configuration, validate_v2_geometry
@@ -629,12 +630,16 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         with torch.npu.graph(graph, stream=capture):
             submit(capture)
         capture.synchronize()
-        for _ in range(config.warmup):
-            reset()
-            graph.replay()
-            stream.synchronize()
-
-        times = replay_graph_samples(torch, graph, stream, reset, config.iterations)
+        barrier = replay_barrier(getattr(config, "replay_case", None), "fused")
+        if barrier is None:
+            for _ in range(config.warmup):
+                reset()
+                graph.replay()
+                stream.synchronize()
+            times = replay_graph_samples(torch, graph, stream, reset, config.iterations)
+        else:
+            times = replay_graph_samples(torch, graph, stream, reset, config.warmup + config.iterations,
+                                         barrier=barrier, warmup=config.warmup)[config.warmup:]
 
         counts = check_status("measured replay")
         validate_gather(counts)
@@ -934,6 +939,7 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
     result = measure_graph(torch, call, native.reset, validate, warmup=config.warmup,
                            iterations=config.iterations, validate_each=False,
                            capture_scope=partial(capture_native_get, runtime),
+                           barrier=replay_barrier(getattr(config, "replay_case", None), "serial"),
                            diagnose=diagnose if diagnostic_folder is not None else None)
     if result["correctness"] != "PASS":
         raise AssertionError(f"serial correctness failed: {result['failures']}")
@@ -991,7 +997,7 @@ def run_v2_bench(config, directory):
     for name, values, replay, pages in cases():
         folder = directory / name
         progress(directory, f"LIFetchV2 {name}")
-        case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library})
+        case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library, "replay_case": name})
         report = dict(batch=case.batch, miss_percent=case.miss_percent, operator="lifetchv2", input=case.input,
                       history=case.history, resident=case.resident, post_aiv_count=case.post_aiv_count,
                       batch_per_round=case.batch_per_round, execution="INCOMPLETE", correctness="NOT_RUN", timing={})

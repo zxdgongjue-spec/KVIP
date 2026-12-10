@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import time
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -146,7 +147,7 @@ def split_graph_invocations(accounting, calls, *, serial=False):
                 outside_invocations_us=event-sum(sample['us'] for sample in samples))
 
 
-def replay_graph_samples(torch, graph, stream, reset, steps, *, validate_step=None):
+def replay_graph_samples(torch, graph, stream, reset, steps, *, validate_step=None, barrier=None, warmup=0):
     """Time graph replay with restoration outside the event pair."""
     events, samples = [], []
     for step in range(steps):
@@ -154,9 +155,14 @@ def replay_graph_samples(torch, graph, stream, reset, steps, *, validate_step=No
         stream.synchronize()
         start = torch.npu.Event(enable_timing=True)
         end = torch.npu.Event(enable_timing=True)
+        record = barrier(step, step < warmup) if barrier is not None else None
         start.record(stream)
+        begin = time.monotonic_ns() if record is not None else None
         graph.replay()
+        submitted = time.monotonic_ns() if record is not None else None
         end.record(stream)
+        if record is not None:
+            record(begin, submitted)
         if validate_step is None:
             events.append((start, end))
         else:
@@ -170,7 +176,7 @@ def replay_graph_samples(torch, graph, stream, reset, steps, *, validate_step=No
 
 
 def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=None,
-                  validate_each=True, capture_scope=None):
+                  validate_each=True, capture_scope=None, barrier=None):
     """Restore outside events; preserve completed samples on numerical failures.
 
     validate must raise RuntimeError/ValueError for unsafe completion or invalid
@@ -204,7 +210,7 @@ def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=
                 checks.check(f'replay{step}', validate)
 
         samples = replay_graph_samples(torch, graph, stream, reset, warmup + iterations,
-                                       validate_step=validate_step)[warmup:]
+                                       validate_step=validate_step, barrier=barrier, warmup=warmup)[warmup:]
         if diagnose is not None:
             diagnose(graph, reset, lambda: checks.check('diagnostic', validate))
         return dict(timing=timing_summary(samples), correctness=checks.status,
