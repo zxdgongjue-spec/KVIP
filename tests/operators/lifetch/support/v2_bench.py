@@ -296,9 +296,16 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             return owners[row] * output_stride + slots
         return target_pages[row, slots // PAGE].long() * PAGE + slots % PAGE
 
-    launch = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch_model_fetch
-    launch.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_uint32] * 8 + [ctypes.c_void_p, ctypes.c_uint32]
-    launch.restype = ctypes.c_int
+    def load_launcher(library):
+        launcher = ctypes.CDLL(str(library.resolve())).lifetch_v2_launch_model_fetch
+        launcher.argtypes = ([ctypes.c_void_p] * 9 + [ctypes.c_uint32] * 8
+                             + [ctypes.c_void_p, ctypes.c_uint32])
+        launcher.restype = ctypes.c_int
+        return launcher
+
+    launch = load_launcher(config.library)
+    unfused_library = getattr(config, "unfused_library", None)
+    launch_unfused = load_launcher(unfused_library) if unfused_library is not None else None
     copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
     copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
                      ctypes.c_size_t, ctypes.c_int]
@@ -601,7 +608,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             model = (model_query.data_ptr(), model_weights.data_ptr(), model_scale.data_ptr(),
                      model_pages.data_ptr(), model_sources.data_ptr(), model_weights.stride(0),
                      model_pages.stride(0)) if owner_state is not None else (None,) * 5 + (32, 0)
-            code = launch(on_stream.npu_stream, binding.data_ptr(),
+            launcher = launch_unfused if separate_attention else launch
+            code = launcher(on_stream.npu_stream, binding.data_ptr(),
                           gather_binding.data_ptr() if gather_output is not None else None,
                           owner_state.data_ptr() if owner_state is not None else None,
                           *model, 2, batch, size, history, config.aic_count, lanes, fetch_binding.data_ptr(), fetch_cores)
@@ -1077,6 +1085,10 @@ def run_v2_bench(config, directory):
     (library,) = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, headers=headers, soc=acl.get_soc_name(),
                                  operator="li_fetchv2_sfa" if getattr(config, "fused_sfa", False)
                                  else "lifetchv2")
+    unfused_library = None
+    if getattr(config, "fused_sfa", False) and config.mode == "bench":
+        (unfused_library,) = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, headers=headers,
+                                           soc=acl.get_soc_name(), operator="lifetchv2")
     if config.mode == "check" and config.operation == "real":
         sequence = ReplaySequence.from_snapshot(config.snapshot, max_batch=32)
     elif config.input == "real":
@@ -1113,7 +1125,8 @@ def run_v2_bench(config, directory):
     for name, values, replay, pages in cases():
         folder = directory / name
         progress(directory, f"LIFetchV2 {name}")
-        case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library})
+        case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library,
+                                  "unfused_library": unfused_library})
         report = dict(with_sfa=getattr(case, "with_sfa", False), batch=case.batch, miss_percent=case.miss_percent, operator="li_fetchv2_sfa" if getattr(case, "fused_sfa", False) else "lifetchv2", input=case.input,
                       history=case.history, resident=case.resident, post_aiv_count=case.post_aiv_count,
                       fetch_aiv_count=case.fetch_aiv_count, fetch_jettys_per_core=case.fetch_jettys_per_core,
