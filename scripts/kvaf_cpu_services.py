@@ -66,6 +66,8 @@ def numa_nodes(parser, value, count, flag):
 def check_page_pool(options, parser, memory_nodes):
     mode = options.memory_page_mode
     if mode in {"thp", "default"}:
+        if options.reserve_hugepages:
+            parser.error("--reserve-hugepages requires an explicit hugetlb page mode")
         return
     match = re.fullmatch(r"hugetlb-([1-9][0-9]*)([kmgtpe])", mode)
     if match is None:
@@ -79,9 +81,21 @@ def check_page_pool(options, parser, memory_nodes):
         parser.error("HugeTLB page size must be a power of two")
     for node, services in Counter(memory_nodes).items():
         pool = Path(f"/sys/devices/system/node/node{node}/hugepages/hugepages-{kb}kB")
-        available = int((pool / "free_hugepages").read_text())
+        free_pages = pool / "free_hugepages"
+        reserved_pages = pool / "nr_hugepages"
+        available = int(free_pages.read_text())
         required = services * options.min_free_pages_per_service
-        print(f"HugeTLB node={node} size={kb} KiB free={available} minimum={required} services={services}")
+        deficit = max(0, required - available)
+        if deficit and options.reserve_hugepages:
+            current = int(reserved_pages.read_text())
+            target = current + deficit
+            print(f"HugeTLB node={node} size={kb} KiB free={available} required={required} "
+                  f"growing nr_hugepages={current}→{target}", flush=True)
+            reserved_pages.write_text(f"{target}\n")
+            available = int(free_pages.read_text())
+        total = int(reserved_pages.read_text())
+        print(f"HugeTLB node={node} size={kb} KiB total={total} free={available} "
+              f"required={required} services={services}", flush=True)
         if available < required:
             raise RuntimeError(f"{pool}: need at least {required} free pages, have {available}")
 
@@ -99,7 +113,6 @@ def start(options, parser):
     memory_nodes = numa_nodes(parser, options.memory_nodes, len(options.ports), "--memory-nodes")
     if (cpu_nodes or memory_nodes) and shutil.which("numactl") is None:
         parser.error("NUMA binding requires numactl")
-    check_page_pool(options, parser, memory_nodes)
     for port in options.ports:
         with socket.socket() as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -113,6 +126,7 @@ def start(options, parser):
     else:
         directory = options.log_dir.resolve()
         directory.mkdir(parents=True, exist_ok=False)
+    check_page_pool(options, parser, memory_nodes)
     print(f"Logs: {directory}", flush=True)
 
     children, records = [], []
@@ -185,6 +199,8 @@ def main():
     launch.add_argument("--memory-page-mode", default="thp")
     launch.add_argument("--cpu-nodes", help="comma-separated CPU NUMA nodes, in port order")
     launch.add_argument("--memory-nodes", help="comma-separated memory NUMA nodes, in port order")
+    launch.add_argument("--reserve-hugepages", action="store_true",
+                        help="grow the selected NUMA page pools by the free-page deficit before startup")
     launch.add_argument("--min-free-pages-per-service", type=int, default=1,
                         help="minimum HugeTLB free pages per service used for startup preflight")
     launch.add_argument("--log-dir", type=Path)
