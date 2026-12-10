@@ -1,0 +1,18 @@
+--- a/access_operator/algorithms/get/gather/urma_aicpu/kernel/gather_read.cc
++++ b/access_operator/algorithms/get/gather/urma_aicpu/kernel/gather_read.cc
+@@ -648,6 +648,7 @@
+   while (base < end || published_row < ready_rows) {
+     if (base == end) {
+       const auto next_row = std::min(ready_rows, published_row + rows_per_batch);
++      const auto ready_start = profile ? BatchGetProfileNowNs() : 0U;
+       const auto deadline = NowNs() + 1000000000ULL;
+       // Check every marker in the batch: a later row can finish its stores first.
+       for (; published_row < next_row; ++published_row) {
+@@ -675,6 +676,7 @@
+         }
+         end = value - 1;
+       }
++      if (profile) profile->input_cache_ns += BatchGetProfileNowNs() - ready_start;
+       if (status.result) {
+         status.failed_request = base;
+         break;
