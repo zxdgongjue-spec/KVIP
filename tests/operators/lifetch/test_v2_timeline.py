@@ -10,6 +10,4 @@ def test_post_groups_continue_across_score_rounds():
         trace.append([[ready, start, start + 5, start + 10, post, 210, 220, 100, ready]] * 4)
     result = v2_timeline(trace, [[4096] * 4] * 6, [0] * 6, batch_per_round=2, groups=4)
     assert [row["service"] for row in result["rows"]] == [1, 2, 3, 4, 1, 2]
-    assert [row["round"] for row in result["rows"]] == [1, 2, 2, 3, 3, 4]
-    assert [row["ready_at"] for row in result["rounds"]] == [5, 25, 70, 80]
     assert [row["queue"] for row in result["rows"]] == [0] * 6

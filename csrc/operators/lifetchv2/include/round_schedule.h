@@ -24,22 +24,15 @@ struct RoundSchedule {
     uint32_t postAivs;
     uint32_t fetchAivs;
 
-    LIFETCH_V2_DEVICE uint32_t FirstRoundRows() const {
-        const uint32_t half = batchPerRound > 1 ? batchPerRound / 2 : 1;
-        return half < batch ? half : batch;
-    }
-
     LIFETCH_V2_DEVICE uint32_t RoundCount() const {
-        const uint32_t remaining = batch - FirstRoundRows();
-        return remaining ? 2 + (remaining - 1) / batchPerRound : 1;
+        return 1 + (batch - 1) / batchPerRound;
     }
 
     LIFETCH_V2_DEVICE uint32_t FirstRow(uint32_t round) const {
-        return round ? FirstRoundRows() + (round - 1) * batchPerRound : 0;
+        return round * batchPerRound;
     }
 
     LIFETCH_V2_DEVICE uint32_t RowCount(uint32_t round) const {
-        if (round == 0) return FirstRoundRows();
         const uint32_t remaining = batch - FirstRow(round);
         return remaining < batchPerRound ? remaining : batchPerRound;
     }
@@ -68,6 +61,7 @@ LIFETCH_V2_DEVICE inline bool MakeRoundSchedule(uint32_t batch, uint32_t request
     if (!batch || batch > kMaxBatch || !requestedBatchPerRound || postAivs < 4 || postAivs % 4 || postAivs >= 2 * cubeCores) {
         return false;
     }
+    const uint32_t rows = requestedBatchPerRound < batch ? requestedBatchPerRound : batch;
     if (fetchAivs >= cubeCores * kVectorsPerCube) {
         return false;
     }
@@ -76,7 +70,7 @@ LIFETCH_V2_DEVICE inline bool MakeRoundSchedule(uint32_t batch, uint32_t request
     if (cubeCores <= reserved) {
         return false;
     }
-    schedule = {batch, requestedBatchPerRound, cubeCores - reserved, postAivs, fetchAivs};
+    schedule = {batch, rows, cubeCores - reserved, postAivs, fetchAivs};
     return true;
 }
 

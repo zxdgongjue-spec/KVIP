@@ -39,10 +39,9 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups):
     """Summarize a single instrumented launch on the device counter timeline."""
     origin = min(q[7] for row in trace for q in row)
     previous_post = [origin] * groups
-    first_round_rows = min(len(trace), max(1, batch_per_round // 2))
     rows = []
     for index, queries in enumerate(trace):
-        round_index = 0 if index < first_round_rows else 1 + (index - first_round_rows) // batch_per_round
+        round_index = index // batch_per_round
         group = index % groups
         for phase in queries:
             ready, start, topk, lidu, post, cq, commit, score_start, score_end = phase[:9]
@@ -61,9 +60,8 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups):
                          post=post - lidu, published_at=post - origin))
         previous_post[group] = post
     rounds = []
-    for offset in (0, *range(first_round_rows, len(trace), batch_per_round)):
-        count = first_round_rows if offset == 0 else batch_per_round
-        queries = [q for row in trace[offset:offset + count] for q in row]
+    for offset in range(0, len(trace), batch_per_round):
+        queries = [q for row in trace[offset:offset + batch_per_round] for q in row]
         rounds.append(dict(start_at=min(q[7] for q in queries) - origin,
                            ready_at=max(q[8] for q in queries) - origin))
     last_post = max(q[4] for row in trace for q in row)
