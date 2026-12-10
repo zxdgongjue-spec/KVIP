@@ -451,6 +451,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     uint32_t groupRows[kMaxBatch]{};
     uint32_t groupRowCount = 0;
     bool useSecondSlotLpt = false;
+    const uint64_t plannerBegin =
+        trace && postGroupPolicy == static_cast<uint32_t>(PostGroupPolicy::SecondSlotLpt)
+            ? GetSystemCycle() : 0;
 
     if (postGroupPolicy == static_cast<uint32_t>(PostGroupPolicy::SecondSlotLpt) &&
         !prefetchEnabled && groups == kPostGroupLptGroupCount &&
@@ -494,6 +497,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
         }
     }
+    const uint64_t plannerTicks =
+        plannerBegin ? GetSystemCycle() - plannerBegin : 0;
     if (!groupRowCount) {
         pipe.Destroy();
         return;
@@ -525,6 +530,12 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             auto state = allState + row * kStateWords;
             auto own = state + q * kPostWords;
             auto timings = trace ? trace + index : nullptr;
+            if (timings &&
+                postGroupPolicy == static_cast<uint32_t>(PostGroupPolicy::SecondSlotLpt) &&
+                slot == 0) {
+                // Prefetch-OFF reserves this trace word for the one-time planner cost.
+                timings->prefetchTicks = plannerTicks;
+            }
             uint32_t rank = 0;
             while (ordered[rank].row != row) ++rank;
             // Match the scorer's snapped boundaries, including empty shards.

@@ -131,6 +131,15 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups,
     last_cq = max(q[5] for row in trace for q in row)
     last_commit = max(q[6] for row in trace for q in row)
     first_wqes = [q[13] for row in trace for q in row if q[13]]
+    planner_details = []
+    if post_group_policy == "second-slot-lpt":
+        for group, mapped_rows in enumerate(group_rows):
+            first_row = mapped_rows[0]
+            by_q = [int(phase[14]) for phase in trace[first_row]]
+            planner_details.append(dict(
+                group=group + 1, first_request=first_row + 1,
+                by_q=by_q, max_ticks=max(by_q),
+            ))
     return dict(unit="ticks", rows=rows, rounds=rounds, last_post=last_post - origin,
                 cq_tail=last_cq - last_post, commit_tail=last_commit - last_cq,
                 last_commit=last_commit - origin, raw=trace,
@@ -140,6 +149,7 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups,
                     dict(group=group + 1, requests=[row + 1 for row in mapped_rows])
                     for group, mapped_rows in enumerate(group_rows)
                 ],
+                post_group_planner_ticks=planner_details,
                 first_wqe_to_last_cq=last_cq - min(first_wqes) if first_wqes else 0)
 
 

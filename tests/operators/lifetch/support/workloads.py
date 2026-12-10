@@ -126,10 +126,6 @@ def configuration(argv=None):
         command.add_argument('--operator', choices=('lifetch', 'lifetchv2'), default='lifetch')
         command.add_argument('--batch-per-round', type=int)
         command.add_argument('--post-aiv-count', type=int)
-        command.add_argument(
-            '--post-group-policy', choices=('rr', 'second-slot-lpt'), default='rr',
-            help='LIFetchV2 PostGroup mapping; second-slot-lpt is restricted to B8/BPR8/PostAIV16 Prefetch-OFF',
-        )
         command.add_argument('--transport', choices=('urma', 'ubmem'), default='urma')
         command.add_argument('--device', type=int, default=0)
         command.add_argument('--kvaf-root', type=Path, default=ROOT / 'third_party/KVAF')
@@ -142,6 +138,10 @@ def configuration(argv=None):
             command.add_argument('--snapshot', type=Path)
         if mode in ('bench', 'diagnose'):
             command.add_argument('--input', choices=('synthetic', 'real'), default='synthetic')
+            command.add_argument(
+                '--post-group-policy', choices=('rr', 'second-slot-lpt'), default='rr',
+                help='LIFetchV2 PostGroup mapping; second-slot-lpt is restricted to B8/BPR8/PostAIV16 Prefetch-OFF',
+            )
             # None distinguishes absent arguments from explicitly supplied defaults on real input.
             command.add_argument('--miss-percent', type=miss_values if mode == 'bench' else float)
             command.add_argument('--queries', type=int)
@@ -240,6 +240,8 @@ def configuration(argv=None):
                     parser.error(
                         'each key length must be TopK..history and 128-token aligned'
                     )
+            if args.operator != 'lifetchv2' and args.post_group_policy != 'rr':
+                parser.error('post-group-policy applies only to lifetchv2')
         if args.operator == 'lifetchv2':
             if args.intermediate_fetches is not None:
                 parser.error('intermediate-fetches is not used by the LIFetchV2 Prefetch runtime')
