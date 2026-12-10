@@ -131,6 +131,9 @@ def summarize_v2(directory, config):
             lines.append(f"Before last CQ | SFA core groups started={sfa['cores_started_before_cq']} | "
                          f"Q started={sfa['q_started_before_cq']}/{sfa['queries']} | "
                          f"Q finished={sfa['q_finished_before_cq']}/{sfa['queries']}")
+            if "q_span_p50" in sfa:
+                lines.append(f"SFA per-Q p50 (ticks) | wait={sfa['q_wait_p50']} | "
+                             f"start-to-write={sfa['q_span_p50']}")
         if gather := trace.get("follower_gather"):
             lines.append(f"Follower Gather AIV2 spans (ticks): {gather['group_ticks']} | "
                          f"last WQE→Gather done {gather['wqe_to_gather_done_ticks']} | "

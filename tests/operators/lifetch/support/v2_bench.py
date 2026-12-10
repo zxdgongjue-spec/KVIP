@@ -91,7 +91,7 @@ def attach_fetch_timeline(detail, spans, receipts, first_aiv):
         first = min(task["start"] for task in posts)
         last = max(task["end"] for task in posts)
         cq = last_cq - origin if last_cq else max(task["end"] for task in completions)
-        detail.update(last_post=last, cq_tail=cq - last, commit_tail=detail["last_commit"] - cq,
+        detail.update(last_post=last, cq_tail=cq - last, commit_tail=max(0, detail["last_commit"] - cq),
                       first_wqe_to_last_cq=cq - first)
 
 
@@ -123,6 +123,10 @@ def sfa_overlap_summary(tasks, score_producers, cq_end):
         cores_started_before_cq=len({q[0]["core"] for q in queries.values()
                                     if max(task["start"] for task in q) < cq_end}),
         cq_to_last_sfa=max(0, end - cq_end),
+        q_span_p50=int(np.median([max(t["end"] for t in q) - min(t["start"] for t in q)
+                                  for q in queries.values()])),
+        q_wait_p50=int(np.median([max(t["start"] - t["wait"] for t in q)
+                                  for q in queries.values()])),
     )
 
 
@@ -922,7 +926,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     if published and origin <= begin <= end
                 ]
                 if sfa_trace is not None:
-                    cores = config.aic_count - lanes // 2 - (fetch_cores + 1) // 2
+                    cores = config.aic_count - (fetch_cores + 1) // 2
                     detail["sfa_tasks"] = decode_sfa_trace(sfa_trace.cpu().tolist(), cores, origin)
                     detail["sfa_overlap"] = sfa_overlap_summary(
                         detail["sfa_tasks"], detail["score_producers"], detail["last_post"] + detail["cq_tail"])

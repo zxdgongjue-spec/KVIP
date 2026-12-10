@@ -599,8 +599,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
 
     if (trace) {
         auto receipts = reinterpret_cast<__gm__ uint32_t*>(fetch->completion);
-        for (uint32_t core = 0; core < schedule.fetchAivs; ++core) {
-            WaitPost(receipts + core * kPostWords, Completed, 1, control);
+        if (!args->sfaBindings) {
+            for (uint32_t core = 0; core < schedule.fetchAivs; ++core) {
+                WaitPost(receipts + core * kPostWords, Completed, 1, control);
+            }
         }
         const uint64_t cqDone = GetSystemCycle();
         for (uint32_t row = group; row < schedule.batch; row += groups) {

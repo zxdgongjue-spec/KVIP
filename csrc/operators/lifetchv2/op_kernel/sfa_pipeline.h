@@ -26,7 +26,7 @@ __aicore__ inline void RunC8Attention(const __gm__ ScoreBindings* score,
     const auto binding = reinterpret_cast<const __gm__ SfaBindings*>(score->sfaBindings);
     constexpr uint32_t kC8BlockTokens = 128;
     constexpr uint32_t kAttentionHeads = 8;
-    const uint32_t cores = schedule.scoreCores;
+    const uint32_t cores = schedule.FirstFetchVector() / kVectorsPerCube;
     KvQuantSparseFlashAttentionTilingDataMla tiling{};
     auto& base = tiling.baseParams;
     base.batchSize = schedule.batch;
@@ -62,7 +62,7 @@ __aicore__ inline void RunC8Attention(const __gm__ ScoreBindings* score,
     auto kv = reinterpret_cast<GM_ADDR>(fetch->output);
     kernel.Init(reinterpret_cast<GM_ADDR>(binding->query), kv, kv,
         reinterpret_cast<GM_ADDR>(score->outputSlots), nullptr, nullptr,
-        reinterpret_cast<GM_ADDR>(binding->pageTable), reinterpret_cast<GM_ADDR>(binding->queryEnds),
+        nullptr, reinterpret_cast<GM_ADDR>(binding->queryEnds),
         reinterpret_cast<GM_ADDR>(score->keyLengths), reinterpret_cast<GM_ADDR>(binding->output),
         nullptr, &tiling, &pipe);
     kernel.Process();

@@ -203,6 +203,7 @@ private:
     int64_t sparseS2Start;
     int64_t sparseS2End;
     bool isSinks = false;
+    bool denseKv = false;
 };
 
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::GetRealCmpS2Idx(
@@ -250,6 +251,10 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline int64_t QSFAVectorService<TEMPLATE_AR
     }
     int64_t realkeyOffset = 0;
     if constexpr (isPa) {
+        if (denseKv) {
+            const int64_t rowTokens = int64_t(maxBlockNumPerBatch) * blockSize;
+            return (qsfaRunInfo.boIdx * rowTokens + s2Idx) * qsfaConstInfo.dSizeVInput;
+        }
         int64_t qsfaBlkTableIdx = s2Idx / blockSize;
         int64_t blkTableOffset = s2Idx % blockSize;
         realkeyOffset = blockTableGm.GetValue(qsfaRunInfo.boIdx * maxBlockNumPerBatch + qsfaBlkTableIdx) *
@@ -919,6 +924,7 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitGlobalBuffer(__gm__
     keyGm.SetGlobalBuffer((__gm__ KV_T *)(key));
     SparseIndicesGm.SetGlobalBuffer((__gm__ int32_t *)sparseIndices);
     if constexpr (isPa) {
+        denseKv = blockTable == nullptr;
         blockTableGm.SetGlobalBuffer((__gm__ int32_t *)blockTable);
     }
     if (sinks != nullptr) {
@@ -951,6 +957,7 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitGlobalBuffer(__gm__
     keyGm.SetGlobalBuffer((__gm__ KV_T *)(key));
     SparseIndicesGm.SetGlobalBuffer((__gm__ int32_t *)sparseIndices);
     if constexpr (isPa) {
+        denseKv = blockTable == nullptr;
         blockTableGm.SetGlobalBuffer((__gm__ int32_t *)blockTable);
     }
 }

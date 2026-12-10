@@ -32,7 +32,8 @@ attention output using each path's own request-relative slot IDs.
 Use the standard LIFetch command with `--operator li_fetchv2_sfa` to build
 and test the fused kernel. This experiment accepts synthetic Q4, dense
 request-local C8 KV and URMA. Score cores switch to SFA after their last LI
-shard, then take flattened Qs round-robin across the scoring AICs. Post
+shard. Post core groups join SFA when their last Post request finishes.
+Flattened Qs are assigned round-robin across the score and Post groups. Post
 publishes each request's range in the striped Fetch FIFO. Each Fetch lane
 publishes its completed descriptor prefix after consuming successful CQEs
 for all jettys in that group. SFA waits for the row publication and the

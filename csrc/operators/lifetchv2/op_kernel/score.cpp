@@ -117,13 +117,6 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         }
     }
     pipe.Destroy();
-#ifdef KVIP_ENABLE_SFA_PIPELINE
-    if (args->sfaBindings && core < schedule.scoreCores && core < batch * kQueries) {
-        lifetchv2::RunC8Attention(args,
-            reinterpret_cast<const __gm__ lifetchv2::FetchBindings*>(fetchBindings), schedule);
-        return;
-    }
-#endif
     if ASCEND_IS_AIV {
         const auto fetch = reinterpret_cast<__gm__ const lifetchv2::FetchBindings*>(fetchBindings);
         if (block >= schedule.FirstFetchVector()) {
@@ -140,6 +133,12 @@ extern "C" __global__ __aicore__ void lifetch_v2(
             }
         }
     }
+#ifdef KVIP_ENABLE_SFA_PIPELINE
+    if (args->sfaBindings && core < schedule.FirstFetchVector() / lifetchv2::kVectorsPerCube && core < batch * kQueries) {
+        lifetchv2::RunC8Attention(args,
+            reinterpret_cast<const __gm__ lifetchv2::FetchBindings*>(fetchBindings), schedule);
+    }
+#endif
 #endif
 }
 
