@@ -124,6 +124,13 @@ def summarize_v2(directory, config):
                              if task["aiv"] == lane and task["phase"] == phase)
                          for phase in (1, 2, 3, 4)]
                 lines.append(" | ".join(map(str, (lane, *spans))))
+        if sfa := trace.get("sfa_overlap"):
+            lines.append(f"SFA overlap (ticks) | LI ends {sfa['li_end']} | "
+                         f"SFA first start {sfa['first_sfa']} | last CQ {sfa['cq_end']} | "
+                         f"SFA last write {sfa['last_sfa']} | post-CQ SFA tail {sfa['cq_to_last_sfa']}")
+            lines.append(f"Before last CQ | SFA core groups started={sfa['cores_started_before_cq']} | "
+                         f"Q started={sfa['q_started_before_cq']}/{sfa['queries']} | "
+                         f"Q finished={sfa['q_finished_before_cq']}/{sfa['queries']}")
         if gather := trace.get("follower_gather"):
             lines.append(f"Follower Gather AIV2 spans (ticks): {gather['group_ticks']} | "
                          f"last WQE→Gather done {gather['wqe_to_gather_done_ticks']} | "

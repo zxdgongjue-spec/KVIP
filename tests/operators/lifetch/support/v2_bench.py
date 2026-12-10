@@ -103,6 +103,24 @@ def decode_sfa_trace(traces, cores, origin):
     return tasks
 
 
+def sfa_overlap_summary(tasks, score_producers, cq_end):
+    """Use both AIV halves when comparing a Q's execution with LI and CQ."""
+    queries = {}
+    for task in tasks:
+        queries.setdefault((task["request"], task["q"]), []).append(task)
+    li_end = max(producer["published_at"] for producer in score_producers)
+    start = min(task["start"] for task in tasks)
+    end = max(task["end"] for task in tasks)
+    return dict(
+        li_end=li_end, cq_end=cq_end, first_sfa=start, last_sfa=end, queries=len(queries),
+        q_started_before_cq=sum(max(task["start"] for task in q) < cq_end for q in queries.values()),
+        q_finished_before_cq=sum(max(task["end"] for task in q) <= cq_end for q in queries.values()),
+        cores_started_before_cq=len({q[0]["core"] for q in queries.values()
+                                    if max(task["start"] for task in q) < cq_end}),
+        cq_to_last_sfa=max(0, end - cq_end),
+    )
+
+
 def write_v2_core_timeline(path, detail):
     """Draw individual score producers and the four-Q post service intervals."""
     rows = detail["rows"]
@@ -193,6 +211,14 @@ def write_v2_core_timeline(path, detail):
         chart.append(bar(last_cq, detail["last_commit"], y, 14, "#505e71", "提交",
                          "最后一个 CQ 完成到最后一次状态发布"))
     chart.append("</svg>")
+    sfa_summary = ""
+    if overlap := detail.get("sfa_overlap"):
+        sfa_summary = (
+            f'<p>LI 结束 {overlap["li_end"]:,} ticks，SFA 首次开算 {overlap["first_sfa"]:,}，'
+            f'末次写回 {overlap["last_sfa"]:,}，最后 CQ {overlap["cq_end"]:,}。'
+            f'最后 CQ 前已有 {overlap["cores_started_before_cq"]} 个核组、'
+            f'{overlap["q_started_before_cq"]}/{overlap["queries"]} 个 Q 开算。</p>'
+        )
     path.write_text(
         '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -204,7 +230,7 @@ def write_v2_core_timeline(path, detail):
         '的实测分片开工和分数发布时间。悬停查看精确时间。</p>'
         '<p>Post 三段依次为 TopK + 写回、LIDU 和校验后的写入。'
         'Post 使用四个 Q 的阶段汇总。各核在校验通过后提交映射，末尾单独标出 CQ 和状态收尾。</p>'
-        '<section>' + "".join(chart) + '</section></html>', encoding="utf-8")
+        + sfa_summary + '<section>' + "".join(chart) + '</section></html>', encoding="utf-8")
 
 
 def captured_residency(inputs):
@@ -862,6 +888,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 if sfa_trace is not None:
                     cores = config.aic_count - lanes // 2 - (fetch_cores + 1) // 2
                     detail["sfa_tasks"] = decode_sfa_trace(sfa_trace.cpu().tolist(), cores, origin)
+                    detail["sfa_overlap"] = sfa_overlap_summary(
+                        detail["sfa_tasks"], detail["score_producers"], detail["last_post"] + detail["cq_tail"])
                 timeline = diagnostic_folder / "v2_core_timeline.html"
                 write_v2_core_timeline(timeline, detail)
                 print(f"V2 per-core timeline: {timeline}", flush=True)
