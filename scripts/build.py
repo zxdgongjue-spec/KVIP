@@ -83,6 +83,10 @@ def prepare_dependency(root, transport):
         call(command)
     if not lease_fixed:
         call([*lease_command, lease_fix])
+    live_descriptors = ROOT / "scripts/patches/kvaf-live-descriptors.patch"
+    if subprocess.run([*lease_command, "--reverse", "--check", live_descriptors],
+                      capture_output=True).returncode != 0:
+        call([*lease_command, live_descriptors])
     return head
 
 

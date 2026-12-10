@@ -3,7 +3,12 @@
 #if defined(__CCE_AICORE__)
 #include "round_schedule.h"
 #include "score_bindings.h"
+#include "simt_api/device_functions.h"
+#define KVIP_KVAF_LIVE_DESCRIPTORS
 #include "kvaf_batch_get_device.h"
+#ifndef KVIP_KVAF_HAS_LIVE_DESCRIPTORS
+#error "Apply the KVIP KVAF device patches with scripts/build.py --prepare-only"
+#endif
 
 struct QLITilingData {
     uint32_t bSize, tSize, gSize, s1Size, s2Size, blockSize;
@@ -14,7 +19,6 @@ struct QLITilingData {
 #include "score_topk.h"
 #include "lidu.h"
 #include "simt_api/asc_simt.h"
-#include "simt_api/device_functions.h"
 #include "simt_api/device_atomic_functions.h"
 
 namespace {
