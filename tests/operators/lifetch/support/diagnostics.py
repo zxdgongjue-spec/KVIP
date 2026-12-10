@@ -104,7 +104,7 @@ def summarize_v2(directory, config):
             measured = json.loads(report.read_text())
             lines.append(f"Measured unique misses | serial={sum(measured['serial_misses'])} | "
                          f"V2={sum(measured['v2_misses'])}")
-        lines.append('Round | Request | Service | Visible Q1/Q2/Q3/Q4 | Miss | LI span | First chunk observed | Start at | '
+        lines.append('Round | Request | Service | Visible Q1/Q2/Q3/Q4 | Miss | LI span | First chunk ready | Start at | '
                      'Queued behind prior Post | Dispatch gap | TopK+write | LIDU | Validate+plan | Plan at | Score end at | TopK after score | FIFO after score')
         for row in trace['rows']:
             fields = [row['round'], row['request'], row['service'], '/'.join(map(str, row['visible'])),

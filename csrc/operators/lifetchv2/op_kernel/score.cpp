@@ -119,8 +119,10 @@ extern "C" __global__ __aicore__ void lifetch_v2(
             score.ScoreRange(row, begin, end, queryStart, pageBase, weightStride, ready, word, scoreBegin);
             if ASCEND_IS_AIV {
                 if (args->postTrace) {
+                    const uint64_t tick = GetSystemCycle();
                     ready.SetValue(word + 1, scoreBegin);
-                    ready.SetValue(word + 2, GetSystemCycle());
+                    ready.SetValue(word + 2, tick);
+                    if (end <= lifetchv2::kScoreChunkTiles) ready.SetValue(word + 3, tick);
                 }
                 ready.SetValue(word, end);
                 DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(ready[word]);

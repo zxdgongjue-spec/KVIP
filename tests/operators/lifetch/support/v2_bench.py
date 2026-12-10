@@ -35,6 +35,25 @@ class ReplayPayload:
         return self.torch.from_numpy(self.pages.token_payload(row, ids.numpy()))
 
 
+SCORE_CHUNK_TOKENS = 16384
+
+
+def bind_score_trace(trace, flags, visible):
+    """Attach device publication times to the Post timestamps from the same replay."""
+    for row, values in enumerate(flags):
+        intervals = [(begin, end, first) for published, begin, end, first in values
+                     if published and 0 < begin <= end]
+        if not intervals:
+            continue
+        score_start = min(begin for begin, _, _ in intervals)
+        score_end = max(end for _, end, _ in intervals)
+        first_chunk = max(first for _, _, first in intervals)
+        for q, phase in enumerate(trace[row]):
+            phase[7:9] = score_start, score_end
+            if visible[row][q] >= SCORE_CHUNK_TOKENS and first_chunk:
+                phase[0] = first_chunk
+
+
 def v2_timeline(trace, visible, counts, batch_per_round, groups):
     """Summarize a single instrumented launch on the device counter timeline."""
     origin = min(q[7] for row in trace for q in row)
@@ -62,7 +81,8 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups):
                          topk_after_score=max(0, topk - score_end),
                          fifo_at=fifo_at - origin if fifo_at else None,
                          fifo_after_score=fifo_at - score_end if fifo_at else None,
-                         start_at=start - origin, queue=max(0, previous_post[group] - ready),
+                         start_at=start - origin, first_chunk_to_topk=start - ready,
+                         queue=max(0, previous_post[group] - ready),
                          dispatch=start - available, topk=topk - start, lidu=lidu - topk,
                          post=post - lidu, published_at=post - origin))
         previous_post[group] = post
@@ -815,14 +835,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             replay_trace(0)
             trace_counts = check_status("diagnostic replay")
             raw_trace = trace.cpu().tolist()
-            flags = ready[:, :, :3].cpu().tolist()
-            for row, values in enumerate(flags):
-                intervals = [(begin, end) for published, begin, end in values if published and 0 < begin <= end]
-                if intervals:
-                    first_score = min(begin for begin, _ in intervals)
-                    last_score = max(end for _, end in intervals)
-                    for q in raw_trace[row]:
-                        q[7:9] = first_score, last_score
+            flags = ready[:, :, :4].cpu().tolist()
+            bind_score_trace(raw_trace, flags, visible)
             detail = v2_timeline(raw_trace, visible.tolist(), trace_counts, size, groups)
             first_fetch_aiv = 2 * (config.aic_count - (fetch_cores + 1) // 2)
             attach_fetch_timeline(detail, fetch.trace.cpu().tolist(),
@@ -851,7 +865,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     dict(request=row + 1, aiv=lane, start_at=begin - origin,
                          published_at=end - origin)
                     for row, values in enumerate(flags)
-                    for lane, (published, begin, end) in enumerate(values)
+                    for lane, (published, begin, end, _) in enumerate(values)
                     if published and origin <= begin <= end
                 ]
                 timeline = diagnostic_folder / "v2_core_timeline.html"

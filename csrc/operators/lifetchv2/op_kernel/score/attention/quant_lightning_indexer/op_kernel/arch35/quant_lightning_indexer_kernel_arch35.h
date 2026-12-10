@@ -349,8 +349,10 @@ __aicore__ inline void QuantLightningIndexerKernel<QLIT>::ScoreRange(
                 if (group == lastGroup && completed < end && completed % lifetchv2::kScoreChunkTiles == 0) {
                     PipeBarrier<PIPE_ALL>();
                     if (scoreBegin) {
+                        const uint64_t tick = AscendC::GetSystemCycle();
                         progress.SetValue(progressWord + 1, scoreBegin);
-                        progress.SetValue(progressWord + 2, AscendC::GetSystemCycle());
+                        progress.SetValue(progressWord + 2, tick);
+                        if (completed == lifetchv2::kScoreChunkTiles) progress.SetValue(progressWord + 3, tick);
                     }
                     progress.SetValue(progressWord, completed);
                     AscendC::DataCacheCleanAndInvalid<uint64_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
