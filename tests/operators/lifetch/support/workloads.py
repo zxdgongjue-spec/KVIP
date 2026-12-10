@@ -250,7 +250,8 @@ def configuration(argv=None):
             if (not 0 <= args.prefetch_tokens <= 2048 or
                     not 1 <= args.prefetch_rank_start <= 2048):
                 parser.error('lifetchv2 Prefetch requires tokens in 0..2048 and rank-start in 1..2048')
-            if args.post_group_policy == 'second-slot-lpt':
+            if (args.mode in ('bench', 'diagnose') and
+                    args.post_group_policy == 'second-slot-lpt'):
                 if (args.input != 'synthetic' or args.batches != (8,) or
                         args.batch_per_round != 8 or args.post_aiv_count != 16 or
                         args.prefetch_tokens != 0 or args.key_lengths is None):
