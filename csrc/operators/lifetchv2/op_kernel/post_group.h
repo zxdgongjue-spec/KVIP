@@ -584,9 +584,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             if (trace) {
                 trace[index].cqDone = cqDone;
                 trace[index].commitDone = GetSystemCycle();
-                GlobalTensor<uint64_t> line;
-                line.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(trace + index));
-                DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(line[0]);
+                // scoreEnd and the TopK breakdown are in the second cache line.
+                kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(trace + index), sizeof(PostTrace));
             }
             if (!q) {
                 statusOut.SetValue(row * 32, status);
