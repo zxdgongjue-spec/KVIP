@@ -566,10 +566,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     mapping[owner, :history].copy_(initial_map_device[row])
                     inverse[owner, :resident].copy_(initial_inverse_device[row])
 
-        def check_status(phase):
+        def check_status(phase, *, diagnostic=False):
             counts = misses[:, 0].cpu().tolist()
             states = status[:, 0].cpu().tolist()
-            receipts = fetch.completion[:, 1:3].cpu().tolist()
+            receipts = fetch.completion[:, 1:3].cpu().tolist() if diagnostic else []
             if any(states):
                 lanes_state = post_state[:, :QUERIES, 1:4].cpu().tolist()
                 details = [dict(request=row + 1, lanes=lanes_state[row],
@@ -577,7 +577,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                            for row, value in enumerate(states) if value]
                 print(f"LIFetchV2 {phase} failure. All failed lanes: {details}")
                 raise RuntimeError(f"LIFetchV2 {phase} row status={states}, misses={counts}")
-            if any(error for error, _ in receipts) or sum(reads for _, reads in receipts) != sum(counts):
+            if diagnostic and (any(error for error, _ in receipts) or
+                               sum(reads for _, reads in receipts) != sum(counts)):
                 raise AssertionError(f"LIFetchV2 {phase} Fetch receipts {receipts} disagree with row counts {counts}")
             return counts
 
@@ -744,11 +745,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if bool(wrong.any()):
                 first_bad = torch.where(wrong)[0][:8]
                 bad_items = list(zip(token[first_bad].tolist(), slot[first_bad].tolist()))
-                receipts = fetch.completion[:, 1:3].cpu().tolist()
                 raise AssertionError(
                     f"row {row} fetched KV differs for {int(wrong.sum())}/{token.numel()} entries; "
-                    f"sample (token, slot)={bad_items}; expected_misses={expected_misses}; "
-                    f"Fetch receipts (error, reads)={receipts}"
+                    f"sample (token, slot)={bad_items}; expected_misses={expected_misses}"
                 )
             unique_tokens = hot_tokens.unique()
             assigned = final_map[row][unique_tokens].long()
@@ -805,7 +804,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 stream.synchronize()
 
             replay_trace(0)
-            trace_counts = check_status("diagnostic replay")
+            trace_counts = check_status("diagnostic replay", diagnostic=True)
             detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups)
             first_fetch_aiv = 2 * (config.aic_count - (fetch_cores + 1) // 2)
             attach_fetch_timeline(detail, fetch.trace.cpu().tolist(),
@@ -843,7 +842,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 print(f"V2 per-core timeline: {timeline}", flush=True)
                 trace[:, :, 15].fill_(1)
                 replay_trace(1)
-                check_status("TopK diagnostic replay")
+                check_status("TopK diagnostic replay", diagnostic=True)
                 detail["topk_detail_ticks"] = [
                     [q[9:13] for q in row] for row in trace.cpu().tolist()
                 ]

@@ -154,10 +154,11 @@ AIVs and 1280 credits at depth 4 allow up to 80 WQEs per group.
 1000 device ticks from the end of one submission to the start of the next.
 The first group has no pacing delay. The default gap is zero.
 
-The four lanes may update mapping state before the leader checks CQ. Use
-output slots and retained mappings only after successful status. A transport
-failure requires discarding affected cache state and rebuilding the transport
-before replay.
+Post writes row outputs while Fetch drains CQ. Consume output slots and
+retained mappings only after successful kernel completion and row status.
+Fetch errors fail the device task in normal execution. Diagnostic execution
+collects Fetch receipts for reporting. A transport failure requires discarding
+affected cache state and rebuilding the transport before replay.
 
 
 Use the existing real trace arguments for V2 replay:

@@ -308,7 +308,6 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         ownerState->logicalOutput : args->selected);
     GlobalTensor<uint32_t> selected;
     selected.SetGlobalBuffer(selectedBase);
-    uint64_t modelBases[kMaxBatch]{};
     auto queryLengths = reinterpret_cast<__gm__ const uint32_t*>(args->queryLengths);
     auto keyLengths = reinterpret_cast<__gm__ const uint32_t*>(args->keyLengths);
     auto queryEnds = reinterpret_cast<__gm__ const uint32_t*>(args->queryEnds);
@@ -318,7 +317,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     auto allState = reinterpret_cast<__gm__ uint32_t*>(args->postState);
     auto trace = reinterpret_cast<__gm__ PostTrace*>(args->postTrace);
     const auto leaderEntity = reinterpret_cast<__gm__ const KvafBatchGetDirectUrmaEntity*>(fetch->entities);
-    uint32_t rowErrors[kMaxBatch]{}, rowMisses[kMaxBatch]{};
+    GlobalTensor<uint32_t> statusOut, countOut;
+    statusOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->rowStatus));
+    countOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->missCounts));
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
@@ -376,7 +377,6 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             const uint32_t valid = Shorter(visible, kTopK);
             const uint64_t qBase = uint64_t(index) * kTopK;
             const uint64_t selectedBaseOffset = modelRows ? uint64_t(modelRows[index]) * kTopK : qBase;
-            if (modelRows) modelBases[row] = selectedBaseOffset;
             const bool topkDetail = timings && timings->topkDetail;
             uint64_t topkTicks[3]{};
             auto ids = select.Select(scores[uint64_t(index) * stride], visible, topkDetail ? topkTicks : nullptr, post.ReinterpretCast<uint16_t>());
@@ -560,59 +560,39 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             PublishPost(own, Posted, status, !q && !status ? unique : 0);
             WaitPost(state, Posted, kQueries, control);
-            rowErrors[row] = control.GetValue(0) | control.GetValue(1) |
+            status = control.GetValue(0) | control.GetValue(1) |
                 control.GetValue(2) | control.GetValue(3);
-            // The leader publishes the number of valid reads for this row.
-            rowMisses[row] = control.GetValue(4);
-        }
-    }
-
-    uint32_t cqError = 0;
-    auto receipts = reinterpret_cast<__gm__ uint32_t*>(fetch->completion);
-    for (uint32_t core = 0; core < schedule.fetchAivs; ++core) {
-        WaitPost(receipts + core * kPostWords, Completed, 1, control);
-        const uint32_t error = control.GetValue(0);
-        if (!cqError) cqError = error;
-    }
-    const uint64_t cqDone = trace ? GetSystemCycle() : 0;
-    GlobalTensor<uint32_t> statusOut, countOut;
-    statusOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->rowStatus));
-    countOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->missCounts));
-    for (uint32_t row = group; row < schedule.batch; row += groups) {
-        const uint32_t index = row * kQueries + q;
-        const uint32_t total = rowMisses[row];
-        uint32_t status = rowErrors[row];
-        if (total && cqError) status |= static_cast<uint32_t>(LiduStatus::TransportFailure);
-        if (!q) {
-            PublishPost(allState + row * kStateWords, Completed, rowErrors[row], total, cqError);
-        }
-        if (modelRows) {
-            if (status) {
+            if (modelRows && status) {
                 Duplicate(post, UINT32_MAX, kTopK);
                 PipeBarrier<PIPE_ALL>();
-                WriteServiceSlots(ownerState, modelBases[row], post, post);
+                WriteServiceSlots(ownerState, selectedBaseOffset, post, post);
                 PipeBarrier<PIPE_ALL>();
             }
             if (!q) {
-                Simt::VF_CALL<PublishServiceStatus>(Simt::Dim3{32,1,1},
-                    reinterpret_cast<__gm__ uint32_t*>(ownerState->statusOutput) + decodeRows[row],
-                    status | (((total && cqError) || (rowErrors[row] & 0xffU) ==
-                        static_cast<uint32_t>(LiduStatus::TransportFailure)) ?
-                        ((cqError & 0x7fU) << 9) | (cqError & 0xffff0000U) : 0U));
-                PipeBarrier<PIPE_ALL>();
+                if (modelRows) {
+                    Simt::VF_CALL<PublishServiceStatus>(Simt::Dim3{32,1,1},
+                        reinterpret_cast<__gm__ uint32_t*>(ownerState->statusOutput) + decodeRows[row], status);
+                    PipeBarrier<PIPE_ALL>();
+                }
+                statusOut.SetValue(row * 32, status);
+                DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(statusOut[row * 32]);
+                countOut.SetValue(row * 32, status ? 0 : control.GetValue(4));
+                DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(countOut[row * 32]);
             }
         }
-        if (trace) {
-            trace[index].cqDone = cqDone;
-            trace[index].commitDone = GetSystemCycle();
-            // scoreEnd and the TopK breakdown are in the second cache line.
-            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(trace + index), sizeof(PostTrace));
+    }
+
+    if (trace) {
+        auto receipts = reinterpret_cast<__gm__ uint32_t*>(fetch->completion);
+        for (uint32_t core = 0; core < schedule.fetchAivs; ++core) {
+            WaitPost(receipts + core * kPostWords, Completed, 1, control);
         }
-        if (!q) {
-            statusOut.SetValue(row * 32, status);
-            DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(statusOut[row * 32]);
-            countOut.SetValue(row * 32, status ? 0 : total);
-            DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(countOut[row * 32]);
+        const uint64_t cqDone = GetSystemCycle();
+        for (uint32_t row = group; row < schedule.batch; row += groups) {
+            auto timing = trace + row * kQueries + q;
+            timing->cqDone = cqDone;
+            timing->commitDone = GetSystemCycle();
+            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(timing), sizeof(PostTrace));
         }
     }
     pipe.Destroy();

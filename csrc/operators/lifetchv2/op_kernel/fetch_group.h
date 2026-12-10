@@ -195,6 +195,11 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
         queues[j].last_error = error;
     }
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queues), queueBytes);
-    auto completion = reinterpret_cast<__gm__ uint32_t*>(fetch->completion) + core * kPostWords;
-    PublishPost(completion, Completed, error, flow.cursor, timeline.count);
+    if (trace) {
+        auto completion = reinterpret_cast<__gm__ uint32_t*>(fetch->completion) + core * kPostWords;
+        PublishPost(completion, Completed, error, flow.cursor, timeline.count);
+    } else if (error) {
+        // Failing the device task prevents downstream kernels from using the outputs.
+        trap();
+    }
 }
