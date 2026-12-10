@@ -170,6 +170,13 @@ def main():
             time.sleep(0.1)
         failed = [device for device, worker in zip(devices, workers) if worker.poll() != 0]
         if failed:
+            for device, worker in zip(devices, workers):
+                if worker.returncode not in (None, 0):
+                    log = root / f"device-{device}.log"
+                    tail = log.read_text(errors="replace").splitlines()
+                    errors = [line for line in tail if "Error:" in line or "FAIL:" in line]
+                    for line in errors[-3:]:
+                        print(f"Device {device}: {line}", file=sys.stderr)
             raise RuntimeError(f"Bench failed or was interrupted on devices {failed}")
         summarize(root, devices, servers, mode=mode)
     except (OSError, RuntimeError, KeyboardInterrupt) as error:
