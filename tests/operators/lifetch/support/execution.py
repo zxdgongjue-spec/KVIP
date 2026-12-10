@@ -436,7 +436,14 @@ def dispatch(config):
                         print(f'CHECK COVERAGE {name}: padding={phases.get("padding", "not_requested")} '
                               f'transfer={phases.get("transfer", [])}; source={source}', flush=True)
             stopped = not (directory / 'worker-result.json').is_file()
-            if job.mode == 'diagnose':
+            if getattr(job, "serial_get_backend", None):
+                for row in records:
+                    bandwidth = row.get("get_bandwidth", {})
+                    message = (f"{bandwidth['bytes']} B / {bandwidth['fetch_span_us']:.2f} µs = "
+                               f"{bandwidth['effective_gbps']:.2f} GB/s") if bandwidth else "N/A"
+                    if row.get("accepted"):
+                        print(f"{row['case']} | {job.serial_get_backend} | Get bandwidth {message}", flush=True)
+            if job.mode == 'diagnose' and not getattr(job, "serial_get_backend", None):
                 from diagnostics import summarize
                 diagnostic = summarize(directory, job)
                 if diagnostic['trace'] not in ('COMPLETE', 'UNAVAILABLE'):

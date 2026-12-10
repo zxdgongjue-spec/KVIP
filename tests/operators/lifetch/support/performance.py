@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import numpy as np
@@ -16,7 +16,7 @@ TOKEN_BYTES = 656
 TOPK = 2048
 
 
-def profile_graph_batch(torch, graph, *, calls, folder, serial=False, transport='urma', stream=None):
+def profile_graph_batch(torch, graph, *, calls, folder, serial=False, transport='urma', stream=None, raw_accounting=False, barrier=None):
     """Measure one already-warmed graph once, with events and profiler together.
 
     The caller owns independent mutable state for every captured invocation.
@@ -44,9 +44,14 @@ def profile_graph_batch(torch, graph, *, calls, folder, serial=False, transport=
         record_shapes=False, profile_memory=False, with_stack=False)
     with profiler:
         with record_function(name):
+            record = barrier(0, False) if barrier is not None else None
             begin.record(stream)
+            started = time.monotonic_ns() if record is not None else None
             graph.replay()
+            submitted = time.monotonic_ns() if record is not None else None
             end.record(stream)
+            if record is not None:
+                record(started, submitted)
             end.synchronize()
             if hasattr(graph, 'completed'):
                 graph.completed()
@@ -63,6 +68,9 @@ def profile_graph_batch(torch, graph, *, calls, folder, serial=False, transport=
     else:
         accounting = account(events, name, elapsed, full=True, fused_final=True)
     accounting['event_us'] = elapsed
+    if raw_accounting:
+        atomic_json(folder / 'graph_profile.json', accounting)
+        return accounting
     result = split_graph_invocations(accounting, calls, serial=serial)
     result['trace'] = str(trace_path)
     atomic_json(folder / 'graph_profile.json', result)
@@ -175,8 +183,17 @@ def replay_graph_samples(torch, graph, stream, reset, steps, *, validate_step=No
     return samples
 
 
+@contextmanager
+def capture_acl_graph(graph, stream):
+    graph.capture_begin(stream)
+    try:
+        yield
+    finally:
+        graph.capture_end()
+
+
 def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=None,
-                  validate_each=True, capture_scope=None, barrier=None, capture_stream=None):
+                  validate_each=True, capture_scope=None, barrier=None, capture_stream=None, acl_graph_factory=None):
     """Restore outside events; preserve completed samples on numerical failures.
 
     validate must raise RuntimeError/ValueError for unsafe completion or invalid
@@ -186,7 +203,13 @@ def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=
         raise ValueError('invalid graph iteration counts')
     stream = torch.npu.current_stream()
     capture = torch.npu.Stream() if capture_stream is None else capture_stream
-    graph = torch.npu.NPUGraph()
+    if acl_graph_factory is None:
+        graph = torch.npu.NPUGraph()
+        capture_graph = torch.npu.graph(graph, stream=capture)
+    else:
+        acl_graph = acl_graph_factory()
+        graph = SimpleNamespace(replay=lambda: acl_graph.replay(stream), reset=acl_graph.reset)
+        capture_graph = capture_acl_graph(acl_graph, capture)
     checks = CorrectnessRecorder()
     resources = None
     try:
@@ -201,7 +224,7 @@ def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=
             if resources is not None:
                 # KVAF prepares its resources with a real call on this stream.
                 reset()
-            with torch.npu.graph(graph, stream=capture):
+            with capture_graph:
                 call()
         capture.synchronize()
 

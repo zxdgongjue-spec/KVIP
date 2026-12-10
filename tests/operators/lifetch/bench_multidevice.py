@@ -58,11 +58,16 @@ def summarize(root, devices, servers, *, mode="bench"):
     case_names = set(reports[0])
     if not case_names or any(set(report) != case_names for report in reports):
         raise RuntimeError("Device workers did not report the same benchmark cases")
+    serial_only = all("prototype_with_update" not in row["timing"]
+                      for report in reports for row in report.values())
+    phases_to_measure = [("serial", "native_chain")]
+    if not serial_only:
+        phases_to_measure.append(("fused", "prototype_with_update"))
     cases = {}
     print("Case | Path | Device p50 (µs) | Slowest card per replay p50/p90 (µs) | Host launch skew p50/max (µs)")
     for name in sorted(case_names):
         cases[name] = {}
-        for phase, timing_key in (("serial", "native_chain"), ("fused", "prototype_with_update")):
+        for phase, timing_key in phases_to_measure:
             data = [report[name] for report in reports]
             if any(row["correctness"] != "PASS" or row["execution"] != "COMPLETED" for row in data):
                 raise RuntimeError(f"{name} did not pass on every device")
@@ -98,15 +103,25 @@ def summarize(root, devices, servers, *, mode="bench"):
                 columns = " | ".join(f"{stats[field + '_us']:.2f}"
                                      for field in ("mean", "p50", "p90", "p99", "min", "max"))
                 print(f"{name} | {phase} | {device} | {columns} | {stats['samples']}")
-    print("\nCase | Device | V2 avg gain | V2 p50 gain")
-    for name, phases in cases.items():
-        for device in devices:
-            serial = phases["serial"]["per_device"][device]
-            fused = phases["fused"]["per_device"][device]
-            print(f"{name} | {device} | {1 - fused['mean_us'] / serial['mean_us']:+.2%} "
-                  f"| {1 - fused['p50_us'] / serial['p50_us']:+.2%}")
-    if mode == "diagnose":
-        write_timelines(root, devices, folders)
+    if serial_only:
+        print("\nCase | Device | Backend | Payload bytes | Get span (µs) | Effective GB/s")
+        for name, phases in cases.items():
+            backend = reports[0][name]["serial_get_backend"]
+            for device, stats in phases["serial"]["per_device"].items():
+                bandwidth = stats.get("get_bandwidth", {})
+                result = (f"{bandwidth['bytes']} | {bandwidth['fetch_span_us']:.2f} | "
+                          f"{bandwidth['effective_gbps']:.2f}") if bandwidth else "— | — | —"
+                print(f"{name} | {device} | {backend} | {result}")
+    else:
+        print("\nCase | Device | V2 avg gain | V2 p50 gain")
+        for name, phases in cases.items():
+            for device in devices:
+                serial = phases["serial"]["per_device"][device]
+                fused = phases["fused"]["per_device"][device]
+                print(f"{name} | {device} | {1 - fused['mean_us'] / serial['mean_us']:+.2%} "
+                      f"| {1 - fused['p50_us'] / serial['p50_us']:+.2%}")
+        if mode == "diagnose":
+            write_timelines(root, devices, folders)
     atomic_json(root / "summary.json", dict(devices=list(devices), servers=servers, mode=mode, cases=cases))
 
 

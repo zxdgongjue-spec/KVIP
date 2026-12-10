@@ -1401,6 +1401,9 @@ def account_native(events, name, elapsed):
         'lidu_prepare': ('a5lidufusedbatchgetpreparemtp',),
         'fetch': (
             'kvafaicpugatherreadexecution',
+            'kvafaicpucpupushscatterexecution',
+            'kvafgatherbatchgetaivkernel',
+            'kvafscatterbatchgetaivkernel',
             'kvafexecutebatchgetaivkernelv3',
             'kvafexecutebatchgetubmemkernelv2',
             'kvafexecutebatchgetaivkernelv2',

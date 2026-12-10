@@ -103,6 +103,17 @@ def round_range(value):
     return start, end
 
 
+SERIAL_GET_BACKENDS = {
+    "aiv_direct": ("urma", "aiv", "direct"),
+    "aiv_gather": ("urma", "aiv", "gather"),
+    "aiv_scatter": ("urma", "aiv", "scatter"),
+    "aiv_gather_scatter": ("urma", "aiv", "gather_scatter"),
+    "aicpu_gather": ("urma", "aicpu", "gather"),
+    "aicpu_scatter": ("urma", "aicpu", "scatter"),
+    "ubmem_direct": ("ubmem", "aiv", "direct"),
+}
+
+
 def configuration(argv=None):
     parser = argparse.ArgumentParser(description='Unified LIFetch tests')
     commands = parser.add_subparsers(dest='mode', required=True)
@@ -124,6 +135,8 @@ def configuration(argv=None):
             command.add_argument('--cases', type=csv_values)
             command.add_argument('--snapshot', type=Path)
         if mode in ('bench', 'diagnose'):
+            command.add_argument('--serial-get-backend', choices=SERIAL_GET_BACKENDS,
+                                 help='run only LI + LIDU + this KVAF backend and measure Get bandwidth')
             command.add_argument('--input', choices=('synthetic', 'real'), default='synthetic')
             # None distinguishes absent arguments from explicitly supplied defaults on real input.
             command.add_argument('--miss-percent', type=miss_values if mode == 'bench' else float)
@@ -174,6 +187,8 @@ def configuration(argv=None):
         if args.suite == ('all',):
             args.suite = CHECK_SUITES if args.snapshot else CHECK_SUITES[:-1]
     if args.mode in ('bench', 'diagnose'):
+        if args.serial_get_backend and args.operator != 'lifetchv2':
+            parser.error('--serial-get-backend requires lifetchv2')
         synthetic = dict(miss_percent=10., queries=4, batches=DEFAULT_BATCHES, seed=43,
                          history=131072, resident=16384, index_heads=32)
         real = ('trace_root', 'group', 'round_range')

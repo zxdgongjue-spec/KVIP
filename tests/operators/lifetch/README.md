@@ -177,3 +177,20 @@ and CQ/commit tail in device ticks. Level 3 also splits TopK using a separate
 invocation. A warmed serial profiling replay reports LI, LIDU and Fetch in
 microseconds when available. See `diagnostic_summary.log` and the raw
 `v2_timeline.json` in each case.
+
+### KVAF Get 后端带宽扫测
+
+`bench --operator lifetchv2 --serial-get-backend BACKEND` 独立运行 LI、LIDU 和选定的
+KVAF Get。多卡使用 `bench_multidevice.py --serial-get-backend BACKEND`，每轮同步放行。
+支持 `aiv_direct`、`aiv_gather`、`aiv_scatter`、`aiv_gather_scatter`、`aicpu_gather`、
+`aicpu_scatter` 和 `ubmem_direct`。UBmem 使用本机服务和设备支持的 UBmem 路径。
+
+串行扫测可使用 KVAF 主线 `feb72f858cd79ba13708cb6acde02312ceeb6f7d` 的官方构建产物。
+CPU 和 NPU 两端使用同一提交。分别执行 KVAF 的 `bash build.sh cpu` 与 `bash build.sh npu`。
+CPU 服务用 `build-cpu/runtime/kvaf_cpu_service --listen 0.0.0.0 --port PORT --gather-mode active`，
+按实际拓扑补充 `--ub-device` 和 `--eid-index`。使用独立的空闲端口，并把 `--kvaf-root`
+指向这份构建。V2 融合执行仍使用 KVIP 固定的 KVAF 版本。
+
+带宽用最终去重 miss 数乘每条 KV 字节数，再除以独立 profiler replay 中第一段 Get 开始到
+最后一段 Get 结束的设备跨度。报告十进制 GB/s，包含 Get 内部等待，不包含 LI、LIDU 和
+host barrier。缺少可识别的设备时间线时报告 N/A。原始 trace 和每卡结果保存在测试结果目录。

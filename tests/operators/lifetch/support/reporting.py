@@ -176,6 +176,11 @@ def collect_results(directory, config, exit_code):
                    seed=getattr(config, 'seed', None), miss_percent=report.get('miss_percent', getattr(config, 'miss_percent', None)),
                    history=getattr(config, 'history', None), resident=getattr(config, 'resident', None),
                    prefetch_tokens=getattr(config, 'prefetch_tokens', None))
+        if getattr(config, "serial_get_backend", None) and timing.get("native_chain"):
+            row["timing"] = "COMPLETE"
+            row["accepted"] = row["execution"] == "COMPLETED" and correct == "PASS"
+            row["serial_get_backend"] = report["serial_get_backend"]
+            row["get_bandwidth"] = timing["native_chain"].get("get_bandwidth", {})
         rows.append(row)
     misses = getattr(config, 'miss_percent', None)
     misses = misses if isinstance(misses, (tuple, list)) else (misses,)
