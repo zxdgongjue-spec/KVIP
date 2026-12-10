@@ -852,8 +852,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         lease = None
         runtime.release_access_table(table)
         table = None
-        runtime.shutdown()
-        runtime = None
+        finished_runtime, runtime = runtime, None
+        finished_runtime.shutdown()
         # These cases validate V2 against an explicit slot layout or candidate list.
         if mixed or slot_case in {"candidate_hit", "extend_candidates", "owner_stride", "owner_interleaved", "abc_without_ddr", "short_decode"}:
             return None, None
@@ -878,15 +878,21 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         raise
     finally:
         if cleanup_safe:
-            stream.synchronize()
-            if graph is not None:
-                graph.reset()
-            if lease is not None:
-                runtime.end_get_graph(lease, stream, discard_result=True)
-            if table is not None:
-                runtime.release_access_table(table)
-            if runtime is not None:
-                runtime.shutdown()
+            original_error = sys.exception()
+            try:
+                stream.synchronize()
+                if graph is not None:
+                    graph.reset()
+                if lease is not None:
+                    runtime.end_get_graph(lease, stream, discard_result=True)
+                if table is not None:
+                    runtime.release_access_table(table)
+                if runtime is not None:
+                    runtime.shutdown()
+            except Exception as cleanup_error:
+                if original_error is None:
+                    raise
+                print(f"LIFetchV2 cleanup failed: {cleanup_error}", file=sys.stderr)
 
 
 def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payload,
