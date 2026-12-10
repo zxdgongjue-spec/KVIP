@@ -117,6 +117,13 @@ def summarize_v2(directory, config):
                      f"CQ→last status {trace['commit_tail']} | Last status at {trace['last_commit']}")
         if "first_wqe_to_last_cq" in trace:
             lines.append(f"URMA | first WQE→last CQ {trace['first_wqe_to_last_cq']} ticks")
+        if waves := trace.get("wqe_rounds"):
+            lines.append("WQE round (ticks) | Requests | Misses | First WQE | Last WQE | Last CQ observed | "
+                         "Issue span | Last WQE→CQ | First WQE→CQ")
+            for wave in waves:
+                fields = ("round", "requests", "misses", "first_wqe", "last_wqe", "last_cq",
+                          "issue_ticks", "cq_tail_ticks", "span_ticks")
+                lines.append(" | ".join(str(wave[field]) for field in fields))
         if gather := trace.get("follower_gather"):
             lines.append(f"Follower Gather AIV2 spans (ticks): {gather['group_ticks']} | "
                          f"last WQE→Gather done {gather['wqe_to_gather_done_ticks']} | "

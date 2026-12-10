@@ -16,13 +16,13 @@ struct alignas(128) PostTrace {
     uint64_t ready, start, topkDone, liduDone, postDone, cqDone, commitDone;
     uint64_t scoreBegin, scoreEnd;
     uint64_t topkLoad, topkSelect, topkMerge, topkWrite;
-    uint64_t firstWqe, reserved, topkDetail;
+    uint64_t firstWqe, requestCq, topkDetail;
 };
 static_assert(sizeof(PostTrace) == 128);
 
 constexpr uint32_t kPostLineWords = 32;
 enum PostWord : uint32_t { Stage, Error, MissCount, CqError, TraceLoadTicks, TraceSubmitTicks };
-enum PostStage : uint32_t { SlotsExpanded = 1, Validated = 3, Posted, Completed };
+enum PostStage : uint32_t { SlotsExpanded = 1, Validated = 3, Posted, RoundDrained, Completed };
 
 // Device pointers. Each output column is int32[capacity], count is int32[1].
 // The compact count is published once conversion finishes. Consumers must

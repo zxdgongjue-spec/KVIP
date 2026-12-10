@@ -69,11 +69,26 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups):
     last_post = max(q[4] for row in trace for q in row)
     last_cq = max(q[5] for row in trace for q in row)
     last_commit = max(q[6] for row in trace for q in row)
-    first_wqes = [q[13] for row in trace for q in row if q[13]]
-    return dict(unit="ticks", rows=rows, rounds=rounds, last_post=last_post - origin,
-                cq_tail=last_cq - last_post, commit_tail=last_commit - last_cq,
-                last_commit=last_commit - origin, raw=trace,
-                first_wqe_to_last_cq=last_cq - min(first_wqes) if first_wqes else 0)
+    wqe_rounds = []
+    previous_cq = origin
+    for offset in range(0, len(trace), batch_per_round):
+        leaders = [row[0] for row in trace[offset:offset + batch_per_round] if row[0][13]]
+        if not leaders:
+            continue
+        first_wqe = min(q[13] for q in leaders)
+        last_wqe = max(q[4] for q in leaders)
+        last_round_cq = max(q[14] for q in leaders)
+        if any(not q[13] <= q[4] <= q[14] for q in leaders) or first_wqe < previous_cq:
+            raise ValueError(f"V2 WQE round {offset // batch_per_round + 1} overlaps the preceding CQ")
+        previous_cq = last_round_cq
+        wqe_rounds.append(dict(round=offset // batch_per_round + 1, requests=len(leaders),
+                               misses=sum(counts[offset:offset + batch_per_round]), first_wqe=first_wqe - origin, last_wqe=last_wqe - origin,
+                               last_cq=last_round_cq - origin, issue_ticks=last_wqe - first_wqe,
+                               cq_tail_ticks=last_round_cq - last_wqe, span_ticks=last_round_cq - first_wqe))
+    return dict(unit="ticks", rows=rows, rounds=rounds, wqe_rounds=wqe_rounds,
+                last_post=last_post - origin, cq_tail=last_cq - last_post,
+                commit_tail=last_commit - last_cq, last_commit=last_commit - origin, raw=trace,
+                first_wqe_to_last_cq=wqe_rounds[-1]["last_cq"] - wqe_rounds[0]["first_wqe"] if wqe_rounds else 0)
 
 
 def write_v2_core_timeline(path, detail):
@@ -84,7 +99,7 @@ def write_v2_core_timeline(path, detail):
     group_count = max(row["service"] for row in rows)
     width, left, track = 1420, 170, 1230
     end = detail["last_commit"]
-    height = 117 + (core_count + group_count) * 27
+    height = 144 + (core_count + group_count) * 27
 
     def x(tick):
         return left + tick * track / end
@@ -128,6 +143,12 @@ def write_v2_core_timeline(path, detail):
                                  f'请求 #{row["request"]} · {label}'))
                 cursor = finish
     y = 54 + (core_count + group_count) * 27
+    chart.append(f'<text x="10" y="{y + 12}">WQE → CQ</text>')
+    for wave in detail.get("wqe_rounds", []):
+        number = wave["round"]
+        chart.append(bar(wave["first_wqe"], wave["last_cq"], y, 14, "#376786",
+                         f"轮 {number}", f"轮 {number} · 首条 WQE 发布到最后观测 CQ"))
+    y += 27
     chart.append(f'<text x="10" y="{y + 12}">CQ / 状态收尾</text>')
     last_post = detail["last_post"]
     last_cq = last_post + detail["cq_tail"]

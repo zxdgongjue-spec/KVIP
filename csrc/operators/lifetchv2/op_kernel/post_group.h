@@ -220,6 +220,21 @@ __aicore__ inline void WriteServiceSlots(const __gm__ lifetchv2::OwnerStateLayou
     }
 }
 
+__aicore__ inline uint64_t DrainPostRequest(
+    __gm__ const lifetchv2::UrmaEntity* entity, __gm__ lifetchv2::UrmaQueueState* queue,
+    __gm__ lifetchv2::PostTrace* receipt) {
+    const auto completion = DrainQueue(entity, queue, 1);
+    if (receipt) {
+        receipt->requestCq = AscendC::GetSystemCycle();
+        lifetchv2::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(receipt), sizeof(*receipt));
+    }
+    if (completion.error) {
+        queue->poisoned = 1;
+        queue->last_error = completion.error;
+    }
+    return completion.error;
+}
+
 template<typename Slot>
 __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const __gm__ lifetchv2::GatherBindings* gather,
@@ -299,10 +314,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     // requests. Keep its authoritative head on the submitting AIV; the
     // packer's SIMT GM load is not ordered with scalar queue-head stores.
     uint64_t nextHead = initialHead;
-    constexpr uint32_t requestWindow = 2;
-    uint64_t completionHeads[requestWindow]{};
     uint64_t retiredHead = initialHead, windowError = 0;
-    uint32_t pendingCompletions = 0, oldestRequest = 0;
+    uint32_t pendingRow = kMaxBatch;
     uint32_t rowErrors[kMaxBatch]{}, rowMisses[kMaxBatch]{};
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
@@ -455,7 +468,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 const uint32_t depth = entity->sq_depth;
                 const uint64_t used = nextHead - retiredHead;
                 const auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
-                if (depth < 2 || (depth & (depth - 1)) || entity->cq_depth <= requestWindow ||
+                if (depth < 2 || (depth & (depth - 1)) || entity->cq_depth < 2 ||
                     used >= depth || unique >= depth - used) {
                     status = static_cast<uint32_t>(lifetchv2::LiduStatus::QueueCapacity);
                 } else if (!tokenBytes || args->resident > args->outputStride ||
@@ -542,7 +555,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     queue->initialized = 1;
                     queueInitialized = true;
                 }
-                const bool stageOnly = pendingCompletions == requestWindow;
+                const bool stageOnly = pendingRow != kMaxBatch;
                 const uint64_t requestHead = nextHead;
                 uint32_t sent = 0;
                 while (sent < unique) {
@@ -563,28 +576,24 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     sent += chunk;
                 }
                 if (stageOnly) {
-                    const auto completion = DrainQueue(entity, queue, 1);
-                    if (completion.error) {
-                        windowError = completion.error;
-                        queue->poisoned = 1;
-                        queue->last_error = windowError;
+                    windowError = DrainPostRequest(entity, queue, trace ? trace + pendingRow * kQueries : nullptr);
+                    pendingRow = kMaxBatch;
+                    if (windowError) {
                         status = static_cast<uint32_t>(LiduStatus::TransportFailure);
                     } else {
-                        retiredHead = completionHeads[oldestRequest];
-                        oldestRequest = (oldestRequest + 1) % requestWindow;
-                        --pendingCompletions;
+                        retiredHead = nextHead;
                         PublishStagedWqes(entity, queue, requestHead, unique, timings ? &firstWqe : nullptr);
                     }
                 }
                 if (!status) {
                     nextHead = requestHead + unique;
-                    completionHeads[(oldestRequest + pendingCompletions) % requestWindow] = nextHead;
-                    ++pendingCompletions;
+                    pendingRow = row;
                 }
             }
             if (timings) {
                 timings->postDone = GetSystemCycle();
                 timings->firstWqe = firstWqe;
+                timings->requestCq = 0;
                 GlobalTensor<uint32_t> line;
                 line.SetGlobalBuffer(own);
                 line.SetValue(TraceLoadTicks, uint32_t(loadTicks));
@@ -605,26 +614,27 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             // The leader owns all WQEs for this request.
             rowMisses[row] = control.GetValue(4);
         }
+        if (!q && group < n) {
+            if (pendingRow != kMaxBatch) {
+                windowError = DrainPostRequest(entity, queue, trace ? trace + pendingRow * kQueries : nullptr);
+                pendingRow = kMaxBatch;
+                if (!windowError) retiredHead = nextHead;
+            }
+            const uint32_t last = first + group + (n - 1 - group) / groups * groups;
+            PublishPost(allState + last * kStateWords, RoundDrained, rowErrors[last], rowMisses[last],
+                        uint32_t(windowError));
+        }
+        // All leaders retire this round before any leader can post the next.
+        for (uint32_t g = 0; g < groups && g < n; ++g) {
+            const uint32_t last = first + g + (n - 1 - g) / groups * groups;
+            WaitPost(allState + last * kStateWords, RoundDrained, 1, control);
+        }
     }
 
-    // All groups finish submission before the single terminal drain per Jetty.
-    for (uint32_t g = 0; g < groups && g < schedule.batchPerRound; ++g) {
-        uint32_t round = schedule.RoundCount() - 1;
-        if (g >= schedule.RowCount(round)) --round;
-        const uint32_t last = g + (schedule.RowCount(round) - 1 - g) / groups * groups;
-        const uint32_t row = schedule.FirstRow(round) + last;
-        WaitPost(allState + row * kStateWords, Posted, kQueries, control);
-    }
-    const auto completion = q || windowError ? CqDrainResult{windowError, 0, 0} :
-        DrainQueue(entity, queue, pendingCompletions);
     const uint64_t cqDone = trace ? GetSystemCycle() : 0;
-    if (completion.error) {
-        queue->poisoned = 1;
-        queue->last_error = completion.error;
-    }
     if (!q) CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queue), sizeof(*queue));
     auto groupCompletion = allState + group * kStateWords;
-    uint32_t cqError = uint32_t(completion.error);
+    uint32_t cqError = uint32_t(windowError);
     if (!q && !cqError && queue->poisoned) cqError = uint32_t(queue->last_error);
     if (!q) {
         PublishPost(groupCompletion, Completed, rowErrors[group], rowMisses[group], cqError);
