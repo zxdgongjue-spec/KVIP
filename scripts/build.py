@@ -90,10 +90,15 @@ def prepare_dependency(root, transport, with_aicpu=False):
         call([*lease_command, live_descriptors])
     if transport == "urma" and with_aicpu:
         streamed_gather = ROOT / "scripts/patches/kvaf-aicpu-streamed-gather.patch"
-        if subprocess.run([*lease_command, "--reverse", "--check", streamed_gather],
+        ready_prefix = ROOT / "scripts/patches/kvaf-aicpu-gather-ready-prefix.patch"
+        if subprocess.run([*lease_command, "--reverse", "--check", ready_prefix],
                           capture_output=True).returncode != 0:
-            call([*lease_command, "--check", streamed_gather])
-            call([*lease_command, streamed_gather])
+            if subprocess.run([*lease_command, "--reverse", "--check", streamed_gather],
+                              capture_output=True).returncode != 0:
+                call([*lease_command, "--check", streamed_gather])
+                call([*lease_command, streamed_gather])
+            call([*lease_command, "--check", ready_prefix])
+            call([*lease_command, ready_prefix])
     return head
 
 

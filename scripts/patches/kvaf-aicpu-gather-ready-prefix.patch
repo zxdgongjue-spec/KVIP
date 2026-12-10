@@ -1,0 +1,47 @@
+--- a/access_operator/algorithms/get/gather/urma_aicpu/kernel/gather_read.cc
++++ b/access_operator/algorithms/get/gather/urma_aicpu/kernel/gather_read.cc
+@@ -641,16 +641,19 @@
+   args.read_wave_wrs = ResolveGatherReadWaveWrs(args.read_wave_wrs, active);
+   // Each lane advances independently through the same global windows. Only
+   // window-local descriptors/staging are reused; all input/output indices stay global.
+-  constexpr std::uint32_t rows_per_batch = 2;
++  constexpr std::uint32_t minimum_ready_rows = 2;
+   constexpr std::uint32_t failed_bit = 1U << 31;
+   std::uint64_t base = 0;
+   std::uint32_t published_row = 0;
+   while (base < end || published_row < ready_rows) {
+     if (base == end) {
+-      const auto next_row = std::min(ready_rows, published_row + rows_per_batch);
++      const auto minimum = std::min(ready_rows, published_row + minimum_ready_rows);
++      const auto ready_start = profile ? BatchGetProfileNowNs() : 0U;
+       const auto deadline = NowNs() + 1000000000ULL;
+       // Check every marker in the batch: a later row can finish its stores first.
+-      for (; published_row < next_row; ++published_row) {
++      // Once the first pair is ready, coalesce the rest of the available prefix
++      // into the existing Gather window loop without waiting for future rows.
++      for (; published_row < ready_rows; ++published_row) {
+         const auto* marker = counts + published_row + kGatherProgressHeaderWords;
+         std::uint32_t value;
+         do {
+@@ -663,18 +666,20 @@
+             status.result = kGatherTransportFailed;
+             break;
+           }
++          if (published_row >= minimum) break;
+           if (!value && NowNs() >= deadline) {
+             status.result = kGatherTimeout;
+             break;
+           }
+         } while (!value);
+-        if (status.result) break;
++        if (status.result || !value) break;
+         if ((value & failed_bit) || value - 1 < end || value - 1 > request.request_capacity) {
+           status.result = kInvalidGatherRequest;
+           break;
+         }
+         end = value - 1;
+       }
++      if (profile) profile->input_cache_ns += BatchGetProfileNowNs() - ready_start;
+       if (status.result) {
+         status.failed_request = base;
+         break;

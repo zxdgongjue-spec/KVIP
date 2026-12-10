@@ -139,7 +139,7 @@ def write_v2_core_timeline(path, detail):
             cursor = row["start_at"]
             for key, color, label in (("topk", "#5946a8", "TopK + 写回"),
                                       ("lidu", "#057367", "LIDU"),
-                                      ("post", "#9a5410", "校验 + HBM 写入" if fetch_lanes else "校验 + WQE")):
+                                      ("post", "#9a5410", "校验 + HBM 写入" if fetch_lanes or detail.get("aicpu_gather") else "校验 + WQE")):
                 finish = cursor + row[key]
                 chart.append(bar(cursor, finish, y, 14, color,
                                  str(row["request"]) if key == "topk" else "",
@@ -170,6 +170,43 @@ def write_v2_core_timeline(path, detail):
         chart.append(bar(last_cq, end, y, 14, "#505e71", "提交",
                          "最后一个 CQ 完成到最后一次状态发布"))
     chart.append("</svg>")
+    gather_html = ""
+    if profile := detail.get("aicpu_gather"):
+        columns = (
+            ("entry_us", "开始"), ("exit_us", "结束"), ("wall_us", "耗时"),
+            ("input_cache_us", "等 Post 描述符"), ("descriptor_cache_us", "描述符缓存"),
+            ("request_us", "请求准备"), ("notify_us", "通知 CPU"),
+            ("ready_wait_us", "等远端数据"), ("post_us", "READ 下发"),
+            ("cq_wait_us", "等 CQ"), ("scatter_us", "写入 HBM"), ("bytes", "有效字节"),
+            ("read_wqes", "READ WQE 数"), ("post_calls", "下发次数"),
+        )
+        headings = "".join(f"<th>{label}</th>" for _, label in columns)
+        table_rows = []
+        span = profile["device_span_us"]
+        worker_tracks = []
+        for worker in profile["workers"]:
+            cells = "".join(f'<td>{worker[key]:,.2f}</td>' for key, _ in columns)
+            table_rows.append(f'<tr><th>{worker["worker"]}</th>{cells}</tr>')
+            if span:
+                start = 100 * worker["entry_us"] / span
+                duration = 100 * worker["wall_us"] / span
+                worker_tracks.append(
+                    f'<div style="margin:6px 0">Worker {worker["worker"]}'
+                    '<div style="background:#eef2f7;height:15px">'
+                    f'<div title="{worker["wall_us"]:.2f} µs" style="margin-left:{start:.3f}%;'
+                    f'width:{duration:.3f}%;height:15px;background:#376786"></div></div></div>'
+                )
+        bandwidth = sum(worker["bytes"] for worker in profile["workers"]) / span / 1000 if span else 0
+        gather_html = (
+            '<h2>AICPU Gather Read</h2>'
+            f'<p>首个 worker 开始到最后一个结束 {span:.2f} µs，'
+            f'含等待的有效带宽 {bandwidth:.2f} GB/s。</p>'
+            '<p>开始和结束以首个 AICPU worker 为零点，其余为各阶段累计耗时（µs）。'
+            '上方 LI/Post 使用设备 ticks，两套时钟没有对齐。</p>'
+            + ''.join(worker_tracks)
+            + f'<table cellpadding="6"><thead><tr><th>Worker</th>{headings}</tr></thead>'
+            f'<tbody>{"".join(table_rows)}</tbody></table>'
+        )
     path.write_text(
         '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -181,7 +218,7 @@ def write_v2_core_timeline(path, detail):
         '的实测分片开工和分数发布时间。悬停查看精确时间。</p>'
         '<p>Post 三段依次为 TopK + 写回、LIDU 和校验后的写入。'
         'Post 使用四个 Q 的阶段汇总。各核在校验通过后提交映射，末尾单独标出 CQ 和状态收尾。</p>'
-        '<section>' + "".join(chart) + '</section></html>', encoding="utf-8")
+        '<section>' + "".join(chart) + '</section>' + gather_html + '</html>', encoding="utf-8")
 
 
 def captured_residency(inputs):
@@ -541,25 +578,31 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             gather_produced, gather_done = torch.npu.Event(), torch.npu.Event()
             gather_output[3][1:3].copy_(torch.tensor([1, 0], dtype=torch.int32, device=device))
 
-        def submit(on_stream):
+        def submit_gather(*, profile=False):
+            indices, offsets, output_indices, progress = gather_output
+            with torch.npu.stream(gather_stream):
+                try:
+                    result = runtime.batch_get(expanded.addresses, expanded.valid, indices, offsets, progress,
+                                               output_indices, output, gather_stream,
+                                               synchronize=profile, profile=profile)
+                except ValueError as error:
+                    tensors = (expanded.addresses, expanded.valid, indices, offsets,
+                               progress, output_indices, output)
+                    layout = ", ".join(f"{tuple(t.shape)} {t.dtype}" for t in tensors)
+                    raise ValueError(
+                        f"AICPU Gather argument validation: {error}; "
+                        f"addresses, valid, indices, offsets, progress, destinations, output: {layout}"
+                    ) from error
+                gather_done.record(gather_stream)
+            return result
+
+        def submit(on_stream, *, profile_gather=False):
             if aicpu_fetch:
-                indices, offsets, output_indices, progress = gather_output
-                progress[GATHER_PROGRESS_HEADER_WORDS:].zero_()
+                gather_output[3][GATHER_PROGRESS_HEADER_WORDS:].zero_()
                 gather_produced.record(on_stream)
                 gather_stream.wait_event(gather_produced)
-                with torch.npu.stream(gather_stream):
-                    try:
-                        runtime.batch_get(expanded.addresses, expanded.valid, indices, offsets, progress,
-                                          output_indices, output, gather_stream)
-                    except ValueError as error:
-                        tensors = (expanded.addresses, expanded.valid, indices, offsets,
-                                   progress, output_indices, output)
-                        layout = ", ".join(f"{tuple(t.shape)} {t.dtype}" for t in tensors)
-                        raise ValueError(
-                            f"AICPU Gather argument validation: {error}; "
-                            f"addresses, valid, indices, offsets, progress, destinations, output: {layout}"
-                        ) from error
-                    gather_done.record(gather_stream)
+                if not profile_gather:
+                    submit_gather()
             model = (model_query.data_ptr(), model_weights.data_ptr(), model_scale.data_ptr(),
                      model_pages.data_ptr(), model_sources.data_ptr(), model_weights.stride(0),
                      model_pages.stride(0)) if owner_state is not None else (None,) * 5 + (32, 0)
@@ -570,7 +613,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if code:
                 raise RuntimeError(f"LIFetchV2 launch failed ({code})")
             if aicpu_fetch:
+                # Profiling waits on the host. Enqueue the producer before that wait.
+                result = submit_gather(profile=True) if profile_gather else None
                 on_stream.wait_event(gather_done)
+                return result
 
         def reset():
             if owner_state is None:
@@ -817,14 +863,17 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             trace = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device)
             # The measured graph has been destroyed. Enable trace only for this extra replay.
             binding[POST_TRACE_WORD] = trace.data_ptr()
-            def replay_trace():
+            def replay_trace(*, profile_gather=False):
                 reset()
-                submit(stream)
+                result = submit(stream, profile_gather=profile_gather)
                 stream.synchronize()
+                return result
 
-            replay_trace()
+            gather_profile = replay_trace(profile_gather=aicpu_fetch)
             trace_counts = check_status("diagnostic replay", diagnostic=True)
             detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups)
+            if gather_profile is not None:
+                detail["aicpu_gather"] = gather_profile
             first_fetch_aiv = 2 * (config.aic_count - (fetch_cores + 1) // 2)
             if not aicpu_fetch:
                 attach_fetch_timeline(detail, fetch.trace.cpu().tolist(),
