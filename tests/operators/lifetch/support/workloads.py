@@ -120,13 +120,13 @@ def configuration(argv=None):
     for mode in ('all', 'check', 'bench', 'diagnose'):
         command = commands.add_parser(mode)
         command.add_argument('--operator', choices=('lifetch', 'lifetchv2'), default='lifetch')
-        command.add_argument('--batch-per-round', type=int)
+        command.add_argument('--batch-per-round', type=int, help='LI requests per round (V2 default: 2)')
         command.add_argument('--post-aiv-count', type=int)
         command.add_argument('--fetch-aiv-count', type=int)
         command.add_argument('--fetch-jettys-per-core', type=int, choices=(1, 2))
         command.add_argument('--fetch-inflight-total', type=int)
         command.add_argument('--fetch-pipeline-depth', type=int, choices=range(1, 9),
-                             help='maximum in-flight WQE groups per Fetch AIV (default: 8)')
+                             help='maximum in-flight WQE groups per Fetch AIV (default: 4)')
         command.add_argument('--fetch-submit-gap-ticks', type=int,
                              help='minimum ticks between one Fetch group finishing submission and the next starting')
         command.add_argument('--follower-gather', action='store_true', help='measure V2 Gather descriptor output')
@@ -181,14 +181,14 @@ def configuration(argv=None):
     if args.operator == 'lifetchv2':
         if args.transport != 'urma':
             parser.error('lifetchv2 requires URMA')
-        args.batch_per_round = 4 if args.batch_per_round is None else args.batch_per_round
+        args.batch_per_round = 2 if args.batch_per_round is None else args.batch_per_round
         args.post_aiv_count = 16 if args.post_aiv_count is None else args.post_aiv_count
         if not 1 <= args.batch_per_round <= 32 or not 4 <= args.post_aiv_count <= 60 or args.post_aiv_count % 4:
             parser.error('lifetchv2 requires batch-per-round in 1..32 and post-aiv-count in groups of four (4..60)')
         args.fetch_aiv_count = 4 if args.fetch_aiv_count is None else args.fetch_aiv_count
         args.fetch_jettys_per_core = args.fetch_jettys_per_core or 1
         args.fetch_inflight_total = 1280 if args.fetch_inflight_total is None else args.fetch_inflight_total
-        args.fetch_pipeline_depth = args.fetch_pipeline_depth or 8
+        args.fetch_pipeline_depth = args.fetch_pipeline_depth or 4
         args.fetch_submit_gap_ticks = args.fetch_submit_gap_ticks or 0
         if not 0 <= args.fetch_submit_gap_ticks <= 0x7fffff:
             parser.error('fetch-submit-gap-ticks must be in 0..8388607')
