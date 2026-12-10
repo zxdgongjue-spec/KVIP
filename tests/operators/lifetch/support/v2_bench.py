@@ -854,11 +854,17 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 )
             if config.level == 3:
                 # Only the leader posts WQEs. Save counters from this replay.
-                post_breakdown = post_state[:, 0, 4:6].cpu().tolist()
-                for row, (load, submit_ticks) in zip(detail["rows"], post_breakdown):
-                    row.update(descriptor_load_ticks=load, wqe_submit_ticks=submit_ticks)
-                # Read the same replay as the post timeline, before reset replaces the flags.
+                post_breakdown = post_state[:, 0, 4:8].cpu().tolist()
                 origin = min(q[7] for row in detail["raw"] for q in row)
+                for row, (load, submit_ticks, low, high) in zip(detail["rows"], post_breakdown):
+                    staged = ((high & 0xffffffff) << 32) | (low & 0xffffffff)
+                    row.update(descriptor_load_ticks=load, wqe_submit_ticks=submit_ticks,
+                               wqe_staged_at=staged - origin if staged else None)
+                for wave in detail["wqe_rounds"]:
+                    staged = [row["wqe_staged_at"] for row in detail["rows"]
+                              if row["round"] == wave["round"] and row["wqe_staged_at"] is not None]
+                    wave["first_staged"] = min(staged, default=None)
+                # Read the same replay as the post timeline, before reset replaces the flags.
                 flags = ready[:, :, :3].cpu().tolist()
                 detail["score_aics"] = config.aic_count
                 detail["score_producers"] = [

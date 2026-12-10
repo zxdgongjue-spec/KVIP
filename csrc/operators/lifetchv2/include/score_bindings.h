@@ -21,7 +21,7 @@ struct alignas(128) PostTrace {
 static_assert(sizeof(PostTrace) == 128);
 
 constexpr uint32_t kPostLineWords = 32;
-enum PostWord : uint32_t { Stage, Error, MissCount, CqError, TraceLoadTicks, TraceSubmitTicks };
+enum PostWord : uint32_t { Stage, Error, MissCount, CqError, TraceLoadTicks, TraceSubmitTicks, TraceStagedLow, TraceStagedHigh };
 enum PostStage : uint32_t { SlotsExpanded = 1, Validated = 3, Posted, RoundDrained, Completed };
 
 // Device pointers. Each output column is int32[capacity], count is int32[1].

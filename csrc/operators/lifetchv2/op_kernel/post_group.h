@@ -548,6 +548,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     args->resident, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
             }
+            const bool waitPreviousRound = !q && round && local == group;
+            const bool stageOnly = waitPreviousRound || pendingRow != kMaxBatch;
+            const uint64_t requestHead = nextHead;
             if (!status && !q && unique) {
                 // Ordinary AIV Get shares these cursors and resets them on first use.
                 if (!queueInitialized) {
@@ -555,8 +558,6 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     queue->initialized = 1;
                     queueInitialized = true;
                 }
-                const bool stageOnly = pendingRow != kMaxBatch;
-                const uint64_t requestHead = nextHead;
                 uint32_t sent = 0;
                 while (sent < unique) {
                     const uint32_t chunk = Shorter(unique - sent, kTopK);
@@ -575,20 +576,32 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     if (timings) submitTicks += GetSystemCycle() - submitBegin;
                     sent += chunk;
                 }
+            }
+            const uint64_t stagedAt = timings && !q && !status && unique && stageOnly ? GetSystemCycle() : 0;
+            // Staged SQ writes are invisible to the NIC until the doorbell.
+            if (!q && pendingRow != kMaxBatch && (waitPreviousRound || (!status && unique))) {
+                windowError = DrainPostRequest(entity, queue, trace ? trace + pendingRow * kQueries : nullptr);
+                pendingRow = kMaxBatch;
+                if (!windowError) retiredHead = nextHead;
+            }
+            if (waitPreviousRound) {
+                const uint32_t prev = schedule.FirstRow(round - 1);
+                const uint32_t prevCount = schedule.RowCount(round - 1);
+                const uint32_t last = prev + group + (prevCount - 1 - group) / groups * groups;
+                PublishPost(allState + last * kStateWords, RoundDrained, rowErrors[last], rowMisses[last],
+                            uint32_t(windowError));
+                for (uint32_t g = 0; g < groups && g < prevCount; ++g) {
+                    const uint32_t peer = prev + g + (prevCount - 1 - g) / groups * groups;
+                    WaitPost(allState + peer * kStateWords, RoundDrained, 1, control);
+                }
+            }
+            if (!q && windowError && !status) status = static_cast<uint32_t>(LiduStatus::TransportFailure);
+            if (!status && !q && unique) {
                 if (stageOnly) {
-                    windowError = DrainPostRequest(entity, queue, trace ? trace + pendingRow * kQueries : nullptr);
-                    pendingRow = kMaxBatch;
-                    if (windowError) {
-                        status = static_cast<uint32_t>(LiduStatus::TransportFailure);
-                    } else {
-                        retiredHead = nextHead;
-                        PublishStagedWqes(entity, queue, requestHead, unique, timings ? &firstWqe : nullptr);
-                    }
+                    PublishStagedWqes(entity, queue, requestHead, unique, timings ? &firstWqe : nullptr);
                 }
-                if (!status) {
-                    nextHead = requestHead + unique;
-                    pendingRow = row;
-                }
+                nextHead = requestHead + unique;
+                pendingRow = row;
             }
             if (timings) {
                 timings->postDone = GetSystemCycle();
@@ -598,6 +611,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 line.SetGlobalBuffer(own);
                 line.SetValue(TraceLoadTicks, uint32_t(loadTicks));
                 line.SetValue(TraceSubmitTicks, uint32_t(submitTicks));
+                line.SetValue(TraceStagedLow, uint32_t(stagedAt));
+                line.SetValue(TraceStagedHigh, uint32_t(stagedAt >> 32));
             }
             if (!status && !q && count) {
                 const auto threads = Simt::Dim3{kLiduThreads,1,1};
@@ -614,7 +629,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             // The leader owns all WQEs for this request.
             rowMisses[row] = control.GetValue(4);
         }
-        if (!q && group < n) {
+        // Leaders without a next-round row must still publish this receipt.
+        if (!q && group < n && (round + 1 == schedule.RoundCount() || group >= schedule.RowCount(round + 1))) {
             if (pendingRow != kMaxBatch) {
                 windowError = DrainPostRequest(entity, queue, trace ? trace + pendingRow * kQueries : nullptr);
                 pendingRow = kMaxBatch;
@@ -623,11 +639,6 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             const uint32_t last = first + group + (n - 1 - group) / groups * groups;
             PublishPost(allState + last * kStateWords, RoundDrained, rowErrors[last], rowMisses[last],
                         uint32_t(windowError));
-        }
-        // All leaders retire this round before any leader can post the next.
-        for (uint32_t g = 0; g < groups && g < n; ++g) {
-            const uint32_t last = first + g + (n - 1 - g) / groups * groups;
-            WaitPost(allState + last * kStateWords, RoundDrained, 1, control);
         }
     }
 
