@@ -115,14 +115,14 @@ extern "C" __global__ __aicore__ void lifetch_v2(
             const uint32_t queryStart = sources ? sources[row] : row * kQueries;
             const uint64_t pageBase = sources ? uint64_t(sources[batch + row] & 0xffffU) * pageStride :
                 uint64_t(row) * tiling.maxBlockNumPerBatch;
-            score.ScoreRange(row, begin, end, queryStart, pageBase, weightStride);
+            const uint32_t word = schedule.ReadyWord(row, block);
+            score.ScoreRange(row, begin, end, queryStart, pageBase, weightStride, ready, word, scoreBegin);
             if ASCEND_IS_AIV {
-                const uint32_t word = schedule.ReadyWord(rows[i].row, block);
                 if (args->postTrace) {
                     ready.SetValue(word + 1, scoreBegin);
                     ready.SetValue(word + 2, GetSystemCycle());
                 }
-                ready.SetValue(word, 1);
+                ready.SetValue(word, end);
                 DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(ready[word]);
             }
         }

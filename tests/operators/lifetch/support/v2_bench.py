@@ -45,16 +45,23 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups):
         group = local % groups
         for phase in queries:
             ready, start, topk, lidu, post, cq, commit, score_start, score_end = phase[:9]
-            if not 0 < score_start <= score_end == ready <= start <= topk <= lidu <= post <= cq <= commit:
+            if not (0 < score_start <= score_end and 0 < ready <= start <= topk <= lidu <= post <= cq <= commit):
                 raise ValueError(f"V2 request {index + 1} invalid diagnostic timestamps: {phase[:9]}")
         start = min(q[1] for q in queries)
-        ready, topk, lidu, post = (max(q[i] for q in queries) for i in (0, 2, 3, 4))
+        ready = min(q[0] for q in queries)
+        topk, lidu, post = (max(q[i] for q in queries) for i in (2, 3, 4))
         available = max(ready, previous_post[group])
         if available > start:
             raise ValueError(f"V2 request {index + 1} started before its score or service was ready")
+        score_end = max(q[8] for q in queries)
+        fifo_at = queries[0][13]
         rows.append(dict(request=index + 1, round=round_index + 1, service=group + 1,
                          visible=visible[index], misses=counts[index],
-                         li=ready - min(q[7] for q in queries), ready_at=ready - origin,
+                         li=score_end - min(q[7] for q in queries), ready_at=ready - origin,
+                         score_end_at=score_end - origin,
+                         topk_after_score=max(0, topk - score_end),
+                         fifo_at=fifo_at - origin if fifo_at else None,
+                         fifo_after_score=fifo_at - score_end if fifo_at else None,
                          start_at=start - origin, queue=max(0, previous_post[group] - ready),
                          dispatch=start - available, topk=topk - start, lidu=lidu - topk,
                          post=post - lidu, published_at=post - origin))
@@ -146,6 +153,10 @@ def write_v2_core_timeline(path, detail):
                                  str(row["request"]) if key == "topk" else "",
                                  f'请求 #{row["request"]} · {label}'))
                 cursor = finish
+            if row["fifo_at"] is not None:
+                tick = x(row["fifo_at"])
+                chart.append(f'<g><title>请求 #{row["request"]} · FIFO 发布 · {row["fifo_at"]:,} ticks</title>'
+                             f'<path d="M {tick:.2f} {y - 2} V {y + 16}" stroke="#172736"/></g>')
     y = 54 + (core_count + group_count) * 27
     for lane in fetch_lanes:
         chart.append(f'<text x="10" y="{y + 12}">Fetch AIV {lane}</text>')
@@ -803,7 +814,16 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
             replay_trace(0)
             trace_counts = check_status("diagnostic replay")
-            detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups)
+            raw_trace = trace.cpu().tolist()
+            flags = ready[:, :, :3].cpu().tolist()
+            for row, values in enumerate(flags):
+                intervals = [(begin, end) for published, begin, end in values if published and 0 < begin <= end]
+                if intervals:
+                    first_score = min(begin for begin, _ in intervals)
+                    last_score = max(end for _, end in intervals)
+                    for q in raw_trace[row]:
+                        q[7:9] = first_score, last_score
+            detail = v2_timeline(raw_trace, visible.tolist(), trace_counts, size, groups)
             first_fetch_aiv = 2 * (config.aic_count - (fetch_cores + 1) // 2)
             attach_fetch_timeline(detail, fetch.trace.cpu().tolist(),
                                   fetch.completion[:, :4].cpu().tolist(), first_fetch_aiv)
@@ -826,7 +846,6 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if config.level == 3:
                 origin = min(q[7] for row in detail["raw"] for q in row)
                 # Read the same replay as the post timeline, before reset replaces the flags.
-                flags = ready[:, :, :3].cpu().tolist()
                 detail["score_aics"] = config.aic_count - lanes // 2 - (fetch_cores + 1) // 2
                 detail["score_producers"] = [
                     dict(request=row + 1, aiv=lane, start_at=begin - origin,
