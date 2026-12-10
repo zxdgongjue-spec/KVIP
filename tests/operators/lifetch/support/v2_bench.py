@@ -209,14 +209,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         return target_pages[row, slots // PAGE].long() * PAGE + slots % PAGE
 
     backend = getattr(config, "serial_get_backend", None)
-    launch = None if backend else ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch
-    if launch is not None:
+    if not backend:
+        launch = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch
         launch.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_uint32] * 5
         launch.restype = ctypes.c_int
-    copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
-    copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
-                     ctypes.c_size_t, ctypes.c_int]
-    copy.restype = ctypes.c_int
+        copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
+        copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+                         ctypes.c_size_t, ctypes.c_int]
+        copy.restype = ctypes.c_int
 
     get = kvaf.GetExecutionConfig("urma", "aiv", "direct")
     put = kvaf.PutExecutionConfig("urma", "aiv")
@@ -290,12 +290,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 addresses[:, tail_begin:tail_end].zero_()
             if mixed:
                 addresses[resident_row].zero_()
-        output = torch.zeros(((max(owners) + 1) * output_stride * slot_step, TOKEN_BYTES),
-                             dtype=torch.uint8, device=device)
-        row_owners = (torch.tensor(owners, dtype=torch.int32, device=device)
-                      if owner_addressed or service_output else None)
-        tail_bounds = (torch.tensor([[tail_begin, tail_end]] * batch, dtype=torch.int32, device=device)
-                       if tail_capacity else None)
+            output = torch.zeros(((max(owners) + 1) * output_stride * slot_step, TOKEN_BYTES),
+                                 dtype=torch.uint8, device=device)
+            row_owners = (torch.tensor(owners, dtype=torch.int32, device=device)
+                          if owner_addressed or service_output else None)
+            tail_bounds = (torch.tensor([[tail_begin, tail_end]] * batch, dtype=torch.int32, device=device)
+                           if tail_capacity else None)
         def words(values):
             return torch.tensor(values, dtype=torch.int64, device=device)
 
@@ -346,21 +346,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             query_ends = upload(visible.astype(np.int32))
             klength = upload(lengths.reshape(-1).astype(np.int32))
             page_table = torch.arange(batch * pages, dtype=torch.int32, device=device).reshape(batch, pages)
-        scores = torch.empty((batch, QUERIES, history), dtype=torch.int16, device=device)
-        ready = torch.empty((batch, 2 * config.aic_count, 16),
-                            dtype=torch.int64, device=device)
-        post_state = scratch((batch, 29, 32))
-        selected = scratch((batch, QUERIES, TOPK))
-        mapping = scratch((batch, history))
         max_seeded_slots = 0
-        pending = scratch((batch, history))
-        tokens = scratch((batch, QUERIES, TOPK))
-        destinations = scratch(tokens.shape)
-        slots = scratch(selected.shape)
-        status = scratch((batch, 32))
-        misses = scratch(status.shape)
-        inverse = scratch((batch, resident))
-
         initial_map = torch.full((batch, history), -1, dtype=torch.int32)
         initial_inverse = torch.full((batch, resident), -1, dtype=torch.int32)
         if replay is not None:
@@ -393,12 +379,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             initial_map[row, ids] = torch.arange(count, dtype=torch.int32)
             initial_inverse[row, :count] = ids.to(torch.int32)
             max_seeded_slots = max(max_seeded_slots, count)
-            base = owners[row] * output_stride
-            output[base * slot_step:(base + count) * slot_step:slot_step].copy_(payload[row, ids].to(device))
-            if tail_capacity:
-                tail_tokens = torch.arange(tail_begin, tail_end)
-                tail_slots = (base + resident + tail_tokens % tail_capacity).to(device)
-                output[tail_slots * slot_step] = payload[row, tail_tokens].to(device)
+            if not backend:
+                base = owners[row] * output_stride
+                output[base * slot_step:(base + count) * slot_step:slot_step].copy_(payload[row, ids].to(device))
+                if tail_capacity:
+                    tail_tokens = torch.arange(tail_begin, tail_end)
+                    tail_slots = (base + resident + tail_tokens % tail_capacity).to(device)
+                    output[tail_slots * slot_step] = payload[row, tail_tokens].to(device)
         if backend:
             serial = serial_benchmark(
                 config, torch, torch_npu, runtime, expanded, device, payload,
@@ -407,6 +394,20 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 diagnostic_folder=diagnostic_folder,
             )
             return serial["timing"], serial["counts"]
+        scores = torch.empty((batch, QUERIES, history), dtype=torch.int16, device=device)
+        ready = torch.empty((batch, 2 * config.aic_count, 16),
+                            dtype=torch.int64, device=device)
+        post_state = scratch((batch, 29, 32))
+        selected = scratch((batch, QUERIES, TOPK))
+        mapping = scratch((batch, history))
+        pending = scratch((batch, history))
+        tokens = scratch((batch, QUERIES, TOPK))
+        destinations = scratch(tokens.shape)
+        slots = scratch(selected.shape)
+        status = scratch((batch, 32))
+        misses = scratch(status.shape)
+        inverse = scratch((batch, resident))
+
         lease = runtime.begin_get_graph(get, output, 1, stream)
         resources = runtime.get_graph_urma_resources(lease)
         if resources["worker_count"] != lanes or resources["jettys_per_core"] != 1:
