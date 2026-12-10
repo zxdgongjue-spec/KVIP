@@ -655,7 +655,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if posted != sum(first_counts):
                 raise AssertionError(f"KVAF SQ cursors account for {posted} of {sum(first_counts)} misses")
         validate_gather(first_counts, fresh=True)
-        capture = stream if aicpu_fetch else torch.npu.Stream(device=device)
+        capture = torch.npu.Stream(device=device)
         graph = torch.npu.NPUGraph()
         reset()
         stream.synchronize()
