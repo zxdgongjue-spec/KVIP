@@ -610,17 +610,25 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 receipts = fetch.completion[:(batch + size - 1) // size, :, 2].cpu().tolist()
                 requested = set(wanted_slots)
                 observed = {}
+                cursors = fetch.status[:len(receipts), :, 4].cpu().tolist()
                 for core in range(fetch_cores):
                     entity = core * entity_bytes
                     remote_base = struct.unpack_from("<Q", entities, entity + 8)[0]
                     sq_base = struct.unpack_from("<Q", entities, entity + 56)[0]
                     depth = struct.unpack_from("<I", entities, entity + 76)[0]
                     registered = struct.unpack_from("<Q", entities, entity + 136)[0]
-                    head = struct.unpack_from("<Q", queues, core * queue_bytes + 8)[0]
-                    begin = head - sum(wave[core] for wave in receipts[round_index:])
-                    end = begin + receipts[round_index][core]
-                    if not depth or begin < max(0, head - depth):
-                        return "the selected round has wrapped out of the current SQ"
+                    software_head = struct.unpack_from("<Q", queues, core * queue_bytes + 8)[0]
+                    if not receipts[round_index][core]:
+                        continue
+                    last_round = max(index for index, wave in enumerate(receipts) if wave[core])
+                    head = cursors[last_round][core]
+                    end = cursors[round_index][core]
+                    begin = end - receipts[round_index][core]
+                    if not depth or begin < max(0, head - depth) or end > head:
+                        return dict(core=core, depth=depth, begin=begin, end=end,
+                                    direct_head=head, queue_head=software_head)
+                    if head != software_head:
+                        return dict(core=core, depth=depth, direct_head=head, queue_head=software_head)
                     ring = read_device(sq_base, depth * wqe_bytes)
                     for ordinal in range(begin, end):
                         wqe = ordinal % depth * wqe_bytes

@@ -72,7 +72,16 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
                 reinterpret_cast<uint64_t>(output), fetch->output, reinterpret_cast<uint64_t>(statuses),
                 fetch->entities, fetch->queues, capacity, capacity, UINT32_MAX,
                 args->tokenBytes, 1, workers, fetch->jettysPerCore, fetch->inflightTotal};
+            auto queues = reinterpret_cast<__gm__ uint8_t*>(fetch->queues) +
+                uint64_t(core) * fetch->jettysPerCore * sizeof(KvafBatchGetQueueState);
+            const uint32_t queueBytes = fetch->jettysPerCore * sizeof(KvafBatchGetQueueState);
+            // The standalone helper returns at a kernel boundary. Here the same
+            // queue state survives several calls inside the mixed kernel.
+            kvaf_device::CleanCacheLines(queues, queueBytes);
             kvaf_device::KvafBatchGetDevice(get, core);
+            kvaf_device::CleanCacheLines(queues, queueBytes);
+            const uint32_t statusBytes = args->postTrace ? sizeof(KvafBatchGetCoreStatus) : 64;
+            kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(statuses + core), statusBytes);
             error = uint32_t(statuses[core].result);
         }
         auto completion = reinterpret_cast<__gm__ uint32_t*>(fetch->completion) + receipt * kPostWords;
