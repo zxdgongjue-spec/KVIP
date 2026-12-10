@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 from reporting import atomic_json, record_case_failure, timing_summary
 from workloads import BLOCK as PAGE, QUERIES, ROOT, TOKEN_BYTES, TOPK
+from workloads import payload as c8_payload
 from workloads import ReplayPagePlan, ReplaySequence, configuration, validate_v2_geometry
 
 HEADS = 32
@@ -283,6 +284,11 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             valid = torch.from_numpy(published).to(device=device, dtype=view.valid.dtype)
         return gather_access_table(view, page_ids, valid=valid)
 
+    attention = None
+    if getattr(config, "with_sfa", False):
+        from sfa_baseline import C8Attention
+
+        attention = C8Attention(torch, torch_npu, config, device)
     runtime = create_runtime()
     if not callable(getattr(runtime, "get_graph_urma_resources", None)):
         raise RuntimeError("Use the KVAF build with KVIP's URMA graph-resource binding")
@@ -291,6 +297,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     try:
         if replay is None:
             raw_payload = torch.randint(0, 256, (history, TOKEN_BYTES), dtype=torch.uint8)
+            if attention is not None:
+                for begin in range(0, history, TOPK):
+                    end = min(begin + TOPK, history)
+                    raw_payload[begin:end].copy_(torch.from_numpy(c8_payload(0, np.arange(begin, end))))
             source = raw_payload.to(device)
             payload = raw_payload.unsqueeze(0).expand(batch, -1, -1)
             page_ids = torch.arange(pages, device=device).expand(batch, pages)
@@ -518,7 +528,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             gather_binding = words([*(column.data_ptr() for column in gather_output),
                                     capacity | (layer_groups << 32), owner_group | (pages << 32)])
 
+        attention_output = None
+
         def submit(on_stream):
+            nonlocal attention_output
             model = (model_query.data_ptr(), model_weights.data_ptr(), model_scale.data_ptr(),
                      model_pages.data_ptr(), model_sources.data_ptr(), model_weights.stride(0),
                      model_pages.stride(0)) if owner_state is not None else (None,) * 5 + (32, 0)
@@ -528,6 +541,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                           *model, 2, batch, size, history, config.aic_count, lanes, fetch_binding.data_ptr(), fetch_cores)
             if code:
                 raise RuntimeError(f"LIFetchV2 launch failed ({code})")
+            if attention is not None:
+                attention_output = attention(output, slots)
 
         def reset():
             if owner_state is None:
@@ -634,6 +649,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         else:
             selected = selected.cpu()
             slots = slots.cpu()
+        attention_reference = attention_output.float().cpu() if attention is not None else None
+        if attention_reference is not None and not torch.isfinite(attention_reference).all():
+            raise AssertionError("LIFetchV2 + SFA returned non-finite values")
         raw_output = output.cpu().reshape(-1, output_stride, slot_step, TOKEN_BYTES)
         if slot_step > 1 and bool(raw_output[:, :, 1:].any()):
             raise AssertionError("V2 wrote another layer's HBM lane")
@@ -824,7 +842,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             config, torch, torch_npu, runtime, expanded, device, payload,
             (query, key, weights, qscale, kscale, qlength, klength, page_table),
             initial_map_device, initial_inverse_device, max_seeded_slots, resident, sparse_mode,
-            diagnostic_folder=diagnostic_folder,
+            diagnostic_folder=diagnostic_folder, attention=attention,
+            attention_reference=attention_reference,
         )
         return serial["timing"], serial["counts"]
     except BaseException:
@@ -856,7 +875,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
 
 def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payload,
-                     inputs, initial_map, initial_inverse, seeded, resident, sparse_mode, *, diagnostic_folder=None):
+                     inputs, initial_map, initial_inverse, seeded, resident, sparse_mode, *,
+                     diagnostic_folder=None, attention=None, attention_reference=None):
     from execution import (
         NativeMtp, Registration, capture_native_get, native_li, native_mtp_fixture,
         prepare_native_bitmap, seed_native_bitmap,
@@ -885,14 +905,16 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
         native.preferred[row].copy_(preferred)
         seed_native_bitmap(torch, native, row, policy.bitmap[0])
 
-    selected = None
+    selected = attention_output = None
     counts = None
     initial_cpu = initial_map.cpu()
 
     def call():
-        nonlocal selected
+        nonlocal selected, attention_output
         selected = native_li(torch_npu, fixture)
         native.launch(selected)
+        if attention is not None:
+            attention_output = attention(native.output, native.destinations)
 
     def describe_mismatch(row, ids, slots, actual, expected):
         total = int(native.total.cpu().item())
@@ -916,6 +938,9 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
     def validate():
         nonlocal counts
         counts = native.verify(selected, describe_mismatch=describe_mismatch)[:-1]
+        if attention is not None:
+            torch.testing.assert_close(attention_output.float().cpu(), attention_reference,
+                                       atol=0.006, rtol=0.025)
         rows = selected.cpu().reshape(config.batch, -1).long()
         demand = [ids[initial_cpu[row, ids] < 0].unique().numel() for row, ids in enumerate(rows)]
         if counts != demand:
@@ -992,7 +1017,7 @@ def run_v2_bench(config, directory):
         folder = directory / name
         progress(directory, f"LIFetchV2 {name}")
         case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library})
-        report = dict(batch=case.batch, miss_percent=case.miss_percent, operator="lifetchv2", input=case.input,
+        report = dict(with_sfa=getattr(case, "with_sfa", False), batch=case.batch, miss_percent=case.miss_percent, operator="lifetchv2", input=case.input,
                       history=case.history, resident=case.resident, post_aiv_count=case.post_aiv_count,
                       fetch_aiv_count=case.fetch_aiv_count, fetch_jettys_per_core=case.fetch_jettys_per_core,
                       fetch_inflight_total=case.fetch_inflight_total, fetch_pipeline_depth=case.fetch_pipeline_depth,

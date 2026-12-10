@@ -108,6 +108,7 @@ def configuration(argv=None):
     commands = parser.add_subparsers(dest='mode', required=True)
     for mode in ('all', 'check', 'bench', 'diagnose'):
         command = commands.add_parser(mode)
+        command.add_argument('--with-sfa', action='store_true', help='append native C8 SFA to both V2 benchmark paths')
         command.add_argument('--operator', choices=('lifetch', 'lifetchv2'), default='lifetch')
         command.add_argument('--batch-per-round', type=int, help='LI requests per round (V2 default: 2)')
         command.add_argument('--post-aiv-count', type=int)
@@ -159,6 +160,8 @@ def configuration(argv=None):
     if args.mode == 'convert-trace':
         return args
     v2_synthetic_bench = args.mode == 'bench' and args.operator == 'lifetchv2' and args.input == 'synthetic'
+    if args.with_sfa and (not v2_synthetic_bench or args.service_output or args.follower_gather):
+        parser.error('--with-sfa requires a synthetic lifetchv2 bench with request-major KV output')
     if args.device is None:
         args.device = 7 if v2_synthetic_bench else 0
     if v2_synthetic_bench and args.kvaf_server is None:
