@@ -13,7 +13,7 @@ namespace lifetchv2 {
 constexpr uint32_t kMaxBatch = 32;
 constexpr uint32_t kScoreTileTokens = 128;
 constexpr uint32_t kLifetchTopK = 2048;
-constexpr uint32_t kScoreAlignmentTiles = 16;
+constexpr uint32_t kScoreAlignmentTiles = 1;
 constexpr uint32_t kVectorsPerCube = 2;
 constexpr uint32_t kReadyWords = 16;  // One cache line per scoring AIV.
 
