@@ -7,7 +7,7 @@ import struct
 import sys
 
 import numpy as np
-from contextlib import contextmanager
+from functools import partial
 from types import SimpleNamespace
 
 from reporting import atomic_json, record_case_failure, timing_summary
@@ -773,6 +773,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 origin = min(q[7] for row in detail["raw"] for q in row)
                 last_wqe = max((origin + task["end"] for task in detail["fetch_tasks"]
                                 if task["phase"] == 2), default=None)
+                last_cq = max((origin + task["end"] for task in detail["fetch_tasks"]
+                               if task["phase"] == 3),
+                              default=max(q[5] for row in detail["raw"] for q in row))
                 detail["follower_gather"] = dict(
                     group_ticks=[
                         sum(int(end - start) for row, (start, end) in enumerate(stamps)
