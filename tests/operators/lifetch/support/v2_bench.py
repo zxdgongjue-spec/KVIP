@@ -686,6 +686,15 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         if np.any(visible > TOPK):
             reset()
             scores.fill_(-1)
+            # Restore initially empty KV slots as well. Otherwise a missed
+            # write can pass by seeing the same payload from a prior replay.
+            for row in range(batch):
+                if mixed and row == resident_row:
+                    continue
+                free = torch.where(initial_inverse[row] < 0)[0]
+                if free.numel():
+                    physical = physical_slots(row, free) * slot_step
+                    output[physical.to(device)] = 0
             stream.synchronize()
             graph.replay()
             stream.synchronize()
