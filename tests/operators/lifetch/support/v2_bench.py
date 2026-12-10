@@ -17,7 +17,9 @@ from workloads import ReplayPagePlan, ReplaySequence, configuration, validate_v2
 
 HEADS = 32
 DIM = 128
+SFA_BINDING_WORD = 22
 POST_TRACE_WORD = 23
+SFA_DEPENDENCIES_WORD = 25
 
 
 class ReplayPayload:
@@ -592,8 +594,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                                     capacity | (layer_groups << 32), owner_group | (pages << 32)])
 
         attention_output = None
+        device_slots = slots
 
-        def submit(on_stream):
+        def submit(on_stream, *, separate_attention=False):
             nonlocal attention_output
             model = (model_query.data_ptr(), model_weights.data_ptr(), model_scale.data_ptr(),
                      model_pages.data_ptr(), model_sources.data_ptr(), model_weights.stride(0),
@@ -604,10 +607,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                           *model, 2, batch, size, history, config.aic_count, lanes, fetch_binding.data_ptr(), fetch_cores)
             if code:
                 raise RuntimeError(f"LIFetchV2 launch failed ({code})")
-            if fused_sfa:
+            if fused_sfa and not separate_attention:
                 attention_output = sfa_result
             elif attention is not None:
-                attention_output = attention(output, slots)
+                attention_output = attention(output, device_slots)
 
         def reset():
             if owner_state is None:
@@ -685,19 +688,22 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if posted != sum(first_counts):
                 raise AssertionError(f"KVAF SQ cursors account for {posted} of {sum(first_counts)} misses")
         validate_gather(first_counts, fresh=True)
-        capture = torch.npu.Stream(device=device)
-        graph = torch.npu.NPUGraph()
-        reset()
-        stream.synchronize()
-        with torch.npu.graph(graph, stream=capture):
-            submit(capture)
-        capture.synchronize()
-        for _ in range(config.warmup):
+        def measure_replays(*, separate_attention=False):
+            nonlocal graph
+            capture = torch.npu.Stream(device=device)
+            graph = torch.npu.NPUGraph()
             reset()
-            graph.replay()
             stream.synchronize()
-        times = replay_graph_samples(torch, graph, stream, reset, config.iterations)
+            with torch.npu.graph(graph, stream=capture):
+                submit(capture, separate_attention=separate_attention)
+            capture.synchronize()
+            for _ in range(config.warmup):
+                reset()
+                graph.replay()
+                stream.synchronize()
+            return replay_graph_samples(torch, graph, stream, reset, config.iterations)
 
+        times = measure_replays()
         counts = check_status("measured replay")
         validate_gather(counts)
         if stateful:
@@ -839,6 +845,19 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         publish_v2(fused, counts)
         graph.reset()
         graph = None
+        if fused_sfa and diagnostic_folder is None:
+            # The first graph is already destroyed. The next graph uses the
+            # very same fixture, device buffers and transport registration.
+            binding[SFA_BINDING_WORD] = 0
+            binding[SFA_DEPENDENCIES_WORD] = 0
+            unfused = timing_summary(measure_replays(separate_attention=True))
+            if check_status("unfused SFA replay") != counts:
+                raise AssertionError("LIFetchV2 + SFA miss counts differ from fused SFA")
+            torch.testing.assert_close(attention_output.float().cpu(), attention_reference,
+                                       atol=0.006, rtol=0.025)
+            graph.reset()
+            graph = None
+            publish_v2(fused, counts, unfused=unfused)
         if diagnostic_folder is not None:
             trace = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device)
             # The measured graph has been destroyed. Enable trace only for this extra replay.
@@ -1107,8 +1126,10 @@ def run_v2_bench(config, directory):
                           replay_protocol="independent captured residency per round",
                           kv_payload="deterministic C8 KV for captured logical pages")
 
-        def publish_v2(timing, counts):
+        def publish_v2(timing, counts, *, unfused=None):
             report["timing"]["prototype_with_update"] = timing
+            if unfused is not None:
+                report["timing"]["lifetchv2_then_sfa"] = unfused
             report["v2_misses"] = counts
             atomic_json(folder / "completed_timings.json", report)
 

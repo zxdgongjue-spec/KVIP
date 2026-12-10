@@ -120,7 +120,8 @@ def save_summary(directory, rows):
 
     overall_rows, stage_rows = [], []
     for index, row in enumerate(rows, 1):
-        for path in ('serial', 'fused'):
+        paths = ('serial', 'v2+sfa', 'fused') if 'v2+sfa_samples' in row else ('serial', 'fused')
+        for path in paths:
             mean = row.get(f'{path}_profiler_mean_us') if batched else row.get(f'{path}_mean_us')
             overall_rows.append([str(index), path, mean, *[row.get(f'{path}_{k}') for k in
                 ('p50_us', 'p90_us', 'p99_us', 'min_us', 'max_us')], str(row.get(f'{path}_samples') or 0)])
@@ -176,6 +177,8 @@ def collect_results(directory, config, exit_code):
                    seed=getattr(config, 'seed', None), miss_percent=report.get('miss_percent', getattr(config, 'miss_percent', None)),
                    history=getattr(config, 'history', None), resident=getattr(config, 'resident', None),
                    prefetch_tokens=getattr(config, 'prefetch_tokens', None))
+        if unfused := timing.get('lifetchv2_then_sfa'):
+            row.update({f'v2+sfa_{metric}': value for metric, value in unfused.items()})
         rows.append(row)
     misses = getattr(config, 'miss_percent', None)
     misses = misses if isinstance(misses, (tuple, list)) else (misses,)
