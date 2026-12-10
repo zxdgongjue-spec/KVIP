@@ -21,6 +21,9 @@ def test_score_trace_retains_first_chunk_publication_across_later_shards(tmp_pat
     assert row["score_end_at"] == 53
     assert row["topk_after_score"] == 8
     assert row["fifo_after_score"] == 27
+    assert detail["rounds"] == [
+        dict(start_at=0, ready_at=53, topk_done_at=61, topk_after_score=8)
+    ]
     detail.update(score_aics=1, score_producers=[])
     output = tmp_path / "timeline.html"
     write_v2_core_timeline(output, detail)

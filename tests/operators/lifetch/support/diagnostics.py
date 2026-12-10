@@ -113,6 +113,9 @@ def summarize_v2(directory, config):
             lines.append(' | '.join(map(str, fields)))
         lines.append('LI rounds (start → ready): ' + ', '.join(
             f"{row['start_at']}→{row['ready_at']}" for row in trace['rounds']))
+        if all('topk_after_score' in row for row in trace['rounds']):
+            lines.append('TopK tail after LI per round (ticks): ' + ', '.join(
+                str(row['topk_after_score']) for row in trace['rounds']))
         lines.append(f"Last WQE at {trace['last_post']} | WQE→last CQ {trace['cq_tail']} | "
                      f"CQ→last status {trace['commit_tail']} | Last status at {trace['last_commit']}")
         if "first_wqe_to_last_cq" in trace:

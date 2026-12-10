@@ -89,8 +89,11 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups):
     rounds = []
     for offset in range(0, len(trace), batch_per_round):
         queries = [q for row in trace[offset:offset + batch_per_round] for q in row]
+        score_end = max(q[8] for q in queries)
+        topk_end = max(q[2] for q in queries)
         rounds.append(dict(start_at=min(q[7] for q in queries) - origin,
-                           ready_at=max(q[8] for q in queries) - origin))
+                           ready_at=score_end - origin, topk_done_at=topk_end - origin,
+                           topk_after_score=max(0, topk_end - score_end)))
     last_post = max(q[4] for row in trace for q in row)
     last_cq = max(q[5] for row in trace for q in row)
     last_commit = max(q[6] for row in trace for q in row)
