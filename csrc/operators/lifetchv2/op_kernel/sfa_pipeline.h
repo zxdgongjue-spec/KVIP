@@ -26,7 +26,6 @@ __aicore__ inline void RunC8Attention(const __gm__ ScoreBindings* score,
     const auto binding = reinterpret_cast<const __gm__ SfaBindings*>(score->sfaBindings);
     constexpr uint32_t kC8BlockTokens = 128;
     constexpr uint32_t kAttentionHeads = 8;
-    constexpr uint32_t kValueDim = 512;
     const uint32_t cores = schedule.scoreCores;
     KvQuantSparseFlashAttentionTilingDataMla tiling{};
     auto& base = tiling.baseParams;
@@ -37,7 +36,9 @@ __aicore__ inline void RunC8Attention(const __gm__ ScoreBindings* score,
     base.nNumOfQInOneGroup = kAttentionHeads;
     base.sparseMode = 3;
     base.outputLayout = static_cast<uint32_t>(QSFA_LAYOUT::TND);
-    base.dSizeVInput = kValueDim;
+    // Upstream dSizeVInput is the packed KV row width, not the 512-value
+    // output dimension. Vec0 uses it for both addressing and copy length.
+    base.dSizeVInput = score->tokenBytes;
     base.blockSize = kC8BlockTokens;
     base.maxBlockNumPerBatch = score->outputStride / kC8BlockTokens;
     base.keyStride0 = kC8BlockTokens * score->tokenBytes;

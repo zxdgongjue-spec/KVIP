@@ -723,8 +723,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             validate_gather(retained)
         if fused_sfa:
             native_attention = attention(output, slots)
-            torch.testing.assert_close(sfa_result.float().cpu(), native_attention.float().cpu(),
-                                       atol=0.006, rtol=0.025)
+            actual = sfa_result.float().cpu()
+            expected = native_attention.float().cpu()
+            actual_bad = int((~torch.isfinite(actual)).sum())
+            expected_bad = int((~torch.isfinite(expected)).sum())
+            if actual_bad or expected_bad:
+                raise AssertionError(f"SFA non-finite elements: fused={actual_bad}/{actual.numel()}, "
+                                     f"native={expected_bad}/{expected.numel()}")
+            torch.testing.assert_close(actual, expected, atol=0.006, rtol=0.025)
         if service_output:
             output_order = output_rows.long()
             selected = logical_out.cpu()[output_order].reshape(batch, QUERIES, TOPK)
