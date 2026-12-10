@@ -143,6 +143,8 @@ The build and benchmark use the same source/SoC cache under
 BS1–32 and 128-token alignment. The comparison requires at least 2,048
 history tokens and resident slots for native LIDU. The device must have
 score AICs left after reserving the requested post AIVs in groups of four.
+LI starts with half of `--batch-per-round` (rounded down, at least one
+request), then processes up to `--batch-per-round` requests per round.
 V2 rejects UBmem and V1 prefetch options. The default build produces both
 URMA bridges in the same cache.
 
