@@ -18,7 +18,8 @@ extern "C" uint32_t lifetch_v2_binding_words() {
 // The reset kernel is captured on the same stream, giving each invocation fresh
 // ready flags on the same stream.
 // With zero Fetch AIVs, gather is required and fetch points to
-// GatherAddressBounds. The caller must submit the generated Gather plan
+// GatherAddressBounds. Gather count must have batch + 1 int32 words for the
+// final total followed by per-row ready markers. The caller must submit the generated Gather plan
 // and wait for its completion before using the output slots.
 extern "C" int lifetch_v2_launch_model_fetch(
     void* stream, void* bindings, void* gather, void* ownerState, void* query, void* weights,

@@ -113,10 +113,11 @@ class V2Workspace:
 class FollowerPlan:
     """Fixed graph buffers for the owner kernel's follower Gather output."""
 
-    def __init__(self, torch, policy, group, batch):
+    def __init__(self, torch, policy, group, batch, *, ready_rows=False):
         capacity = batch * QUERIES * TOPK
         device = policy.pool.device
-        self.count = torch.empty(1, dtype=torch.int32, device=device)
+        self.progress = torch.empty(batch + 1 if ready_rows else 1, dtype=torch.int32, device=device)
+        self.count = self.progress[:1]
         self.descriptors = torch.empty((3, capacity), dtype=torch.int32, device=device)
         self.indices, self.offsets, self.destinations = self.descriptors.unbind(0)
         self.binding = torch.tensor(
@@ -146,7 +147,7 @@ class V2Selector(VllmIndexSelector):
         self.plans = None
         self.attention_indices = None
         self.workspace = workspace
-        self.plan = FollowerPlan(torch, policy, group, inputs.batch)
+        self.plan = FollowerPlan(torch, policy, group, inputs.batch, ready_rows=True)
         self.owner_count = policy.pool.max_requests
         self.output_stride = policy.slot_capacity
         self.aics = policy.fused_setup.aics

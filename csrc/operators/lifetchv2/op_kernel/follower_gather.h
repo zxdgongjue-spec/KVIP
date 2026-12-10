@@ -3,8 +3,6 @@
 // Each graph row owns one prefix word. Zero means the row has not
 // reserved its descriptor range. The high bit carries an earlier failure.
 constexpr uint32_t kGatherPrefixLine = 26;
-// The second word of each prefix line records the completed descriptor range.
-constexpr uint32_t kGatherReadyWord = 1;
 constexpr uint32_t kGatherControlLine = 27;
 constexpr uint32_t kGatherFailed = 1U << 31;
 
@@ -98,7 +96,7 @@ __aicore__ inline uint32_t BuildFollowerRow(
         pageBase, outputBase, step, pages, state + kGatherControlLine * kPostWords,
         first + (rows - 1) * kStateWords, finalGroups, reinterpret_cast<__gm__ uint32_t*>(gather.count),
         skip ? 0U : at + count,
-        publishReady ? first + row * kStateWords + kGatherReadyWord : nullptr,
+        publishReady ? reinterpret_cast<__gm__ uint32_t*>(gather.count) + row + 1U : nullptr,
         skip ? kGatherFailed : at + count + 1U);
     PipeBarrier<PIPE_ALL>();
     return overflow;

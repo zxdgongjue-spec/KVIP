@@ -526,7 +526,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             capacity = batch * QUERIES * TOPK
             layer_groups, owner_group = (1, 0) if aicpu_fetch else (8, 2)
             gather_output = (scratch((capacity,)), scratch((capacity,)),
-                             scratch((capacity,)), scratch((1,)))
+                             scratch((capacity,)), scratch((batch + 1 if aicpu_fetch else 1,)))
             gather_binding = words([*(column.data_ptr() for column in gather_output),
                                     capacity | (layer_groups << 32), owner_group | (pages << 32)])
 
@@ -542,7 +542,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 raise RuntimeError(f"LIFetchV2 launch failed ({code})")
             if aicpu_fetch:
                 indices, offsets, output_indices, count = gather_output
-                runtime.batch_get(expanded.addresses, expanded.valid, indices, offsets, count,
+                runtime.batch_get(expanded.addresses, expanded.valid, indices, offsets, count[:1],
                                   output_indices, output, on_stream)
 
         def reset():
@@ -579,8 +579,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if fresh and any(bool((column[int(total[0]):] != -1).any()) for column in (indices, offsets, outputs)):
                 raise AssertionError("follower Gather modified entries beyond its effective count")
             if aicpu_fetch:
-                # Word 1 of Gather's per-row prefix line is published after the descriptors.
-                ready_ends = post_state[:, 26, 1].cpu().tolist()
+                ready_ends = total[1:].tolist()
                 end = 1
                 for row, count in enumerate(counts):
                     end += count
