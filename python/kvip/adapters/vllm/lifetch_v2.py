@@ -14,6 +14,7 @@ BATCH_PER_ROUND = 4
 TOPK = 2048
 POST_STATE_LINES = 29
 STATUS_WORDS = 32
+GATHER_PROGRESS_HEADER_WORDS = 3
 
 
 def graph_row_owners(request_owners, batch, owner_count):
@@ -113,10 +114,11 @@ class V2Workspace:
 class FollowerPlan:
     """Fixed graph buffers for the owner kernel's follower Gather output."""
 
-    def __init__(self, torch, policy, group, batch, *, ready_rows=False):
+    def __init__(self, torch, policy, group, batch, *, stream_layout=None):
         capacity = batch * QUERIES * TOPK
         device = policy.pool.device
-        self.progress = torch.empty(batch + 1 if ready_rows else 1, dtype=torch.int32, device=device)
+        self.progress = (torch.empty(1, dtype=torch.int32, device=device) if stream_layout is None
+                         else torch.tensor([0, *stream_layout, *([0] * batch)], dtype=torch.int32, device=device))
         self.count = self.progress[:1]
         self.descriptors = torch.empty((3, capacity), dtype=torch.int32, device=device)
         self.indices, self.offsets, self.destinations = self.descriptors.unbind(0)
@@ -147,7 +149,12 @@ class V2Selector(VllmIndexSelector):
         self.plans = None
         self.attention_indices = None
         self.workspace = workspace
-        self.plan = FollowerPlan(torch, policy, group, inputs.batch, ready_rows=True)
+        packed_width = len(policy.writer.packed_members.get(group, ())) or 1
+        source_width = packed_width * policy.group_sizes[group]
+        self.plan = FollowerPlan(torch, policy, group, inputs.batch,
+                                 stream_layout=(source_width, policy.get_output_lanes[group]))
+        self.enqueue_owner_fetch = policy.enqueue_v2_owner_fetch
+        self.group = group
         self.owner_count = policy.pool.max_requests
         self.output_stride = policy.slot_capacity
         self.aics = policy.fused_setup.aics
@@ -160,7 +167,6 @@ class V2Selector(VllmIndexSelector):
         maps = policy.pool.views[policy.pool.names[policy.map_groups[group]]]
         forward, inverse = maps.token_to_slot, maps.slot_to_token
         addresses = policy.addresses[:, group]
-        packed_width = len(policy.writer.packed_members.get(group, ())) or 1
         if (any(t.ndim != 2 or t.shape[0] < self.owner_count or t.stride(1) != 1
                 for t in (forward, inverse, addresses))
                 or inverse.shape[1] < resident or addresses.shape[1] * 128 < history
@@ -273,6 +279,8 @@ class V2Selector(VllmIndexSelector):
                 and query.is_contiguous() and weights.stride(1) == 1 and query_scale.is_contiguous()
                 and pages.ndim == 2 and pages.stride(1) == 1 and pages.dtype == self.torch.int32):
             raise ValueError("LIFetchV2 requires contiguous Q and scales, and row-strided weights and int32 Index pages")
+        self.plan.progress[GATHER_PROGRESS_HEADER_WORDS:].zero_()
+        self.enqueue_owner_fetch(self.group, self.plan)
         code = ws.launch(stream.npu_stream, self.bindings.data_ptr(), gather,
                          self.owner_state.data_ptr(), query.data_ptr(), weights.data_ptr(),
                          query_scale.data_ptr(), pages.data_ptr(), inputs.row_sources.data_ptr(),

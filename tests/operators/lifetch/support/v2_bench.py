@@ -199,7 +199,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     import torch
     import torch_npu
     from execution import capture_native_get, gather_access_table, upload_kv_pages
-    from kvip.adapters.vllm.lifetch_v2 import FetchWorkspace
+    from kvip.adapters.vllm.lifetch_v2 import FetchWorkspace, GATHER_PROGRESS_HEADER_WORDS
     from performance import replay_graph_samples
 
     torch.npu.set_device(config.device)
@@ -526,11 +526,25 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             capacity = batch * QUERIES * TOPK
             layer_groups, owner_group = (1, 0) if aicpu_fetch else (8, 2)
             gather_output = (scratch((capacity,)), scratch((capacity,)),
-                             scratch((capacity,)), scratch((batch + 1 if aicpu_fetch else 1,)))
+                             scratch((capacity,)), scratch((batch + GATHER_PROGRESS_HEADER_WORDS if aicpu_fetch else 1,)))
             gather_binding = words([*(column.data_ptr() for column in gather_output),
                                     capacity | (layer_groups << 32), owner_group | (pages << 32)])
 
+        if aicpu_fetch:
+            gather_stream = torch.npu.Stream(device=device)
+            gather_produced, gather_done = torch.npu.Event(), torch.npu.Event()
+            gather_output[3][1:3].copy_(torch.tensor([1, 0], dtype=torch.int32, device=device))
+
         def submit(on_stream):
+            if aicpu_fetch:
+                indices, offsets, output_indices, progress = gather_output
+                progress[GATHER_PROGRESS_HEADER_WORDS:].zero_()
+                gather_produced.record(on_stream)
+                gather_stream.wait_event(gather_produced)
+                with torch.npu.stream(gather_stream):
+                    runtime.batch_get(expanded.addresses, expanded.valid, indices, offsets, progress,
+                                      output_indices, output, gather_stream)
+                    gather_done.record(gather_stream)
             model = (model_query.data_ptr(), model_weights.data_ptr(), model_scale.data_ptr(),
                      model_pages.data_ptr(), model_sources.data_ptr(), model_weights.stride(0),
                      model_pages.stride(0)) if owner_state is not None else (None,) * 5 + (32, 0)
@@ -541,9 +555,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if code:
                 raise RuntimeError(f"LIFetchV2 launch failed ({code})")
             if aicpu_fetch:
-                indices, offsets, output_indices, count = gather_output
-                runtime.batch_get(expanded.addresses, expanded.valid, indices, offsets, count[:1],
-                                  output_indices, output, on_stream)
+                on_stream.wait_event(gather_done)
 
         def reset():
             if owner_state is None:
@@ -579,7 +591,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if fresh and any(bool((column[int(total[0]):] != -1).any()) for column in (indices, offsets, outputs)):
                 raise AssertionError("follower Gather modified entries beyond its effective count")
             if aicpu_fetch:
-                ready_ends = total[1:].tolist()
+                ready_ends = total[GATHER_PROGRESS_HEADER_WORDS:].tolist()
                 end = 1
                 for row, count in enumerate(counts):
                     end += count
@@ -636,7 +648,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             reset()
             submit(capture)
 
-        scope = capture_native_get(runtime, capture, prepare_get) if aicpu_fetch else nullcontext()
+        scope = capture_native_get(runtime, gather_stream, prepare_get) if aicpu_fetch else nullcontext()
         with torch.npu.stream(capture), scope as graph_resources:
             if aicpu_fetch:
                 reset()

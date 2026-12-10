@@ -44,6 +44,7 @@ enum PostStage : uint32_t { SlotsExpanded = 1, Validated = 3, Posted, Completed 
 // Device pointers. Each output column is int32[capacity], count is int32[1].
 // The compact count is published once conversion finishes. Consumers must
 // also observe the invocation's final row statuses before using the plan.
+constexpr uint32_t kGatherProgressHeaderWords = 3;
 struct GatherBindings {
     uint64_t indices, offsets, outputIndices, count;
     uint32_t capacity, layerGroups, ownerGroup, qcap;

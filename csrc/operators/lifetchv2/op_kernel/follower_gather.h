@@ -96,7 +96,7 @@ __aicore__ inline uint32_t BuildFollowerRow(
         pageBase, outputBase, step, pages, state + kGatherControlLine * kPostWords,
         first + (rows - 1) * kStateWords, finalGroups, reinterpret_cast<__gm__ uint32_t*>(gather.count),
         skip ? 0U : at + count,
-        publishReady ? reinterpret_cast<__gm__ uint32_t*>(gather.count) + row + 1U : nullptr,
+        publishReady ? reinterpret_cast<__gm__ uint32_t*>(gather.count) + row + lifetchv2::kGatherProgressHeaderWords : nullptr,
         skip ? kGatherFailed : at + count + 1U);
     PipeBarrier<PIPE_ALL>();
     return overflow;

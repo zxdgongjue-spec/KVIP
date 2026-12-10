@@ -33,7 +33,8 @@ class StateBindingTest(unittest.TestCase):
         pages = torch.empty((3, 8), dtype=torch.int32)[:, :4]
         sources = torch.tensor([2, 0, 1, 0], dtype=torch.int32)
         selector = SimpleNamespace(
-            torch=torch, bindings=bindings, owner_state=owner_state, plan=SimpleNamespace(binding=gather),
+            torch=torch, bindings=bindings, owner_state=owner_state, plan=SimpleNamespace(binding=gather, progress=torch.empty(5, dtype=torch.int32)),
+            group=0, enqueue_owner_fetch=Mock(),
             workspace=SimpleNamespace(launch=launch, device="npu:0"),
             gather_bounds=bindings,
             inputs=SimpleNamespace(batch=2, index_heads=32, row_sources=sources),
@@ -44,6 +45,8 @@ class StateBindingTest(unittest.TestCase):
         with patch.object(torch, "npu", SimpleNamespace(current_stream=lambda _: SimpleNamespace(npu_stream=91)),
                           create=True):
             binding.V2Selector.select_decode(selector, query, weights, SimpleNamespace(block_table=pages), scale)
+        selector.enqueue_owner_fetch.assert_called_once_with(0, selector.plan)
+        assert selector.plan.progress[3:].tolist() == [0, 0]
         launch.assert_called_once_with(91, bindings.data_ptr(), gather.data_ptr(), owner_state.data_ptr(),
                                        query.data_ptr(), weights.data_ptr(), scale.data_ptr(), pages.data_ptr(),
                                        sources.data_ptr(), 160, 8, 4, 2, 4, 4096, 32, 8, bindings.data_ptr(), 0)
@@ -79,7 +82,8 @@ class StateBindingTest(unittest.TestCase):
             fused_index_caches=((torch.empty((2, 128, 1, 128), dtype=torch.float8_e4m3fn),
                                  torch.empty((2, 128, 1, 1), dtype=torch.float32)),),
             pool=NS(device="cpu", max_requests=3, names=("target",), views={"target": NS(token_to_slot=forward, slot_to_token=inverse)}),
-            group_count=2, qcap=2, plan_members={0: (0,)}, plan_rows={0: 0}, map_groups={0: 0},
+            group_count=2, qcap=2, group_sizes=(1,), get_output_lanes=(0,),
+            enqueue_v2_owner_fetch=None, plan_members={0: (0,)}, plan_rows={0: 0}, map_groups={0: 0},
             slot_capacity=256, history_capacity=128, fused_setup=NS(aics=16),
             abc_descriptors=torch.zeros((1, 2, 4), dtype=torch.int32),
             spare_slots=torch.zeros((1, 2, 128), dtype=torch.int32),
