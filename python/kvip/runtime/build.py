@@ -43,16 +43,16 @@ def build_failure(log, stage, returncode):
 def build_libraries(*, cache_dir, cann, soc, headers=None, operator="lifetch", jobs=2):
     """Build one shape-independent binary per source/toolchain/SoC."""
     root = Path(__file__).resolve().parents[3] / "csrc/operators"
+    if headers is None:
+        raise ValueError("LIFetch requires KVAF device headers")
     if operator == "lifetch":
-        if headers is None:
-            raise ValueError("LIFetch requires KVAF device headers")
         source = root / "lightning_indexer_with_fetch"
         target = "v9_bridge"
         inputs = (source, root / "common", Path(headers))
     elif operator == "lifetchv2":
         source = root / operator
         target = "lifetchv2_bridge"
-        inputs = (source,)
+        inputs = (source, Path(headers))
     else:
         raise ValueError(f"Unknown LIFetch operator: {operator}")
     options = dict(
@@ -60,8 +60,7 @@ def build_libraries(*, cache_dir, cann, soc, headers=None, operator="lifetch", j
         ASCEND_CANN_PACKAGE_PATH=str(cann),
         SOC_VERSION=soc,
     )
-    if operator == "lifetch":
-        options["KVAF_INCLUDE"] = str(headers)
+    options["KVAF_INCLUDE"] = str(headers)
     digest = hashlib.sha256(json.dumps(options, sort_keys=True).encode())
     for relative in (
         "version.info",

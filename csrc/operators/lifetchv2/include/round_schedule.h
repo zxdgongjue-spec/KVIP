@@ -13,7 +13,7 @@ namespace lifetchv2 {
 constexpr uint32_t kMaxBatch = 32;
 constexpr uint32_t kScoreTileTokens = 128;
 constexpr uint32_t kLifetchTopK = 2048;
-constexpr uint32_t kScoreAlignmentTiles = 16;
+constexpr uint32_t kScoreAlignmentTiles = 1;
 constexpr uint32_t kVectorsPerCube = 2;
 constexpr uint32_t kReadyWords = 16;  // One cache line per scoring AIV.
 
@@ -22,6 +22,7 @@ struct RoundSchedule {
     uint32_t batchPerRound;
     uint32_t scoreCores;
     uint32_t postAivs;
+    uint32_t fetchAivs;
 
     LIFETCH_V2_DEVICE uint32_t RoundCount() const {
         return 1 + (batch - 1) / batchPerRound;
@@ -40,8 +41,13 @@ struct RoundSchedule {
         return scoreCores * kVectorsPerCube;
     }
 
+    LIFETCH_V2_DEVICE uint32_t FirstFetchVector() const {
+        return FirstPostVector() + postAivs;
+    }
+
     LIFETCH_V2_DEVICE uint32_t ScoreCores(uint32_t round) const {
-        return round == 0 ? scoreCores + postAivs / kVectorsPerCube : scoreCores;
+        const uint32_t fetchCores = (fetchAivs + kVectorsPerCube - 1) / kVectorsPerCube;
+        return round == 0 ? FirstFetchVector() / kVectorsPerCube + fetchCores : scoreCores;
     }
 
     LIFETCH_V2_DEVICE uint32_t ReadyWord(uint32_t row, uint32_t scoreVector) const {
@@ -51,16 +57,20 @@ struct RoundSchedule {
 };
 
 LIFETCH_V2_DEVICE inline bool MakeRoundSchedule(uint32_t batch, uint32_t requestedBatchPerRound,
-    uint32_t cubeCores, uint32_t postAivs, RoundSchedule& schedule) {
+    uint32_t cubeCores, uint32_t postAivs, RoundSchedule& schedule, uint32_t fetchAivs = 0) {
     if (!batch || batch > kMaxBatch || !requestedBatchPerRound || postAivs < 4 || postAivs % 4 || postAivs >= 2 * cubeCores) {
         return false;
     }
     const uint32_t rows = requestedBatchPerRound < batch ? requestedBatchPerRound : batch;
-    const uint32_t reserved = postAivs / kVectorsPerCube;
+    if (fetchAivs >= cubeCores * kVectorsPerCube) {
+        return false;
+    }
+    const uint32_t fetchCores = (fetchAivs + kVectorsPerCube - 1) / kVectorsPerCube;
+    const uint32_t reserved = postAivs / kVectorsPerCube + fetchCores;
     if (cubeCores <= reserved) {
         return false;
     }
-    schedule = {batch, rows, cubeCores - reserved, postAivs};
+    schedule = {batch, rows, cubeCores - reserved, postAivs, fetchAivs};
     return true;
 }
 
@@ -103,6 +113,12 @@ LIFETCH_V2_DEVICE inline uint64_t OrderScoreRows(const RoundSchedule& schedule,
 LIFETCH_V2_DEVICE inline uint32_t ScoreAlignmentBias(uint32_t round) {
     const uint32_t phase = round % 3;
     return phase == 0 ? kScoreAlignmentTiles / 2 : phase == 1 ? 0 : kScoreAlignmentTiles - 1;
+}
+
+// Rotate the snapped cuts across physical cores. Vary the step so that
+// cores at row boundaries do not repeatedly pay for two ScoreRange calls.
+LIFETCH_V2_DEVICE inline uint32_t ScoreCoreShift(uint32_t round, uint32_t cores) {
+    return round ? (round * (round - 1) / 2) % cores : 0;
 }
 
 LIFETCH_V2_DEVICE inline uint32_t ScoreBoundary(uint64_t total, uint32_t cores, uint32_t cut,

@@ -34,7 +34,8 @@ class StateBindingTest(unittest.TestCase):
         sources = torch.tensor([2, 0, 1, 0], dtype=torch.int32)
         selector = SimpleNamespace(
             torch=torch, bindings=bindings, owner_state=owner_state, plan=SimpleNamespace(binding=gather),
-            workspace=SimpleNamespace(launch=launch),
+            workspace=SimpleNamespace(launch=launch, fetch=SimpleNamespace(cores=4)),
+            fetch_binding=bindings,
             inputs=SimpleNamespace(batch=2, index_heads=32, row_sources=sources),
             tail_bounds=torch.empty((2, 4), dtype=torch.int32)[:, 2:],
             keys=query, scales=scale,
@@ -44,7 +45,7 @@ class StateBindingTest(unittest.TestCase):
         binding.V2Selector.select_decode(selector, query, weights, SimpleNamespace(block_table=pages), scale)
         launch.assert_called_once_with(91, bindings.data_ptr(), gather.data_ptr(), owner_state.data_ptr(),
                                        query.data_ptr(), weights.data_ptr(), scale.data_ptr(), pages.data_ptr(),
-                                       sources.data_ptr(), 160, 8, 4, 2, 4, 4096, 32, 8)
+                                       sources.data_ptr(), 160, 8, 4, 2, 4, 4096, 32, 8, bindings.data_ptr(), 4)
 
     def test_follower_descriptor_binding_uses_distinct_columns(self):
         from types import SimpleNamespace
@@ -92,7 +93,7 @@ class StateBindingTest(unittest.TestCase):
         workspace = NS(lanes=8, device="cpu", scores=scratch, ready=scratch, pending=scratch,
                        tokens=scratch, destinations=scratch, status=scratch, misses=scratch, post_state=scratch)
         selector = binding.V2Selector(
-            torch, policy, workspace, inputs, 0, NS(runtime=NS(batch_get_token_bytes=656)), (scratch, scratch)
+            torch, policy, workspace, inputs, 0, NS(runtime=NS(batch_get_token_bytes=656)), scratch
         )
         state = selector.owner_state.tolist()
         self.assertEqual(state[1], addresses.stride(0) | (3 << 30) | (256 << 32))
@@ -117,19 +118,25 @@ class StateBindingTest(unittest.TestCase):
         self.assertEqual(inputs.key_lengths.tolist(), [12, 2, 0, 0])
 
 
-    def test_four_leaders_share_queue_bindings_with_their_query_lanes(self):
-        from types import SimpleNamespace as NS
-        from unittest.mock import Mock, patch
-
+    def test_fetch_workspace_binds_direct_resources(self):
         import torch
 
-        copy = Mock(return_value=0)
-        context = dict(worker_count=2, jettys_per_core=2, device_channel_entity=4096, device_queue_state=8192)
-        with patch.object(binding.ctypes, "CDLL", return_value=NS(aclrtMemcpy=copy)):
-            jettys, templates = binding.queue_bindings(torch, context, 16, 656, "cpu")
-        self.assertEqual(copy.call_args.args[1], 4 * binding.ENTITY_BYTES)
-        self.assertEqual(jettys.view(4, 4, 2)[:, 0].tolist(), [
-            [4096 + i * binding.ENTITY_BYTES, 8192 + i * binding.QUEUE_BYTES] for i in range(4)
-        ])
-        self.assertTrue(torch.equal(jettys.view(4, 4, 2), jettys.view(4, 4, 2)[:, :1].expand(-1, 4, -1)))
-        self.assertEqual(templates.numel(), 16 * 32)
+        output = torch.empty(8)
+        workspace = binding.FetchWorkspace(torch, 2, 4, "cpu")
+        for jettys in (1, 2):
+            context = dict(worker_count=4, jettys_per_core=jettys, device_channel_entity=4096, device_queue_state=8192)
+            for depth in range(1, 9):
+                bound = workspace.bind(torch, context, output, 1280, pipeline_depth=depth)
+                self.assertEqual(bound.tolist()[-5:], [
+                    4096, 8192, output.data_ptr(), jettys | (1280 << 32), 4096 | (depth << 32)
+                ])
+            self.assertEqual(workspace.completion.shape, (4, 32))
+            self.assertEqual(workspace.fifo.shape, (2, 32))
+        with self.assertRaises(ValueError):
+            workspace.bind(torch, dict(context, worker_count=3), output, 1280)
+        with self.assertRaises(ValueError):
+            workspace.bind(torch, context, output, 31, pipeline_depth=8)
+        paced = workspace.bind(torch, context, output, 1280, pipeline_depth=4, submit_gap_ticks=1000)
+        self.assertEqual(paced[-1].item(), 4096 | (4 << 32) | (1000 << 40))
+        with self.assertRaises(ValueError):
+            workspace.bind(torch, context, output, 1280, submit_gap_ticks=-1)

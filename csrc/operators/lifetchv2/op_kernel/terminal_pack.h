@@ -11,7 +11,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
  __gm__ uint32_t* mapping, __ubuf__ uint32_t* ids, __ubuf__ uint32_t* counter,
  __gm__ uint32_t* cursor, __gm__ uint32_t* lru, uint32_t slotCapacity, uint32_t resident,
  __gm__ uint32_t* changes, __gm__ uint32_t* changeSlots,
- __gm__ uint32_t* boundTemplate, __ubuf__ uint32_t* cfg, __gm__ uint32_t* flags) {
+ __gm__ uint32_t* flags) {
  constexpr uint32_t generation = 1;
  const uint32_t tid=threadIdx.x,lane=tid%32;
  if(tid>=2 && tid<9 && tid!=5)counter[tid]=0;
@@ -81,10 +81,6 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
    }
   }
   asc_threadfence();asc_threadfence_block();if(!lane)*reinterpret_cast<__ubuf__ volatile uint32_t*>(counter+2+tid/32)=1;
- }else if(q==0 && tid<128){
-  // Only the group leader builds WQEs. The SQ head is supplied at submit.
-  const uint32_t f=tid-96;
-  if(f!=16 && f!=18 && f!=19)cfg[f]=asc_ldcg(boundTemplate+f);
  }
  asc_syncthreads();
  if(tid<32){uint32_t ready;

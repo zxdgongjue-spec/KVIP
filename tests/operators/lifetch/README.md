@@ -133,7 +133,7 @@ source scripts/env.sh
 python tests/operators/lifetch/test_lifetch.py bench \
   --operator lifetchv2 --transport urma --input synthetic \
   --kvaf-server 127.0.0.1:28885 --device 4 \
-  --batches 16,32 --batch-per-round 4 --post-aiv-count 16 \
+  --batches 16,32 --batch-per-round 2 --post-aiv-count 16 \
   --queries 4 --index-heads 32 --history 131072 --resident 16384 \
   --miss-percent 5 --warmup 4 --iterations 20 --timeout-seconds 300
 ```
@@ -146,10 +146,21 @@ score AICs left after reserving the requested post AIVs in groups of four.
 V2 rejects UBmem and V1 prefetch options. The default build produces both
 URMA bridges in the same cache.
 
-The four lanes may update mapping state before the leader checks CQ. Use
-output slots and retained mappings only after successful status. A transport
-failure requires discarding affected cache state and rebuilding the transport
-before replay.
+`--fetch-pipeline-depth` sets the maximum in-flight WQE groups per Fetch
+AIV (1–8, default 4). A positive `--fetch-inflight-total` is split across
+the Fetch AIVs and then their in-flight groups. For example, four Fetch
+AIVs and 1280 credits at depth 4 allow up to 80 WQEs per group.
+`--fetch-submit-gap-ticks 1000` spaces groups on each Fetch AIV by at least
+1000 device ticks from the end of one submission to the start of the next.
+The first group has no pacing delay. The default gap is zero.
+For V2 synthetic bench, the default sweep is BS16/24/32 at 5/10/20% miss,
+on device 7 with KVAF at 127.0.0.1:29887. LI processes two requests per round by default. Explicit options override these defaults.
+
+Post writes row outputs while Fetch drains CQ. Consume output slots and
+retained mappings only after successful kernel completion and row status.
+Fetch errors fail the device task in normal execution. Diagnostic execution
+collects Fetch receipts for reporting. A transport failure requires discarding
+affected cache state and rebuilding the transport before replay.
 
 
 Use the existing real trace arguments for V2 replay:

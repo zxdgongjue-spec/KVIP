@@ -105,7 +105,7 @@ def summarize_v2(directory, config):
             lines.append(f"Measured unique misses | serial={sum(measured['serial_misses'])} | "
                          f"V2={sum(measured['v2_misses'])}")
         lines.append('Round | Request | Service | Visible Q1/Q2/Q3/Q4 | Miss | LI span | Ready at | Start at | '
-                     'Queued behind prior WQE | Dispatch gap | TopK+write | LIDU | Validate+post | WQE at')
+                     'Queued behind prior Post | Dispatch gap | TopK+write | LIDU | Validate+plan | Plan at')
         for row in trace['rows']:
             fields = [row['round'], row['request'], row['service'], '/'.join(map(str, row['visible'])),
                       *[row[name] for name in ('misses', 'li', 'ready_at', 'start_at', 'queue', 'dispatch',
@@ -117,22 +117,22 @@ def summarize_v2(directory, config):
                      f"CQ→last status {trace['commit_tail']} | Last status at {trace['last_commit']}")
         if "first_wqe_to_last_cq" in trace:
             lines.append(f"URMA | first WQE→last CQ {trace['first_wqe_to_last_cq']} ticks")
+        if tasks := trace.get("fetch_tasks"):
+            lines.append("Fetch AIV | FIFO wait | WQE submit | CQ wait | Submit gap (ticks)")
+            for lane in sorted({task["aiv"] for task in tasks}):
+                spans = [sum(task["end"] - task["start"] for task in tasks
+                             if task["aiv"] == lane and task["phase"] == phase)
+                         for phase in (1, 2, 3, 4)]
+                lines.append(" | ".join(map(str, (lane, *spans))))
         if gather := trace.get("follower_gather"):
             lines.append(f"Follower Gather AIV2 spans (ticks): {gather['group_ticks']} | "
                          f"last WQE→Gather done {gather['wqe_to_gather_done_ticks']} | "
                          f"last CQ→Gather done {gather['cq_to_gather_done_ticks']}")
             if requests := gather.get("per_request"):
                 slowest = max(requests, key=lambda row: row["wqe_delta_ticks"])
-                lines.append(f"Gather finish vs same-request WQE (ticks) | "
+                lines.append(f"Gather finish vs last WQE in round (ticks) | "
                              f"latest request #{slowest['request']} delta={slowest['wqe_delta_ticks']} | "
                              f"later than WQE {sum(row['wqe_delta_ticks'] > 0 for row in requests)}/{len(requests)}")
-        phases = ("descriptor_load_ticks", "wqe_submit_ticks")
-        if trace["rows"] and all(key in trace["rows"][0] for key in phases):
-            lines.append("Leader post phase p50/max (ticks) | " + " | ".join(
-                f"{label} {np.median(values):.0f}/{max(values)}"
-                for label, values in (
-                    (label, [row[key] for row in trace["rows"]])
-                    for label, key in zip(("descriptor load", "WQE submit"), phases))))
         if 'topk_detail_ticks' in trace:
             stamp = [q for row in trace['topk_detail_ticks'] for q in row]
             lines.append('TopK separate diagnostic replay, per-Q medians (ticks): ' + ', '.join(
