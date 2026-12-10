@@ -30,6 +30,10 @@ int LaunchLifetchV2(
     if (!bindings || !history || history % 128 || history > 524288 ||
         cubeCores > 32 ||
         postGroupPolicy > static_cast<uint32_t>(lifetchv2::PostGroupPolicy::SecondSlotLpt) ||
+        (postGroupPolicy == static_cast<uint32_t>(lifetchv2::PostGroupPolicy::SecondSlotLpt) &&
+            (batch != lifetchv2::kPostGroupLptRowCount ||
+             batchPerRound != lifetchv2::kPostGroupLptRowCount ||
+             postAivs != lifetchv2::kPostGroupLptGroupCount * lifetchv2::kScoreMaxQueries)) ||
         !lifetchv2::MakeRoundSchedule(batch, batchPerRound, cubeCores, postAivs, schedule)) {
         return ACL_ERROR_INVALID_PARAM;
     }
