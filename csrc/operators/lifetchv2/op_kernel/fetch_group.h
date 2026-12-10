@@ -141,7 +141,7 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
                                       (rows + core) * kPostWords);
     }
     uint32_t ticket = 0, completedJettys = 0, cqPolls = 0;
-    uint64_t usedJettys = 0, unused = 0, lastWqe = 0;
+    uint64_t usedJettys = 0, unused = 0, lastWqe = 0, lastCq = 0;
     bool eof = false;
     while (!error && (!eof || flow.cursor < flow.end || flow.pending)) {
         if (!eof && flow.pending < flow.depth) {
@@ -184,6 +184,7 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
             if (ProbeFetchCq(entities + jetty, queues + jetty, error)) {
                 cqPolls = 0;
                 if (++completedJettys == used) {
+                    if (trace && !error) lastCq = GetSystemCycle();
                     if (!error && args->sfaDependencies) {
                         sfaCompletion.SetValue(0, group.begin + group.count);
                         DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE,
@@ -212,6 +213,9 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queues), queueBytes);
     if (trace) {
         auto completion = reinterpret_cast<__gm__ uint32_t*>(fetch->completion) + core * kPostWords;
+        GlobalTensor<uint64_t> ticks;
+        ticks.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(completion));
+        ticks.SetValue(2, lastCq);
         PublishPost(completion, Completed, error, flow.cursor, timeline.count);
     } else if (error) {
         // Failing the device task prevents downstream kernels from using the outputs.

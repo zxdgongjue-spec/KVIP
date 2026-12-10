@@ -33,3 +33,15 @@ def test_sfa_trace_rotates_requests_and_extends_chart(tmp_path):
     overlap = sfa_overlap_summary(tasks, [{"published_at": 29}], cq_end=114)
     assert (overlap["cores_started_before_cq"], overlap["q_started_before_cq"],
             overlap["q_finished_before_cq"], overlap["cq_to_last_sfa"]) == (3, 8, 5, 3)
+
+
+def test_fetch_receipt_provides_cq_inside_submit_gap():
+    from v2_bench import attach_fetch_timeline
+
+    origin = (1 << 32) - 5
+    detail = dict(raw=[[[0] * 7 + [origin]]], last_commit=50)
+    spans = [[[2, origin + 10, origin + 15, 0], [4, origin + 15, origin + 40, 0]]]
+    attach_fetch_timeline(detail, spans, [[5, 0, 1, 2, 15, 1]], first_aiv=60)
+    assert detail["first_wqe_to_last_cq"] == 10
+    assert detail["cq_tail"] == 5
+    assert detail["commit_tail"] == 30

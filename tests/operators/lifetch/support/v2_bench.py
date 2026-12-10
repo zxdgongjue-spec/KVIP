@@ -82,10 +82,13 @@ def attach_fetch_timeline(detail, spans, receipts, first_aiv):
     detail["fetch_tasks"] = tasks
     posts = [task for task in tasks if task["phase"] == 2]
     completions = [task for task in tasks if task["phase"] == 3]
-    if posts and completions:
+    cq_stamps = [(receipt[4] & 0xffffffff) | ((receipt[5] & 0xffffffff) << 32)
+                 for receipt in receipts if len(receipt) >= 6]
+    last_cq = max(cq_stamps, default=0)
+    if posts and (last_cq or completions):
         first = min(task["start"] for task in posts)
         last = max(task["end"] for task in posts)
-        cq = max(task["end"] for task in completions)
+        cq = last_cq - origin if last_cq else max(task["end"] for task in completions)
         detail.update(last_post=last, cq_tail=cq - last, commit_tail=detail["last_commit"] - cq,
                       first_wqe_to_last_cq=cq - first)
 
@@ -108,7 +111,7 @@ def sfa_overlap_summary(tasks, score_producers, cq_end):
     queries = {}
     for task in tasks:
         queries.setdefault((task["request"], task["q"]), []).append(task)
-    li_end = max(producer["published_at"] for producer in score_producers)
+    li_end = max((producer["published_at"] for producer in score_producers), default=0)
     start = min(task["start"] for task in tasks)
     end = max(task["end"] for task in tasks)
     return dict(
@@ -853,7 +856,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             detail = v2_timeline(trace.cpu().tolist(), visible.tolist(), trace_counts, size, groups)
             first_fetch_aiv = 2 * (config.aic_count - (fetch_cores + 1) // 2)
             attach_fetch_timeline(detail, fetch.trace.cpu().tolist(),
-                                  fetch.completion[:, :4].cpu().tolist(), first_fetch_aiv)
+                                  fetch.completion[:, :6].cpu().tolist(), first_fetch_aiv)
             if gather_output is not None:
                 stamps = post_state[:, 1, 8:12].cpu().numpy()
                 stamps = np.ascontiguousarray(stamps).view(np.int64)
