@@ -174,6 +174,9 @@ private:
 #endif
     GlobalTensor<uint32_t> kvPhyAddrGm;
 
+    TBuf<> denseSlotTileBuf;
+    TEventID slotsFromGm;
+    TEventID slotsReadDone;
     TBuf<> commonTBuf; // common的复用空间
 #if KVQSFA_VERSION >= 2
     TBuf<> sinksBuf;
@@ -586,6 +589,17 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
     }
     int64_t s2LoopOffset = qsfaRunInfo.s2LoopCount * qsfaConstInfo.s2BaseSize;
     int64_t maxDealRow = Min(16, qsfaSparseCalSize);
+    LocalTensor<int32_t> slotTile;
+    const bool batchSlots = denseKv && s2LoopOffset + s2BaseSize <= qsfaConstInfo.sparseBlockCount;
+    if (batchSlots) {
+        slotTile = denseSlotTileBuf.template Get<int32_t>();
+        // S must finish reading the previous tile before MTE2 can overwrite it.
+        SetFlag<HardEvent::S_MTE2>(slotsReadDone);
+        WaitFlag<HardEvent::S_MTE2>(slotsReadDone);
+        DataCopy(slotTile, SparseIndicesGm[topkBS1Idx + s2LoopOffset], s2BaseSize);
+        SetFlag<HardEvent::MTE2_S>(slotsFromGm);
+        WaitFlag<HardEvent::MTE2_S>(slotsFromGm);
+    }
     // 处理一个s2的base块
     while ((s2 < sparseS2End) && !meetEnd) { // 拷贝到s2End或者遇到-1
         int64_t dealRow = 0;
@@ -594,6 +608,10 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
         while (dealRow < maxDealRow && s2 < sparseS2End) { // 拷贝满16行或者遇到-1
             if constexpr (IS_VEC_S2PHYADDR) {
                 GetRealS2Addr(token0Idx, token1Idx, s2, topkBS1Idx, s2LoopOffset, qsfaRunInfo, qsfaConstInfo);
+            } else if (batchSlots) {
+                token0Idx = slotTile.GetValue(s2) + qsfaRunInfo.s2StartIdx;
+                token1Idx = s2 + 1 < sparseS2End
+                    ? slotTile.GetValue(s2 + 1) + qsfaRunInfo.s2StartIdx : -1;
             } else {
                 GetRealCmpS2Idx(token0Idx, token1Idx, s2, topkBS1Idx, s2LoopOffset, qsfaRunInfo, qsfaConstInfo);
             }
@@ -1005,6 +1023,11 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitLocalBuffer(TPipe *
 {
     // ub buffer
     SoftmaxInitBuffer();
+    if (denseKv) {
+        tPipe->InitBuffer(denseSlotTileBuf, s2BaseSize * sizeof(int32_t));
+        slotsFromGm = tPipe->AllocEventID<HardEvent::MTE2_S>();
+        slotsReadDone = tPipe->AllocEventID<HardEvent::S_MTE2>();
+    }
 
     tPipe->InitBuffer(commonTBuf, 512);                                         // commonTBuf内存申请512B
     tPipe->InitBuffer(stage0InQue, 2, dVTemplateTypeInput * 16 * sizeof(KV_T)); // V0阶段每次处理16个seq, 开2 buffer
@@ -1033,6 +1056,10 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitLocalBuffer(TPipe *
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::UninitLocalBuffer()
 {
     if ASCEND_IS_AIV {
+        if (denseKv) {
+            tPipe->ReleaseEventID<HardEvent::MTE2_S>(slotsFromGm);
+            tPipe->ReleaseEventID<HardEvent::S_MTE2>(slotsReadDone);
+        }
         WaitFlag<HardEvent::MTE3_V>(mte3ToVId[0]);
         WaitFlag<HardEvent::MTE3_V>(mte3ToVId[1]);
 #if KVQSFA_VERSION >= 2
