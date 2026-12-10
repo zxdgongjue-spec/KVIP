@@ -146,6 +146,11 @@ score AICs left after reserving the requested post AIVs in groups of four.
 V2 rejects UBmem and V1 prefetch options. The default build produces both
 URMA bridges in the same cache.
 
+`--fetch-pipeline-depth` sets the maximum in-flight WQE groups per Fetch
+AIV (1–8, default 2). A positive `--fetch-inflight-total` is split across
+the Fetch AIVs and then their in-flight groups. For example, four Fetch
+AIVs and 1280 credits at depth 4 allow up to 80 WQEs per group.
+
 The four lanes may update mapping state before the leader checks CQ. Use
 output slots and retained mappings only after successful status. A transport
 failure requires discarding affected cache state and rebuilding the transport

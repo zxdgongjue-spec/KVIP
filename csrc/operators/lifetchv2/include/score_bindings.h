@@ -28,7 +28,7 @@ struct FetchBindings {
     uint64_t remote, slots, indices, offsets;
     uint64_t tail, fifo, completion, trace;
     uint64_t entities, queues, output;
-    uint32_t jettysPerCore, inflightTotal, laneStride;
+    uint32_t jettysPerCore, inflightTotal, laneStride, pipelineDepth;
 };
 static_assert(sizeof(FetchBindings) == 104);
 

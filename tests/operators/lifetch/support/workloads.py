@@ -125,6 +125,8 @@ def configuration(argv=None):
         command.add_argument('--fetch-aiv-count', type=int)
         command.add_argument('--fetch-jettys-per-core', type=int, choices=(1, 2))
         command.add_argument('--fetch-inflight-total', type=int)
+        command.add_argument('--fetch-pipeline-depth', type=int, choices=range(1, 9),
+                             help='maximum in-flight WQE groups per Fetch AIV (default: 2)')
         command.add_argument('--follower-gather', action='store_true', help='measure V2 Gather descriptor output')
         command.add_argument('--service-output', action='store_true', help='measure V2 owner tables and model-order output')
         command.add_argument('--transport', choices=('urma', 'ubmem'), default='urma')
@@ -179,11 +181,13 @@ def configuration(argv=None):
         args.fetch_aiv_count = 4 if args.fetch_aiv_count is None else args.fetch_aiv_count
         args.fetch_jettys_per_core = args.fetch_jettys_per_core or 1
         args.fetch_inflight_total = 1280 if args.fetch_inflight_total is None else args.fetch_inflight_total
+        args.fetch_pipeline_depth = args.fetch_pipeline_depth or 2
         if not 1 <= args.fetch_aiv_count <= 48 or (args.fetch_inflight_total != 0 and
-                not 2 * args.fetch_aiv_count <= args.fetch_inflight_total <= 0x7fffffff):
-            parser.error('lifetchv2 requires fetch-aiv-count in 1..48 and an in-flight limit of zero or at least twice the fetch AIV count')
+                not args.fetch_pipeline_depth * args.fetch_aiv_count <= args.fetch_inflight_total <= 0x7fffffff):
+            parser.error('lifetchv2 requires fetch-aiv-count in 1..48 and an in-flight limit of zero or at least fetch-aiv-count times fetch-pipeline-depth')
     elif any(value is not None for value in
-             (args.fetch_aiv_count, args.fetch_jettys_per_core, args.fetch_inflight_total)):
+             (args.fetch_aiv_count, args.fetch_jettys_per_core, args.fetch_inflight_total,
+              args.fetch_pipeline_depth)):
         parser.error('Fetch resource options apply only to lifetchv2')
     elif args.follower_gather or args.service_output:
         parser.error('follower-gather and service-output apply only to lifetchv2')

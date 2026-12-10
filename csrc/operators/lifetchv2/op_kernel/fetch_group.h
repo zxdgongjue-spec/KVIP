@@ -36,6 +36,47 @@ struct FetchTimeline {
     }
 };
 
+constexpr uint32_t kMaxFetchPipelineDepth = 8;
+
+struct FetchSchedule {
+    kvaf_batch_get::Group groups[kMaxFetchPipelineDepth]{};
+    uint32_t depth, budget, jettys;
+    uint32_t cursor = 0, end = 0, pending = 0, oldest = 0, nextJetty = 0;
+
+    __aicore__ kvaf_batch_get::Group Next(uint32_t capacity) const {
+        const uint32_t slot = (oldest + pending) % depth;
+        const uint32_t share = budget ? budget / depth + (slot >= depth - budget % depth) : capacity;
+        return {cursor, Shorter(end - cursor, Shorter(share, capacity)), nextJetty};
+    }
+
+    __aicore__ bool Fits(const kvaf_batch_get::Group& next,
+        const __gm__ KvafBatchGetDirectUrmaEntity* entities) const {
+        for (uint32_t jetty = 0; jetty < jettys; ++jetty) {
+            uint32_t wqes = kvaf_batch_get::AssignedRequests(next, jetty, jettys);
+            uint32_t checkpoints = wqes != 0;
+            for (uint32_t i = 0; i < pending; ++i) {
+                const uint32_t live = kvaf_batch_get::AssignedRequests(groups[(oldest + i) % depth], jetty, jettys);
+                wqes += live;
+                checkpoints += live != 0;
+            }
+            if (wqes >= entities[jetty].sq_depth || checkpoints > entities[jetty].cq_depth) return false;
+        }
+        return true;
+    }
+
+    __aicore__ void Posted(const kvaf_batch_get::Group& group) {
+        groups[(oldest + pending) % depth] = group;
+        ++pending;
+        cursor += group.count;
+        nextJetty = (nextJetty + kvaf_batch_get::PostCount(group.count)) % jettys;
+    }
+
+    __aicore__ void Completed() {
+        oldest = (oldest + 1) % depth;
+        --pending;
+    }
+};
+
 __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
     const __gm__ lifetchv2::FetchBindings* fetch, uint32_t workers, uint32_t core) {
     using namespace AscendC;
@@ -80,13 +121,22 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
         core * kFetchTraceCapacity * 4 : nullptr;
     FetchTimeline timeline{trace};
     const uint32_t budget = kvaf_batch_get::CoreBudget(fetch->inflightTotal, workers, core);
-    kvaf_batch_get::Schedule flow{{}, 0, 0, budget, jettys, 0, 0, 0};
-    const uint32_t capacity = kvaf_batch_get::QueueGroupCapacity(jettys, entities);
+    // Older bindings leave the final word zero.
+    const uint32_t depth = fetch->pipelineDepth ? fetch->pipelineDepth : 2;
+    if (depth > kMaxFetchPipelineDepth || (budget && budget < depth)) error = kInvalidEntity;
+    uint32_t perJetty = UINT32_MAX;
+    for (uint32_t j = 0; !error && j < jettys; ++j) {
+        const uint32_t perGroup = (entities[j].sq_depth - 1) / depth;
+        constexpr uint32_t post = kvaf_batch_get::kWqesPerPost;
+        perJetty = Shorter(perJetty, perGroup / post * post);
+    }
+    const uint32_t capacity = perJetty ? perJetty * jettys : 1;
+    FetchSchedule flow{{}, depth, budget, jettys};
     uint32_t ticket = 0, completedJettys = 0, cqPolls = 0;
     uint64_t usedJettys = 0, unused = 0, lastWqe = 0;
     bool eof = false;
     while (!error && (!eof || flow.cursor < flow.end || flow.pending)) {
-        if (!eof && flow.pending < 2) {
+        if (!eof && flow.pending < flow.depth) {
             if (!flow.pending) timeline.Enter(FifoWait);
             GlobalTensor<uint32_t> entry;
             entry.SetGlobalBuffer(fifo + ticket * kPostWords);
@@ -101,11 +151,9 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
                 if (!eof && flow.end - flow.cursor < kvaf_batch_get::kWqesPerPost) continue;
             }
         }
-        if (flow.CanPost()) {
-            auto group = flow.Next();
-            if (!budget && group.count > capacity) group.count = capacity;
-            const auto outstanding = flow.pending ? &flow.groups[flow.oldest] : nullptr;
-            if (kvaf_batch_get::FitsQueues(group, outstanding, jettys, entities)) {
+        if (flow.cursor < flow.end && flow.pending < flow.depth) {
+            const auto group = flow.Next(capacity);
+            if (flow.Fits(group, entities)) {
                 timeline.Enter(SubmitReads);
                 PostDirectRequests(indices, slots, offsets, remote, group.begin, group.count,
                     group.first_jetty, args->tokenBytes, jettys, entities, queues, 0, &unused, &lastWqe);
