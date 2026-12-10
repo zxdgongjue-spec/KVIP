@@ -189,7 +189,9 @@ KVAF Get。多卡使用 `bench_multidevice.py --serial-get-backend BACKEND`，�
 CPU 和 NPU 两端使用同一提交。分别执行 KVAF 的 `bash build.sh cpu` 与 `bash build.sh npu`。
 CPU 服务用 `build-cpu/runtime/kvaf_cpu_service --listen 0.0.0.0 --port PORT --gather-mode active`，
 按实际拓扑补充 `--ub-device` 和 `--eid-index`。使用独立的空闲端口，并把 `--kvaf-root`
-指向这份构建。V2 融合执行仍使用 KVIP 固定的 KVAF 版本。
+指向这份构建。要在同一提交运行 URMA 融合对比，从 KVIP 根目录执行
+`bash scripts/build.sh --kvaf-root /path/to/kvaf --with-aicpu`。构建脚本会应用设备
+资源绑定和 graph lease 补丁。融合和串行 Get 测试可以复用该版本的 CPU 服务。
 
 带宽用最终去重 miss 数乘每条 KV 字节数，再除以独立 profiler replay 中第一段 Get 开始到
 最后一段 Get 结束的设备跨度。报告十进制 GB/s，包含 Get 内部等待，不包含 LI、LIDU 和
