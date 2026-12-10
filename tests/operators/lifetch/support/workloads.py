@@ -138,6 +138,10 @@ def configuration(argv=None):
             command.add_argument('--snapshot', type=Path)
         if mode in ('bench', 'diagnose'):
             command.add_argument('--input', choices=('synthetic', 'real'), default='synthetic')
+            command.add_argument(
+                '--post-group-policy', choices=('rr', 'second-slot-lpt'), default='rr',
+                help='LIFetchV2 PostGroup mapping; second-slot-lpt supports B8/BPR4 or BPR8/PostAIV16 Prefetch-OFF',
+            )
             # None distinguishes absent arguments from explicitly supplied defaults on real input.
             command.add_argument('--miss-percent', type=miss_values if mode == 'bench' else float)
             command.add_argument('--queries', type=int)
@@ -236,6 +240,8 @@ def configuration(argv=None):
                     parser.error(
                         'each key length must be TopK..history and 128-token aligned'
                     )
+            if args.operator != 'lifetchv2' and args.post_group_policy != 'rr':
+                parser.error('post-group-policy applies only to lifetchv2')
         if args.operator == 'lifetchv2':
             if args.intermediate_fetches is not None:
                 parser.error('intermediate-fetches is not used by the LIFetchV2 Prefetch runtime')
@@ -244,6 +250,22 @@ def configuration(argv=None):
             if (not 0 <= args.prefetch_tokens <= 2048 or
                     not 1 <= args.prefetch_rank_start <= 2048):
                 parser.error('lifetchv2 Prefetch requires tokens in 0..2048 and rank-start in 1..2048')
+            if (args.mode in ('bench', 'diagnose') and
+                    args.post_group_policy == 'second-slot-lpt'):
+                if (args.input != 'synthetic' or args.batches != (8,) or
+                        args.batch_per_round not in (4, 8) or args.post_aiv_count != 16 or
+                        args.prefetch_tokens != 0 or args.key_lengths is None):
+                    parser.error(
+                        'second-slot-lpt requires synthetic B8, BPR4/BPR8, PostAIV16, '
+                        'explicit key-lengths, and Prefetch-OFF'
+                    )
+                if any(
+                    length < 16384 or length > min(131072, args.history)
+                    for length in args.key_lengths
+                ):
+                    parser.error(
+                        'second-slot-lpt frozen Model A supports visible lengths in 16K..128K'
+                    )
             if args.warmup < 0 or args.iterations <= 0:
                 parser.error('invalid timing configuration')
             if args.mode == 'diagnose':

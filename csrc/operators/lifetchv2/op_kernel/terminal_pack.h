@@ -71,7 +71,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
   }
   asc_threadfence();asc_threadfence_block();if(!lane)*reinterpret_cast<__ubuf__ volatile uint32_t*>(counter+2+tid/32)=1;
  }else if(q==0 && tid<128){
-  // Only the group leader builds WQEs. The SQ head is supplied at submit.
+  // Q0 retains the template for the Prefetch leader path. With Prefetch OFF,
+  // RunPost loads each Q lane's own template before parallel FinalMiss submit.
   const uint32_t f=tid-96;
   if(f!=16 && f!=18 && f!=19)cfg[f]=asc_ldcg(boundTemplate+f);
  }
