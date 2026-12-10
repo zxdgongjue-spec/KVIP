@@ -11,8 +11,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 REVISION = "54b5fd0b4703ed849467f357cfaca9f499236798"
-STREAMED_GATHER_REVISION = "d797ca7c811e9769ab50e0c3f11e754cae6a14fb"
-STREAMED_GATHER_BRANCH = "codex/lifetchv2-aicpu-fetch"
 URMA_REVISION = "cd93420bf68ac229aeee98d908a6f8ceddb6f0f8"
 PREVIOUS_URMA_REVISION = "feb72f858cd79ba13708cb6acde02312ceeb6f7d"
 
@@ -50,17 +48,14 @@ def build_lidu(env, skip=False):
     call(["bash", source / "build_lidu_fused_batch_get_prepare_mtp.sh"], env=env)
 
 
-def prepare_dependency(root, transport):
+def prepare_dependency(root, transport, with_aicpu=False):
     if not root.exists():
         root.parent.mkdir(parents=True, exist_ok=True)
-        streamed = transport == "urma"
-        remote = "https://gitcode.com/xuzewei28/KVAF.git" if streamed else "https://gitcode.com/CacheOS/KVAF.git"
-        branch = STREAMED_GATHER_BRANCH if streamed else "main"
-        call(["git", "clone", "--no-checkout", "--branch", branch, remote, root])
-        call(["git", "checkout", "--detach", STREAMED_GATHER_REVISION if streamed else REVISION], cwd=root)
+        remote = "https://gitcode.com/CacheOS/KVAF.git"
+        call(["git", "clone", "--no-checkout", "--branch", "main", remote, root])
+        call(["git", "checkout", "--detach", URMA_REVISION if transport == "urma" else REVISION], cwd=root)
     head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
-    supported = ((STREAMED_GATHER_REVISION, URMA_REVISION, PREVIOUS_URMA_REVISION, REVISION)
-                 if transport == "urma" else (STREAMED_GATHER_REVISION, REVISION))
+    supported = (URMA_REVISION, PREVIOUS_URMA_REVISION, REVISION) if transport == "urma" else (REVISION,)
     if head not in supported:
         raise RuntimeError(f"Expected KVAF revision {' or '.join(supported)} for {transport}, found {head}")
     patches = [(ROOT / "scripts/patches/kvaf-main-fused-device.patch", ())]
@@ -93,6 +88,12 @@ def prepare_dependency(root, transport):
     if subprocess.run([*lease_command, "--reverse", "--check", live_descriptors],
                       capture_output=True).returncode != 0:
         call([*lease_command, live_descriptors])
+    if transport == "urma" and with_aicpu:
+        streamed_gather = ROOT / "scripts/patches/kvaf-aicpu-streamed-gather.patch"
+        if subprocess.run([*lease_command, "--reverse", "--check", streamed_gather],
+                          capture_output=True).returncode != 0:
+            call([*lease_command, "--check", streamed_gather])
+            call([*lease_command, streamed_gather])
     return head
 
 
@@ -113,7 +114,7 @@ def main():
     if not args.prepare_only:
         runtime_preflight()
     dependency = (args.kvaf_root or ROOT / "third_party/KVAF").resolve()
-    revision = prepare_dependency(dependency, args.transport)
+    revision = prepare_dependency(dependency, args.transport, args.with_aicpu)
     (ROOT / "build").mkdir(exist_ok=True)
     build_dir = dependency / "build-npu"
     state = dict(kvaf=str(dependency), revision=revision, transport=args.transport, kvaf_build_dir=str(build_dir))

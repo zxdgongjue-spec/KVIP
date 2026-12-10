@@ -1,0 +1,239 @@
+diff --git a/access_operator/algorithms/get/common/aicpu/include/batch_get_abi.h b/access_operator/algorithms/get/common/aicpu/include/batch_get_abi.h
+index 2aeb1913a..987202af3 100644
+--- a/access_operator/algorithms/get/common/aicpu/include/batch_get_abi.h
++++ b/access_operator/algorithms/get/common/aicpu/include/batch_get_abi.h
+@@ -97,6 +97,8 @@ inline constexpr std::uint64_t GatherWorkspaceBytes(
+   return kGatherDescriptorOffset + workers * GatherLaneDescriptorBytes(workers, capacity);
+ }
+ static_assert(sizeof(GatherReadArgs) == 160U, "Gather argument layout changed");
++constexpr std::uint32_t kMaxGatherReadyRows = 32;
++constexpr std::uint32_t kGatherProgressHeaderWords = 3;
+ struct AicpuBatchGetInput {
+   // GatherRead with indices == 0 reads address_table[i] as a complete source
+   // address; offsets is unused. Other callers use address_table[indices[i]] + offsets[i].
+@@ -104,6 +106,9 @@ struct AicpuBatchGetInput {
+   // the original kernels; device execution does not scan/validate each entry.
+   std::uint64_t address_table{}, indices{}, offsets{}, miss_count{}, output_indices{};
+   std::uint32_t table_capacity{}, request_capacity{}, token_bytes{};
++  // Streamed counts contain total, source byte-offset multiplier, output row
++  // bias, then one exclusive descriptor end plus one (or failure) per row.
++  std::uint32_t ready_rows{};
+   std::uint64_t valid_table{}, canonical_base{}, logical_bytes{}, block_bytes{};
+ };
+ struct UmdkBatchGetArgs {
+diff --git a/access_operator/algorithms/get/gather/urma_aicpu/host/batch_get_host.cc b/access_operator/algorithms/get/gather/urma_aicpu/host/batch_get_host.cc
+index 5facd83ec..66bd6cded 100644
+--- a/access_operator/algorithms/get/gather/urma_aicpu/host/batch_get_host.cc
++++ b/access_operator/algorithms/get/gather/urma_aicpu/host/batch_get_host.cc
+@@ -415,7 +415,7 @@ Status BatchGetTransport::Prepare(const BatchGetExecRequest& exec, std::optional
+     auto drained = impl_->Drain("previous_request");
+     if (!drained.ok()) return drained;
+   }
+-  auto valid = BuildBatchGetKernelArgs(exec, &call.prepared_input);
++  auto valid = BuildBatchGetKernelArgs(exec, &call.prepared_input, true);
+   if (!valid.ok()) return valid;
+   if (call.prepared_input.token_bytes != impl_->token_bytes)
+     return InvalidArgument("UMDK BatchGet differs from configured token size");
+diff --git a/access_operator/algorithms/get/gather/urma_aicpu/kernel/gather_read.cc b/access_operator/algorithms/get/gather/urma_aicpu/kernel/gather_read.cc
+index 55c0c8131..60c813e17 100644
+--- a/access_operator/algorithms/get/gather/urma_aicpu/kernel/gather_read.cc
++++ b/access_operator/algorithms/get/gather/urma_aicpu/kernel/gather_read.cc
+@@ -33,7 +33,7 @@ void BeginGatherWave(RequestBuffer& queue, std::uint32_t sgl_size, std::uint32_t
+ // Only allocation capacity survives a request; no WR/layout contents are cached.
+ struct GatherBuildLayout {
+   std::uint64_t output, staging;
+-  std::uint32_t sgl_size, token_bytes;
++  std::uint32_t sgl_size, token_bytes, output_row_bias;
+   const std::int32_t* rows;
+   urma_target_seg_t* local_segment;
+   urma_target_seg_t* remote_segment;
+@@ -46,6 +46,8 @@ struct GatherBuildLayout {
+                 (args.remote_staging - worker.route->remote.canonical())),
+         sgl_size(std::min(args.sgl_size, kvaf::kGatherMaxSglSize)),
+         token_bytes(request.token_bytes),
++        output_row_bias(request.ready_rows ?
++            reinterpret_cast<const std::uint32_t*>(request.miss_count)[2] : 0U),
+         rows(reinterpret_cast<const std::int32_t*>(request.output_indices)),
+         local_segment(LocalSegment(args.output, args.output_extent)),
+         remote_segment(worker.route->remote.handle()) {
+@@ -83,7 +85,7 @@ void BuildReadBatch(Queue& worker, const GatherBuildLayout& layout, std::uint32_
+     // The validated per-lane payload fits uint32, including every READ within it.
+     const auto bytes = local_count * layout.token_bytes;
+     for (std::uint32_t row = 0; row < local_count; ++row) {
+-      const auto target = layout.output + std::uint64_t(layout.rows[index + row]) * layout.token_bytes;
++      const auto target = layout.output + (std::uint64_t(layout.rows[index + row]) + layout.output_row_bias) * layout.token_bytes;
+       local[local_begin + row] = {target, layout.token_bytes, layout.local_segment, nullptr};
+     }
+     index += local_count;
+@@ -503,10 +505,11 @@ void BuildSourceSpans(const AicpuBatchGetInput& request, std::uint32_t first,
+   } else {
+     // Overlap independent random table loads. Only the active slice has valid indices.
+     constexpr std::uint32_t lookahead = 16;
++    const auto scale = request.ready_rows ? reinterpret_cast<const std::uint32_t*>(request.miss_count)[1] : 1U;
+     for (auto i = first; i < last; ++i) {
+       if (last - i > lookahead)
+         __builtin_prefetch(addresses + indices[i + lookahead], 0, 1);
+-      *out++ = {addresses[indices[i]] + offsets[i], request.token_bytes, 0U};
++      *out++ = {addresses[indices[i]] + std::uint64_t(offsets[i]) * scale, request.token_bytes, 0U};
+     }
+   }
+ }
+@@ -615,7 +618,10 @@ std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
+     __atomic_store_n(&control.failed, std::uint64_t{1}, __ATOMIC_RELEASE);
+     return 1U;
+   }
+-  const auto active = *reinterpret_cast<const volatile std::int32_t*>(launch->request.miss_count);
++  const auto& request = launch->request;
++  const auto* counts = reinterpret_cast<const std::uint32_t*>(request.miss_count);
++  const auto ready_rows = request.ready_rows;
++  const auto active = ready_rows ? 0U : __atomic_load_n(counts, __ATOMIC_ACQUIRE);
+   // Retain GatherRead's wide wire sequence. Leave enough ticket headroom for
+   // every instance of the failed launch, so the counter cannot wrap first.
+   if (args.sequence > (peer::kGatherErrorBit - 1U) / args.worker_count) {
+@@ -623,19 +629,66 @@ std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
+     __atomic_store_n(&control.failed, std::uint64_t{1}, __ATOMIC_RELEASE);
+     return 1U;
+   }
+-  if (active < 0 || static_cast<std::uint32_t>(active) > launch->request.request_capacity) {
++  if (active > request.request_capacity || ready_rows > kMaxGatherReadyRows ||
++      (ready_rows && (!request.indices || !request.offsets || !counts[1]))) {
+     status.result = kInvalidGatherRequest;
+     __atomic_store_n(&control.failed, std::uint64_t{1}, __ATOMIC_RELEASE);
+     return 1U;
+   }
+-  const auto count = static_cast<std::uint32_t>(active);
++  auto end = active;
+   std::uint32_t updates = 0, groups = 0;
+   // Resolve an unset legacy launch field to the same fixed limit on every replay.
+-  args.read_wave_wrs = ResolveGatherReadWaveWrs(args.read_wave_wrs, count);
++  args.read_wave_wrs = ResolveGatherReadWaveWrs(args.read_wave_wrs, active);
+   // Each lane advances independently through the same global windows. Only
+   // window-local descriptors/staging are reused; all input/output indices stay global.
+-  for (std::uint64_t base = 0; base < count; base += args.window_capacity) {
+-    const auto window_count = std::min<std::uint64_t>(args.window_capacity, count - base);
++  constexpr std::uint32_t rows_per_batch = 2;
++  constexpr std::uint32_t failed_bit = 1U << 31;
++  std::uint64_t base = 0;
++  std::uint32_t published_row = 0;
++  while (base < end || published_row < ready_rows) {
++    if (base == end) {
++      const auto next_row = std::min(ready_rows, published_row + rows_per_batch);
++      const auto deadline = NowNs() + 1000000000ULL;
++      // Check every marker in the batch: a later row can finish its stores first.
++      for (; published_row < next_row; ++published_row) {
++        const auto* marker = counts + published_row + kGatherProgressHeaderWords;
++        std::uint32_t value;
++        do {
++          FlushUmdkCache(marker, sizeof(*marker));
++#if defined(__linux__) && defined(__aarch64__)
++          asm volatile("dsb sy" ::: "memory");
++#endif
++          value = __atomic_load_n(marker, __ATOMIC_ACQUIRE);
++          if (__atomic_load_n(&control.failed, __ATOMIC_ACQUIRE)) {
++            status.result = kGatherTransportFailed;
++            break;
++          }
++          if (!value && NowNs() >= deadline) {
++            status.result = kGatherTimeout;
++            break;
++          }
++        } while (!value);
++        if (status.result) break;
++        if ((value & failed_bit) || value - 1 < end || value - 1 > request.request_capacity) {
++          status.result = kInvalidGatherRequest;
++          break;
++        }
++        end = value - 1;
++      }
++      if (status.result) {
++        status.failed_request = base;
++        break;
++      }
++      if (base == end) continue;
++      // Streaming descriptors can share a cache line with an earlier batch.
++      for (const auto address : {request.indices, request.offsets, request.output_indices})
++        FlushUmdkCache(reinterpret_cast<const std::int32_t*>(address) + base,
++                       (end - base) * sizeof(std::int32_t));
++#if defined(__linux__) && defined(__aarch64__)
++      asm volatile("dsb sy" ::: "memory");
++#endif
++    }
++    const auto window_count = std::min<std::uint64_t>(args.window_capacity, end - base);
+     const auto first = static_cast<std::uint32_t>(base + window_count * worker / args.worker_count);
+     const auto last = static_cast<std::uint32_t>(base + window_count * (worker + 1U) / args.worker_count);
+     if (__atomic_load_n(&control.failed, __ATOMIC_ACQUIRE)) {
+@@ -643,6 +696,7 @@ std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
+       status.failed_request = first;
+       break;
+     }
++    base += window_count;
+     if (first == last) continue;
+     auto& wire_sequence = control.window_sequence[worker];
+     const auto previous = __atomic_load_n(&wire_sequence, __ATOMIC_ACQUIRE);
+diff --git a/access_operator/providers/common/batch_get_args.h b/access_operator/providers/common/batch_get_args.h
+index edb5e837c..b78019c01 100644
+--- a/access_operator/providers/common/batch_get_args.h
++++ b/access_operator/providers/common/batch_get_args.h
+@@ -15,7 +15,7 @@ inline std::uint64_t PointerValue(const void* pointer) {
+ }
+ 
+ inline Status BuildBatchGetKernelArgs(const BatchGetExecRequest& exec,
+-                                      aicpu_urma::AicpuBatchGetInput* args) {
++                                      aicpu_urma::AicpuBatchGetInput* args, bool allow_ready_rows = false) {
+   if (!exec.request || !args) return Status::InvalidArgument("BatchGet request is missing");
+   const auto& request = *exec.request;
+   const auto count = request.indices.bytes / sizeof(std::int32_t);
+@@ -32,8 +32,11 @@ inline Status BuildBatchGetKernelArgs(const BatchGetExecRequest& exec,
+       request.device_access_table.addresses.device != DeviceKind::kNpu ||
+       count > limit || entries > limit || request.output_block_bytes > limit)
+     return Status::InvalidArgument("invalid AICPU BatchGet layout");
++  const auto count_words = request.miss_count.bytes / sizeof(std::int32_t);
+   if (!request.miss_count.has_elements<std::int32_t>() ||
+-      request.miss_count.bytes != sizeof(std::int32_t) ||
++      (count_words != 1 && (!allow_ready_rows ||
++       count_words <= aicpu_urma::kGatherProgressHeaderWords ||
++       count_words > aicpu_urma::kGatherProgressHeaderWords + aicpu_urma::kMaxGatherReadyRows)) ||
+       request.miss_count.device != DeviceKind::kNpu) {
+     return Status::InvalidArgument("AICPU BatchGet requires an int32 miss_count");
+   }
+@@ -42,6 +45,7 @@ inline Status BuildBatchGetKernelArgs(const BatchGetExecRequest& exec,
+            PointerValue(request.output_indices.data),
+            static_cast<std::uint32_t>(entries), static_cast<std::uint32_t>(count),
+            static_cast<std::uint32_t>(request.output_block_bytes)};
++  args->ready_rows = static_cast<std::uint32_t>(count_words == 1 ? 0 : count_words - aicpu_urma::kGatherProgressHeaderWords);
+   args->valid_table = PointerValue(request.device_access_table.valid.data);
+   if (!request.tokens_per_block ||
+       request.tokens_per_block > UINT64_MAX / request.output_block_bytes)
+diff --git a/bindings/src/npu_python_runtime.cc b/bindings/src/npu_python_runtime.cc
+index 0a6470a75..4f2845873 100644
+--- a/bindings/src/npu_python_runtime.cc
++++ b/bindings/src/npu_python_runtime.cc
+@@ -1235,7 +1235,9 @@ class NpuPythonRuntime final {
+         offset_view.element_bytes != sizeof(std::int32_t) ||
+         output_index_view.element_bytes != sizeof(std::int32_t) ||
+         miss_count_view.element_bytes != sizeof(std::int32_t) ||
+-        miss_count_view.bytes != sizeof(std::int32_t) ||
++        miss_count_view.bytes < sizeof(std::int32_t) ||
++        (miss_count_view.bytes != sizeof(std::int32_t) &&
++         (!selected || selected->executor != Executor::Aicpu || selected->algorithm != GetAlgorithm::Gather)) ||
+         address_view.element_bytes != sizeof(Address) ||
+         valid_view.element_bytes != sizeof(std::uint8_t) ||
+         output_view.rows <= 0 ||
+diff --git a/runtime/src/runtime.cc b/runtime/src/runtime.cc
+index f16555abe..00e5a78aa 100644
+--- a/runtime/src/runtime.cc
++++ b/runtime/src/runtime.cc
+@@ -390,10 +390,11 @@ Status RuntimeCore::BatchGet(const BatchGetRequest& request,
+     const std::size_t request_count =
+         request.indices.bytes / sizeof(std::int32_t);
+     if (!request.miss_count.has_elements<std::int32_t>() ||
+-        request.miss_count.bytes != sizeof(std::int32_t) ||
++        (request.indices.device == DeviceKind::kCpu &&
++         request.miss_count.bytes != sizeof(std::int32_t)) ||
+         request.miss_count.device != request.indices.device) {
+       return Status::InvalidArgument(
+-          "miss_count must be a single int32 on the BatchGet device");
++          "miss_count must be an int32 buffer on the BatchGet device");
+     }
+     if (!request.output.valid() ||
+         request.output_block_bytes == 0 ||

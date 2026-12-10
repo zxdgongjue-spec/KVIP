@@ -216,10 +216,6 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         revision = subprocess.check_output(
             ["git", "-C", str(config.kvaf_root), "rev-parse", "HEAD"], text=True,
         ).strip()
-        if revision != "d797ca7c811e9769ab50e0c3f11e754cae6a14fb":
-            raise RuntimeError(
-                f"AICPU streamed Gather requires KVAF d797ca7c8, selected {revision} at {config.kvaf_root}"
-            )
         print(f"AICPU streamed Gather KVAF={revision} import={kvaf.__file__}", flush=True)
     fetch_jettys = config.fetch_jettys_per_core
     groups = lanes // QUERIES
