@@ -322,7 +322,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
-        const uint32_t scoreCores = schedule.ScoreCores(round);
+        const uint32_t scoreCores = schedule.scoreCores;
         const uint32_t bias = ScoreAlignmentBias(round);
         const uint32_t producers = scoreCores * lifetchv2::kVectorsPerCube;
         uint32_t lengths[kMaxBatch];

@@ -606,7 +606,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         with config.library.open("rb") as library:
             digest = hashlib.file_digest(library, "sha256").hexdigest()
         print(f"Running LIFetchV2, library={config.library.resolve()}, sha256={digest}, "
-              f"BS={batch}, score AICs={config.aic_count - lanes // 2}, post AIVs={lanes}, "
+              f"BS={batch}, score AICs={config.aic_count - lanes // 2 - (fetch_cores + 1) // 2}, post AIVs={lanes}, "
               f"Fetch AIVs={fetch_cores}, Jettys per AIV={fetch_jettys}, in-flight limit={config.fetch_inflight_total}")
         reset()
         submit(stream)
@@ -827,7 +827,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 origin = min(q[7] for row in detail["raw"] for q in row)
                 # Read the same replay as the post timeline, before reset replaces the flags.
                 flags = ready[:, :, :3].cpu().tolist()
-                detail["score_aics"] = config.aic_count
+                detail["score_aics"] = config.aic_count - lanes // 2 - (fetch_cores + 1) // 2
                 detail["score_producers"] = [
                     dict(request=row + 1, aiv=lane, start_at=begin - origin,
                          published_at=end - origin)

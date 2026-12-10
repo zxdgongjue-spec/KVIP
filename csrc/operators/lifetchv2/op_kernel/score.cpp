@@ -51,6 +51,25 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     auto args = reinterpret_cast<__gm__ const lifetchv2::ScoreBindings*>(bindings);
     const auto keyLengths = reinterpret_cast<__gm__ const uint32_t*>(args->keyLengths);
     const auto sources = reinterpret_cast<__gm__ const uint32_t*>(rowSources);
+    if (core >= schedule.scoreCores) {
+        if ASCEND_IS_AIV {
+            const auto fetch = reinterpret_cast<__gm__ const lifetchv2::FetchBindings*>(fetchBindings);
+            if (block >= schedule.FirstFetchVector()) {
+                const uint32_t lane = block - schedule.FirstFetchVector();
+                if (lane < fetchAivs) RunFetch(args, fetch, fetchAivs, lane);
+            } else if (block >= schedule.FirstPostVector()) {
+                const auto owners = reinterpret_cast<__gm__ const lifetchv2::OwnerStateLayout*>(ownerState);
+                const auto descriptors = reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather);
+                const uint32_t lane = block - schedule.FirstPostVector();
+                if (owners && (owners->tokenStride & lifetchv2::kCompactTokenMap)) {
+                    RunPost<int16_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch);
+                } else {
+                    RunPost<uint32_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch);
+                }
+            }
+        }
+        return;
+    }
     constexpr uint32_t heads = 32;
     constexpr uint32_t tile = lifetchv2::kScoreTileTokens;
     const QLITilingData tiling{batch, batch * kQueries, heads, kQueries, history, tile,
@@ -74,9 +93,8 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     }
 
     for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
-        const uint32_t scoreCores = schedule.ScoreCores(round);
+        const uint32_t scoreCores = schedule.scoreCores;
         const uint32_t bias = lifetchv2::ScoreAlignmentBias(round);
-        if (core >= scoreCores) break;
         uint32_t lengths[lifetchv2::kMaxBatch];
         lifetchv2::ScoreRow rows[lifetchv2::kMaxBatch];
         const uint32_t count = schedule.RowCount(round);
@@ -110,22 +128,7 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         }
     }
     pipe.Destroy();
-    if ASCEND_IS_AIV {
-        const auto fetch = reinterpret_cast<__gm__ const lifetchv2::FetchBindings*>(fetchBindings);
-        if (block >= schedule.FirstFetchVector()) {
-            const uint32_t lane = block - schedule.FirstFetchVector();
-            if (lane < fetchAivs) RunFetch(args, fetch, fetchAivs, lane);
-        } else if (block >= schedule.FirstPostVector()) {
-            const auto owners = reinterpret_cast<__gm__ const lifetchv2::OwnerStateLayout*>(ownerState);
-            const auto descriptors = reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather);
-            const uint32_t lane = block - schedule.FirstPostVector();
-            if (owners && (owners->tokenStride & lifetchv2::kCompactTokenMap)) {
-                RunPost<int16_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch);
-            } else {
-                RunPost<uint32_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch);
-            }
-        }
-    }
+
 #endif
 }
 
