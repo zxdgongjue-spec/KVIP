@@ -155,7 +155,7 @@ extern "C" __global__ __aicore__ void lifetch_v2_reset_ready(
         DataCopy(output[row * wordsPerRow], zeros, wordsPerRow);
         output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->postState));
         DataCopy(output[row * stateWords], zeros, stateWords);
-        if (fetchBindings) {
+        if (fetchAivs) {
             const auto fetch = reinterpret_cast<__gm__ const lifetchv2::FetchBindings*>(fetchBindings);
             output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(fetch->fifo));
             DataCopy(output[row * kPostWords], zeros, kPostWords);

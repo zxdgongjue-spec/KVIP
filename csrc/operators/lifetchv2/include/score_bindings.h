@@ -32,6 +32,11 @@ struct FetchBindings {
 };
 static_assert(sizeof(FetchBindings) == 104);
 
+// Gather-only launches provide bounds without registering Direct Jettys.
+struct GatherAddressBounds {
+    uint64_t remoteBase, remoteSize, outputSize;
+};
+
 constexpr uint32_t kPostLineWords = 32;
 enum PostWord : uint32_t { Stage, Error, MissCount, CqError, };
 enum PostStage : uint32_t { SlotsExpanded = 1, Validated = 3, Posted, Completed };

@@ -17,13 +17,16 @@ extern "C" uint32_t lifetch_v2_binding_words() {
 // Bindings and workspaces remain at fixed addresses during captured replay.
 // The reset kernel is captured on the same stream, giving each invocation fresh
 // ready flags on the same stream.
+// With zero Fetch AIVs, gather is required and fetch points to
+// GatherAddressBounds. The caller must submit the generated Gather plan
+// and wait for its completion before using the output slots.
 extern "C" int lifetch_v2_launch_model_fetch(
     void* stream, void* bindings, void* gather, void* ownerState, void* query, void* weights,
     void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride, uint32_t tailStride, uint32_t batch,
     uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs) {
     lifetchv2::RoundSchedule schedule;
     if ((rowSources && (!query || !weights || !scale || !pages || weightStride < 32 || !pageStride)) || tailStride < 2 || !bindings || !history || history % 128 || history > 524288 || cubeCores > 32 ||
-        (!fetch || !fetchAivs || fetchAivs > 48) ||
+        (!fetch || fetchAivs > 48 || (!fetchAivs && !gather)) ||
         !lifetchv2::MakeRoundSchedule(batch, batchPerRound, cubeCores, postAivs, schedule, fetchAivs)) {
         return ACL_ERROR_INVALID_PARAM;
     }
