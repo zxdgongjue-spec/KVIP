@@ -578,6 +578,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 raise AssertionError("incorrect follower descriptor count")
             if fresh and any(bool((column[int(total[0]):] != -1).any()) for column in (indices, offsets, outputs)):
                 raise AssertionError("follower Gather modified entries beyond its effective count")
+            if aicpu_fetch:
+                # Word 1 of Gather's per-row prefix line is published after the descriptors.
+                ready_ends = post_state[:, 26, 1].cpu().tolist()
+                end = 1
+                for row, count in enumerate(counts):
+                    end += count
+                    if ready_ends[row] != end:
+                        raise AssertionError(f"row {row} Gather ready marker does not match its descriptor range")
             at = 0
             logical_tokens = tokens.cpu().reshape(batch, -1)
             local_slots = destinations.cpu().reshape(batch, -1)

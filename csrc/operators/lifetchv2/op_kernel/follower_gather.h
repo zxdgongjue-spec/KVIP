@@ -3,6 +3,8 @@
 // Each graph row owns one prefix word. Zero means the row has not
 // reserved its descriptor range. The high bit carries an earlier failure.
 constexpr uint32_t kGatherPrefixLine = 26;
+// The second word of each prefix line records the completed descriptor range.
+constexpr uint32_t kGatherReadyWord = 1;
 constexpr uint32_t kGatherControlLine = 27;
 constexpr uint32_t kGatherFailed = 1U << 31;
 
@@ -28,7 +30,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void WriteFollowerGather(
     __gm__ uint32_t* indices, __gm__ uint32_t* offsets, __gm__ uint32_t* output,
     uint32_t pageBase, uint32_t slotBase, uint32_t slotStep, __gm__ int32_t* pages,
     __gm__ uint32_t* complete, __gm__ uint32_t* last, uint32_t finalGroups,
-    __gm__ uint32_t* publishedCount, uint32_t localTotal) {
+    __gm__ uint32_t* publishedCount, uint32_t localTotal,
+    __gm__ uint32_t* ready, uint32_t readyValue) {
     const uint32_t thread = AscendC::Simt::GetThreadIdx();
     if (count) {
         for (uint32_t i = thread; i < count; i += 256) {
@@ -42,6 +45,10 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void WriteFollowerGather(
         asc_syncthreads();
     }
     if (!thread) {
+        if (ready) {
+            asc_stcg(ready, readyValue);
+            asc_threadfence();
+        }
         if (finalGroups == 1) {
             asc_stcg(publishedCount, localTotal);
             asc_threadfence();
@@ -58,7 +65,7 @@ __aicore__ inline uint32_t BuildFollowerRow(
     const lifetchv2::GatherBindings& gather, __gm__ uint32_t* state,
     __gm__ uint32_t* tokens, __gm__ uint32_t* slots, uint32_t row, uint32_t rows,
     uint32_t owner, uint32_t outputBase, uint32_t step, __gm__ int32_t* pages, uint32_t count, uint32_t status,
-    uint32_t finalGroups, uint32_t* localPrefix,
+    uint32_t finalGroups, uint32_t* localPrefix, bool publishReady,
     AscendC::LocalTensor<uint32_t> scratch) {
     using namespace AscendC;
     auto first = state + kGatherPrefixLine * kPostWords;
@@ -90,7 +97,9 @@ __aicore__ inline uint32_t BuildFollowerRow(
         reinterpret_cast<__gm__ uint32_t*>(gather.outputIndices) + at,
         pageBase, outputBase, step, pages, state + kGatherControlLine * kPostWords,
         first + (rows - 1) * kStateWords, finalGroups, reinterpret_cast<__gm__ uint32_t*>(gather.count),
-        skip ? 0U : at + count);
+        skip ? 0U : at + count,
+        publishReady ? first + row * kStateWords + kGatherReadyWord : nullptr,
+        skip ? kGatherFailed : at + count + 1U);
     PipeBarrier<PIPE_ALL>();
     return overflow;
 }

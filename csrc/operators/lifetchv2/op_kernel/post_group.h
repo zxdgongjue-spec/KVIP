@@ -536,7 +536,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 const uint32_t finalGroups = finalRow ? activeGroups : 0U;
                 if (BuildFollowerRow(gatherConfig, allState, tokens, destinations, row, schedule.batch,
                     owner, uint32_t(outputBase), slotStep, pages, unique, status, finalGroups,
-                    activeGroups == 1 ? &localGatherPrefix : nullptr, control)) {
+                    activeGroups == 1 ? &localGatherPrefix : nullptr, !schedule.fetchAivs, control)) {
                     status |= static_cast<uint32_t>(LiduStatus::GatherCapacity);
                 }
                 if (trace) {
