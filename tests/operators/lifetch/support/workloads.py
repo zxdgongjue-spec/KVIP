@@ -111,7 +111,7 @@ def configuration(argv=None):
         command.add_argument('--operator', choices=('lifetch', 'lifetchv2'), default='lifetch')
         command.add_argument('--batch-per-round', type=int, help='LI requests per round (V2 default: 2)')
         command.add_argument('--post-aiv-count', type=int)
-        command.add_argument('--fetch-aiv-count', type=int)
+        command.add_argument('--fetch-aiv-count', type=int, help='Fetch AIV count; 0 uses AICPU Gather Read')
         command.add_argument('--fetch-jettys-per-core', type=int, choices=(1, 2))
         command.add_argument('--fetch-inflight-total', type=int)
         command.add_argument('--fetch-pipeline-depth', type=int, choices=range(1, 9),
@@ -179,9 +179,9 @@ def configuration(argv=None):
         args.fetch_submit_gap_ticks = args.fetch_submit_gap_ticks or 0
         if not 0 <= args.fetch_submit_gap_ticks <= 0x7fffff:
             parser.error('fetch-submit-gap-ticks must be in 0..8388607')
-        if not 1 <= args.fetch_aiv_count <= 48 or (args.fetch_inflight_total != 0 and
+        if not 0 <= args.fetch_aiv_count <= 48 or (args.fetch_inflight_total != 0 and
                 not args.fetch_pipeline_depth * args.fetch_aiv_count <= args.fetch_inflight_total <= 0x7fffffff):
-            parser.error('lifetchv2 requires fetch-aiv-count in 1..48 and an in-flight limit of zero or at least fetch-aiv-count times fetch-pipeline-depth')
+            parser.error('lifetchv2 requires fetch-aiv-count in 0..48 and an in-flight limit of zero or at least fetch-aiv-count times fetch-pipeline-depth')
     elif any(value is not None for value in
              (args.fetch_aiv_count, args.fetch_jettys_per_core, args.fetch_inflight_total,
               args.fetch_pipeline_depth, args.fetch_submit_gap_ticks)):
