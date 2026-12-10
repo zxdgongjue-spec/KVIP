@@ -176,7 +176,7 @@ def replay_graph_samples(torch, graph, stream, reset, steps, *, validate_step=No
 
 
 def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=None,
-                  validate_each=True, capture_scope=None, barrier=None):
+                  validate_each=True, capture_scope=None, barrier=None, capture_stream=None):
     """Restore outside events; preserve completed samples on numerical failures.
 
     validate must raise RuntimeError/ValueError for unsafe completion or invalid
@@ -185,7 +185,7 @@ def measure_graph(torch, call, reset, validate, *, warmup, iterations, diagnose=
     if warmup < 0 or iterations < 1:
         raise ValueError('invalid graph iteration counts')
     stream = torch.npu.current_stream()
-    capture = torch.npu.Stream()
+    capture = torch.npu.Stream() if capture_stream is None else capture_stream
     graph = torch.npu.NPUGraph()
     checks = CorrectnessRecorder()
     resources = None

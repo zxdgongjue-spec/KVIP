@@ -8,7 +8,7 @@ import sys
 import time
 
 import numpy as np
-from functools import partial
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 from replay_barrier import replay_barrier
@@ -21,6 +21,8 @@ DIM = 128
 ENTITY_BYTES = 192
 QUEUE_BYTES = 64
 POST_TRACE_WORD = 23
+GATHER_WORKERS = 5
+GATHER_WINDOW_CAPACITY = 65536
 
 
 class ReplayPayload:
@@ -218,13 +220,17 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     put = kvaf.PutExecutionConfig("urma", "aiv")
     binary_root = config.kvaf_root / "build-npu" / "bin"
 
-    def create_runtime():
+    def create_runtime(*, gather_read=False):
+        execution = kvaf.GetExecutionConfig("urma", "aicpu", "gather") if gather_read else get
+        resources = (kvaf.ExecutionResources(
+            cores=GATHER_WORKERS, request_capacity=min(batch * QUERIES * TOPK, GATHER_WINDOW_CAPACITY))
+            if gather_read else kvaf.ExecutionResources(
+                cores=2 if mixed else lanes, jettys=2 if mixed else 1,
+                kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o")))
         return kvaf.NpuRuntime(
             batch_get_token_bytes=TOKEN_BYTES, batch_get_tokens_per_block=PAGE,
-            device_id=config.device, transport_mode="urma", default_get=get, default_put=put,
-            get_resources=[(get, kvaf.ExecutionResources(
-                cores=2 if mixed else lanes, jettys=2 if mixed else 1,
-                kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o")))],
+            device_id=config.device, transport_mode="urma", default_get=execution, default_put=put,
+            get_resources=[(execution, resources)],
             put_resources=[(put, kvaf.ExecutionResources(
                 cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_put_kernels.o")))],
         )
@@ -839,7 +845,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         # These cases validate V2 against an explicit slot layout or candidate list.
         if mixed or slot_case in {"candidate_hit", "extend_candidates", "owner_stride", "owner_interleaved", "abc_without_ddr", "short_decode"}:
             return None, None
-        runtime = create_runtime()
+        runtime = create_runtime(gather_read=True)
         table = upload_pages(runtime)
         expanded = request_table(runtime, table)
         serial = serial_benchmark(
@@ -904,6 +910,15 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
     selected = None
     counts = None
     initial_cpu = initial_map.cpu()
+    gather_stream = torch.npu.Stream(device=device)
+    resources = None
+
+    @contextmanager
+    def capture_scope(stream, submit):
+        nonlocal resources
+        with capture_native_get(runtime, stream, submit) as owner:
+            resources = owner
+            yield owner
 
     def call():
         nonlocal selected
@@ -931,6 +946,11 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
 
     def validate():
         nonlocal counts
+        if resources is None:
+            runtime.drain_get()
+        else:
+            for graph_lease in resources.leases:
+                runtime.check_batch_get_status(stream=gather_stream, graph_lease=graph_lease)
         counts = native.verify(selected, describe_mismatch=describe_mismatch)[:-1]
         rows = selected.cpu().reshape(config.batch, -1).long()
         demand = [ids[initial_cpu[row, ids] < 0].unique().numel() for row, ids in enumerate(rows)]
@@ -947,11 +967,15 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
             atomic_json(folder / "profile_error.json", dict(error=str(error)))
         verify()
 
-    result = measure_graph(torch, call, native.reset, validate, warmup=config.warmup,
-                           iterations=config.iterations, validate_each=False,
-                           capture_scope=partial(capture_native_get, runtime),
-                           barrier=replay_barrier(getattr(config, "replay_case", None), "serial"),
-                           diagnose=diagnose if diagnostic_folder is not None else None)
+    # Gather graph resources are stream-bound. Keep prepare, capture, replay and
+    # status checks on one non-default stream.
+    torch.npu.current_stream().synchronize()
+    with torch.npu.stream(gather_stream):
+        result = measure_graph(torch, call, native.reset, validate, warmup=config.warmup,
+                               iterations=config.iterations, validate_each=False,
+                               capture_scope=capture_scope, capture_stream=gather_stream,
+                               barrier=replay_barrier(getattr(config, "replay_case", None), "serial"),
+                               diagnose=diagnose if diagnostic_folder is not None else None)
     if result["correctness"] != "PASS":
         raise AssertionError(f"serial correctness failed: {result['failures']}")
     return dict(timing=result["timing"], counts=counts)
@@ -1031,6 +1055,7 @@ def run_v2_bench(config, directory):
             record_case_failure(folder, error)
             raise
         if serial is not None:
+            report["serial_get_backend"] = "urma_aicpu_gather"
             report["timing"]["native_chain"] = serial
             report["serial_misses"] = counts
         report.update(execution="COMPLETED", correctness="PASS")

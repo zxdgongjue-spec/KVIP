@@ -1400,6 +1400,7 @@ def account_native(events, name, elapsed):
         'li': ('quantlightningindexer',),
         'lidu_prepare': ('a5lidufusedbatchgetpreparemtp',),
         'fetch': (
+            'kvafaicpugatherreadexecution',
             'kvafexecutebatchgetaivkernelv3',
             'kvafexecutebatchgetubmemkernelv2',
             'kvafexecutebatchgetaivkernelv2',
@@ -1415,7 +1416,8 @@ def account_native(events, name, elapsed):
         if category and 'kernel' not in category:
             # The dynamically loaded Get can appear under the device task
             # category instead of the kernel category used by torch ops.
-            if stage != 'fetch' or any(tag in category for tag in ('cpu', 'python', 'runtime')):
+            if stage != 'fetch' or any(tag in category for tag in ('python', 'runtime')) or (
+                    'cpu' in category and 'aicpu' not in category):
                 continue
         begin = float(Decimal(str(event['ts'])) - origin)
         end = begin + float(event.get('dur', 0))
