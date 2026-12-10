@@ -981,6 +981,16 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
     return dict(timing=result["timing"], counts=counts)
 
 
+def require_serial_gather_build(kvaf_root):
+    cache = kvaf_root / "build-npu" / "CMakeCache.txt"
+    if cache.is_file() and "KVAF_ENABLE_AICPU_URMA:BOOL=OFF" in cache.read_text().splitlines():
+        raise RuntimeError(
+            f"Serial baseline requires URMA AICPU Gather Read, but {cache} has "
+            "KVAF_ENABLE_AICPU_URMA=OFF. Rebuild with "
+            "bash scripts/build.sh --with-aicpu --kvaf-root <KVAF checkout>."
+        )
+
+
 def run_v2_bench(config, directory):
     import acl
     import torch
@@ -989,6 +999,8 @@ def run_v2_bench(config, directory):
     from kvip.runtime.build import build_libraries, kvaf_build_paths
     from kvip.runtime.device import query_device_resources
 
+    if config.mode in {"bench", "diagnose"}:
+        require_serial_gather_build(config.kvaf_root)
     torch.npu.set_device(config.device)
     cann, _ = kvaf_build_paths(config.kvaf_root / "build-npu")
     aics = query_device_resources(cann, config.device)["effective_aic"]
