@@ -472,6 +472,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         resources = runtime.get_graph_urma_resources(lease)
         fetch = FetchWorkspace(torch, batch, fetch_cores, device)
         fetch_binding = fetch.bind(torch, resources, output, config.fetch_inflight_total)
+        output_address = output.data_ptr()
 
         if mixed:
             logical = torch.arange(TOPK)
@@ -589,6 +590,55 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 for row, owner in enumerate(owners):
                     mapping[owner, :history].copy_(initial_map_device[row])
                     inverse[owner, :resident].copy_(initial_inverse_device[row])
+
+        def inspect_fetch_sq(round_index, wanted_slots, wanted_addresses):
+            # The SQ retains the WQEs from the measured replay until its ring
+            # wraps. Recover the exact round on a single-Jetty Fetch lane.
+            if fetch_jettys != 1:
+                return "SQ inspection requires one Jetty per Fetch AIV"
+            def read_device(address, size):
+                blob = ctypes.create_string_buffer(size)
+                result = copy(blob, size, address, size, 2)
+                if result:
+                    raise RuntimeError(f"aclrtMemcpy={result}")
+                return blob.raw
+
+            try:
+                entity_bytes, queue_bytes, wqe_bytes = 192, 64, 64
+                entities = read_device(resources["device_channel_entity"], fetch_cores * entity_bytes)
+                queues = read_device(resources["device_queue_state"], fetch_cores * queue_bytes)
+                receipts = fetch.completion[:(batch + size - 1) // size, :, 2].cpu().tolist()
+                requested = set(wanted_slots)
+                observed = {}
+                for core in range(fetch_cores):
+                    entity = core * entity_bytes
+                    remote_base = struct.unpack_from("<Q", entities, entity + 8)[0]
+                    sq_base = struct.unpack_from("<Q", entities, entity + 56)[0]
+                    depth = struct.unpack_from("<I", entities, entity + 76)[0]
+                    registered = struct.unpack_from("<Q", entities, entity + 136)[0]
+                    head = struct.unpack_from("<Q", queues, core * queue_bytes + 8)[0]
+                    begin = head - sum(wave[core] for wave in receipts[round_index:])
+                    end = begin + receipts[round_index][core]
+                    if not depth or begin < max(0, head - depth):
+                        return "the selected round has wrapped out of the current SQ"
+                    ring = read_device(sq_base, depth * wqe_bytes)
+                    for ordinal in range(begin, end):
+                        wqe = ordinal % depth * wqe_bytes
+                        remote = struct.unpack_from("<Q", ring, wqe + 40)[0]
+                        length = struct.unpack_from("<I", ring, wqe + 48)[0]
+                        local = struct.unpack_from("<Q", ring, wqe + 56)[0]
+                        slot, misalignment = divmod(local - output_address, TOKEN_BYTES)
+                        if not misalignment and slot in requested:
+                            observed.setdefault(slot, []).append((remote - registered + remote_base, length))
+                expected = dict(zip(wanted_slots, wanted_addresses))
+                return dict(found=len(observed),
+                            wrong_source=sum(all(source != expected[slot] for source, _ in entries)
+                                             for slot, entries in observed.items()),
+                            wrong_length=sum(any(length != TOKEN_BYTES for _, length in entries)
+                                             for entries in observed.values()),
+                            duplicated=sum(len(entries) > 1 for entries in observed.values()))
+            except (RuntimeError, struct.error) as error:
+                return f"SQ inspection unavailable ({error})"
 
         def check_status(phase):
             counts = misses[:, 0].cpu().tolist()
@@ -771,6 +821,11 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 round_plan = fetch.compact_remote.flatten().narrow(
                     0, round_first * QUERIES * TOPK, (min(batch, round_first + size) - round_first) * QUERIES * TOPK)
                 round_slots = fetch.compact_slots.flatten().narrow(0, round_first * QUERIES * TOPK, round_plan.numel())
+                compact_base = round_first * QUERIES * TOPK + start
+                direct_indices = fetch.indices.flatten()[compact_base:compact_base + count].cpu()
+                direct_offsets = fetch.offsets.flatten()[compact_base:compact_base + count].cpu()
+                indices_ok = torch.equal(direct_indices, torch.arange(start, start + count, dtype=torch.int32))
+                offsets_ok = not bool(direct_offsets.any())
                 ids = tokens[row].flatten()[:count].cpu().long()
                 assigned = destinations[row].flatten()[:count].cpu().long()
                 expected_slots = physical_slots(row, assigned) * slot_step
@@ -783,6 +838,11 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 plan_remote = fetch.remote[row, :count].cpu()
                 completed = fetch.completion[round_index, :, 1:3].cpu().tolist()
                 first_bad = torch.where(wrong)[0][:8]
+                wrong_slots = set((physical[wrong] * slot_step).tolist())
+                bad_reads = [(slot_id, address) for slot_id, address in
+                             zip(expected_slots.tolist(), expected_addresses.tolist()) if slot_id in wrong_slots]
+                sampled_slots, sampled_addresses = map(list, zip(*bad_reads)) if bad_reads else ([], [])
+                sq_check = inspect_fetch_sq(round_index, sampled_slots, sampled_addresses)
                 bad_items = list(zip(token[first_bad].tolist(), slot[first_bad].tolist()))
                 raise AssertionError(
                     f"row {row} fetched KV differs for {int(wrong.sum())}/{token.numel()} entries; "
@@ -790,8 +850,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     f"HBM plan source={torch.equal(plan_remote, expected_addresses)}, "
                     f"destination={torch.equal(plan_slots, expected_slots)}; "
                     f"Direct compact source={torch.equal(round_plan[packed].cpu(), plan_remote)}, "
-                    f"destination={torch.equal(round_slots[packed].cpu().long(), plan_slots)}; "
-                    f"Fetch receipts (error, reads)={completed}"
+                    f"destination={torch.equal(round_slots[packed].cpu().long(), plan_slots)}, "
+                    f"indices={indices_ok}, offsets={offsets_ok}; "
+                    f"Fetch receipts (error, reads)={completed}; bad miss slots={len(bad_reads)}, SQ={sq_check}"
                 )
             unique_tokens = hot_tokens.unique()
             assigned = final_map[row][unique_tokens].long()
