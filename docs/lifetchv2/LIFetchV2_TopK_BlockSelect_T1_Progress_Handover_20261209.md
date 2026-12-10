@@ -134,8 +134,8 @@ TopK Select 独立通过后，再与 hostIP-16 PostGroup 动态调度结果交�
 
 - 仓库：`zxdgongjue-spec/KVIP`
 - 分支：`experiment/main-nextgen-topk-cutoff-prefilter-20261209`
-- 当前 HEAD：`564189585864cca4bf954f4ff14d00bcb8756f3d`
-- 相对上一源码基线 `a6fdb30b7b24f831b5b8a02db700b5ded3692601`：ahead 1，唯一提交是本进展文档（docs-only），没有代码提交。
+- 最近一次已验证的代码树基线（不含后续 docs-only 进展提交）：`564189585864cca4bf954f4ff14d00bcb8756f3d`
+- 该代码树基线相对 `a6fdb30b7b24f831b5b8a02db700b5ded3692601` 没有算子源码修改；之后的分支提交仅更新本阶段交接文档。应用 D9-A 前应先 fast-forward 到远端分支最新 tip，再检查工作区和代码文件未被意外修改。
 - 用户机器验证：分支已切换并与 origin 同步；`git status --short` 为空；低层 Selector 文件的工作树 hash 与 HEAD blob 一致。
 - 环境基线仍为 KVAF `54b5fd0`、CANN 9.2.1、Python 3.12.13、NPU device 4。
 - D7 compaction-only / forced-native-fallback / BS1：BUILD_RC=0、NPU_RC=0、RESTORE_RC=0，Correctness PASS。该报告的 serial/fused 样本数均为 0，故没有可用性能数据；31.4s 是 worker elapsed，不是 kernel latency。
@@ -232,7 +232,7 @@ VF 函数中的向量操作可能尚未在标量读取 cycle counter 前完成�
 
 ### 14.6 D9-A 验收门
 
-1. 源码 guard：HEAD 必须是 `564189585864cca4bf954f4ff14d00bcb8756f3d`，工作树干净。
+1. 源码 guard：先同步远端分支最新 tip，确认工作树干净；确认六个目标源码/测试文件相对代码树基线 `564189585864cca4bf954f4ff14d00bcb8756f3d` 没有非预期修改。
 2. 只修改上表六个文件，不改 Score 分核、PostGroup 调度算法、Prefetch、URMA、KVAF。
 3. CANN 9.2.1 仅构建 LIFetchV2。
 4. 先跑 BS1、visible length > 2048 的 correctness；再跑 BS4 多 Chunk 变长 correctness。
@@ -246,6 +246,6 @@ D9-A 完成后再依次执行 D9-B（GT/EQ）、D9-C（FindValue）、D9-D（Rem
 
 **当前状态：低层调用链和现有计时通道已确认；D9-A 的目标函数、数据槽和诊断 replay 入口已明确；尚未实施 D9-A 计时 patch。**
 
-下一步不是重试旧的 assertion patch，也不是修改 TopK 算法，而是基于当前 HEAD `564189585864cca4bf954f4ff14d00bcb8756f3d` 实施上述四阶段诊断计时，并首先审计 `PostTrace` 结构体扩容与 Python trace stride 的一致性。
+下一步不是重试旧的 assertion patch，也不是修改 TopK 算法，而是在同步远端文档提交后、保持代码树基线 `564189585864cca4bf954f4ff14d00bcb8756f3d` 不变的前提下，实施上述四阶段诊断计时，并首先审计 `PostTrace` 结构体扩容与 Python trace stride 的一致性。
 
 本节为 2026-12-10 状态更新；若与前文中的旧 HEAD / “D9-A 尚待低层调用链审计”描述冲突，以本节当前状态为准。
