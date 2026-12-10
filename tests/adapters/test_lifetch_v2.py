@@ -21,7 +21,7 @@ class GraphRowOwnersTest(unittest.TestCase):
 class StateBindingTest(unittest.TestCase):
     def test_service_passes_original_model_inputs_and_strides(self):
         from types import SimpleNamespace
-        from unittest.mock import Mock
+        from unittest.mock import Mock, patch
 
         import torch
 
@@ -34,18 +34,19 @@ class StateBindingTest(unittest.TestCase):
         sources = torch.tensor([2, 0, 1, 0], dtype=torch.int32)
         selector = SimpleNamespace(
             torch=torch, bindings=bindings, owner_state=owner_state, plan=SimpleNamespace(binding=gather),
-            workspace=SimpleNamespace(launch=launch, fetch=SimpleNamespace(cores=4)),
-            fetch_binding=bindings,
+            workspace=SimpleNamespace(launch=launch, device="npu:0"),
+            gather_bounds=bindings,
             inputs=SimpleNamespace(batch=2, index_heads=32, row_sources=sources),
             tail_bounds=torch.empty((2, 4), dtype=torch.int32)[:, 2:],
             keys=query, scales=scale,
-            lease=SimpleNamespace(check_stream=lambda: SimpleNamespace(npu_stream=91)),
             history=4096, aics=32, lanes=8,
         )
-        binding.V2Selector.select_decode(selector, query, weights, SimpleNamespace(block_table=pages), scale)
+        with patch.object(torch, "npu", SimpleNamespace(current_stream=lambda _: SimpleNamespace(npu_stream=91)),
+                          create=True):
+            binding.V2Selector.select_decode(selector, query, weights, SimpleNamespace(block_table=pages), scale)
         launch.assert_called_once_with(91, bindings.data_ptr(), gather.data_ptr(), owner_state.data_ptr(),
                                        query.data_ptr(), weights.data_ptr(), scale.data_ptr(), pages.data_ptr(),
-                                       sources.data_ptr(), 160, 8, 4, 2, 4, 4096, 32, 8, bindings.data_ptr(), 4)
+                                       sources.data_ptr(), 160, 8, 4, 2, 4, 4096, 32, 8, bindings.data_ptr(), 0)
 
     def test_follower_descriptor_binding_uses_distinct_columns(self):
         from types import SimpleNamespace
@@ -77,8 +78,8 @@ class StateBindingTest(unittest.TestCase):
             fused_history=256,
             fused_index_caches=((torch.empty((2, 128, 1, 128), dtype=torch.float8_e4m3fn),
                                  torch.empty((2, 128, 1, 1), dtype=torch.float32)),),
-            pool=NS(max_requests=3, names=("target",), views={"target": NS(token_to_slot=forward, slot_to_token=inverse)}),
-            plan_members={0: (0,)}, plan_rows={0: 0}, map_groups={0: 0},
+            pool=NS(device="cpu", max_requests=3, names=("target",), views={"target": NS(token_to_slot=forward, slot_to_token=inverse)}),
+            group_count=2, qcap=2, plan_members={0: (0,)}, plan_rows={0: 0}, map_groups={0: 0},
             slot_capacity=256, history_capacity=128, fused_setup=NS(aics=16),
             abc_descriptors=torch.zeros((1, 2, 4), dtype=torch.int32),
             spare_slots=torch.zeros((1, 2, 128), dtype=torch.int32),
@@ -93,7 +94,7 @@ class StateBindingTest(unittest.TestCase):
         workspace = NS(lanes=8, device="cpu", scores=scratch, ready=scratch, pending=scratch,
                        tokens=scratch, destinations=scratch, status=scratch, misses=scratch, post_state=scratch)
         selector = binding.V2Selector(
-            torch, policy, workspace, inputs, 0, NS(runtime=NS(batch_get_token_bytes=656)), scratch
+            torch, policy, workspace, inputs, 0, NS(batch_get_token_bytes=656), scratch
         )
         state = selector.owner_state.tolist()
         self.assertEqual(state[1], addresses.stride(0) | (3 << 30) | (256 << 32))

@@ -83,16 +83,11 @@ class V2Workspace:
         ):
             raise ValueError("Unsupported LIFetchV2 service geometry")
         self.device = policy.pool.device
-        fetch_cores = min(4, setup.workers, 2 * (aics - 3))
-        if fetch_cores < 1:
-            raise ValueError("LIFetchV2 requires AIC capacity for score, Post and Fetch")
-        self.fetch = FetchWorkspace(torch, batch, fetch_cores, self.device)
-        max_post_groups = (aics - (fetch_cores + 1) // 2 - 1) // 2
-        self.lanes = min(16, 4 * batch, 4 * max_post_groups)
+        self.lanes = min(16, 4 * batch, 4 * ((aics - 1) // 2))
         self.inputs_by_batch = {
             batch: QueryInputs(torch, batch, self.device, index_heads=index_heads, model_layout=True),
         }
-        self.fetch_bindings = {}
+        self.gather_bounds = {}
         self.launch = None
 
         def empty(*shape, dtype=torch.int32):
@@ -112,10 +107,7 @@ class V2Workspace:
         return sum(
             value.numel() * value.element_size()
             for value in vars(self).values() if hasattr(value, "element_size")
-        ) + sum(inputs.nbytes for inputs in self.inputs_by_batch.values()) + sum(
-            value.numel() * value.element_size()
-            for value in vars(self.fetch).values() if hasattr(value, "element_size")
-        )
+        ) + sum(inputs.nbytes for inputs in self.inputs_by_batch.values())
 
 
 class FollowerPlan:
@@ -136,7 +128,7 @@ class FollowerPlan:
 
 
 class V2Selector(VllmIndexSelector):
-    def __init__(self, torch, policy, workspace, inputs, group, lease, fetch_binding):
+    def __init__(self, torch, policy, workspace, inputs, group, runtime, gather_bounds):
         self.torch, self.inputs = torch, inputs
         self.paged_target = bool(policy.resident_threshold)
         self.storage = None  # The model's indexer owns and fills the paged cache.
@@ -153,9 +145,8 @@ class V2Selector(VllmIndexSelector):
         self.positions = None
         self.plans = None
         self.attention_indices = None
-        self.lease = lease
         self.workspace = workspace
-        self.plan = FollowerPlan(torch, policy, group, inputs.batch) if len(policy.plan_members[group]) > 1 else None
+        self.plan = FollowerPlan(torch, policy, group, inputs.batch)
         self.owner_count = policy.pool.max_requests
         self.output_stride = policy.slot_capacity
         self.aics = policy.fused_setup.aics
@@ -202,10 +193,10 @@ class V2Selector(VllmIndexSelector):
              address_stride | (min(history, forward.shape[1]) << 32),
              inputs.model_output_rows.data_ptr(), self.logical.data_ptr(), self.physical.data_ptr(),
              self.sfa.data_ptr() if width != 1 else 0, self.errors.data_ptr(), width | (lane << 32),
-             *page_words, packed_width * lease.runtime.batch_get_token_bytes],
+             *page_words, packed_width * runtime.batch_get_token_bytes],
             dtype=torch.int64, device=workspace.device,
         )
-        self.fetch_binding = fetch_binding
+        self.gather_bounds = gather_bounds
         fields = (
             None, self.keys, None, None, self.scales,
             inputs.query_lengths, inputs.key_lengths, None,
@@ -216,7 +207,7 @@ class V2Selector(VllmIndexSelector):
         )
         words = [tensor.data_ptr() if tensor is not None else 0 for tensor in fields]
         words.extend((
-            lease.runtime.batch_get_token_bytes | (self.output_stride << 32),
+            runtime.batch_get_token_bytes | (self.output_stride << 32),
             resident | (self.lru.shape[1] << 32),
             self.lru_bitmap.data_ptr(), self.row_owners.data_ptr(), self.tail_bounds.data_ptr(), policy.hbm.strides[group],
         ))
@@ -270,9 +261,9 @@ class V2Selector(VllmIndexSelector):
     def select_decode(self, query, weights, metadata, query_scale):
         inputs, ws = self.inputs, self.workspace
         batch = inputs.batch
-        stream = self.lease.check_stream()
+        stream = self.torch.npu.current_stream(ws.device)
         geometry = (batch, BATCH_PER_ROUND, self.history, self.aics, self.lanes)
-        gather = self.plan.binding.data_ptr() if self.plan is not None else None
+        gather = self.plan.binding.data_ptr()
         pages = metadata.block_table
         if not (query_scale is not None and query.dtype == self.keys.dtype
                 and weights.dtype == self.torch.bfloat16 and query_scale.dtype == self.scales.dtype
@@ -285,7 +276,7 @@ class V2Selector(VllmIndexSelector):
                          self.owner_state.data_ptr(), query.data_ptr(), weights.data_ptr(),
                          query_scale.data_ptr(), pages.data_ptr(), inputs.row_sources.data_ptr(),
                          weights.stride(0), pages.stride(0), self.tail_bounds.stride(0), *geometry,
-                         self.fetch_binding.data_ptr(), ws.fetch.cores)
+                         self.gather_bounds.data_ptr(), 0)
         if code:
             raise RuntimeError(
                 f"LIFetchV2 launch failed: native={code} batch={batch} history={self.history} "
@@ -296,11 +287,10 @@ class V2Selector(VllmIndexSelector):
         return self.sfa[:token_count]
 
 
-def bind_v2_selectors(torch, policy, config, batch, *, bind_runtime):
+def bind_v2_selectors(torch, policy, config, batch):
     setup, ws = policy.fused_setup, policy.fused_workspace
     cache_dir = Path(config.build_dir) / "lifetch"
     if ws.launch is None:
-        (v1_library,) = build_libraries(cache_dir=cache_dir, cann=setup.cann, headers=setup.headers, soc=setup.soc)
         (library,) = build_libraries(cache_dir=cache_dir, cann=setup.cann, headers=setup.headers, soc=setup.soc, operator="lifetchv2")
         bridge = ctypes.CDLL(str(library))
         binding_words = getattr(bridge, "lifetch_v2_binding_words", None)
@@ -316,12 +306,15 @@ def bind_v2_selectors(torch, policy, config, batch, *, bind_runtime):
         for group in policy.plan_layers:
             layer = policy.writer.groups[group]
             output = policy.bytes_outputs[group]
-            lease = bind_runtime(policy.writer, layer.runtime_key, v1_library, output)
-            context = lease.register_output(output)
-            ws.fetch_bindings[group] = ws.fetch.bind(torch, context, output, 1280)
+            runtime = policy.writer.runtimes[layer.runtime_key]
+            region = runtime.remote_region
+            ws.gather_bounds[group] = torch.tensor(
+                [region["base"], region["length"], output.numel() * output.element_size()],
+                dtype=torch.int64, device=ws.device,
+            )
         logging.getLogger("vllm").info(
-            "KVAF decode backend=LIFetchV2 transport=urma groups=%d batch_capacity=%d post_aivs=%d fetch_aivs=%d",
-            len(ws.fetch_bindings), setup.batch, ws.lanes, ws.fetch.cores,
+            "KVAF decode backend=LIFetchV2 transport=urma fetch=aicpu_gather groups=%d batch_capacity=%d post_aivs=%d",
+            len(ws.gather_bounds), setup.batch, ws.lanes,
         )
     if batch not in ws.inputs_by_batch:
         ws.inputs_by_batch[batch] = QueryInputs(
@@ -331,7 +324,7 @@ def bind_v2_selectors(torch, policy, config, batch, *, bind_runtime):
     return {
         group: V2Selector(
             torch, policy, ws, inputs, group,
-            policy.writer.runtimes[policy.writer.groups[group].runtime_key].lease, ws.fetch_bindings[group],
+            policy.writer.runtimes[policy.writer.groups[group].runtime_key], ws.gather_bounds[group],
         )
         for group in policy.plan_layers
     }
