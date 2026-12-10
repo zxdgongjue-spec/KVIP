@@ -700,14 +700,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if posted != sum(first_counts):
                 raise AssertionError(f"KVAF SQ cursors account for {posted} of {sum(first_counts)} misses")
         validate_gather(first_counts, fresh=True)
-        def measure_replays(*, separate_attention=False):
+        def measure_replays(operation=submit):
             nonlocal graph
             capture = torch.npu.Stream(device=device)
             graph = torch.npu.NPUGraph()
             reset()
             stream.synchronize()
             with torch.npu.graph(graph, stream=capture):
-                submit(capture, separate_attention=separate_attention)
+                operation(capture)
             capture.synchronize()
             for _ in range(config.warmup):
                 reset()
@@ -868,7 +868,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             # very same fixture, device buffers and transport registration.
             binding[SFA_BINDING_WORD] = 0
             binding[SFA_DEPENDENCIES_WORD] = 0
-            unfused = timing_summary(measure_replays(separate_attention=True))
+            unfused = timing_summary(measure_replays(partial(submit, separate_attention=True)))
             if check_status("unfused SFA replay") != counts:
                 raise AssertionError("LIFetchV2 + SFA miss counts differ from fused SFA")
             torch.testing.assert_close(attention_output.float().cpu(), attention_reference,
@@ -930,6 +930,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     detail["sfa_tasks"] = decode_sfa_trace(sfa_trace.cpu().tolist(), cores, origin)
                     detail["sfa_overlap"] = sfa_overlap_summary(
                         detail["sfa_tasks"], detail["score_producers"], detail["last_post"] + detail["cq_tail"])
+                    score_cores = cores - lanes // 2
+                    for role, use_score_cores in (("score", True), ("post", False)):
+                        tasks = [task for task in detail["sfa_tasks"]
+                                 if (task["core"] < score_cores) == use_score_cores]
+                        if tasks:
+                            detail.setdefault("sfa_by_role", {})[role] = sfa_overlap_summary(
+                                tasks, detail["score_producers"], detail["last_post"] + detail["cq_tail"])
                 timeline = diagnostic_folder / "v2_core_timeline.html"
                 write_v2_core_timeline(timeline, detail)
                 print(f"V2 per-core timeline: {timeline}", flush=True)
@@ -939,6 +946,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 detail["topk_detail_ticks"] = [
                     [q[9:13] for q in row] for row in trace.cpu().tolist()
                 ]
+            if fused_sfa:
+                def native_sfa_only(_stream):
+                    attention(output, device_slots)
+
+                detail["native_sfa_only_graph"] = timing_summary(measure_replays(native_sfa_only))
+                graph.reset()
+                graph = None
             atomic_json(diagnostic_folder / "v2_timeline.json", detail)
         runtime.end_get_graph(lease, stream, discard_result=True)
         lease = None

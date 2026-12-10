@@ -134,6 +134,13 @@ def summarize_v2(directory, config):
             if "q_span_p50" in sfa:
                 lines.append(f"SFA per-Q p50 (ticks) | wait={sfa['q_wait_p50']} | "
                              f"start-to-write={sfa['q_span_p50']}")
+        for role, stats in trace.get("sfa_by_role", {}).items():
+            lines.append(f"SFA on {role} groups | Q={stats['queries']} | "
+                         f"first start={stats['first_sfa']} | last write={stats['last_sfa']} | "
+                         f"per-Q wait/span p50={stats['q_wait_p50']}/{stats['q_span_p50']} ticks")
+        if native_sfa := trace.get("native_sfa_only_graph"):
+            lines.append(f"Native SFA only graph (µs) | p50={native_sfa['p50_us']:.2f} | "
+                         f"p90={native_sfa['p90_us']:.2f} | N={native_sfa['samples']}")
         if gather := trace.get("follower_gather"):
             lines.append(f"Follower Gather AIV2 spans (ticks): {gather['group_ticks']} | "
                          f"last WQE→Gather done {gather['wqe_to_gather_done_ticks']} | "
