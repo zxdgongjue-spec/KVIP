@@ -102,7 +102,8 @@ def decode_sfa_trace(traces, cores, origin):
             wait, start, end = stamps[:3]
             if not (origin <= wait <= start <= end and end):
                 raise ValueError(f"Invalid SFA timestamps for Q{query + 1}, AIV half {subcore}: {stamps[:3]}")
-            tasks.append(dict(core=query % cores, subcore=subcore, request=query // QUERIES + 1,
+            entry = stamps[3] if len(stamps) > 3 else 0
+            tasks.append(dict(init_at=entry - origin if entry else None, core=query % cores, subcore=subcore, request=query // QUERIES + 1,
                               q=query % QUERIES + 1, wait=wait - origin, start=start - origin,
                               end=end - origin))
     return tasks
@@ -119,6 +120,20 @@ def sfa_overlap_summary(tasks, score_producers, cq_end):
     by_lane = {}
     for task in tasks:
         by_lane.setdefault((task["core"], task["subcore"]), []).append(task)
+    last_score = {}
+    for producer in score_producers:
+        lane = producer["aiv"]
+        last_score[lane] = max(last_score.get(lane, 0), producer["published_at"])
+    handoffs = []
+    for (core, subcore), lane_tasks in by_lane.items():
+        first = min(lane_tasks, key=lambda task: task["wait"])
+        lane = core * 2 + subcore
+        if lane in last_score and first.get("init_at") is not None:
+            handoffs.append(dict(core=core, subcore=subcore,
+                                 score_to_init=first["init_at"] - last_score[lane],
+                                 init_to_wait=first["wait"] - first["init_at"],
+                                 wait_for_kv=first["start"] - first["wait"],
+                                 score_to_sfa=first["start"] - last_score[lane]))
     launch_gaps, launch_gaps_without_wait = [], []
     for lane_tasks in by_lane.values():
         ordered = sorted(lane_tasks, key=lambda task: (task["request"], task["q"]))
@@ -136,6 +151,7 @@ def sfa_overlap_summary(tasks, score_producers, cq_end):
         spans.append(span)
     return dict(
         li_end=li_end, cq_end=cq_end, first_sfa=start, last_sfa=end, queries=len(queries),
+        score_to_sfa_handoffs=handoffs,
         q_started_before_cq=sum(max(task["start"] for task in q) < cq_end for q in queries.values()),
         q_finished_before_cq=sum(max(task["end"] for task in q) <= cq_end for q in queries.values()),
         cores_started_before_cq=len({q[0]["core"] for q in queries.values()
@@ -251,6 +267,17 @@ def write_v2_core_timeline(path, detail):
             f'最后 CQ 前已有 {overlap["cores_started_before_cq"]} 个核组、'
             f'{overlap["q_started_before_cq"]}/{overlap["queries"]} 个 Q 开算。</p>'
         )
+        if handoffs := overlap["score_to_sfa_handoffs"]:
+            rows = "".join(
+                f'<tr><td>{item["core"]}/{item["subcore"]}</td><td>{item["score_to_init"]}</td>'
+                f'<td>{item["init_to_wait"]}</td><td>{item["wait_for_kv"]}</td>'
+                f'<td>{item["score_to_sfa"]}</td></tr>' for item in handoffs
+            )
+            sfa_summary += (
+                '<details><summary>逐 AIV 的 LI → 首 Q 交接（ticks）</summary>'
+                '<table><tr><th>核/半核</th><th>LI 结束到初始化</th><th>初始化到等待</th>'
+                '<th>等待 KV</th><th>LI 结束到 SFA 开始</th></tr>' + rows + '</table></details>'
+            )
     path.write_text(
         '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'

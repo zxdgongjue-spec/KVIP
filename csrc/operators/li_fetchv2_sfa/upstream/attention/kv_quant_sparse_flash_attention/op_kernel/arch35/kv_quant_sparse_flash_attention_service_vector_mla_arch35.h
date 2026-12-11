@@ -53,7 +53,8 @@ public:
     __aicore__ inline QSFAVectorService(){};
     __aicore__ inline void InitVecBlock(TPipe *pipe, const KvQuantSparseFlashAttentionTilingDataMla *__restrict tiling,
                                         CVSharedParams &sharedParams, int32_t aicIdx, uint8_t subBlockIdx,
-                                        __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths)
+                                        __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths,
+                                        bool fullQueries)
     {
         if ASCEND_IS_AIV {
             tilingData = tiling;
@@ -65,7 +66,7 @@ public:
                 cuSeqlensQGm.SetGlobalBuffer((__gm__ int32_t *)actualSeqLengthsQ);
             }
 
-            this->InitCubeVecSharedParams(sharedParams, aicIdx, subBlockIdx);
+            this->InitCubeVecSharedParams(sharedParams, aicIdx, subBlockIdx, fullQueries);
             this->GetExtremeValue(this->negativeFloatScalar);
         }
     }
@@ -152,7 +153,8 @@ private:
     __aicore__ inline void InitSinksBuffer(ConstInfo &qsfaConstInfo);
     __aicore__ inline void CopyFALseToGm(RunInfo &qsfaRunInfo, ConstInfo &qsfaConstInfo);
 #endif
-    __aicore__ inline void InitCubeVecSharedParams(CVSharedParams &sharedParams, int32_t aicIdx, uint8_t subBlockIdx);
+    __aicore__ inline void InitCubeVecSharedParams(CVSharedParams &sharedParams, int32_t aicIdx, uint8_t subBlockIdx,
+                                                  bool fullQueries);
     __aicore__ inline void ComputeNeedInitQSFA(CVSharedParams &sharedParams) const;
     __aicore__ inline void GetExtremeValue(T &negativeScalar);
 
@@ -1077,7 +1079,7 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>
 }
 
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitCubeVecSharedParams(
-    CVSharedParams &sharedParams, int32_t aicIdx, uint8_t subBlockIdx)
+    CVSharedParams &sharedParams, int32_t aicIdx, uint8_t subBlockIdx, bool fullQueries)
 {
     auto &sparseAttnSharedkvBaseParams = this->tilingData->baseParams;
     sharedParams.bSize = sparseAttnSharedkvBaseParams.batchSize;
@@ -1103,7 +1105,9 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>
     sharedParams.isActualSeqLengthsKVNull = sparseAttnSharedkvBaseParams.isActualLenDimsKVNull;
     sharedParams.returnSoftmaxLse = (sparseAttnSharedkvBaseParams.returnSoftmaxLse != 0);
 
-    ComputeNeedInitQSFA(sharedParams);
+    // Fused C8 accepts full Q4 rows with sufficient visible KV for every Q.
+    sharedParams.needInit = 0;
+    if (!fullQueries) ComputeNeedInitQSFA(sharedParams);
 
     if ASCEND_IS_AIV {
         if (subBlockIdx == 0) {
@@ -1623,7 +1627,8 @@ public:
 #endif
     __aicore__ inline void InitVecBlock(TPipe *pipe, const KvQuantSparseFlashAttentionTilingDataMla *__restrict tiling,
                                         CVSharedParams &sharedParams, int32_t aicIdx, uint8_t subBlockIdx,
-                                        __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths) {};
+                                        __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths,
+                                        bool fullQueries) {};
     __aicore__ inline void InitLocalBuffer(TPipe *pipe, ConstInfo &qsfaConstInfo) {}
     __aicore__ inline void UninitLocalBuffer() {}
 

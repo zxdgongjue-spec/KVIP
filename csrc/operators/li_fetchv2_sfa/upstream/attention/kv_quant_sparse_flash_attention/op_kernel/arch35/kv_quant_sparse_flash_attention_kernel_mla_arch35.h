@@ -195,7 +195,7 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
 
     this->pipe = tPipe;
     vecBlock.InitVecBlock(tPipe, this->tilingData, this->sharedParams, this->aicIdx, constInfo.subBlockIdx,
-                          actualSeqLengthsQ, actualSeqLengths);
+                          actualSeqLengthsQ, actualSeqLengths, streaming.state != nullptr);
     if ASCEND_IS_AIV {
         constInfo.bSize = this->sharedParams.bSize;
         constInfo.n2Size = this->sharedParams.n2Size;
@@ -233,7 +233,8 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
 #endif
     if (streaming.state) {
         usedCoreNum = streaming.scoreCores;
-        constInfo.bN2Start = constInfo.gS1Start = 0;
+        constInfo.bN2Start = aicIdx / lifetchv2::kSfaQueries;
+        constInfo.gS1Start = aicIdx % lifetchv2::kSfaQueries;
         constInfo.bN2End = streaming.rows - 1;
         constInfo.gS1End = lifetchv2::kSfaQueries - 1;
     } else {
@@ -618,7 +619,8 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
 
     // 适配分核左闭右开
     uint32_t bIdx = constInfo.bN2End / constInfo.n2Size;
-    uint32_t qsfaActS1Size = GetBalanceActualSeqLengths(actualSeqLengthsQGm, bIdx);
+    uint32_t qsfaActS1Size = streaming.state ? lifetchv2::kSfaQueries :
+        GetBalanceActualSeqLengths(actualSeqLengthsQGm, bIdx);
     uint32_t qsfaGS1max = qsfaActS1Size;
     if (constInfo.gS1End + 1 < qsfaGS1max) {
         /* constInfo.gS1End != gS1max时，gS1End需要往后加一格, bN2End不变 */

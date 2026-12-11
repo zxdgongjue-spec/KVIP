@@ -56,8 +56,12 @@ __aicore__ inline void RunC8Attention(const __gm__ ScoreBindings* score,
 #endif
 #undef KVIP_C8_SFA_TYPES
     BaseApi::KvQuantSparseFlashAttentionMla<Cube, Vector> kernel;
-    kernel.SetStreaming({reinterpret_cast<__gm__ uint32_t*>(score->sfaDependencies),
-        reinterpret_cast<__gm__ uint64_t*>(binding->trace), schedule.batch, schedule.fetchAivs, cores});
+    const SfaHandoff handoff{reinterpret_cast<__gm__ uint32_t*>(score->sfaDependencies),
+        reinterpret_cast<__gm__ uint64_t*>(binding->trace), schedule.batch, schedule.fetchAivs, cores};
+    kernel.SetStreaming(handoff);
+    if ASCEND_IS_AIV {
+        handoff.Stamp(GetBlockIdx() / kVectorsPerCube, 3);
+    }
     auto kv = reinterpret_cast<GM_ADDR>(fetch->output);
     kernel.Init(reinterpret_cast<GM_ADDR>(binding->query), kv, kv,
         reinterpret_cast<GM_ADDR>(score->outputSlots), nullptr, nullptr,
