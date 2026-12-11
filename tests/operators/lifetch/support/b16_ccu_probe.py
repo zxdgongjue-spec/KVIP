@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pair LIFetchV2's fused four-AIV fetch with two device-plan CCU variants."""
+"""Compare embedded AIV Fetch with whole-batch and pipelined CCU graphs."""
 import argparse
 from dataclasses import fields, replace
 import hashlib
@@ -14,6 +14,11 @@ from reporting import atomic_json, timing_summary
 from workloads import BLOCK, QUERIES, ROOT, TOKEN_BYTES, TOPK, ReplayPagePlan, ReplayRound, ReplaySequence
 
 ARMS = ("aiv", "ccu-fixed", "ccu")
+# The resolver2 variant gives the two resolver AIVs room to run alongside
+# the producer MIX. Other CCU variants launch the original 32 AIC / 64 AIV.
+CHUNK_ROWS = {"ccu-serial4": 4, "ccu-overlap4": 4, "ccu-overlap8": 8,
+              "ccu-overlap4-prime2": 4, "ccu-overlap4-resolver2": 4}
+OPTIMIZE_ARMS = ("aiv", "ccu", *CHUNK_ROWS)
 CALLS = 10
 QUERY_DIGEST_FIELDS = ("selected_sha256", "logical_kv_sha256", "topk_order_sha256", "physical_slots_sha256")
 
@@ -112,6 +117,12 @@ class Probe:
     def __init__(self, arm):
         self.arm = arm
         self.uses_ccu = arm != "aiv"
+        self.chunk_rows = CHUNK_ROWS.get(arm, 0)
+        self.producer_aics = 31 if arm == "ccu-overlap4-resolver2" else 32
+        self.serial_chunks = arm == "ccu-serial4"
+        self.prime_waves = 2 if arm == "ccu-overlap4-prime2" else 8
+        self.collect_diagnostics = False
+        self.diagnostic = None
         self.checks = []
         self.query_evidence = []
         self.cache_evidence = []
@@ -217,15 +228,18 @@ def run_case(args):
     seeded = max(map(len, captured_residency(replay)))
     resident = (max(replay.geometry["output_stride"], seeded + QUERIES * TOPK) + BLOCK - 1) // BLOCK * BLOCK
     probe = Probe(args.arm)
+    probe.collect_diagnostics = args.diagnostics
     config = SimpleNamespace(device=args.device, kvaf_root=sdk, kvaf_server=args.peer, library=library,
                              batch=args.batch, history=replay.geometry["history"], resident=resident,
-                             batch_per_round=4, aic_count=32, post_aiv_count=16,
-                             fetch_aiv_count=0 if args.arm == "ccu" else 4, fetch_jettys_per_core=1,
+                             batch_per_round=4, aic_count=probe.producer_aics, post_aiv_count=16,
+                             fetch_aiv_count=4 if args.arm in ("aiv", "ccu-fixed") else 0, fetch_jettys_per_core=1,
                              fetch_pipeline_depth=4, fetch_submit_gap_ticks=0, fetch_inflight_total=1280,
                              iterations=CALLS, warmup=2, ccu_probe=probe)
     if probe.uses_ccu:
         expected = dict(KVAF_CCU_EXEC_MODE="loop", KVAF_CCU_RESOLVER="aiv", KVAF_CCU_AIV_CORES="2",
                         KVAF_CCU_PIPELINE="1", KVAF_CCU_WORKERS="0")
+        if args.diagnostics or probe.chunk_rows:
+            os.environ["KVAF_CCU_PIPELINE_PRIME_WAVES"] = str(probe.prime_waves)
         for key, value in expected.items():
             if os.environ.setdefault(key, value) != value:
                 raise ValueError(f"{key} must be {value} for this paired probe")
@@ -250,7 +264,8 @@ def run_case(args):
     atomic_json(args.out, dict(arm=args.arm, identity=identity, correctness="PASS", timing=timing,
                                checked=probe.checks, query_evidence=probe.query_evidence, cache_evidence=probe.cache_evidence,
                                retained_gets=0, reads=reads, payload_bytes=reads * TOKEN_BYTES,
-                               execution="one same-stream full graph per event pair"))
+                               chunk_rows=probe.chunk_rows, producer_aics=probe.producer_aics, prime_waves=probe.prime_waves if probe.uses_ccu else None,
+                               diagnostic=probe.diagnostic, execution="one complete graph per event pair"))
     print(f"RESULT arm={args.arm} reads={reads} checked={CALLS}/{CALLS} retained_reads=0 "
           f"graph_mean/P50_us={timing['mean_us']:.2f}/{timing['p50_us']:.2f} correctness=PASS", flush=True)
 
@@ -348,11 +363,48 @@ def compare(records):
                 correctness="PASS" if verified else "INCONCLUSIVE")
 
 
+def compare_optimization(records):
+    if tuple(record["arm"] for record in records) != OPTIMIZE_ARMS:
+        raise ValueError(f"Expected ordered optimization arms {OPTIMIZE_ARMS}")
+    reference = records[0]
+    timings = {r["arm"]: validate_record(r, reference) for r in records}
+    for record in records:
+        settings = Probe(record["arm"])
+        expected = {"chunk_rows": settings.chunk_rows, "producer_aics": settings.producer_aics,
+                    "prime_waves": settings.prime_waves if settings.uses_ccu else None}
+        for key, value in expected.items():
+            if key not in record or record[key] != value:
+                raise ValueError(f"{settings.arm}: expected {key}={value}")
+        if "query_evidence" not in record or "cache_evidence" not in record:
+            raise ValueError(f"{settings.arm}: optimization requires per-query and live cache evidence")
+    evidence = {r["arm"]: compare_outputs(reference, r) for r in records[1:]}
+    comparisons = {}
+    for arm in CHUNK_ROWS:
+        item = timings[arm]
+        comparisons[arm] = dict(
+            versus_aiv_mean_saved_us=timings["aiv"]["mean_us"] - item["mean_us"],
+            versus_aiv_p50_saved_us=timings["aiv"]["p50_us"] - item["p50_us"],
+            versus_ccu_mean_saved_us=timings["ccu"]["mean_us"] - item["mean_us"],
+            versus_ccu_p50_saved_us=timings["ccu"]["p50_us"] - item["p50_us"])
+    return dict(identity=reference["identity"], timing=timings, reads=reference["reads"],
+                output_checks=evidence, comparison=comparisons, correctness="PASS",
+                # Ordered decisions for diagnosing the net cost of splitting, overlap and priming.
+                split_cost_mean_us=timings["ccu-serial4"]["mean_us"] - timings["ccu"]["mean_us"],
+                overlap_saved_mean_us=timings["ccu-serial4"]["mean_us"] - timings["ccu-overlap4"]["mean_us"],
+                prime_saved_mean_us=timings["ccu-overlap4"]["mean_us"] - timings["ccu-overlap4-prime2"]["mean_us"],
+                resolver_room_saved_mean_us=(timings["ccu-overlap4"]["mean_us"]
+                                             - timings["ccu-overlap4-resolver2"]["mean_us"]),
+                beat_aiv=[arm for arm, d in comparisons.items()
+                          if d["versus_aiv_mean_saved_us"] > 0 and d["versus_aiv_p50_saved_us"] > 0],
+                beat_original_ccu=[arm for arm, d in comparisons.items()
+                                   if d["versus_ccu_mean_saved_us"] > 0 and d["versus_ccu_p50_saved_us"] > 0])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
-    run.add_argument("--arm", choices=ARMS, required=True)
+    run.add_argument("--arm", choices=(*ARMS, *CHUNK_ROWS), required=True)
     run.add_argument("--snapshot", type=Path, required=True)
     run.add_argument("--group", choices=(4, 7), type=int, required=True)
     run.add_argument("--batch", choices=(20,), type=int, required=True)
@@ -361,16 +413,34 @@ def main():
     run.add_argument("--device", type=int, default=0)
     run.add_argument("--donor-phase", choices=range(4), type=int, default=2)
     run.add_argument("--out", type=Path, required=True)
+    run.add_argument("--diagnostics", action="store_true")
     report = sub.add_parser("compare")
     report.add_argument("records", type=Path, nargs=3)
     report.add_argument("--out", type=Path)
     report.add_argument("--require-logical-match", action="store_true")
+    optimize = sub.add_parser("compare-optimization")
+    optimize.add_argument("records", type=Path, nargs=len(OPTIMIZE_ARMS))
+    optimize.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "run":
         run_case(args)
         return
     try:
-        result = compare([json.loads(path.read_text()) for path in args.records])
+        records = [json.loads(path.read_text()) for path in args.records]
+        if args.command == "compare-optimization":
+            result = compare_optimization(records)
+            atomic_json(args.out, result)
+            for arm, values in result["comparison"].items():
+                print(f"OPTIMIZATION arm={arm} " + " ".join(f"{k}={v:.2f}" for k, v in values.items()))
+            print(f"ABLATION split_cost_mean_us={result['split_cost_mean_us']:.2f} "
+                  f"overlap_saved_mean_us={result['overlap_saved_mean_us']:.2f} "
+                  f"prime_saved_mean_us={result['prime_saved_mean_us']:.2f} "
+                  f"resolver_room_saved_mean_us={result['resolver_room_saved_mean_us']:.2f}")
+            print("TARGET metric=mean_and_p50 beat_aiv=" + (",".join(result["beat_aiv"]) or "NONE")
+                  + " beat_original_ccu=" + (",".join(result["beat_original_ccu"]) or "NONE")
+                  + " logical_output_match=MATCH correctness=PASS")
+            return
+        result = compare(records)
     except (KeyError, TypeError, ValueError, OSError) as exc:
         raise SystemExit(f"COMPARE FAILED: {exc}") from exc
     if args.out:

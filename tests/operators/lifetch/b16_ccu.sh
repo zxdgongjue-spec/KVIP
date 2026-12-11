@@ -7,7 +7,7 @@ work=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-thres
 probe="$support/b16_ccu_probe.py"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 usage() {
-    echo "Usage: bash $0 PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR" >&2
+    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR" >&2
     exit 2
 }
 find_python() {
@@ -21,6 +21,8 @@ find_python() {
     return 1
 }
 
+standard_arms=(aiv ccu-fixed ccu)
+optimization_arms=(aiv ccu ccu-serial4 ccu-overlap4 ccu-overlap8 ccu-overlap4-prime2 ccu-overlap4-resolver2)
 mode=
 case ${1:-} in
     --compare|--resume)
@@ -36,12 +38,20 @@ case ${1:-} in
         fi
         [[ -d "$prior" ]] || { echo "Run directory missing: $prior" >&2; exit 1; }
         prior=$(cd "$prior" && pwd)
-        for arm in aiv ccu-fixed ccu; do
+        archived_arms=("${standard_arms[@]}")
+        report=compare
+        if [[ -e "$prior/ccu-serial4.log" || -e "$prior/ccu-serial4.json" ]]; then
+            archived_arms=("${optimization_arms[@]}")
+            report=compare-optimization
+        fi
+        compare_args=("$report")
+        for arm in "${archived_arms[@]}"; do
             [[ -s "$prior/$arm.json" ]] || { echo "Missing result: $prior/$arm.json" >&2; exit 1; }
+            compare_args+=("$prior/$arm.json")
         done
         py=$(find_python 'import numpy') || { echo "Comparison requires Python with NumPy; set PEER_REPLAY_PYTHON" >&2; exit 1; }
-        compare_args=(compare "$prior/aiv.json" "$prior/ccu-fixed.json" "$prior/ccu.json" --out "$prior/compare.json")
-        if [[ $mode == --resume ]]; then compare_args+=(--require-logical-match); fi
+        compare_args+=(--out "$prior/compare.json")
+        if [[ $mode == --resume && $report == compare ]]; then compare_args+=(--require-logical-match); fi
         if "$py" "$probe" "${compare_args[@]}"; then
             echo "COMPARE_JSON=$prior/compare.json"
             exit 0
@@ -66,6 +76,7 @@ case ${1:-} in
         export CCU_LIFETCH_INPUT="$snapshot"
         echo "RESUME previous=$prior physical_NPU=$card snapshot=$snapshot"
         ;;
+    --optimize) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
     [0-7]) [[ $# == 1 ]] || usage; card=$1 ;;
     *) usage ;;
 esac
@@ -221,12 +232,20 @@ export KVAF_CCU_VERBOSE=1
 
 args=(--snapshot "$snapshot" --group 7 --batch 20 --donor-phase 2 --kvaf-root "$src" --peer "$peer" --device 0)
 echo "TEST kvip=$(git -C "$repo" rev-parse HEAD) kvaf=$revision peer=$peer physical_NPU=$card"
-for arm in aiv ccu-fixed ccu; do
+arms=("${standard_arms[@]}")
+if [[ $mode == --optimize ]]; then
+    arms=("${optimization_arms[@]}")
+    args+=(--diagnostics)
+fi
+records=()
+for arm in "${arms[@]}"; do
+    records+=("$run/$arm.json")
     stage=$arm
     echo "RUN arm=$arm LOG=$run/$arm.log"
     if "$py" -X faulthandler "$probe" run --arm "$arm" "${args[@]}" --out "$run/$arm.json" >"$run/$arm.log" 2>&1; then
         grep -E '^\[KVAF_CCU\] (DRIVER_API|READY) ' "$run/$arm.log" || true
         grep '^RESULT ' "$run/$arm.log"
+        if [[ $mode == --optimize ]]; then grep '^STAGE ' "$run/$arm.log" || true; fi
     else
         rc=$?
         tail -45 "$run/$arm.log" >&2
@@ -235,7 +254,11 @@ for arm in aiv ccu-fixed ccu; do
     fi
 done
 stage=compare
-compare_args=(compare "$run/aiv.json" "$run/ccu-fixed.json" "$run/ccu.json" --out "$run/compare.json")
+if [[ $mode == --optimize ]]; then
+    compare_args=(compare-optimization "${records[@]}" --out "$run/compare.json")
+else
+    compare_args=(compare "${records[@]}" --out "$run/compare.json")
+fi
 if [[ ${mode:-} == --resume ]]; then
     "$py" - "$prior/aiv.json" "$run/aiv.json" <<'PYTHON'
 import json

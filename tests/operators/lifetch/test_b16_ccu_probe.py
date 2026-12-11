@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from b16_ccu_probe import ARMS, CALLS, Probe, ReplayRound, compare, expand_bs20
+from b16_ccu_probe import ARMS, CALLS, OPTIMIZE_ARMS, Probe, ReplayRound, compare, compare_optimization, expand_bs20
 
 
 def test_donor_phase_two_preserves_page_sharing_within_each_bank():
@@ -158,3 +158,43 @@ def test_compare_accepts_query_reordering_and_live_slot_permutations():
     del arm["cache_evidence"]
     with pytest.raises(ValueError, match="ccu-fixed: incomplete logical evidence"):
         compare(records)
+
+
+def optimization_records():
+    baseline = comparison_records(logical=True)[0]
+    # One candidate wins on median alone, another wins on mean alone.
+    timings = [[90.] * CALLS, [120.] * CALLS, [145.] * CALLS, [70.] * 9 + [300.],
+               [30.] * 4 + [100.] * 6, [79.] * CALLS, [81.] * CALLS]
+    assert len(timings) == len(OPTIMIZE_ARMS)
+    records = []
+    for arm, samples in zip(OPTIMIZE_ARMS, timings):
+        settings = Probe(arm)
+        records.append(dict(deepcopy(baseline), arm=arm, timing={"samples_us": samples},
+                            chunk_rows=settings.chunk_rows, producer_aics=settings.producer_aics,
+                            prime_waves=settings.prime_waves if settings.uses_ccu else None))
+    return records
+
+
+def test_optimization_target_requires_both_timings_and_correct_logical_values():
+    records = optimization_records()
+    result = compare_optimization(records)
+    assert result["beat_aiv"] == ["ccu-overlap4-prime2", "ccu-overlap4-resolver2"]
+    assert result["beat_original_ccu"] == list(OPTIMIZE_ARMS[3:])
+    assert result["split_cost_mean_us"] == 25
+    assert result["overlap_saved_mean_us"] == 52
+    assert result["prime_saved_mean_us"] == 14
+    assert result["resolver_room_saved_mean_us"] == 12
+    records[-1]["query_evidence"][-1][1][0]["logical_kv_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="logical_kv_sha256 differs"):
+        compare_optimization(records)
+
+
+def test_optimization_rejects_missing_evidence_and_mislabeled_schedule():
+    records = optimization_records()
+    records[-1]["producer_aics"] = 32
+    with pytest.raises(ValueError, match="expected producer_aics=31"):
+        compare_optimization(records)
+    records[-1]["producer_aics"] = 31
+    del records[0]["query_evidence"], records[0]["cache_evidence"]
+    with pytest.raises(ValueError, match="per-query and live cache evidence"):
+        compare_optimization(records)

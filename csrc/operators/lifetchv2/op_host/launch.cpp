@@ -5,10 +5,10 @@
 extern "C" uint32_t aclrtlaunch_lifetch_v2(
     uint32_t blockDim, void* stream, void* bindings, void* gather, void* ownerState, uint32_t batch,
     uint32_t batchPerRound, uint32_t history, uint32_t postAivs, void* query, void* weights,
-    void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride, uint32_t tailStride, void* fetch, uint32_t fetchAivs);
+    void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride, uint32_t tailStride, void* fetch, uint32_t fetchAivs, uint32_t firstRound, uint32_t endRound);
 
 extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_ready(
-    uint32_t blockDim, void* stream, void* bindings, uint32_t wordsPerRow, uint32_t rows, uint32_t history, void* fetch, uint32_t fetchAivs, void* exportGather);
+    uint32_t blockDim, void* stream, void* bindings, uint32_t wordsPerRow, uint32_t rows, uint32_t history, void* fetch, uint32_t fetchAivs, void* exportGather, uint32_t firstRow);
 
 extern "C" uint32_t lifetch_v2_binding_words() {
     return 32;
@@ -21,22 +21,28 @@ extern "C" uint32_t lifetch_v2_binding_words() {
 static int LaunchModel(
     void* stream, void* bindings, void* gather, void* ownerState, void* query, void* weights,
     void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride, uint32_t tailStride, uint32_t batch,
-    uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs, bool exportOnly) {
+    uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs, bool exportOnly, uint32_t firstRound, uint32_t roundCount) {
     lifetchv2::RoundSchedule schedule;
     if ((rowSources && (!query || !weights || !scale || !pages || weightStride < 32 || !pageStride)) || tailStride < 2 || !bindings || !history || history % 128 || history > 524288 || cubeCores > 32 ||
         (exportOnly ? (!gather || fetch || fetchAivs > 48) : (!fetch || !fetchAivs || fetchAivs > 48)) ||
         !lifetchv2::MakeRoundSchedule(batch, batchPerRound, cubeCores, postAivs, schedule, fetchAivs)) {
         return ACL_ERROR_INVALID_PARAM;
     }
+    const uint32_t rounds = schedule.RoundCount();
+    if (firstRound >= rounds || roundCount > rounds - firstRound) return ACL_ERROR_INVALID_PARAM;
+    const uint32_t endRound = roundCount ? firstRound + roundCount : rounds;
+    const uint32_t firstRow = schedule.FirstRow(firstRound);
+    const uint32_t rows = schedule.PastLastRow(endRound) - firstRow;
     constexpr uint32_t wordsPerFlag = sizeof(uint64_t) / sizeof(uint32_t);
     const uint32_t result = aclrtlaunch_lifetch_v2_reset_ready(
-        batch, stream, bindings, schedule.ReadyWord(1, 0) * wordsPerFlag, batch, history, fetch, fetchAivs, exportOnly ? gather : nullptr);
+        rows, stream, bindings, schedule.ReadyWord(1, 0) * wordsPerFlag, rows, history, fetch, fetchAivs,
+        exportOnly ? gather : nullptr, firstRow);
     if (result != ACL_SUCCESS) {
         return result;
     }
     return static_cast<int>(aclrtlaunch_lifetch_v2(
         cubeCores, stream, bindings, gather, ownerState, batch, batchPerRound, history, postAivs,
-        query, weights, scale, pages, rowSources, weightStride, pageStride, tailStride, fetch, fetchAivs));
+        query, weights, scale, pages, rowSources, weightStride, pageStride, tailStride, fetch, fetchAivs, firstRound, endRound));
 }
 
 extern "C" int lifetch_v2_launch_model_fetch(
@@ -45,7 +51,7 @@ extern "C" int lifetch_v2_launch_model_fetch(
     uint32_t tailStride, uint32_t batch, uint32_t batchPerRound, uint32_t history,
     uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs) {
     return LaunchModel(stream, bindings, gather, ownerState, query, weights, scale, pages, rowSources,
-        weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs, fetch, fetchAivs, false);
+        weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs, fetch, fetchAivs, false, 0, 0);
 }
 
 extern "C" int lifetch_v2_launch_model_export(
@@ -54,5 +60,19 @@ extern "C" int lifetch_v2_launch_model_export(
     uint32_t tailStride, uint32_t batch, uint32_t batchPerRound, uint32_t history,
     uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs) {
     return LaunchModel(stream, bindings, gather, ownerState, query, weights, scale, pages, rowSources,
-        weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs, fetch, fetchAivs, true);
+        weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs, fetch, fetchAivs, true, 0, 0);
+}
+
+// Each block owns a gather binding, descriptor columns and count. ScoreBindings
+// and owner/model views retain the original full-batch coordinates.
+extern "C" int lifetch_v2_launch_model_export_rounds(
+    void* stream, void* bindings, void* gather, void* ownerState, void* query, void* weights,
+    void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride,
+    uint32_t tailStride, uint32_t batch, uint32_t batchPerRound, uint32_t history,
+    uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs,
+    uint32_t firstRound, uint32_t roundCount) {
+    if (!roundCount) return ACL_ERROR_INVALID_PARAM;
+    return LaunchModel(stream, bindings, gather, ownerState, query, weights, scale, pages, rowSources,
+        weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs,
+        fetch, fetchAivs, true, firstRound, roundCount);
 }

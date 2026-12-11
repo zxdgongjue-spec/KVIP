@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -10,10 +11,15 @@ namespace {
 unsigned resets = 0, launches = 0;
 void* resetPlan = nullptr;
 unsigned reserve = 0;
+unsigned resetFirst = 0, resetRows = 0;
 }
 
 extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_ready(
-    uint32_t, void*, void*, uint32_t, uint32_t, uint32_t, void*, uint32_t, void* gather) {
+    uint32_t blocks, void*, void*, uint32_t, uint32_t rows, uint32_t, void*, uint32_t,
+    void* gather, uint32_t firstRow) {
+    assert(blocks == rows);
+    resetFirst = firstRow;
+    resetRows = rows;
     resetPlan = gather;
     ++resets;
     return 0;
@@ -21,12 +27,16 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_ready(
 
 extern "C" uint32_t aclrtlaunch_lifetch_v2(
     uint32_t cubes, void*, void*, void*, void*, uint32_t batch, uint32_t round, uint32_t,
-    uint32_t post, void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, void*, uint32_t reserved) {
+    uint32_t post, void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, void*,
+    uint32_t reserved, uint32_t firstRound, uint32_t endRound) {
     assert(resets == launches + 1);
     lifetchv2::RoundSchedule schedule{};
     assert(lifetchv2::MakeRoundSchedule(batch, round, cubes, post, schedule, reserved));
     assert(schedule.ScoreCores(0) == 32);
     assert(schedule.ScoreCores(1) == (reserved == 4 ? 22 : 24));
+    assert(firstRound < endRound && endRound <= schedule.RoundCount());
+    assert(resetFirst == schedule.FirstRow(firstRound));
+    assert(resetRows == schedule.PastLastRow(endRound) - resetFirst);
     reserve = reserved;
     ++launches;
     return 0;
@@ -81,17 +91,46 @@ int main() {
             nullptr, 0, 0, 2, 20, 4, 131072, 32, 16, fetch, lanes);
     };
     assert(!invoke(lifetch_v2_launch_model_fetch, nullptr, &transport, 4));
-    assert(!resetPlan && reserve == 4);
+    assert(!resetPlan && reserve == 4 && resetFirst == 0 && resetRows == 20);
     assert(!invoke(lifetch_v2_launch_model_fetch, &descriptor, &transport, 4));
     assert(!resetPlan);
     for (const unsigned idle : {4U, 0U}) {
         assert(!invoke(lifetch_v2_launch_model_export, &descriptor, nullptr, idle));
-        assert(resetPlan == &descriptor && reserve == idle);
+        assert(resetPlan == &descriptor && reserve == idle && resetFirst == 0 && resetRows == 20);
     }
     assert(invoke(lifetch_v2_launch_model_fetch, &descriptor, nullptr, 0) == ACL_ERROR_INVALID_PARAM);
     assert(invoke(lifetch_v2_launch_model_export, nullptr, nullptr, 0) == ACL_ERROR_INVALID_PARAM);
     assert(invoke(lifetch_v2_launch_model_export, &descriptor, &transport, 4) == ACL_ERROR_INVALID_PARAM);
     assert(resets == 4 && launches == 4);
+
+    auto partition = [&](unsigned batch, unsigned first, unsigned rounds, unsigned reserve = 0) {
+        return lifetch_v2_launch_model_export_rounds(nullptr, &binding, &descriptor, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 2, batch, 4, 131072, 32, 16,
+            nullptr, reserve, first, rounds);
+    };
+    // Each reset and mixed-node launch use the full-batch score schedule, while
+    // only the chunk's global rows are touched. Include a short final round.
+    for (unsigned batch : {19U, 20U}) {
+        for (unsigned chunk : {1U, 2U, 3U}) {
+            unsigned covered = 0;
+            for (unsigned first = 0; first < 5; first += chunk) {
+                const unsigned rounds = std::min(chunk, 5 - first);
+                assert(!partition(batch, first, rounds));
+                assert(resetPlan == &descriptor && resetFirst == covered);
+                assert(resetRows == std::min(rounds * 4, batch - covered));
+                covered += resetRows;
+            }
+            assert(covered == batch);
+        }
+    }
+    assert(!partition(20, 2, 2, 4) && reserve == 4 && resetFirst == 8 && resetRows == 8);
+    const unsigned validLaunches = launches;
+    assert(partition(20, 0, 0) == ACL_ERROR_INVALID_PARAM);
+    assert(partition(20, 5, 1) == ACL_ERROR_INVALID_PARAM);
+    assert(partition(20, 4, 2) == ACL_ERROR_INVALID_PARAM);
+    assert(partition(20, UINT32_MAX, 1) == ACL_ERROR_INVALID_PARAM);
+    assert(partition(20, 2, UINT32_MAX) == ACL_ERROR_INVALID_PARAM);
+    assert(resets == validLaunches && launches == validLaunches);
 
     using namespace lifetchv2;
     constexpr unsigned batch = 3;
@@ -136,4 +175,39 @@ int main() {
     check(0, 0, 0, ExportFailed);
     check(2, 0, 0, ExportFailed);
     assert(total == 0);
+
+    // Exercise a nonzero slice with global owner/slot coordinates. Poison the
+    // surrounding rows so any dependency on the previous chunk is observable.
+    constexpr unsigned fullBatch = 11, firstRow = 3, rowCount = 5, groups = 4;
+    constexpr uint32_t sentinel = 0xafffffff;
+    std::array<uint32_t, fullBatch * kStateWords> globalState;
+    globalState.fill(sentinel);
+    auto chunkState = globalState.data() + firstRow * kStateWords;
+    gather.capacity = indices.size();
+    for (bool retained : {false, true}) {
+        std::fill_n(chunkState, rowCount * kStateWords, 0U);
+        total = 0;
+        unsigned prefix = 0;
+        for (unsigned local = 0; local < rowCount; ++local) {
+            const unsigned global = firstRow + local;
+            const unsigned count = !retained && (local % 2 == 0);
+            const unsigned finals = local + groups >= rowCount ? groups : 0;
+            assert(!BuildFollowerRow(gather, chunkState, token, slots, local, rowCount, global,
+                global * 64, 2, nullptr, count, 0, finals, nullptr, true,
+                AscendC::LocalTensor<uint32_t>{scratch.data()}));
+            auto plan = globalState.data() + global * kStateWords + kGatherPrefixLine * kPostWords;
+            assert(plan[ExportFirst] == prefix && plan[ExportCount] == count && plan[ExportState] == ExportReady);
+            if (count) {
+                assert(indices[prefix] == (global * 2 + 1) * 4 + 1);
+                assert(offsets[prefix] == 656 && output[prefix] == global * 64 + 2);
+            }
+            prefix += count;
+        }
+        assert(total == (retained ? 0 : 3));
+        for (unsigned row = 0; row < fullBatch; ++row) {
+            if (row >= firstRow && row < firstRow + rowCount) continue;
+            for (unsigned word = 0; word < kStateWords; ++word)
+                assert(globalState[row * kStateWords + word] == sentinel);
+        }
+    }
 }

@@ -210,6 +210,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     lanes = config.post_aiv_count
     probe = getattr(config, "ccu_probe", None)
     export_plan = probe is not None and probe.uses_ccu
+    chunk_rows = getattr(probe, "chunk_rows", 0)
     fetch_cores = config.fetch_aiv_count
     fetch_jettys = config.fetch_jettys_per_core
     groups = lanes // QUERIES
@@ -243,8 +244,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         return target_pages[row, slots // PAGE].long() * PAGE + slots % PAGE
 
     bridge = ctypes.CDLL(str(config.library.resolve()))
-    launch = bridge.lifetch_v2_launch_model_export if export_plan else bridge.lifetch_v2_launch_model_fetch
+    if chunk_rows:
+        launch = bridge.lifetch_v2_launch_model_export_rounds
+    else:
+        launch = bridge.lifetch_v2_launch_model_export if export_plan else bridge.lifetch_v2_launch_model_fetch
     launch.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_uint32] * 8 + [ctypes.c_void_p, ctypes.c_uint32]
+    if chunk_rows:
+        launch.argtypes += [ctypes.c_uint32, ctypes.c_uint32]
     launch.restype = ctypes.c_int
     copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
     copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
@@ -293,7 +299,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     runtime = create_runtime()
     if not export_plan and not callable(getattr(runtime, "get_graph_urma_resources", None)):
         raise RuntimeError("Use the KVAF build with KVIP's URMA graph-resource binding")
-    lease = table = graph = None
+    lease = table = graph = pipeline = None
     lease_stream = stream
     cleanup_safe = True
     try:
@@ -519,38 +525,94 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                          row_owners.data_ptr() if row_owners is not None else 0,
                          tail_bounds.data_ptr() if tail_bounds is not None else 0, slot_step])
 
-        gather_output = None
+        gather_plans = []
         if export_plan or mixed or slot_case in {"owner_interleaved", "abc_without_ddr"} or getattr(config, "follower_gather", False):
-            capacity = batch * QUERIES * TOPK
             layer_groups, owner_group = (1, 0) if export_plan else (8, 2)
-            gather_output = (scratch((capacity,)), scratch((capacity,)),
-                             scratch((capacity,)), scratch((1,)))
-            gather_binding = words([*(column.data_ptr() for column in gather_output),
+            rows_per_plan = chunk_rows or batch
+            if chunk_rows and chunk_rows % size:
+                raise ValueError("CCU chunks must contain whole score rounds")
+            for begin in range(0, batch, rows_per_plan):
+                end = min(begin + rows_per_plan, batch)
+                capacity = (end - begin) * QUERIES * TOPK
+                columns = (scratch((capacity,)), scratch((capacity,)), scratch((capacity,)), scratch((1,)))
+                descriptor = words([*(column.data_ptr() for column in columns),
                                     capacity | (layer_groups << 32), owner_group | (pages << 32),
                                     *([output.numel() // TOKEN_BYTES] if export_plan else [])])
+                gather_plans.append(SimpleNamespace(begin=begin, end=end, capacity=capacity,
+                                                    columns=columns, binding=descriptor))
 
-        # Probe replays restore the initially empty destinations so an earlier successful
-        # GET cannot mask a missing write on a later graph submission.
+        # Restore destination contents outside the event pair. The bound HBM buffer
+        # and all per-chunk descriptors must outlive their captured graph leases.
+        bound_output = output
         initial_output = output.clone() if probe is not None else None
 
-        def submit(on_stream, *, capture_lease=0):
+        def produce(index, on_stream):
             model = (model_query.data_ptr(), model_weights.data_ptr(), model_scale.data_ptr(),
                      model_pages.data_ptr(), model_sources.data_ptr(), model_weights.stride(0),
                      model_pages.stride(0)) if owner_state is not None else (None,) * 5 + (32, 0)
-            code = launch(on_stream.npu_stream, binding.data_ptr(),
-                          gather_binding.data_ptr() if gather_output is not None else None,
+            plan = gather_plans[index] if gather_plans else None
+            rounds = (plan.begin // size, (plan.end - plan.begin + size - 1) // size) if chunk_rows else ()
+            code = launch(on_stream.npu_stream, binding.data_ptr(), plan.binding.data_ptr() if plan else None,
                           owner_state.data_ptr() if owner_state is not None else None,
                           *model, 2, batch, size, history, config.aic_count, lanes,
-                          fetch_binding.data_ptr() if fetch_binding is not None else None, fetch_cores)
+                          fetch_binding.data_ptr() if fetch_binding is not None else None, fetch_cores, *rounds)
             if code:
-                raise RuntimeError(f"LIFetchV2 launch failed ({code})")
-            if export_plan:
-                # Both nodes capture the same device buffers. Post publishes count after
-                # writing the compact plan; the CCU resolver reads it on the same stream.
-                indices, byte_offsets, output_indices, count = gather_output
-                runtime.batch_get(expanded.addresses, expanded.valid, indices, byte_offsets, count,
-                                  output_indices, output, stream=on_stream, synchronize=not capture_lease,
-                                  execution=get, graph_lease=capture_lease)
+                raise RuntimeError(f"LIFetchV2 launch failed ({code}), chunk={index}")
+
+        def consume(index, on_stream, graph_lease):
+            indices, byte_offsets, output_indices, count = gather_plans[index].columns
+            runtime.batch_get(expanded.addresses, expanded.valid, indices, byte_offsets, count,
+                              output_indices, bound_output, stream=on_stream, synchronize=not graph_lease,
+                              execution=get, graph_lease=graph_lease)
+
+        def submit(on_stream):
+            # Prime the runtime and check descriptors before graph capture. Complete
+            # each eager GET before reusing transport resources for the next chunk.
+            for index in range(len(gather_plans) if export_plan else 1):
+                produce(index, on_stream)
+                if export_plan:
+                    consume(index, on_stream, 0)
+
+        def begin_ccu_leases():
+            nonlocal lease, lease_stream, pipeline
+            if chunk_rows:
+                from b16_ccu_pipeline import CcuPipeline
+                lease_stream = capture if probe.serial_chunks else torch.npu.Stream(device=device)
+                pipeline = CcuPipeline(runtime, get, bound_output, lease_stream,
+                                       [plan.capacity for plan in gather_plans], serial=probe.serial_chunks)
+                pipeline.prepare()
+            elif export_plan:
+                lease_stream = capture
+                lease = runtime.begin_get_graph(get, bound_output, gather_plans[0].capacity, capture)
+
+        def submit_prepared(on_stream):
+            if pipeline is not None:
+                pipeline.submit(on_stream, produce, consume, capture=True, serial=probe.serial_chunks)
+            else:
+                produce(0, on_stream)
+                if export_plan:
+                    consume(0, on_stream, lease)
+
+        def check_ccu_leases():
+            if pipeline is not None:
+                pipeline.check()
+            elif export_plan:
+                runtime.check_batch_get_status(lease_stream, graph_lease=lease)
+
+        def ccu_profile_nodes():
+            if not export_plan:
+                return []
+            ids = pipeline.leases if pipeline is not None else (lease,)
+            return [(plan.begin, plan.end, item) for plan, item in zip(gather_plans, ids)]
+
+        def end_ccu_leases(discard_result=True):
+            nonlocal pipeline, lease
+            if pipeline is not None:
+                pipeline.close(discard_result=discard_result)
+                pipeline = None
+            elif export_plan and lease is not None:
+                runtime.end_get_graph(lease, lease_stream, discard_result=discard_result)
+                lease = None
 
         def reset():
             if initial_output is not None:
@@ -580,28 +642,30 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             return counts
 
         def validate_gather(counts, *, fresh=False):
-            if gather_output is None:
+            if not gather_plans:
                 return
-            indices, offsets, outputs, total = (column.cpu() for column in gather_output)
-            if int(total[0]) != sum(counts):
-                raise AssertionError("incorrect follower descriptor count")
-            if fresh and any(bool((column[int(total[0]):] != -1).any()) for column in (indices, offsets, outputs)):
-                raise AssertionError("follower Gather modified entries beyond its effective count")
-            at = 0
             logical_tokens = tokens.cpu().reshape(batch, -1)
             local_slots = destinations.cpu().reshape(batch, -1)
-            for row, count in enumerate(counts):
-                active = slice(at, at + count)
-                token = logical_tokens[row, :count]
-                slot = local_slots[row, :count]
-                owner = owners[row]
-                expected = ((owner * layer_groups + owner_group) * pages + token // PAGE,
-                            (token % PAGE) * TOKEN_BYTES,
-                            (physical_slots(row, slot.long()) * slot_step).to(torch.int32))
-                if any(not torch.equal(values[active], want)
-                       for values, want in zip((indices, offsets, outputs), expected)):
-                    raise AssertionError(f"row {row} has incorrect follower Gather descriptors")
-                at += count
+            for plan in gather_plans:
+                indices, offsets, outputs, total = (column.cpu() for column in plan.columns)
+                length = int(total[0])
+                if length != sum(counts[plan.begin:plan.end]):
+                    raise AssertionError(f"incorrect descriptor count for rows {plan.begin}:{plan.end}")
+                if fresh and any(bool((column[length:] != -1).any()) for column in (indices, offsets, outputs)):
+                    raise AssertionError("follower Gather exceeded its effective count")
+                at = 0
+                for row in range(plan.begin, plan.end):
+                    count = counts[row]
+                    active = slice(at, at + count)
+                    token = logical_tokens[row, :count]
+                    slot = local_slots[row, :count]
+                    expected = ((owners[row] * layer_groups + owner_group) * pages + token // PAGE,
+                                (token % PAGE) * TOKEN_BYTES,
+                                (physical_slots(row, slot.long()) * slot_step).to(torch.int32))
+                    if any(not torch.equal(values[active], want)
+                           for values, want in zip((indices, offsets, outputs), expected)):
+                        raise AssertionError(f"row {row} has incorrect follower Gather descriptors")
+                    at += count
 
         with config.library.open("rb") as library:
             digest = hashlib.file_digest(library, "sha256").hexdigest()
@@ -640,14 +704,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 raise AssertionError(f"KVAF SQ cursors account for {posted} of {sum(first_counts)} misses")
         validate_gather(first_counts, fresh=True)
         capture = torch.npu.Stream(device=device)
-        if export_plan:
-            lease_stream = capture
-            lease = runtime.begin_get_graph(get, output, capacity, capture)
+        begin_ccu_leases()
         graph = torch.npu.NPUGraph()
         reset()
         stream.synchronize()
         with torch.npu.graph(graph, stream=capture):
-            submit(capture, capture_lease=lease if export_plan else 0)
+            submit_prepared(capture)
         capture.synchronize()
         for _ in range(config.warmup):
             reset()
@@ -666,8 +728,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
         def check_probe_step(step):
             nonlocal previous_queues
-            if export_plan:
-                runtime.check_batch_get_status(lease_stream, graph_lease=lease)
+            check_ccu_leases()
             counts = check_status("retained replay" if step is None else f"probe replay {step + 1}")
             if previous_queues is not None:
                 current_queues = read_fetch_queues()
@@ -675,7 +736,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 previous_queues = current_queues
             if export_plan:
                 validate_gather(counts)
-                probe.check_row_publication(post_state[:, 26, 1:4].cpu().numpy(), counts)
+                published = post_state[:, 26, 1:4].cpu().numpy()
+                for plan in gather_plans:
+                    probe.check_row_publication(published[plan.begin:plan.end], counts[plan.begin:plan.end])
             ordered = output_rows.long() if service_output else None
             picked = logical_out.cpu()[ordered].reshape(batch, QUERIES, TOPK) if service_output else selected.cpu()
             placed = lru_out.cpu()[ordered].reshape(batch, QUERIES, TOPK) if service_output else slots.cpu()
@@ -704,6 +767,75 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             validate_gather(retained)
             if probe is not None:
                 check_probe_step(None)
+        if getattr(probe, "collect_diagnostics", False):
+            from b16_stage_diagnostics import diagnostic_report, print_diagnostic
+
+            graph.reset()
+            graph = None
+            if export_plan:
+                # KVAF fixes the profiling mode when a graph lease is prepared.
+                end_ccu_leases(discard_result=True)
+                runtime.start_batch_get_kernel_profile(execution=get)
+                begin_ccu_leases()
+            post_trace = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device)
+            binding[POST_TRACE_WORD] = post_trace.data_ptr()
+            reset()
+            stream.synchronize()
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph, stream=capture):
+                submit_prepared(capture)
+            capture.synchronize()
+            reset()
+            stream.synchronize()
+            start, finish = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
+            start.record(stream)
+            graph.replay()
+            finish.record(stream)
+            finish.synchronize()
+            graph_us = start.elapsed_time(finish) * 1000
+            profiled_counts = check_status("profiled graph", diagnostic=not export_plan)
+            if profiled_counts != counts:
+                raise AssertionError("Profiled graph request counts differ from clean replay")
+            profiles, fetch_stamps = [], None
+            if export_plan:
+                check_ccu_leases()
+                validate_gather(profiled_counts)
+                for begin, end, node_lease in ccu_profile_nodes():
+                    probe.check_row_publication(post_state[begin:end, 26, 1:4].cpu().numpy(),
+                                                profiled_counts[begin:end])
+                    profiles.append((begin, end, runtime.batch_get_kernel_profile(
+                        execution=get, graph_lease=node_lease)))
+            else:
+                fetch_stamps = fetch.trace.cpu().numpy(), fetch.completion.cpu().numpy()
+            # Validate the diagnostic outputs independently; legal physical slot
+            # reassignment between captures must not change any logical KV record.
+            if service_output:
+                ordered = output_rows.long()
+                diag_tokens = logical_out.cpu()[ordered].reshape(batch, QUERIES, TOPK)
+                diag_slots = lru_out.cpu()[ordered].reshape(batch, QUERIES, TOPK)
+            else:
+                diag_tokens, diag_slots = selected.cpu(), slots.cpu()
+            replay.validate_topk(diag_tokens.numpy())
+            observed = type(probe)(probe.arm)
+            observed.check_replay(0, diag_tokens, diag_slots, mapping, inverse, output, profiled_counts,
+                                  payload, physical_slots, torch, resident)
+            if observed.cache_evidence[0] != probe.cache_evidence[-1] or any(
+                    query[key] != reference[key]
+                    for actual, expected in zip(observed.query_evidence[0], probe.query_evidence[-1])
+                    for query, reference in zip(actual, expected)
+                    for key in ("selected_sha256", "logical_kv_sha256")):
+                raise AssertionError("Profiled graph logical results differ from clean replay")
+            probe.diagnostic = diagnostic_report(post_trace.cpu().numpy(), profiled_counts, size,
+                                                 graph_us, ccu_profiles=profiles, fetch=fetch_stamps)
+            print_diagnostic(probe.arm, probe.diagnostic)
+            graph.reset()
+            graph = None
+            binding[POST_TRACE_WORD] = 0
+            if export_plan:
+                # Preserve the final profiled lease's snapshot for the SDK stop call.
+                end_ccu_leases(discard_result=False)
+                runtime.stop_batch_get_kernel_profile(execution=get)
+
         if service_output:
             output_order = output_rows.long()
             selected = logical_out.cpu()[output_order].reshape(batch, QUERIES, TOPK)
@@ -827,8 +959,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 raise AssertionError(f"row {row} committed inconsistent token and slot maps")
         fused = timing_summary(times)
         publish_v2(fused, counts)
-        graph.reset()
-        graph = None
+        if graph is not None:
+            graph.reset()
+            graph = None
         if diagnostic_folder is not None:
             trace = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device)
             # The measured graph has been destroyed. Enable trace only for this extra replay.
@@ -844,7 +977,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             first_fetch_aiv = 2 * (config.aic_count - (fetch_cores + 1) // 2)
             attach_fetch_timeline(detail, fetch.trace.cpu().tolist(),
                                   fetch.completion[:, :4].cpu().tolist(), first_fetch_aiv)
-            if gather_output is not None:
+            if gather_plans:
                 stamps = post_state[:, 1, 8:12].cpu().numpy()
                 stamps = np.ascontiguousarray(stamps).view(np.int64)
                 origin = min(q[7] for row in detail["raw"] for q in row)
@@ -885,8 +1018,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     [q[9:13] for q in row] for row in trace.cpu().tolist()
                 ]
             atomic_json(diagnostic_folder / "v2_timeline.json", detail)
-        runtime.end_get_graph(lease, lease_stream, discard_result=True)
-        lease = None
+        end_ccu_leases()
+        if lease is not None:  # Embedded Fetch owns its AIV lease until all work completes.
+            runtime.end_get_graph(lease, lease_stream, discard_result=True)
+            lease = None
         runtime.release_access_table(table)
         table = None
         finished_runtime, runtime = runtime, None
@@ -918,6 +1053,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             original_error = sys.exception()
             try:
                 stream.synchronize()
+                if pipeline is not None:
+                    pipeline.close(graph)
+                    graph = pipeline = None
                 if graph is not None:
                     graph.reset()
                 if lease is not None:

@@ -32,6 +32,10 @@ struct RoundSchedule {
         return round * batchPerRound;
     }
 
+    LIFETCH_V2_DEVICE uint32_t PastLastRow(uint32_t endRound) const {
+        return endRound == RoundCount() ? batch : FirstRow(endRound);
+    }
+
     LIFETCH_V2_DEVICE uint32_t RowCount(uint32_t round) const {
         const uint32_t remaining = batch - FirstRow(round);
         return remaining < batchPerRound ? remaining : batchPerRound;

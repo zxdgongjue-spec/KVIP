@@ -35,12 +35,13 @@ __aicore__ inline uint32_t Shorter(uint32_t a, uint32_t b) {
 
 extern "C" __global__ __aicore__ void lifetch_v2(
     GM_ADDR bindings, GM_ADDR gather, GM_ADDR ownerState, uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t postAivs, GM_ADDR modelQuery,
-    GM_ADDR modelWeights, GM_ADDR modelScale, GM_ADDR modelPages, GM_ADDR rowSources, uint32_t weightStride, uint32_t pageStride, uint32_t tailStride, GM_ADDR fetchBindings, uint32_t fetchAivs) {
+    GM_ADDR modelWeights, GM_ADDR modelScale, GM_ADDR modelPages, GM_ADDR rowSources, uint32_t weightStride, uint32_t pageStride, uint32_t tailStride, GM_ADDR fetchBindings, uint32_t fetchAivs, uint32_t firstRound, uint32_t endRound) {
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     using namespace AscendC;
     lifetchv2::RoundSchedule schedule;
-    if (!lifetchv2::MakeRoundSchedule(batch, batchPerRound, GetBlockNum(), postAivs, schedule, fetchAivs)) {
+    if (!lifetchv2::MakeRoundSchedule(batch, batchPerRound, GetBlockNum(), postAivs, schedule, fetchAivs) ||
+        firstRound >= endRound || endRound > schedule.RoundCount()) {
         return;
     }
     const uint32_t block = GetBlockIdx();
@@ -73,7 +74,7 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         ready.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(args->ready));
     }
 
-    for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
+    for (uint32_t round = firstRound; round < endRound; ++round) {
         const uint32_t scoreCores = schedule.ScoreCores(round);
         const uint32_t bias = lifetchv2::ScoreAlignmentBias(round);
         if (core >= scoreCores) break;
@@ -123,9 +124,9 @@ extern "C" __global__ __aicore__ void lifetch_v2(
             const auto descriptors = reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather);
             const uint32_t lane = block - schedule.FirstPostVector();
             if (owners && (owners->tokenStride & lifetchv2::kCompactTokenMap)) {
-                RunPost<int16_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch);
+                RunPost<int16_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch, firstRound, endRound);
             } else {
-                RunPost<uint32_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch);
+                RunPost<uint32_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch, firstRound, endRound);
             }
         }
     }
@@ -133,13 +134,14 @@ extern "C" __global__ __aicore__ void lifetch_v2(
 }
 
 extern "C" __global__ __aicore__ void lifetch_v2_reset_ready(
-    GM_ADDR bindings, uint32_t wordsPerRow, uint32_t rows, uint32_t history, GM_ADDR fetchBindings, uint32_t fetchAivs, GM_ADDR exportGather) {
+    GM_ADDR bindings, uint32_t wordsPerRow, uint32_t rows, uint32_t history, GM_ADDR fetchBindings, uint32_t fetchAivs, GM_ADDR exportGather, uint32_t firstRow) {
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     if ASCEND_IS_AIV {
         using namespace AscendC;
-        const uint32_t row = GetBlockIdx();
-        if (row >= rows) return;
+        const uint32_t localRow = GetBlockIdx();
+        if (localRow >= rows) return;
+        const uint32_t row = firstRow + localRow;
         const auto args = reinterpret_cast<__gm__ const lifetchv2::ScoreBindings*>(bindings);
         TPipe pipe;
         TBuf<TPosition::VECCALC> buffer;
@@ -155,7 +157,7 @@ extern "C" __global__ __aicore__ void lifetch_v2_reset_ready(
         DataCopy(output[row * wordsPerRow], zeros, wordsPerRow);
         output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->postState));
         DataCopy(output[row * stateWords], zeros, stateWords);
-        if (exportGather && !row) {
+        if (exportGather && !localRow) {
             auto descriptor = reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(exportGather);
             Simt::VF_CALL<PublishServiceStatus>(Simt::Dim3{32,1,1},
                 reinterpret_cast<__gm__ uint32_t*>(descriptor->count), 0U);

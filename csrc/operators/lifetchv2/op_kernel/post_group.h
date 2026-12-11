@@ -252,7 +252,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const __gm__ lifetchv2::GatherBindings* gather,
     const __gm__ lifetchv2::OwnerStateLayout* ownerState,
     const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history, uint32_t tailStride,
-    const __gm__ uint32_t* sources, const __gm__ lifetchv2::FetchBindings* fetch) {
+    const __gm__ uint32_t* sources, const __gm__ lifetchv2::FetchBindings* fetch,
+    uint32_t firstRound, uint32_t endRound) {
     using namespace AscendC;
     using namespace lifetchv2;
     const uint32_t group = lane / kQueries, q = lane % kQueries;
@@ -260,7 +261,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     if (group >= schedule.batch) return;
     lifetchv2::GatherBindings gatherConfig{};
     uint32_t localGatherPrefix = 0;
-    const uint32_t activeGroups = Shorter(groups, schedule.batch);
+    const uint32_t firstRow = schedule.FirstRow(firstRound);
+    const uint32_t endRow = schedule.PastLastRow(endRound);
+    const uint32_t rows = endRow - firstRow;
+    const uint32_t activeGroups = Shorter(groups, rows);
     if (gather && q == 1) {
         gatherConfig = {gather->indices, gather->offsets, gather->outputIndices, gather->count,
             gather->capacity, gather->layerGroups, gather->ownerGroup, gather->qcap};
@@ -334,7 +338,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     statusOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->rowStatus));
     countOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->missCounts));
 
-    for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
+    for (uint32_t round = firstRound; round < endRound; ++round) {
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
         const uint32_t firstLocal = (group + groups - first % groups) % groups;
         if (firstLocal >= n) continue;
@@ -537,9 +541,12 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             // the leader's HBM plan writes before installing this lane's map slice.
             if (gather && q == 1) {
                 const auto start = trace ? GetSystemCycle() : 0;
-                const bool finalRow = row + groups >= schedule.batch;
+                const bool finalRow = row + groups >= endRow;
                 const uint32_t finalGroups = finalRow ? activeGroups : 0U;
-                if (BuildFollowerRow(gatherConfig, allState, tokens, destinations, row, schedule.batch,
+                // Prefixes and completion are local to this independent CCU list.
+                // Advancing the state base keeps each row's public Post record global.
+                auto blockState = allState + firstRow * kStateWords;
+                if (BuildFollowerRow(gatherConfig, blockState, tokens, destinations, row - firstRow, rows,
                     owner, uint32_t(outputBase), slotStep, pages, unique, status, finalGroups,
                     activeGroups == 1 ? &localGatherPrefix : nullptr, exportOnly, control)) {
                     status |= static_cast<uint32_t>(LiduStatus::GatherCapacity);
@@ -606,7 +613,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             WaitPost(receipts + core * kPostWords, Completed, 1, control);
         }
         const uint64_t cqDone = GetSystemCycle();
-        for (uint32_t row = group; row < schedule.batch; row += groups) {
+        const uint32_t firstLocal = (group + groups - firstRow % groups) % groups;
+        for (uint32_t row = firstRow + firstLocal; row < endRow; row += groups) {
             auto timing = trace + row * kQueries + q;
             timing->cqDone = exportOnly ? 0 : cqDone;
             timing->commitDone = GetSystemCycle();
