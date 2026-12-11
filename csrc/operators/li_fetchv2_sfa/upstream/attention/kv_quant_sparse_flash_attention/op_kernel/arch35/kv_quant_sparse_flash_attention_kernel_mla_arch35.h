@@ -65,6 +65,15 @@ public:
         streaming = handoff;
     }
     __aicore__ inline void Process();
+    __aicore__ inline void FinishVec2(RunInfo &info)
+    {
+        this->vecBlock.ProcessVec2(this->bmm2Buffers.Get(), info, this->constInfo);
+        if (streaming.trace && info.s2LoopCount == info.s2LoopLimit) {
+            PipeBarrier<PIPE_ALL>();
+            streaming.Stamp(info.boIdx * lifetchv2::kSfaQueries + info.s1oIdx, 2);
+        }
+    }
+
     __aicore__ inline void FreeEvent();
 
 private:
@@ -678,6 +687,17 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
             }
 
             for (int64_t s2LoopCount = 0; s2LoopCount <= s2LoopLimit; ++s2LoopCount) {
+                // The preceding iteration already issued this tile's BMM2.
+                // Retire the old Q before issuing the next Q's Vec0 copies.
+                bool retireBeforeLoad = false;
+                if ASCEND_IS_AIV {
+                    if (streaming.state && notLastTwoLoop && taskId > 1 && s2LoopCount < 2) {
+                        auto &previous = runInfo[(taskId + 1) % 3];
+                        retireBeforeLoad = previous.boIdx != runParam.boIdx ||
+                                           previous.s1oIdx != runParam.s1oIdx;
+                        if (retireBeforeLoad) FinishVec2(previous);
+                    }
+                }
                 if (notLastTwoLoop) {
                     RunInfo &runInfo1 = runInfo[taskId % 3];
                     this->SetRunInfo(runInfo1, runParam, taskId, s2LoopCount, s2LoopLimit, multiCoreInnerIdx);
@@ -710,15 +730,9 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
                                                     this->l1RightBuffers.GetReused(), qsfaRunInfo2, this->constInfo);
                     }
                 }
-                if (taskId > 1) {
-                    if ASCEND_IS_AIV {
-                        RunInfo &qsfaRunInfo3 = runInfo[(taskId + 1) % 3];
-                        this->vecBlock.ProcessVec2(this->bmm2Buffers.Get(), qsfaRunInfo3, this->constInfo);
-                        if (streaming.state && qsfaRunInfo3.s2LoopCount == qsfaRunInfo3.s2LoopLimit) {
-                            PipeBarrier<PIPE_ALL>();
-                            streaming.Stamp(qsfaRunInfo3.boIdx * lifetchv2::kSfaQueries +
-                                            qsfaRunInfo3.s1oIdx, 2);
-                        }
+                if ASCEND_IS_AIV {
+                    if (taskId > 1 && !retireBeforeLoad) {
+                        FinishVec2(runInfo[(taskId + 1) % 3]);
                     }
                 }
                 ++taskId;
