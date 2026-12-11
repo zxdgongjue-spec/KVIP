@@ -61,15 +61,14 @@ def page_bytes(rows, ids, row_of, offset):
 
 
 def register_pages(torch, runtime, stream, device, rows, server):
-    from execution import upload_kv_pages
+    import kvaf
+    from ragged_seed import upload_pages
     row_of, offset = page_layout(rows)
     pages = len(row_of)
     block_bytes = PAGE*TOKEN_BYTES
     runtime.link_to(server)
     runtime.initialize((pages+2)*block_bytes, block_bytes)
-    def source(keys):
-        chunk = page_bytes(rows, keys, row_of, offset)
-        return torch.from_numpy(chunk).to(device), [i*block_bytes for i in range(len(keys))]
-    upload_kv_pages(runtime, stream, pages, block_bytes, source)
+    upload_pages(torch, kvaf, runtime, stream, device, pages, block_bytes,
+                 lambda keys: page_bytes(rows, keys, row_of, offset))
     table = runtime.prepare_access_table(list(range(pages)))
     return table, runtime.access_table_view(table, device="npu")

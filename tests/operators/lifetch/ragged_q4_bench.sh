@@ -371,6 +371,10 @@ import kvip, kvaf
 for module, base in ((kvip, Path(sys.argv[1]) / "python"), (kvaf, Path(sys.argv[2]) / "build-npu/python")):
     if not Path(module.__file__).resolve().is_relative_to(base.resolve()):
         raise ImportError(f"Foreign replay module: {module.__file__}")
+if not hasattr(kvaf, 'CpuPullHbmSource') or any(
+        not hasattr(kvaf.NpuRuntime, name) for name in
+        ('offload_region', 'batch_cpu_pull', 'resolve_cpu_pull', 'cancel_cpu_pull', 'pending_offload')):
+    raise RuntimeError(f"Fixture CPU Pull API missing from pinned KVAF build: {kvaf.__file__}")
 import torch
 import torch_npu
 import nanovllm_dsa_lidu_fused_batch_get_prepare_mtp
