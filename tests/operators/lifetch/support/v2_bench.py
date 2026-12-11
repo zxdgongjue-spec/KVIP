@@ -352,7 +352,11 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         return target_pages[row, slots // PAGE].long() * PAGE + slots % PAGE
 
     def load_launcher(library):
-        launcher = ctypes.CDLL(str(library.resolve())).lifetch_v2_launch_model_fetch
+        bridge = ctypes.CDLL(str(library.resolve()))
+        launcher = bridge.lifetch_v2_launch_model_fetch
+        launcher.last_stage = bridge.lifetch_v2_last_launch_stage
+        launcher.last_stage.argtypes = []
+        launcher.last_stage.restype = ctypes.c_char_p
         launcher.argtypes = ([ctypes.c_void_p] * 9 + [ctypes.c_uint32] * 8
                              + [ctypes.c_void_p, ctypes.c_uint32])
         launcher.restype = ctypes.c_int
@@ -361,7 +365,11 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     launch = load_launcher(config.library)
     unfused_library = getattr(config, "unfused_library", None)
     launch_unfused = load_launcher(unfused_library) if unfused_library is not None else None
-    copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
+    acl_runtime = ctypes.CDLL("libascendcl.so")
+    recent_error = acl_runtime.aclGetRecentErrMsg
+    recent_error.argtypes = []
+    recent_error.restype = ctypes.c_char_p
+    copy = acl_runtime.aclrtMemcpy
     copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
                      ctypes.c_size_t, ctypes.c_int]
     copy.restype = ctypes.c_int
@@ -671,7 +679,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                           owner_state.data_ptr() if owner_state is not None else None,
                           *model, 2, batch, size, history, config.aic_count, lanes, fetch_binding.data_ptr(), fetch_cores)
             if code:
-                raise RuntimeError(f"LIFetchV2 launch failed ({code})")
+                detail = recent_error()
+                stage = launcher.last_stage().decode()
+                message = detail.decode(errors="replace").strip() if detail else "no ACL detail"
+                raise RuntimeError(
+                    f"LIFetchV2 {stage} failed ({code}), BS={batch}, round={size}, history={history}, "
+                    f"AIC={config.aic_count}, Post AIV={lanes}, Fetch AIV={fetch_cores}: {message}"
+                )
             if fused_sfa and not separate_attention:
                 attention_output = sfa_result
             elif attention is not None:
