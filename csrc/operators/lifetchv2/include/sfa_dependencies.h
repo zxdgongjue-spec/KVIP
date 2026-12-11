@@ -28,24 +28,6 @@ struct SfaHandoff {
         return value.GetValue(0);
     }
 
-    __aicore__ bool IsReady(uint32_t row) const {
-        const uint32_t publishedEnd = Read(row);
-        if (publishedEnd == kSfaDependencyFailed) trap();
-        if (!publishedEnd) return false;
-
-        const uint32_t count = state[row * kPostLineWords + 1] - 1;
-        if (!count) return true;
-        const uint32_t end = publishedEnd - 1;
-        const uint32_t first = end - count;
-        for (uint32_t lane = 0; lane < fetchLanes; ++lane) {
-            if (FetchLaneCoversRow(first, end, fetchLanes, lane, 0)) continue;
-            const uint32_t completed = Read(rows + lane);
-            if (completed == kSfaDependencyFailed) trap();
-            if (!FetchLaneCoversRow(first, end, fetchLanes, lane, completed)) return false;
-        }
-        return true;
-    }
-
     __aicore__ void Wait(uint32_t row) const {
         uint32_t end;
         do {
