@@ -105,7 +105,11 @@ def rows_for(bs: int, seed: int, mix: str) -> list[dict]:
     ``estimated_get`` is public forecast metadata derived from the assigned rate.
     ``expected_unique_get`` is an oracle for correctness checks after execution.
     """
-    lengths, rates, arrival = _batch_layout(bs, seed, mix)
+    return build_rows(bs, seed, *_batch_layout(bs, seed, mix))
+
+
+def build_rows(bs, seed, lengths, rates, arrival):
+    """Materialize one immutable set of model, cache and transport inputs."""
     rows = []
     page_start = 0
     for owner, (length, target_rate) in enumerate(zip(lengths, rates), start=1):

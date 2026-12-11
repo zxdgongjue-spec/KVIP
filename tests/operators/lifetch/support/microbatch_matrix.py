@@ -39,8 +39,8 @@ def fixtures(mode):
     return pilot + [key for key in extra if key not in pilot]
 
 
-def prepare(bs, seed, mix, policies=POLICIES):
-    rows = list(rows_for(bs, seed, mix))
+def prepare(bs, seed, mix, policies=POLICIES, *, make_rows=rows_for, planner=order):
+    rows = list(make_rows(bs, seed, mix))
     if len(rows) != bs or sorted(r['owner'] for r in rows) != list(range(1, bs + 1)):
         raise ValueError('Expected one immutable row per owner')
     by_owner = {r['owner']: r for r in rows}
@@ -49,7 +49,7 @@ def prepare(bs, seed, mix, policies=POLICIES):
     specs = {}
     arrival = [int(r['owner']) for r in rows]
     for policy in ('serial', *policies):
-        ordered = rows if policy == 'serial' else list(order(rows, policy))
+        ordered = rows if policy == 'serial' else list(planner(rows, policy))
         owners = [int(r['owner']) for r in ordered]
         if (sorted(owners) != sorted(by_owner) or
                 any(r is not by_owner[r['owner']] for r in ordered)):
@@ -71,8 +71,12 @@ def worker_rows(spec):
     if spec.get('input_fixture') == 'original-ragged-D':
         from de_direction import worker_rows as direction_rows
         return direction_rows(spec)
-    rows = list(rows_for(spec['bs'], spec['seed'], spec['mix']))
-    planned = rows if spec['arm'] == 'serial' else order(rows, spec['microbatch_policy'])
+    make_rows, planner = rows_for, order
+    if spec.get('input_fixture') == 'section53':
+        import section53_inputs
+        make_rows, planner = section53_inputs.rows_for, section53_inputs.order
+    rows = list(make_rows(spec['bs'], spec['seed'], spec['mix']))
+    planned = rows if spec['arm'] == 'serial' else planner(rows, spec['microbatch_policy'])
     if (replay.fixture_key(rows) != spec['fixture_key'] or
             [r['owner'] for r in rows] != spec['input_owners'] or
             [r['owner'] for r in planned] != spec['owners'] or
@@ -92,10 +96,10 @@ def scheduled_counts(misses_per_call, spec):
     return [[counts[i] for i in positions] for counts in misses_per_call]
 
 
-def schedule(specs, fixture_index):
+def schedule(specs, fixture_index, policies=POLICIES):
     """Rotate measurement position, then reverse the *distinct* arms in block 2."""
     groups = {}
-    for policy in POLICIES:
+    for policy in policies:
         groups.setdefault(tuple(specs[policy]['owners']), []).append(policy)
     arms = [('serial', 'native'), *(('fused', group[0]) for group in groups.values())]
     shift = fixture_index % len(arms)

@@ -52,6 +52,23 @@ def _check(item, ident, trace_path):
         raise ValueError('Clock mean disagrees with ten-call samples')
 
 
+def measure_clock(root, sdk, prefix, folder, ident, products):
+    """Return a verified ten-call marker receipt; validate its raw trace again on reuse."""
+    path = folder / 'verified.json'
+    trace_path = folder / 'fetch_clocks.json'
+    if path.exists():
+        item = json.loads(path.read_text())
+        _check(item, ident, trace_path)
+        print(f"CLOCK_REUSED {ident['case']} block={ident['block']} fused/{ident['policy']}", flush=True)
+    else:
+        print(f"CLOCK_BEGIN {ident['case']} block={ident['block']} fused/{ident['policy']}", flush=True)
+        worker = replay.run_new_arm(sdk, prefix, folder, root, ident, products)
+        item = dict(ident, **worker, trace_sha256=_digest(trace_path))
+        _check(item, ident, trace_path)
+        atomic_json(path, item)
+    return item
+
+
 def collect(root, sdk, prefix, base, products, specs, fixture_index):
     """Collect paired clock blocks after every primary arm of this fixture has finished."""
     spec = specs['native']
@@ -76,16 +93,7 @@ def collect(root, sdk, prefix, base, products, specs, fixture_index):
                      diagnostic_library=str(products['diagnostic_library']), source_receipt=str(path),
                      raw_trace=str(trace_path), alias_policies=aliases, unit='us', origin=ORIGIN,
                      measurement='dedicated ten-call marker-enabled graph')
-        if path.exists():
-            item = json.loads(path.read_text())
-            _check(item, ident, trace_path)
-            print(f'CLOCK_REUSED {case} block={block} fused/{policy}', flush=True)
-        else:
-            print(f'CLOCK_BEGIN {case} block={block} fused/{policy}', flush=True)
-            worker = replay.run_new_arm(sdk, prefix, folder, root, ident, products)
-            item = dict(ident, **worker, trace_sha256=_digest(trace_path))
-            _check(item, ident, trace_path)
-            atomic_json(path, item)
+        item = measure_clock(root, sdk, prefix, folder, ident, products)
         for label in (policy, *aliases):
             blocks[block][label] = dict(source_policy=policy, source_receipt=str(path),
                                         position=ident['position'],

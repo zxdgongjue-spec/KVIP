@@ -11,7 +11,8 @@ case "$mode" in
     pilot|full) study=microbatch-q4-ten ;;
     direction) study=de-direction-q4-ten ;;
     direction-mixed) study=mixed-direction-q4-ten ;;
-    *) echo "Expected mode ragged, pilot, full, direction or direction-mixed, got: $mode" >&2; exit 2 ;;
+    s53-figure|s53-pilot|s53-full) study=section53-q4-ten ;;
+    *) echo "Expected mode ragged, pilot, full, direction, direction-mixed, s53-figure, s53-pilot or s53-full, got: $mode" >&2; exit 2 ;;
 esac
 repo=$(cd "$repo" && pwd)
 native=1ad360fc8460334e1f1ffc28825ac84d9060f848
@@ -396,6 +397,9 @@ if [[ $mode == ragged ]]; then
     "$PYTHON" -B "$support/ragged_matrix.py" matrix --root "$out" --card "$card" --kvaf-root "$sdk"
 elif [[ $mode == direction ]]; then
     "$PYTHON" -B "$support/de_direction.py" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk"
+elif [[ $mode == s53-* ]]; then
+    export RAGGED_MIN_FREE_GIB=${RAGGED_MIN_FREE_GIB:-85}
+    "$PYTHON" -B "$support/section53_matrix.py" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk"
 elif [[ $mode == direction-mixed ]]; then
     "$PYTHON" -B "$support/direction_mixed.py" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk"
 else

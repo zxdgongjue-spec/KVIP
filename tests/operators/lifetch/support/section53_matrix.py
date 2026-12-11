@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Paired tests of the components of the length and estimated-miss policy."""
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+from statistics import mean
+
+import microbatch_matrix as matrix
+from native_li_v2 import _digest
+from reporting import atomic_json
+import section53_inputs as inputs
+
+
+def prepare(key):
+    specs = matrix.prepare(*key, policies=inputs.POLICIES, make_rows=inputs.rows_for,
+                           planner=inputs.order)
+    for spec in specs.values():
+        spec['input_fixture'] = 'section53'
+    return specs
+
+
+def attach_stage_times(record, library):
+    """Measure time until offloaded rows produce scores and finish postprocessing."""
+    receipt = Path(record['source_receipt'])
+    path = receipt.with_name('fused_stages.json')
+    digest = _digest(path)
+    if 'stage_sha256' in record and record['stage_sha256'] != digest:
+        raise ValueError(f'Stage timestamps changed at {path}')
+    trace = json.loads(path.read_text())
+    mhz = trace['counter_clock_mhz']
+    if (trace['library'] != str(library) or mhz != record['counter_clock_mhz'] or mhz <= 0
+            or trace['graph_row_to_fixture_row'] != record['graph_row_to_fixture_row']
+            or len(trace['invocations']) != matrix.replay.CALLS):
+        raise ValueError(f'Foreign stage trace at {path}')
+    scores, plans = [], []
+    for i, call in enumerate(trace['invocations']):
+        rows = call['rows']
+        if (call['origin'] != 'first_li_score_begin' or call['unit'] != 'ticks'
+                or [r['misses'] for r in rows] != record['row_misses']
+                or [r['visible'][-1] for r in rows] != record['row_lengths']
+                or call['LI_us'] != record['LI_samples_us'][i]
+                or call['tail_us'] != record['tail_samples_us'][i]):
+            raise ValueError(f'Stage trace differs for {path}, call {i + 1}')
+        active = [r for r in rows if r['misses'] > 0]
+        origin = call['origin_ticks']
+        scores.append(mean((r['score_ready_ticks'] - origin) / mhz for r in active))
+        plans.append(mean((r['last_post_done_ticks'] - origin) / mhz for r in active))
+    record.update(stage_path=str(path), stage_sha256=digest, mean_active_score_ready_us=mean(scores),
+                  mean_active_plan_done_us=mean(plans))
+    atomic_json(receipt, record)
+
+
+def execute(args):
+    from section53_clocks import collect
+    from section53_report import publish
+    root, sdk = args.root.resolve(), args.kvaf_root.resolve()
+    prefix = matrix.replay.cpu_prefix()
+    products, native = matrix.load_products(root, sdk)
+    base = dict(experiment='section53', test_sha=os.environ['RAGGED_TEST_SHA'],
+                main_sha=os.environ['RAGGED_MAIN_SHA'], physical_npu=args.card,
+                device=int(os.environ['RAGGED_DEVICE']), host=socket.gethostname(),
+                boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                geometry=matrix.GEOMETRY, hbm_min_free_gib=int(os.environ['RAGGED_MIN_FREE_GIB']),
+                products_provider=native['li_v2_provider'], product_hashes=native['product_hashes'],
+                cpu_binding=prefix)
+    session = dict(base, native=native)
+    identity = root / 'section53_session.json'
+    if identity.exists() and session != json.loads(identity.read_text()):
+        raise ValueError(f'Card, boot, products, admission floor or geometry changed since {identity}')
+    atomic_json(identity, session)
+    jobs = inputs.fixtures(args.mode)
+    print(f'CONFIG {args.mode} fixtures={len(jobs)} blocks=2 calls_per_graph=10 '
+          f'AIV=44+16+4 pipeline_depth=4 READ_credits=1280 comparison=LI-v2-serial-two-workers '
+          f'physical_NPU={args.card} paired_HBM_floor_GiB={base["hbm_min_free_gib"]}', flush=True)
+    records = []
+    try:
+        for index, key in enumerate(jobs):
+            specs = prepare(key)
+            for block, position, arm, policy, aliases in matrix.schedule(specs, index, inputs.POLICIES):
+                spec = specs['serial' if arm == 'serial' else policy]
+                item = matrix.measure(root, sdk, prefix, base, products, spec, block, position, arm, policy)
+                if arm == 'fused':
+                    attach_stage_times(item, products['fused_library'])
+                records.append(item)
+                for alias in aliases:
+                    records.append(dict(item, policy=alias, microbatch_policy=alias, alias_of=policy))
+            publish(root, records, args.mode, 'in_progress', jobs)
+            collect(root, sdk, prefix, base, products, specs, index)
+    except BaseException:
+        publish(root, records, args.mode, 'interrupted', jobs)
+        raise
+    results, report = publish(root, records, args.mode, 'complete', jobs)
+    print(f'RETURN_FILE={results}\nREPORT={report}\nREPLAY_COMPLETE', flush=True)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('mode', choices=('s53-figure', 's53-pilot', 's53-full'))
+    parser.add_argument('--card', type=int, required=True)
+    parser.add_argument('--root', type=Path, required=True)
+    parser.add_argument('--kvaf-root', type=Path, required=True)
+    args = parser.parse_args()
+
+    def stop(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, stop)
+    with matrix.result_lock(args.root):
+        execute(args)

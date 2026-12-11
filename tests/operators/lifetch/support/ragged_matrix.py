@@ -232,12 +232,21 @@ def run_new_arm(sdk, prefix, folder, root, ident, products):
     log = folder / 'worker.log'
     receipt = folder / 'worker.json'
     for attempt in (1, 2):
-        before_attempt(card=ident['physical_npu'], device=ident['device'], batch=ident['bs'], arm=ident['arm'])
+        before = before_attempt(card=ident['physical_npu'], device=ident['device'], batch=ident['bs'], arm=ident['arm'])
         receipt.unlink(missing_ok=True)
         fields = dict(**ident, root=str(root), kvaf_root=str(sdk), products=products)
         code = run_arm_process(sdk, prefix, folder, fields)
         if code == 0:
-            return json.loads(receipt.read_text())
+            result = json.loads(receipt.read_text())
+            if 'hbm_min_free_gib' in ident:
+                from ragged_hbm import GIB, _probe
+                after = _probe(ident['physical_npu'], ident['device'])
+                floor = ident['hbm_min_free_gib'] * GIB
+                if min(before[0], after[0]) < floor or before[1] != after[1]:
+                    raise RuntimeError(f'{ident["case"]} {ident["arm"]}: HBM outside measurement '
+                                       f'guard before/after={before}/{after}; replay this arm on an idle card')
+                result.update(hbm_free_before=before[0], hbm_free_after=after[0], hbm_total=after[1])
+            return result
         receipt.unlink(missing_ok=True)
         if code == WORKER_HBM_OOM and attempt == 1:
             saved = folder / f'worker.oom.{time.time_ns()}.log'

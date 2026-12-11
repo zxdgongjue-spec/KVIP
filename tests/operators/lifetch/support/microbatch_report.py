@@ -47,7 +47,7 @@ def _comparison(left, right):
     return f'{_name(left)} − {_name(right)}'
 
 
-def _index(records):
+def _index(records, arms=ARMS):
     fixtures = defaultdict(dict)
     inputs = {}
     for r in records:
@@ -55,7 +55,7 @@ def _index(records):
         arm = (r['arm'], r['policy'])
         block = r['block']
         cell = (block, arm)
-        if arm not in ARMS or block not in (1, 2) or cell in fixtures[case]:
+        if arm not in arms or block not in (1, 2) or cell in fixtures[case]:
             raise ValueError(f'Invalid or duplicate cell {case}/{cell}')
         if r['correctness'] != 'PASS' or any(
                 not math.isfinite(r[field]) or r[field] < 0 for field in METRICS) or r['graph_mean_us'] <= 0:
@@ -71,7 +71,7 @@ def _index(records):
         if inputs.setdefault(case, contents) != contents:
             raise ValueError(f'Different fixtures in paired measurements {case}/{cell}')
         source = r.get('alias_of')
-        if source is not None and (arm[0] != 'fused' or source not in POLICIES or source == arm[1]):
+        if source is not None and (arm[0] != 'fused' or ('fused', source) not in arms or source == arm[1]):
             raise ValueError(f'Invalid policy alias {case}/{cell}')
         fixtures[case][cell] = r
 

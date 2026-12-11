@@ -75,7 +75,10 @@ def before_attempt(*, card, device, batch, arm):
     bucket = next((size for size in sorted(MIN_FREE_GIB) if 0 < batch <= size), None)
     if bucket is None:
         raise ValueError(f'Unsupported replay BS={batch}')
-    required = MIN_FREE_GIB[bucket] * GIB
+    floor_gib = int(os.environ.get('RAGGED_MIN_FREE_GIB', '0'))
+    if floor_gib < 0:
+        raise ValueError('RAGGED_MIN_FREE_GIB must be nonnegative')
+    required = max(floor_gib, MIN_FREE_GIB[bucket]) * GIB
     wait = int(os.environ.get('RAGGED_HBM_WAIT_S', '300'))
     if wait < 0:
         raise ValueError('RAGGED_HBM_WAIT_S must be a nonnegative number of seconds')
@@ -83,7 +86,7 @@ def before_attempt(*, card, device, batch, arm):
     while True:
         free, total = _probe(card, device)
         info = (f'physical_NPU={card} BS={batch} arm={arm} free_GiB={free/GIB:.2f} '
-                f'total_GiB={total/GIB:.2f} required_GiB={MIN_FREE_GIB[bucket]}')
+                f'total_GiB={total/GIB:.2f} required_GiB={required // GIB}')
         if free >= required:
             print('HBM_READY ' + info, flush=True)
             return free, total
