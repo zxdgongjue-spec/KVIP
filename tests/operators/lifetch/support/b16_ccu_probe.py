@@ -28,6 +28,9 @@ HISTORICAL = {
     "ccu-overlap4": ("a6cf2de054a6585a43cf757e473168cedc730caa", "d012a505945eb91c6764a71ff7321295c377dcb8"),
 }
 AUDIT_ARMS = (*(f"historical-{arm}" for arm in HISTORICAL), *OPTIMIZE_ARMS)
+CAUSE_ARMS = ("historical-aiv", "aiv", "historical-ccu", "ccu-fixed", "ccu", "historical-ccu-overlap4",
+              "ccu-overlap4", "ccu-serial4", "ccu-overlap4-local", "ccu-overlap4-unordered", "ccu-wave32")
+CAUSE_CHUNKS = {"ccu-overlap4-local": 4, "ccu-overlap4-unordered": 4}
 CALLS = 10
 QUERY_DIGEST_FIELDS = ("selected_sha256", "logical_kv_sha256", "topk_order_sha256", "physical_slots_sha256")
 
@@ -126,11 +129,17 @@ class Probe:
     def __init__(self, arm):
         self.arm = arm
         self.uses_ccu = arm != "aiv"
-        self.chunk_rows = CHUNK_ROWS.get(arm, 0)
+        self.chunk_rows = CHUNK_ROWS.get(arm, CAUSE_CHUNKS.get(arm, 0))
+        self.unordered_rows = arm == "ccu-overlap4-unordered"
         self.producer_aics = 31 if arm == "ccu-overlap4-resolver2" else 32
         self.serial_chunks = arm == "ccu-serial4"
         self.prime_waves = 2 if arm == "ccu-overlap4-prime2" else 8
         self.legacy_chunk_abi = False
+        self.root_cause = False
+        self.diagnostic_samples = []
+        self.producer_only = None
+        self.transport_probe = None
+        self.frozen_ledger = None
         self.collect_diagnostics = False
         self.diagnostic = None
         self.checks = []
@@ -145,8 +154,19 @@ class Probe:
         return kvaf.ExecutionResources(request_capacity=capacity, kernel_path=str(kernel_path))
 
     @staticmethod
-    def check_row_publication(record, counts):
+    def check_row_publication(record, counts, *, unordered=False):
         counts = np.asarray(counts, dtype=np.int64)
+        if unordered:
+            total = int(counts.sum())
+            if (record.shape != (len(counts), 3) or np.any(record[:, 2] != 1)
+                    or np.any(record[:, 1] != counts) or np.any(record[:, 0] < 0)
+                    or np.any(record[:, 0].astype(np.int64) + counts > total)):
+                raise AssertionError("Invalid unordered Post row publication")
+            nonempty = record[counts != 0]
+            ordered = nonempty[np.argsort(nonempty[:, 0])]
+            if not np.array_equal(ordered[:, 0], np.cumsum(ordered[:, 1], dtype=np.int64) - ordered[:, 1]):
+                raise AssertionError("Unordered Post descriptor ranges overlap or have holes")
+            return
         expected = np.column_stack((np.cumsum(counts) - counts, counts, np.ones_like(counts)))
         if not np.array_equal(record, expected):
             raise AssertionError(f"Post descriptor prefix / count / ready differs: {record.tolist()}")
@@ -318,6 +338,10 @@ def validate_audit_ready(record, reference):
     if not isinstance(actual, dict) or not isinstance(reference, dict):
         raise ValueError(f"{key}: missing actual CCU READY settings")
     required = dict(mode="loop", resolver="aiv", pipeline=1, aiv_cores=2, prime_waves=record["prime_waves"])
+    if record["arm"] == "ccu-wave32":
+        if reference.get("wave_reads") != 64:
+            raise ValueError("Expected a 64-read reference wave")
+        required["wave_reads"] = 32
     for name in READY_FIELDS:
         if name not in actual or name not in reference:
             raise ValueError(f"{key}: missing READY.{name} in arm or historical-ccu")
@@ -364,8 +388,11 @@ def run_case(args):
     seeded = max(map(len, captured_residency(replay)))
     resident = (max(replay.geometry["output_stride"], seeded + QUERIES * TOPK) + BLOCK - 1) // BLOCK * BLOCK
     probe = Probe(args.arm)
-    probe.collect_diagnostics = args.diagnostics
-    probe.legacy_chunk_abi = args.historical and args.arm == "ccu-overlap4"
+    probe.root_cause = args.root_cause
+    probe.collect_diagnostics = args.diagnostics or probe.root_cause
+    probe.legacy_chunk_abi = (args.historical and args.arm == "ccu-overlap4") or args.arm in CAUSE_CHUNKS
+    if probe.root_cause and not args.historical and args.arm in ("ccu", "ccu-wave32"):
+        probe.frozen_ledger = args.out.parent / "frozen-get.npz"
     config = SimpleNamespace(device=args.device, kvaf_root=sdk, kvaf_server=args.peer, library=library,
                              batch=args.batch, history=replay.geometry["history"], resident=resident,
                              batch_per_round=4, aic_count=probe.producer_aics, post_aiv_count=16,
@@ -377,6 +404,9 @@ def run_case(args):
                         KVAF_CCU_PIPELINE="1", KVAF_CCU_WORKERS="0")
         if args.diagnostics or probe.chunk_rows or args.audit_root:
             os.environ["KVAF_CCU_PIPELINE_PRIME_WAVES"] = str(probe.prime_waves)
+        if probe.root_cause:
+            os.environ["KVAF_CCU_WAVE_READS"] = "32" if args.arm == "ccu-wave32" else "64"
+            os.environ["KVAF_CCU_SQ_WQE_BLOCKS"] = "512"
         for key, value in expected.items():
             if os.environ.setdefault(key, value) != value:
                 raise ValueError(f"{key} must be {value} for this paired probe")
@@ -398,11 +428,18 @@ def run_case(args):
                     sdk_kernel_sha256=hashlib.sha256(
                         (sdk / "build-npu/bin/kvaf_execute_batch_get_kernels.o").read_bytes()).hexdigest())
     extra = {}
+    if probe.root_cause:
+        extra.update(diagnostic_samples=probe.diagnostic_samples, producer_only=probe.producer_only,
+                     transport_probe=probe.transport_probe)
     if source_revision:
         from kvaf import _kvaf
         support = Path(__file__).parent
         harness = hashlib.sha256()
-        for name in ("b16_ccu_probe.py", "b16_ccu_pipeline.py", "v2_bench.py", "workloads.py", "execution.py", "performance.py"):
+        harness_files = ("b16_ccu_probe.py", "b16_ccu_pipeline.py", "v2_bench.py", "workloads.py", "execution.py",
+                         "performance.py")
+        if probe.root_cause:
+            harness_files += ("b16_stage_diagnostics.py", "b16_transport_probe.py", "b16_cause_report.py")
+        for name in harness_files:
             harness.update(name.encode() + b"\0" + hashlib.sha256((support / name).read_bytes()).digest())
         identity.update(harness_revision=harness_revision, harness_sha256=harness.hexdigest(),
                         sdk_module_sha256=hashlib.sha256(
@@ -560,9 +597,9 @@ def compare_optimization(records):
                                    if d["versus_ccu_mean_saved_us"] > 0 and d["versus_ccu_p50_saved_us"] > 0])
 
 
-def compare_audit(records):
+def compare_audit(records, expected_arms=AUDIT_ARMS):
     by_key = {r["audit_key"]: r for r in records}
-    if len(records) != len(AUDIT_ARMS) or set(by_key) != set(AUDIT_ARMS):
+    if len(records) != len(expected_arms) or set(by_key) != set(expected_arms):
         raise ValueError("Audit requires the pinned AIV, CCU and overlap4 controls and all current candidates")
     old_aiv = by_key["historical-aiv"]
     current = by_key["aiv"]
@@ -570,7 +607,7 @@ def compare_audit(records):
     if reference_source["revision"] != current["identity"]["harness_revision"]:
         raise ValueError("Current operator was not built from the audit harness revision")
     timings, outputs, binaries = {}, {}, {}
-    for key in AUDIT_ARMS:
+    for key in expected_arms:
         record = by_key[key]
         historical = key.startswith("historical-")
         arm = key.removeprefix("historical-")
@@ -597,7 +634,7 @@ def compare_audit(records):
         before_after[arm] = {metric: dict(before=before[metric], after=after[metric],
                                           saved=before[metric] - after[metric]) for metric in ("mean_us", "p50_us")}
     target = {}
-    for arm in OPTIMIZE_ARMS:
+    for arm in (key for key in expected_arms if not key.startswith("historical-")):
         deltas = {baseline: {metric: timings["historical-" + baseline][metric] - timings[arm][metric]
                              for metric in ("mean_us", "p50_us")} for baseline in ("aiv", "ccu")}
         target[arm] = deltas
@@ -607,7 +644,7 @@ def compare_audit(records):
     identity = {k: v for k, v in old_aiv["identity"].items() if k != "library_sha256"}
     return dict(correctness="PASS", logical_output_match="MATCH", timing=timings, identity=identity,
                 reads=old_aiv["reads"], operators=binaries, output_checks=outputs, before_after=before_after,
-                ccu_ready={key: by_key[key]["ccu_ready"] for key in AUDIT_ARMS if by_key[key]["arm"] != "aiv"},
+                ccu_ready={key: by_key[key]["ccu_ready"] for key in expected_arms if by_key[key]["arm"] != "aiv"},
                 target_deltas=target, beat_historical_aiv=wins["aiv"], beat_historical_ccu=wins["ccu"],
                 beat_both_historical_baselines=beats)
 
@@ -616,7 +653,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
-    run.add_argument("--arm", choices=(*ARMS, *CHUNK_ROWS), required=True)
+    run.add_argument("--arm", choices=(*ARMS, *CHUNK_ROWS, *CAUSE_CHUNKS, "ccu-wave32"), required=True)
     run.add_argument("--snapshot", type=Path, required=True)
     run.add_argument("--group", choices=(4, 7), type=int, required=True)
     run.add_argument("--batch", choices=(20,), type=int, required=True)
@@ -626,6 +663,7 @@ def main():
     run.add_argument("--donor-phase", choices=range(4), type=int, default=2)
     run.add_argument("--out", type=Path, required=True)
     run.add_argument("--diagnostics", action="store_true")
+    run.add_argument("--root-cause", action="store_true")
     run.add_argument("--audit-root", type=Path)
     run.add_argument("--audit-log", type=Path, help="existing log containing this worker's KVAF READY line")
     run.add_argument("--historical", action="store_true")
@@ -641,6 +679,9 @@ def main():
     optimize = sub.add_parser("compare-optimization")
     optimize.add_argument("records", type=Path, nargs=len(OPTIMIZE_ARMS))
     optimize.add_argument("--out", type=Path, required=True)
+    cause = sub.add_parser("compare-root-cause")
+    cause.add_argument("records", type=Path, nargs=len(CAUSE_ARMS))
+    cause.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "prepare-audit":
         print(f"AUDIT_SOURCE current={prepare_audit(args.directory)} directory={args.directory}")
@@ -654,7 +695,13 @@ def main():
         return
     try:
         records = [json.loads(path.read_text()) for path in args.records]
-        if args.command == "compare-audit":
+        if args.command == "compare-root-cause":
+            from b16_cause_report import root_cause_report, print_root_cause
+            result = compare_audit(records, CAUSE_ARMS)
+            report = root_cause_report(result, {r["audit_key"]: r for r in records})
+            atomic_json(args.out, dict(audit=result, root_cause=report))
+            print_root_cause(report)
+        elif args.command == "compare-audit":
             result = compare_audit(records)
             atomic_json(args.out, result)
             for arm, data in result["before_after"].items():
@@ -664,6 +711,7 @@ def main():
                 print(f"AUDIT_TARGET arm={arm} " + " ".join(
                     f"historical_{baseline}_minus_current_{metric}={value:.2f}"
                     for baseline, values in data.items() for metric, value in values.items()))
+        if args.command in ("compare-audit", "compare-root-cause"):
             print("TARGET metric=mean_and_p50 references=1ad360fc_aiv,3fbf689b_ccu beat_both="
                   + (",".join(result["beat_both_historical_baselines"]) or "NONE")
                   + " beat_historical_aiv=" + (",".join(result["beat_historical_aiv"]) or "NONE")

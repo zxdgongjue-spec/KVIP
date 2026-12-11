@@ -301,3 +301,17 @@ def test_audit_preserves_actual_b16_ccu_ready_and_rejects_resource_drift(tmp_pat
     assert read_ccu_ready(log, "aiv", uses_ccu=False) is None
     with pytest.raises(ValueError, match="missing .*READY"):
         read_ccu_ready(log, "historical-ccu", uses_ccu=True)
+
+
+def test_unordered_publication_must_cover_every_descriptor_once():
+    counts = [2, 0, 3, 1]
+    record = np.array([[3, 2, 1], [0, 0, 1], [0, 3, 1], [5, 1, 1]], dtype=np.int32)
+    Probe.check_row_publication(record, counts, unordered=True)
+    Probe.check_row_publication(np.array([[0, 0, 1]] * 4), [0] * 4, unordered=True)
+    for row, column, value in [(0, 0, 2), (0, 0, 4), (1, 0, 7), (2, 1, 4), (3, 2, 0)]:
+        broken = record.copy()
+        broken[row, column] = value
+        with pytest.raises(AssertionError, match="Post"):
+            Probe.check_row_publication(broken, counts, unordered=True)
+    with pytest.raises(AssertionError):
+        Probe.check_row_publication(record, counts)

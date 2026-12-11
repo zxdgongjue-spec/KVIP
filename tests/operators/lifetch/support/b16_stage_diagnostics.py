@@ -19,7 +19,159 @@ def _union(spans):
     return result
 
 
-def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=(), fetch=None):
+# PostTrace fields in score_bindings.h. Each pair names the device stamps
+# bounding one interval. A row's ScoreRange spans are shared by its four Qs.
+_STAGE_BOUNDS = {"score_envelope_ticks": (7, 0), "ready_to_post_ticks": (0, 1),
+                 "topk_ticks": (1, 2), "lidu_ticks": (2, 3), "plan_install_ticks": (3, 4)}
+_COORDINATES = {"rows": ("row",), "queries": ("row", "q"), "rounds": ("row_begin", "row_end"),
+                "score_shards": ("row", "aiv", "tile_begin", "tile_end"), "gather_rows": ("row",)}
+
+
+def _producer_stages(raw, batch_per_round, score_shards, gather_stamps):
+    def intervals(stamps):
+        durations = {name: int(stamps[..., end].max()) - int(stamps[..., begin].min())
+                     for name, (begin, end) in _STAGE_BOUNDS.items()}
+        # Short rows skip scoring and Post fills start=ready with its local clock.
+        # Those placeholders do not extend a row's or round's score envelope.
+        starts, ends = stamps[..., 7], stamps[..., 0]
+        scored = ends > starts
+        durations["score_envelope_ticks"] = int(ends[scored].max()) - int(starts[scored].min()) if scored.any() else 0
+        return durations
+
+    samples = {"rows": [], "queries": [], "rounds": [], "score_shards": None, "gather_rows": None}
+    for row, stamps in enumerate(raw):
+        samples["rows"].append(dict(row=row, **intervals(stamps)))
+        for q, item in enumerate(stamps):
+            samples["queries"].append(dict(row=row, q=q, **intervals(item)))
+    for begin in range(0, len(raw), batch_per_round):
+        end = min(begin + batch_per_round, len(raw))
+        samples["rounds"].append(dict(row_begin=begin, row_end=end, **intervals(raw[begin:end])))
+
+    if score_shards is not None:
+        shards = np.asarray(score_shards)
+        if (shards.ndim != 3 or shards.shape[0] != len(raw) or shards.shape[2] < 5
+                or not np.issubdtype(shards.dtype, np.integer) or not np.isin(shards[:, :, 0], [0, 1]).all()):
+            raise ValueError("Invalid score-ready shard trace")
+        samples["score_shards"] = []
+        for row, lanes in enumerate(shards):
+            active = lanes[lanes[:, 0] == 1]
+            if active.size:
+                if (np.any(raw[row, :, 7] != active[:, 1].min())
+                        or np.any(raw[row, :, 0] != active[:, 2].max())):
+                    raise ValueError(f"Score shard timestamps disagree with Post at row {row}")
+            elif np.any(raw[row, :, 7] != raw[row, :, 0]):
+                raise ValueError(f"Missing score shards at row {row}")
+            for aiv in np.flatnonzero(lanes[:, 0]):
+                start, finish, first, end = map(int, lanes[aiv, 1:5])
+                if not (0 < start <= finish and 0 <= first < end):
+                    raise ValueError(f"Invalid score shard row {row}, AIV {aiv}")
+                samples["score_shards"].append(dict(row=row, aiv=int(aiv), tile_begin=first,
+                                                    tile_end=end, score_range_ticks=finish - start))
+
+    if gather_stamps is not None:
+        gather = np.asarray(gather_stamps)
+        # The Q=1 lane stamps BuildFollowerRow around prefix reservation, column
+        # writes and publication. Other Qs never publish this pair.
+        if (gather.shape != (len(raw), 2) or not np.issubdtype(gather.dtype, np.integer)
+                or np.any(gather[:, 0] < raw[:, 1, 3]) or np.any(gather[:, 1] < gather[:, 0])
+                or np.any(gather[:, 1] > raw[:, 1, 4])):
+            raise ValueError("Invalid follower descriptor publication interval")
+        samples["gather_rows"] = [dict(row=row, export_ticks=int(end) - int(begin))
+                                  for row, (begin, end) in enumerate(gather)]
+    return samples
+
+
+def compare_producer_stages(base_reports, candidate_reports):
+    """Compare medians of independent traces at matched zero-based coordinates."""
+    if min(len(base_reports), len(candidate_reports)) < 2:
+        raise ValueError("Stage comparison requires at least two independent reports per arm")
+    if any(report.get("clock") != "AscendC GetSystemCycle" for report in [*base_reports, *candidate_reports]):
+        raise ValueError("Stage reports must use the same device cycle clock")
+    result = dict(baseline_samples=len(base_reports), candidate_samples=len(candidate_reports), unit="device ticks",
+                  comparison="candidate median minus baseline median, across independent replays",
+                  coordinates="zero-based rows, Qs and physical AIVs, half-open tile and row ranges",
+                  scope="Profiled producer intervals. Score shard comparisons require the same row, AIV and tile range.")
+
+    for scope, coordinates in _COORDINATES.items():
+        def collect(reports):
+            by_location = {}
+            for index, report in enumerate(reports):
+                records = report["producer_stages"][scope]
+                if records is None:
+                    if any(r["producer_stages"][scope] is not None for r in reports):
+                        raise ValueError(f"Missing {scope} evidence in some replays of an arm")
+                    return None
+                seen = set()
+                for item in records:
+                    key = tuple(item[field] for field in coordinates)
+                    if key in seen:
+                        raise ValueError(f"Duplicate {scope} coordinate {key}")
+                    seen.add(key)
+                    if index and key not in by_location:
+                        raise ValueError(f"Unstable {scope} coordinates within a replay series")
+                    stages = {name: ticks for name, ticks in item.items() if name not in coordinates}
+                    entries = by_location.setdefault(key, {name: [] for name in stages})
+                    if not stages or entries.keys() != stages.keys():
+                        raise ValueError(f"Inconsistent {scope} stage names")
+                    for name, ticks in stages.items():
+                        if type(ticks) is not int or ticks < 0:
+                            raise ValueError(f"Invalid duration for {scope} {key} {name}")
+                        entries[name].append(ticks)
+                if seen != by_location.keys():
+                    raise ValueError(f"Unstable {scope} coordinates within a replay series")
+            return by_location
+
+        base = collect(base_reports)
+        candidate = collect(candidate_reports)
+        available = {"baseline_available": base is not None, "candidate_available": candidate is not None}
+        base, candidate = base or {}, candidate or {}
+        left, right = base.keys() - candidate.keys(), candidate.keys() - base.keys()
+        if scope in ("rows", "queries", "rounds") and (not base or left or right):
+            raise ValueError(f"Different {scope} coordinates between arms")
+        worst, worst_relative, slower, separated_slower = {}, {}, {}, {}
+        locations = []
+        for key in sorted(base.keys() & candidate.keys()):
+            coordinate = dict(zip(coordinates, key))
+            durations = {}
+            if base[key].keys() != candidate[key].keys():
+                raise ValueError(f"Different {scope} stage names between arms")
+            for name, baseline_ticks in base[key].items():
+                candidate_ticks = candidate[key][name]
+                baseline_p50, candidate_p50 = float(np.median(baseline_ticks)), float(np.median(candidate_ticks))
+                delta = candidate_p50 - baseline_p50
+                stats = dict(baseline_samples_ticks=baseline_ticks, candidate_samples_ticks=candidate_ticks,
+                             baseline_p50_ticks=baseline_p50, candidate_p50_ticks=candidate_p50,
+                             delta_p50_ticks=delta, delta_p50_pct=100 * delta / baseline_p50 if baseline_p50 else None)
+                durations[name] = stats
+                slower[name] = slower.get(name, 0) + int(delta > 0)
+                separated_slower[name] = separated_slower.get(name, 0) + int(min(candidate_ticks) > max(baseline_ticks))
+                if name not in worst or delta > worst[name]["delta_p50_ticks"]:
+                    worst[name] = {**coordinate, **stats}
+                relative = stats["delta_p50_pct"]
+                if relative is not None and (name not in worst_relative or relative > worst_relative[name]["delta_p50_pct"]):
+                    worst_relative[name] = {**coordinate, **stats}
+            locations.append({**coordinate, "durations": durations})
+        stages = {}
+        for name in worst:
+            if separated_slower[name]:
+                observed = "SEPARATED_SLOWDOWN_OBSERVED"
+            elif left or right:
+                observed = "NO_SEPARATED_SLOWDOWN_AT_MATCHED_COORDINATES"
+            else:
+                observed = "NO_SEPARATED_SLOWDOWN_IN_OBSERVED_SAMPLES"
+            stages[name] = dict(status=observed, candidate_min_above_baseline_max=separated_slower[name],
+                                slower_p50_without_range_separation=slower[name] - separated_slower[name])
+        result[scope] = dict(**available, baseline_only=len(left), candidate_only=len(right),
+                             locations=locations, worst_by_stage=worst, worst_relative_by_stage=worst_relative,
+                             median_slower_locations=slower, separated_slower_locations=separated_slower,
+                             stage_observations=stages)
+    return result
+
+
+def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=(), fetch=None,
+                      score_shards=None, gather_stamps=None):
+    if not isinstance(batch_per_round, (int, np.integer)) or batch_per_round <= 0 or not len(counts):
+        raise ValueError("Invalid score round geometry")
     if not math.isfinite(graph_us) or graph_us <= 0:
         raise ValueError("Invalid diagnostic graph event duration")
     raw = np.asarray(trace, dtype=np.int64)
@@ -135,7 +287,16 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
         node["producer_overlap"] = intersections
     last_post = max(block["last_post_tick"] for block in rounds)
     last_get = max(node["get_done_tick"] for node in nodes)
-    return dict(graph_event_us=graph_us, clock="AscendC GetSystemCycle", origin_cycle=origin,
+    return dict(producer_stages=_producer_stages(raw, batch_per_round, score_shards, gather_stamps),
+                stage_meaning=dict(score_envelope_ticks="earliest active ScoreRange start to latest ScoreRange end for the row, shared by Qs",
+                                   ready_to_post_ticks="observed score-ready stamp to this Post lane starting selection, including scheduling",
+                                   topk_ticks="selection start through selected-ID write and wait",
+                                   lidu_ticks="TopK done through miss packing, slot resolution, validation and result writes",
+                                   plan_install_ticks="LIDU done through the Q-lane validation join, plan/descriptor path and assigned map installation, before the Posted join",
+                                   score_range_ticks="elapsed ScoreRange on the scoring AIV, includes waiting for its paired cube",
+                                   export_ticks="Q=1 follower reservation, descriptor writes and publication",
+                                   row_round="earliest start to latest finish across participating Q lanes; overlapping stages and wait time are included"),
+                graph_event_us=graph_us, clock="AscendC GetSystemCycle", origin_cycle=origin,
                 first_get_tick=min(node["get_start_tick"] for node in nodes),
                 last_post_tick=last_post, all_get_done_bound_tick=last_get,
                 get_done_minus_last_post_ticks=last_get - last_post,

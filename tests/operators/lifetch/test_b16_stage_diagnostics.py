@@ -63,3 +63,106 @@ def test_aiv_does_not_assign_shared_cq_receipts_to_individual_rows():
     assert [x["envelope_intersection_ticks"] for x in node["producer_overlap"]] == [15, 40]
     with pytest.raises(ValueError, match="CQ and submitted"):
         diagnostic_report(post_trace(export=False), [1, 7, 4, 0], 2, 1.5, fetch=fetch)
+
+
+def producer_report(*, offset=0, delay=0, tiles=8, gather=False):
+    trace = post_trace() + offset
+    trace[:, :, 5] = 0
+    # Delay a single TopK lane, consume less of its LIDU interval, and keep
+    # all end-of-graph timestamps constant to catch hidden local regressions.
+    trace[0, 3, 2] += delay
+    shards = np.zeros((4, 2, 5), dtype=np.int64)
+    for row, stamp in enumerate(trace[:, 0]):
+        shards[row, 0] = [1, stamp[7], stamp[0], 0, tiles]
+        shards[row, 1] = [1, stamp[7]+1, stamp[0]-1, 0, tiles]
+    intervals = trace[:, 1, [3, 4]] if gather else None
+    return diagnostic_report(trace, [1, 8, 4, 0], 2, 1.3,
+                             ccu_profiles=[(0, 4, ccu_profile(201+offset, 209+offset, 220+offset, 13))],
+                             score_shards=shards, gather_stamps=intervals)
+
+
+def test_producer_stage_samples_detect_local_change_at_equal_graph_time():
+    from b16_stage_diagnostics import compare_producer_stages
+
+    baseline = [producer_report(offset=t, delay=d) for t, d in [(0, 0), (1000, 0), (2000, 4)]]
+    trial = [producer_report(offset=t, delay=d) for t, d in [(10, 1), (200, 3), (70, 2)]]
+    assert baseline[0]['graph_event_us'] == trial[1]['graph_event_us']
+    result = compare_producer_stages(baseline, trial)
+    worst = result['queries']['worst_by_stage']['topk_ticks']
+    assert (worst['row'], worst['q']) == (0, 3)
+    assert result['queries']['median_slower_locations']['topk_ticks'] == 1
+    assert result['queries']['separated_slower_locations']['topk_ticks'] == 0
+    assert result['queries']['stage_observations']['topk_ticks'] == dict(
+        status='NO_SEPARATED_SLOWDOWN_IN_OBSERVED_SAMPLES', candidate_min_above_baseline_max=0,
+        slower_p50_without_range_separation=1)
+    assert result['queries']['worst_relative_by_stage']['topk_ticks'] == worst
+    assert worst['baseline_samples_ticks'] == [3, 3, 7]
+    assert worst['candidate_samples_ticks'] == [4, 6, 5]
+    assert worst['delta_p50_ticks'] == 2 and worst['delta_p50_pct'] == pytest.approx(200/3)
+    assert result['rows']['locations'][0]['durations']['topk_ticks']['candidate_p50_ticks'] == 5
+    # The slow lane in row 0 is hidden inside the two-row envelope.
+    assert result['rounds']['locations'][0]['durations']['topk_ticks']['delta_p50_ticks'] == 0
+    assert len(result['score_shards']['locations']) == 8
+    shard = result['score_shards']['locations'][1]
+    assert (shard['row'], shard['aiv'], shard['tile_begin'], shard['tile_end']) == (0, 1, 0, 8)
+    assert shard['durations']['score_range_ticks']['baseline_samples_ticks'] == [8, 8, 8]
+    assert not result['gather_rows']['baseline_available']
+    assert not result['gather_rows']['worst_by_stage']
+
+
+def test_shards_only_compare_matching_tile_ranges_and_measure_gather_only_where_available():
+    from b16_stage_diagnostics import compare_producer_stages
+
+    base = producer_report()
+    other = producer_report(tiles=7, gather=True)
+    assert other['producer_stages']['gather_rows'] == [dict(row=i, export_ticks=5) for i in range(4)]
+    summary = compare_producer_stages([base, deepcopy(base)], [other, deepcopy(other)])
+    assert not summary['score_shards']['locations']
+    assert summary['score_shards']['baseline_only'] == summary['score_shards']['candidate_only'] == 8
+    assert summary['gather_rows']['candidate_available'] and summary['gather_rows']['candidate_only'] == 4
+    with pytest.raises(ValueError, match='at least two'):
+        compare_producer_stages([base], [other])
+    damaged = deepcopy(base)
+    damaged['producer_stages']['queries'].pop()
+    with pytest.raises(ValueError, match='Unstable queries'):
+        compare_producer_stages([base, damaged], [other, other])
+    with pytest.raises(ValueError, match='Missing gather_rows'):
+        compare_producer_stages([base, producer_report(gather=True)], [other, other])
+
+
+def test_score_shards_and_gather_durations_must_match_device_stamps():
+    trace = post_trace()
+    kwargs = dict(ccu_profiles=[(0, 4, ccu_profile(201, 209, 220, 13))])
+    stamps = trace[:, 1, [3, 4]].copy()
+    stamps[0, 0] -= 1
+    with pytest.raises(ValueError, match='descriptor publication'):
+        diagnostic_report(trace, [1, 8, 4, 0], 2, 1.3, gather_stamps=stamps, **kwargs)
+    bad = np.zeros((4, 1, 5), dtype=np.int64)
+    bad[0, 0] = [1, 0, 999, 0, 2]
+    with pytest.raises(ValueError, match='shard timestamps'):
+        diagnostic_report(trace, [1, 8, 4, 0], 2, 1.3, score_shards=bad, **kwargs)
+    with pytest.raises(ValueError, match='Missing score shards'):
+        diagnostic_report(trace, [1, 8, 4, 0], 2, 1.3, score_shards=np.zeros_like(bad), **kwargs)
+
+
+def test_short_row_local_ready_placeholders_do_not_extend_round_score_envelope():
+    trace = post_trace()
+    for q in range(4):
+        trace[1, q, :5] += q
+        trace[1, q, 7] = trace[1, q, 8] = trace[1, q, 0]
+    report = diagnostic_report(trace, [1, 8, 4, 0], 2, 1.3,
+                               ccu_profiles=[(0, 4, ccu_profile(201, 209, 220, 13))])
+    assert report['producer_stages']['rows'][1]['score_envelope_ticks'] == 0
+    assert report['producer_stages']['rounds'][0]['score_envelope_ticks'] == 10
+
+
+def test_separated_stage_slowdown_names_the_specific_query():
+    from b16_stage_diagnostics import compare_producer_stages
+
+    base = [producer_report(offset=t, delay=0) for t in (0, 100)]
+    other = [producer_report(offset=t, delay=2) for t in (20, 500)]
+    q = compare_producer_stages(base, other)['queries']
+    assert q['stage_observations']['topk_ticks'] == dict(
+        status='SEPARATED_SLOWDOWN_OBSERVED', candidate_min_above_baseline_max=1,
+        slower_p50_without_range_separation=0)
+    assert q['worst_by_stage']['topk_ticks']['q'] == 3

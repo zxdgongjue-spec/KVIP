@@ -52,6 +52,10 @@ struct ExportGatherBindings {
     uint64_t outputCapacity;
 };
 static_assert(sizeof(ExportGatherBindings) == 7 * sizeof(uint64_t));
+// An opted-in export assigns descriptor ranges as rows become ready. The
+// low bits still give the number of bound output slots. Each row reports
+// its actual range through ExportFirst/ExportCount in postState.
+constexpr uint64_t kExportUnorderedRows = uint64_t{1} << 63;
 
 // postState[row][26][1..3] describes this row's range in the three output columns.
 // Ready is published only after all writes. A ready empty row has count zero.

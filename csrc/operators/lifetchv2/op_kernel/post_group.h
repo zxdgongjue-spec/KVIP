@@ -334,7 +334,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const uint64_t remoteBase = exportOnly ? 0 : leaderEntity->remote_host_ddr_address;
     const uint64_t remoteSize = exportOnly ? UINT64_MAX : leaderEntity->remote_host_ddr_size;
     const uint64_t maxOffset = remoteSize >= tokenBytes ? remoteSize - tokenBytes : 0;
-    const uint64_t outputCapacity = exportOnly ? exported->outputCapacity :
+    const uint64_t outputWord = exportOnly ? exported->outputCapacity : 0;
+    const bool unorderedRows = (outputWord & kExportUnorderedRows) != 0;
+    const uint64_t outputCapacity = exportOnly ? outputWord & ~kExportUnorderedRows :
         (tokenBytes ? leaderEntity->local_hbm_size / tokenBytes : 0);
     const uint64_t addressableSlots = exportOnly ? uint64_t(INT32_MAX) + 1 :
         (tokenBytes ? UINT32_MAX / tokenBytes : 0);
@@ -564,7 +566,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 auto blockState = allState + firstRow * kStateWords;
                 if (BuildFollowerRow(gatherConfig, blockState, tokens, destinations, row - firstRow, rows,
                     owner, uint32_t(outputBase), slotStep, pages, unique, status, finalGroups,
-                    activeGroups == 1 ? &localGatherPrefix : nullptr, exportOnly, control)) {
+                    activeGroups == 1 ? &localGatherPrefix : nullptr, exportOnly, control, unorderedRows)) {
                     status |= static_cast<uint32_t>(LiduStatus::GatherCapacity);
                 }
                 if (trace) {

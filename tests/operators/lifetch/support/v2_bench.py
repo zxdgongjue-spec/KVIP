@@ -273,10 +273,16 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             get_budget = kvaf.ExecutionResources(cores=fetch_cores if fused else (2 if mixed else lanes),
                                                  jettys=fetch_jettys if fused else (2 if mixed else 1),
                                                  kernel_path=str(get_kernel))
+        get_resources = [(get, get_budget)]
+        if getattr(probe, "frozen_ledger", None) is not None:
+            direct_aiv = kvaf.GetExecutionConfig("urma", "aiv", "direct")
+            direct_budget = kvaf.ExecutionResources(cores=4, jettys=1, max_inflight_total=1280,
+                                                    request_capacity=65536, kernel_path=str(get_kernel))
+            get_resources.append((direct_aiv, direct_budget))
         return kvaf.NpuRuntime(
             batch_get_token_bytes=TOKEN_BYTES, batch_get_tokens_per_block=PAGE,
             device_id=config.device, transport_mode="urma", default_get=get, default_put=put,
-            get_resources=[(get, get_budget)],
+            get_resources=get_resources,
             put_resources=[(put, kvaf.ExecutionResources(
                 cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_put_kernels.o")))],
         )
@@ -540,9 +546,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 end = min(begin + rows_per_plan, batch)
                 capacity = (end - begin) * QUERIES * TOPK
                 columns = (scratch((capacity,)), scratch((capacity,)), scratch((capacity,)), scratch((1,)))
+                output_capacity = output.numel() // TOKEN_BYTES
+                if getattr(probe, "unordered_rows", False):
+                    # The opt-in flag occupies bit 63 of the uint64 binding word.
+                    output_capacity -= 1 << 63
                 descriptor = words([*(column.data_ptr() for column in columns),
                                     capacity | (layer_groups << 32), owner_group | (pages << 32),
-                                    *([output.numel() // TOKEN_BYTES] if export_plan else [])])
+                                    *([output_capacity] if export_plan else [])])
                 gather_plans.append(SimpleNamespace(begin=begin, end=end, capacity=capacity,
                                                     columns=columns, binding=descriptor))
 
@@ -658,6 +668,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         def validate_gather(counts, *, fresh=False):
             if not gather_plans:
                 return
+            unordered = getattr(probe, "unordered_rows", False)
+            publication = post_state[:, 26, 1:4].cpu().numpy() if unordered else None
             logical_tokens = tokens.cpu().reshape(batch, -1)
             local_slots = destinations.cpu().reshape(batch, -1)
             for plan in gather_plans:
@@ -667,8 +679,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     raise AssertionError(f"incorrect descriptor count for rows {plan.begin}:{plan.end}")
                 if fresh and any(bool((column[length:] != -1).any()) for column in (indices, offsets, outputs)):
                     raise AssertionError("follower Gather exceeded its effective count")
+                if unordered:
+                    probe.check_row_publication(publication[plan.begin:plan.end], counts[plan.begin:plan.end],
+                                                unordered=True)
                 at = 0
                 for row in range(plan.begin, plan.end):
+                    if unordered:
+                        at = int(publication[row, 0])
                     count = counts[row]
                     active = slice(at, at + count)
                     token = logical_tokens[row, :count]
@@ -752,7 +769,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 validate_gather(counts)
                 published = post_state[:, 26, 1:4].cpu().numpy()
                 for plan in gather_plans:
-                    probe.check_row_publication(published[plan.begin:plan.end], counts[plan.begin:plan.end])
+                    probe.check_row_publication(published[plan.begin:plan.end], counts[plan.begin:plan.end],
+                                                unordered=probe.unordered_rows)
             ordered = output_rows.long() if service_output else None
             picked = logical_out.cpu()[ordered].reshape(batch, QUERIES, TOPK) if service_output else selected.cpu()
             placed = lru_out.cpu()[ordered].reshape(batch, QUERIES, TOPK) if service_output else slots.cpu()
@@ -789,6 +807,36 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if export_plan:
                 # KVAF fixes the profiling mode when a graph lease is prepared.
                 end_ccu_leases(discard_result=True)
+                if probe.root_cause:
+                    # Isolate score, Post and descriptor publication using the exact
+                    # launch topology. No GET is issued in this separate control.
+                    reset()
+                    stream.synchronize()
+                    graph = torch.npu.NPUGraph()
+                    with torch.npu.graph(graph, stream=capture):
+                        for index in range(len(gather_plans)):
+                            produce(index, capture)
+                    capture.synchronize()
+                    for _ in range(config.warmup):
+                        reset()
+                        graph.replay()
+                        stream.synchronize()
+
+                    def check_producer_step(step):
+                        producer_counts = check_status(f"producer-only replay {step + 1}")
+                        if producer_counts != counts:
+                            raise AssertionError("Producer-only replay generated different per-row misses")
+                        validate_gather(producer_counts)
+                        for plan in gather_plans:
+                            probe.check_row_publication(post_state[plan.begin:plan.end, 26, 1:4].cpu().numpy(),
+                                                        producer_counts[plan.begin:plan.end],
+                                                        unordered=probe.unordered_rows)
+
+                    producer_times = replay_graph_samples(torch, graph, stream, reset, config.iterations,
+                                                          validate_step=check_producer_step)
+                    probe.producer_only = dict(timing=timing_summary(producer_times))
+                    graph.reset()
+                    graph = None
                 runtime.start_batch_get_kernel_profile(execution=get)
                 begin_ccu_leases()
             post_trace = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device)
@@ -799,49 +847,59 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             with torch.npu.graph(graph, stream=capture):
                 submit_prepared(capture)
             capture.synchronize()
-            reset()
-            stream.synchronize()
-            start, finish = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
-            start.record(stream)
-            graph.replay()
-            finish.record(stream)
-            finish.synchronize()
-            graph_us = start.elapsed_time(finish) * 1000
-            profiled_counts = check_status("profiled graph", diagnostic=not export_plan)
-            if profiled_counts != counts:
-                raise AssertionError("Profiled graph request counts differ from clean replay")
-            profiles, fetch_stamps = [], None
-            if export_plan:
-                check_ccu_leases()
-                validate_gather(profiled_counts)
-                for begin, end, node_lease in ccu_profile_nodes():
-                    probe.check_row_publication(post_state[begin:end, 26, 1:4].cpu().numpy(),
-                                                profiled_counts[begin:end])
-                    profiles.append((begin, end, runtime.batch_get_kernel_profile(
-                        execution=get, graph_lease=node_lease)))
-            else:
-                fetch_stamps = fetch.trace.cpu().numpy(), fetch.completion.cpu().numpy()
-            # Validate the diagnostic outputs independently; legal physical slot
-            # reassignment between captures must not change any logical KV record.
-            if service_output:
-                ordered = output_rows.long()
-                diag_tokens = logical_out.cpu()[ordered].reshape(batch, QUERIES, TOPK)
-                diag_slots = lru_out.cpu()[ordered].reshape(batch, QUERIES, TOPK)
-            else:
-                diag_tokens, diag_slots = selected.cpu(), slots.cpu()
-            replay.validate_topk(diag_tokens.numpy())
-            observed = type(probe)(probe.arm)
-            observed.check_replay(0, diag_tokens, diag_slots, mapping, inverse, output, profiled_counts,
-                                  payload, physical_slots, torch, resident)
-            if observed.cache_evidence[0] != probe.cache_evidence[-1] or any(
-                    query[key] != reference[key]
-                    for actual, expected in zip(observed.query_evidence[0], probe.query_evidence[-1])
-                    for query, reference in zip(actual, expected)
-                    for key in ("selected_sha256", "logical_kv_sha256")):
-                raise AssertionError("Profiled graph logical results differ from clean replay")
-            probe.diagnostic = diagnostic_report(post_trace.cpu().numpy(), profiled_counts, size,
-                                                 graph_us, ccu_profiles=profiles, fetch=fetch_stamps)
-            print_diagnostic(probe.arm, probe.diagnostic)
+            for _ in range(5 if probe.root_cause else 1):
+                reset()
+                stream.synchronize()
+                start, finish = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
+                start.record(stream)
+                graph.replay()
+                finish.record(stream)
+                finish.synchronize()
+                graph_us = start.elapsed_time(finish) * 1000
+                profiled_counts = check_status("profiled graph", diagnostic=not export_plan)
+                if profiled_counts != counts:
+                    raise AssertionError("Profiled graph request counts differ from clean replay")
+                profiles, fetch_stamps = [], None
+                if export_plan:
+                    check_ccu_leases()
+                    validate_gather(profiled_counts)
+                    for begin, end, node_lease in ccu_profile_nodes():
+                        probe.check_row_publication(post_state[begin:end, 26, 1:4].cpu().numpy(),
+                                                    profiled_counts[begin:end], unordered=probe.unordered_rows)
+                        profiles.append((begin, end, runtime.batch_get_kernel_profile(
+                            execution=get, graph_lease=node_lease)))
+                else:
+                    fetch_stamps = fetch.trace.cpu().numpy(), fetch.completion.cpu().numpy()
+                # Validate the diagnostic outputs independently; legal physical slot
+                # reassignment between captures must not change any logical KV record.
+                if service_output:
+                    ordered = output_rows.long()
+                    diag_tokens = logical_out.cpu()[ordered].reshape(batch, QUERIES, TOPK)
+                    diag_slots = lru_out.cpu()[ordered].reshape(batch, QUERIES, TOPK)
+                else:
+                    diag_tokens, diag_slots = selected.cpu(), slots.cpu()
+                replay.validate_topk(diag_tokens.numpy())
+                observed = type(probe)(probe.arm)
+                observed.check_replay(0, diag_tokens, diag_slots, mapping, inverse, output, profiled_counts,
+                                      payload, physical_slots, torch, resident)
+                if observed.cache_evidence[0] != probe.cache_evidence[-1] or any(
+                        query[key] != reference[key]
+                        for actual, expected in zip(observed.query_evidence[0], probe.query_evidence[-1])
+                        for query, reference in zip(actual, expected)
+                        for key in ("selected_sha256", "logical_kv_sha256")):
+                    raise AssertionError("Profiled graph logical results differ from clean replay")
+                fields = {}
+                if probe.root_cause:
+                    fields["score_shards"] = ready.cpu().numpy()
+                    if export_plan:
+                        fields["gather_stamps"] = post_state[:, 1, 8:12].cpu().numpy().copy().view(np.int64)
+                report = diagnostic_report(post_trace.cpu().numpy(), profiled_counts, size,
+                                           graph_us, ccu_profiles=profiles, fetch=fetch_stamps, **fields)
+                if probe.root_cause:
+                    probe.diagnostic_samples.append(report)
+                else:
+                    probe.diagnostic = report
+                    print_diagnostic(probe.arm, report)
             graph.reset()
             graph = None
             binding[POST_TRACE_WORD] = 0
@@ -849,6 +907,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 # Preserve the final profiled lease's snapshot for the SDK stop call.
                 end_ccu_leases(discard_result=False)
                 runtime.stop_batch_get_kernel_profile(execution=get)
+                if probe.frozen_ledger is not None:
+                    from b16_transport_probe import run_frozen_transport_probe
+                    stream.synchronize()
+                    probe.transport_probe = run_frozen_transport_probe(
+                        torch, kvaf, runtime, expanded, bound_output, gather_plans, counts, payload, pages, stream,
+                        ledger_path=probe.frozen_ledger, reuse_ledger=probe.arm == "ccu-wave32")
 
         if service_output:
             output_order = output_rows.long()

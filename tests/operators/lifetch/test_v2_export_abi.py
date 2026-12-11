@@ -18,7 +18,7 @@ def test_launch_and_descriptor_publication(tmp_path):
     (acl / "acl.h").write_text("#define ACL_SUCCESS 0\n#define ACL_ERROR_INVALID_PARAM 7\n")
     binary = tmp_path / "export_test"
     subprocess.run([
-        compiler, "-std=c++17", "-I", str(tmp_path), "-I", str(OPERATOR / "include"),
+        compiler, "-std=c++17", "-pthread", "-I", str(tmp_path), "-I", str(OPERATOR / "include"),
         "-I", str(OPERATOR / "op_host"), "-I", str(OPERATOR / "op_kernel"),
         str(Path(__file__).with_name("support") / "v2_export_abi_test.cpp"),
         "-o", str(binary),

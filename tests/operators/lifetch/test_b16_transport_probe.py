@@ -1,0 +1,249 @@
+# SPDX-License-Identifier: Apache-2.0
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+torch = pytest.importorskip("torch")
+
+from b16_transport_probe import _capture_samples, _device_requests, _freeze, _profile, run_frozen_transport_probe
+from workloads import BLOCK, TOKEN_BYTES
+
+
+class Graph:
+    def __init__(self):
+        self.nodes = []
+        self.destroyed = False
+
+    def replay(self):
+        for node in self.nodes:
+            node()
+
+    def reset(self):
+        self.destroyed = True
+
+
+class Stream:
+    def __init__(self, device=None):
+        pass
+
+    def synchronize(self):
+        pass
+
+
+class Event(Stream):
+    def __init__(self, enable_timing):
+        pass
+
+    def record(self, stream):
+        pass
+
+    def elapsed_time(self, end):
+        return 0.05
+
+
+class FakeNpu:
+    NPUGraph, Stream, Event = Graph, Stream, Event
+
+    @contextmanager
+    def graph(self, graph, stream):
+        self.capturing = graph
+        try:
+            yield
+        finally:
+            self.capturing = None
+
+
+class Runtime:
+    def __init__(self, npu, source):
+        self.npu, self.source = npu, source
+        self.profile = None
+        self.leases, self.submissions = {}, []
+        self.skip_write = False
+
+    def begin_get_graph(self, execution, output, capacity, stream):
+        key = len(self.leases) + 1
+        self.leases[key] = dict(execution=execution, output=output, capacity=capacity, stream=stream)
+        return key
+
+    def batch_get(self, addresses, valid, page, offset, count, dst, output, *, stream, execution,
+                  synchronize, graph_lease):
+        lease = self.leases[graph_lease]
+        assert stream is lease['stream'] and execution == lease['execution'] and output is lease['output']
+        assert not synchronize and page.numel() <= lease['capacity']
+        n = int(count.item())
+        lease.update(graph=self.npu.capturing, count=n, checked=False)
+        triples = torch.stack((page[:n], offset[:n], dst[:n]), dim=1)
+        self.submissions.append((self.npu.capturing, execution, triples, self.profile))
+        src = self.source.reshape(-1, TOKEN_BYTES)[page[:n].long() * BLOCK + offset[:n].long() // TOKEN_BYTES]
+
+        def action():
+            lease['checked'] = False
+            if not self.skip_write:
+                output[dst[:n].long()] = src
+        self.npu.capturing.nodes.append(action)
+
+    def check_batch_get_status(self, stream, *, execution, graph_lease):
+        lease = self.leases[graph_lease]
+        assert stream is lease['stream'] and execution == lease['execution']
+        lease['checked'] = True
+
+    def start_batch_get_kernel_profile(self, execution):
+        assert self.profile is None and not self.leases
+        self.profile = execution
+
+    def batch_get_kernel_profile(self, *, execution, graph_lease):
+        lease = self.leases[graph_lease]
+        assert self.profile == execution == lease['execution'] and lease['checked']
+        n = lease['count']
+        if execution == 'ccu':
+            return [dict(active_requests=n, kernel_start_cycle=100, kernel_finish_cycle=350,
+                         ccu=dict(used_host_table=False, reads=n, resolve_cycles=74, device_ccu_cycles=176))]
+        return [dict(active_requests=n // 4 + (worker < n % 4), kernel_start_cycle=100 + worker,
+                     first_doorbell_cycle=114 + worker, completion_done_cycle=241 + worker,
+                     kernel_finish_cycle=246 + worker) for worker in range(4)]
+
+    def end_get_graph(self, lease, stream, *, discard_result):
+        state = self.leases.pop(lease)
+        assert state['graph'].destroyed and state['stream'] is stream
+        if not self.skip_write:
+            assert discard_result == (self.profile is None)
+
+    def stop_batch_get_kernel_profile(self, execution):
+        assert self.profile == execution and not self.leases
+        self.profile = None
+
+
+@pytest.fixture
+def case(monkeypatch):
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    npu = FakeNpu()
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    counts, pages = [725] * 19 + [724], 6
+    tokens = torch.arange(20 * pages * BLOCK, dtype=torch.int32).reshape(20, -1, 1)
+    source = ((tokens * 37 + torch.arange(TOKEN_BYTES)) % 251).to(torch.uint8)
+    values = []
+    for row, n in enumerate(counts):
+        ids = torch.arange(n - 1, -1, -1, dtype=torch.int32)
+        values.append(torch.stack([ids // BLOCK + row * pages, ids % BLOCK * TOKEN_BYTES], dim=1))
+    index, offset = torch.cat(values).T
+    n = sum(counts)
+    dst = torch.arange(n - 1, -1, -1, dtype=torch.int32)
+    table = SimpleNamespace(addresses=torch.arange(1, 20 * pages + 1), valid=torch.ones(20 * pages))
+    output = torch.full((n + 3, TOKEN_BYTES), 91, dtype=torch.uint8)
+    src_ids = index.long() * BLOCK + offset.long() // TOKEN_BYTES
+    output[dst.long()] = source.reshape(-1, TOKEN_BYTES)[src_ids]
+    plan = SimpleNamespace(begin=0, end=20, columns=(index, offset, dst, torch.tensor([n])))
+    runtime = Runtime(npu, source)
+    kvaf = SimpleNamespace(GetExecutionConfig=lambda t, executor, a: executor)
+    try:
+        yield (torch, kvaf, runtime, table, output, [plan], counts, source, pages, Stream())
+    finally:
+        torch.set_num_threads(threads)
+
+
+def test_real_count_ledger_order_bytes_clock_and_reuse(case, tmp_path):
+    path = tmp_path / 'frozen-get.npz'
+    runtime, table, output, plans = case[2:6]
+    initial = output.clone()
+    result = run_frozen_transport_probe(*case, ledger_path=path)
+    assert result['reads'] == 14499 and result['payload_bytes'] == 9511344
+    whole = torch.stack(plans[0].columns[:3], dim=1)
+    for graph in {s[0] for s in runtime.submissions}:
+        nodes = [item for item in runtime.submissions if item[0] is graph]
+        assert len(nodes) in (1, 5) and torch.equal(torch.cat([item[2] for item in nodes]), whole)
+    assert torch.equal(output, initial) and not runtime.leases and runtime.profile is None
+    for key, measurement in result['measurements'].items():
+        assert measurement['samples_us'] == [50.0] * 10 and measurement['mean_us'] == measurement['p50_us'] == 50
+        assert measurement['effective_GBps'] == 9511344 / 50000
+        ns = measurement['profile']['nodes']
+        assert len(ns) == (1 if key.endswith('whole') else 5)
+        assert all(n['clock_status'] == 'observed' for n in ns) and sum(n['reads'] for n in ns) == 14499
+        if key.startswith('ccu'):
+            assert ns[0]['resolver_ticks'] == 74 and ns[0]['stage1_end_to_join_ticks'] == 176
+        else:
+            assert ns[0]['first_doorbell_to_last_cq_ticks'] == 130
+    # The new runtime publishes its own addresses and allocates its own slots.
+    # The transport still consumes the saved original relative indices and order.
+    table.addresses.add_(0x10000)
+    plans[0].columns[2].zero_()
+    output.fill_(31)
+    reused = run_frozen_transport_probe(*case, ledger_path=path, reuse_ledger=True)
+    assert list(reused['measurements']) == ['ccu_whole'] and reused['ledger_mode'] == 'reused'
+    assert reused['ledger_sha256'] == result['ledger_sha256'] and reused['oracle_sha256'] == result['oracle_sha256']
+    assert torch.equal(output, torch.full_like(output, 31))
+
+
+def test_stale_replay_rejected_and_output_restored(case, tmp_path):
+    case[2].skip_write = True
+    initial = case[4].clone()
+    with pytest.raises(AssertionError, match='missed requested bytes'):
+        run_frozen_transport_probe(*case, ledger_path=tmp_path / 'f.npz')
+    assert torch.equal(case[4], initial) and not case[2].leases
+
+
+def test_invalid_or_changed_archived_plan(case, tmp_path):
+    _, _, _, table, out, plans, counts, source, pages, _ = case
+    path = tmp_path / 'f.npz'
+    args = torch, table, out, plans, counts, source, pages, path
+    triples, *_ = _freeze(*args, False)
+    with np.load(path, allow_pickle=False) as f:
+        original = {k: f[k] for k in f.files}
+    for column, bad_value, message in [(0, -1, 'unpublished'), (1, 1, 'invalid offset'),
+                                       (2, triples[1, 2], 'colliding')]:
+        altered = triples.copy()
+        altered[0, column] = bad_value
+        np.savez(path, **(original | dict(descriptors=altered)))
+        with pytest.raises(ValueError, match=message):
+            _freeze(*args, True)
+    altered = triples.copy()
+    altered[[0, 1]] = altered[[1, 0]]
+    np.savez(path, **(original | dict(descriptors=altered)))
+    with pytest.raises(ValueError, match='differs from original capture'):
+        _freeze(*args, True)
+    np.savez(path, **original)
+    table.valid[triples[0, 0]] = 0
+    with pytest.raises(ValueError, match='unpublished'):
+        _freeze(*args, True)
+
+
+def test_clock_missing_is_explicit_and_failed_read_accounting_is_rejected():
+    ccu = dict(active_requests=4, kernel_start_cycle=0, kernel_finish_cycle=0,
+               ccu=dict(reads=4, used_host_table=False, resolve_cycles=0, device_ccu_cycles=0))
+    report = _profile('ccu', [[ccu]], [(0, 1, 4)])
+    assert report['nodes'][0] == dict(begin_row=0, end_row=1, reads=4, clock_status='unavailable')
+    ccu['ccu']['reads'] -= 1
+    with pytest.raises(ValueError, match='device descriptor'):
+        _profile('ccu', [[ccu]], [(0, 1, 4)])
+
+
+def test_profile_records_idle_workers_and_unavailable_empty_batch():
+    idle = dict(active_requests=0, kernel_start_cycle=20, kernel_finish_cycle=25,
+                first_doorbell_cycle=0, completion_done_cycle=24)
+    busy = idle | dict(active_requests=5, first_doorbell_cycle=21)
+    node, = _profile('aiv', [[busy, idle, idle, idle]], [(0, 4, 5)])['nodes']
+    assert (node['configured_workers'], node['active_workers'], node['clock_status']) == (4, 1, 'observed')
+    empty, = _profile('aiv', [[idle] * 4], [(0, 4, 0)])['nodes']
+    assert (empty['configured_workers'], empty['active_workers'], empty['clock_status']) == (4, 0, 'unavailable')
+
+
+def test_failed_profile_preserves_transport_error_when_sdk_stop_has_no_snapshot(case, monkeypatch, capsys):
+    _, _, runtime, table, output, plans, counts, _, _, stream = case
+    raw = torch.stack(plans[0].columns[:3], dim=1).numpy()
+    chunks = _device_requests(torch, raw, counts, 4, output.device)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('faulted GET node')
+
+    def no_snapshot(**kwargs):
+        assert not runtime.leases
+        raise RuntimeError('no completed snapshot')
+    monkeypatch.setattr(runtime, 'check_batch_get_status', fail)
+    monkeypatch.setattr(runtime, 'stop_batch_get_kernel_profile', no_snapshot)
+    runtime.skip_write = True
+    with pytest.raises(RuntimeError, match='faulted GET node') as exc:
+        _capture_samples(torch, runtime, 'ccu', 'ccu', table, output, chunks, stream,
+                         lambda: None, lambda step: None, instrumented=True)
+    detail = '\n'.join(getattr(exc.value, '__notes__', [])) + capsys.readouterr().err
+    assert 'no completed snapshot' in detail

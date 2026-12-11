@@ -3,6 +3,9 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 #include "launch.cpp"
 #include "score_bindings.h"
@@ -61,19 +64,46 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2(
     return 0;
 }
 
-// CPU stand-ins for a completed SIMT call. Run lane zero last to test the
-// row publication that follows its group barrier. Device ordering is verified
-// by the NPU graph replay separately.
+// The ordered calls run the publishing lane last. The unordered cases
+// run concurrent writers with real lane barriers and atomic operations.
 #define __simt_vf__
 #define __aicore__
+#define __simt_callee__
 #define __gm__
 #define __ubuf__
 #define LAUNCH_BOUND(n)
-inline void asc_threadfence() {}
-inline void asc_syncthreads() {}
-template<class T> T asc_ldcg(T* p) { return *p; }
-template<class T> void asc_stcg(T* p, T v) { *p = v; }
-template<class T> T asc_atomic_add(T* p, T v) { auto old = *p; *p += v; return old; }
+class LaneBarrier {
+public:
+    static constexpr unsigned lanes = 8;
+    void wait() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        const auto generation = generation_;
+        if (++arrived_ == lanes) {
+            arrived_ = 0;
+            ++generation_;
+            cv_.notify_all();
+        } else {
+            cv_.wait(lock, [&] { return generation_ != generation; });
+        }
+    }
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    unsigned arrived_{}, generation_{};
+};
+thread_local LaneBarrier* barrier = nullptr;
+thread_local bool runConcurrentLanes = false;
+inline void asc_threadfence() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+inline void asc_threadfence_block() { asc_threadfence(); }
+inline void asc_syncthreads() { if (barrier) barrier->wait(); }
+template<class T> T asc_ldcg(T* p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+template<class T> void asc_stcg(T* p, T v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
+template<class T> T asc_atomic_add(T* p, T v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
+template<class T> T asc_atomic_or(T* p, T v) { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
+template<class T> T asc_atomic_cas(T* p, T expected, T next) {
+    __atomic_compare_exchange_n(p, &expected, next, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return expected;
+}
 constexpr int PIPE_ALL = 0;
 template<int> void PipeBarrier() {}
 
@@ -85,9 +115,24 @@ template<class T> struct LocalTensor {
 };
 namespace Simt {
 struct Dim3 { unsigned x, y, z; };
-unsigned lane;
+thread_local unsigned lane;
 inline unsigned GetThreadIdx() { return lane; }
 template<auto vf, class... Args> void VF_CALL(Dim3 launch, Args... args) {
+    if (runConcurrentLanes) {
+        // The concurrent cases below have at most eight entries per row. All
+        // lanes which write an entry run on their own thread, including lane 0.
+        LaneBarrier rendezvous;
+        std::array<std::thread, LaneBarrier::lanes> threads;
+        for (unsigned i = 0; i < threads.size(); ++i) {
+            threads[i] = std::thread([&, i] {
+                lane = i;
+                barrier = &rendezvous;
+                vf(args...);
+            });
+        }
+        for (auto& worker : threads) worker.join();
+        return;
+    }
     for (unsigned i = launch.x; i; --i) {
         lane = i - 1;
         vf(args...);
@@ -103,7 +148,122 @@ uint64_t V2OutputSlot(int32_t* pages, uint32_t slot, uint32_t base, uint32_t ste
 }
 #include "follower_gather.h"
 
+void CheckUnorderedExport() {
+    using namespace lifetchv2;
+    constexpr unsigned rows = 4, allocated = 20, marker = 0xa5a5a5a5;
+    std::array<uint32_t, (rows + 2) * kStateWords> storage;
+    auto state = storage.data() + kStateWords;
+    std::array<uint32_t, allocated + 2> indices, offsets, dst;
+    uint32_t total;
+    GatherBindings gather{uintptr_t(indices.data() + 1), uintptr_t(offsets.data() + 1),
+                          uintptr_t(dst.data() + 1), uintptr_t(&total), allocated, 1, 0, 16};
+    auto reset = [&] {
+        storage.fill(marker);
+        std::fill(state, state + rows * kStateWords, 0);
+        indices.fill(marker);
+        offsets.fill(marker);
+        dst.fill(marker);
+        total = 0;
+    };
+    auto plan = [&](unsigned row) { return state + row * kStateWords + kGatherPrefixLine * kPostWords; };
+    auto run = [&](unsigned row, unsigned count, unsigned groups, uint32_t error = 0) {
+        std::array<uint32_t, 8> tokens, slots, scratch{};
+        for (unsigned i = 0; i < tokens.size(); ++i) {
+            tokens[i] = 128 * row + i;
+            slots[i] = 3 + i;
+        }
+        runConcurrentLanes = true;
+        const bool overflow = BuildFollowerRow(gather, state, tokens.data(), slots.data(), row, rows,
+            row, row * 100, 1, nullptr, count, error, groups, nullptr, true,
+            AscendC::LocalTensor<uint32_t>{scratch.data()}, true);
+        runConcurrentLanes = false;
+        return overflow;
+    };
+    auto check = [&](const std::array<unsigned, rows>& counts) {
+        std::array<unsigned, allocated> written{};
+        unsigned sum = 0;
+        for (unsigned row = 0; row < rows; ++row) {
+            const auto p = plan(row);
+            assert(p[ExportState] == ExportReady && p[ExportCount] == counts[row]);
+            assert(p[ExportFirst] + counts[row] <= total);
+            for (unsigned i = 0; i < counts[row]; ++i) {
+                const unsigned pos = p[ExportFirst] + i;
+                ++written[pos];
+                assert(indices[1 + pos] == row * 17 && offsets[1 + pos] == i * 656);
+                assert(dst[1 + pos] == row * 100 + 3 + i);
+            }
+            sum += counts[row];
+        }
+        assert(total == sum);
+        for (unsigned i = 0; i < total; ++i) assert(written[i] == 1);
+        for (unsigned i = 1 + total; i < indices.size(); ++i) {
+            assert(indices[i] == marker && offsets[i] == marker && dst[i] == marker);
+        }
+        assert(indices[0] == marker && offsets[0] == marker && dst[0] == marker);
+        for (unsigned i = 0; i < kStateWords; ++i) {
+            assert(storage[i] == marker && state[rows * kStateWords + i] == marker);
+        }
+    };
+    // The last logical row publishes first without waiting for row 2.
+    const std::array<unsigned, rows> counts{3, 0, 7, 2};
+    reset();
+    for (unsigned row : {3U, 1U, 2U}) {
+        assert(!run(row, counts[row], rows));
+        assert(total == 0);
+    }
+    assert(!run(0, counts[0], rows));
+    assert(plan(3)[ExportFirst] == 0 && plan(0)[ExportFirst] == 9);
+    check(counts);
+
+    // Independent row leaders contend for one cursor. A group may also
+    // write several rows before it signals completion on its final row.
+    for (unsigned repeat = 0; repeat < 4; ++repeat) {
+        reset();
+        std::array<std::thread, 2> leaders;
+        for (unsigned group = 0; group < leaders.size(); ++group) {
+            leaders[group] = std::thread([&, group] {
+                assert(!run(group, counts[group], 0));
+                assert(!run(group + 2, counts[group + 2], 2));
+            });
+        }
+        for (auto& leader : leaders) leader.join();
+        check(counts);
+    }
+
+    reset();
+    for (unsigned row : {2U, 3U, 1U, 0U}) assert(!run(row, 0, rows));
+    check({0, 0, 0, 0});
+
+    // Both overflow and an upstream error poison the chunk. Prior committed
+    // rows stay inside the reserved storage. Later rows issue no writes.
+    for (bool upstream : {false, true}) {
+        reset();
+        gather.capacity = 3;
+        assert(!run(3, 2, rows));
+        assert(run(2, 2, rows, upstream ? 1 : 0) == !upstream);
+        assert(!run(0, 1, rows) && !run(1, 0, rows));
+        assert(total == 0 && plan(3)[ExportState] == ExportReady);
+        for (unsigned row : {0U, 1U, 2U}) {
+            assert(plan(row)[ExportState] == ExportFailed && !plan(row)[ExportCount]);
+        }
+        for (unsigned i = 3; i < indices.size(); ++i) {
+            assert(indices[i] == marker && offsets[i] == marker && dst[i] == marker);
+        }
+    }
+    // The consumer count is signed int32 even if its unsigned binding
+    // claims a larger allocation. Never wrap that limit into the error bit.
+    reset();
+    gather.capacity = UINT32_MAX;
+    state[kGatherControlLine * kPostWords + 1] = INT32_MAX;
+    assert(run(0, 1, 1));
+    assert(total == 0 && plan(0)[ExportState] == ExportFailed && plan(0)[ExportCount] == 0);
+    for (unsigned i = 0; i < indices.size(); ++i) {
+        assert(indices[i] == marker && offsets[i] == marker && dst[i] == marker);
+    }
+}
+
 int main() {
+    CheckUnorderedExport();
     int binding = 0, descriptor = 0, transport = 0;
     auto invoke = [&](auto launch, void* gather, void* fetch, unsigned lanes) {
         return launch(nullptr, &binding, gather, nullptr, nullptr, nullptr, nullptr, nullptr,
