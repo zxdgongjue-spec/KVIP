@@ -90,7 +90,13 @@ static constexpr uint32_t SCALE_BYTE_OFFSET = 640;
 
 static constexpr uint32_t B_TOPK           = 64;
 static constexpr uint32_t B_TOPK_PER_V     = B_TOPK / NUM_VEC_PER_AI;   // 32
+#ifdef KVIP_GLM53_FUSED
+// Post has already resolved physical slots. Keep only one tile of descriptors
+// so the SFA phase shares the SIMT kernel's UB budget.
+static constexpr uint32_t INDEX_BLOCK_SIZE = B_TOPK;
+#else
 static constexpr uint32_t INDEX_BLOCK_SIZE = 640;
+#endif
 // Runtime passes a workspace base whose usable region starts at offset 0.
 // The previous +16MB offset fell outside the mapped workspace and caused MTE
 // error 95 (invalid GM address).
@@ -150,14 +156,18 @@ struct UnifiedBufferPlan {
     float    row_denorm[2][constexpr_max(MMA_M_PER_V, NUM_FLOAT_IN_VEC)];
     float    row_scales[2][2][NUM_FLOAT_IN_VEC];
     // GLM53 phase4 output contract: true QSFA stats staging.
+#ifndef KVIP_GLM53_FUSED
     float    lse_max_stage[2][constexpr_max(MMA_M_PER_V, NUM_FLOAT_IN_VEC)];
     float    lse_sum_stage[2][constexpr_max(MMA_M_PER_V, NUM_FLOAT_IN_VEC)];
+#endif
     float    row_max_max_delta[2][2];
 
     // raw topk indices
     alignas(32) int32_t  indices[INDEX_BLOCK_SIZE];
     // GLM53 precompute physical indices: staging row for block_table lookup.
+#ifndef KVIP_GLM53_FUSED
     alignas(256) int32_t block_table_ub[INDEX_BLOCK_SIZE];
+#endif
 
     // pair-gather2 descriptors (VF precomputed)
     alignas(32) int64_t  global_kv_ptr_offset[INDEX_BLOCK_SIZE / 2];
@@ -455,7 +465,9 @@ __simd_vf__ void process_kv_index_vf(
     asc_arange(rel_odd, NUM_UINT32_IN_VEC);
     asc_deintlv(rel_even, rel_odd, rel_even, rel_odd);
 
-    const uint32_t num_i32 = IB_SIZE / NUM_UINT32_IN_VEC;
+    constexpr uint32_t pairs = IB_SIZE / 2;
+    const auto store_pairs = pairs < NUM_UINT32_IN_VEC ? asc_create_mask_b32(PAT_VL32) : full;
+    const uint32_t num_i32 = (IB_SIZE + 2 * NUM_UINT32_IN_VEC - 1) / (2 * NUM_UINT32_IN_VEC) * 2;
     __ubuf__ int32_t* cur_idx = ub.indices;
     __ubuf__ int64_t* out_base = ub.global_kv_ptr_offset;
     __ubuf__ int64_t* out_stride = ub.src_stride_in_gather2;
@@ -468,7 +480,11 @@ __simd_vf__ void process_kv_index_vf(
     for (uint32_t i = 0; i < num_i32; i += 2) {
         vector_int32_t lo, hi;
         asc_loadalign_postupdate(lo, cur_idx, NUM_UINT32_IN_VEC);
-        asc_loadalign_postupdate(hi, cur_idx, NUM_UINT32_IN_VEC);
+        if constexpr (IB_SIZE >= 2 * NUM_UINT32_IN_VEC) {
+            asc_loadalign_postupdate(hi, cur_idx, NUM_UINT32_IN_VEC);
+        } else {
+            asc_duplicate_scalar(hi, -1);
+        }
         vector_int32_t even_idx, odd_idx;
         asc_deintlv(even_idx, odd_idx, *(vector_int32_t*)&lo, *(vector_int32_t*)&hi);
 
@@ -504,7 +520,12 @@ __simd_vf__ void process_kv_index_vf(
         asc_select(hi32, hi32, v_ones, valid_small);
         vector_int64_t base_lo, base_hi;
         asc_intlv(*(vector_uint32_t*)&base_lo, *(vector_uint32_t*)&base_hi, lo32, hi32);
-        asc_storealign_postupdate_i64x2(out_base, base_lo, base_hi, full);
+        if constexpr (pairs < NUM_UINT32_IN_VEC) {
+            asc_storealign(reinterpret_cast<__ubuf__ int32_t*>(out_base),
+                           reinterpret_cast<vector_int32_t&>(base_lo), full);
+        } else {
+            asc_storealign_postupdate_i64x2(out_base, base_lo, base_hi, full);
+        }
 
         // Physical slots index densely packed rows. Compute the delta
         // before scaling so crossing a page never wraps a negative offset.
@@ -515,7 +536,12 @@ __simd_vf__ void process_kv_index_vf(
         asc_mull(s_lo, s_hi, token_delta, token_bytes, full);
         vector_int64_t str_lo, str_hi;
         asc_intlv(*(vector_uint32_t*)&str_lo, *(vector_uint32_t*)&str_hi, s_lo, s_hi);
-        asc_storealign_postupdate_i64x2(out_stride, str_lo, str_hi, full);
+        if constexpr (pairs < NUM_UINT32_IN_VEC) {
+            asc_storealign(reinterpret_cast<__ubuf__ int32_t*>(out_stride),
+                           reinterpret_cast<vector_int32_t&>(str_lo), full);
+        } else {
+            asc_storealign_postupdate_i64x2(out_stride, str_lo, str_hi, full);
+        }
 
         // PERF_singleValidPair_v2: n_burst = valid_small + valid_large.
         // (valid, invalid) -> 1: gather keeps the valid lane instead of
@@ -525,11 +551,11 @@ __simd_vf__ void process_kv_index_vf(
         asc_select(nb_small, v_one, v_zeros, valid_small);
         asc_select(nb_large, v_one, v_zeros, valid_large);
         asc_add(v_nb, nb_small, nb_large, full);
-        asc_storealign_postupdate(out_nburst, v_nb, NUM_UINT32_IN_VEC, full);
+        asc_storealign_postupdate(out_nburst, v_nb, NUM_UINT32_IN_VEC, store_pairs);
 
         // keep indices for softmax col masks
-        asc_storealign_postupdate(out_small, small, NUM_UINT32_IN_VEC, full);
-        asc_storealign_postupdate(out_large, large, NUM_UINT32_IN_VEC, full);
+        asc_storealign_postupdate(out_small, small, NUM_UINT32_IN_VEC, store_pairs);
+        asc_storealign_postupdate(out_large, large, NUM_UINT32_IN_VEC, store_pairs);
     }
 }
 
@@ -627,6 +653,8 @@ __simd_vf__ void c8_dequant_nd2nz_vf(
                            + ROPE_BYTE_OFFSET / sizeof(bfloat16_t);
         __ubuf__ bfloat16_t* dst = ub.kv_in_nz[0] + D_NOPE * NZ_BLOCK_STRIDE;
         constexpr uint32_t ROW_BF16 = UB_TOKEN_BYTES / sizeof(bfloat16_t);  // 336
+        // A full BF16 store would extend the 64 RoPE columns into output_accum.
+        auto ropeMask = MicroAPI::CreateMask<bfloat16_t, MicroAPI::MaskPattern::VL64>();
         #pragma unroll 1
         for (uint16_t row = 0; row < B_TOPK_PER_V; ++row) {
             MicroAPI::RegTensor<bfloat16_t> vRope;
@@ -634,7 +662,7 @@ __simd_vf__ void c8_dequant_nd2nz_vf(
                 vRope, src, D_ROPE);
             MicroAPI::StoreAlign<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY,
                 MicroAPI::PostLiteral::POST_MODE_UPDATE>(
-                dst, vRope, NZ_BLOCK_STRIDE, NZ_REPEAT_STRIDE, mBf16);
+                dst, vRope, NZ_BLOCK_STRIDE, NZ_REPEAT_STRIDE, ropeMask);
             // GLM53 rope fix: advance src to the next row WITHOUT clobbering
             // vRope. The previous second LoadAlign overwrote vRope with the
             // scale/pad tail region, so the K RoPE columns in kv_in_nz were
@@ -911,11 +939,13 @@ __simd_vf__ void get_final_lse_and_denorm_vf(
     // Empty rows match QSFA: max=0, sum=0, lse=-inf.
     vdup(row_max_o, 0.0f, all_masked, MODE_MERGING);
     vdup(row_sum, 0.0f, all_masked, MODE_MERGING);
+#ifndef KVIP_GLM53_FUSED
     if constexpr (EXPORT_SOFTMAX_LSE) {
         asc_storealign(ub.lse_max_stage[job_idx & 1], row_max_o, full);
         asc_storealign(ub.lse_sum_stage[job_idx & 1], row_sum, full);
     }
 
+#endif
     vector_float lse;
     asc_ln(lse, row_sum, full);
     asc_add(lse, lse, row_max_o, full);
@@ -1118,6 +1148,9 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                 o_block_idx += 1;
             }
             if (is_last_block) {
+#ifdef KVIP_GLM53_FUSED
+                get_final_lse_and_denorm_vf<false>(ub, j.job_idx, params.sm_scale);
+#else
                 // GLM53 phase5b residual cleanup: compile-time LSE-off path.
                 if (params.has_softmax_lse != 0u) {
                     get_final_lse_and_denorm_vf<true>(ub, j.job_idx, params.sm_scale);
@@ -1144,6 +1177,7 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                         MMA_M_PER_V * sizeof(float));
                     rls_buf(PIPE_MTE3, VectorBufID::FINAL_LSE + (j.job_idx & 1), false);
                 }
+#endif
                 #pragma unroll
                 for (uint32_t i = 0; i < NUM_OUTPUT_FRAG; ++i) {
                     uint32_t frag_buf = i % NUM_OUTPUT_FRAG_BUFS;
@@ -1215,6 +1249,8 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
         uint32_t cur_run_issue_kv_gather_kv_buf_idx = 0u;
         uint32_t run_kv_nd2nz_push_kv_buf_idx = 0u;
         uint32_t cur_index_buf_for_process = 0u;
+        // With one tile per index buffer, softmax reads the entry before
+        // process_index reuses it in the same iteration, even across Qs.
         uint32_t cur_index_buf_for_softmax = NUM_INDEX_BUFS - 1;
 
         auto run_issue_index_fetch = [&](const OuterLoopArgs& j, uint32_t blk) __aicore__ {
@@ -1222,6 +1258,7 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
 
             get_buf(PIPE_MTE2, VectorBufID::RAW_INDICES, false);
 
+#ifndef KVIP_GLM53_FUSED
             if (blk == 0) {
                 // GLM53 precompute physical indices:
                 // convert full logical row once into workspace GM.
@@ -1266,6 +1303,7 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                 }
             }
 
+#endif
             __gm__ int32_t* job_indices =
                 params.phys_indices + j.batch_or_s_q_idx * params.stride_indices_s_q;
             uint32_t copy_len = min(INDEX_BLOCK_SIZE, j.topk_length - blk * B_TOPK);

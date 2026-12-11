@@ -172,13 +172,27 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
     uint32_t owned, __gm__ uint32_t* tokens, __gm__ uint64_t* addresses, __ubuf__ uint32_t* status,
     uint64_t remoteBase, uint64_t maxOffset, uint32_t invalid,
     __ubuf__ uint32_t* sfa, uint32_t width, uint32_t lane,
-    __gm__ int32_t* pages, __gm__ uint32_t* destinations, uint32_t step, uint64_t outputCapacity, uint32_t ddrTokenStride) {
+    __gm__ int32_t* pages, __gm__ uint32_t* destinations, uint32_t step, uint64_t outputCapacity, uint32_t ddrTokenStride
+#ifdef KVIP_GLM53_FUSED
+    , __gm__ int32_t* sfaPages, __gm__ uint32_t* physical, uint32_t sfaSlots
+#endif
+    ) {
     for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < kTopK; i += 512) {
         uint32_t entry = i < valid ? ids[i] : UINT32_MAX;
         if (entry != UINT32_MAX && (entry & lifetchv2::kMissTokenTag)) {
             entry = asc_ldcg(mapping + (entry & ~lifetchv2::kMissTokenTag));
         }
         ids[i] = entry;
+#ifdef KVIP_GLM53_FUSED
+        // Keep the public slots request-local. GLM53 consumes this separate
+        // physical-slot list after the existing Post/Fetch publication.
+        if (physical) {
+            constexpr uint32_t pageTokens = 128;
+            const int32_t page = entry < sfaSlots ? asc_ldcg(sfaPages + entry / pageTokens) : -1;
+            asc_stcg(physical + i, page < 0 ? UINT32_MAX :
+                uint32_t(page) * pageTokens + entry % pageTokens);
+        }
+#endif
         if constexpr (Interleaved) sfa[i] = entry == UINT32_MAX ? entry : entry * width + lane;
         if (i < owned) {
             const uint32_t token = asc_ldcg(tokens + i);
@@ -487,15 +501,32 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 constexpr auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
                 const uint64_t outputCapacity = tokenBytes ?
                     (leaderEntity->local_hbm_size < UINT32_MAX ? leaderEntity->local_hbm_size : UINT32_MAX) / tokenBytes : 0;
+#ifdef KVIP_GLM53_FUSED
+                const auto sfaConfig = reinterpret_cast<__gm__ const lifetchv2::SfaBindings*>(args->sfaBindings);
+                constexpr uint32_t sfaPageTokens = 128;
+                const uint32_t sfaPageStride = (args->outputStride + sfaPageTokens - 1) / sfaPageTokens;
+                const auto sfaPages = sfaConfig ? reinterpret_cast<__gm__ int32_t*>(sfaConfig->pageTable) +
+                    uint64_t(row) * sfaPageStride : nullptr;
+                const auto physical = sfaConfig ? reinterpret_cast<__gm__ uint32_t*>(sfaConfig->physicalIndices) +
+                    qBase : nullptr;
+#endif
                 if (modelRows && ownerState->sfaOutput) {
                     Simt::VF_CALL<EmitV2Slots<true>>(workers, idsUb, valid, pending,
                         count, tokens + begin, addresses, controlUb + 8, remoteBase, maxOffset, invalid,
                         reinterpret_cast<__ubuf__ uint32_t*>(post.GetPhyAddr()), ownerState->sfaWidth, ownerState->sfaLane,
-                        pages, destinations + begin, slotStep, outputCapacity, ddrTokenStride);
+                        pages, destinations + begin, slotStep, outputCapacity, ddrTokenStride
+#ifdef KVIP_GLM53_FUSED
+                        , sfaPages, physical, args->outputStride
+#endif
+                    );
                 } else {
                     Simt::VF_CALL<EmitV2Slots<false>>(workers, idsUb, valid, pending,
                         count, tokens + begin, addresses, controlUb + 8, remoteBase, maxOffset, invalid,
-                        nullptr, 0U, 0U, pages, destinations + begin, slotStep, outputCapacity, ddrTokenStride);
+                        nullptr, 0U, 0U, pages, destinations + begin, slotStep, outputCapacity, ddrTokenStride
+#ifdef KVIP_GLM53_FUSED
+                        , sfaPages, physical, args->outputStride
+#endif
+                    );
                 }
                 PipeBarrier<PIPE_ALL>();
                 status = control.GetValue(8);

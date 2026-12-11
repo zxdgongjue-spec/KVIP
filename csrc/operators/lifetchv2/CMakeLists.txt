@@ -16,9 +16,6 @@ ascendc_include_directories(lifetchv2 PRIVATE
 # The SIMD VF call stack must sit beyond the phase-local UB tensors.
 option(KVIP_GLM53_FUSED "Use GLM53 for the fused SFA experiment" OFF)
 set(KVIP_RESERVED_UB_BYTES 223232)
-if(KVIP_GLM53_FUSED)
-    set(KVIP_RESERVED_UB_BYTES 245760)
-endif()
 ascendc_compile_options(lifetchv2 PRIVATE -O2 -g --cce-auto-sync=off
     -mllvm -user-reserved-ub-size=${KVIP_RESERVED_UB_BYTES})
 
