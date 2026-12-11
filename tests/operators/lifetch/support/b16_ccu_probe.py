@@ -86,6 +86,12 @@ class Probe:
         self.retained = False
 
     @staticmethod
+    def ccu_get_resources(kvaf, kernel_path, capacity):
+        # The SDK selects its CCU transport resources internally. Explicit Jetty
+        # settings are accepted only for URMA AIV or AICPU Gather.
+        return kvaf.ExecutionResources(request_capacity=capacity, kernel_path=str(kernel_path))
+
+    @staticmethod
     def check_row_publication(record, counts):
         counts = np.asarray(counts, dtype=np.int64)
         expected = np.column_stack((np.cumsum(counts) - counts, counts, np.ones_like(counts)))

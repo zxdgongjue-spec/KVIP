@@ -255,15 +255,17 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     binary_root = config.kvaf_root / "build-npu" / "bin"
 
     def create_runtime(*, fused=True):
-        get_budget = (dict(cores=1, jettys=1, request_capacity=batch * QUERIES * TOPK) if export_plan
-                      else dict(cores=fetch_cores if fused else (2 if mixed else lanes),
-                                jettys=fetch_jettys if fused else (2 if mixed else 1)))
+        get_kernel = binary_root / "kvaf_execute_batch_get_kernels.o"
+        if export_plan:
+            get_budget = probe.ccu_get_resources(kvaf, get_kernel, batch * QUERIES * TOPK)
+        else:
+            get_budget = kvaf.ExecutionResources(cores=fetch_cores if fused else (2 if mixed else lanes),
+                                                 jettys=fetch_jettys if fused else (2 if mixed else 1),
+                                                 kernel_path=str(get_kernel))
         return kvaf.NpuRuntime(
             batch_get_token_bytes=TOKEN_BYTES, batch_get_tokens_per_block=PAGE,
             device_id=config.device, transport_mode="urma", default_get=get, default_put=put,
-            get_resources=[(get, kvaf.ExecutionResources(
-                **get_budget,
-                kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o")))],
+            get_resources=[(get, get_budget)],
             put_resources=[(put, kvaf.ExecutionResources(
                 cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_put_kernels.o")))],
         )
@@ -687,8 +689,15 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         counts = check_status("measured replay")
         validate_gather(counts)
         if stateful:
+            # A stale replay of the previous CCU list would otherwise rewrite the
+            # same bytes. GET is the only writer of this buffer. Inverting it on
+            # both sides makes any such write visible to the original byte oracle.
+            if probe is not None:
+                output.bitwise_not_()
             graph.replay()
             stream.synchronize()
+            if probe is not None:
+                output.bitwise_not_()
             retained = check_status("retained-cache replay")
             if any(retained):
                 raise AssertionError("V2 fetched tokens again after committing the first replay")

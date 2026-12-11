@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from copy import deepcopy
 from dataclasses import fields
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -18,6 +19,19 @@ def test_donor_phase_two_preserves_page_sharing_within_each_bank():
     assert len(set(expanded.identities)) == 20
     assert expanded.page_keys[:16] == (((0, 0, 3), None),) * 16
     assert expanded.page_keys[16:] == (((1, 0, 3), None),) * 4
+
+
+@pytest.mark.parametrize("arm", ["ccu-fixed", "ccu"])
+def test_ccu_get_resources_use_sdk_transport_defaults(arm, tmp_path):
+    probe = Probe(arm)
+    capacity = 20 * 4 * 2048
+    kernel = tmp_path / "kvaf_execute_batch_get_kernels.o"
+
+    def execution_resources(*, request_capacity, kernel_path):
+        return request_capacity, kernel_path
+
+    kvaf = SimpleNamespace(ExecutionResources=execution_resources)
+    assert probe.ccu_get_resources(kvaf, kernel, capacity) == (capacity, str(kernel))
 
 
 def test_export_publication_nonempty_and_retained_zero():
@@ -60,6 +74,12 @@ def test_selected_mapping_and_payload_on_retained_replay():
                            lambda row, indices: indices, torch, 2)
 
     replay(0, 1)
+    output.bitwise_not_()
+    output[0].copy_(payload[0, 2])  # An incorrectly replayed old GET.
+    output.bitwise_not_()
+    with pytest.raises(AssertionError, match="Fetched KV"):
+        replay(None, 0)
+    output.copy_(payload[0][[2, 1]])
     replay(None, 0)
     assert probe.retained
     with pytest.raises(AssertionError, match="issued GETs"):
