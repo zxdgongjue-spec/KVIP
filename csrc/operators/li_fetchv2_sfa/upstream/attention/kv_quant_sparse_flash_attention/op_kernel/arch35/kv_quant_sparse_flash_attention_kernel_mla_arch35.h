@@ -643,6 +643,7 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
     }
 
     RunInfo runInfo[3];
+    bool pendingWriteback = false;
     RunParamStr runParam;
     int64_t taskId = 0;
     bool notLast = true;
@@ -689,7 +690,14 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
                 }
                 if (streaming.state) {
                     streaming.Stamp(query, 0);
-                    streaming.Wait(qsfaBnIdx);
+                    if (!pendingWriteback || !streaming.IsReady(qsfaBnIdx)) {
+                        // Complete the previous Q before polling an unready row.
+                        if (pendingWriteback) {
+                            FinishVec2(runInfo[(taskId - 1) % 3]);
+                            pendingWriteback = false;
+                        }
+                        streaming.Wait(qsfaBnIdx);
+                    }
                     streaming.Stamp(query, 1);
                 }
                 s2LoopLimit = runParam.s2LoopEndIdx - 1;
@@ -719,6 +727,12 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
                         }
                     }
                 }
+                if ASCEND_IS_AIV {
+                    if (pendingWriteback) {
+                        FinishVec2(runInfo[(taskId - 1) % 3]);
+                        pendingWriteback = false;
+                    }
+                }
                 const int64_t live = streaming.state ? s2LoopCount : taskId;
                 if (live > 0 && notLast) RunSecondStage(runInfo[(taskId + 2) % 3]);
                 if ASCEND_IS_AIV {
@@ -730,7 +744,9 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
                 RunSecondStage(runInfo[(taskId - 1) % 3]);
                 if ASCEND_IS_AIV {
                     if (s2LoopLimit > 0) FinishVec2(runInfo[(taskId - 2) % 3]);
-                    FinishVec2(runInfo[(taskId - 1) % 3]);
+                    // BMM2 is already issued. Carry only its last writeback
+                    // across the boundary, ahead of any next-Q Vec1.
+                    pendingWriteback = true;
                 }
             }
             ++multiCoreInnerIdx;
@@ -739,6 +755,7 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
     }
 
     if ASCEND_IS_AIV {
+        if (pendingWriteback) FinishVec2(runInfo[(taskId - 1) % 3]);
         if constexpr (IS_SPLIT_G) {
             for (int64_t qsfaLoopCnt = 0; qsfaLoopCnt < maxS2LoopCnt; qsfaLoopCnt++) {
                 CrossCoreSetFlag<QSFA_SYNC_MODE0, PIPE_MTE3>(15);
