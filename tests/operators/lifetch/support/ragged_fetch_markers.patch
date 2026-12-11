@@ -1,0 +1,60 @@
+--- a/csrc/operators/lifetchv2/op_kernel/fetch_group.h
++++ b/csrc/operators/lifetchv2/op_kernel/fetch_group.h
+@@ -3,7 +3,7 @@
+ // Same owner, status and consumer doorbell protocol as KVAF WaitForCompletion.
+ // Probe once so an outstanding CQ cannot prevent consumption of new FIFO work.
+ __aicore__ inline bool ProbeFetchCq(const __gm__ KvafBatchGetDirectUrmaEntity* entity,
+-    __gm__ KvafBatchGetQueueState* queue, uint32_t& error) {
++    __gm__ KvafBatchGetQueueState* queue, uint32_t& error, uint64_t* lastSuccessCq) {
+     using namespace kvaf_device;
+     const uint64_t cursor = queue->cq_consumer_index;
+     auto address = reinterpret_cast<__gm__ uint8_t*>(entity->cq_va) +
+@@ -11,6 +11,8 @@
+     CleanCacheLines(address, kCqeProbeBytes);
+     const auto word = *reinterpret_cast<volatile __gm__ uint32_t*>(address);
+     if (((word >> 2U) & 1U) == ((cursor / entity->cq_depth) & 1U)) return false;
++    // Observe only a new, successful CQE, before acknowledging it to the NIC.
++    if (lastSuccessCq && (word >> 16U) == 0) *lastSuccessCq = AscendC::GetSystemCycle();
+     queue->cq_consumer_index = cursor + 1;
+     st_dev(uint32_t(cursor + 1) & kCqConsumerMask, reinterpret_cast<__gm__ uint32_t*>(entity->cq_db_va), 0);
+     if (word >> 16U) error = kCqError;
+@@ -136,7 +138,7 @@
+     const uint32_t capacity = perJetty ? perJetty * jettys : 1;
+     FetchSchedule flow{{}, depth, budget, jettys};
+     uint32_t ticket = 0, completedJettys = 0, cqPolls = 0;
+-    uint64_t usedJettys = 0, unused = 0, lastWqe = 0;
++    uint64_t usedJettys = 0, firstDoorbell = 0, lastSuccessCq = 0, lastWqe = 0;
+     bool eof = false;
+     while (!error && (!eof || flow.cursor < flow.end || flow.pending)) {
+         if (!eof && flow.pending < flow.depth) {
+@@ -162,7 +164,8 @@
+             if (flow.Fits(group, entities)) {
+                 timeline.Enter(SubmitReads);
+                 PostDirectRequests(indices, slots, offsets, remote, group.begin, group.count,
+-                    group.first_jetty, args->tokenBytes, jettys, entities, queues, 0, &unused, &lastWqe);
++                    group.first_jetty, args->tokenBytes, jettys, entities, queues, trace != nullptr,
++                    &firstDoorbell, &lastWqe);
+                 if (submitGap) nextSubmit = GetSystemCycle() + submitGap;
+                 const uint32_t used = Shorter(kvaf_batch_get::PostCount(group.count), jettys);
+                 for (uint32_t j = 0; j < used; ++j) usedJettys |= 1ULL << ((group.first_jetty + j) % jettys);
+@@ -176,7 +179,7 @@
+             const auto& group = flow.groups[flow.oldest];
+             const uint32_t used = Shorter(kvaf_batch_get::PostCount(group.count), jettys);
+             const uint32_t jetty = (group.first_jetty + completedJettys) % jettys;
+-            if (ProbeFetchCq(entities + jetty, queues + jetty, error)) {
++            if (ProbeFetchCq(entities + jetty, queues + jetty, error, trace ? &lastSuccessCq : nullptr)) {
+                 cqPolls = 0;
+                 if (++completedJettys == used) {
+                     flow.Completed();
+@@ -197,6 +200,11 @@
+     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queues), queueBytes);
+     if (trace) {
+         auto completion = reinterpret_cast<__gm__ uint32_t*>(fetch->completion) + core * kPostWords;
++        // Reserved receipt words share the cache line flushed by PublishPost.
++        auto stamps = reinterpret_cast<__gm__ uint64_t*>(completion + 4);
++        stamps[0] = firstDoorbell;
++        stamps[1] = lastSuccessCq;
++        completion[8] = 0x52474331U;  // RGC1
+         PublishPost(completion, Completed, error, flow.cursor, timeline.count);
+     } else if (error) {
+         // Failing the device task prevents downstream kernels from using the outputs.
