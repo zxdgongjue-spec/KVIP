@@ -1056,12 +1056,21 @@ static __aicore__ uint32_t get_batch_id(const HybridParams& p, uint32_t sq_idx) 
     return lo < p.batch ? lo : (p.batch - 1u);
 }
 
+template <bool FixedQ4 = false>
 static __aicore__ OuterLoopArgs get_outer_args(
     const HybridParams& p, uint32_t job_idx, uint32_t sq_idx, uint32_t prev_blocks) {
     OuterLoopArgs a{};
     a.job_idx = job_idx;
     a.batch_or_s_q_idx = sq_idx;
-    a.batch_idx = get_batch_id(p, sq_idx);
+#ifdef KVIP_GLM53_FUSED
+    if constexpr (FixedQ4) {
+        // LIFetchV2 publishes padded Q4 output slots in request order.
+        a.batch_idx = sq_idx == UINT32_MAX ? UINT32_MAX : sq_idx / lifetchv2::kSfaQueries;
+    } else
+#endif
+    {
+        a.batch_idx = get_batch_id(p, sq_idx);
+    }
     a.topk_length = (p.topk_length && sq_idx != 0xffffffffu)
         ? p.topk_length[sq_idx] : (uint32_t)p.topk;
     a.num_topk_blocks = constexpr_max((a.topk_length + B_TOPK - 1) / B_TOPK, 1u);
@@ -1086,7 +1095,11 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
         *(volatile __ssbuf__ SSBufferPlan*)AscendC::GetSsbufBaseAddr();
 
     auto job_from_query = [&](uint32_t q, uint32_t wave, uint32_t prev_blocks) __aicore__ {
-        return get_outer_args(params, wave, q < params.total_q ? q : 0xffffffffu, prev_blocks);
+#ifdef KVIP_GLM53_FUSED
+        return get_outer_args<Fused>(params, wave, q < params.total_q ? q : UINT32_MAX, prev_blocks);
+#else
+        return get_outer_args(params, wave, q < params.total_q ? q : UINT32_MAX, prev_blocks);
+#endif
     };
     auto make_job = [&](uint32_t wave, uint32_t prev_blocks) __aicore__ {
         return job_from_query(static_cast<uint32_t>(get_block_idx()) + wave * GRID_SHAPE, wave, prev_blocks);
@@ -1357,10 +1370,20 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                 // number of valid tokens in the pair (0/1/2). A single-valid
                 // pair gathers only the valid lane; the invalid lane keeps the
                 // cleared/stale value and stays masked by softmax col masks.
-                uint64_t off = bases[i];
-                int64_t stride = strides[i];
-                uint64_t kv_limit = (uint64_t)params.kv_pool_tokens * (uint64_t)PACKED_BYTES;
+#ifdef KVIP_GLM53_FUSED
+                const GatherByteOffset off = bases[i];
+#else
+                const uint64_t off = bases[i];
+#endif
+                const GatherByteOffset stride = strides[i];
                 uint32_t n_burst = nbursts[i];
+#ifdef KVIP_GLM53_FUSED
+                // The descriptor stage bounds both physical slots against
+                // kv_pool_tokens, and the fused entry bounds the byte offsets.
+                // Preserve the existing duplicate-pair behavior.
+                if (n_burst == 2u && stride == 0) n_burst = 0;
+#else
+                uint64_t kv_limit = (uint64_t)params.kv_pool_tokens * (uint64_t)PACKED_BYTES;
                 if (n_burst != 0u) {
                     // Range guard: never let an index-marked-valid pair read
                     // outside the physical KV region.
@@ -1376,6 +1399,7 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                         n_burst = 0;
                     }
                 }
+#endif
                 __gm__ uint8_t* kv_src = n_burst ? (params.kv + off) : params.kv;
                 int64_t src_stride = (n_burst == 2u) ? stride : 0;
                 asc_copy_gm2ub_align(dst, kv_src, n_burst,
@@ -1472,17 +1496,11 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                 ss.consumed_queries[0] = 0;
                 ss.consumed_queries[1] = 0;
                 AscendC::CrossCoreSetFlag<4, PIPE_S>(CrossCoreFlags::QUERY_CLAIMED);
+            } else {
+                AscendC::CrossCoreWaitFlag<4, PIPE_S>(CrossCoreFlags::QUERY_ASSIGNED);
             }
-            AscendC::CrossCoreWaitFlag<4, PIPE_S>(CrossCoreFlags::QUERY_ASSIGNED);
         }
-        auto get_query = [&](bool wait) __aicore__ {
-            if (sub != 0) return receive_query(sequence, 1);
-            uint32_t query;
-            uint64_t attempt;
-            do {
-                attempt = handoff.trace ? AscendC::GetSystemCycle() : 0;
-                query = handoff.TryClaim(first_row, &ub.claimed_query);
-            } while (wait && query == lifetchv2::kSfaUnclaimed);
+        auto publish_query = [&](uint32_t query, uint64_t attempt) __aicore__ {
             if (query < params.total_q) {
                 if (handoff.trace) handoff.RecordClaim(query, AscendC::GetSystemCycle() - attempt);
                 first_row = query / lifetchv2::kSfaQueries;
@@ -1493,15 +1511,27 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
             ss.published_queries = ++sequence;
             return query;
         };
-        auto start_job = [&](const OuterLoopArgs& job) __aicore__ {
-            handoff.Stamp(job.batch_or_s_q_idx, 0);
-            handoff.Stamp(job.batch_or_s_q_idx, 1);
+        auto get_query = [&]() __aicore__ {
+            if (sub != 0) return receive_query(sequence, 1);
+            uint32_t query;
+            uint64_t attempt;
+            do {
+                attempt = handoff.trace ? AscendC::GetSystemCycle() : 0;
+                handoff.IssueClaim(first_row, &ub.claimed_query);
+                query = handoff.FinishClaim(&ub.claimed_query);
+            } while (query == lifetchv2::kSfaUnclaimed);
+            return publish_query(query, attempt);
         };
-        if constexpr (Fused) cur_job = job_from_query(get_query(true), 0, 0);
+        auto start_job = [&](const OuterLoopArgs& job) __aicore__ {
+            handoff.StampReadyStart(job.batch_or_s_q_idx);
+        };
+        if constexpr (Fused) cur_job = job_from_query(get_query(), 0, 0);
 #endif
         clear_all_kv();
         auto step_job = [&](const OuterLoopArgs& cur_job, bool is_draining) __aicore__ {
-            uint32_t next = UINT32_MAX;
+#ifdef KVIP_GLM53_FUSED
+            uint64_t claim_start = 0;
+#endif
             #pragma unroll 1
             for (uint32_t k = 0; k < (is_draining ? SYSTOLIC_DEPTH : cur_job.num_topk_blocks); ++k) {
                 systolic_arr_items[systolic_array_head] = SystolicArrayItem{
@@ -1524,31 +1554,38 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                 ACTIVATE(0, run_scale_o);
 #ifdef KVIP_GLM53_FUSED
                 if constexpr (Fused) {
-                    // Leave four tiles to issue after polling, so the cube
-                    // can keep processing the current Q while we find work.
                     const uint32_t lead = SYSTOLIC_DEPTH - 2;
                     if (sub == 0 && !is_draining &&
                         k == (cur_job.num_topk_blocks > lead ? cur_job.num_topk_blocks - lead - 1 : 0)) {
-                        const auto start = handoff.trace ? AscendC::GetSystemCycle() : 0;
-                        next = get_query(false);
-                        if (handoff.trace) handoff.RecordClaim(cur_job.batch_or_s_q_idx,
-                            AscendC::GetSystemCycle() - start, 6);
+                        claim_start = handoff.trace ? AscendC::GetSystemCycle() : 0;
+                        handoff.IssueClaim(first_row, &ub.claimed_query);
                     }
                 }
 #endif
             }
-            return next;
+#ifdef KVIP_GLM53_FUSED
+            if constexpr (Fused) {
+                if (!is_draining) {
+                    if (sub != 0) return receive_query(sequence, 1);
+                    const auto start = handoff.trace ? AscendC::GetSystemCycle() : 0;
+                    const auto query = handoff.FinishClaim(&ub.claimed_query);
+                    if (handoff.trace) handoff.RecordClaim(cur_job.batch_or_s_q_idx,
+                        AscendC::GetSystemCycle() - start, 6);
+                    return publish_query(query, claim_start);
+                }
+            }
+#endif
+            return UINT32_MAX;
         };
 #ifdef KVIP_GLM53_FUSED
         if constexpr (Fused) {
             while (cur_job.is_valid()) {
                 start_job(cur_job);
                 uint32_t next = step_job(cur_job, false);
-                if (sub != 0) next = get_query(false);
                 if (next >= params.total_q) {
                     step_job(cur_job, true);
                     if (next == lifetchv2::kSfaExhausted) break;
-                    next = get_query(true);
+                    next = get_query();
                 }
                 cur_job = job_from_query(next, cur_job.job_idx + 1,
                     cur_job.sum_prev_blocks + cur_job.num_topk_blocks);
@@ -1855,7 +1892,9 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
         if constexpr (Fused) {
             uint32_t sequence = 0;
             AscendC::CrossCoreWaitFlag<4, PIPE_S>(CrossCoreFlags::QUERY_CLAIMED);
-            cross_core_set_2aiv<PIPE_S>(CrossCoreFlags::QUERY_ASSIGNED);
+            // Only the second AIV needs the mailbox initialization acknowledgement.
+            // The first AIV can scan ready rows while the AIC finishes setup.
+            AscendC::CrossCoreSetFlag<4, PIPE_S>(CrossCoreFlags::QUERY_ASSIGNED + 16);
             job = job_from_query(receive_query(sequence, 0), 0, 0);
             if (!job.is_valid()) return;
             load_q(job);

@@ -68,10 +68,12 @@ def test_sfa_timeline_uses_claim_order():
     # A worker can take a higher-numbered ready row before a lower-numbered one.
     tasks = decode_sfa_trace([
         [[160, 162, 202, 0, 1, 23], [160, 162, 205, 0, 1, 0]],
-        [[120, 121, 165, 0, 1, 11], [120, 122, 168, 0, 1, 0]],
+        [[120, 121, 165, 0, 1, 11, 7], [120, 122, 168, 0, 1, 0]],
     ], cores=1, origin=100)
-    stats = sfa_overlap_summary(tasks, [], cq_end=70)
+    stats = sfa_overlap_summary(tasks, [{"aiv": 0, "published_at": 10}], cq_end=70)
     assert stats["q_launch_interval_p50"] == 40
     assert stats["last_q_span_p50"] == 43
     assert stats["middle_q_span_p50"] == 47
     assert stats["claim_p50"] == 17
+    assert stats["first_q_gap_max"] == 11
+    assert stats["worst_q"]["next_claim"] == 7

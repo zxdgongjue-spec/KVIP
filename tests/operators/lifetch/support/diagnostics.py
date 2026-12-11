@@ -137,9 +137,7 @@ def summarize_v2(directory, config):
             if worst := sfa.get("worst_q"):
                 lines.append(f"SFA slowest Q | request={worst['request']} Q={worst['q']} "
                              f"AIC={worst['core']} | span={worst['span']} ticks | "
-                             f"next claim={worst['next_claim']} ticks")
-            if sfa.get("first_q_gap_max") is not None:
-                lines.append(f"LI to first SFA Q | same-lane max={sfa['first_q_gap_max']} ticks")
+                             f"next claim wait={worst['next_claim']} ticks")
             if "q_span_p50" in sfa:
                 lines.append(f"SFA per-Q p50 (ticks) | wait={sfa['q_wait_p50']} | "
                              f"start-to-write={sfa['q_span_p50']}")
@@ -147,8 +145,10 @@ def summarize_v2(directory, config):
             lines.append(f"SFA on {role} groups | Q={stats['queries']} | "
                          f"first start={stats['first_sfa']} | last write={stats['last_sfa']} | "
                          f"per-Q wait/span p50={stats['q_wait_p50']}/{stats['q_span_p50']} ticks")
+            if role == "score" and stats.get("first_q_gap_max") is not None:
+                lines.append(f"LI to first SFA Q | score-lane max={stats['first_q_gap_max']} ticks")
             if stats.get("claim_p50") is not None:
-                lines.append(f"SFA on {role} groups | successful claim p50/p90="
+                lines.append(f"SFA on {role} groups | claim issue-to-publish p50/p90="
                              f"{stats['claim_p50']}/{stats['claim_p90']} ticks")
             if stats["q_launch_interval_p50"] is not None:
                 lines.append(f"SFA on {role} groups | same-lane Q launch interval p50="

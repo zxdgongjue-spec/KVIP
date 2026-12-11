@@ -36,25 +36,32 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void ClaimSfaQuery(
     auto line = state + row * kPostLineWords;
     auto claims = line + kSfaClaimsWord;
     uint32_t mask = lane < rows ? asc_ldcg(claims) : kSfaClaimMask;
-    bool pending = false;
-    bool failed = false;
-    if (mask != kSfaClaimMask) {
-        const uint32_t published = asc_ldcg(line);
-        failed = published == kSfaDependencyFailed;
-        pending = !published;
-        if (published && !failed) {
-            const uint32_t count = asc_ldcg(line + 1) - 1;
-            if (count) {
-                const uint32_t end = published - 1;
-                const uint32_t begin = end - count;
-                for (uint32_t fetch = 0; fetch < fetchLanes; ++fetch) {
-                    const uint32_t required = end / fetchLanes + (fetch < end % fetchLanes);
-                    const uint32_t previous = begin / fetchLanes + (fetch < begin % fetchLanes);
-                    if (required == previous) continue;
-                    const uint32_t completed = asc_ldcg(state + (rows + fetch) * kPostLineWords);
-                    failed |= completed == kSfaDependencyFailed;
-                    pending |= completed < required;
-                }
+    const uint32_t published = mask != kSfaClaimMask ? asc_ldcg(line) : 0;
+    bool failed = published == kSfaDependencyFailed;
+    bool pending = mask != kSfaClaimMask && !published;
+    const uint32_t count = published && !failed ? asc_ldcg(line + 1) - 1 : 0;
+
+    // Fetch completion cursors are shared by all rows. Read each cursor
+    // once per warp and reuse it for every row's dependency check.
+    if (fetchLanes && asc_ballot(count != 0)) {
+        const uint32_t end = count ? published - 1 : 0;
+        const uint32_t begin = end - count;
+        const uint32_t endRound = end / fetchLanes;
+        const uint32_t beginRound = begin / fetchLanes;
+        const uint32_t endRemainder = end % fetchLanes;
+        const uint32_t beginRemainder = begin % fetchLanes;
+        constexpr uint32_t warpSize = 32;
+        for (uint32_t firstFetch = 0; firstFetch < fetchLanes; firstFetch += warpSize) {
+            const uint32_t localFetch = firstFetch + lane;
+            const uint32_t cursor = localFetch < fetchLanes
+                ? asc_ldcg(state + (rows + localFetch) * kPostLineWords) : 0;
+            for (uint32_t fetch = firstFetch; fetch < fetchLanes && fetch - firstFetch < warpSize; ++fetch) {
+                const uint32_t completed = asc_shfl(cursor, fetch - firstFetch);
+                const uint32_t required = endRound + (fetch < endRemainder);
+                const uint32_t previous = beginRound + (fetch < beginRemainder);
+                if (required == previous) continue;
+                failed |= completed == kSfaDependencyFailed;
+                pending |= completed < required;
             }
         }
     }
@@ -128,12 +135,18 @@ struct SfaHandoff {
     }
 
 #ifdef KVIP_GLM53_FUSED
-    __aicore__ uint32_t TryClaim(uint32_t first, __ubuf__ uint32_t* scratch) const {
+    __aicore__ void IssueClaim(uint32_t first, __ubuf__ uint32_t* scratch) const {
         using namespace AscendC;
         if ASCEND_IS_AIV {
             Simt::VF_CALL<ClaimSfaQuery>(Simt::Dim3{32, 1, 1},
                 state, scratch, first, rows, fetchLanes);
             SetFlag<HardEvent::V_S>(EVENT_ID7);
+        }
+    }
+
+    __aicore__ uint32_t FinishClaim(__ubuf__ uint32_t* scratch) const {
+        using namespace AscendC;
+        if ASCEND_IS_AIV {
             WaitFlag<HardEvent::V_S>(EVENT_ID7);
             const uint32_t query = *reinterpret_cast<volatile __ubuf__ uint32_t*>(scratch);
             if (query == kSfaClaimFailed) trap();
@@ -144,6 +157,20 @@ struct SfaHandoff {
 #endif
 
 #ifdef KVIP_GLM53_FUSED
+    __aicore__ void StampReadyStart(uint32_t query) const {
+        using namespace AscendC;
+        if ASCEND_IS_AIV {
+            if (!trace) return;
+            GlobalTensor<uint64_t> times;
+            times.SetGlobalBuffer(trace + (query * 2 + GetSubBlockIdx()) * kSfaTraceWordsPerVector);
+            const uint64_t start = GetSystemCycle();
+            times.SetValue(0, start);
+            times.SetValue(1, start);
+            DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE,
+                DcciDst::CACHELINE_OUT>(times[0]);
+        }
+    }
+
     __aicore__ void RecordClaim(uint32_t query, uint64_t ticks, uint32_t column = 5) const {
         using namespace AscendC;
         if (!trace) return;
