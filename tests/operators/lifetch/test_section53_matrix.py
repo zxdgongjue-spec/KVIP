@@ -58,6 +58,16 @@ def test_same_inputs_worker_and_pilot_resume_into_full(tmp_path, monkeypatch):
     args.mode = 's53-full'
     study.execute(args)
     assert runs == []
+    # A new split controller uses the same primary arm identities and receipts.
+    import section53_merge
+    import section53_partition
+    args.cards, args.controller_revision = '0,4', 'a'*40
+    monkeypatch.setattr(section53_partition, 'partition', lambda *a: [(0, key)])
+    monkeypatch.setattr(section53_merge, 'merge_if_ready', lambda *a: None)
+    study.execute(args)
+    assert runs == []
+    shard = tmp_path / f'shard-{args.controller_revision}-cards-0,4-part1'
+    assert (shard / 's53-full_results.json').is_file()
     path = next(tmp_path.glob('bs*/block1/fused-*/fused_stages.json'))
     path.write_text(path.read_text() + ' ')
     with pytest.raises(ValueError, match='timestamps changed'):

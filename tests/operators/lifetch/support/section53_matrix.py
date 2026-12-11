@@ -71,13 +71,24 @@ def execute(args):
     if identity.exists() and session != json.loads(identity.read_text()):
         raise ValueError(f'Card, boot, products, admission floor or geometry changed since {identity}')
     atomic_json(identity, session)
-    jobs = inputs.fixtures(args.mode)
+    assignments = list(enumerate(inputs.fixtures(args.mode)))
+    report_root = root
+    if getattr(args, 'cards', None):
+        from section53_partition import partition
+        cards = tuple(int(c) for c in args.cards.split(','))
+        part = cards.index(args.card) + 1
+        assignments = partition(root, args.mode, part, cards, args.controller_revision)
+        report_root = root / f'shard-{args.controller_revision}-cards-{args.cards}-part{part}'
+        report_root.mkdir(exist_ok=True)
+        print(f'SHARD part={part}/2 physical_NPU={args.card} cases={len(assignments)} '
+              f'indices_1_based={",".join(str(i + 1) for i, _ in assignments)}', flush=True)
+    jobs = [key for _, key in assignments]
     print(f'CONFIG {args.mode} fixtures={len(jobs)} blocks=2 calls_per_graph=10 '
           f'AIV=44+16+4 pipeline_depth=4 READ_credits=1280 comparison=LI-v2-serial-two-workers '
           f'physical_NPU={args.card} paired_HBM_floor_GiB={base["hbm_min_free_gib"]}', flush=True)
     records = []
     try:
-        for index, key in enumerate(jobs):
+        for index, key in assignments:
             specs = prepare(key)
             for block, position, arm, policy, aliases in matrix.schedule(specs, index, inputs.POLICIES):
                 spec = specs['serial' if arm == 'serial' else policy]
@@ -87,13 +98,23 @@ def execute(args):
                 records.append(item)
                 for alias in aliases:
                     records.append(dict(item, policy=alias, microbatch_policy=alias, alias_of=policy))
-            publish(root, records, args.mode, 'in_progress', jobs)
-            collect(root, sdk, prefix, base, products, specs, index)
+            publish(report_root, records, args.mode, 'in_progress', jobs)
+            clock = collect(root, sdk, prefix, base, products, specs, index)
+            if clock and report_root != root:
+                link = report_root / clock.name
+                if not link.exists():
+                    link.symlink_to(Path('..') / clock.name)
     except BaseException:
-        publish(root, records, args.mode, 'interrupted', jobs)
+        publish(report_root, records, args.mode, 'interrupted', jobs)
         raise
-    results, report = publish(root, records, args.mode, 'complete', jobs)
-    print(f'RETURN_FILE={results}\nREPORT={report}\nREPLAY_COMPLETE', flush=True)
+    results, report = publish(report_root, records, args.mode, 'complete', jobs)
+    print(f'RETURN_FILE={results}\nREPORT={report}', flush=True)
+    if report_root != root:
+        from section53_merge import merge_if_ready
+        combined = merge_if_ready(root, args.mode, cards, args.controller_revision)
+        if combined:
+            print(f'COMBINED_JSON={combined[0]}\nCOMBINED_REPORT={combined[1]}', flush=True)
+    print('REPLAY_COMPLETE', flush=True)
 
 
 if __name__ == '__main__':
@@ -102,6 +123,8 @@ if __name__ == '__main__':
     parser.add_argument('--card', type=int, required=True)
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--kvaf-root', type=Path, required=True)
+    parser.add_argument('--cards', help='Pair of physical NPUs sharing the fixture matrix')
+    parser.add_argument('--controller-revision', help='Revision of the split orchestration')
     args = parser.parse_args()
 
     def stop(signum, frame):

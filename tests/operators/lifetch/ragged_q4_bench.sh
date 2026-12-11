@@ -14,10 +14,22 @@ case "$mode" in
     s53-figure|s53-pilot|s53-full) study=section53-q4-ten ;;
     *) echo "Expected mode ragged, pilot, full, direction, direction-mixed, s53-figure, s53-pilot or s53-full, got: $mode" >&2; exit 2 ;;
 esac
+# An optional card pair runs the unchanged afeb4d30 benchmark with a sharded controller.
+cards=${5:-}
 repo=$(cd "$repo" && pwd)
 native=1ad360fc8460334e1f1ffc28825ac84d9060f848
 sdk_rev=cd93420bf68ac229aeee98d908a6f8ceddb6f0f8
 launcher=$(git -C "$repo" rev-parse --verify "$launcher^{commit}")
+controller=$launcher
+if [[ -n "$cards" ]]; then
+    [[ $mode == s53-full || $mode == s53-pilot ]] && [[ $cards =~ ^([0-7]),([0-7])$ ]] || {
+        echo "A split run requires s53-pilot or s53-full and two physical cards, e.g. 0,4" >&2; exit 2; }
+    first=${cards%,*}
+    second=${cards#*,}
+    [[ $first != "$second" && ( $card == "$first" || $card == "$second" ) ]] || {
+        echo "Selected NPU$card must be one of two distinct cards in $cards" >&2; exit 2; }
+    launcher=afeb4d302a615d6458c46c38dc9b70baf759e142
+fi
 git -C "$repo" diff --exit-code "$native" "$launcher" -- csrc python scripts
 work=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
 mkdir -p "$work/fused-scan-sources" "$work/peer-baseline"
@@ -27,8 +39,16 @@ boot=$(</proc/sys/kernel/random/boot_id)
 out="$work/peer-baseline/${study}-${launcher}-npu$card-$boot"
 mkdir -p "$out"
 exec 9>"$area/largebs-$boot-npu$card.lock"
-flock -n 9 || { echo "NPU$card is running another replay; choose another card or resume later." >&2; exit 1; }
+if [[ -n "$cards" ]]; then
+    echo "ACQUIRING_REPLAY_LOCK physical_NPU=$card"
+    flock 9
+else
+    flock -n 9 || { echo "NPU$card is running another replay; choose another card or resume later." >&2; exit 1; }
+fi
 log=$out/run.log
+if [[ -n "$cards" ]]; then
+    log="$out/$mode-cards-$cards-run.log"
+fi
 printf 'RESULT_ROOT=%s\nRUN_LOG=%s\n' "$out" "$log"
 exec > >(tee -a "$log") 2>&1
 server=
@@ -224,7 +244,12 @@ lib = Path(sysconfig.get_path("purelib"))
 if sys.prefix == sys.base_prefix or not lib.is_relative_to(sys.prefix):
     raise RuntimeError("The private replay venv is inactive")
 paths = [p for p in sys.argv[1].splitlines() if Path(p).is_absolute() and Path(p).is_dir()]
-(lib / "main_li_v2_serving.pth").write_text("\n".join(paths) + "\n")
+config = lib / "main_li_v2_serving.pth"
+contents = "\n".join(paths) + "\n"
+if not config.exists() or config.read_text() != contents:
+    staged = config.with_suffix(".tmp")
+    staged.write_text(contents)
+    staged.replace(config)
 PY
 export PYTHON="$venv/bin/python" PATH="$venv/bin:$PATH"
 "$PYTHON" -B -P - "$py" "$lidu" <<'PY'
@@ -399,7 +424,20 @@ elif [[ $mode == direction ]]; then
     "$PYTHON" -B "$support/de_direction.py" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk"
 elif [[ $mode == s53-* ]]; then
     export RAGGED_MIN_FREE_GIB=${RAGGED_MIN_FREE_GIB:-85}
-    "$PYTHON" -B "$support/section53_matrix.py" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk"
+    driver=$support/section53_matrix.py
+    shard_args=()
+    if [[ -n "$cards" ]]; then
+        control_dir="$out/shard-control-$controller"
+        mkdir -p "$control_dir"
+        for module in section53_matrix section53_partition section53_merge; do
+            git -C "$repo" show "${controller}:tests/operators/lifetch/support/$module.py" > "$control_dir/$module.py"
+        done
+        driver=$control_dir/section53_matrix.py
+        export PYTHONPATH="$PYTHONPATH:$control_dir"
+        shard_args=(--cards "$cards" --controller-revision "$controller")
+        echo "BENCHMARK_REV=$launcher CONTROLLER_REV=$controller cards=$cards"
+    fi
+    "$PYTHON" -B "$driver" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk" "${shard_args[@]}"
 elif [[ $mode == direction-mixed ]]; then
     "$PYTHON" -B "$support/direction_mixed.py" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk"
 else
