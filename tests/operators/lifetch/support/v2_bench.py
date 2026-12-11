@@ -630,10 +630,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             sfa_result = torch.empty((batch * QUERIES, attention.query.shape[1], 512),
                                      device=device, dtype=attention.query.dtype)
             sfa_dependencies = scratch((batch + fetch_cores, 32), fill=0)
+            glm53_slots = scratch((batch * QUERIES, TOPK)) if config.fused_sfa_backend == "glm53" else None
             scale_bits = struct.unpack("<I", struct.pack("<f", attention.scale))[0]
             sfa_binding = words([attention.query.data_ptr(), attention.block_table.data_ptr(),
                                  attention.query_ends.data_ptr(), sfa_result.data_ptr(), 0,
-                                 scale_bits | (attention.query.shape[1] << 32)])
+                                 scale_bits | (attention.query.shape[1] << 32),
+                                 glm53_slots.data_ptr() if glm53_slots is not None else 0])
 
         inputs = (query, key, weights, qscale, kscale, qlength, klength, page_table, scores, ready, selected)
         work = (mapping, lru, pending, tokens, destinations, slots, status, misses, addresses, inverse)
@@ -1170,7 +1172,7 @@ def run_v2_bench(config, directory):
         raise ValueError(f"lifetchv2 needs score AICs after reserving {config.post_aiv_count} Post AIVs and {config.fetch_aiv_count} Fetch AIVs; device has {aics} AICs")
     (library,) = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, headers=headers, soc=acl.get_soc_name(),
                                  operator="li_fetchv2_sfa" if getattr(config, "fused_sfa", False)
-                                 else "lifetchv2")
+                                 else "lifetchv2", fused_sfa_backend=config.fused_sfa_backend)
     glm53_library = None
     if config.serial_sfa == "glm53":
         (glm53_library,) = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann,
@@ -1232,6 +1234,7 @@ def run_v2_bench(config, directory):
         if report["with_sfa"]:
             report["sfa_heads"] = case.sfa_heads
             report["serial_sfa"] = case.serial_sfa
+            report["fused_sfa_backend"] = case.fused_sfa_backend
 
         def publish_v2(timing, counts, *, unfused=None):
             report["timing"]["prototype_with_update"] = timing

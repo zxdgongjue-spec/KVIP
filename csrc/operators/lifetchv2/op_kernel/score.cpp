@@ -1,6 +1,9 @@
 #include "kernel_operator.h"
 
 #if defined(__CCE_AICORE__)
+#ifdef KVIP_GLM53_FUSED
+#include "c_api/asc_simd.h"
+#endif
 #include "round_schedule.h"
 #include "score_bindings.h"
 #include "sfa_dependencies.h"
@@ -137,7 +140,11 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     if (args->sfaBindings && core < schedule.FirstFetchVector() / lifetchv2::kVectorsPerCube &&
         lifetchv2::SfaAssignedQuery(batch * kQueries, schedule.scoreCores,
             schedule.FirstFetchVector() / lifetchv2::kVectorsPerCube, core, 0) < batch * kQueries) {
+#ifdef KVIP_GLM53_FUSED
+        lifetchv2::RunGlm53Attention(args,
+#else
         lifetchv2::RunC8Attention(args,
+#endif
             reinterpret_cast<const __gm__ lifetchv2::FetchBindings*>(fetchBindings), schedule);
     }
 #endif

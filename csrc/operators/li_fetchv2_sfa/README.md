@@ -65,3 +65,10 @@ tiling, with a KVIP AscendC entry and launch bridge. KVIP builds the
 bridge on demand under `build/lifetch`. This mode needs a CANN toolchain
 with the Ascend SIMD C API and 64 query heads per device. The default
 `--serial-sfa native` uses torch_npu's C8 operator.
+
+`--fused-sfa-backend glm53` enables the GLM53 kernel inside the fused
+operator for 64 heads per Q. It uses the same static LI/Post Q assignment
+as the native fused backend. At each Q boundary the cube and both vectors
+use one readiness decision. If the next row is still waiting for KV,
+the vectors drain the current Q and the cube issues its final PV before
+waiting for the next Q's first tile.

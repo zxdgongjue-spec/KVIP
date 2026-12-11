@@ -96,8 +96,9 @@ struct SfaBindings {
     uint64_t query, pageTable, queryEnds, output, trace;
     float scale;
     uint32_t attentionHeads;
+    uint64_t physicalIndices;  // Workspace used by the GLM53 SFA backend.
 };
-static_assert(sizeof(SfaBindings) == 48);
+static_assert(sizeof(SfaBindings) == 56);
 
 struct ScoreBindings {
     uint64_t query;

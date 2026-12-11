@@ -30,7 +30,27 @@ struct SfaHandoff {
         value.SetGlobalBuffer(state + line * kPostLineWords);
         DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE,
             DcciDst::CACHELINE_OUT>(value[0]);
-        return value.GetValue(0);
+        // Invalidate the hardware cache and force a fresh scalar load on
+        // every poll. The compiler may otherwise keep the first value live.
+        return *reinterpret_cast<volatile __gm__ uint32_t*>(state + line * kPostLineWords);
+    }
+
+    __aicore__ bool IsReady(uint32_t row) const {
+        const uint32_t published = Read(row);
+        if (published == kSfaDependencyFailed) trap();
+        if (!published) return false;
+        const uint32_t count =
+            reinterpret_cast<volatile __gm__ uint32_t*>(state)[row * kPostLineWords + 1] - 1;
+        if (!count) return true;
+        const uint32_t end = published - 1;
+        const uint32_t first = end - count;
+        for (uint32_t lane = 0; lane < fetchLanes; ++lane) {
+            if (FetchLaneCoversRow(first, end, fetchLanes, lane, 0)) continue;
+            const uint32_t completed = Read(rows + lane);
+            if (completed == kSfaDependencyFailed) trap();
+            if (!FetchLaneCoversRow(first, end, fetchLanes, lane, completed)) return false;
+        }
+        return true;
     }
 
     __aicore__ void Wait(uint32_t row) const {
@@ -40,7 +60,8 @@ struct SfaHandoff {
         } while (!end);
         if (end == kSfaDependencyFailed) trap();
 
-        const uint32_t count = state[row * kPostLineWords + 1] - 1;
+        const uint32_t count =
+            reinterpret_cast<volatile __gm__ uint32_t*>(state)[row * kPostLineWords + 1] - 1;
         if (!count) return;
         --end;
         const uint32_t first = end - count;

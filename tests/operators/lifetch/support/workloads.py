@@ -110,6 +110,8 @@ def configuration(argv=None):
         command = commands.add_parser(mode)
         command.add_argument('--sfa-heads', type=int, choices=(8, 64),
                              help='attention heads per Q per device (default: 64, GLM-5.3)')
+        command.add_argument('--fused-sfa-backend', choices=('native', 'glm53'), default='native',
+                             help='attention kernel used inside li_fetchv2_sfa')
         command.add_argument('--serial-sfa', choices=('native', 'glm53'), default='native',
                              help='SFA backend for the serial baseline')
         command.add_argument('--with-sfa', action='store_true', help='append native C8 SFA to both V2 benchmark paths')
@@ -179,6 +181,8 @@ def configuration(argv=None):
         parser.error('--sfa-heads requires li_fetchv2_sfa or --with-sfa')
     if args.with_sfa and args.sfa_heads is None:
         args.sfa_heads = 64
+    if args.fused_sfa_backend == 'glm53' and (not args.fused_sfa or args.sfa_heads != 64):
+        parser.error('--fused-sfa-backend glm53 requires li_fetchv2_sfa with --sfa-heads 64')
     if args.serial_sfa == 'glm53' and (not args.with_sfa or args.sfa_heads != 64):
         parser.error('--serial-sfa glm53 requires an SFA benchmark with --sfa-heads 64')
     if args.device is None:

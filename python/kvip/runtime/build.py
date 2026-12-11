@@ -40,7 +40,7 @@ def build_failure(log, stage, returncode):
     )
 
 
-def build_libraries(*, cache_dir, cann, soc, headers=None, operator="lifetch", jobs=2):
+def build_libraries(*, cache_dir, cann, soc, headers=None, operator="lifetch", jobs=2, fused_sfa_backend="native"):
     """Build one shape-independent binary per source/toolchain/SoC."""
     root = Path(__file__).resolve().parents[3] / "csrc/operators"
     if headers is None and operator != "glm53_serial_sfa":
@@ -69,6 +69,9 @@ def build_libraries(*, cache_dir, cann, soc, headers=None, operator="lifetch", j
     if operator == "li_fetchv2_sfa":
         options["KVIP_ENABLE_SFA_PIPELINE"] = "ON"
         inputs += (root / "li_fetchv2_sfa" / "upstream",)
+        if fused_sfa_backend == "glm53":
+            options["KVIP_GLM53_FUSED"] = "ON"
+            inputs += (root / "li_fetchv2_sfa" / "glm53",)
     digest = hashlib.sha256(json.dumps(options, sort_keys=True).encode())
     for relative in (
         "version.info",

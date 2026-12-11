@@ -17,6 +17,10 @@ struct KvQuantSparseFlashAttentionTilingDataMla {
 };
 
 #include "kv_quant_sparse_flash_attention_kernel_mla_arch35.h"
+#ifdef KVIP_GLM53_FUSED
+#define GLM53_HYBRID_NO_LAUNCHER
+#include "glm53_hybrid_sparse_mla_kernel.h"
+#endif
 
 namespace lifetchv2 {
 
@@ -71,5 +75,43 @@ __aicore__ inline void RunC8Attention(const __gm__ ScoreBindings* score,
     kernel.Process();
     pipe.Destroy();
 }
+
+#ifdef KVIP_GLM53_FUSED
+__aicore__ inline void RunGlm53Attention(const __gm__ ScoreBindings* score,
+    const __gm__ FetchBindings* fetch, const RoundSchedule& schedule) {
+    using namespace glm53::hybrid::sparse_fwd;
+    const auto binding = reinterpret_cast<const __gm__ SfaBindings*>(score->sfaBindings);
+    const uint32_t cores = schedule.FirstFetchVector() / kVectorsPerCube;
+    const SfaHandoff handoff{reinterpret_cast<__gm__ uint32_t*>(score->sfaDependencies),
+        reinterpret_cast<__gm__ uint64_t*>(binding->trace), schedule.batch, schedule.fetchAivs,
+        cores, schedule.scoreCores};
+    if ASCEND_IS_AIV {
+        handoff.Stamp(handoff.AssignedQuery(GetBlockIdx() / kVectorsPerCube, 0), 3);
+    }
+    HybridParams params{};
+    params.q = reinterpret_cast<__gm__ bfloat16_t*>(binding->query);
+    params.stride_q_s_q = H_Q * D_QK;
+    params.stride_q_h_q = D_QK;
+    params.kv = reinterpret_cast<GM_ADDR>(fetch->output);
+    constexpr uint32_t pageBlockSize = 128;
+    params.stride_kv_block = pageBlockSize * PACKED_BYTES;
+    params.page_block_size = pageBlockSize;
+    params.s_kv_max = score->outputStride;
+    params.kv_pool_tokens = schedule.batch * score->outputStride;
+    params.indices = reinterpret_cast<__gm__ int32_t*>(score->outputSlots);
+    params.stride_indices_s_q = kLifetchTopK;
+    params.topk = kLifetchTopK;
+    params.block_table = reinterpret_cast<__gm__ int32_t*>(binding->pageTable);
+    params.phys_indices = reinterpret_cast<__gm__ int32_t*>(binding->physicalIndices);
+    params.q_cu_lens = reinterpret_cast<__gm__ int32_t*>(binding->queryEnds);
+    params.out = reinterpret_cast<__gm__ bfloat16_t*>(binding->output);
+    params.sm_scale = binding->scale;
+    params.rescale_threshold_div_sm_scale = RESCALE_THRESHOLD_F / binding->scale;
+    params.total_q = schedule.batch * kSfaQueries;
+    params.batch = schedule.batch;
+    params.num_topk_blocks_max = kLifetchTopK / B_TOPK;
+    hybrid_kernel_devfunc<true>(params, AuxParams{7}, handoff);
+}
+#endif
 
 }  // namespace lifetchv2

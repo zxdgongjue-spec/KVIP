@@ -173,10 +173,15 @@ struct UnifiedBufferPlan {
 };
 static_assert(sizeof(UnifiedBufferPlan) <= 256 * 1024,
               "Hybrid UB plan exceeds 256KB");
+#ifdef KVIP_GLM53_RESERVED_UB_BYTES
+static_assert(sizeof(UnifiedBufferPlan) <= KVIP_GLM53_RESERVED_UB_BYTES,
+              "Hybrid UB buffers overlap the fused SIMD call stack");
+#endif
 
 // SSBUF: cross-core skip-scale vote. Independent hardware, not in UB budget.
 struct SSBufferPlan {
     uint32_t is_rescale_triggered[8][8][NUM_VEC_PER_AI];
+    uint32_t overlap_next[2];
 };
 
 struct CrossCoreFlags {
@@ -187,6 +192,7 @@ struct CrossCoreFlags {
     static constexpr uint32_t SS_BUFFER_C2V     = L1_S_EMPTY + S_BUF_NUM;
     static constexpr uint32_t UBUF_O_FRAG_FULL  = SS_BUFFER_C2V + 1;        // [2]
     static constexpr uint32_t L1_KV_BUF_EMPTY   = UBUF_O_FRAG_FULL + NUM_OUTPUT_FRAG_BUFS; // [4]
+    static constexpr uint32_t OVERLAP_NEXT = L1_KV_BUF_EMPTY + NUM_L1_KV_BUFS;
     // V -> C
     static constexpr uint32_t UBUF_P_EMPTY      = 0;                       // [P_BUF_NUM]
     static constexpr uint32_t L1_S_FULL         = UBUF_P_EMPTY + P_BUF_NUM; // [S_BUF_NUM]
@@ -1029,11 +1035,29 @@ static __aicore__ OuterLoopArgs get_outer_args(
     return a;
 }
 
-__aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const AuxParams aux) {
+#ifdef KVIP_GLM53_FUSED
+template <bool Fused = false>
+#endif
+__aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const AuxParams aux
+#ifdef KVIP_GLM53_FUSED
+    , lifetchv2::SfaHandoff handoff = {}
+#endif
+) {
     __ubuf__ UnifiedBufferPlan* ubp = (__ubuf__ UnifiedBufferPlan*)0;
     __ubuf__ UnifiedBufferPlan& ub = *ubp;
     volatile __ssbuf__ SSBufferPlan& ss =
         *(volatile __ssbuf__ SSBufferPlan*)AscendC::GetSsbufBaseAddr();
+
+    auto assigned_query = [&](uint32_t wave) __aicore__ {
+#ifdef KVIP_GLM53_FUSED
+        if constexpr (Fused) return handoff.AssignedQuery(get_block_idx(), wave);
+#endif
+        return static_cast<uint32_t>(get_block_idx()) + wave * GRID_SHAPE;
+    };
+    auto make_job = [&](uint32_t wave, uint32_t prev_blocks) __aicore__ {
+        const uint32_t q = assigned_query(wave);
+        return get_outer_args(params, wave, q < params.total_q ? q : 0xffffffffu, prev_blocks);
+    };
 
     if ASC_IS_AIV {
         // =================== AIV side ===================
@@ -1154,6 +1178,12 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                         D_VO * sizeof(bfloat16_t));
                 }
                 rls_buf(PIPE_MTE3, VectorBufID::O_ACCUM, false);
+#ifdef KVIP_GLM53_FUSED
+                if constexpr (Fused) {
+                    if (handoff.trace) AscendC::PipeBarrier<PIPE_MTE3>();
+                    handoff.Stamp(j.batch_or_s_q_idx, 2);
+                }
+#endif
             }
         };
 
@@ -1175,19 +1205,6 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
         SystolicArrayItem systolic_arr_items[SYSTOLIC_DEPTH];
         uint32_t systolic_array_head = 0u;
 
-        auto get_first_job = [&]() __aicore__ {
-            uint32_t sq = (uint32_t)get_block_idx();
-            if (sq >= params.total_q)
-                return get_outer_args(params, 0, 0xffffffffu, 0);
-            return get_outer_args(params, 0, sq, 0);
-        };
-        auto get_next_job = [&](const OuterLoopArgs& job) __aicore__ {
-            uint32_t nxt = job.batch_or_s_q_idx + GRID_SHAPE;
-            uint32_t nb = job.num_topk_blocks + job.sum_prev_blocks;
-            if (nxt >= params.total_q)
-                return get_outer_args(params, job.job_idx + 1, 0xffffffffu, nb);
-            return get_outer_args(params, job.job_idx + 1, nxt, nb);
-        };
         auto s_kv_of = [&](const OuterLoopArgs& j) __aicore__ {
             // GLM53 phase3 batch mapping: seqused_kv is per request.
             return params.seqused_kv ? params.seqused_kv[j.batch_idx] : params.s_kv_max;
@@ -1399,10 +1416,16 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                 func(GET_ITEM(off).args, GET_ITEM(off).kv_block_idx); \
             }
 
-        OuterLoopArgs cur_job = get_first_job();
-        bool is_draining = false;
-        // Main loop and draining loop are fused to reduce code size / icache miss.
-        while (true) {
+        OuterLoopArgs cur_job = make_job(0, 0);
+#ifdef KVIP_GLM53_FUSED
+        auto start_job = [&](const OuterLoopArgs& job, bool ready) __aicore__ {
+            handoff.Stamp(job.batch_or_s_q_idx, 0);
+            if (!ready) handoff.Wait(job.batch_idx);
+            handoff.Stamp(job.batch_or_s_q_idx, 1);
+        };
+        if constexpr (Fused) start_job(cur_job, false);
+#endif
+        auto step_job = [&](const OuterLoopArgs& cur_job, bool is_draining) __aicore__ {
             #pragma unroll 1
             for (uint32_t k = 0; k < (is_draining ? SYSTOLIC_DEPTH : cur_job.num_topk_blocks); ++k) {
                 systolic_arr_items[systolic_array_head] = SystolicArrayItem{
@@ -1424,10 +1447,22 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                 if (!gather_later) ACTIVATE(1, run_set_is_rescale_triggered_flag);
                 ACTIVATE(0, run_scale_o);
             }
-            if (is_draining) break;
-            cur_job = get_next_job(cur_job);
-            if (!cur_job.is_valid()) is_draining = true;
+        };
+        while (cur_job.is_valid()) {
+            step_job(cur_job, false);
+            const auto next = make_job(cur_job.job_idx + 1, cur_job.sum_prev_blocks + cur_job.num_topk_blocks);
+            if (!next.is_valid()) break;
+#ifdef KVIP_GLM53_FUSED
+            if constexpr (Fused) {
+                AscendC::CrossCoreWaitFlag<4, PIPE_S>(CrossCoreFlags::OVERLAP_NEXT);
+                const bool overlap = ss.overlap_next[cur_job.job_idx & 1] != 0;
+                if (!overlap) step_job(cur_job, true);
+                start_job(next, overlap);
+            }
+#endif
+            cur_job = next;
         }
+        step_job(cur_job, true);
         #undef ACTIVATE
         #undef GET_ITEM
 
@@ -1462,9 +1497,7 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
         for (uint32_t i = 0; i < NUM_L1_Q_BUFS; ++i)
             set_flag(PIPE_MTE1, PIPE_MTE2, event_t(CubeCoreFlags::L1_Q_EMPTY + i));
 
-        OuterLoopArgs job = ((uint32_t)get_block_idx() >= params.total_q)
-            ? get_outer_args(params, 0, 0xffffffffu, 0)
-            : get_outer_args(params, 0, (uint32_t)get_block_idx(), 0);
+        OuterLoopArgs job = make_job(0, 0);
         uint32_t l0a_cur = 0;
 
         auto load_q = [&](const OuterLoopArgs& a) __aicore__ {
@@ -1721,15 +1754,19 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
             qk_gemm(job, 0);
         }
         do {
-            uint32_t nxt_sq = job.batch_or_s_q_idx + GRID_SHAPE;
-            uint32_t nb = job.sum_prev_blocks + job.num_topk_blocks;
-            // Mirror AIV get_next_job(): mark the job invalid once we run past
-            // total_q. Otherwise is_valid() stays true (batch != 0xffffffff)
-            // and the AIC spins on phantom jobs, blocking forever on
-            // L1_KV_BUF_FULL that the drained AIV will never set.
-            OuterLoopArgs nxt = (nxt_sq >= params.total_q)
-                ? get_outer_args(params, job.job_idx + 1, 0xffffffffu, nb)
-                : get_outer_args(params, job.job_idx + 1, nxt_sq, nb);
+            const auto nxt = make_job(job.job_idx + 1, job.sum_prev_blocks + job.num_topk_blocks);
+            bool overlap = nxt.is_valid();
+#ifdef KVIP_GLM53_FUSED
+            if constexpr (Fused) {
+                if (overlap) {
+                    // One decision for both AIVs, made before Cube can wait
+                    // for the current job's tail Softmax.
+                    overlap = handoff.IsReady(nxt.batch_idx);
+                    ss.overlap_next[job.job_idx & 1] = overlap;
+                    cross_core_set_2aiv<PIPE_S>(CrossCoreFlags::OVERLAP_NEXT);
+                }
+            }
+#endif
             if (nxt.is_valid()) load_q(nxt);
             // FlashMLA-style cross-job AIC bridge after AIV order fix.
             // QK(cur,0) is issued in prologue; here QK(nxt,0) precedes SV(cur,last).
@@ -1738,10 +1775,9 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                     qk_gemm(job, blk + 1);
                     sv_gemm(job, blk);
                 }
-                if (nxt.is_valid()) {
-                    qk_gemm(nxt, 0);
-                }
+                if (overlap) qk_gemm(nxt, 0);
                 sv_gemm(job, job.num_topk_blocks - 1);
+                if (nxt.is_valid() && !overlap) qk_gemm(nxt, 0);
             }
             job = nxt;
         } while (job.is_valid());
