@@ -9,7 +9,9 @@ mode=${4:-ragged}
 case "$mode" in
     ragged) study=ragged-q4-ten ;;
     pilot|full) study=microbatch-q4-ten ;;
-    *) echo "Expected mode ragged, pilot or full, got: $mode" >&2; exit 2 ;;
+    direction) study=de-direction-q4-ten ;;
+    direction-mixed) study=mixed-direction-q4-ten ;;
+    *) echo "Expected mode ragged, pilot, full, direction or direction-mixed, got: $mode" >&2; exit 2 ;;
 esac
 repo=$(cd "$repo" && pwd)
 native=1ad360fc8460334e1f1ffc28825ac84d9060f848
@@ -139,7 +141,7 @@ runtime=$launcher
 unset RAGGED_GUARDED_ORIGIN RAGGED_SERIAL_ORIGIN RAGGED_REPLAY_ORIGIN
 # CMake, venv and custom OPP bind absolute paths. Reuse the matching native
 # checkout, including when the scored reader already reused the original build.
-for previous in "$scored" "$original" "$guarded" 1732f6e51a634feedeed448c0e87b11a5f04a43c; do
+for previous in "$scored" "$original" "$guarded" 1732f6e51a634feedeed448c0e87b11a5f04a43c 4aaedb896380997033d2329545160e8eb8265c3f; do
     prior_root="$area/ragged-q4-${previous:0:12}-$soc-$abi"
     if [[ -s "$prior_root/build/dependencies.json" && $(git -C "$prior_root" rev-parse HEAD) == "$previous" ]] &&
        git -C "$repo" diff --quiet "$previous" "$launcher" -- csrc python scripts \
@@ -392,6 +394,10 @@ PY
 export RAGGED_TEST_SHA="$launcher" RAGGED_MAIN_SHA="$native"
 if [[ $mode == ragged ]]; then
     "$PYTHON" -B "$support/ragged_matrix.py" matrix --root "$out" --card "$card" --kvaf-root "$sdk"
+elif [[ $mode == direction ]]; then
+    "$PYTHON" -B "$support/de_direction.py" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk"
+elif [[ $mode == direction-mixed ]]; then
+    "$PYTHON" -B "$support/direction_mixed.py" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk"
 else
     "$PYTHON" -B "$support/microbatch_matrix.py" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk"
 fi

@@ -39,7 +39,7 @@ def fixtures(mode):
     return pilot + [key for key in extra if key not in pilot]
 
 
-def prepare(bs, seed, mix):
+def prepare(bs, seed, mix, policies=POLICIES):
     rows = list(rows_for(bs, seed, mix))
     if len(rows) != bs or sorted(r['owner'] for r in rows) != list(range(1, bs + 1)):
         raise ValueError('Expected one immutable row per owner')
@@ -48,7 +48,7 @@ def prepare(bs, seed, mix):
     fixture_hash = replay.fixture_key(rows)
     specs = {}
     arrival = [int(r['owner']) for r in rows]
-    for policy in ('serial', *POLICIES):
+    for policy in ('serial', *policies):
         ordered = rows if policy == 'serial' else list(order(rows, policy))
         owners = [int(r['owner']) for r in ordered]
         if (sorted(owners) != sorted(by_owner) or
@@ -68,6 +68,9 @@ def prepare(bs, seed, mix):
 
 def worker_rows(spec):
     """Keep model inputs, output rows and backing slots in the same arrival layout."""
+    if spec.get('input_fixture') == 'original-ragged-D':
+        from de_direction import worker_rows as direction_rows
+        return direction_rows(spec)
     rows = list(rows_for(spec['bs'], spec['seed'], spec['mix']))
     planned = rows if spec['arm'] == 'serial' else order(rows, spec['microbatch_policy'])
     if (replay.fixture_key(rows) != spec['fixture_key'] or
