@@ -297,7 +297,6 @@ struct HybridParams {
 };
 
 struct AuxParams {
-    uint32_t page_block_size_multiplier;
     uint32_t page_block_size_shift;
 };
 
@@ -358,7 +357,6 @@ __simd_vf__ void precompute_physical_indices_vf(
     uint32_t s_kv,
     uint32_t bt_len,
     uint32_t page_block_size,
-    uint32_t pb_multiplier,
     uint32_t pb_shift) {
     vector_bool full = asc_create_mask_b32(PAT_ALL);
 
@@ -367,9 +365,8 @@ __simd_vf__ void precompute_physical_indices_vf(
     vector_bool lane_bad;
     asc_ge_scalar(lane_bad, lane, valid_len, full);
 
-    vector_uint32_t v_mult, v_bt_last, v_zero;
+    vector_uint32_t v_bt_last, v_zero;
     vector_int32_t v_invalid;
-    asc_duplicate_scalar(v_mult, pb_multiplier);
     asc_duplicate_scalar(v_bt_last, bt_len - 1u);
     asc_duplicate_scalar(v_zero, 0u);
     asc_duplicate_scalar(v_invalid, -1);
@@ -391,8 +388,9 @@ __simd_vf__ void precompute_physical_indices_vf(
         asc_select(logical, v_zero, logical, over);
 
         vector_uint32_t t, block, off;
-        asc_mull(t, block, logical, v_mult, full);
-        asc_shiftright_scalar(block, block, pb_shift, full);
+        // Page size is a power of two. A reciprocal MulHigh already
+        // divides by the page size, so shifting its result divides twice.
+        asc_shiftright_scalar(block, logical, pb_shift, full);
 
         vector_bool bt_bad;
         asc_ge_scalar(bt_bad, block, bt_len, full);
@@ -435,17 +433,14 @@ __simd_vf__ void process_kv_index_vf(
     uint32_t stride_kv_block,
     int32_t valid_len,
     uint32_t page_block_size,
-    uint32_t pb_multiplier,
     uint32_t pb_shift) {
 
     vector_bool full = asc_create_mask_b32(PAT_ALL);
     vector_uint32_t v_stride_block, v_zeros, v_ones, v_one;
-    vector_uint32_t v_mult;
     asc_duplicate_scalar(v_stride_block, stride_kv_block);
     asc_duplicate_scalar(v_zeros, 0);
     asc_duplicate_scalar(v_ones, 0xffffffffu);   // invalid addr hi/lo = all ones
     asc_duplicate_scalar(v_one, 1u);
-    asc_duplicate_scalar(v_mult, pb_multiplier);
 
     // even/odd lanes = one physical pair per lane
     vector_int32_t rel_even, rel_odd;
@@ -489,15 +484,13 @@ __simd_vf__ void process_kv_index_vf(
         asc_lt_scalar(valid_small, small, s_kv, full);   // idx < seqused_kv[b]
         asc_lt_scalar(valid_large, large, s_kv, full);
 
-        // slot -> (block_idx, offset_in_block) via MulHigh fast-div-mod
+        // slot -> (block_idx, offset_in_block) for power-of-two pages
         vector_uint32_t t, block_s, off_s, block_l, off_l;
-        asc_mull(t, block_s, small, v_mult, full);
-        asc_shiftright_scalar(block_s, block_s, pb_shift, full);
+        asc_shiftright_scalar(block_s, small, pb_shift, full);
         asc_mul_scalar(t, block_s, page_block_size, full);
         asc_sub(off_s, small, t, full);
 
-        asc_mull(t, block_l, large, v_mult, full);
-        asc_shiftright_scalar(block_l, block_l, pb_shift, full);
+        asc_shiftright_scalar(block_l, large, pb_shift, full);
         asc_mul_scalar(t, block_l, page_block_size, full);
         asc_sub(off_l, large, t, full);
 
@@ -1254,7 +1247,7 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                     precompute_physical_indices_vf(
                         ub.indices, ub.block_table_ub, (int32_t)len,
                         s_kv, bt_len, params.page_block_size,
-                        aux.page_block_size_multiplier, aux.page_block_size_shift);
+                        aux.page_block_size_shift);
                     set_flag(PIPE_V, PIPE_MTE3, event_t(5));
                     wait_flag(PIPE_V, PIPE_MTE3, event_t(5));
                     asc_copy_ub2gm_align(job_phys + off, ub.indices, 1,
@@ -1287,7 +1280,6 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                                 params.stride_kv_block,
                                 (int32_t)(j.topk_length - blk * B_TOPK),
                                 params.page_block_size,
-                                aux.page_block_size_multiplier,
                                 aux.page_block_size_shift);
             rls_buf(PIPE_V, VectorBufID::PROCESSED_INDICES, false);
             rls_buf(PIPE_V, VectorBufID::RAW_INDICES, false);
@@ -1783,7 +1775,6 @@ inline void run_hybrid_kernel(const HybridParams& params) {
     aux.page_block_size_shift = 0;
     uint32_t pb = params.page_block_size;
     while ((1u << aux.page_block_size_shift) < pb) aux.page_block_size_shift++;
-    aux.page_block_size_multiplier = (uint32_t)((1ull << 32) / pb);
 
     uint32_t num_ctas = min(params.total_q, (uint32_t)GRID_SHAPE);
     hybrid_kernel<void><<<num_ctas, 0, params.stream_id>>>(params, aux);

@@ -91,7 +91,6 @@ extern "C" __global__ __aicore__ void glm53_hybrid_sparse_mla(
     p.stream_id = 0;   // not used on device
 
     AuxParams aux;
-    aux.page_block_size_multiplier = td.page_block_size_multiplier;
     aux.page_block_size_shift = td.page_block_size_shift;
 
     hybrid_kernel_devfunc(p, aux);
