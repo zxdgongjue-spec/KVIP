@@ -107,6 +107,8 @@ def decode_sfa_trace(traces, cores, origin):
             tasks.append(dict(init_at=entry - origin if entry else None, core=core, subcore=subcore, request=query // QUERIES + 1,
                               q=query % QUERIES + 1, wait=wait - origin, start=start - origin,
                               end=end - origin))
+            if len(stamps) > 5 and stamps[5]:
+                tasks[-1]["claim_ticks"] = stamps[5]
     return tasks
 
 
@@ -137,20 +139,22 @@ def sfa_overlap_summary(tasks, score_producers, cq_end):
                                  score_to_sfa=first["start"] - last_score[lane]))
     launch_gaps, launch_gaps_without_wait = [], []
     for lane_tasks in by_lane.values():
-        ordered = sorted(lane_tasks, key=lambda task: (task["request"], task["q"]))
+        ordered = sorted(lane_tasks, key=lambda task: task["start"])
         for previous, current in zip(ordered, ordered[1:]):
             launch_gaps.append(current["start"] - previous["start"])
             launch_gaps_without_wait.append(current["wait"] - previous["start"])
     last_by_core = {}
-    for query, halves in queries.items():
-        core = halves[0]["core"]
-        last_by_core[core] = max(last_by_core.get(core, query), query)
+    for query, halves in sorted(queries.items(), key=lambda entry: min(t["start"] for t in entry[1])):
+        last_by_core[halves[0]["core"]] = query
     middle_spans, last_spans = [], []
     for query, halves in queries.items():
         span = max(t["end"] for t in halves) - min(t["start"] for t in halves)
         spans = last_spans if query == last_by_core[halves[0]["core"]] else middle_spans
         spans.append(span)
+    claims = [task["claim_ticks"] for task in tasks if "claim_ticks" in task]
     return dict(
+        claim_p50=int(np.median(claims)) if claims else None,
+        claim_p90=int(np.percentile(claims, 90)) if claims else None,
         li_end=li_end, cq_end=cq_end, first_sfa=start, last_sfa=end, queries=len(queries),
         score_to_sfa_handoffs=handoffs,
         q_started_before_cq=sum(max(task["start"] for task in q) < cq_end for q in queries.values()),

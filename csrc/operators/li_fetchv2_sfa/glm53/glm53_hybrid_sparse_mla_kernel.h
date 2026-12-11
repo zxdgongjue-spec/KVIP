@@ -178,6 +178,9 @@ struct UnifiedBufferPlan {
     alignas(32) uint32_t gather_nburst[INDEX_BLOCK_SIZE / 2];
     alignas(32) uint32_t smaller_indices[NUM_INDEX_BUFS][INDEX_BLOCK_SIZE / 2];
     alignas(32) uint32_t larger_indices[NUM_INDEX_BUFS][INDEX_BLOCK_SIZE / 2];
+#ifdef KVIP_GLM53_FUSED
+    alignas(32) uint32_t claimed_query;
+#endif
     // FP32 scales are read in-place from the packed row (byte 640) by the
     // MicroAPI dequant VF; no separate staging buffer is needed.
 };
@@ -191,7 +194,12 @@ static_assert(sizeof(UnifiedBufferPlan) <= KVIP_GLM53_RESERVED_UB_BYTES,
 // SSBUF: cross-core skip-scale vote. Independent hardware, not in UB budget.
 struct SSBufferPlan {
     uint32_t is_rescale_triggered[8][8][NUM_VEC_PER_AI];
-    uint32_t overlap_next[2];
+#ifdef KVIP_GLM53_FUSED
+    static constexpr uint32_t QUERY_SLOTS = SYSTOLIC_DEPTH + 2;
+    uint32_t claimed_queries[QUERY_SLOTS];
+    uint32_t published_queries;
+    uint32_t consumed_queries[2];
+#endif
 };
 
 struct CrossCoreFlags {
@@ -202,13 +210,14 @@ struct CrossCoreFlags {
     static constexpr uint32_t SS_BUFFER_C2V     = L1_S_EMPTY + S_BUF_NUM;
     static constexpr uint32_t UBUF_O_FRAG_FULL  = SS_BUFFER_C2V + 1;        // [2]
     static constexpr uint32_t L1_KV_BUF_EMPTY   = UBUF_O_FRAG_FULL + NUM_OUTPUT_FRAG_BUFS; // [4]
-    static constexpr uint32_t OVERLAP_NEXT = L1_KV_BUF_EMPTY + NUM_L1_KV_BUFS;
+    static constexpr uint32_t QUERY_ASSIGNED = L1_KV_BUF_EMPTY + NUM_L1_KV_BUFS;
     // V -> C
     static constexpr uint32_t UBUF_P_EMPTY      = 0;                       // [P_BUF_NUM]
     static constexpr uint32_t L1_S_FULL         = UBUF_P_EMPTY + P_BUF_NUM; // [S_BUF_NUM]
     static constexpr uint32_t SS_BUFFER_V2C     = L1_S_FULL + S_BUF_NUM;
     static constexpr uint32_t UBUF_O_FRAG_EMPTY = SS_BUFFER_V2C + 1;        // [2]
     static constexpr uint32_t L1_KV_BUF_FULL    = UBUF_O_FRAG_EMPTY + NUM_OUTPUT_FRAG_BUFS; // [4]
+    static constexpr uint32_t QUERY_CLAIMED = L1_KV_BUF_FULL + NUM_L1_KV_BUFS;
 };
 
 struct VectorCoreFlags {
@@ -1076,16 +1085,20 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
     volatile __ssbuf__ SSBufferPlan& ss =
         *(volatile __ssbuf__ SSBufferPlan*)AscendC::GetSsbufBaseAddr();
 
-    auto assigned_query = [&](uint32_t wave) __aicore__ {
-#ifdef KVIP_GLM53_FUSED
-        if constexpr (Fused) return handoff.AssignedQuery(get_block_idx(), wave);
-#endif
-        return static_cast<uint32_t>(get_block_idx()) + wave * GRID_SHAPE;
-    };
-    auto make_job = [&](uint32_t wave, uint32_t prev_blocks) __aicore__ {
-        const uint32_t q = assigned_query(wave);
+    auto job_from_query = [&](uint32_t q, uint32_t wave, uint32_t prev_blocks) __aicore__ {
         return get_outer_args(params, wave, q < params.total_q ? q : 0xffffffffu, prev_blocks);
     };
+    auto make_job = [&](uint32_t wave, uint32_t prev_blocks) __aicore__ {
+        return job_from_query(static_cast<uint32_t>(get_block_idx()) + wave * GRID_SHAPE, wave, prev_blocks);
+    };
+#ifdef KVIP_GLM53_FUSED
+    auto receive_query = [&](uint32_t& sequence, uint32_t consumer) __aicore__ {
+        while (ss.published_queries == sequence) {}
+        const uint32_t query = ss.claimed_queries[sequence % SSBufferPlan::QUERY_SLOTS];
+        ss.consumed_queries[consumer] = ++sequence;
+        return query;
+    };
+#endif
 
     if ASC_IS_AIV {
         // =================== AIV side ===================
@@ -1452,12 +1465,40 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
 
         OuterLoopArgs cur_job = make_job(0, 0);
 #ifdef KVIP_GLM53_FUSED
-        auto start_job = [&](const OuterLoopArgs& job, bool ready) __aicore__ {
+        uint32_t first_row = Fused ? static_cast<uint32_t>(get_block_idx()) % handoff.rows : 0;
+        uint32_t sequence = 0;
+        if constexpr (Fused) {
+            if (sub == 0) {
+                ss.published_queries = 0;
+                ss.consumed_queries[0] = 0;
+                ss.consumed_queries[1] = 0;
+                AscendC::CrossCoreSetFlag<4, PIPE_S>(CrossCoreFlags::QUERY_CLAIMED);
+            }
+            AscendC::CrossCoreWaitFlag<4, PIPE_S>(CrossCoreFlags::QUERY_ASSIGNED);
+        }
+        auto get_query = [&](bool wait) __aicore__ {
+            if (sub != 0) return receive_query(sequence, 1);
+            uint32_t query;
+            uint64_t attempt;
+            do {
+                attempt = handoff.trace ? AscendC::GetSystemCycle() : 0;
+                query = handoff.TryClaim(first_row, &ub.claimed_query);
+            } while (wait && query == lifetchv2::kSfaUnclaimed);
+            if (query < params.total_q) {
+                if (handoff.trace) handoff.RecordClaim(query, AscendC::GetSystemCycle() - attempt);
+                first_row = query / lifetchv2::kSfaQueries;
+            }
+            while (sequence - ss.consumed_queries[0] == SSBufferPlan::QUERY_SLOTS ||
+                   sequence - ss.consumed_queries[1] == SSBufferPlan::QUERY_SLOTS) {}
+            ss.claimed_queries[sequence % SSBufferPlan::QUERY_SLOTS] = query;
+            ss.published_queries = ++sequence;
+            return query;
+        };
+        auto start_job = [&](const OuterLoopArgs& job) __aicore__ {
             handoff.Stamp(job.batch_or_s_q_idx, 0);
-            if (!ready) handoff.Wait(job.batch_idx);
             handoff.Stamp(job.batch_or_s_q_idx, 1);
         };
-        if constexpr (Fused) start_job(cur_job, false);
+        if constexpr (Fused) cur_job = job_from_query(get_query(true), 0, 0);
 #endif
         auto step_job = [&](const OuterLoopArgs& cur_job, bool is_draining) __aicore__ {
             #pragma unroll 1
@@ -1482,21 +1523,32 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                 ACTIVATE(0, run_scale_o);
             }
         };
-        while (cur_job.is_valid()) {
-            step_job(cur_job, false);
-            const auto next = make_job(cur_job.job_idx + 1, cur_job.sum_prev_blocks + cur_job.num_topk_blocks);
-            if (!next.is_valid()) break;
 #ifdef KVIP_GLM53_FUSED
-            if constexpr (Fused) {
-                AscendC::CrossCoreWaitFlag<4, PIPE_S>(CrossCoreFlags::OVERLAP_NEXT);
-                const bool overlap = ss.overlap_next[cur_job.job_idx & 1] != 0;
-                if (!overlap) step_job(cur_job, true);
-                start_job(next, overlap);
+        if constexpr (Fused) {
+            while (cur_job.is_valid()) {
+                start_job(cur_job);
+                step_job(cur_job, false);
+                uint32_t next = get_query(false);
+                if (next >= params.total_q) {
+                    step_job(cur_job, true);
+                    if (next == lifetchv2::kSfaExhausted) break;
+                    next = get_query(true);
+                }
+                cur_job = job_from_query(next, cur_job.job_idx + 1,
+                    cur_job.sum_prev_blocks + cur_job.num_topk_blocks);
             }
+        } else
 #endif
-            cur_job = next;
+        {
+            while (cur_job.is_valid()) {
+                step_job(cur_job, false);
+                const auto next = make_job(cur_job.job_idx + 1,
+                    cur_job.sum_prev_blocks + cur_job.num_topk_blocks);
+                if (!next.is_valid()) break;
+                cur_job = next;
+            }
+            step_job(cur_job, true);
         }
-        step_job(cur_job, true);
         #undef ACTIVATE
         #undef GET_ITEM
 
@@ -1783,38 +1835,59 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
             }
         };
 
-        if (job.is_valid()) {
+#ifdef KVIP_GLM53_FUSED
+        if constexpr (Fused) {
+            uint32_t sequence = 0;
+            AscendC::CrossCoreWaitFlag<4, PIPE_S>(CrossCoreFlags::QUERY_CLAIMED);
+            cross_core_set_2aiv<PIPE_S>(CrossCoreFlags::QUERY_ASSIGNED);
+            job = job_from_query(receive_query(sequence, 0), 0, 0);
+            if (!job.is_valid()) return;
             load_q(job);
             qk_gemm(job, 0);
-        }
-        do {
-            const auto nxt = make_job(job.job_idx + 1, job.sum_prev_blocks + job.num_topk_blocks);
-            bool overlap = nxt.is_valid();
-#ifdef KVIP_GLM53_FUSED
-            if constexpr (Fused) {
-                if (overlap) {
-                    // One decision for both AIVs, made before Cube can wait
-                    // for the current job's tail Softmax.
-                    overlap = handoff.IsReady(nxt.batch_idx);
-                    ss.overlap_next[job.job_idx & 1] = overlap;
-                    cross_core_set_2aiv<PIPE_S>(CrossCoreFlags::OVERLAP_NEXT);
-                }
-            }
-#endif
-            if (nxt.is_valid()) load_q(nxt);
-            // FlashMLA-style cross-job AIC bridge after AIV order fix.
-            // QK(cur,0) is issued in prologue; here QK(nxt,0) precedes SV(cur,last).
-            if (job.num_topk_blocks > 0) {
+            while (job.is_valid()) {
                 for (uint32_t blk = 0; blk + 1 < job.num_topk_blocks; ++blk) {
                     qk_gemm(job, blk + 1);
                     sv_gemm(job, blk);
                 }
-                if (overlap) qk_gemm(nxt, 0);
+                // Vectors publish a nonblocking decision once all current
+                // tiles have entered their pipeline. Even if no Q is ready,
+                // schedule the current final PV before waiting for work.
+                const uint32_t next_query = receive_query(sequence, 0);
+                const uint32_t blocks = job.sum_prev_blocks + job.num_topk_blocks;
+                auto next = job_from_query(next_query, job.job_idx + 1, blocks);
+                if (next.is_valid()) {
+                    load_q(next);
+                    qk_gemm(next, 0);
+                }
                 sv_gemm(job, job.num_topk_blocks - 1);
-                if (nxt.is_valid() && !overlap) qk_gemm(nxt, 0);
+                if (next_query == lifetchv2::kSfaUnclaimed) {
+                    next = job_from_query(receive_query(sequence, 0), job.job_idx + 1, blocks);
+                    if (next.is_valid()) {
+                        load_q(next);
+                        qk_gemm(next, 0);
+                    }
+                }
+                job = next;
             }
-            job = nxt;
-        } while (job.is_valid());
+        } else
+#endif
+        {
+            if (job.is_valid()) {
+                load_q(job);
+                qk_gemm(job, 0);
+            }
+            while (job.is_valid()) {
+                const auto next = make_job(job.job_idx + 1, job.sum_prev_blocks + job.num_topk_blocks);
+                if (next.is_valid()) load_q(next);
+                for (uint32_t blk = 0; blk + 1 < job.num_topk_blocks; ++blk) {
+                    qk_gemm(job, blk + 1);
+                    sv_gemm(job, blk);
+                }
+                if (next.is_valid()) qk_gemm(next, 0);
+                sv_gemm(job, job.num_topk_blocks - 1);
+                job = next;
+            }
+        }
     }
 }
 

@@ -2,6 +2,12 @@
 
 #include "score_bindings.h"
 
+#ifdef KVIP_GLM53_FUSED
+#include "simt_api/asc_simt.h"
+#include "simt_api/device_atomic_functions.h"
+#include "simt_api/device_functions.h"
+#endif
+
 namespace lifetchv2 {
 
 constexpr uint32_t kSfaQueries = 4;
@@ -11,6 +17,29 @@ constexpr uint32_t kSfaDependencyFailed = UINT32_MAX;
 // Each Q trace holds wait-start, score-to-SFA handoff, and output writeback
 // per AIV so the host can distinguish the two vector halves.
 constexpr uint32_t kSfaTraceWordsPerVector = 16;
+
+#ifdef KVIP_GLM53_FUSED
+constexpr uint32_t kSfaUnclaimed = UINT32_MAX;
+constexpr uint32_t kSfaExhausted = UINT32_MAX - 1;
+constexpr uint32_t kSfaClaimsWord = 16;
+constexpr uint32_t kSfaClaimMask = (1U << kSfaQueries) - 1;
+
+__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void ClaimSfaQuery(
+    __gm__ uint32_t* claims, __ubuf__ uint32_t* result, uint32_t row) {
+    if (AscendC::Simt::GetThreadIdx() != 0) return;
+    uint32_t mask = asc_ldcg(claims);
+    while (mask != kSfaClaimMask) {
+        const uint32_t q = __ffs(int32_t(~mask)) - 1;
+        const uint32_t observed = asc_atomic_cas(claims, mask, mask | (1U << q));
+        if (observed == mask) {
+            *result = row * kSfaQueries + q;
+            return;
+        }
+        mask = observed;
+    }
+    *result = kSfaUnclaimed;
+}
+#endif
 
 struct SfaHandoff {
     __gm__ uint32_t* state = nullptr;
@@ -52,6 +81,49 @@ struct SfaHandoff {
         }
         return true;
     }
+
+#ifdef KVIP_GLM53_FUSED
+    __aicore__ uint32_t TryClaim(uint32_t first, __ubuf__ uint32_t* scratch) const {
+        using namespace AscendC;
+        if ASCEND_IS_AIV {
+            bool pending = false;
+            for (uint32_t offset = 0; offset < rows; ++offset) {
+                const uint32_t row = (first + offset) % rows;
+                const uint32_t line = row * kPostLineWords;
+                GlobalTensor<uint32_t> claims;
+                claims.SetGlobalBuffer(state + line + kSfaClaimsWord);
+                DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE,
+                    DcciDst::CACHELINE_OUT>(claims[0]);
+                const uint32_t mask =
+                    *reinterpret_cast<volatile __gm__ uint32_t*>(state + line + kSfaClaimsWord);
+                if (mask == kSfaClaimMask) continue;
+                if (!IsReady(row)) {
+                    pending = true;
+                    continue;
+                }
+                Simt::VF_CALL<ClaimSfaQuery>(Simt::Dim3{32, 1, 1},
+                    state + line + kSfaClaimsWord, scratch, row);
+                PipeBarrier<PIPE_ALL>();
+                const uint32_t query = *reinterpret_cast<volatile __ubuf__ uint32_t*>(scratch);
+                if (query != kSfaUnclaimed) return query;
+            }
+            return pending ? kSfaUnclaimed : kSfaExhausted;
+        }
+        return kSfaExhausted;
+    }
+#endif
+
+#ifdef KVIP_GLM53_FUSED
+    __aicore__ void RecordClaim(uint32_t query, uint64_t ticks) const {
+        using namespace AscendC;
+        if (!trace) return;
+        GlobalTensor<uint64_t> times;
+        times.SetGlobalBuffer(trace + query * 2 * kSfaTraceWordsPerVector);
+        times.SetValue(5, ticks);
+        DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE,
+            DcciDst::CACHELINE_OUT>(times[0]);
+    }
+#endif
 
     __aicore__ void Wait(uint32_t row) const {
         uint32_t end;

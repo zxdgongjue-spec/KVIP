@@ -60,3 +60,18 @@ def test_fetch_receipt_provides_cq_inside_submit_gap():
     assert detail["first_wqe_to_last_cq"] == 10
     assert detail["cq_tail"] == 5
     assert detail["commit_tail"] == 30
+
+
+def test_sfa_timeline_uses_claim_order():
+    from v2_bench import decode_sfa_trace, sfa_overlap_summary
+
+    # A worker can take a higher-numbered ready row before a lower-numbered one.
+    tasks = decode_sfa_trace([
+        [[160, 162, 202, 0, 1, 23], [160, 162, 205, 0, 1, 0]],
+        [[120, 121, 165, 0, 1, 11], [120, 122, 168, 0, 1, 0]],
+    ], cores=1, origin=100)
+    stats = sfa_overlap_summary(tasks, [], cq_end=70)
+    assert stats["q_launch_interval_p50"] == 40
+    assert stats["last_q_span_p50"] == 43
+    assert stats["middle_q_span_p50"] == 47
+    assert stats["claim_p50"] == 17

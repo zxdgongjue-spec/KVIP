@@ -141,6 +141,9 @@ def summarize_v2(directory, config):
             lines.append(f"SFA on {role} groups | Q={stats['queries']} | "
                          f"first start={stats['first_sfa']} | last write={stats['last_sfa']} | "
                          f"per-Q wait/span p50={stats['q_wait_p50']}/{stats['q_span_p50']} ticks")
+            if stats.get("claim_p50") is not None:
+                lines.append(f"SFA on {role} groups | successful claim p50/p90="
+                             f"{stats['claim_p50']}/{stats['claim_p90']} ticks")
             if stats["q_launch_interval_p50"] is not None:
                 lines.append(f"SFA on {role} groups | same-lane Q launch interval p50="
                              f"{stats['q_launch_interval_p50']} ticks | "

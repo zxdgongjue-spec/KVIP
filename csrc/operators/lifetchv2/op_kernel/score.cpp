@@ -137,9 +137,12 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         }
     }
 #ifdef KVIP_ENABLE_SFA_PIPELINE
-    if (args->sfaBindings && core < schedule.FirstFetchVector() / lifetchv2::kVectorsPerCube &&
-        lifetchv2::SfaAssignedQuery(batch * kQueries, schedule.scoreCores,
-            schedule.FirstFetchVector() / lifetchv2::kVectorsPerCube, core, 0) < batch * kQueries) {
+    if (args->sfaBindings && core < schedule.FirstFetchVector() / lifetchv2::kVectorsPerCube
+#ifndef KVIP_GLM53_FUSED
+        && lifetchv2::SfaAssignedQuery(batch * kQueries, schedule.scoreCores,
+            schedule.FirstFetchVector() / lifetchv2::kVectorsPerCube, core, 0) < batch * kQueries
+#endif
+        ) {
 #ifdef KVIP_GLM53_FUSED
         lifetchv2::RunGlm53Attention(args,
 #else

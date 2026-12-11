@@ -85,9 +85,6 @@ __aicore__ inline void RunGlm53Attention(const __gm__ ScoreBindings* score,
     const SfaHandoff handoff{reinterpret_cast<__gm__ uint32_t*>(score->sfaDependencies),
         reinterpret_cast<__gm__ uint64_t*>(binding->trace), schedule.batch, schedule.fetchAivs,
         cores, schedule.scoreCores};
-    if ASCEND_IS_AIV {
-        handoff.Stamp(handoff.AssignedQuery(GetBlockIdx() / kVectorsPerCube, 0), 3);
-    }
     HybridParams params{};
     params.q = reinterpret_cast<__gm__ bfloat16_t*>(binding->query);
     params.stride_q_s_q = H_Q * D_QK;
