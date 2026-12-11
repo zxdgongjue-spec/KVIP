@@ -486,7 +486,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         }
     }
 
-    // One immutable per-Group row order drives Post, Group Drain and Commit.
+    // ReadyFirst preserves RR ownership and can promote one row per round.
+    const bool readyFirst = !prefetchEnabled &&
+        postGroupPolicy == static_cast<uint32_t>(PostGroupPolicy::ReadyFirst);
     // The fallback reproduces the original RR order across all RoundSchedule rounds.
     if (!useSecondSlotLpt) {
         for (uint32_t round = 0; round < schedule.RoundCount(); ++round) {
@@ -521,6 +523,46 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         uint64_t cutTargets[kMaxBatch]{};
         const uint32_t bias = SelectWeightedScoreBias(
             total, scoreCores, ordered, n, preferredBias, cutTargets);
+        if (readyFirst && group + groups < n) {
+            // Previous full rounds have identical width and RR ownership.
+            const uint32_t firstSlot = ReadyFirstSlot(round, schedule.batchPerRound, group, groups);
+            const uint32_t width = ReadyFirstWidth(n, group, groups);
+            auto rows = groupRows + firstSlot;
+            // Each original RR head is unique. Line 4 is private to this
+            // decision: Q state uses 0..3, Pack uses 20/24/28. reset_ready
+            // clears all 29 lines before every captured invocation.
+            auto decision = allState + rows[0] * kStateWords + kQueries * kPostWords;
+            uint32_t choice = 0;
+            if (!q) {
+                // Test the head first. Compute additional producer masks only
+                // on a stall. Repeat the bounded scan until a row is ready.
+                uint64_t masks[kReadyFirstWindow]{};
+                uint32_t initialized = 0;
+                for (;;) {
+                    if (choice == initialized) {
+                        masks[choice] = PostScoreProducerMask(
+                            rows[choice], ordered, cutTargets, scoreCores, bias);
+                        ++initialized;
+                    }
+                    const uint64_t mask = masks[choice];
+                    if (!mask) break;  // Empty shard set has no producer to wait for.
+                    Simt::VF_CALL<ReadScoreReady>(Simt::Dim3{kReadyThreads,1,1},
+                        readyFlags + schedule.ReadyWord(rows[choice], 0), producers,
+                        reinterpret_cast<__ubuf__ uint64_t*>(clocks.GetPhyAddr()), false, mask);
+                    PipeBarrier<PIPE_ALL>();
+                    if (clocks.GetValue(2 * producers) == UINT32_MAX &&
+                        clocks.GetValue(2 * producers + 1) == UINT32_MAX) break;
+                    if (++choice == width) choice = 0;
+                }
+                // One writer, one publication. Use the existing stage handshake
+                // on the dedicated line; its count word carries the offset.
+                PublishPost(decision, 1, 0, choice);
+            } else {
+                WaitPost(decision, 1, 1, control);
+                choice = control.GetValue(4);
+            }
+            PromoteReadyRow(rows, choice);
+        }
         for (uint32_t slot = 0; slot < groupRowCount; ++slot) {
             const uint32_t row = groupRows[slot];
             if (row < first || row >= first + n) continue;
@@ -536,17 +578,12 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 // Prefetch-OFF reserves this trace word for the one-time planner cost.
                 timings->prefetchTicks = plannerTicks;
             }
-            uint32_t rank = 0;
-            while (ordered[rank].row != row) ++rank;
-            // Match the scorer's snapped boundaries, including empty shards.
-            uint64_t active = 0;
-            uint32_t previous = 0;
-            for (uint32_t core = 0; core < scoreCores; ++core) {
-                const uint32_t next = WeightedScoreBoundaryAtTarget(
-                    cutTargets[core], ordered[rank], bias);
-                if (previous != next) active |= uint64_t{3} << (2 * core);
-                previous = next;
+            if (timings && readyFirst) {
+                // OFF-only word 14: one-based executed slot within this group.
+                timings->prefetchTicks = slot + 1;
             }
+            const uint64_t active = PostScoreProducerMask(
+                row, ordered, cutTargets, scoreCores, bias);
             if (active) {
                 do {
                     Simt::VF_CALL<ReadScoreReady>(Simt::Dim3{kReadyThreads,1,1},

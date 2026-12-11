@@ -139,8 +139,9 @@ def configuration(argv=None):
         if mode in ('bench', 'diagnose'):
             command.add_argument('--input', choices=('synthetic', 'real'), default='synthetic')
             command.add_argument(
-                '--post-group-policy', choices=('rr', 'second-slot-lpt'), default='rr',
-                help='LIFetchV2 PostGroup mapping; second-slot-lpt supports B8/BPR4 or BPR8/PostAIV16 Prefetch-OFF',
+                '--post-group-policy', choices=('rr', 'second-slot-lpt', 'ready-first'), default='rr',
+                help='LIFetchV2 Prefetch-OFF policies: ready-first probes the first four rows per group per round, '
+                     'second-slot-lpt supports B8/BPR4 or BPR8/PostAIV16',
             )
             # None distinguishes absent arguments from explicitly supplied defaults on real input.
             command.add_argument('--miss-percent', type=miss_values if mode == 'bench' else float)
@@ -194,6 +195,10 @@ def configuration(argv=None):
         if args.suite == ('all',):
             args.suite = CHECK_SUITES if args.snapshot else CHECK_SUITES[:-1]
     if args.mode in ('bench', 'diagnose'):
+        if args.post_group_policy != 'rr' and args.operator != 'lifetchv2':
+            parser.error('post-group-policy applies only to lifetchv2')
+        if args.post_group_policy == 'ready-first' and args.prefetch_tokens:
+            parser.error('ready-first requires Prefetch-OFF')
         synthetic = dict(miss_percent=10., queries=4, batches=DEFAULT_BATCHES, seed=43,
                          history=131072, resident=16384, index_heads=32)
         real = ('trace_root', 'group', 'round_range')
@@ -240,8 +245,6 @@ def configuration(argv=None):
                     parser.error(
                         'each key length must be TopK..history and 128-token aligned'
                     )
-            if args.operator != 'lifetchv2' and args.post_group_policy != 'rr':
-                parser.error('post-group-policy applies only to lifetchv2')
         if args.operator == 'lifetchv2':
             if args.intermediate_fetches is not None:
                 parser.error('intermediate-fetches is not used by the LIFetchV2 Prefetch runtime')

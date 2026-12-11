@@ -29,7 +29,7 @@ int LaunchLifetchV2(
     lifetchv2::RoundSchedule schedule;
     if (!bindings || !history || history % 128 || history > 524288 ||
         cubeCores > 32 ||
-        postGroupPolicy > static_cast<uint32_t>(lifetchv2::PostGroupPolicy::SecondSlotLpt) ||
+        postGroupPolicy > static_cast<uint32_t>(lifetchv2::PostGroupPolicy::ReadyFirst) ||
         (postGroupPolicy == static_cast<uint32_t>(lifetchv2::PostGroupPolicy::SecondSlotLpt) &&
             (batch != lifetchv2::kPostGroupLptRowCount ||
              (batchPerRound != lifetchv2::kPostGroupLptGroupCount &&
@@ -59,7 +59,7 @@ extern "C" int lifetch_v2_launch(
         static_cast<uint32_t>(lifetchv2::PostGroupPolicy::RoundRobin));
 }
 
-// Explicit policy entry point used only by the Host16 Second Slot experiment.
+// Explicit policy entry point for Prefetch-OFF experiments.
 extern "C" int lifetch_v2_launch_policy(
     void* stream, void* bindings, uint32_t batch,
     uint32_t batchPerRound, uint32_t history, uint32_t cubeCores,

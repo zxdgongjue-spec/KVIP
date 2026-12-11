@@ -4,6 +4,7 @@
 #include "round_schedule.h"
 #include "score_bindings.h"
 #include "post_group_lpt.h"
+#include "post_group_ready.h"
 #include "prefetch_contract.h"
 
 struct QLITilingData {

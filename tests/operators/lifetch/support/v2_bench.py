@@ -20,6 +20,7 @@ DIM = 128
 ENTITY_BYTES = 192
 QUEUE_BYTES = 64
 POST_TRACE_WORD = 23
+POST_POLICIES = {"rr": 0, "second-slot-lpt": 1, "ready-first": 2}
 
 
 class ReplayPayload:
@@ -66,10 +67,45 @@ def _second_slot_lpt_group_rows(visible, groups):
     return [[group, second_rows[group]] for group in range(4)]
 
 
+def _ready_first_order(trace, group_rows, batch_per_round):
+    """Decode the actual device decision. Never infer a decision from wall clocks."""
+    promotions = []
+    for group, original in enumerate(group_rows):
+        slots = {}
+        for row in original:
+            lanes = trace[row]
+            if len(lanes) != QUERIES or any(len(q) <= 14 for q in lanes):
+                raise ValueError("missing ready-first trace word")
+            tags = {int(q[14]) for q in lanes}
+            if len(tags) != 1:
+                raise ValueError("inconsistent ready-first slot across Q lanes")
+            slot = tags.pop() - 1
+            if not 0 <= slot < len(original) or slot in slots:
+                raise ValueError("invalid or duplicate ready-first slot")
+            slots[slot] = row
+        actual = [slots[i] for i in range(len(original))]
+        begin = 0
+        while begin < len(original):
+            round_id = original[begin] // batch_per_round
+            end = begin + 1
+            while end < len(original) and original[end] // batch_per_round == round_id:
+                end += 1
+            head = actual[begin]
+            if head not in original[begin:min(end, begin + 4)] or (
+                    actual[begin + 1:end] != [r for r in original[begin:end] if r != head]):
+                raise ValueError("ready-first crossed a round/window or changed the tail order")
+            if head != original[begin]:
+                promotions.append(dict(group=group + 1, round=round_id + 1,
+                                       original=original[begin] + 1, promoted=head + 1))
+            begin = end
+        group_rows[group] = actual
+    return promotions
+
+
 def v2_timeline(trace, visible, counts, batch_per_round, groups,
                 post_group_policy="rr"):
     """Summarize a single instrumented launch using the executed Group row map."""
-    if post_group_policy not in ("rr", "second-slot-lpt"):
+    if post_group_policy not in POST_POLICIES:
         raise ValueError(f"unknown PostGroup policy: {post_group_policy}")
 
     if post_group_policy == "second-slot-lpt":
@@ -90,17 +126,25 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups,
             for local in range(min(batch_per_round, len(trace) - offset)):
                 group_rows[local % groups].append(offset + local)
 
+    promotions = []
+    if post_group_policy == "ready-first":
+        promotions = _ready_first_order(trace, group_rows, batch_per_round)
+        post_group_policy_applied = "ready-first"
+
     group_by_row = [None] * len(trace)
+    predecessor = [None] * len(trace)
     for group, mapped_rows in enumerate(group_rows):
+        previous = None
         for row in mapped_rows:
             if row >= len(trace) or group_by_row[row] is not None:
                 raise ValueError("PostGroup row map contains an invalid or duplicate row")
             group_by_row[row] = group
+            predecessor[row] = previous
+            previous = row
     if any(group is None for group in group_by_row):
         raise ValueError("PostGroup row map does not cover every request")
 
     origin = min(q[7] for row in trace for q in row)
-    previous_post = [origin] * groups
     rows = []
     for index, queries in enumerate(trace):
         round_index = index // batch_per_round
@@ -111,18 +155,28 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups,
                 raise ValueError(f"V2 request {index + 1} invalid diagnostic timestamps: {phase[:9]}")
         start = min(q[1] for q in queries)
         ready, topk, lidu, post = (max(q[i] for q in queries) for i in (0, 2, 3, 4))
-        available = max(ready, previous_post[group])
-        if available > start:
-            raise ValueError(f"V2 request {index + 1} started before its score or service was ready")
+        # Prefetch-OFF permits each Q to enter the next row after its own
+        # PostDone. Compare matching lanes in execution order, not row ID order.
+        prev = predecessor[index]
+        prior = [origin] * QUERIES if prev is None else [q[4] for q in trace[prev]]
+        queued = [max(0, p - q[0]) for p, q in zip(prior, queries)]
+        dispatch = [q[1] - max(q[0], p) for p, q in zip(prior, queries)]
+        if min(dispatch) < 0:
+            raise ValueError(f"V2 request {index + 1} started before its own lane was ready")
+        # Retain row-level envelope values for existing reports. Overlap is
+        # explicitly separated so a legal early lane never has negative dispatch.
+        available = max(ready, max(prior))
         rows.append(dict(request=index + 1, round=round_index + 1, service=group + 1,
                          visible=visible[index], misses=counts[index],
                          li=ready - min(q[7] for q in queries),
                          ready_at=ready - origin, start_at=start - origin,
-                         queue=max(0, previous_post[group] - ready),
-                         dispatch=start - available, topk=topk - start,
+                         previous_request=None if prev is None else prev + 1,
+                         queue_by_q=queued, dispatch_by_q=dispatch,
+                         queue=max(0, min(start, available) - ready),
+                         prior_post_overlap=max(0, max(prior) - start),
+                         dispatch=max(0, start - available), topk=topk - start,
                          lidu=lidu - topk, post=post - lidu,
                          published_at=post - origin))
-        previous_post[group] = post
     rounds = []
     for offset in range(0, len(trace), batch_per_round):
         queries = [q for row in trace[offset:offset + batch_per_round] for q in row]
@@ -144,6 +198,7 @@ def v2_timeline(trace, visible, counts, batch_per_round, groups,
     return dict(unit="ticks", rows=rows, rounds=rounds, last_post=last_post - origin,
                 cq_tail=last_cq - last_post, commit_tail=last_commit - last_cq,
                 last_commit=last_commit - origin, raw=trace,
+                ready_first_promotions=promotions,
                 post_group_policy_requested=post_group_policy,
                 post_group_policy_applied=post_group_policy_applied,
                 post_group_rows=[
@@ -274,14 +329,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     launch.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_uint32] * 5
     launch.restype = ctypes.c_int
     post_group_policy = getattr(config, "post_group_policy", "rr")
-    if post_group_policy not in ("rr", "second-slot-lpt"):
+    if post_group_policy not in POST_POLICIES:
         raise ValueError(f"unknown PostGroup policy: {post_group_policy}")
     prefetch_tokens = int(getattr(config, "prefetch_tokens", 0) or 0)
     prefetch_enabled = prefetch_tokens > 0
-    if post_group_policy == "second-slot-lpt" and prefetch_enabled:
-        raise ValueError("second-slot-lpt is Prefetch-OFF only")
+    if post_group_policy != "rr" and prefetch_enabled:
+        raise ValueError(f"{post_group_policy} is Prefetch-OFF only")
     launch_policy = None
-    if post_group_policy == "second-slot-lpt":
+    if post_group_policy != "rr":
         launch_policy = library_handle.lifetch_v2_launch_policy
         launch_policy.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_uint32] * 6
         launch_policy.restype = ctypes.c_int
@@ -542,9 +597,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 code = prefetch_launch(on_stream.npu_stream, binding.data_ptr(),
                                        prefetch_resources["extension"].data_ptr(),
                                        batch, size, history, config.aic_count, lanes)
-            elif post_group_policy == "second-slot-lpt":
+            elif launch_policy is not None:
                 code = launch_policy(on_stream.npu_stream, binding.data_ptr(),
-                                     batch, size, history, config.aic_count, lanes, 1)
+                                     batch, size, history, config.aic_count, lanes,
+                                     POST_POLICIES[post_group_policy])
             else:
                 code = launch(on_stream.npu_stream, binding.data_ptr(),
                               batch, size, history, config.aic_count, lanes)

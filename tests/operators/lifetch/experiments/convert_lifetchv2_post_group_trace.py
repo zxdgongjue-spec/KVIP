@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Convert one Prefetch-OFF v2_timeline.json replay into PostGroup oracle CSV.
 
-The converter preserves the fixed row%groups baseline order while deriving
+The converter uses executed post_group_rows (legacy fallback: fixed RR) for
 per-Q dispatch residuals from the actual previous row assigned to that Group.
 It deliberately rejects per-Q ScoreReady skew because this oracle version
 models one row-level ScoreReady shared by the four Q lanes.
@@ -36,16 +36,27 @@ def load_trace(path: Path, groups: int, batch_per_round: int):
                 raise ValueError(f"raw row {row_id} Q{q} has fewer than 7 PostTrace fields")
 
     group_rows = [[] for _ in range(groups)]
-    for row_id, meta in enumerate(rows_meta):
-        local = row_id % batch_per_round
-        expected_group = local % groups
-        service = meta.get("service")
-        if service is not None and int(service) - 1 != expected_group:
-            raise ValueError(
-                f"row {row_id} service={service} disagrees with fixed "
-                f"row%groups mapping (expected service={expected_group + 1})"
-            )
-        group_rows[expected_group].append(row_id)
+    executed = data.get("post_group_rows")
+    if executed is not None:
+        if len(executed) != groups or sorted(g["group"] for g in executed) != list(range(1, groups + 1)):
+            raise ValueError("invalid executed group IDs")
+        for entry in executed:
+            group_rows[entry["group"] - 1] = [r - 1 for r in entry["requests"]]
+        if sorted(r for ids in group_rows for r in ids) != list(range(len(raw))):
+            raise ValueError("executed PostGroup map must cover each request exactly once")
+    else:
+        if data.get("post_group_policy_applied", "rr") != "rr":
+            raise ValueError("non-RR trace is missing executed post_group_rows")
+        for row_id in range(len(raw)):
+            group_rows[(row_id % batch_per_round) % groups].append(row_id)
+    for group, ids in enumerate(group_rows):
+        rounds = [row // batch_per_round for row in ids]
+        if rounds != sorted(rounds):
+            raise ValueError("executed PostGroup map crosses round boundaries")
+        for row_id in ids:
+            service = rows_meta[row_id].get("service")
+            if service is not None and int(service) != group + 1:
+                raise ValueError(f"row {row_id} service={service} disagrees with group {group + 1}")
 
     if any(not ids for ids in group_rows):
         raise ValueError("at least one PostGroup is empty; choose fewer groups")

@@ -13,6 +13,7 @@ namespace lifetchv2 {
 enum class PostGroupPolicy : uint32_t {
     RoundRobin = 0,
     SecondSlotLpt = 1,
+    ReadyFirst = 2,
 };
 
 constexpr uint32_t kPostGroupLptGroupCount = 4;
