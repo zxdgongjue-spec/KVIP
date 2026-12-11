@@ -134,6 +134,12 @@ def summarize_v2(directory, config):
             if "last_q_span_p50" in sfa:
                 lines.append(f"SFA Q start-to-write p50 (ticks) | "
                              f"middle={sfa['middle_q_span_p50']} | last={sfa['last_q_span_p50']}")
+            if worst := sfa.get("worst_q"):
+                lines.append(f"SFA slowest Q | request={worst['request']} Q={worst['q']} "
+                             f"AIC={worst['core']} | span={worst['span']} ticks | "
+                             f"next claim={worst['next_claim']} ticks")
+            if sfa.get("first_q_gap_max") is not None:
+                lines.append(f"LI to first SFA Q | same-lane max={sfa['first_q_gap_max']} ticks")
             if "q_span_p50" in sfa:
                 lines.append(f"SFA per-Q p50 (ticks) | wait={sfa['q_wait_p50']} | "
                              f"start-to-write={sfa['q_span_p50']}")

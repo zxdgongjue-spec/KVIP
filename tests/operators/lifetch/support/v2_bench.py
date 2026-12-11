@@ -109,6 +109,8 @@ def decode_sfa_trace(traces, cores, origin):
                               end=end - origin))
             if len(stamps) > 5 and stamps[5]:
                 tasks[-1]["claim_ticks"] = stamps[5]
+            if len(stamps) > 6 and stamps[6]:
+                tasks[-1]["next_claim_ticks"] = stamps[6]
     return tasks
 
 
@@ -127,10 +129,12 @@ def sfa_overlap_summary(tasks, score_producers, cq_end):
     for producer in score_producers:
         lane = producer["aiv"]
         last_score[lane] = max(last_score.get(lane, 0), producer["published_at"])
-    handoffs = []
+    handoffs, first_q_gaps = [], []
     for (core, subcore), lane_tasks in by_lane.items():
         first = min(lane_tasks, key=lambda task: task["wait"])
         lane = core * 2 + subcore
+        if lane in last_score:
+            first_q_gaps.append(first["start"] - last_score[lane])
         if lane in last_score and first.get("init_at") is not None:
             handoffs.append(dict(core=core, subcore=subcore,
                                  score_to_init=first["init_at"] - last_score[lane],
@@ -147,12 +151,18 @@ def sfa_overlap_summary(tasks, score_producers, cq_end):
     for query, halves in sorted(queries.items(), key=lambda entry: min(t["start"] for t in entry[1])):
         last_by_core[halves[0]["core"]] = query
     middle_spans, last_spans = [], []
+    worst = None
     for query, halves in queries.items():
         span = max(t["end"] for t in halves) - min(t["start"] for t in halves)
         spans = last_spans if query == last_by_core[halves[0]["core"]] else middle_spans
         spans.append(span)
+        if worst is None or span > worst["span"]:
+            worst = dict(request=query[0], q=query[1], core=halves[0]["core"], span=span,
+                         next_claim=max(t.get("next_claim_ticks", 0) for t in halves))
     claims = [task["claim_ticks"] for task in tasks if "claim_ticks" in task]
     return dict(
+        worst_q=worst,
+        first_q_gap_max=max(first_q_gaps) if first_q_gaps else None,
         claim_p50=int(np.median(claims)) if claims else None,
         claim_p90=int(np.percentile(claims, 90)) if claims else None,
         li_end=li_end, cq_end=cq_end, first_sfa=start, last_sfa=end, queries=len(queries),

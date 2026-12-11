@@ -1123,7 +1123,6 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                 rls_buf(PIPE_V, VectorBufID::GATHERED_KV + i, false);
             }
         };
-        clear_all_kv();
 
         // Per-job counter of O blocks already copied out (reset at blk==0).
         uint32_t o_block_idx = 0;
@@ -1500,7 +1499,9 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
         };
         if constexpr (Fused) cur_job = job_from_query(get_query(true), 0, 0);
 #endif
+        clear_all_kv();
         auto step_job = [&](const OuterLoopArgs& cur_job, bool is_draining) __aicore__ {
+            uint32_t next = UINT32_MAX;
             #pragma unroll 1
             for (uint32_t k = 0; k < (is_draining ? SYSTOLIC_DEPTH : cur_job.num_topk_blocks); ++k) {
                 systolic_arr_items[systolic_array_head] = SystolicArrayItem{
@@ -1521,14 +1522,29 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                 ACTIVATE(5, run_issue_kv_gather);
                 if (!gather_later) ACTIVATE(1, run_set_is_rescale_triggered_flag);
                 ACTIVATE(0, run_scale_o);
+#ifdef KVIP_GLM53_FUSED
+                if constexpr (Fused) {
+                    // Leave four tiles to issue after polling, so the cube
+                    // can keep processing the current Q while we find work.
+                    const uint32_t lead = SYSTOLIC_DEPTH - 2;
+                    if (sub == 0 && !is_draining &&
+                        k == (cur_job.num_topk_blocks > lead ? cur_job.num_topk_blocks - lead - 1 : 0)) {
+                        const auto start = handoff.trace ? AscendC::GetSystemCycle() : 0;
+                        next = get_query(false);
+                        if (handoff.trace) handoff.RecordClaim(cur_job.batch_or_s_q_idx,
+                            AscendC::GetSystemCycle() - start, 6);
+                    }
+                }
+#endif
             }
+            return next;
         };
 #ifdef KVIP_GLM53_FUSED
         if constexpr (Fused) {
             while (cur_job.is_valid()) {
                 start_job(cur_job);
-                step_job(cur_job, false);
-                uint32_t next = get_query(false);
+                uint32_t next = step_job(cur_job, false);
+                if (sub != 0) next = get_query(false);
                 if (next >= params.total_q) {
                     step_job(cur_job, true);
                     if (next == lifetchv2::kSfaExhausted) break;

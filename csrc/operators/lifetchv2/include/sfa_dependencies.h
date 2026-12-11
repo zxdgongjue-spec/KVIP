@@ -21,23 +21,68 @@ constexpr uint32_t kSfaTraceWordsPerVector = 16;
 #ifdef KVIP_GLM53_FUSED
 constexpr uint32_t kSfaUnclaimed = UINT32_MAX;
 constexpr uint32_t kSfaExhausted = UINT32_MAX - 1;
+constexpr uint32_t kSfaClaimFailed = UINT32_MAX - 2;
 constexpr uint32_t kSfaClaimsWord = 16;
 constexpr uint32_t kSfaClaimMask = (1U << kSfaQueries) - 1;
 
+// A warp checks the request rows in parallel. Only the first ready
+// candidate in scan order updates its claim word.
 __simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void ClaimSfaQuery(
-    __gm__ uint32_t* claims, __ubuf__ uint32_t* result, uint32_t row) {
-    if (AscendC::Simt::GetThreadIdx() != 0) return;
-    uint32_t mask = asc_ldcg(claims);
-    while (mask != kSfaClaimMask) {
-        const uint32_t q = __ffs(int32_t(~mask)) - 1;
-        const uint32_t observed = asc_atomic_cas(claims, mask, mask | (1U << q));
-        if (observed == mask) {
-            *result = row * kSfaQueries + q;
-            return;
+    __gm__ uint32_t* state, __ubuf__ uint32_t* result,
+    uint32_t first, uint32_t rows, uint32_t fetchLanes) {
+    const uint32_t lane = AscendC::Simt::GetThreadIdx();
+    uint32_t row = first + lane;
+    if (row >= rows) row -= rows;
+    auto line = state + row * kPostLineWords;
+    auto claims = line + kSfaClaimsWord;
+    uint32_t mask = lane < rows ? asc_ldcg(claims) : kSfaClaimMask;
+    bool pending = false;
+    bool failed = false;
+    if (mask != kSfaClaimMask) {
+        const uint32_t published = asc_ldcg(line);
+        failed = published == kSfaDependencyFailed;
+        pending = !published;
+        if (published && !failed) {
+            const uint32_t count = asc_ldcg(line + 1) - 1;
+            if (count) {
+                const uint32_t end = published - 1;
+                const uint32_t begin = end - count;
+                for (uint32_t fetch = 0; fetch < fetchLanes; ++fetch) {
+                    const uint32_t required = end / fetchLanes + (fetch < end % fetchLanes);
+                    const uint32_t previous = begin / fetchLanes + (fetch < begin % fetchLanes);
+                    if (required == previous) continue;
+                    const uint32_t completed = asc_ldcg(state + (rows + fetch) * kPostLineWords);
+                    failed |= completed == kSfaDependencyFailed;
+                    pending |= completed < required;
+                }
+            }
         }
-        mask = observed;
     }
-    *result = kSfaUnclaimed;
+    if (asc_ballot(failed)) {
+        if (lane == 0) *result = kSfaClaimFailed;
+        return;
+    }
+    const uint32_t waiting = asc_ballot(pending);
+    uint32_t ready = asc_ballot(mask != kSfaClaimMask && !pending);
+    while (ready) {
+        const uint32_t winner = __ffs(int32_t(ready)) - 1;
+        bool claimed = false;
+        if (lane == winner) {
+            while (mask != kSfaClaimMask) {
+                const uint32_t q = __ffs(int32_t(~mask)) - 1;
+                const uint32_t observed = asc_atomic_cas(claims, mask, mask | (1U << q));
+                if (observed == mask) {
+                    *result = row * kSfaQueries + q;
+                    claimed = true;
+                    break;
+                }
+                mask = observed;
+            }
+        }
+        if (asc_ballot(claimed)) return;
+        ready &= ready - 1;
+    }
+    if (lane == 0) *result = waiting ? kSfaUnclaimed : kSfaExhausted;
 }
 #endif
 
@@ -86,40 +131,25 @@ struct SfaHandoff {
     __aicore__ uint32_t TryClaim(uint32_t first, __ubuf__ uint32_t* scratch) const {
         using namespace AscendC;
         if ASCEND_IS_AIV {
-            bool pending = false;
-            for (uint32_t offset = 0; offset < rows; ++offset) {
-                const uint32_t row = (first + offset) % rows;
-                const uint32_t line = row * kPostLineWords;
-                GlobalTensor<uint32_t> claims;
-                claims.SetGlobalBuffer(state + line + kSfaClaimsWord);
-                DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE,
-                    DcciDst::CACHELINE_OUT>(claims[0]);
-                const uint32_t mask =
-                    *reinterpret_cast<volatile __gm__ uint32_t*>(state + line + kSfaClaimsWord);
-                if (mask == kSfaClaimMask) continue;
-                if (!IsReady(row)) {
-                    pending = true;
-                    continue;
-                }
-                Simt::VF_CALL<ClaimSfaQuery>(Simt::Dim3{32, 1, 1},
-                    state + line + kSfaClaimsWord, scratch, row);
-                PipeBarrier<PIPE_ALL>();
-                const uint32_t query = *reinterpret_cast<volatile __ubuf__ uint32_t*>(scratch);
-                if (query != kSfaUnclaimed) return query;
-            }
-            return pending ? kSfaUnclaimed : kSfaExhausted;
+            Simt::VF_CALL<ClaimSfaQuery>(Simt::Dim3{32, 1, 1},
+                state, scratch, first, rows, fetchLanes);
+            SetFlag<HardEvent::V_S>(EVENT_ID7);
+            WaitFlag<HardEvent::V_S>(EVENT_ID7);
+            const uint32_t query = *reinterpret_cast<volatile __ubuf__ uint32_t*>(scratch);
+            if (query == kSfaClaimFailed) trap();
+            return query;
         }
         return kSfaExhausted;
     }
 #endif
 
 #ifdef KVIP_GLM53_FUSED
-    __aicore__ void RecordClaim(uint32_t query, uint64_t ticks) const {
+    __aicore__ void RecordClaim(uint32_t query, uint64_t ticks, uint32_t column = 5) const {
         using namespace AscendC;
         if (!trace) return;
         GlobalTensor<uint64_t> times;
         times.SetGlobalBuffer(trace + query * 2 * kSfaTraceWordsPerVector);
-        times.SetValue(5, ticks);
+        times.SetValue(column, ticks);
         DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE,
             DcciDst::CACHELINE_OUT>(times[0]);
     }
