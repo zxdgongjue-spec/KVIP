@@ -91,17 +91,19 @@ static constexpr uint32_t SCALE_BYTE_OFFSET = 640;
 static constexpr uint32_t B_TOPK           = 64;
 static constexpr uint32_t B_TOPK_PER_V     = B_TOPK / NUM_VEC_PER_AI;   // 32
 #ifdef KVIP_GLM53_FUSED
-// Post has already resolved physical slots. Keep only one tile of descriptors
-// so the SFA phase shares the SIMT kernel's UB budget.
-static constexpr uint32_t INDEX_BLOCK_SIZE = B_TOPK;
+// One descriptor batch covers two stages of KV gather. Softmax trails
+// descriptor production by four tiles and consumes the oldest batch
+// before the fourth batch reuses its validity buffers.
+static constexpr uint32_t INDEX_BLOCK_SIZE = 2 * B_TOPK;
+static constexpr uint32_t NUM_INDEX_BUFS = 3;
+using GatherByteOffset = uint32_t;
 #else
 static constexpr uint32_t INDEX_BLOCK_SIZE = 640;
+static constexpr uint32_t NUM_INDEX_BUFS = 4;
+using GatherByteOffset = int64_t;
 #endif
 // Runtime passes a workspace base whose usable region starts at offset 0.
-// The previous +16MB offset fell outside the mapped workspace and caused MTE
-// error 95 (invalid GM address).
 static constexpr uint32_t GLM53_PRECOMPUTE_WS_SYS_SIZE = 0U;
-static constexpr uint32_t NUM_INDEX_BUFS   = 4;
 
 static constexpr uint32_t L12L0_TILE       = 128;
 static constexpr uint32_t QK_NOPE_TILES    = D_NOPE / L12L0_TILE;       // 4
@@ -129,7 +131,6 @@ static constexpr uint32_t RESCALE_THRESHOLD = 6;
 static constexpr float    RESCALE_THRESHOLD_F = 6.0f;
 
 static constexpr uint32_t NZ_KV_ROWS       = B_TOPK_PER_V + 1;   // 33
-static constexpr bool     HAVE_ATTN_SINK   = false;  // GLM-5.3 hybrid: no sink by default
 
 // ----------------------------------------------------------------------------
 // 2. Buffer plans
@@ -147,7 +148,6 @@ struct UnifiedBufferPlan {
 
     // GLM53 phase5a S/P 2-buffer: P float NZ [2][32*64].
     float    p[P_BUF_NUM][MMA_M_PER_V * B_TOPK];
-    float    attn_sink[MMA_M_PER_V];
 
     // online-softmax stats (NOT scaled by sm_scale unless noted)
     float    row_max[2][constexpr_max(MMA_M_PER_V * 2, NUM_FLOAT_IN_VEC)];
@@ -170,8 +170,8 @@ struct UnifiedBufferPlan {
 #endif
 
     // pair-gather2 descriptors (VF precomputed)
-    alignas(32) int64_t  global_kv_ptr_offset[INDEX_BLOCK_SIZE / 2];
-    alignas(32) int64_t  src_stride_in_gather2[INDEX_BLOCK_SIZE / 2];
+    alignas(32) GatherByteOffset global_kv_ptr_offset[INDEX_BLOCK_SIZE / 2];
+    alignas(32) GatherByteOffset src_stride_in_gather2[INDEX_BLOCK_SIZE / 2];
     // PERF_singleValidPair_v2: per-pair burst count (0/1/2) precomputed by
     // process_kv_index_vf. A (valid, invalid) pair gathers only the valid
     // lane (n_burst=1) instead of dropping the whole pair (n_burst=0).
@@ -465,12 +465,11 @@ __simd_vf__ void process_kv_index_vf(
     asc_arange(rel_odd, NUM_UINT32_IN_VEC);
     asc_deintlv(rel_even, rel_odd, rel_even, rel_odd);
 
-    constexpr uint32_t pairs = IB_SIZE / 2;
-    const auto store_pairs = pairs < NUM_UINT32_IN_VEC ? asc_create_mask_b32(PAT_VL32) : full;
-    const uint32_t num_i32 = (IB_SIZE + 2 * NUM_UINT32_IN_VEC - 1) / (2 * NUM_UINT32_IN_VEC) * 2;
+    static_assert(IB_SIZE % (2 * NUM_UINT32_IN_VEC) == 0);
+    const uint32_t num_i32 = IB_SIZE / NUM_UINT32_IN_VEC;
     __ubuf__ int32_t* cur_idx = ub.indices;
-    __ubuf__ int64_t* out_base = ub.global_kv_ptr_offset;
-    __ubuf__ int64_t* out_stride = ub.src_stride_in_gather2;
+    __ubuf__ GatherByteOffset* out_base = ub.global_kv_ptr_offset;
+    __ubuf__ GatherByteOffset* out_stride = ub.src_stride_in_gather2;
     __ubuf__ uint32_t* out_nburst = ub.gather_nburst;
     __ubuf__ uint32_t* out_small = ub.smaller_indices[index_buf_idx];
     __ubuf__ uint32_t* out_large = ub.larger_indices[index_buf_idx];
@@ -480,11 +479,7 @@ __simd_vf__ void process_kv_index_vf(
     for (uint32_t i = 0; i < num_i32; i += 2) {
         vector_int32_t lo, hi;
         asc_loadalign_postupdate(lo, cur_idx, NUM_UINT32_IN_VEC);
-        if constexpr (IB_SIZE >= 2 * NUM_UINT32_IN_VEC) {
-            asc_loadalign_postupdate(hi, cur_idx, NUM_UINT32_IN_VEC);
-        } else {
-            asc_duplicate_scalar(hi, -1);
-        }
+        asc_loadalign_postupdate(hi, cur_idx, NUM_UINT32_IN_VEC);
         vector_int32_t even_idx, odd_idx;
         asc_deintlv(even_idx, odd_idx, *(vector_int32_t*)&lo, *(vector_int32_t*)&hi);
 
@@ -508,6 +503,20 @@ __simd_vf__ void process_kv_index_vf(
         asc_lt_scalar(valid_large, large, s_kv, full);
 
         // Convert the first physical slot to a byte address.
+#ifdef KVIP_GLM53_FUSED
+        // The fused KV pool fits in a 32-bit byte offset. Its pages are
+        // densely packed, so physical slot * row bytes is the byte offset.
+        vector_uint32_t byte_offset;
+        asc_mul_scalar(byte_offset, small, PACKED_BYTES, full);
+        asc_select(byte_offset, byte_offset, v_ones, valid_small);
+        asc_storealign_postupdate(out_base, byte_offset, NUM_UINT32_IN_VEC, full);
+
+        vector_uint32_t token_delta, byte_stride;
+        asc_sub(token_delta, large, small, full);
+        asc_select(token_delta, token_delta, v_zeros, valid_large);
+        asc_mul_scalar(byte_stride, token_delta, PACKED_BYTES, full);
+        asc_storealign_postupdate(out_stride, byte_stride, NUM_UINT32_IN_VEC, full);
+#else
         vector_uint32_t t, block_s, off_s, off_s_bytes, lo32, hi32;
         asc_shiftright_scalar(block_s, small, pb_shift, full);
         asc_mul_scalar(t, block_s, page_block_size, full);
@@ -520,12 +529,7 @@ __simd_vf__ void process_kv_index_vf(
         asc_select(hi32, hi32, v_ones, valid_small);
         vector_int64_t base_lo, base_hi;
         asc_intlv(*(vector_uint32_t*)&base_lo, *(vector_uint32_t*)&base_hi, lo32, hi32);
-        if constexpr (pairs < NUM_UINT32_IN_VEC) {
-            asc_storealign(reinterpret_cast<__ubuf__ int32_t*>(out_base),
-                           reinterpret_cast<vector_int32_t&>(base_lo), full);
-        } else {
-            asc_storealign_postupdate_i64x2(out_base, base_lo, base_hi, full);
-        }
+        asc_storealign_postupdate_i64x2(out_base, base_lo, base_hi, full);
 
         // Physical slots index densely packed rows. Compute the delta
         // before scaling so crossing a page never wraps a negative offset.
@@ -536,12 +540,9 @@ __simd_vf__ void process_kv_index_vf(
         asc_mull(s_lo, s_hi, token_delta, token_bytes, full);
         vector_int64_t str_lo, str_hi;
         asc_intlv(*(vector_uint32_t*)&str_lo, *(vector_uint32_t*)&str_hi, s_lo, s_hi);
-        if constexpr (pairs < NUM_UINT32_IN_VEC) {
-            asc_storealign(reinterpret_cast<__ubuf__ int32_t*>(out_stride),
-                           reinterpret_cast<vector_int32_t&>(str_lo), full);
-        } else {
-            asc_storealign_postupdate_i64x2(out_stride, str_lo, str_hi, full);
-        }
+        asc_storealign_postupdate_i64x2(out_stride, str_lo, str_hi, full);
+
+#endif
 
         // PERF_singleValidPair_v2: n_burst = valid_small + valid_large.
         // (valid, invalid) -> 1: gather keeps the valid lane instead of
@@ -551,11 +552,11 @@ __simd_vf__ void process_kv_index_vf(
         asc_select(nb_small, v_one, v_zeros, valid_small);
         asc_select(nb_large, v_one, v_zeros, valid_large);
         asc_add(v_nb, nb_small, nb_large, full);
-        asc_storealign_postupdate(out_nburst, v_nb, NUM_UINT32_IN_VEC, store_pairs);
+        asc_storealign_postupdate(out_nburst, v_nb, NUM_UINT32_IN_VEC, full);
 
         // keep indices for softmax col masks
-        asc_storealign_postupdate(out_small, small, NUM_UINT32_IN_VEC, store_pairs);
-        asc_storealign_postupdate(out_large, large, NUM_UINT32_IN_VEC, store_pairs);
+        asc_storealign_postupdate(out_small, small, NUM_UINT32_IN_VEC, full);
+        asc_storealign_postupdate(out_large, large, NUM_UINT32_IN_VEC, full);
     }
 }
 
@@ -953,12 +954,6 @@ __simd_vf__ void get_final_lse_and_denorm_vf(
     asc_storealign(ub.row_sum[job_idx & 1], lse, full);   // row_sum slot reused for LSE
 
     vector_float sum_denorm = row_sum;
-    if constexpr (HAVE_ATTN_SINK) {
-        vector_float sink;
-        asc_loadalign(sink, ub.attn_sink);
-        asc_exp_sub(sink, sink, row_max_o, full);
-        asc_add(sum_denorm, sum_denorm, sink, full);
-    }
     vector_float denorm;
     asc_duplicate_scalar(denorm, 1.0f);
     // Guard: if row_sum underflows to 0, 1/0=inf and 0*inf=NaN in the final
@@ -1073,6 +1068,9 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
     , lifetchv2::SfaHandoff handoff = {}
 #endif
 ) {
+#ifdef KVIP_GLM53_FUSED
+    if (uint64_t(params.kv_pool_tokens) * PACKED_BYTES > UINT32_MAX) trap();
+#endif
     __ubuf__ UnifiedBufferPlan* ubp = (__ubuf__ UnifiedBufferPlan*)0;
     __ubuf__ UnifiedBufferPlan& ub = *ubp;
     volatile __ssbuf__ SSBufferPlan& ss =
@@ -1249,8 +1247,6 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
         uint32_t cur_run_issue_kv_gather_kv_buf_idx = 0u;
         uint32_t run_kv_nd2nz_push_kv_buf_idx = 0u;
         uint32_t cur_index_buf_for_process = 0u;
-        // With one tile per index buffer, softmax reads the entry before
-        // process_index reuses it in the same iteration, even across Qs.
         uint32_t cur_index_buf_for_softmax = NUM_INDEX_BUFS - 1;
 
         auto run_issue_index_fetch = [&](const OuterLoopArgs& j, uint32_t blk) __aicore__ {
@@ -1320,7 +1316,7 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
             get_buf(PIPE_V, VectorBufID::RAW_INDICES, false);
             get_buf(PIPE_V, VectorBufID::PROCESSED_INDICES, false);
             // GLM53 logical indices + block_table: only -1 is invalid now.
-            process_kv_index_vf(ub, cur_index_buf_for_process, 0xffffffffu,
+            process_kv_index_vf(ub, cur_index_buf_for_process, params.kv_pool_tokens,
                                 params.stride_kv_block,
                                 (int32_t)(j.topk_length - blk * B_TOPK),
                                 params.page_block_size,
@@ -1339,8 +1335,8 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
             // Wait for process_kv_index_vf (PIPE_V) to finish writing the
             // shared global_kv_ptr_offset / src_stride_in_gather2 descriptors.
             get_buf(PIPE_S, VectorBufID::PROCESSED_INDICES, false);
-            __ubuf__ int64_t* bases = ub.global_kv_ptr_offset + pair_base;
-            __ubuf__ int64_t* strides = ub.src_stride_in_gather2 + pair_base;
+            __ubuf__ GatherByteOffset* bases = ub.global_kv_ptr_offset + pair_base;
+            __ubuf__ GatherByteOffset* strides = ub.src_stride_in_gather2 + pair_base;
             __ubuf__ uint32_t* nbursts = ub.gather_nburst + pair_base;
             __ubuf__ uint8_t* dst = ub.gathered_kv[kv_buf_idx][0];
             #pragma unroll 1
