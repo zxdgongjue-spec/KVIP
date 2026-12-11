@@ -5,7 +5,12 @@ repo=${1:?KVIP checkout}
 launcher=${2:?test revision}
 card=${3:?physical NPU 0..7}
 [[ $card =~ ^[0-7]$ ]] || { echo "Invalid physical NPU: $card"; exit 2; }
-study=ragged-q4-ten
+mode=${4:-ragged}
+case "$mode" in
+    ragged) study=ragged-q4-ten ;;
+    pilot|full) study=microbatch-q4-ten ;;
+    *) echo "Expected mode ragged, pilot or full, got: $mode" >&2; exit 2 ;;
+esac
 repo=$(cd "$repo" && pwd)
 native=1ad360fc8460334e1f1ffc28825ac84d9060f848
 sdk_rev=cd93420bf68ac229aeee98d908a6f8ceddb6f0f8
@@ -134,7 +139,7 @@ runtime=$launcher
 unset RAGGED_GUARDED_ORIGIN RAGGED_SERIAL_ORIGIN RAGGED_REPLAY_ORIGIN
 # CMake, venv and custom OPP bind absolute paths. Reuse the matching native
 # checkout, including when the scored reader already reused the original build.
-for previous in "$scored" "$original" "$guarded"; do
+for previous in "$scored" "$original" "$guarded" 1732f6e51a634feedeed448c0e87b11a5f04a43c; do
     prior_root="$area/ragged-q4-${previous:0:12}-$soc-$abi"
     if [[ -s "$prior_root/build/dependencies.json" && $(git -C "$prior_root" rev-parse HEAD) == "$previous" ]] &&
        git -C "$repo" diff --quiet "$previous" "$launcher" -- csrc python scripts \
@@ -385,4 +390,8 @@ provider = provider_for_run(torch).symbol_paths["index"]
 print(f"SERIAL_PROVIDER=QuantLightningIndexerV2 library={provider}")
 PY
 export RAGGED_TEST_SHA="$launcher" RAGGED_MAIN_SHA="$native"
-"$PYTHON" -B "$support/ragged_matrix.py" matrix --root "$out" --card "$card" --kvaf-root "$sdk"
+if [[ $mode == ragged ]]; then
+    "$PYTHON" -B "$support/ragged_matrix.py" matrix --root "$out" --card "$card" --kvaf-root "$sdk"
+else
+    "$PYTHON" -B "$support/microbatch_matrix.py" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk"
+fi

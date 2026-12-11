@@ -71,7 +71,11 @@ def _probe(card, device):
 
 def before_attempt(*, card, device, batch, arm):
     """Wait for working room on the same card. The probe exits before timing."""
-    required = MIN_FREE_GIB[batch] * GIB
+    # Intermediate cohorts inherit the admission threshold of the next larger batch.
+    bucket = next((size for size in sorted(MIN_FREE_GIB) if 0 < batch <= size), None)
+    if bucket is None:
+        raise ValueError(f'Unsupported replay BS={batch}')
+    required = MIN_FREE_GIB[bucket] * GIB
     wait = int(os.environ.get('RAGGED_HBM_WAIT_S', '300'))
     if wait < 0:
         raise ValueError('RAGGED_HBM_WAIT_S must be a nonnegative number of seconds')
@@ -79,7 +83,7 @@ def before_attempt(*, card, device, batch, arm):
     while True:
         free, total = _probe(card, device)
         info = (f'physical_NPU={card} BS={batch} arm={arm} free_GiB={free/GIB:.2f} '
-                f'total_GiB={total/GIB:.2f} required_GiB={MIN_FREE_GIB[batch]}')
+                f'total_GiB={total/GIB:.2f} required_GiB={MIN_FREE_GIB[bucket]}')
         if free >= required:
             print('HBM_READY ' + info, flush=True)
             return free, total

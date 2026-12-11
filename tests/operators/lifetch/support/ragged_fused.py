@@ -106,13 +106,27 @@ def _calibrate(config, torch, device):
         graph.reset()
 
 
+def _schedule_indices(rows, scheduled_owners):
+    if scheduled_owners is None:
+        return sorted(range(len(rows)), key=lambda i: rows[i]['fully_resident'])
+    indices = {r['owner']: i for i, r in enumerate(rows)}
+    if (len(indices) != len(rows) or len(scheduled_owners) != len(rows)
+            or set(indices) != set(scheduled_owners)):
+        raise ValueError('Expected a permutation of all fixture owners')
+    order = [indices[owner] for owner in scheduled_owners]
+    resident = [rows[i]['fully_resident'] for i in order]
+    if sorted(resident) != resident:
+        raise ValueError('Resident rows must follow offloaded rows')
+    return order
+
+
 def _prepare(config, torch, device, rows, view):
     from ragged_common import kv_payload, score_inputs
 
     batch, history, resident = len(rows), config.history, config.resident
     # The production stable partition only changes score/Post scheduling. Pages,
     # ABC, LRU, compact outputs and KV data remain in their original namespaces.
-    order = sorted(range(batch), key=lambda i: rows[i]['fully_resident'])
+    order = _schedule_indices(rows, getattr(config, 'scheduled_owners', None))
     owners = np.asarray([r['owner'] for r in rows], dtype=np.int32)
     if sorted(owners.tolist()) != list(range(1, batch + 1)):
         raise ValueError('Expected one distinct fixture owner per cache partition')

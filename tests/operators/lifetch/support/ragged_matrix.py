@@ -155,9 +155,13 @@ def worker(args):
     spec = json.loads(args.job.read_text())
     root = Path(spec['root'])
     folder = args.job.parent
-    rows = list(case_input.rows(spec['case'], spec['rate'], archive_dir=root / 'inputs'))
-    if fixture_key(rows) != spec['fixture_key'] or [r['owner'] for r in rows] != spec['owners']:
-        raise ValueError('Worker and controller input identity differs')
+    if 'microbatch_policy' in spec:
+        from microbatch_matrix import worker_rows
+        rows = worker_rows(spec)
+    else:
+        rows = list(case_input.rows(spec['case'], spec['rate'], archive_dir=root / 'inputs'))
+        if fixture_key(rows) != spec['fixture_key'] or [r['owner'] for r in rows] != spec['owners']:
+            raise ValueError('Worker and controller input identity differs')
     p = spec['products']
     cfg = SimpleNamespace(
         device=int(os.environ['RAGGED_DEVICE']), kvaf_root=Path(spec['kvaf_root']), kvaf_server=spec['server'],
@@ -165,6 +169,11 @@ def worker(args):
         batch=len(rows), history=524288, resident=16384, measured_replays=1, warmup=2,
         batch_per_round=4, aic_count=32, post_aiv_count=16, fetch_aiv_count=4, fetch_jettys_per_core=1,
         fetch_inflight_total=1280, fetch_pipeline_depth=4, fetch_submit_gap_ticks=0)
+    if 'microbatch_policy' in spec:
+        if any(getattr(cfg, k) != v for k, v in spec['geometry'].items() if hasattr(cfg, k)):
+            raise ValueError('Worker replay geometry differs from controller receipt')
+        if spec['arm'] in ('fused', 'clocks'):
+            cfg.scheduled_owners = spec['owners']
     if spec['arm'] == 'serial':
         from ragged_serial import run
     elif spec['arm'] == 'clocks':
@@ -179,6 +188,9 @@ def worker(args):
             traceback.print_exc()
             raise SystemExit(WORKER_HBM_OOM) from None
         raise
+    if 'microbatch_policy' in spec and spec['arm'] in ('fused', 'clocks'):
+        from microbatch_matrix import scheduled_counts
+        result['misses_per_call'] = scheduled_counts(result['misses_per_call'], spec)
     atomic_json(folder / 'worker.json', result)
 
 
