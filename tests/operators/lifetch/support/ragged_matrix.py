@@ -224,6 +224,7 @@ def execute(args):
                    env=dict(os.environ, PYTHONPATH=str(build_entry.parent) + os.pathsep + os.environ.get('PYTHONPATH', '')))
     products = json.loads(products_path.read_text())
     sources = [(Path(path), sha, serial_only) for env, sha, serial_only in (
+        ('RAGGED_GUARDED_ORIGIN', 'd12162ac0ae01bbb30802863d641c607e5eb6f04', False),
         ('RAGGED_REPLAY_ORIGIN', 'fa0f44b50bf480702331177a887d34171601e6f8', False),
         ('RAGGED_SERIAL_ORIGIN', '4bee2640d08e0f4ef25cad4ae781a6f929b3e36c', True),
     ) if (path := os.environ.get(env))]

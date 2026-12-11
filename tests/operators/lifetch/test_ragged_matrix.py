@@ -115,12 +115,22 @@ def test_complete_graph_matrix_and_resumption(tmp_path, monkeypatch):
             matrix.atomic_json(old_folder / 'job.json', dict(kvaf_root=str(args.kvaf_root), products={}))
         else:
             matrix.atomic_json(old_folder / 'worker.json', data)
+    # A second reader reused the first 70 receipts externally and completed
+    # E/15/block2/clocks before the D diagnostic worker aborted.
+    guarded = tmp_path / 'guarded'
+    guarded_sha = 'd12162ac0ae01bbb30802863d641c607e5eb6f04'
+    monkeypatch.setenv('RAGGED_GUARDED_ORIGIN', str(guarded))
+    rel = Path('E/miss15/block2/clocks')
+    last = json.loads((source / rel / 'worker.json').read_text())
+    assert cells[70] == ('E', 15, 2, 'clocks')
+    matrix.atomic_json(guarded / rel / 'verified.json', dict(last, test_sha=guarded_sha))
+    matrix.atomic_json(guarded / rel / 'job.json', dict(kvaf_root=str(args.kvaf_root), products={}))
     calls.clear()
     matrix.execute(args)
-    assert calls == cells[70:]
+    assert calls == cells[71:]
     summary = json.loads((tmp_path / 'ragged_q4_results.json').read_text())
-    assert all(Path(item['source_receipt']).is_file() for item in summary['results'][:70])
-    assert all('source_receipt' not in item for item in summary['results'][70:])
+    assert all(Path(item['source_receipt']).is_file() for item in summary['results'][:71])
+    assert all('source_receipt' not in item for item in summary['results'][71:])
 
 
 @pytest.mark.parametrize('exit_codes,success', [([75, 0], True), ([1], False), ([75, 75], False)])
