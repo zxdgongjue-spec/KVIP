@@ -29,6 +29,7 @@ def test_only_graph_to_input_permutation_changes():
     rows = [dict(owner=i, fully_resident=(i == 7)) for i in (7, 3, 2)]
     assert _schedule_indices(rows, None) == [1, 2, 0]
     assert _schedule_indices(rows, [2, 3, 7]) == [2, 1, 0]
-    for invalid in ([3, 3, 7], [2, 7, 3], [2, 3]):
+    assert _schedule_indices(rows, [2, 7, 3]) == [2, 0, 1]
+    for invalid in ([3, 3, 7], [2, 3, 9], [2, 3]):
         with pytest.raises(ValueError):
             _schedule_indices(rows, invalid)

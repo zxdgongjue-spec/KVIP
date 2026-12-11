@@ -14,13 +14,13 @@ case "$mode" in
     s53-figure|s53-pilot|s53-full) study=section53-q4-ten ;;
     *) echo "Expected mode ragged, pilot, full, direction, direction-mixed, s53-figure, s53-pilot or s53-full, got: $mode" >&2; exit 2 ;;
 esac
-# An optional card pair runs the unchanged afeb4d30 benchmark with a sharded controller.
+# An optional card pair uses the same measurement checkout as a single-card run.
 cards=${5:-}
 repo=$(cd "$repo" && pwd)
 native=1ad360fc8460334e1f1ffc28825ac84d9060f848
 sdk_rev=cd93420bf68ac229aeee98d908a6f8ceddb6f0f8
 launcher=$(git -C "$repo" rev-parse --verify "$launcher^{commit}")
-controller=$launcher
+section53_original=afeb4d302a615d6458c46c38dc9b70baf759e142
 if [[ -n "$cards" ]]; then
     [[ $mode == s53-full || $mode == s53-pilot ]] && [[ $cards =~ ^([0-7]),([0-7])$ ]] || {
         echo "A split run requires s53-pilot or s53-full and two physical cards, e.g. 0,4" >&2; exit 2; }
@@ -28,7 +28,6 @@ if [[ -n "$cards" ]]; then
     second=${cards#*,}
     [[ $first != "$second" && ( $card == "$first" || $card == "$second" ) ]] || {
         echo "Selected NPU$card must be one of two distinct cards in $cards" >&2; exit 2; }
-    launcher=afeb4d302a615d6458c46c38dc9b70baf759e142
 fi
 git -C "$repo" diff --exit-code "$native" "$launcher" -- csrc python scripts
 work=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
@@ -159,10 +158,10 @@ original=4bee2640d08e0f4ef25cad4ae781a6f929b3e36c
 root="$area/ragged-q4-${launcher:0:12}-$soc-$abi"
 reader=$root
 runtime=$launcher
-unset RAGGED_GUARDED_ORIGIN RAGGED_SERIAL_ORIGIN RAGGED_REPLAY_ORIGIN
+unset RAGGED_GUARDED_ORIGIN RAGGED_SERIAL_ORIGIN RAGGED_REPLAY_ORIGIN RAGGED_S53_SERIAL_ORIGIN
 # CMake, venv and custom OPP bind absolute paths. Reuse the matching native
 # checkout, including when the scored reader already reused the original build.
-for previous in "$scored" "$original" "$guarded" 1732f6e51a634feedeed448c0e87b11a5f04a43c 4aaedb896380997033d2329545160e8eb8265c3f; do
+for previous in "$section53_original" "$scored" "$original" "$guarded" 1732f6e51a634feedeed448c0e87b11a5f04a43c 4aaedb896380997033d2329545160e8eb8265c3f; do
     prior_root="$area/ragged-q4-${previous:0:12}-$soc-$abi"
     if [[ -s "$prior_root/build/dependencies.json" && $(git -C "$prior_root" rev-parse HEAD) == "$previous" ]] &&
        git -C "$repo" diff --quiet "$previous" "$launcher" -- csrc python scripts \
@@ -213,6 +212,16 @@ prior_run="$work/peer-baseline/${study}-${original}-npu$card-$boot"
 if [[ -d $prior_run && $(measurement_setup_signature "$original") == "$geometry" ]] &&
    git -C "$repo" diff --quiet "$original" "$launcher" -- "${same_measurement[@]}"; then
     export RAGGED_SERIAL_ORIGIN=$prior_run
+fi
+if [[ $mode == s53-* ]]; then
+    prior_run="$work/peer-baseline/${study}-${section53_original}-npu$card-$boot"
+    # The serial worker and device code must be identical. The measurement
+    # reader also compares the actual fixture, graph geometry and loaded products.
+    if [[ -f $prior_run/section53_session.json ]] &&
+       git -C "$repo" diff --quiet "$section53_original" "$launcher" -- "${same_measurement[@]}" \
+           tests/operators/lifetch/support/{ragged_common,ragged_matrix,ragged_hbm,ragged_seed,microbatch_inputs,microbatch_matrix,section53_inputs}.py; then
+        export RAGGED_S53_SERIAL_ORIGIN=$prior_run
+    fi
 fi
 exec 8>"$root.lock"
 flock 8
@@ -424,20 +433,11 @@ elif [[ $mode == direction ]]; then
     "$PYTHON" -B "$support/de_direction.py" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk"
 elif [[ $mode == s53-* ]]; then
     export RAGGED_MIN_FREE_GIB=${RAGGED_MIN_FREE_GIB:-85}
-    driver=$support/section53_matrix.py
     shard_args=()
     if [[ -n "$cards" ]]; then
-        control_dir="$out/shard-control-$controller"
-        mkdir -p "$control_dir"
-        for module in section53_matrix section53_partition section53_merge; do
-            git -C "$repo" show "${controller}:tests/operators/lifetch/support/$module.py" > "$control_dir/$module.py"
-        done
-        driver=$control_dir/section53_matrix.py
-        export PYTHONPATH="$PYTHONPATH:$control_dir"
-        shard_args=(--cards "$cards" --controller-revision "$controller")
-        echo "BENCHMARK_REV=$launcher CONTROLLER_REV=$controller cards=$cards"
+        shard_args=(--cards "$cards" --controller-revision "$launcher")
     fi
-    "$PYTHON" -B "$driver" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk" "${shard_args[@]}"
+    "$PYTHON" -B "$support/section53_matrix.py" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk" "${shard_args[@]}"
 elif [[ $mode == direction-mixed ]]; then
     "$PYTHON" -B "$support/direction_mixed.py" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk"
 else

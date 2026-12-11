@@ -53,6 +53,36 @@ def attach_stage_times(record, library):
     atomic_json(receipt, record)
 
 
+def reuse_serial(origin, root, session, spec, block, position):
+    base = {k: v for k, v in session.items() if k != 'native'}
+    key = f"bs{spec['bs']}-seed{spec['seed']}-{spec['mix']}"
+    rel = Path(key) / f'block{block}' / 'serial-native' / 'verified.json'
+    prior, dest = origin / rel, root / rel
+    if dest.exists() or not prior.is_file():
+        return
+    old_revision = 'afeb4d302a615d6458c46c38dc9b70baf759e142'
+    ident = dict(base, **spec, test_sha=old_revision, case=key, rate='per-owner', block=block,
+                 position=position, arm='serial', policy='native', microbatch_policy='native',
+                 source_receipt=str(prior), alias_of=None)
+    try:
+        old_session = json.loads((origin / 'section53_session.json').read_text())
+        if old_session != dict(session, test_sha=old_revision):
+            raise ValueError('session differs')
+        old = json.loads(prior.read_text())
+        matrix.check(old, ident)
+        floor = base['hbm_min_free_gib'] * 2**30
+        if min(old['hbm_free_before'], old['hbm_free_after']) < floor:
+            raise ValueError('archived HBM below the current floor')
+    except (OSError, KeyError, ValueError, TypeError) as exc:
+        print(f'SKIP_ARCHIVED_SERIAL file={prior} reason={exc}', flush=True)
+        return
+    imported = dict(old, test_sha=base['test_sha'], source_receipt=str(dest),
+                    measured_test_sha=old_revision, archived_source_receipt=str(prior),
+                    archived_source_sha256=_digest(prior))
+    atomic_json(dest, imported)
+    print(f'REUSED_SERIAL {key} block={block} file={prior}', flush=True)
+
+
 def execute(args):
     from section53_clocks import collect
     from section53_report import publish
@@ -86,12 +116,15 @@ def execute(args):
     print(f'CONFIG {args.mode} fixtures={len(jobs)} blocks=2 calls_per_graph=10 '
           f'AIV=44+16+4 pipeline_depth=4 READ_credits=1280 comparison=LI-v2-serial-two-workers '
           f'physical_NPU={args.card} paired_HBM_floor_GiB={base["hbm_min_free_gib"]}', flush=True)
+    old_root = os.environ.get('RAGGED_S53_SERIAL_ORIGIN')
     records = []
     try:
         for index, key in assignments:
             specs = prepare(key)
             for block, position, arm, policy, aliases in matrix.schedule(specs, index, inputs.POLICIES):
                 spec = specs['serial' if arm == 'serial' else policy]
+                if arm == 'serial' and old_root:
+                    reuse_serial(Path(old_root), root, session, spec, block, position)
                 item = matrix.measure(root, sdk, prefix, base, products, spec, block, position, arm, policy)
                 if arm == 'fused':
                     attach_stage_times(item, products['fused_library'])

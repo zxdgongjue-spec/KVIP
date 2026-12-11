@@ -90,6 +90,7 @@ def test_figure_policy_reproduces_the_document_and_uses_only_forecast_quantities
 
 def test_all_99_manifest_legacy_long_and_ratio_and_alias_keys():
     from microbatch_policy import order as legacy_order
+    from ragged_fused import _schedule_indices
     from section53_inputs import scheduling_hints
 
     for key in fixtures('s53-full'):
@@ -100,6 +101,8 @@ def test_all_99_manifest_legacy_long_and_ratio_and_alias_keys():
         groups = {}
         for p in POLICIES:
             sequence = tuple(r['owner'] for r in order(hints, p))
+            indices = _schedule_indices(hints, sequence)
+            assert tuple(hints[i]['owner'] for i in indices) == sequence
             groups.setdefault(sequence, []).append(p)
         if key[-1] == 'equal_length_skew':
             assert any('ratio' in arms and 'miss' in arms for arms in groups.values())

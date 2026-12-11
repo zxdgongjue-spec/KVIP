@@ -74,6 +74,48 @@ def test_same_inputs_worker_and_pilot_resume_into_full(tmp_path, monkeypatch):
         study.execute(args)
 
 
+def test_import_only_matching_serial_receipt(tmp_path):
+    origin, root = tmp_path/'previous', tmp_path/'current'
+    old = 'afeb4d302a615d6458c46c38dc9b70baf759e142'
+    spec = study.prepare((12, 0, 'figure'))['serial']
+    session = dict(test_sha='new', native={'products': {'fused_library': '/local/fused.so'}},
+                   main_sha='main', physical_npu=4, device=0, boot_id='boot', hbm_min_free_gib=85,
+                   product_hashes={'li_v2_provider': 'hash'}, products_provider='/lib/opapi.so')
+    case = 'bs12-seed0-figure'
+    rel = Path(case)/'block1/serial-native/verified.json'
+    prior, dest = origin/rel, root/rel
+    native = dict(session, test_sha=old)
+    matrix.atomic_json(origin/'section53_session.json', native)
+    base = {k: v for k, v in native.items() if k != 'native'}
+    gets = sum(spec['row_misses'])
+    row = dict(base, **spec, case=case, block=1, position=1, rate='per-owner', arm='serial',
+               policy='native', microbatch_policy='native', source_receipt=str(prior), alias_of=None,
+               correctness='PASS', graph_calls=10, checked_calls=10, checked_rows=120,
+               checked_queries=480, misses_per_call=[spec['row_misses']]*10, measured_replays=1,
+               graph_event_us=[1292.77], graph_mean_us=129.277, LI_mean_us=49.758, tail_mean_us=73.335,
+               actual_gets_per_call=gets, actual_miss_pct=100*gets/spec['union_per_call'],
+               serial_li_version='QuantLightningIndexerV2', li_v2_launches=10, serial_get_workers=2,
+               li_v2_provider='/lib/opapi.so', li_v2_provider_sha256='hash',
+               hbm_free_before=91*2**30, hbm_free_after=90*2**30)
+    matrix.atomic_json(prior, row)
+    for changed in [dict(session, physical_npu=7), dict(session, native={'products': {}})]:
+        study.reuse_serial(origin, root, changed, spec, 1, 1)
+        assert not dest.exists()
+    study.reuse_serial(origin, root, session, spec, 1, 2)
+    assert not dest.exists()
+    for field, value in [('fixture_key', 'different'), ('graph_calls', 1), ('hbm_free_after', 83*2**30)]:
+        matrix.atomic_json(prior, dict(row, **{field: value}))
+        study.reuse_serial(origin, root, session, spec, 1, 1)
+        assert not dest.exists()
+    matrix.atomic_json(prior, row)
+    study.reuse_serial(origin, root, session, spec, 1, 1)
+    imported = json.loads(dest.read_text())
+    assert imported['test_sha'] == 'new' and imported['measured_test_sha'] == old
+    assert imported['archived_source_receipt'] == str(prior)
+    assert imported['archived_source_sha256'] == study._digest(prior)
+    assert imported['graph_event_us'] == row['graph_event_us']
+
+
 def test_optional_hbm_floor(monkeypatch):
     monkeypatch.setenv('RAGGED_MIN_FREE_GIB', '85')
     monkeypatch.setenv('RAGGED_HBM_WAIT_S', '0')
