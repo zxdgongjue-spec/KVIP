@@ -1087,7 +1087,7 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
     if attention is not None and config.serial_sfa == "glm53":
         from sfa_baseline import glm53_attention
 
-        attention = glm53_attention(torch, attention)
+        attention = glm53_attention(torch, attention, config.glm53_library)
 
     selected = attention_output = None
     counts = None
@@ -1166,6 +1166,10 @@ def run_v2_bench(config, directory):
     (library,) = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, headers=headers, soc=acl.get_soc_name(),
                                  operator="li_fetchv2_sfa" if getattr(config, "fused_sfa", False)
                                  else "lifetchv2")
+    glm53_library = None
+    if config.serial_sfa == "glm53":
+        (glm53_library,) = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann,
+                                           soc=acl.get_soc_name(), operator="glm53_serial_sfa")
     unfused_library = None
     if getattr(config, "fused_sfa", False) and config.mode == "bench":
         (unfused_library,) = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, headers=headers,
@@ -1207,7 +1211,7 @@ def run_v2_bench(config, directory):
         folder = directory / name
         progress(directory, f"LIFetchV2 {name}")
         case = SimpleNamespace(**{**vars(config), **values, "aic_count": aics, "library": library,
-                                  "unfused_library": unfused_library})
+                                  "unfused_library": unfused_library, "glm53_library": glm53_library})
         report = dict(with_sfa=getattr(case, "with_sfa", False), batch=case.batch, miss_percent=case.miss_percent, operator="li_fetchv2_sfa" if getattr(case, "fused_sfa", False) else "lifetchv2", input=case.input,
                       history=case.history, resident=case.resident, post_aiv_count=case.post_aiv_count,
                       fetch_aiv_count=case.fetch_aiv_count, fetch_jettys_per_core=case.fetch_jettys_per_core,

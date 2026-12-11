@@ -57,3 +57,11 @@ SFA on the same output slots and KV.
 `--sfa-heads` sets the number of query heads per device for all three
 comparison paths. The default is 64 (GLM-5.3 with TP=1). Use 8 to
 reproduce the original benchmark shape.
+
+For the serial baseline, `--serial-sfa glm53` selects the GLM-5.3 Hybrid
+Sparse MLA kernel from vLLM-DSA PR 77 (source commit `490ed16e9`). The
+`glm53/` directory keeps the original device implementation and POD
+tiling, with a KVIP AscendC entry and launch bridge. KVIP builds the
+bridge on demand under `build/lifetch`. This mode needs a CANN toolchain
+with the Ascend SIMD C API and 64 query heads per device. The default
+`--serial-sfa native` uses torch_npu's C8 operator.

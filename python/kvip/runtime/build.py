@@ -43,7 +43,7 @@ def build_failure(log, stage, returncode):
 def build_libraries(*, cache_dir, cann, soc, headers=None, operator="lifetch", jobs=2):
     """Build one shape-independent binary per source/toolchain/SoC."""
     root = Path(__file__).resolve().parents[3] / "csrc/operators"
-    if headers is None:
+    if headers is None and operator != "glm53_serial_sfa":
         raise ValueError("LIFetch requires KVAF device headers")
     if operator == "lifetch":
         source = root / "lightning_indexer_with_fetch"
@@ -53,6 +53,10 @@ def build_libraries(*, cache_dir, cann, soc, headers=None, operator="lifetch", j
         source = root / "lifetchv2"
         target = "lifetchv2_bridge"
         inputs = (source, Path(headers))
+    elif operator == "glm53_serial_sfa":
+        source = root / "li_fetchv2_sfa" / "glm53"
+        target = "glm53_serial_sfa_bridge"
+        inputs = (source,)
     else:
         raise ValueError(f"Unknown LIFetch operator: {operator}")
     options = dict(
@@ -60,7 +64,8 @@ def build_libraries(*, cache_dir, cann, soc, headers=None, operator="lifetch", j
         ASCEND_CANN_PACKAGE_PATH=str(cann),
         SOC_VERSION=soc,
     )
-    options["KVAF_INCLUDE"] = str(headers)
+    if headers is not None:
+        options["KVAF_INCLUDE"] = str(headers)
     if operator == "li_fetchv2_sfa":
         options["KVIP_ENABLE_SFA_PIPELINE"] = "ON"
         inputs += (root / "li_fetchv2_sfa" / "upstream",)

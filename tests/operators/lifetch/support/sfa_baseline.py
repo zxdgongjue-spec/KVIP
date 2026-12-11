@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Service C8 attention for the synthetic LIFetchV2 comparison."""
 
+import ctypes
+import struct
+
 from workloads import BLOCK, QUERIES, TOKEN_BYTES, TOPK
 
 
@@ -34,33 +37,43 @@ class C8Attention:
         return result[0] if isinstance(result, (tuple, list)) else result
 
 
-def glm53_attention(torch, attention):
-    """Use the PR 77 extension with the same query and packed KV as native C8."""
-    try:
-        import vllm_ascend.vllm_ascend_C  # noqa: F401
-        run = torch.ops._C_ascend.npu_glm53_hybrid_sparse_mla
-    except (ImportError, AttributeError) as error:
-        raise RuntimeError("--serial-sfa glm53 requires the vLLM-Ascend PR 77 NPU extension") from error
+def glm53_attention(torch, attention, library):
+    """Launch the vendored PR 77 kernel on the current NPU stream."""
+    launch = ctypes.CDLL(str(library.resolve())).glm53_serial_sfa_launch
+    launch.argtypes = [ctypes.c_uint32] + [ctypes.c_void_p] * 12
+    launch.restype = ctypes.c_uint32
 
-    resident = attention.block_table.shape[1] * BLOCK
+    total_q, heads, dim = attention.query.shape
+    device = attention.query.device
+    batch, pages = attention.block_table.shape
+    resident = pages * BLOCK
     visible_lengths = torch.full_like(attention.visible_lengths, resident)
+    out = torch.empty((total_q, heads, 512), dtype=attention.query.dtype, device=device)
+    sink = torch.zeros((heads,), dtype=torch.float32, device=device)
+    # Match PR 77's host tiling and workspace contract for C8, page size 128
+    # and disabled LSE. Keep all storage alive for graph replay.
+    tiling_bytes = struct.pack(
+        "<7I2f9I", heads * dim, dim, BLOCK * TOKEN_BYTES, BLOCK, resident,
+        TOPK, TOPK, attention.scale, 6.0 / attention.scale,
+        total_q, batch, (TOPK + 63) // 64, (1 << 32) // BLOCK, BLOCK.bit_length() - 1,
+        1, 1, 1, 0,
+    )
+    tiling = torch.tensor(list(tiling_bytes), dtype=torch.uint8, device=device)
+    workspace = torch.empty(16 * 1024 * 1024 + total_q * TOPK * 4,
+                            dtype=torch.uint8, device=device)
 
     def call(output, slots):
         indices = slots.reshape(-1, TOPK)
-        result = run(
-            query=attention.query,
-            key=output.reshape(-1, BLOCK, 1, TOKEN_BYTES).view(attention.fp8),
-            sparse_indices=indices,
-            block_table=attention.block_table,
-            scale_value=attention.scale,
-            topk_length=(indices >= 0).sum(dim=-1, dtype=torch.int32),
-            seqused_kv=visible_lengths,
-            actual_seq_lengths_query=attention.query_ends,
-            page_block_size=BLOCK,
-            s_kv_max=resident,
-            num_topk_blocks_max=(TOPK + 63) // 64,
-            return_softmax_lse=False,
+        topk_length = (indices >= 0).sum(dim=-1, dtype=torch.int32)
+        status = launch(
+            min(total_q, 32), torch.npu.current_stream().npu_stream,
+            attention.query.data_ptr(), output.data_ptr(), indices.data_ptr(),
+            attention.block_table.data_ptr(), topk_length.data_ptr(), visible_lengths.data_ptr(),
+            attention.query_ends.data_ptr(), out.data_ptr(), sink.data_ptr(),
+            workspace.data_ptr(), tiling.data_ptr(),
         )
-        return result[0] if isinstance(result, (tuple, list)) else result
+        if status:
+            raise RuntimeError(f"GLM53 serial SFA launch failed: ACL status {status}")
+        return out
 
     return call
