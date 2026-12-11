@@ -1408,7 +1408,7 @@ def collect_replay(torch, state, graph, sequence, validate, config, folder):
                 trace_path=str(trace_path))
 
 
-def account_native(events, name, elapsed, *, with_sfa=False):
+def account_native(events, name, elapsed, *, sfa_backend=None):
     """Attribute native graph kernels by explicit names, never launch order.
 
     LIDU already includes descriptor/address preparation. Unknown kernels remain
@@ -1429,7 +1429,10 @@ def account_native(events, name, elapsed, *, with_sfa=False):
             'kvafexecutebatchgetaivkernelv2',
         ),
     }
-    if with_sfa:
+    if sfa_backend == 'glm53':
+        aliases['sfa'] = ('glm53hybridsparsemla',)
+        aliases['sfa_prepare'] = ('greaterequal', 'reducesum', 'cast')
+    elif sfa_backend == 'native':
         aliases['sfa'] = ('kvquantsparseflashattention',)
     for event in events:
         if event.get('ph') != 'X':
@@ -1453,7 +1456,7 @@ def account_native(events, name, elapsed, *, with_sfa=False):
             unknown.append(dict(name=event['name'], start_us=begin, end_us=end))
         else:
             groups.setdefault(stage, []).append((begin, end))
-    missing = sorted(set(aliases) - groups.keys())
+    missing = sorted(set(aliases) - groups.keys() - {'sfa_prepare'})
     stages = {stage: sum(end - begin for begin, end in union(intervals))
               for stage, intervals in groups.items()}
     intervals = union([interval for values in groups.values() for interval in values]

@@ -1084,6 +1084,11 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
         native.preferred[row].copy_(preferred)
         seed_native_bitmap(torch, native, row, policy.bitmap[0])
 
+    if attention is not None and config.serial_sfa == "glm53":
+        from sfa_baseline import glm53_attention
+
+        attention = glm53_attention(torch, attention)
+
     selected = attention_output = None
     counts = None
     initial_cpu = initial_map.cpu()
@@ -1131,7 +1136,7 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
         folder = diagnostic_folder / "serial"
         try:
             profile_graph_batch(torch, graph, calls=1, folder=folder, serial=True,
-                                with_sfa=attention is not None)
+                                sfa_backend=config.serial_sfa if attention is not None else None)
         except ValueError as error:
             atomic_json(folder / "profile_error.json", dict(error=str(error)))
         verify()
@@ -1217,6 +1222,7 @@ def run_v2_bench(config, directory):
 
         if report["with_sfa"]:
             report["sfa_heads"] = case.sfa_heads
+            report["serial_sfa"] = case.serial_sfa
 
         def publish_v2(timing, counts, *, unfused=None):
             report["timing"]["prototype_with_update"] = timing

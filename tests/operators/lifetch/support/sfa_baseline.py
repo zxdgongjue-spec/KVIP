@@ -32,3 +32,35 @@ class C8Attention:
             value_quant_mode=2, rope_head_dim=64,
         )
         return result[0] if isinstance(result, (tuple, list)) else result
+
+
+def glm53_attention(torch, attention):
+    """Use the PR 77 extension with the same query and packed KV as native C8."""
+    try:
+        import vllm_ascend.vllm_ascend_C  # noqa: F401
+        run = torch.ops._C_ascend.npu_glm53_hybrid_sparse_mla
+    except (ImportError, AttributeError) as error:
+        raise RuntimeError("--serial-sfa glm53 requires the vLLM-Ascend PR 77 NPU extension") from error
+
+    resident = attention.block_table.shape[1] * BLOCK
+    visible_lengths = torch.full_like(attention.visible_lengths, resident)
+
+    def call(output, slots):
+        indices = slots.reshape(-1, TOPK)
+        result = run(
+            query=attention.query,
+            key=output.reshape(-1, BLOCK, 1, TOKEN_BYTES).view(attention.fp8),
+            sparse_indices=indices,
+            block_table=attention.block_table,
+            scale_value=attention.scale,
+            topk_length=(indices >= 0).sum(dim=-1, dtype=torch.int32),
+            seqused_kv=visible_lengths,
+            actual_seq_lengths_query=attention.query_ends,
+            page_block_size=BLOCK,
+            s_kv_max=resident,
+            num_topk_blocks_max=(TOPK + 63) // 64,
+            return_softmax_lse=False,
+        )
+        return result[0] if isinstance(result, (tuple, list)) else result
+
+    return call
