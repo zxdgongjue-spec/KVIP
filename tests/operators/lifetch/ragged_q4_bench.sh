@@ -125,23 +125,33 @@ export RAGGED_DEVICE
 [[ $soc == Ascend950* ]] || { echo "Expected Ascend950, found '$soc'"; exit 1; }
 export SOC_VERSION=$soc
 abi=$("$py" -c 'import hashlib,sys,torch,torch_npu; print(hashlib.sha256(repr((sys.executable,sys.version,torch.__version__,torch_npu.__version__,sys.argv[1])).encode()).hexdigest()[:12])' "$cann")
-previous=4bee2640d08e0f4ef25cad4ae781a6f929b3e36c
+scored=fa0f44b50bf480702331177a887d34171601e6f8
+original=4bee2640d08e0f4ef25cad4ae781a6f929b3e36c
 root="$area/ragged-q4-${launcher:0:12}-$soc-$abi"
 reader=$root
 runtime=$launcher
-prior_root="$area/ragged-q4-${previous:0:12}-$soc-$abi"
-prior_run="$work/peer-baseline/${study}-${previous}-npu$card-$boot"
-unset RAGGED_SERIAL_ORIGIN
-# Reuse the native checkout in place. CMake, the venv and custom OPP record absolute paths.
-if [[ -s "$prior_root/build/dependencies.json" && $(git -C "$prior_root" rev-parse HEAD) == "$previous" ]] &&
-   git -C "$repo" diff --quiet "$previous" "$launcher" -- csrc python scripts \
-       tests/operators/lifetch/support/{build_native_li_v2.py,native_li_v2.cpp,ragged_build.py,ragged_fetch_markers.patch}; then
-    root=$prior_root
-    runtime=$previous
-    if [[ -d $prior_run ]] && git -C "$repo" diff --quiet "$previous" "$launcher" -- \
-            tests/operators/lifetch/support/{ragged_inputs,ragged_common.py,ragged_serial.py,native_li_v2.py,qli_v2_profile.py,performance.py,execution.py,workloads.py}; then
-        export RAGGED_SERIAL_ORIGIN=$prior_run
+unset RAGGED_SERIAL_ORIGIN RAGGED_REPLAY_ORIGIN
+# CMake, venv and custom OPP bind absolute paths. Reuse the matching native
+# checkout, including when the scored reader already reused the original build.
+for previous in "$scored" "$original"; do
+    prior_root="$area/ragged-q4-${previous:0:12}-$soc-$abi"
+    if [[ -s "$prior_root/build/dependencies.json" && $(git -C "$prior_root" rev-parse HEAD) == "$previous" ]] &&
+       git -C "$repo" diff --quiet "$previous" "$launcher" -- csrc python scripts \
+           tests/operators/lifetch/support/{build_native_li_v2.py,native_li_v2.cpp,ragged_build.py,ragged_fetch_markers.patch}; then
+        root=$prior_root
+        runtime=$previous
+        break
     fi
+done
+same_measurement=(tests/operators/lifetch/support/{ragged_inputs,ragged_common.py,ragged_serial.py,native_li_v2.py,qli_v2_profile.py,performance.py,execution.py,workloads.py})
+prior_run="$work/peer-baseline/${study}-${scored}-npu$card-$boot"
+if [[ -d $prior_run ]] && git -C "$repo" diff --quiet "$scored" "$launcher" -- "${same_measurement[@]}" \
+        tests/operators/lifetch/support/{ragged_fused.py,ragged_clocks.py,v2_bench.py}; then
+    export RAGGED_REPLAY_ORIGIN=$prior_run
+fi
+prior_run="$work/peer-baseline/${study}-${original}-npu$card-$boot"
+if [[ -d $prior_run ]] && git -C "$repo" diff --quiet "$original" "$launcher" -- "${same_measurement[@]}"; then
+    export RAGGED_SERIAL_ORIGIN=$prior_run
 fi
 exec 8>"$root.lock"
 flock 8

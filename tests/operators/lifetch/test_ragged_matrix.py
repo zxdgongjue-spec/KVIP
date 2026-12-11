@@ -15,6 +15,7 @@ def test_complete_graph_matrix_and_resumption(tmp_path, monkeypatch):
     specs = json.loads((matrix.case_input.HERE / 'miss_counts.json').read_text())
     fixtures = {(s['case'], s['target_pct']): dict(**s, fixture_key='fixture', owners=list(range(s['bs'])))
                 for s in specs}
+    monkeypatch.setattr(matrix, 'before_attempt', lambda **kwargs: None)
     monkeypatch.setattr(matrix, 'prepare', lambda _: fixtures)
     monkeypatch.setattr(matrix, 'cpu_prefix', lambda: [])
     monkeypatch.setattr(matrix, 'local_service', lambda *args: nullcontext('127.0.0.1:1'))
@@ -81,7 +82,7 @@ def test_complete_graph_matrix_and_resumption(tmp_path, monkeypatch):
         matrix.atomic_json(previous / relative / 'verified.json',
                            item | dict(test_sha=old_sha, li_v2_provider=str(binary),
                                        li_v2_provider_sha256=hashlib.sha256(binary.read_bytes()).hexdigest()))
-        matrix.atomic_json(previous / relative / 'job.json', dict(kvaf_root=str(args.kvaf_root)))
+        matrix.atomic_json(previous / relative / 'job.json', dict(kvaf_root=str(args.kvaf_root), products={}))
         receipt_path.unlink()
     matrix.execute(args)
     assert calls == [('A', 5, 1, 'fused')]
@@ -91,3 +92,69 @@ def test_complete_graph_matrix_and_resumption(tmp_path, monkeypatch):
     binary.write_bytes(b'new-provider')
     matrix.execute(args)
     assert calls == [('A', 5, 1, 'serial')]
+
+    # Recreate B20's interruption immediately after its 70th confirmed graph.
+    # An incomplete worker output is not a checkpoint. A different card,
+    # block, fixture, or boot cannot supply one even if the filenames match.
+    source = tmp_path / 'scored'
+    monkeypatch.setenv('RAGGED_REPLAY_ORIGIN', str(source))
+    monkeypatch.delenv('RAGGED_SERIAL_ORIGIN')
+    cells = list(matrix.schedule())
+    for i, (case, rate, block, arm) in enumerate(cells):
+        relative = Path(case) / f'miss{rate:02d}' / f'block{block}' / arm
+        live = tmp_path / relative / 'verified.json'
+        data = json.loads(live.read_text()) if live.exists() else reused
+        live.unlink(missing_ok=True)
+        data = dict(data, test_sha='fa0f44b50bf480702331177a887d34171601e6f8',
+                    li_v2_provider=str(binary), li_v2_provider_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
+        old_folder = source / relative
+        if i < 70 or i >= 71:
+            if i >= 71:
+                data['physical_npu'] = 7
+            matrix.atomic_json(old_folder / 'verified.json', data)
+            matrix.atomic_json(old_folder / 'job.json', dict(kvaf_root=str(args.kvaf_root), products={}))
+        else:
+            matrix.atomic_json(old_folder / 'worker.json', data)
+    calls.clear()
+    matrix.execute(args)
+    assert calls == cells[70:]
+    summary = json.loads((tmp_path / 'ragged_q4_results.json').read_text())
+    assert all(Path(item['source_receipt']).is_file() for item in summary['results'][:70])
+    assert all('source_receipt' not in item for item in summary['results'][70:])
+
+
+@pytest.mark.parametrize('exit_codes,success', [([75, 0], True), ([1], False), ([75, 75], False)])
+def test_only_retry_device_oom_in_a_fresh_session(tmp_path, monkeypatch, exit_codes, success):
+    from contextlib import contextmanager
+    events = []
+    ident = dict(physical_npu=0, device=0, bs=32, case='E', rate=15, block=2, arm='clocks')
+    returned = {'checked_calls': 10}
+    codes = iter(exit_codes)
+
+    @contextmanager
+    def service(*args):
+        events.append('open')
+        try:
+            yield 'localhost:12345'
+        finally:
+            events.append('closed')
+
+    def worker(*args, **kwargs):
+        code = next(codes)
+        kwargs['stdout'].write(f'exit {code}'.encode())
+        if code == 0:
+            matrix.atomic_json(tmp_path / 'worker.json', returned)
+        return SimpleNamespace(returncode=code)
+
+    monkeypatch.setattr(matrix, 'before_attempt', lambda **kwargs: events.append('probe'))
+    monkeypatch.setattr(matrix, 'local_service', service)
+    monkeypatch.setattr(matrix.subprocess, 'run', worker)
+    args = tmp_path, [], tmp_path, tmp_path, ident, {}
+    if success:
+        assert matrix.run_new_arm(*args) == returned
+    else:
+        with pytest.raises(RuntimeError, match='E/15/clocks failed'):
+            matrix.run_new_arm(*args)
+        assert not (tmp_path / 'worker.json').exists()
+    assert events == ['probe', 'open', 'closed'] * len(exit_codes)
+    assert len(list(tmp_path.glob('worker.oom.*.log'))) == int(exit_codes[0] == 75)

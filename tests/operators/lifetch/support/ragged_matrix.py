@@ -13,16 +13,19 @@ import socket
 import subprocess
 import sys
 import time
+import traceback
 from types import SimpleNamespace
 
 import numpy as np
 
+from ragged_hbm import before_attempt
 from ragged_inputs import build_cases, case_input
 from reporting import atomic_json
 
 SUPPORT = Path(__file__).resolve().parent
 RATES = (5, 10, 15, 20)
 CALLS = 10
+WORKER_HBM_OOM = 75
 
 
 def schedule():
@@ -168,7 +171,40 @@ def worker(args):
         from ragged_fused import run_diagnostic as run
     else:
         from ragged_fused import run
-    atomic_json(folder / 'worker.json', run(cfg, rows, folder))
+    try:
+        result = run(cfg, rows, folder)
+    except Exception as error:
+        import torch
+        if isinstance(error, torch.OutOfMemoryError) and 'npu out of memory' in str(error).lower():
+            traceback.print_exc()
+            raise SystemExit(WORKER_HBM_OOM) from None
+        raise
+    atomic_json(folder / 'worker.json', result)
+
+
+def run_new_arm(sdk, prefix, folder, root, ident, products):
+    """Each attempt owns its worker and local KVAF process, outside the timed graph."""
+    log = folder / 'worker.log'
+    job = folder / 'job.json'
+    receipt = folder / 'worker.json'
+    for attempt in (1, 2):
+        before_attempt(card=ident['physical_npu'], device=ident['device'], batch=ident['bs'], arm=ident['arm'])
+        receipt.unlink(missing_ok=True)
+        with local_service(sdk, prefix, folder) as server:
+            atomic_json(job, dict(**ident, root=str(root), kvaf_root=str(sdk), server=server, products=products))
+            with log.open('wb') as stream:
+                proc = subprocess.run([sys.executable, '-B', __file__, 'worker', '--job', str(job)],
+                                      stdout=stream, stderr=subprocess.STDOUT, cwd=folder)
+        if proc.returncode == 0:
+            return json.loads(receipt.read_text())
+        if proc.returncode == WORKER_HBM_OOM and attempt == 1:
+            saved = folder / f'worker.oom.{time.time_ns()}.log'
+            log.rename(saved)
+            print(f'RETRY_HBM physical_NPU={ident["physical_npu"]} case={ident["case"]} '
+                  f'miss={ident["rate"]} block={ident["block"]} arm={ident["arm"]} log={saved}', flush=True)
+            continue
+        print('\n'.join(log.read_text(errors='replace').splitlines()[-22:]), file=sys.stderr)
+        raise RuntimeError(f'{ident["case"]}/{ident["rate"]}/{ident["arm"]} failed ({proc.returncode}); log={log}')
 
 
 def execute(args):
@@ -187,9 +223,12 @@ def execute(args):
                     '--output', str(products_path)], check=True,
                    env=dict(os.environ, PYTHONPATH=str(build_entry.parent) + os.pathsep + os.environ.get('PYTHONPATH', '')))
     products = json.loads(products_path.read_text())
-    source = os.environ.get('RAGGED_SERIAL_ORIGIN')
+    sources = [(Path(path), sha, serial_only) for env, sha, serial_only in (
+        ('RAGGED_REPLAY_ORIGIN', 'fa0f44b50bf480702331177a887d34171601e6f8', False),
+        ('RAGGED_SERIAL_ORIGIN', '4bee2640d08e0f4ef25cad4ae781a6f929b3e36c', True),
+    ) if (path := os.environ.get(env))]
     provider = provider_digest = None
-    if source:
+    if sources:
         from native_li_v2 import _digest
         provider = (root / 'li-v2-provider.txt').read_text()
         provider_digest = _digest(provider)
@@ -205,18 +244,25 @@ def execute(args):
         folder.mkdir(parents=True, exist_ok=True)
         verified = folder / 'verified.json'
         archived = None
-        if source and arm == 'serial' and not verified.is_file():
-            prior = Path(source) / folder.relative_to(root) / 'verified.json'
-            if prior.is_file():
-                old = json.loads(prior.read_text())
-                prior_ident = dict(ident, test_sha='4bee2640d08e0f4ef25cad4ae781a6f929b3e36c')
-                job = json.loads(prior.with_name('job.json').read_text())
-                if (all(old.get(k) == v for k, v in prior_ident.items())
-                        and job.get('kvaf_root') == str(sdk) and old.get('li_v2_provider') == provider
-                        and old.get('li_v2_provider_sha256') == provider_digest):
-                    check(old, spec, arm)
-                    archived = old | {'source_receipt': str(prior)}
-                    print(f'REUSED_SERIAL {name} miss={rate} block={block} file={prior}', flush=True)
+        for source, sha, serial_only in sources:
+            if verified.is_file() or (serial_only and arm != 'serial'):
+                continue
+            prior = source / folder.relative_to(root) / 'verified.json'
+            if not prior.is_file():
+                continue
+            old = json.loads(prior.read_text())
+            job = json.loads(prior.with_name('job.json').read_text())
+            prior_ident = dict(ident, test_sha=sha)
+            if (not all(old.get(k) == v for k, v in prior_ident.items()) or job.get('kvaf_root') != str(sdk)
+                    or job.get('products') != products):
+                continue
+            if arm == 'serial' and (old.get('li_v2_provider') != provider or
+                                    old.get('li_v2_provider_sha256') != provider_digest):
+                continue
+            check(old, spec, arm)
+            archived = old | {'source_receipt': str(prior)}
+            print(f'REUSED {name} miss={rate} block={block} arm={arm} file={prior}', flush=True)
+            break
         if archived is not None:
             item = archived
         elif verified.is_file():
@@ -227,19 +273,7 @@ def execute(args):
             print(f'REUSED {name} miss={rate} block={block} arm={arm}', flush=True)
         else:
             print(f'CASE_BEGIN {name} BS={spec["bs"]} miss={rate} block={block} arm={arm}', flush=True)
-            receipt = folder / 'worker.json'
-            receipt.unlink(missing_ok=True)
-            with local_service(sdk, prefix, folder) as server:
-                job = folder / 'job.json'
-                atomic_json(job, dict(**ident, root=str(root), kvaf_root=str(sdk), server=server, products=products))
-                log = folder / 'worker.log'
-                with log.open('wb') as f:
-                    proc = subprocess.run([sys.executable, '-B', __file__, 'worker', '--job', str(job)],
-                                          stdout=f, stderr=subprocess.STDOUT, cwd=folder)
-                if proc.returncode:
-                    print('\n'.join(log.read_text(errors='replace').splitlines()[-22:]), file=sys.stderr)
-                    raise RuntimeError(f'{name}/{rate}/{arm} failed ({proc.returncode}); log={log}')
-            item = dict(**ident, **json.loads(receipt.read_text()))
+            item = dict(**ident, **run_new_arm(sdk, prefix, folder, root, ident, products))
             check(item, spec, arm)
             atomic_json(verified, item | {'actual_miss_pct': 100 * sum(map(sum, item['misses_per_call'])) /
                                           (CALLS * spec['union']), 'union_per_call': spec['union'],
