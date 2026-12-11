@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import os
 import subprocess
 from pathlib import Path
 
@@ -62,6 +63,12 @@ def build_libraries(*, cache_dir, cann, soc, headers=None, operator="lifetch", j
     )
     if operator == "lifetch":
         options["KVAF_INCLUDE"] = str(headers)
+    if operator == "lifetchv2":
+        # Include the experiment in the build key so A/B runs cannot reuse the other bridge.
+        b1 = os.environ.get("KVIP_LIFETCHV2_BLOCK_SELECT_B1", "0")
+        if b1 not in ("0", "1"):
+            raise ValueError("KVIP_LIFETCHV2_BLOCK_SELECT_B1 must be 0 or 1")
+        options["KVIP_LIFETCHV2_BLOCK_SELECT_B1"] = "ON" if b1 == "1" else "OFF"
     digest = hashlib.sha256(json.dumps(options, sort_keys=True).encode())
     for relative in (
         "version.info",

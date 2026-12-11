@@ -3,6 +3,7 @@
 
 import ctypes
 import hashlib
+import json
 import struct
 import sys
 
@@ -695,7 +696,21 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if not torch.equal(final_map[row], expected_map) or not torch.equal(final_inverse[row], expected_inverse):
                 raise AssertionError(f"row {row} committed inconsistent token and slot maps")
         fused = timing_summary(times)
-        publish_v2(fused, counts, prefetch_summary)
+        # Outside graph timing. Hash each ordered ID vector because score-only
+        # validation accepts a different tie order. Never hash uninitialized padding.
+        evidence = None
+        if diagnostic_folder is not None and config.level == 3:
+            score_hash = hashlib.sha256()
+            id_hashes = []
+            for row in range(batch):
+                for q in range(QUERIES):
+                    score_hash.update(sortable_scores[row, q, :visible[row, q]].numpy().tobytes())
+                    id_hashes.append(hashlib.sha256(selected[row, q].numpy().tobytes()).hexdigest())
+            build_options = json.loads(config.library.with_name("complete.json").read_text())
+            evidence = dict(block_select_b1=build_options.get("KVIP_LIFETCHV2_BLOCK_SELECT_B1"),
+                            bridge_sha256=digest, visible_scores_sha256=score_hash.hexdigest(),
+                            ordered_topk_sha256=id_hashes)
+        publish_v2(fused, counts, prefetch_summary, evidence)
         graph.reset()
         graph = None
         if diagnostic_folder is not None:
@@ -997,7 +1012,9 @@ def run_v2_bench(config, directory):
                           replay_protocol="independent captured residency per round",
                           kv_payload="deterministic C8 KV for captured logical pages")
 
-        def publish_v2(timing, counts, prefetch_summary=None):
+        def publish_v2(timing, counts, prefetch_summary=None, evidence=None):
+            if evidence is not None:
+                report["topk_evidence"] = evidence
             report["timing"]["prototype_with_update"] = timing
             report["v2_misses"] = counts
             if prefetch_summary is not None:
