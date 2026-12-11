@@ -93,21 +93,68 @@ def test_selected_mapping_and_payload_on_retained_replay():
         replay(1, 1)
 
 
-def test_compare_requires_matching_inputs_results_and_complete_samples():
-    records = [dict(arm=arm, identity={"data": "donor"}, correctness="PASS", retained_gets=0,
-                    checked=[{"counts": [2, 3], "result_sha256": "content"} for _ in range(CALLS)],
+def comparison_records(*, logical=False):
+    records = [dict(arm=arm, identity={"batch": 2, "data": "donor"}, correctness="PASS", retained_gets=0,
+                    checked=[{"counts": [2, 3], "result_sha256": "a" * 64} for _ in range(CALLS)],
                     reads=5, payload_bytes=5 * 656, timing={"samples_us": [t] * CALLS})
                for arm, t in zip(ARMS, [90., 70., 50.])]
+    if logical:
+        fields = ("selected_sha256", "logical_kv_sha256", "topk_order_sha256", "physical_slots_sha256")
+        for record in records:
+            record["query_evidence"] = [[[dict.fromkeys(fields, "b" * 64) for _ in range(4)]
+                                          for _ in range(2)] for _ in range(CALLS)]
+            record["cache_evidence"] = [["c" * 64] * 2 for _ in range(CALLS)]
+    return records
+
+
+def test_compare_requires_matched_workload_and_complete_samples():
+    records = comparison_records()
     result = compare(records)
+    assert result["logical_output_match"] == "MATCH"
     assert result["saved_mean_us"] == {"ccu-fixed": 20., "ccu": 40.}
     assert result["ccu_fixed_minus_ccu_us"] == 20.
     for key, value in [("identity", {}), ("checked", []), ("retained_gets", 5),
                        ("reads", 4), ("timing", {"samples_us": [1.]})]:
         mismatch = deepcopy(records)
         mismatch[1][key] = value
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="ccu-fixed"):
             compare(mismatch)
-    mismatched_final = deepcopy(records)
-    mismatched_final[2]["checked"][-1]["result_sha256"] = "different"
-    with pytest.raises(ValueError, match="differs"):
-        compare(mismatched_final)
+    records[2]["checked"][-1]["counts"] = [3, 2]
+    with pytest.raises(ValueError, match="ccu: GET count differs at replay 10, row 1"):
+        compare(records)
+
+
+def test_legacy_raw_difference_reports_timing_without_asserting_equivalence():
+    records = comparison_records()
+    records[1]["checked"][-1]["result_sha256"] = "d" * 64
+    result = compare(records)
+    assert result["correctness"] == "INCONCLUSIVE"
+    assert result["per_arm_correctness"] == "PASS"
+    assert result["logical_output_match"] == "UNVERIFIED_LEGACY"
+    assert result["output_checks"]["ccu-fixed"]["unverified_legacy_replays"] == [10]
+    assert result["timing"]["ccu-fixed"]["mean_us"] == 70
+
+
+def test_compare_accepts_query_reordering_and_live_slot_permutations():
+    records = comparison_records(logical=True)
+    arm = records[1]
+    arm["checked"][-1]["result_sha256"] = "d" * 64
+    query = arm["query_evidence"][-1][1][3]
+    query["topk_order_sha256"] = "e" * 64
+    query["physical_slots_sha256"] = "f" * 64
+    result = compare(records)
+    assert result["correctness"] == "PASS"
+    assert result["output_checks"]["ccu-fixed"] == dict(raw_digest_diff_replays=[10], unverified_legacy_replays=[],
+                                                          reordered_queries=1, remapped_queries=1)
+    for field in ("selected_sha256", "logical_kv_sha256"):
+        old = query[field]
+        query[field] = "0" * 64
+        with pytest.raises(ValueError, match=f"{field} differs from aiv at replay 10, row 2, Q4"):
+            compare(records)
+        query[field] = old
+    arm["cache_evidence"][-1][1] = "0" * 64
+    with pytest.raises(ValueError, match="live cache token/KV digest differs from aiv at replay 10, row 2"):
+        compare(records)
+    del arm["cache_evidence"]
+    with pytest.raises(ValueError, match="ccu-fixed: incomplete logical evidence"):
+        compare(records)

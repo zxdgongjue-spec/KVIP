@@ -1,11 +1,74 @@
 #!/usr/bin/env bash
 # Compare embedded AIV GET with a device-produced CCU gather in one LIFetch graph.
 set -Eeuo pipefail
-card=${1:?usage: bash tests/operators/lifetch/b16_ccu.sh PHYSICAL_NPU}
-[[ "$card" =~ ^[0-7]$ ]] || { echo "PHYSICAL_NPU must be 0..7" >&2; exit 2; }
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
 support="$repo/tests/operators/lifetch/support"
 work=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
+probe="$support/b16_ccu_probe.py"
+export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+usage() {
+    echo "Usage: bash $0 PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR" >&2
+    exit 2
+}
+find_python() {
+    local modules=$1 candidate
+    for candidate in "${PEER_REPLAY_PYTHON:-}" "$work/peer-baseline/python-da318bdb/bin/python" /usr/local/python3.12.13/bin/python3 "$(command -v python3 || true)"; do
+        if [[ -x "$candidate" ]] && "$candidate" -c "$modules" >/dev/null 2>&1; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+mode=
+case ${1:-} in
+    --compare|--resume)
+        [[ $# == 2 ]] || usage
+        mode=$1
+        if [[ $2 == /* ]]; then
+            prior=$2
+        elif [[ $2 =~ ^b16-lifetch-ccu-npu[0-7]\.[[:alnum:]]+$ ]]; then
+            prior="$work/$2"
+        else
+            echo "Specify an absolute run directory or its exact b16-lifetch-ccu-npuN.* basename" >&2
+            exit 2
+        fi
+        [[ -d "$prior" ]] || { echo "Run directory missing: $prior" >&2; exit 1; }
+        prior=$(cd "$prior" && pwd)
+        for arm in aiv ccu-fixed ccu; do
+            [[ -s "$prior/$arm.json" ]] || { echo "Missing result: $prior/$arm.json" >&2; exit 1; }
+        done
+        py=$(find_python 'import numpy') || { echo "Comparison requires Python with NumPy; set PEER_REPLAY_PYTHON" >&2; exit 1; }
+        compare_args=(compare "$prior/aiv.json" "$prior/ccu-fixed.json" "$prior/ccu.json" --out "$prior/compare.json")
+        if [[ $mode == --resume ]]; then compare_args+=(--require-logical-match); fi
+        if "$py" "$probe" "${compare_args[@]}"; then
+            echo "COMPARE_JSON=$prior/compare.json"
+            exit 0
+        else
+            rc=$?
+            if [[ $mode != --resume || $rc != 3 ]]; then exit "$rc"; fi
+        fi
+
+        # Only incomplete legacy comparison evidence can fall through to a new measurement.
+        [[ -r "$prior/run.log" ]] || { echo "Cannot resume without $prior/run.log" >&2; exit 1; }
+        card=$(awk '/^PHYSICAL_NPU=/ { n++; print $1 } END { if (n != 1) exit 1 }' "$prior/run.log") ||
+            { echo "Expected one PHYSICAL_NPU record in $prior/run.log" >&2; exit 1; }
+        card=${card#PHYSICAL_NPU=}
+        [[ "$card" =~ ^[0-7]$ ]] || { echo "Invalid recorded physical NPU: $card" >&2; exit 1; }
+        archived_card=$("$py" -c 'import json, sys; print(json.load(open(sys.argv[1]))["identity"]["physical_npu"])' "$prior/aiv.json")
+        [[ "$archived_card" == "$card" ]] || { echo "Archived NPU $archived_card differs from log NPU $card" >&2; exit 1; }
+        snapshot=$(awk '/^INPUT G7 Q4 BS20 donor_phase=2 snapshot=/ {
+            sub(/^INPUT G7 Q4 BS20 donor_phase=2 snapshot=/, ""); print; n++
+        } END { if (n != 1) exit 1 }' "$prior/run.log") ||
+            { echo "Expected one G7 BS20 donor_phase=2 snapshot in $prior/run.log" >&2; exit 1; }
+        [[ -n "$snapshot" && -e "$snapshot" ]] || { echo "Recorded snapshot is missing: $snapshot" >&2; exit 1; }
+        export CCU_LIFETCH_INPUT="$snapshot"
+        echo "RESUME previous=$prior physical_NPU=$card snapshot=$snapshot"
+        ;;
+    [0-7]) [[ $# == 1 ]] || usage; card=$1 ;;
+    *) usage ;;
+esac
 mkdir -p "$work"
 run=$(mktemp -d "$work/b16-lifetch-ccu-npu$card.XXXXXX")
 echo "RUN_LOG=$run/run.log"
@@ -23,15 +86,8 @@ if [[ -r "$root/set_env.sh" ]]; then
     set -u
 fi
 export ASCEND_HOME_PATH="$root" ASCEND_CANN_PACKAGE_PATH="$root"
-export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-py=
-for candidate in "${PEER_REPLAY_PYTHON:-}" "$work/peer-baseline/python-da318bdb/bin/python" /usr/local/python3.12.13/bin/python3 "$(command -v python3)"; do
-    if [[ -x "$candidate" ]] && "$candidate" -c 'from hashlib import file_digest; import numpy, torch, torch_npu, acl' >/dev/null 2>&1; then
-        py="$candidate"
-        break
-    fi
-done
-[[ -n "$py" ]] || { echo "Need serving Python 3.11+ with numpy, torch, torch_npu and acl; set PEER_REPLAY_PYTHON" >&2; exit 1; }
+py=$(find_python 'from hashlib import file_digest; import numpy, torch, torch_npu, acl') ||
+    { echo "Need serving Python 3.11+ with numpy, torch, torch_npu and acl; set PEER_REPLAY_PYTHON" >&2; exit 1; }
 
 export PYTHONPATH="$repo/python:$support${PYTHONPATH:+:$PYTHONPATH}"
 stage=input
@@ -163,7 +219,6 @@ fi
 export KVAF_CCU_EXEC_MODE=loop KVAF_CCU_RESOLVER=aiv KVAF_CCU_PIPELINE=1 KVAF_CCU_AIV_CORES=2 KVAF_CCU_WORKERS=0
 export KVAF_CCU_VERBOSE=1
 
-probe="$support/b16_ccu_probe.py"
 args=(--snapshot "$snapshot" --group 7 --batch 20 --donor-phase 2 --kvaf-root "$src" --peer "$peer" --device 0)
 echo "TEST kvip=$(git -C "$repo" rev-parse HEAD) kvaf=$revision peer=$peer physical_NPU=$card"
 for arm in aiv ccu-fixed ccu; do
@@ -180,5 +235,19 @@ for arm in aiv ccu-fixed ccu; do
     fi
 done
 stage=compare
-"$py" "$probe" compare "$run/aiv.json" "$run/ccu-fixed.json" "$run/ccu.json" --out "$run/compare.json"
+compare_args=(compare "$run/aiv.json" "$run/ccu-fixed.json" "$run/ccu.json" --out "$run/compare.json")
+if [[ ${mode:-} == --resume ]]; then
+    "$py" - "$prior/aiv.json" "$run/aiv.json" <<'PYTHON'
+import json
+import sys
+
+with open(sys.argv[1]) as old, open(sys.argv[2]) as new:
+    old_input = json.load(old)["identity"]["operands_sha256"]
+    new_input = json.load(new)["identity"]["operands_sha256"]
+if old_input != new_input:
+    raise SystemExit("Resumed snapshot operands differ from the archived run")
+PYTHON
+    compare_args+=(--require-logical-match)
+fi
+"$py" "$probe" "${compare_args[@]}"
 echo "COMPLETE RUN_LOG=$run/run.log"
