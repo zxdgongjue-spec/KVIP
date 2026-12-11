@@ -18,6 +18,11 @@ struct SfaHandoff {
     uint32_t rows = 0;
     uint32_t fetchLanes = 0;
     uint32_t scoreCores = 0;
+    uint32_t liCores = 0;
+
+    __aicore__ uint32_t AssignedQuery(uint32_t core, uint32_t wave) const {
+        return SfaAssignedQuery(rows * kSfaQueries, liCores, scoreCores, core, wave);
+    }
 
     __aicore__ uint32_t Read(uint32_t line) const {
         using namespace AscendC;
@@ -56,6 +61,7 @@ struct SfaHandoff {
             GlobalTensor<uint64_t> times;
             times.SetGlobalBuffer(trace + (query * 2 + GetSubBlockIdx()) * kSfaTraceWordsPerVector);
             times.SetValue(phase, GetSystemCycle());
+            if (phase == 2) times.SetValue(4, GetBlockIdx() / kVectorsPerCube + 1);
             DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE,
                 DcciDst::CACHELINE_OUT>(times[0]);
         }

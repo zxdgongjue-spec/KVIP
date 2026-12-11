@@ -42,6 +42,14 @@ def test_sfa_trace_rotates_requests_and_extends_chart(tmp_path):
             overlap["q_finished_before_cq"], overlap["cq_to_last_sfa"]) == (3, 8, 5, 3)
 
 
+def test_sfa_trace_uses_device_core_assignment():
+    from v2_bench import decode_sfa_trace
+
+    stamps = [[[110, 120, 130, 0, 2], [111, 121, 131, 0, 2]]]
+    tasks = decode_sfa_trace(stamps, cores=3, origin=100)
+    assert [task["core"] for task in tasks] == [1, 1]
+
+
 def test_fetch_receipt_provides_cq_inside_submit_gap():
     from v2_bench import attach_fetch_timeline
 

@@ -103,7 +103,8 @@ def decode_sfa_trace(traces, cores, origin):
             if not (origin <= wait <= start <= end and end):
                 raise ValueError(f"Invalid SFA timestamps for Q{query + 1}, AIV half {subcore}: {stamps[:3]}")
             entry = stamps[3] if len(stamps) > 3 else 0
-            tasks.append(dict(init_at=entry - origin if entry else None, core=query % cores, subcore=subcore, request=query // QUERIES + 1,
+            core = stamps[4] - 1 if len(stamps) > 4 and stamps[4] else query % cores
+            tasks.append(dict(init_at=entry - origin if entry else None, core=core, subcore=subcore, request=query // QUERIES + 1,
                               q=query % QUERIES + 1, wait=wait - origin, start=start - origin,
                               end=end - origin))
     return tasks

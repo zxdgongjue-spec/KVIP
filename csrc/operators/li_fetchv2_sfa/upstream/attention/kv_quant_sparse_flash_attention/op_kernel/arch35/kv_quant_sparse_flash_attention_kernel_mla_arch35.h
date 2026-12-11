@@ -233,8 +233,9 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
 #endif
     if (streaming.state) {
         usedCoreNum = streaming.scoreCores;
-        constInfo.bN2Start = aicIdx / lifetchv2::kSfaQueries;
-        constInfo.gS1Start = aicIdx % lifetchv2::kSfaQueries;
+        const uint32_t firstQuery = streaming.AssignedQuery(aicIdx, 0);
+        constInfo.bN2Start = firstQuery / lifetchv2::kSfaQueries;
+        constInfo.gS1Start = firstQuery % lifetchv2::kSfaQueries;
         constInfo.bN2End = streaming.rows - 1;
         constInfo.gS1End = lifetchv2::kSfaQueries - 1;
     } else {
@@ -649,7 +650,8 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
     int64_t taskId = 0;
     bool notLast = true;
     int64_t multiCoreInnerIdx = 1;
-    uint32_t nextAssignedQuery = aicIdx;
+    uint32_t wave = 0;
+    uint32_t nextAssignedQuery = streaming.state ? streaming.AssignedQuery(aicIdx, wave) : 0;
     for (int64_t qsfaBnIdx = qsfaBN2StartIdx; qsfaBnIdx < bN2EndIdx; qsfaBnIdx++) {
         bool lastBN = (qsfaBnIdx == bN2EndIdx - 1);
         runParam.boIdx = qsfaBnIdx;
@@ -680,7 +682,7 @@ __aicore__ inline void KvQuantSparseFlashAttentionMla<CubeBlockType, VecBlockTyp
                 const uint32_t query = qsfaBnIdx * lifetchv2::kSfaQueries + gS1Index;
                 if (streaming.state) {
                     if (query != nextAssignedQuery) continue;
-                    nextAssignedQuery += streaming.scoreCores;
+                    nextAssignedQuery = streaming.AssignedQuery(aicIdx, ++wave);
                 }
                 this->ComputeAxisIdxByBnAndGs1(qsfaBnIdx, gS1Index, runParam);
                 bool s1NoNeedCalc =

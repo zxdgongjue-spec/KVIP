@@ -74,6 +74,25 @@ LIFETCH_V2_DEVICE inline bool MakeRoundSchedule(uint32_t batch, uint32_t request
     return true;
 }
 
+// Give every LI core the balanced wave count before assigning the remainder
+// to the later-starting Post cores. Insert Post waves after LI waves 2, 3, ...
+LIFETCH_V2_DEVICE inline uint32_t SfaAssignedQuery(uint32_t queries, uint32_t liCores,
+    uint32_t cores, uint32_t core, uint32_t wave) {
+    const uint32_t liWaves = (queries + cores - 1) / cores;
+    const uint32_t liCapacity = liCores * liWaves;
+    const uint32_t postQueries = queries > liCapacity ? queries - liCapacity : 0;
+    const uint32_t postCores = cores - liCores;
+    if (core < liCores) {
+        if (wave >= liWaves) return queries;
+        const uint32_t precedingPost = wave > 1 ? (wave - 1) * postCores : 0;
+        return wave * liCores + core + (precedingPost < postQueries ? precedingPost : postQueries);
+    }
+    const uint32_t offset = wave * postCores + core - liCores;
+    if (offset >= postQueries) return queries;
+    const uint32_t precedingLiWaves = wave + 2 < liWaves ? wave + 2 : liWaves;
+    return precedingLiWaves * liCores + offset;
+}
+
 struct ScoreRow {
     uint32_t row;
     uint32_t tiles;
