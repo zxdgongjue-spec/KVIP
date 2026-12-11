@@ -1408,7 +1408,7 @@ def collect_replay(torch, state, graph, sequence, validate, config, folder):
                 trace_path=str(trace_path))
 
 
-def account_native(events, name, elapsed):
+def account_native(events, name, elapsed, *, with_sfa=False):
     """Attribute native graph kernels by explicit names, never launch order.
 
     LIDU already includes descriptor/address preparation. Unknown kernels remain
@@ -1429,6 +1429,8 @@ def account_native(events, name, elapsed):
             'kvafexecutebatchgetaivkernelv2',
         ),
     }
+    if with_sfa:
+        aliases['sfa'] = ('kvquantsparseflashattention',)
     for event in events:
         if event.get('ph') != 'X':
             continue

@@ -370,13 +370,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     binary_root = config.kvaf_root / "build-npu" / "bin"
 
     def create_runtime(*, fused=True):
+        fetch_resources = dict(cores=fetch_cores, jettys=fetch_jettys) if fused else {}
         return kvaf.NpuRuntime(
             batch_get_token_bytes=TOKEN_BYTES, batch_get_tokens_per_block=PAGE,
             device_id=config.device, transport_mode="urma", default_get=get, default_put=put,
             get_resources=[(get, kvaf.ExecutionResources(
-                cores=fetch_cores if fused else (2 if mixed else lanes),
-                jettys=fetch_jettys if fused else (2 if mixed else 1),
-                kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o")))],
+                kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o"), **fetch_resources))],
             put_resources=[(put, kvaf.ExecutionResources(
                 cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_put_kernels.o")))],
         )
@@ -1131,7 +1130,8 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
         torch.npu.current_stream().synchronize()
         folder = diagnostic_folder / "serial"
         try:
-            profile_graph_batch(torch, graph, calls=1, folder=folder, serial=True)
+            profile_graph_batch(torch, graph, calls=1, folder=folder, serial=True,
+                                with_sfa=attention is not None)
         except ValueError as error:
             atomic_json(folder / "profile_error.json", dict(error=str(error)))
         verify()
