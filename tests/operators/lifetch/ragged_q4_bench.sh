@@ -125,11 +125,30 @@ export RAGGED_DEVICE
 [[ $soc == Ascend950* ]] || { echo "Expected Ascend950, found '$soc'"; exit 1; }
 export SOC_VERSION=$soc
 abi=$("$py" -c 'import hashlib,sys,torch,torch_npu; print(hashlib.sha256(repr((sys.executable,sys.version,torch.__version__,torch_npu.__version__,sys.argv[1])).encode()).hexdigest()[:12])' "$cann")
+previous=4bee2640d08e0f4ef25cad4ae781a6f929b3e36c
 root="$area/ragged-q4-${launcher:0:12}-$soc-$abi"
+reader=$root
+runtime=$launcher
+prior_root="$area/ragged-q4-${previous:0:12}-$soc-$abi"
+prior_run="$work/peer-baseline/${study}-${previous}-npu$card-$boot"
+unset RAGGED_SERIAL_ORIGIN
+# Reuse the native checkout in place. CMake, the venv and custom OPP record absolute paths.
+if [[ -s "$prior_root/build/dependencies.json" && $(git -C "$prior_root" rev-parse HEAD) == "$previous" ]] &&
+   git -C "$repo" diff --quiet "$previous" "$launcher" -- csrc python scripts \
+       tests/operators/lifetch/support/{build_native_li_v2.py,native_li_v2.cpp,ragged_build.py,ragged_fetch_markers.patch}; then
+    root=$prior_root
+    runtime=$previous
+    if [[ -d $prior_run ]] && git -C "$repo" diff --quiet "$previous" "$launcher" -- \
+            tests/operators/lifetch/support/{ragged_inputs,ragged_common.py,ragged_serial.py,native_li_v2.py,qli_v2_profile.py,performance.py,execution.py,workloads.py}; then
+        export RAGGED_SERIAL_ORIGIN=$prior_run
+    fi
+fi
 exec 8>"$root.lock"
 flock 8
-if [[ ! -e $root ]]; then git -C "$repo" worktree add -q --detach "$root" "$launcher"; fi
-[[ $(git -C "$root" rev-parse HEAD) == "$launcher" ]]
+if [[ ! -e $reader ]]; then git -C "$repo" worktree add -q --detach "$reader" "$launcher"; fi
+[[ $(git -C "$reader" rev-parse HEAD) == "$launcher" && $(git -C "$root" rev-parse HEAD) == "$runtime" ]]
+git -C "$reader" diff --exit-code HEAD -- tests/operators/lifetch
+printf 'REPLAY_SOURCE=%s NATIVE_BUILD_SOURCE=%s\n' "$reader" "$root"
 git -C "$root" diff --exit-code HEAD -- csrc python scripts tests/operators/lifetch
 cd "$root"
 # Import the chosen Python's packages without executing its foreign KVIP
@@ -240,7 +259,7 @@ CMAKE
     return 1
 }
 select_replay_cmake
-support=$root/tests/operators/lifetch/support
+support=$reader/tests/operators/lifetch/support
 export CACHEOS_LI_V2_BRIDGE="$root/build/libqli_v2.so" CACHEOS_LI_V2_CANN="$cann"
 if [[ ! -s "$CACHEOS_LI_V2_BRIDGE" ]]; then
     "$PYTHON" -B "$support/build_native_li_v2.py" --cann "$cann" --output "$CACHEOS_LI_V2_BRIDGE"
@@ -302,7 +321,7 @@ git -C "$root" diff --exit-code "$native" -- csrc python scripts
 source "$root/scripts/env.sh"
 export PYTHONPATH="$support:$lidu:$PYTHONPATH"
 check_lidu
-"$PYTHON" -B -P - "$root" "$sdk" <<'PY'
+"$PYTHON" -B -P - "$root" "$sdk" "$out" <<'PY'
 import sys
 from pathlib import Path
 import kvip, kvaf
@@ -314,8 +333,9 @@ import torch_npu
 import nanovllm_dsa_lidu_fused_batch_get_prepare_mtp
 from qli_v2_profile import profile_serial
 from native_li_v2 import provider_for_run
-provider_for_run(torch)
-print("SERIAL_PROVIDER=QuantLightningIndexerV2")
+provider = provider_for_run(torch).symbol_paths["index"]
+(Path(sys.argv[3]) / "li-v2-provider.txt").write_text(provider)
+print(f"SERIAL_PROVIDER=QuantLightningIndexerV2 library={provider}")
 PY
 export RAGGED_TEST_SHA="$launcher" RAGGED_MAIN_SHA="$native"
 "$PYTHON" -B "$support/ragged_matrix.py" matrix --root "$out" --card "$card" --kvaf-root "$sdk"

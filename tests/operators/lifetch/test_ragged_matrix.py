@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from collections import Counter
 from contextlib import nullcontext
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -64,3 +65,29 @@ def test_complete_graph_matrix_and_resumption(tmp_path, monkeypatch):
     bad['misses_per_call'] = bad['misses_per_call'][:-1]
     with pytest.raises(ValueError):
         matrix.check(bad, fixtures[bad['case'],bad['rate']], bad['arm'])
+
+    # Keep the old serial measurement's own SHA and reuse only matching
+    # physical card/boot, owner ordering, SDK and current CANN LI-v2 binary.
+    previous = tmp_path / 'interrupted'
+    old_sha = '4bee2640d08e0f4ef25cad4ae781a6f929b3e36c'
+    binary = tmp_path / 'lib-native-li-v2.so'
+    binary.write_bytes(b'test-provider')
+    (tmp_path / 'li-v2-provider.txt').write_text(str(binary))
+    monkeypatch.setenv('RAGGED_SERIAL_ORIGIN', str(previous))
+    for arm in ('fused', 'serial'):
+        relative = Path('A/miss05/block1') / arm
+        receipt_path = tmp_path / relative / 'verified.json'
+        item = json.loads(receipt_path.read_text())
+        matrix.atomic_json(previous / relative / 'verified.json',
+                           item | dict(test_sha=old_sha, li_v2_provider=str(binary),
+                                       li_v2_provider_sha256=hashlib.sha256(binary.read_bytes()).hexdigest()))
+        matrix.atomic_json(previous / relative / 'job.json', dict(kvaf_root=str(args.kvaf_root)))
+        receipt_path.unlink()
+    matrix.execute(args)
+    assert calls == [('A', 5, 1, 'fused')]
+    reused = json.loads((tmp_path / 'ragged_q4_results.json').read_text())['results'][0]
+    assert reused['test_sha'] == old_sha and Path(reused['source_receipt']).is_file()
+    calls.clear()
+    binary.write_bytes(b'new-provider')
+    matrix.execute(args)
+    assert calls == [('A', 5, 1, 'serial')]

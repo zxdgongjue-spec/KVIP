@@ -18,20 +18,26 @@ def _elapsed(stamp, origin):
     return ((stamp - origin + _HALF_PERIOD) & _CLOCK_MASK) - _HALF_PERIOD
 
 
-def fetch_clocks(post_trace, receipts):
+def fetch_clocks(post_trace, receipts, *, origin_ticks=None, origin_name="first_li_score_begin"):
     """Measure SQ doorbell and successful CQE observation relative to first LI.
 
     post_trace is PostTrace[batch][4] and receipts is the first nine (or
     more) int32 words per Fetch lane, copied after the same completed launch.
-    Time values are in device system-counter ticks. Idle lanes have no events.
+    For ragged batches pass the first genuine producer clock, or the first Post
+    start when the entire batch bypassed scoring. Time values are in ticks.
     """
     queries = [query for row in post_trace for query in row]
     if not queries or not len(receipts):
         raise ValueError("missing LI trace or Fetch receipts")
-    starts = [int(query[7]) & _CLOCK_MASK for query in queries]
-    if not all(starts):
-        raise ValueError("missing LI score start")
-    origin = min(starts, key=lambda stamp: _elapsed(stamp, starts[0]))
+    if origin_ticks is None:
+        starts = [int(query[7]) & _CLOCK_MASK for query in queries]
+        if not all(starts):
+            raise ValueError("missing LI score start")
+        origin = min(starts, key=lambda stamp: _elapsed(stamp, starts[0]))
+    else:
+        origin = int(origin_ticks) & _CLOCK_MASK
+        if not origin or origin_name not in ("first_li_score_begin", "first_post_start_no_scores"):
+            raise ValueError("invalid clock origin")
     # Every post service records this join after observing every Fetch receipt.
     joined = min(_elapsed(int(query[5]), origin) for query in queries)
     lanes = []
@@ -54,6 +60,6 @@ def fetch_clocks(post_trace, receipts):
     active = [item for item in lanes if item["reads"]]
     first = min((item["first_get_ticks"] for item in active), default=None)
     last = max((item["last_cq_ticks"] for item in active), default=None)
-    return dict(origin="first_li_score_begin", origin_ticks=origin, first_get_ticks=first,
+    return dict(origin=origin_name, origin_ticks=origin, first_get_ticks=first,
                 last_cq_ticks=last, get_to_cq_ticks=last - first if active else None,
                 reads=sum(item["reads"] for item in active), lanes=lanes)

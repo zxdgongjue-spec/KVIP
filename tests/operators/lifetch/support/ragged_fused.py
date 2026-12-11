@@ -14,6 +14,12 @@ CALLS = 10
 STATUS_WORDS = 32
 
 
+def _produces_scores(length):
+    # Match the *row* tile count in lifetchv2::OrderScoreRows. Select uses
+    # each query's visible length later, after the row has been scheduled.
+    return length > TOPK
+
+
 def _upload(torch, device, array):
     return torch.from_numpy(np.ascontiguousarray(array)).to(device)
 
@@ -161,8 +167,8 @@ def _prepare(config, torch, device, rows, view):
         tail_ids = np.arange(begin, end, dtype=np.int32)
         initial[resident + tail_ids % PAGE] = kv_payload(src, tail_ids)
         union = np.unique(np.concatenate(r['expected_topk']))
-        s.refs.append(SimpleNamespace(union=union, payload=kv_payload(src, union),
-                                      scores=np.ascontiguousarray(lookup[r['key4']].T)))
+        expected_scores = np.ascontiguousarray(lookup[r['key4']].T) if _produces_scores(r['length']) else None
+        s.refs.append(SimpleNamespace(union=union, payload=kv_payload(src, union), scores=expected_scores))
     s.address = address
     s.address_dev, s.lru, s.bitmap = dq(address), dq(lru), dq(bitmap.view(np.int32))
     s.forward_dev, s.inverse_dev, s.pristine = dq(s.forward), dq(s.inverse), dq(pristine)
@@ -234,6 +240,16 @@ def _counts(st, s):
     return counts.tolist()
 
 
+def _verify_selection(row, expected_scores, actual_scores, selected, slots, prefix):
+    for q, end in enumerate(row['query_ends']):
+        ids = row['expected_topk'][q]
+        _assert_equal(np.sort(selected[q, :len(ids)]), ids, f'{prefix} Q{q+1} TopK IDs')
+        if (selected[q, len(ids):] != -1).any() or (slots[q, len(ids):] != -1).any():
+            raise AssertionError(f'{prefix} Q{q+1} padding')
+        if _produces_scores(row['length']):
+            _assert_equal(actual_scores[q, :end], expected_scores[q, :end], f'{prefix} Q{q+1} visible scores')
+
+
 def _verify(st, s):
     counts = _counts(st, s)
     select, slots = st.selected.cpu().numpy(), st.slots.cpu().numpy()
@@ -248,12 +264,7 @@ def _verify(st, s):
         owner, count = int(s.owners[original]), counts[original]
         prefix = f'call {st.index+1}, row {original}, owner {owner}'
         sel = select[original]
-        for q, end in enumerate(row['query_ends']):
-            ids = row['expected_topk'][q]
-            _assert_equal(np.sort(sel[q, :len(ids)]), ids, f'{prefix} Q{q+1} TopK IDs')
-            if (sel[q, len(ids):] != -1).any() or (slots[original, q, len(ids):] != -1).any():
-                raise AssertionError(f'{prefix} Q{q+1} padding')
-            _assert_equal(scores[packed, q, :end], ref.scores[q, :end], f'{prefix} Q{q+1} visible scores')
+        _verify_selection(row, ref.scores, scores[packed], sel, slots[original], prefix)
         fetched, assigned = tokens[packed, :count], dest[packed, :count]
         _assert_equal(np.sort(fetched), np.sort(row['expected_unique_get']), f'{prefix} actual GET IDs')
         cand = row['lru_candidate_slots']
@@ -295,8 +306,65 @@ def _verify(st, s):
     return counts
 
 
+def _stage_timeline(raw, visible, counts, batch_per_round, groups, clock_mhz):
+    """Interpret only published score timestamps as LI work in this launch."""
+    if not raw or len(raw) != len(visible) or len(raw) != len(counts) or not np.isfinite(clock_mhz) or clock_mhz <= 0:
+        raise ValueError('Invalid ragged trace geometry or counter calibration')
+    rows = []
+    last_by_group = [None] * groups
+    for idx, phases in enumerate(raw):
+        if len(phases) != QUERIES or len(visible[idx]) != QUERIES or any(len(q) < 9 for q in phases):
+            raise ValueError(f'Incomplete Q4 trace for packed row {idx}')
+        group = idx % groups
+        scored = _produces_scores(max(visible[idx]))
+        for q in phases:
+            ready, start, topk, lidu, post, cq, commit, begin, end = q[:9]
+            if not 0 < start <= topk <= lidu <= post <= cq <= commit:
+                raise ValueError(f'Out-of-order Post timestamps for packed row {idx}: {q[:9]}')
+            if scored and not 0 < begin <= end == ready <= start:
+                raise ValueError(f'Out-of-order score timestamps for packed row {idx}: {q[:9]}')
+        # A zero-tile row's four Post lanes sample their own clocks at entry.
+        # These samples identify neither a score producer nor a shared ready event.
+        score_begin = min(q[7] for q in phases) if scored else None
+        ready = max(q[8] for q in phases) if scored else None
+        first_post = min(q[1] for q in phases)
+        last_post = max(q[4] for q in phases)
+        prior = last_by_group[group]
+        if (scored and ready > first_post) or (prior is not None and prior > first_post):
+            raise ValueError(f'Packed row {idx} started before its scores or Post group was ready')
+        last_by_group[group] = last_post
+        rows.append(dict(request=idx + 1, round=idx // batch_per_round + 1, service=group + 1,
+                         visible=visible[idx], misses=counts[idx], score_skipped=not scored,
+                         score_begin_ticks=score_begin, score_ready_ticks=ready,
+                         first_post_start_ticks=first_post, last_post_done_ticks=last_post))
+    score_starts = [r['score_begin_ticks'] for r in rows if not r['score_skipped']]
+    score_ends = [r['score_ready_ticks'] for r in rows if not r['score_skipped']]
+    first_score = min(score_starts, default=None)
+    last_score = max(score_ends, default=None)
+    # If the entire batch bypassed scoring, give the Post-only interval its own
+    # explicit origin. There is no score-ready event in such a launch.
+    first_post = min(r['first_post_start_ticks'] for r in rows)
+    origin = first_score if first_score is not None else first_post
+    finish = max(q[6] for phases in raw for q in phases)
+    latest_post = max(q[4] for phases in raw for q in phases)
+    latest_cq = max(q[5] for phases in raw for q in phases)
+    if not origin <= latest_post <= latest_cq <= finish or (last_score is not None and last_score > finish):
+        raise ValueError('Ragged score or Post trace extends beyond completion')
+    rounds = []
+    for first in range(0, len(rows), batch_per_round):
+        scored_in_round = [r for r in rows[first:first+batch_per_round] if not r['score_skipped']]
+        rounds.append(dict(scored_rows=len(scored_in_round),
+                           score_begin_ticks=min((r['score_begin_ticks'] for r in scored_in_round), default=None),
+                           score_ready_ticks=max((r['score_ready_ticks'] for r in scored_in_round), default=None)))
+    return dict(unit='ticks', rows=rows, rounds=rounds, raw=raw,
+                origin='first_li_score_begin' if score_starts else 'first_post_start_no_scores',
+                origin_ticks=origin, all_scores_skipped=not score_starts, score_begin_ticks=first_score,
+                all_scores_ready_ticks=last_score, post_receipts_joined_ticks=finish,
+                LI_us=(last_score-first_score)/clock_mhz if score_starts else 0.0,
+                tail_us=(finish-(last_score if score_starts else first_post))/clock_mhz)
+
+
 def _diagnostics(states, s, config, clock_mhz, *, with_fetch_clocks):
-    from v2_bench import v2_timeline
     if with_fetch_clocks:
         from ragged_clocks import fetch_clocks
     details = []
@@ -306,16 +374,11 @@ def _diagnostics(states, s, config, clock_mhz, *, with_fetch_clocks):
         receipts = st.fetch.completion[:, :9].cpu().tolist()
         if any(stage != 5 or error for stage, error, *_ in receipts) or sum(x[2] for x in receipts) != sum(counts):
             raise AssertionError(f'call {st.index+1} invalid diagnostic URMA receipts {receipts}')
-        timeline = v2_timeline(raw, s.visible.tolist(), [counts[i] for i in s.order],
-                               config.batch_per_round, config.post_aiv_count // QUERIES)
-        origin = min(q[7] for row in raw for q in row)
-        ready = max(q[8] for row in raw for q in row)
-        finish = max(q[6] for row in raw for q in row)
-        timeline.update(score_begin_ticks=origin, all_scores_ready_ticks=ready, post_receipts_joined_ticks=finish,
-                        LI_us=(ready-origin)/clock_mhz, tail_us=(finish-ready)/clock_mhz,
-                        reads_per_lane=[x[2] for x in receipts], reads_per_original_row=counts)
+        timeline = _stage_timeline(raw, s.visible.tolist(), [counts[i] for i in s.order],
+                                   config.batch_per_round, config.post_aiv_count // QUERIES, clock_mhz)
+        timeline.update(reads_per_lane=[x[2] for x in receipts], reads_per_original_row=counts)
         if with_fetch_clocks:
-            obs = fetch_clocks(raw, receipts)
+            obs = fetch_clocks(raw, receipts, origin_ticks=timeline['origin_ticks'], origin_name=timeline['origin'])
             for name in ('first_get', 'last_cq', 'get_to_cq'):
                 tick = obs[name + '_ticks']
                 timeline[name + '_us'] = tick / clock_mhz if tick is not None else None

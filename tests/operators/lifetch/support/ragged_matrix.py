@@ -181,9 +181,18 @@ def execute(args):
                 boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                 device=int(os.environ['RAGGED_DEVICE']), cpu_binding=prefix)
     products_path = root / 'products.json'
-    subprocess.run([sys.executable, '-B', __file__, 'build', '--kvaf-root', str(sdk),
-                    '--output', str(products_path)], check=True)
+    # Native build helpers must run inside the checkout that produced this SDK.
+    build_entry = sdk.parents[1] / 'tests/operators/lifetch/support/ragged_matrix.py'
+    subprocess.run([sys.executable, '-B', str(build_entry), 'build', '--kvaf-root', str(sdk),
+                    '--output', str(products_path)], check=True,
+                   env=dict(os.environ, PYTHONPATH=str(build_entry.parent) + os.pathsep + os.environ.get('PYTHONPATH', '')))
     products = json.loads(products_path.read_text())
+    source = os.environ.get('RAGGED_SERIAL_ORIGIN')
+    provider = provider_digest = None
+    if source:
+        from native_li_v2 import _digest
+        provider = (root / 'li-v2-provider.txt').read_text()
+        provider_digest = _digest(provider)
     results = []
     print(f'CONFIG physical_NPU={args.card} test={base["test_sha"]} main={base["main_sha"]} '
           f'AIV=44+16+4 batch_per_round=4 cases=ABCDE target_miss_pct=5,10,15,20 calls_per_graph={CALLS} '
@@ -195,7 +204,22 @@ def execute(args):
         folder = root / name / f'miss{rate:02d}' / f'block{block}' / arm
         folder.mkdir(parents=True, exist_ok=True)
         verified = folder / 'verified.json'
-        if verified.is_file():
+        archived = None
+        if source and arm == 'serial' and not verified.is_file():
+            prior = Path(source) / folder.relative_to(root) / 'verified.json'
+            if prior.is_file():
+                old = json.loads(prior.read_text())
+                prior_ident = dict(ident, test_sha='4bee2640d08e0f4ef25cad4ae781a6f929b3e36c')
+                job = json.loads(prior.with_name('job.json').read_text())
+                if (all(old.get(k) == v for k, v in prior_ident.items())
+                        and job.get('kvaf_root') == str(sdk) and old.get('li_v2_provider') == provider
+                        and old.get('li_v2_provider_sha256') == provider_digest):
+                    check(old, spec, arm)
+                    archived = old | {'source_receipt': str(prior)}
+                    print(f'REUSED_SERIAL {name} miss={rate} block={block} file={prior}', flush=True)
+        if archived is not None:
+            item = archived
+        elif verified.is_file():
             item = json.loads(verified.read_text())
             if any(item[k] != v for k, v in ident.items()):
                 raise ValueError(f'Foreign checkpoint {verified}')
