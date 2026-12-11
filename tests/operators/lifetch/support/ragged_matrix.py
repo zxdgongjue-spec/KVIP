@@ -182,29 +182,59 @@ def worker(args):
     atomic_json(folder / 'worker.json', result)
 
 
+def run_arm_process(sdk, prefix, folder, job_fields):
+    """On uncertain setup DMA, stop the CPU peer before releasing the worker."""
+    job = folder / 'job.json'
+    parent, child = socket.socketpair()
+    proc = None
+    with parent, child:
+        try:
+            with local_service(sdk, prefix, folder) as server:
+                atomic_json(job, dict(job_fields, server=server))
+                fd = child.fileno()
+                with (folder / 'worker.log').open('wb') as stream:
+                    proc = subprocess.Popen(
+                        [sys.executable, '-B', __file__, 'worker', '--job', str(job)],
+                        stdout=stream, stderr=subprocess.STDOUT, cwd=folder, start_new_session=True,
+                        pass_fds=(fd,), env=dict(os.environ, RAGGED_SEED_GUARD_FD=str(fd)))
+                child.close()
+                # A successful worker never writes to this socket. EOF is
+                # sufficient; there is no polling during graph capture/replay.
+                message = parent.recv(1)
+                if message == b'':
+                    return proc.wait()
+            # local_service has stopped and reaped the peer before this ACK.
+            if message != b'!':
+                raise RuntimeError(f'Unexpected seed guard message {message!r}')
+            parent.sendall(b'K')
+            proc.wait(timeout=15)
+            return 70  # An uncertain PUT cannot yield a successful receipt or HBM retry.
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
 def run_new_arm(sdk, prefix, folder, root, ident, products):
     """Each attempt owns its worker and local KVAF process, outside the timed graph."""
     log = folder / 'worker.log'
-    job = folder / 'job.json'
     receipt = folder / 'worker.json'
     for attempt in (1, 2):
         before_attempt(card=ident['physical_npu'], device=ident['device'], batch=ident['bs'], arm=ident['arm'])
         receipt.unlink(missing_ok=True)
-        with local_service(sdk, prefix, folder) as server:
-            atomic_json(job, dict(**ident, root=str(root), kvaf_root=str(sdk), server=server, products=products))
-            with log.open('wb') as stream:
-                proc = subprocess.run([sys.executable, '-B', __file__, 'worker', '--job', str(job)],
-                                      stdout=stream, stderr=subprocess.STDOUT, cwd=folder)
-        if proc.returncode == 0:
+        fields = dict(**ident, root=str(root), kvaf_root=str(sdk), products=products)
+        code = run_arm_process(sdk, prefix, folder, fields)
+        if code == 0:
             return json.loads(receipt.read_text())
-        if proc.returncode == WORKER_HBM_OOM and attempt == 1:
+        receipt.unlink(missing_ok=True)
+        if code == WORKER_HBM_OOM and attempt == 1:
             saved = folder / f'worker.oom.{time.time_ns()}.log'
             log.rename(saved)
             print(f'RETRY_HBM physical_NPU={ident["physical_npu"]} case={ident["case"]} '
                   f'miss={ident["rate"]} block={ident["block"]} arm={ident["arm"]} log={saved}', flush=True)
             continue
         print('\n'.join(log.read_text(errors='replace').splitlines()[-22:]), file=sys.stderr)
-        raise RuntimeError(f'{ident["case"]}/{ident["rate"]}/{ident["arm"]} failed ({proc.returncode}); log={log}')
+        raise RuntimeError(f'{ident["case"]}/{ident["rate"]}/{ident["arm"]} failed ({code}); log={log}')
 
 
 def execute(args):

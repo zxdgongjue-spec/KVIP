@@ -3,11 +3,17 @@ from collections import Counter
 from contextlib import nullcontext
 import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import ragged_matrix as matrix
+
+
+def completed_worker(code):
+    return SimpleNamespace(wait=lambda timeout=None: code, poll=lambda: code)
 
 
 def test_complete_graph_matrix_and_resumption(tmp_path, monkeypatch):
@@ -48,9 +54,10 @@ def test_complete_graph_matrix_and_resumption(tmp_path, monkeypatch):
                            li_v2_provider_sha256='mock', first_get_us=2, last_cq_us=7, get_to_cq_us=5,
                            phase_diagnostic_calls=10)
             matrix.atomic_json(job.parent / 'worker.json', receipt)
-        return SimpleNamespace(returncode=0)
+        return completed_worker(0)
 
     monkeypatch.setattr(matrix.subprocess, 'run', replay)
+    monkeypatch.setattr(matrix.subprocess, 'Popen', replay)
     args = SimpleNamespace(root=tmp_path, card=0, kvaf_root=tmp_path / 'sdk')
     matrix.execute(args)
     assert len(set(calls)) == 96 and Counter(c[-1] for c in calls) == dict(serial=40, fused=40, clocks=16)
@@ -154,11 +161,11 @@ def test_only_retry_device_oom_in_a_fresh_session(tmp_path, monkeypatch, exit_co
         kwargs['stdout'].write(f'exit {code}'.encode())
         if code == 0:
             matrix.atomic_json(tmp_path / 'worker.json', returned)
-        return SimpleNamespace(returncode=code)
+        return completed_worker(code)
 
     monkeypatch.setattr(matrix, 'before_attempt', lambda **kwargs: events.append('probe'))
     monkeypatch.setattr(matrix, 'local_service', service)
-    monkeypatch.setattr(matrix.subprocess, 'run', worker)
+    monkeypatch.setattr(matrix.subprocess, 'Popen', worker)
     args = tmp_path, [], tmp_path, tmp_path, ident, {}
     if success:
         assert matrix.run_new_arm(*args) == returned
@@ -168,3 +175,55 @@ def test_only_retry_device_oom_in_a_fresh_session(tmp_path, monkeypatch, exit_co
         assert not (tmp_path / 'worker.json').exists()
     assert events == ['probe', 'open', 'closed'] * len(exit_codes)
     assert len(list(tmp_path.glob('worker.oom.*.log'))) == int(exit_codes[0] == 75)
+
+
+@pytest.mark.parametrize('quarantine', [False, True])
+def test_seed_guard_stops_peer_before_worker_exits(tmp_path, monkeypatch, quarantine):
+    from contextlib import contextmanager
+    popen = subprocess.Popen
+    script = """
+import os
+from pathlib import Path
+import socket
+import sys
+if sys.argv[1] == '1':
+    sock = socket.socket(fileno=int(os.environ['RAGGED_SEED_GUARD_FD']))
+    sock.settimeout(5)
+    Path('holding-source').touch()
+    sock.sendall(b'!')
+    assert sock.recv(1) == b'K'
+    assert Path('stopped-peer').exists()
+    Path('confirmed-order').touch()
+    os._exit(70)
+Path('worker.json').write_text('{"success":true}')
+"""
+    kids = []
+
+    def spawn(cmd, **kw):
+        proc = popen([sys.executable, '-c', script, str(int(quarantine))], **kw)
+        kids.append(proc)
+        return proc
+
+    @contextmanager
+    def service(*args):
+        try:
+            yield 'localhost:1'
+        finally:
+            if quarantine:
+                assert (tmp_path / 'holding-source').is_file()
+                assert kids[0].poll() is None
+            (tmp_path / 'stopped-peer').touch()
+
+    monkeypatch.setattr(matrix, 'before_attempt', lambda **kwargs: None)
+    monkeypatch.setattr(matrix, 'local_service', service)
+    monkeypatch.setattr(matrix.subprocess, 'Popen', spawn)
+    ident = dict(physical_npu=0, device=0, bs=32, case='D', rate=15, block=2, arm='clocks')
+    args = tmp_path, [], tmp_path, tmp_path, ident, {}
+    if quarantine:
+        with pytest.raises(RuntimeError, match=r'D/15/clocks failed \(70\)'):
+            matrix.run_new_arm(*args)
+        assert (tmp_path / 'confirmed-order').is_file()
+        assert not (tmp_path / 'worker.json').exists()
+    else:
+        assert matrix.run_new_arm(*args) == dict(success=True)
+    assert len(kids) == 1 and kids[0].returncode == (70 if quarantine else 0)
