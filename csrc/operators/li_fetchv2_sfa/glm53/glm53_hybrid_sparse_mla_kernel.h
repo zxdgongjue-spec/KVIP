@@ -485,20 +485,12 @@ __simd_vf__ void process_kv_index_vf(
         asc_lt_scalar(valid_small, small, s_kv, full);   // idx < seqused_kv[b]
         asc_lt_scalar(valid_large, large, s_kv, full);
 
-        // slot -> (block_idx, offset_in_block) for power-of-two pages
-        vector_uint32_t t, block_s, off_s, block_l, off_l;
+        // Convert the first physical slot to a byte address.
+        vector_uint32_t t, block_s, off_s, off_s_bytes, lo32, hi32;
         asc_shiftright_scalar(block_s, small, pb_shift, full);
         asc_mul_scalar(t, block_s, page_block_size, full);
         asc_sub(off_s, small, t, full);
-
-        asc_shiftright_scalar(block_l, large, pb_shift, full);
-        asc_mul_scalar(t, block_l, page_block_size, full);
-        asc_sub(off_l, large, t, full);
-
-        // byte address = block_idx*stride_kv_block + offset*PACKED_BYTES
-        vector_uint32_t off_s_bytes, off_l_bytes, lo32, hi32;
         asc_mul_scalar(off_s_bytes, off_s, PACKED_BYTES, full);
-        asc_mul_scalar(off_l_bytes, off_l, PACKED_BYTES, full);
         asc_mul_add_i64_wo_intlv(lo32, hi32, block_s, v_stride_block,
                                  off_s_bytes, v_zeros, full);
         // invalid smaller -> 0xFFFF... (safe addr, n_burst=0 at gather)
@@ -508,17 +500,13 @@ __simd_vf__ void process_kv_index_vf(
         asc_intlv(*(vector_uint32_t*)&base_lo, *(vector_uint32_t*)&base_hi, lo32, hi32);
         asc_storealign_postupdate_i64x2(out_base, base_lo, base_hi, full);
 
-        // stride = addr(large) - addr(small), 0 if larger invalid
-        vector_uint32_t d_block, d_off, s_lo, s_hi;
-        // Explicitly zero deltas: asc_sub with valid_large mask leaves invalid
-        // lanes holding undefined values, which become garbage src_stride in
-        // gather2 and trigger MTE out-of-bounds (error 263).
-        asc_duplicate_scalar(d_block, 0, full);
-        asc_duplicate_scalar(d_off, 0, full);
-        asc_sub(d_block, block_l, block_s, valid_large);
-        asc_sub(d_off, off_l_bytes, off_s_bytes, valid_large);
-        asc_mul_add_i64_wo_intlv(s_lo, s_hi, d_block, v_stride_block,
-                                 d_off, v_zeros, full);
+        // Physical slots index densely packed rows. Compute the delta
+        // before scaling so crossing a page never wraps a negative offset.
+        vector_uint32_t token_delta, s_lo, s_hi, token_bytes;
+        asc_sub(token_delta, large, small, full);
+        asc_select(token_delta, token_delta, v_zeros, valid_large);
+        asc_duplicate_scalar(token_bytes, PACKED_BYTES);
+        asc_mull(s_lo, s_hi, token_delta, token_bytes, full);
         vector_int64_t str_lo, str_hi;
         asc_intlv(*(vector_uint32_t*)&str_lo, *(vector_uint32_t*)&str_hi, s_lo, s_hi);
         asc_storealign_postupdate_i64x2(out_stride, str_lo, str_hi, full);
