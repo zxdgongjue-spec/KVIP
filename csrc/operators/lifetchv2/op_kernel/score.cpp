@@ -117,7 +117,7 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         const auto fetch = reinterpret_cast<__gm__ const lifetchv2::FetchBindings*>(fetchBindings);
         if (block >= schedule.FirstFetchVector()) {
             const uint32_t lane = block - schedule.FirstFetchVector();
-            if (lane < fetchAivs) RunFetch(args, fetch, fetchAivs, lane);
+            if (fetch && lane < fetchAivs) RunFetch(args, fetch, fetchAivs, lane);
         } else if (block >= schedule.FirstPostVector()) {
             const auto owners = reinterpret_cast<__gm__ const lifetchv2::OwnerStateLayout*>(ownerState);
             const auto descriptors = reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather);
@@ -133,7 +133,7 @@ extern "C" __global__ __aicore__ void lifetch_v2(
 }
 
 extern "C" __global__ __aicore__ void lifetch_v2_reset_ready(
-    GM_ADDR bindings, uint32_t wordsPerRow, uint32_t rows, uint32_t history, GM_ADDR fetchBindings, uint32_t fetchAivs) {
+    GM_ADDR bindings, uint32_t wordsPerRow, uint32_t rows, uint32_t history, GM_ADDR fetchBindings, uint32_t fetchAivs, GM_ADDR exportGather) {
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     if ASCEND_IS_AIV {
@@ -155,6 +155,11 @@ extern "C" __global__ __aicore__ void lifetch_v2_reset_ready(
         DataCopy(output[row * wordsPerRow], zeros, wordsPerRow);
         output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->postState));
         DataCopy(output[row * stateWords], zeros, stateWords);
+        if (exportGather && !row) {
+            auto descriptor = reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(exportGather);
+            Simt::VF_CALL<PublishServiceStatus>(Simt::Dim3{32,1,1},
+                reinterpret_cast<__gm__ uint32_t*>(descriptor->count), 0U);
+        }
         if (fetchBindings) {
             const auto fetch = reinterpret_cast<__gm__ const lifetchv2::FetchBindings*>(fetchBindings);
             output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(fetch->fifo));

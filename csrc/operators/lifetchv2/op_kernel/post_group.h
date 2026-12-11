@@ -172,7 +172,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
     uint32_t owned, __gm__ uint32_t* tokens, __gm__ uint64_t* addresses, __ubuf__ uint32_t* status,
     uint64_t remoteBase, uint64_t maxOffset, uint32_t invalid,
     __ubuf__ uint32_t* sfa, uint32_t width, uint32_t lane,
-    __gm__ int32_t* pages, __gm__ uint32_t* destinations, uint32_t step, uint64_t outputCapacity, uint32_t ddrTokenStride) {
+    __gm__ int32_t* pages, __gm__ uint32_t* destinations, uint32_t step, uint64_t outputCapacity, uint32_t ddrTokenStride, uint32_t sourcePages) {
     for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < kTopK; i += 512) {
         uint32_t entry = i < valid ? ids[i] : UINT32_MAX;
         if (entry != UINT32_MAX && (entry & lifetchv2::kMissTokenTag)) {
@@ -183,7 +183,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitV2Slots(
         if (i < owned) {
             const uint32_t token = asc_ldcg(tokens + i);
             const uint64_t address = V2DdrAddress(addresses, token, ddrTokenStride);
-            if (!address || address < remoteBase || address - remoteBase > maxOffset ||
+            if (!address || token / 128 >= sourcePages || address < remoteBase || address - remoteBase > maxOffset ||
                 (pages && V2OutputSlot(pages, asc_ldcg(destinations + i), 0, step) >= outputCapacity)) {
                 asc_atomic_or(status, invalid);
             }
@@ -316,7 +316,20 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     auto readyFlags = reinterpret_cast<__gm__ uint64_t*>(args->ready);
     auto allState = reinterpret_cast<__gm__ uint32_t*>(args->postState);
     auto trace = reinterpret_cast<__gm__ PostTrace*>(args->postTrace);
-    const auto leaderEntity = reinterpret_cast<__gm__ const KvafBatchGetDirectUrmaEntity*>(fetch->entities);
+    const bool exportOnly = !fetch;
+    const auto leaderEntity = fetch ?
+        reinterpret_cast<__gm__ const KvafBatchGetDirectUrmaEntity*>(fetch->entities) : nullptr;
+    const auto exported = reinterpret_cast<__gm__ const ExportGatherBindings*>(gather);
+    const uint32_t tokenBytes = args->tokenBytes;
+    const uint64_t remoteBase = exportOnly ? 0 : leaderEntity->remote_host_ddr_address;
+    const uint64_t remoteSize = exportOnly ? UINT64_MAX : leaderEntity->remote_host_ddr_size;
+    const uint64_t maxOffset = remoteSize >= tokenBytes ? remoteSize - tokenBytes : 0;
+    const uint64_t outputCapacity = exportOnly ? exported->outputCapacity :
+        (tokenBytes ? leaderEntity->local_hbm_size / tokenBytes : 0);
+    const uint64_t addressableSlots = exportOnly ? uint64_t(INT32_MAX) + 1 :
+        (tokenBytes ? UINT32_MAX / tokenBytes : 0);
+    const uint64_t checkedSlots = outputCapacity < addressableSlots ? outputCapacity : addressableSlots;
+    const uint32_t sourcePages = exportOnly ? gather->qcap : UINT32_MAX;
     GlobalTensor<uint32_t> statusOut, countOut;
     statusOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->rowStatus));
     countOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->missCounts));
@@ -420,7 +433,6 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 tail = {tailBounds[decodeRows[row] * tailStride], tailBounds[decodeRows[row] * tailStride + 1],
                         args->outputStride > args->resident ? args->outputStride - args->resident : 0U};
             }
-            const uint32_t tokenBytes = args->tokenBytes;
             const uint32_t capacity = args->lruCount;
             const auto bitmap = args->lruBitmap ?
                 reinterpret_cast<__gm__ uint32_t*>(args->lruBitmap) +
@@ -434,7 +446,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             uint32_t status = control.GetValue(8);
             const uint64_t outputEnd = outputBase + uint64_t(tail.begin < tail.end ? args->outputStride : args->resident) * slotStep;
             if (!pages && (outputEnd > UINT32_MAX || (tail.begin < tail.end &&
-                    (!tail.capacity || !tokenBytes || outputEnd > leaderEntity->local_hbm_size / tokenBytes)))) {
+                    (!tail.capacity || !tokenBytes || outputEnd > outputCapacity)))) {
                 status |= static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
             }
             const uint32_t misses = status ? 0 : control.GetValue(0);
@@ -471,31 +483,33 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             const uint32_t count = unique * (q + 1) / kQueries - begin;
             if (!status && !q && unique &&
                 (!tokenBytes || args->resident > args->outputStride ||
-                 (!pages && (outputEnd > leaderEntity->local_hbm_size / tokenBytes ||
-                             outputEnd > UINT32_MAX / tokenBytes)) ||
-                 leaderEntity->remote_host_ddr_size < tokenBytes)) {
+                 (!pages && outputEnd > checkedSlots) || remoteSize < tokenBytes)) {
                 status = static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
+            }
+            // The external table groups 128-token pages by owner and layer. All
+            // three descriptor columns are signed int32 at the KVAF boundary.
+            if (exportOnly && !status && unique) {
+                const uint64_t group = uint64_t(owner) * gather->layerGroups + gather->ownerGroup;
+                if (tokenBytes != 656 || !sourcePages || gather->ownerGroup >= gather->layerGroups ||
+                    group >= (uint64_t(INT32_MAX) + 1) / sourcePages) {
+                    status = static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
+                }
             }
             // PackUniqueLocal already joins mapping publication across the Q lanes.
             // Output slots are scratch until all lanes validate and submit.
             if (!status) {
                 Duplicate(control[8], 0U, 8);
                 PipeBarrier<PIPE_ALL>();
-                const uint64_t remoteBase = leaderEntity->remote_host_ddr_address;
-                const uint64_t remoteSize = leaderEntity->remote_host_ddr_size;
-                const uint64_t maxOffset = remoteSize >= tokenBytes ? remoteSize - tokenBytes : 0;
                 constexpr auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
-                const uint64_t outputCapacity = tokenBytes ?
-                    (leaderEntity->local_hbm_size < UINT32_MAX ? leaderEntity->local_hbm_size : UINT32_MAX) / tokenBytes : 0;
                 if (modelRows && ownerState->sfaOutput) {
                     Simt::VF_CALL<EmitV2Slots<true>>(workers, idsUb, valid, pending,
                         count, tokens + begin, addresses, controlUb + 8, remoteBase, maxOffset, invalid,
                         reinterpret_cast<__ubuf__ uint32_t*>(post.GetPhyAddr()), ownerState->sfaWidth, ownerState->sfaLane,
-                        pages, destinations + begin, slotStep, outputCapacity, ddrTokenStride);
+                        pages, destinations + begin, slotStep, checkedSlots, ddrTokenStride, sourcePages);
                 } else {
                     Simt::VF_CALL<EmitV2Slots<false>>(workers, idsUb, valid, pending,
                         count, tokens + begin, addresses, controlUb + 8, remoteBase, maxOffset, invalid,
-                        nullptr, 0U, 0U, pages, destinations + begin, slotStep, outputCapacity, ddrTokenStride);
+                        nullptr, 0U, 0U, pages, destinations + begin, slotStep, checkedSlots, ddrTokenStride, sourcePages);
                 }
                 PipeBarrier<PIPE_ALL>();
                 status = control.GetValue(8);
@@ -527,7 +541,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 const uint32_t finalGroups = finalRow ? activeGroups : 0U;
                 if (BuildFollowerRow(gatherConfig, allState, tokens, destinations, row, schedule.batch,
                     owner, uint32_t(outputBase), slotStep, pages, unique, status, finalGroups,
-                    activeGroups == 1 ? &localGatherPrefix : nullptr, control)) {
+                    activeGroups == 1 ? &localGatherPrefix : nullptr, exportOnly, control)) {
                     status |= static_cast<uint32_t>(LiduStatus::GatherCapacity);
                 }
                 if (trace) {
@@ -545,7 +559,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     args->resident, bitmap != nullptr);
                 PipeBarrier<PIPE_ALL>();
             }
-            if (!q) {
+            if (!q && !exportOnly) {
                 Simt::VF_CALL<PushFetchPlan>(Simt::Dim3{256,1,1}, tokens, destinations,
                     addresses, status ? 0U : unique, uint32_t(outputBase), slotStep, pages, ddrTokenStride,
                     fetch, schedule.fetchAivs, schedule.batch, controlUb + 16);
@@ -587,14 +601,14 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     }
 
     if (trace) {
-        auto receipts = reinterpret_cast<__gm__ uint32_t*>(fetch->completion);
-        for (uint32_t core = 0; core < schedule.fetchAivs; ++core) {
+        auto receipts = fetch ? reinterpret_cast<__gm__ uint32_t*>(fetch->completion) : nullptr;
+        for (uint32_t core = 0; receipts && core < schedule.fetchAivs; ++core) {
             WaitPost(receipts + core * kPostWords, Completed, 1, control);
         }
         const uint64_t cqDone = GetSystemCycle();
         for (uint32_t row = group; row < schedule.batch; row += groups) {
             auto timing = trace + row * kQueries + q;
-            timing->cqDone = cqDone;
+            timing->cqDone = exportOnly ? 0 : cqDone;
             timing->commitDone = GetSystemCycle();
             kvaf_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(timing), sizeof(PostTrace));
         }

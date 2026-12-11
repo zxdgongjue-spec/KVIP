@@ -208,6 +208,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     stream = torch.npu.current_stream(device)
     batch, history, size = config.batch, config.history, config.batch_per_round
     lanes = config.post_aiv_count
+    probe = getattr(config, "ccu_probe", None)
+    export_plan = probe is not None and probe.uses_ccu
     fetch_cores = config.fetch_aiv_count
     fetch_jettys = config.fetch_jettys_per_core
     groups = lanes // QUERIES
@@ -240,24 +242,27 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             return owners[row] * output_stride + slots
         return target_pages[row, slots // PAGE].long() * PAGE + slots % PAGE
 
-    launch = ctypes.CDLL(str(config.library.resolve())).lifetch_v2_launch_model_fetch
+    bridge = ctypes.CDLL(str(config.library.resolve()))
+    launch = bridge.lifetch_v2_launch_model_export if export_plan else bridge.lifetch_v2_launch_model_fetch
     launch.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_uint32] * 8 + [ctypes.c_void_p, ctypes.c_uint32]
     launch.restype = ctypes.c_int
     copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
     copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
                      ctypes.c_size_t, ctypes.c_int]
     copy.restype = ctypes.c_int
-    get = kvaf.GetExecutionConfig("urma", "aiv", "direct")
+    get = kvaf.GetExecutionConfig("urma", "ccu" if export_plan else "aiv", "direct")
     put = kvaf.PutExecutionConfig("urma", "aiv")
     binary_root = config.kvaf_root / "build-npu" / "bin"
 
     def create_runtime(*, fused=True):
+        get_budget = (dict(cores=1, jettys=1, request_capacity=batch * QUERIES * TOPK) if export_plan
+                      else dict(cores=fetch_cores if fused else (2 if mixed else lanes),
+                                jettys=fetch_jettys if fused else (2 if mixed else 1)))
         return kvaf.NpuRuntime(
             batch_get_token_bytes=TOKEN_BYTES, batch_get_tokens_per_block=PAGE,
             device_id=config.device, transport_mode="urma", default_get=get, default_put=put,
             get_resources=[(get, kvaf.ExecutionResources(
-                cores=fetch_cores if fused else (2 if mixed else lanes),
-                jettys=fetch_jettys if fused else (2 if mixed else 1),
+                **get_budget,
                 kernel_path=str(binary_root / "kvaf_execute_batch_get_kernels.o")))],
             put_resources=[(put, kvaf.ExecutionResources(
                 cores=lanes, jettys=1, kernel_path=str(binary_root / "kvaf_execute_batch_put_kernels.o")))],
@@ -284,9 +289,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         return gather_access_table(view, page_ids, valid=valid)
 
     runtime = create_runtime()
-    if not callable(getattr(runtime, "get_graph_urma_resources", None)):
+    if not export_plan and not callable(getattr(runtime, "get_graph_urma_resources", None)):
         raise RuntimeError("Use the KVAF build with KVIP's URMA graph-resource binding")
     lease = table = graph = None
+    lease_stream = stream
     cleanup_safe = True
     try:
         if replay is None:
@@ -415,11 +421,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         misses = scratch(status.shape)
         inverse = scratch((batch, resident))
 
-        lease = runtime.begin_get_graph(get, output, 1, stream)
-        resources = runtime.get_graph_urma_resources(lease)
-        fetch = FetchWorkspace(torch, batch, fetch_cores, device)
-        fetch_binding = fetch.bind(torch, resources, output, config.fetch_inflight_total,
-                                  config.fetch_pipeline_depth, config.fetch_submit_gap_ticks)
+        fetch_binding = None
+        if not export_plan:
+            lease = runtime.begin_get_graph(get, output, 1, stream)
+            resources = runtime.get_graph_urma_resources(lease)
+            fetch = FetchWorkspace(torch, batch, fetch_cores, device)
+            fetch_binding = fetch.bind(torch, resources, output, config.fetch_inflight_total,
+                                      config.fetch_pipeline_depth, config.fetch_submit_gap_ticks)
 
         if mixed:
             logical = torch.arange(TOPK)
@@ -510,26 +518,41 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                          tail_bounds.data_ptr() if tail_bounds is not None else 0, slot_step])
 
         gather_output = None
-        if mixed or slot_case in {"owner_interleaved", "abc_without_ddr"} or getattr(config, "follower_gather", False):
+        if export_plan or mixed or slot_case in {"owner_interleaved", "abc_without_ddr"} or getattr(config, "follower_gather", False):
             capacity = batch * QUERIES * TOPK
-            layer_groups, owner_group = 8, 2
+            layer_groups, owner_group = (1, 0) if export_plan else (8, 2)
             gather_output = (scratch((capacity,)), scratch((capacity,)),
                              scratch((capacity,)), scratch((1,)))
             gather_binding = words([*(column.data_ptr() for column in gather_output),
-                                    capacity | (layer_groups << 32), owner_group | (pages << 32)])
+                                    capacity | (layer_groups << 32), owner_group | (pages << 32),
+                                    *([output.numel() // TOKEN_BYTES] if export_plan else [])])
 
-        def submit(on_stream):
+        # Probe replays restore the initially empty destinations so an earlier successful
+        # GET cannot mask a missing write on a later graph submission.
+        initial_output = output.clone() if probe is not None else None
+
+        def submit(on_stream, *, capture_lease=0):
             model = (model_query.data_ptr(), model_weights.data_ptr(), model_scale.data_ptr(),
                      model_pages.data_ptr(), model_sources.data_ptr(), model_weights.stride(0),
                      model_pages.stride(0)) if owner_state is not None else (None,) * 5 + (32, 0)
             code = launch(on_stream.npu_stream, binding.data_ptr(),
                           gather_binding.data_ptr() if gather_output is not None else None,
                           owner_state.data_ptr() if owner_state is not None else None,
-                          *model, 2, batch, size, history, config.aic_count, lanes, fetch_binding.data_ptr(), fetch_cores)
+                          *model, 2, batch, size, history, config.aic_count, lanes,
+                          fetch_binding.data_ptr() if fetch_binding is not None else None, fetch_cores)
             if code:
                 raise RuntimeError(f"LIFetchV2 launch failed ({code})")
+            if export_plan:
+                # Both nodes capture the same device buffers. Post publishes count after
+                # writing the compact plan; the CCU resolver reads it on the same stream.
+                indices, byte_offsets, output_indices, count = gather_output
+                runtime.batch_get(expanded.addresses, expanded.valid, indices, byte_offsets, count,
+                                  output_indices, output, stream=on_stream, synchronize=not capture_lease,
+                                  execution=get, graph_lease=capture_lease)
 
         def reset():
+            if initial_output is not None:
+                output.copy_(initial_output)
             if owner_state is None:
                 mapping.copy_(initial_map_device)
                 inverse.copy_(initial_inverse_device)
@@ -580,10 +603,19 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
         with config.library.open("rb") as library:
             digest = hashlib.file_digest(library, "sha256").hexdigest()
-        print(f"Running LIFetchV2, library={config.library.resolve()}, sha256={digest}, "
-              f"BS={batch}, score AICs={config.aic_count - lanes // 2}, post AIVs={lanes}, "
-              f"Fetch AIVs={fetch_cores}, Jettys per AIV={fetch_jettys}, in-flight limit={config.fetch_inflight_total}, "
-              f"pipeline depth={config.fetch_pipeline_depth}, submit gap={config.fetch_submit_gap_ticks} ticks")
+        if probe is not None:
+            print(f"LIFetchV2 library={config.library.resolve()} sha256={digest} "
+                  f"arm={probe.arm} first_round_score_aics={config.aic_count} first_round_score_aivs={2 * config.aic_count} "
+                  f"later_score_aics={config.aic_count - (lanes + fetch_cores) // 2} "
+                  f"later_score_aivs={2 * config.aic_count - lanes - fetch_cores} post_aivs={lanes} "
+                  f"reserved_idle_aivs={fetch_cores if export_plan else 0} "
+                  f"fetch_aivs={0 if export_plan else fetch_cores} ccu_resolver_aivs={2 if export_plan else 0}")
+        else:
+            print(f"Running LIFetchV2, library={config.library.resolve()}, sha256={digest}, "
+                  f"BS={batch}, first-round score AICs={config.aic_count}, "
+                  f"later score AICs={config.aic_count - lanes // 2 - (fetch_cores + 1) // 2}, post AIVs={lanes}, "
+                  f"Fetch AIVs={fetch_cores}, Jettys per AIV={fetch_jettys}, in-flight limit={config.fetch_inflight_total}, "
+                  f"pipeline depth={config.fetch_pipeline_depth}, submit gap={config.fetch_submit_gap_ticks} ticks")
         reset()
         submit(stream)
         stream.synchronize()
@@ -606,17 +638,51 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 raise AssertionError(f"KVAF SQ cursors account for {posted} of {sum(first_counts)} misses")
         validate_gather(first_counts, fresh=True)
         capture = torch.npu.Stream(device=device)
+        if export_plan:
+            lease_stream = capture
+            lease = runtime.begin_get_graph(get, output, capacity, capture)
         graph = torch.npu.NPUGraph()
         reset()
         stream.synchronize()
         with torch.npu.graph(graph, stream=capture):
-            submit(capture)
+            submit(capture, capture_lease=lease if export_plan else 0)
         capture.synchronize()
         for _ in range(config.warmup):
             reset()
             graph.replay()
             stream.synchronize()
-        times = replay_graph_samples(torch, graph, stream, reset, config.iterations)
+        def read_fetch_queues():
+            # The timed Fetch path publishes transport cursors without enabling Post tracing.
+            length = fetch_cores * fetch_jettys * 64
+            buffer = ctypes.create_string_buffer(length)
+            rc = copy(buffer, length, resources["device_queue_state"], length, 2)
+            if rc:
+                raise RuntimeError(f"Unable to read the AIV transport queues ({rc})")
+            return [struct.unpack_from("<IIQQQQQ", buffer, offset) for offset in range(0, length, 64)]
+
+        previous_queues = read_fetch_queues() if probe is not None and not export_plan else None
+
+        def check_probe_step(step):
+            nonlocal previous_queues
+            if export_plan:
+                runtime.check_batch_get_status(lease_stream, graph_lease=lease)
+            counts = check_status("retained replay" if step is None else f"probe replay {step + 1}")
+            if previous_queues is not None:
+                current_queues = read_fetch_queues()
+                probe.check_fetch_queues(previous_queues, current_queues, sum(counts))
+                previous_queues = current_queues
+            if export_plan:
+                validate_gather(counts)
+                probe.check_row_publication(post_state[:, 26, 1:4].cpu().numpy(), counts)
+            ordered = output_rows.long() if service_output else None
+            picked = logical_out.cpu()[ordered].reshape(batch, QUERIES, TOPK) if service_output else selected.cpu()
+            placed = lru_out.cpu()[ordered].reshape(batch, QUERIES, TOPK) if service_output else slots.cpu()
+            replay.validate_topk(picked.numpy())
+            probe.check_replay(step, picked, placed, mapping, inverse, output, counts,
+                               payload, physical_slots, torch, resident)
+
+        times = replay_graph_samples(torch, graph, stream, reset, config.iterations,
+                                     validate_step=check_probe_step if probe is not None else None)
 
         counts = check_status("measured replay")
         validate_gather(counts)
@@ -627,6 +693,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if any(retained):
                 raise AssertionError("V2 fetched tokens again after committing the first replay")
             validate_gather(retained)
+            if probe is not None:
+                check_probe_step(None)
         if service_output:
             output_order = output_rows.long()
             selected = logical_out.cpu()[output_order].reshape(batch, QUERIES, TOPK)
@@ -808,14 +876,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     [q[9:13] for q in row] for row in trace.cpu().tolist()
                 ]
             atomic_json(diagnostic_folder / "v2_timeline.json", detail)
-        runtime.end_get_graph(lease, stream, discard_result=True)
+        runtime.end_get_graph(lease, lease_stream, discard_result=True)
         lease = None
         runtime.release_access_table(table)
         table = None
         finished_runtime, runtime = runtime, None
         finished_runtime.shutdown()
         # These cases validate V2 against an explicit slot layout or candidate list.
-        if mixed or slot_case in {"candidate_hit", "extend_candidates", "owner_stride", "owner_interleaved", "abc_without_ddr", "short_decode"}:
+        if probe is not None or mixed or slot_case in {"candidate_hit", "extend_candidates", "owner_stride", "owner_interleaved", "abc_without_ddr", "short_decode"}:
             return None, None
         runtime = create_runtime(fused=False)
         table = upload_pages(runtime)
@@ -844,7 +912,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 if graph is not None:
                     graph.reset()
                 if lease is not None:
-                    runtime.end_get_graph(lease, stream, discard_result=True)
+                    runtime.end_get_graph(lease, lease_stream, discard_result=True)
                 if table is not None:
                     runtime.release_access_table(table)
                 if runtime is not None:

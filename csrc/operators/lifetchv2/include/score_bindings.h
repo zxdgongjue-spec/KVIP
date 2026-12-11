@@ -45,6 +45,20 @@ struct GatherBindings {
 };
 static_assert(sizeof(GatherBindings) == 6 * sizeof(uint64_t));
 
+// lifetch_v2_launch_model_export uses this layout. Reserved Fetch AIVs remain idle.
+// Destination indices are measured in 656-byte slots in the bound HBM tensor.
+struct ExportGatherBindings {
+    GatherBindings gather;
+    uint64_t outputCapacity;
+};
+static_assert(sizeof(ExportGatherBindings) == 7 * sizeof(uint64_t));
+
+// postState[row][26][1..3] describes this row's range in the three output columns.
+// Ready is published only after all writes. A ready empty row has count zero.
+constexpr uint32_t kGatherPrefixLine = 26;
+enum ExportRowWord : uint32_t { ExportFirst = 1, ExportCount, ExportState };
+enum ExportRowState : uint32_t { ExportPending, ExportReady, ExportFailed };
+
 // Strides in elements. These three persistent tables use rowOwners.
 // If modelRows is set, it maps every packed Q, including padding, to a unique
 // model row. logicalOutput and lruOutput replace ScoreBindings::selected and

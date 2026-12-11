@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# Compare embedded AIV GET with a device-produced CCU gather in one LIFetch graph.
+set -Eeuo pipefail
+card=${1:?usage: bash tests/operators/lifetch/b16_ccu.sh PHYSICAL_NPU}
+[[ "$card" =~ ^[0-7]$ ]] || { echo "PHYSICAL_NPU must be 0..7" >&2; exit 2; }
+repo=$(cd "$(dirname "$0")/../../.." && pwd)
+support="$repo/tests/operators/lifetch/support"
+work=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
+mkdir -p "$work"
+run=$(mktemp -d "$work/b16-lifetch-ccu-npu$card.XXXXXX")
+echo "RUN_LOG=$run/run.log"
+exec > >(tee "$run/run.log") 2>&1
+stage=setup
+trap 'rc=$?; echo "FAILED stage=$stage rc=$rc RUN_LOG=$run/run.log" >&2' ERR
+
+for root in "${ASCEND_HOME_PATH:-}" "${ASCEND_CANN_PACKAGE_PATH:-}" /usr/local/Ascend/cann-9.2.0 /usr/local/Ascend/ascend-toolkit/latest /usr/local/Ascend/cann; do
+    if [[ -n "$root" && -f "$root/include/acl/acl.h" ]]; then break; fi
+done
+[[ -f "$root/include/acl/acl.h" ]] || { echo "Missing CANN headers; run inside the serving container" >&2; exit 1; }
+if [[ -r "$root/set_env.sh" ]]; then
+    set +u
+    source "$root/set_env.sh"
+    set -u
+fi
+export ASCEND_HOME_PATH="$root" ASCEND_CANN_PACKAGE_PATH="$root"
+export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+py=
+for candidate in "${PEER_REPLAY_PYTHON:-}" "$work/peer-baseline/python-da318bdb/bin/python" /usr/local/python3.12.13/bin/python3 "$(command -v python3)"; do
+    if [[ -x "$candidate" ]] && "$candidate" -c 'from hashlib import file_digest; import numpy, torch, torch_npu, acl' >/dev/null 2>&1; then
+        py="$candidate"
+        break
+    fi
+done
+[[ -n "$py" ]] || { echo "Need serving Python 3.11+ with numpy, torch, torch_npu and acl; set PEER_REPLAY_PYTHON" >&2; exit 1; }
+
+export PYTHONPATH="$repo/python:$support${PYTHONPATH:+:$PYTHONPATH}"
+stage=input
+snapshot=${CCU_LIFETCH_INPUT:-}
+if [[ -z "$snapshot" ]]; then
+    data=$(dirname "$work")
+    for p in "$work"/peer-inputs/case*-r2-g7 "$work"/lifetch-real-suite/case*-r2-g7 \
+            "${PEER_SUITE_ROOT:-$data/lifetch-real-suite}"/case*-r2-g7 \
+            /home/x00965276/KVIP/lifetch-real-suite/case*-r2-g7; do
+        if [[ -s "$p/dp0/series.json" && -s "$p/dp7/round0001/group007/scores.npz" ]]; then snapshot=$p; break; fi
+    done
+fi
+if [[ -z "$snapshot" ]]; then
+    for p in "$work"/skip-results.*/g7-input "$work"/peer-baseline/fixed-q4-four-ranks-one-block.*/g7/donors; do
+        if [[ -s "$p/manifest.json" || -s "$p/source.json" ]]; then snapshot=$p; break; fi
+    done
+fi
+if [[ -z "$snapshot" ]]; then
+    snapshot=$(PEER_TRACE_SOURCE_HOST="${PEER_TRACE_SOURCE_HOST:-${B20_SSH_HOST:-a5-20}}" \
+        PYTHON="$py" bash "$support/b16_g7_capture.sh" "$work" "$run")
+fi
+[[ -e "$snapshot" ]] || { echo "Missing G7 capture: $snapshot" >&2; exit 1; }
+echo "INPUT G7 Q4 BS20 donor_phase=2 snapshot=$snapshot"
+if [[ -f "$snapshot/dp0/series.json" ]]; then
+    "$py" - "$snapshot" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+from workloads import select_series
+
+refs = select_series(Path(sys.argv[1]), 7, (1, 1))
+if [r.dp_rank for r in refs] != list(range(8)):
+    raise ValueError("G7 needs the original eight DP ranks")
+requests = [(r.dp_rank, request, owner) for r in refs for request, owner in r.request_signature]
+archives = [json.loads(r.manifest_path.read_text())["archive"]["sha256"] for r in refs]
+source_id = hashlib.sha256(json.dumps([7, 2, requests, archives], separators=(",", ":")).encode()).hexdigest()
+if source_id != "e444e32559b4b59e98d41ea2e2ff31965441706c9d9f75ab8e1fab9b357f0989":
+    raise ValueError(f"G7 requests or archives differ from the B16 reference: {source_id}")
+print(f"INPUT_MANIFEST_SHA256={source_id} captured_rows={len(requests)}")
+PY
+fi
+export TASK_QUEUE_ENABLE=0
+stage=card
+export ASCEND_RT_VISIBLE_DEVICES="$card"
+"$py" - "$card" <<'PY'
+import sys, acl
+card = int(sys.argv[1])
+if acl.init() != 0:
+    raise RuntimeError("acl.init failed")
+try:
+    # Both APIs take the visible user index under this mask, including the older logic-named ABI.
+    mapper = getattr(acl.rt, "get_phy_dev_id_by_user_dev_id", None) or acl.rt.get_phy_dev_id_by_logic_dev_id
+    physical, rc = mapper(0)
+    if rc or physical != card or acl.rt.set_device(0) != 0:
+        raise RuntimeError(f"physical card mismatch: requested {card}, ACL returned {physical} (rc={rc})")
+    free, total, rc = acl.rt.get_mem_info(1)
+    if rc:
+        raise RuntimeError(f"HBM probe failed: {rc}")
+    print(f"PHYSICAL_NPU={card} logical_device=0 free_GiB={free/2**30:.2f}")
+finally:
+    acl.finalize()
+PY
+
+stage=kvaf_source
+revision=612aac3610ab2e957fa9a0b9e2fbd80edd907218
+src="$run/KVAF"
+git -c http.version=HTTP/1.1 clone --quiet --depth 1 -b test/b16-get656-v1 https://gitcode.com/CacheOS/KVAF.git "$src"
+actual=$(git -C "$src" rev-parse HEAD)
+[[ "$actual" == "$revision" ]] || { echo "KVAF expected $revision, got $actual" >&2; exit 1; }
+for patch in kvaf-main-fused-device kvaf-main-fused-resources kvaf-prepared-get-lease kvaf-live-descriptors; do
+    git -C "$src" apply "$repo/scripts/patches/$patch.patch"
+done
+
+stage=build
+# Build a single package containing both direct GET backends and the common PUT path.
+build="$src/build-npu"
+echo "BUILD_LOG=$run/build.log"
+options=(-DKVAF_ENABLE_AIV_BATCH_GET=ON -DKVAF_ENABLE_AIV_BATCH_PUT=ON -DKVAF_ENABLE_CCU_BATCH_GET=ON
+         -DKVAF_ENABLE_NPU_PULL=OFF -DKVAF_ENABLE_CPU_OFFLOAD=OFF -DKVAF_ENABLE_AICPU_URMA=OFF
+         -DKVAF_BUILD_REMOTE_CPU_SERVICE=OFF -DBUILD_TESTING=OFF -DKVAF_BUILD_PYTHON=ON)
+if ! "$py" -m pybind11 --cmakedir >/dev/null 2>&1; then
+    for wheel in "$work"/peer-baseline/*/pybind11-*.whl "$work"/wheels/pybind11-*.whl; do
+        [[ -r "$wheel" ]] || continue
+        "$py" -m pip install --no-deps --no-index --target "$run/build-python" "$wheel" >>"$run/build.log" 2>&1
+        break
+    done
+    export PYTHONPATH="$run/build-python:$PYTHONPATH"
+    if ! "$py" -m pybind11 --cmakedir >/dev/null 2>&1; then
+        "$py" -m pip install --no-deps --target "$run/build-python" pybind11 >>"$run/build.log" 2>&1 ||
+            { tail -20 "$run/build.log" >&2; exit 1; }
+    fi
+fi
+if ! cmake -S "$src" -B "$build" "-DCMAKE_BUILD_TYPE=Release" "-DPython_EXECUTABLE=$py" \
+        "-DASCEND_CANN_PACKAGE_PATH=$root" "${options[@]}" >>"$run/build.log" 2>&1 ||
+   ! cmake --build "$build" --parallel 4 >>"$run/build.log" 2>&1; then
+    tail -40 "$run/build.log" >&2; exit 1
+fi
+export PYTHONPATH="$build/python:$PYTHONPATH"
+
+stage=peer
+peer=${KVAF_CPU_SERVICE_ADDR:-}
+if [[ -z "$peer" ]]; then
+    # Reuse the UMDK headers/lib path from a local validated CPU build when available.
+    for cache in "$work"/peer-baseline/KVAF-*/build-cpu/CMakeCache.txt "$work"/fused-scan-sources/unified-sdk-*/build-cpu/CMakeCache.txt; do
+        [[ -r "$cache" ]] || continue
+        u=$(sed -n 's/^KVAF_URMA_ROOT:[^=]*=//p' "$cache")
+        lib=$(sed -n 's/^KVAF_URMA_LIBRARY:[^=]*=//p' "$cache")
+        [[ -r "$u/include/urma_api.h" ]] || continue
+        export KVAF_UMDK_ROOT="${KVAF_UMDK_ROOT:-$u}"
+        if [[ -r "$lib" ]]; then export KVAF_URMA_LIBRARY="${KVAF_URMA_LIBRARY:-$lib}"; fi
+        break
+    done
+    export KVAF_UMDK_ROOT="${KVAF_UMDK_ROOT:-$run/umdk}"
+    bash "$src/build.sh" cpu --jobs 4 >>"$run/build.log" 2>&1 || { tail -40 "$run/build.log" >&2; exit 1; }
+    port=$("$py" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    "$src/build-cpu/runtime/kvaf_cpu_service" --listen 127.0.0.1 --port "$port" \
+        --memory-page-mode thp >"$run/peer.log" 2>&1 &
+    pid=$!
+    trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+    for ((i=0; i<100; i++)); do
+        kill -0 "$pid" 2>/dev/null || { cat "$run/peer.log" >&2; exit 1; }
+        if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then break; fi
+        sleep .1
+    done
+    (( i < 100 )) || { cat "$run/peer.log" >&2; exit 1; }
+    peer="127.0.0.1:$port"
+fi
+export KVAF_CCU_EXEC_MODE=loop KVAF_CCU_RESOLVER=aiv KVAF_CCU_PIPELINE=1 KVAF_CCU_AIV_CORES=2 KVAF_CCU_WORKERS=0
+export KVAF_CCU_VERBOSE=1
+
+probe="$support/b16_ccu_probe.py"
+args=(--snapshot "$snapshot" --group 7 --batch 20 --donor-phase 2 --kvaf-root "$src" --peer "$peer" --device 0)
+echo "TEST kvip=$(git -C "$repo" rev-parse HEAD) kvaf=$revision peer=$peer physical_NPU=$card"
+for arm in aiv ccu-fixed ccu; do
+    stage=$arm
+    echo "RUN arm=$arm LOG=$run/$arm.log"
+    if "$py" -X faulthandler "$probe" run --arm "$arm" "${args[@]}" --out "$run/$arm.json" >"$run/$arm.log" 2>&1; then
+        grep -E '^\[KVAF_CCU\] (DRIVER_API|READY) ' "$run/$arm.log" || true
+        grep '^RESULT ' "$run/$arm.log"
+    else
+        rc=$?
+        tail -45 "$run/$arm.log" >&2
+        echo "FAILED arm=$arm rc=$rc LOG=$run/$arm.log RUN_LOG=$run/run.log" >&2
+        exit "$rc"
+    fi
+done
+stage=compare
+"$py" "$probe" compare "$run/aiv.json" "$run/ccu-fixed.json" "$run/ccu.json" --out "$run/compare.json"
+echo "COMPLETE RUN_LOG=$run/run.log"
