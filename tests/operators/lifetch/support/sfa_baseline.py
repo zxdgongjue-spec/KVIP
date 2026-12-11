@@ -7,7 +7,7 @@ from workloads import BLOCK, QUERIES, TOKEN_BYTES, TOPK
 class C8Attention:
     def __init__(self, torch, torch_npu, config, device):
         batch, resident = config.batch, config.resident
-        heads, head_dim = 8, 576
+        heads, head_dim = config.sfa_heads, 576
         generator = torch.Generator().manual_seed(config.seed)
         self.query = ((torch.rand((batch * QUERIES, heads, head_dim), generator=generator)
                        - 0.5) * 0.4).to(device=device, dtype=torch.bfloat16)

@@ -605,7 +605,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             sfa_dependencies = scratch((batch + fetch_cores, 32), fill=0)
             scale_bits = struct.unpack("<I", struct.pack("<f", attention.scale))[0]
             sfa_binding = words([attention.query.data_ptr(), attention.block_table.data_ptr(),
-                                 attention.query_ends.data_ptr(), sfa_result.data_ptr(), 0, scale_bits])
+                                 attention.query_ends.data_ptr(), sfa_result.data_ptr(), 0,
+                                 scale_bits | (attention.query.shape[1] << 32)])
 
         inputs = (query, key, weights, qscale, kscale, qlength, klength, page_table, scores, ready, selected)
         work = (mapping, lru, pending, tokens, destinations, slots, status, misses, addresses, inverse)
@@ -1185,6 +1186,9 @@ def run_v2_bench(config, directory):
                           captured_resident=replay.geometry["resident"],
                           replay_protocol="independent captured residency per round",
                           kv_payload="deterministic C8 KV for captured logical pages")
+
+        if report["with_sfa"]:
+            report["sfa_heads"] = case.sfa_heads
 
         def publish_v2(timing, counts, *, unfused=None):
             report["timing"]["prototype_with_update"] = timing

@@ -95,7 +95,7 @@ struct PagedOwnerStateLayout {
 struct SfaBindings {
     uint64_t query, pageTable, queryEnds, output, trace;
     float scale;
-    uint32_t reserved;
+    uint32_t attentionHeads;
 };
 static_assert(sizeof(SfaBindings) == 48);
 

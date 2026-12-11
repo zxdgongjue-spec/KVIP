@@ -25,7 +25,6 @@ __aicore__ inline void RunC8Attention(const __gm__ ScoreBindings* score,
     using namespace AscendC;
     const auto binding = reinterpret_cast<const __gm__ SfaBindings*>(score->sfaBindings);
     constexpr uint32_t kC8BlockTokens = 128;
-    constexpr uint32_t kAttentionHeads = 8;
     const uint32_t cores = schedule.FirstFetchVector() / kVectorsPerCube;
     KvQuantSparseFlashAttentionTilingDataMla tiling{};
     auto& base = tiling.baseParams;
@@ -33,7 +32,7 @@ __aicore__ inline void RunC8Attention(const __gm__ ScoreBindings* score,
     base.seqSize = score->outputStride;
     base.qSeqSize = kSfaQueries;
     base.sparseBlockCount = kLifetchTopK;
-    base.nNumOfQInOneGroup = kAttentionHeads;
+    base.nNumOfQInOneGroup = binding->attentionHeads;
     base.sparseMode = 3;
     base.outputLayout = static_cast<uint32_t>(QSFA_LAYOUT::TND);
     // Upstream dSizeVInput is the packed KV row width, not the 512-value

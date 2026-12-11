@@ -108,6 +108,8 @@ def configuration(argv=None):
     commands = parser.add_subparsers(dest='mode', required=True)
     for mode in ('all', 'check', 'bench', 'diagnose'):
         command = commands.add_parser(mode)
+        command.add_argument('--sfa-heads', type=int, choices=(8, 64),
+                             help='attention heads per Q per device (default: 64, GLM-5.3)')
         command.add_argument('--with-sfa', action='store_true', help='append native C8 SFA to both V2 benchmark paths')
         command.add_argument('--operator', choices=('lifetch', 'lifetchv2', 'li_fetchv2_sfa'), default='lifetch')
         command.add_argument('--batch-per-round', type=int, help='LI requests per round (V2 default: 2)')
@@ -171,6 +173,10 @@ def configuration(argv=None):
     v2_synthetic_bench = args.mode == 'bench' and args.operator == 'lifetchv2' and args.input == 'synthetic'
     if args.with_sfa and not args.fused_sfa and (not v2_synthetic_bench or args.service_output or args.follower_gather):
         parser.error('--with-sfa requires a synthetic lifetchv2 bench with request-major KV output')
+    if args.sfa_heads is not None and not args.with_sfa:
+        parser.error('--sfa-heads requires li_fetchv2_sfa or --with-sfa')
+    if args.with_sfa and args.sfa_heads is None:
+        args.sfa_heads = 64
     if args.device is None:
         args.device = 7 if v2_synthetic_bench else 0
     if v2_synthetic_bench and args.kvaf_server is None:

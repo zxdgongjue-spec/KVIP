@@ -44,7 +44,7 @@ source scripts/env.sh
 python -u tests/operators/lifetch/test_lifetch.py diagnose \
   --operator li_fetchv2_sfa --transport urma --input synthetic \
   --device 7 --kvaf-server 127.0.0.1:29887 \
-  --batches 28 --history 131072 --resident 16384 --miss-percent 20 --level 3
+  --batches 28 --sfa-heads 64 --history 131072 --resident 16384 --miss-percent 20 --level 3
 ```
 
 The first run builds the fused library on demand from the configured KVAF
@@ -53,3 +53,7 @@ for the measured fusion comparison. Diagnostics show the measured wait
 and attention writeback of both vectors in each score core group in
 `v2_core_timeline.html`. The fused result is also checked against native
 SFA on the same output slots and KV.
+
+`--sfa-heads` sets the number of query heads per device for all three
+comparison paths. The default is 64 (GLM-5.3 with TP=1). Use 8 to
+reproduce the original benchmark shape.
