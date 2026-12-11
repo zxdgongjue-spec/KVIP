@@ -252,7 +252,8 @@ struct HybridParams {
     __gm__ uint8_t* __restrict__ kv;
     int32_t stride_kv_block;      // = block_size * PACKED_BYTES
     uint32_t page_block_size;
-    uint32_t s_kv_max;            // seqused_kv upper bound for safety
+    uint32_t s_kv_max;            // Request-local logical token capacity.
+    uint32_t kv_pool_tokens;      // Physical token capacity across all requests.
 
     // GLM53 logical indices + block_table.
     // topk indices: [total_q, topk] logical token ids, invalid = -1
@@ -1307,7 +1308,7 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                 // cleared/stale value and stays masked by softmax col masks.
                 uint64_t off = bases[i];
                 int64_t stride = strides[i];
-                uint64_t kv_limit = (uint64_t)params.s_kv_max * (uint64_t)PACKED_BYTES;
+                uint64_t kv_limit = (uint64_t)params.kv_pool_tokens * (uint64_t)PACKED_BYTES;
                 uint32_t n_burst = nbursts[i];
                 if (n_burst != 0u) {
                     // Range guard: never let an index-marked-valid pair read

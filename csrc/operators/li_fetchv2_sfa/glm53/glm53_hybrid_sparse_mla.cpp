@@ -54,6 +54,7 @@ extern "C" __global__ __aicore__ void glm53_hybrid_sparse_mla(
     p.stride_kv_block = td.stride_kv_block;
     p.page_block_size = td.page_block_size;
     p.s_kv_max = td.s_kv_max;
+    p.kv_pool_tokens = td.kv_pool_tokens;
 
     p.indices = reinterpret_cast<__gm__ int32_t *>(sparseIndices);
     p.stride_indices_s_q = td.stride_indices_s_q;

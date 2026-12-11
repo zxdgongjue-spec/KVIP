@@ -36,8 +36,8 @@ struct Glm53HybridSparseMlaTilingData {
     uint32_t batch;                // b
     uint32_t num_topk_blocks_max;
 
-    // AuxParams (fast div-mod by page_block_size)
-    uint32_t page_block_size_multiplier;
+    // Physical KV pool capacity, distinct from the request-local page table width.
+    uint32_t kv_pool_tokens;
     uint32_t page_block_size_shift;
 
     // Optional-input presence flags (1 = tensor present, 0 = nullptr)

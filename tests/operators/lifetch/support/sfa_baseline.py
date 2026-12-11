@@ -55,7 +55,7 @@ def glm53_attention(torch, attention, library):
     tiling_bytes = struct.pack(
         "<7I2f9I", heads * dim, dim, BLOCK * TOKEN_BYTES, BLOCK, resident,
         TOPK, TOPK, attention.scale, 6.0 / attention.scale,
-        total_q, batch, (TOPK + 63) // 64, (1 << 32) // BLOCK, BLOCK.bit_length() - 1,
+        total_q, batch, (TOPK + 63) // 64, batch * resident, BLOCK.bit_length() - 1,
         1, 1, 1, 0,
     )
     tiling = torch.tensor(list(tiling_bytes), dtype=torch.uint8, device=device)

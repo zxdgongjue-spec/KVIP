@@ -1084,6 +1084,7 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
         native.preferred[row].copy_(preferred)
         seed_native_bitmap(torch, native, row, policy.bitmap[0])
 
+    native_attention = attention
     if attention is not None and config.serial_sfa == "glm53":
         from sfa_baseline import glm53_attention
 
@@ -1123,8 +1124,12 @@ def serial_benchmark(config, torch, torch_npu, runtime, expanded, device, payloa
         nonlocal counts
         counts = native.verify(selected, describe_mismatch=describe_mismatch)[:-1]
         if attention is not None:
-            torch.testing.assert_close(attention_output.float().cpu(), attention_reference,
-                                       atol=0.006, rtol=0.025)
+            actual = attention_output.float().cpu()
+            if config.serial_sfa == "glm53":
+                expected = native_attention(native.output, native.destinations).float().cpu()
+                torch.testing.assert_close(actual, expected, atol=0.006, rtol=0.025,
+                                           msg=lambda msg: f"GLM53 vs native C8 on identical serial KV/slots: {msg}")
+            torch.testing.assert_close(actual, attention_reference, atol=0.006, rtol=0.025)
         rows = selected.cpu().reshape(config.batch, -1).long()
         demand = [ids[initial_cpu[row, ids] < 0].unique().numel() for row, ids in enumerate(rows)]
         if counts != demand:
