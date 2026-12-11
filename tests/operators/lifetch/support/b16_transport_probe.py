@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Replay the fused model's published GET list on both KVAF direct transports."""
+import ctypes
 import hashlib
 import math
 import os
+import struct
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -149,7 +151,8 @@ def _profile(backend, snapshots, nodes):
     return dict(replays=1, clock='GetSystemCycle', unit='device ticks', nodes=records,
                 bounds=('stage1 end is a lower bound for first payload GET; the stage2 join stamp bounds final '
                         'completion from above' if backend == 'ccu' else
-                        'first observed worker doorbell to last observed CQ completion, including queue and polling time'))
+                        'device software timestamps after the first doorbell submission and after the last worker finishes '
+                        'CQ draining and queue bookkeeping'))
 
 
 @contextmanager
@@ -167,6 +170,46 @@ def _cleanup_preserving_failure():
             print(message, file=sys.stderr, flush=True)
 
 
+# KVAF 612aac36, access_operator/algorithms/get/direct/urma_aiv/include/batch_get_abi.h.
+# Each leased node has its own KvafBatchGetCoreStatus[worker_count]. Only the
+# first cache line is written on clean replays; the optional profile follows it.
+_AIV_STATUS_BYTES = 1216
+_AIV_STATUS_MAGIC = 0x4B5641464247444F
+_AIV_STATUS_HEADER = struct.Struct("<8Q")
+
+
+def _aiv_replay_status(runtime, leases, nodes):
+    memcpy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
+    memcpy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    memcpy.restype = ctypes.c_int
+    reports = []
+    for lease, (begin, end, reads, *_) in zip(leases, nodes, strict=True):
+        resources = runtime.get_graph_urma_resources(lease)
+        workers, address = int(resources["worker_count"]), int(resources["device_core_status"])
+        if workers != 4 or not address:
+            raise ValueError(f"AIV-direct status unavailable for rows [{begin},{end}): workers={workers}")
+        reports.append((begin, end, reads, address))
+    if len({address for _, _, _, address in reports}) != len(reports):
+        raise ValueError("AIV-direct graph leases share a core status buffer")
+    buffer = ctypes.create_string_buffer(4 * _AIV_STATUS_BYTES)
+
+    def check():
+        for begin, end, reads, address in reports:
+            rc = memcpy(buffer, len(buffer), address, len(buffer), 2)  # ACL_MEMCPY_DEVICE_TO_HOST
+            if rc:
+                raise RuntimeError(f"aclrtMemcpy(AIV-direct status) failed at rows [{begin},{end}): {rc}")
+            processed = 0
+            for worker in range(4):
+                magic, n, result, _, _, _, failed, _ = _AIV_STATUS_HEADER.unpack_from(buffer, worker * _AIV_STATUS_BYTES)
+                if magic != _AIV_STATUS_MAGIC or result:
+                    raise RuntimeError(f"AIV-direct rows [{begin},{end}) worker {worker}: magic={magic:#x}, "
+                                       f"result={result}, processed={n}, failed_request_index={failed}")
+                processed += n
+            if processed != reads:
+                raise ValueError(f"AIV-direct rows [{begin},{end}) processed {processed} of {reads} frozen GETs")
+    return check
+
+
 def _capture_samples(torch, runtime, execution, backend, expanded, output, nodes, stream,
                      reset, verify, *, instrumented):
     capture = torch.npu.Stream(device=output.device)
@@ -178,6 +221,7 @@ def _capture_samples(torch, runtime, execution, backend, expanded, output, nodes
     try:
         lease_group.prepare()
         leases = lease_group.leases
+        aiv_status = _aiv_replay_status(runtime, leases, nodes) if backend == 'aiv' else None
         stream.synchronize()
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph, stream=capture):
@@ -187,8 +231,13 @@ def _capture_samples(torch, runtime, execution, backend, expanded, output, nodes
         capture.synchronize()
 
         def validate(step):
-            for lease in leases:
-                runtime.check_batch_get_status(capture, execution=execution, graph_lease=lease)
+            # The replay stream/event has completed. CCU implements the SDK
+            # status call; AIV Direct publishes its status in each node's HBM.
+            if aiv_status is not None:
+                aiv_status()
+            else:
+                for lease in leases:
+                    runtime.check_batch_get_status(capture, execution=execution, graph_lease=lease)
             verify(step)
 
         if not instrumented:
@@ -265,7 +314,7 @@ def run_frozen_transport_probe(torch, kvaf, runtime, expanded, bound_output, gat
                                          chunks=[dict(begin_row=n[0], end_row=n[1], reads=n[2]) for n in nodes],
                                          profile=profile, correctness='PASS')
                 print(f"TRANSPORT backend={key} ledger={ledger_sha} reads={reads} bytes={payload_bytes} "
-                      f"warm_replays=10 mean_us={average:.2f} p50_us={p50:.2f} effective_GBps={effective:.3f} "
+                      f"warmup_replays=2 measured_replays=10 mean_us={average:.2f} p50_us={p50:.2f} effective_GBps={effective:.3f} "
                       f"correctness=PASS", flush=True)
                 for record in profile['nodes']:
                     print(f"TRANSPORT_PROFILE backend={key} " + ' '.join(f'{k}={v}' for k, v in record.items()), flush=True)

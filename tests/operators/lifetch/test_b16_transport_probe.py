@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+import ctypes
+import struct
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -60,11 +62,22 @@ class Runtime:
         self.profile = None
         self.leases, self.submissions = {}, []
         self.skip_write = False
+        self.status_fault = None
+        self.status_checks = []
+        self.profile_reads = []
+        self.saved_profile = False
 
     def begin_get_graph(self, execution, output, capacity, stream):
         key = len(self.leases) + 1
-        self.leases[key] = dict(execution=execution, output=output, capacity=capacity, stream=stream)
+        self.leases[key] = dict(execution=execution, output=output, capacity=capacity, stream=stream,
+                                report=ctypes.create_string_buffer(4 * 1216), graph=None, replayed=False)
         return key
+
+    def get_graph_urma_resources(self, lease):
+        # KVAF's prepared AIV direct node owns a distinct core_status array.
+        state = self.leases[lease]
+        assert state['execution'] == 'aiv' and state['graph'] is None
+        return dict(worker_count=4, jettys_per_core=1, device_core_status=ctypes.addressof(state['report']))
 
     def batch_get(self, addresses, valid, page, offset, count, dst, output, *, stream, execution,
                   synchronize, graph_lease):
@@ -79,6 +92,14 @@ class Runtime:
 
         def action():
             lease['checked'] = False
+            lease['replayed'] = True
+            if execution == 'aiv':
+                for worker in range(4):
+                    processed = (worker + 1) * n // 4 - worker * n // 4
+                    fields = [0x4B5641464247444F, processed, 0, 0, 0, 0, 0xffffffffffffffff, 0]
+                    if self.status_fault:
+                        self.status_fault(n, worker, fields)
+                    struct.pack_into('<8Q', lease['report'], worker * 1216, *fields)
             if not self.skip_write:
                 output[dst[:n].long()] = src
         self.npu.capturing.nodes.append(action)
@@ -86,31 +107,43 @@ class Runtime:
     def check_batch_get_status(self, stream, *, execution, graph_lease):
         lease = self.leases[graph_lease]
         assert stream is lease['stream'] and execution == lease['execution']
+        if execution == 'aiv':
+            raise RuntimeError('explicit Get status checking requires an AICPU backend')
+        assert lease['replayed']
         lease['checked'] = True
+        self.status_checks.append(graph_lease)
 
     def start_batch_get_kernel_profile(self, execution):
         assert self.profile is None and not self.leases
         self.profile = execution
+        self.saved_profile = False
 
     def batch_get_kernel_profile(self, *, execution, graph_lease):
         lease = self.leases[graph_lease]
-        assert self.profile == execution == lease['execution'] and lease['checked']
+        assert self.profile == execution == lease['execution'] and lease['replayed']
+        if execution == 'ccu':
+            assert lease['checked']
+        self.profile_reads.append((execution, graph_lease))
         n = lease['count']
         if execution == 'ccu':
             return [dict(active_requests=n, kernel_start_cycle=100, kernel_finish_cycle=350,
                          ccu=dict(used_host_table=False, reads=n, resolve_cycles=74, device_ccu_cycles=176))]
-        return [dict(active_requests=n // 4 + (worker < n % 4), kernel_start_cycle=100 + worker,
-                     first_doorbell_cycle=114 + worker, completion_done_cycle=241 + worker,
+        return [dict(active_requests=(worker + 1) * n // 4 - worker * n // 4, kernel_start_cycle=100 + worker,
+                     first_doorbell_cycle=114 + worker if (worker + 1) * n // 4 > worker * n // 4 else 0,
+                     completion_done_cycle=241 + worker,
                      kernel_finish_cycle=246 + worker) for worker in range(4)]
 
     def end_get_graph(self, lease, stream, *, discard_result):
         state = self.leases.pop(lease)
-        assert state['graph'].destroyed and state['stream'] is stream
-        if not self.skip_write:
-            assert discard_result == (self.profile is None)
+        assert state['stream'] is stream and (state['graph'] is None or state['graph'].destroyed)
+        if not discard_result:
+            assert self.profile == state['execution'] and state['replayed']
+            self.saved_profile = True
 
     def stop_batch_get_kernel_profile(self, execution):
         assert self.profile == execution and not self.leases
+        if not self.saved_profile:
+            raise ValueError('no completed snapshot')
         self.profile = None
 
 
@@ -120,6 +153,14 @@ def case(monkeypatch):
     torch.set_num_threads(1)
     npu = FakeNpu()
     monkeypatch.setattr(torch, "npu", npu, raising=False)
+
+    def memcpy(dst, capacity, src, size, direction):
+        assert direction == 2 and capacity == size == 4 * 1216
+        ctypes.memmove(dst, src, size)
+        return 0
+
+    acl = SimpleNamespace(aclrtMemcpy=memcpy)
+    monkeypatch.setattr("b16_transport_probe.ctypes.CDLL", lambda name: acl if name == "libascendcl.so" else None)
     counts, pages = [725] * 19 + [724], 6
     tokens = torch.arange(20 * pages * BLOCK, dtype=torch.int32).reshape(20, -1, 1)
     source = ((tokens * 37 + torch.arange(TOKEN_BYTES)) % 251).to(torch.uint8)
@@ -143,12 +184,14 @@ def case(monkeypatch):
         torch.set_num_threads(threads)
 
 
-def test_real_count_ledger_order_bytes_clock_and_reuse(case, tmp_path):
+def test_real_count_ledger_order_bytes_clock_and_reuse(case, tmp_path, capsys):
     path = tmp_path / 'frozen-get.npz'
     runtime, table, output, plans = case[2:6]
     initial = output.clone()
     result = run_frozen_transport_probe(*case, ledger_path=path)
     assert result['reads'] == 14499 and result['payload_bytes'] == 9511344
+    lines = [s for s in capsys.readouterr().out.splitlines() if s.startswith("TRANSPORT backend=")]
+    assert len(lines) == 4 and all("warmup_replays=2 measured_replays=10" in s for s in lines)
     whole = torch.stack(plans[0].columns[:3], dim=1)
     for graph in {s[0] for s in runtime.submissions}:
         nodes = [item for item in runtime.submissions if item[0] is graph]
@@ -164,6 +207,8 @@ def test_real_count_ledger_order_bytes_clock_and_reuse(case, tmp_path):
             assert ns[0]['resolver_ticks'] == 74 and ns[0]['stage1_end_to_join_ticks'] == 176
         else:
             assert ns[0]['first_doorbell_to_last_cq_ticks'] == 130
+            assert "after the first doorbell" in measurement['profile']['bounds']
+            assert "CQ draining and queue bookkeeping" in measurement['profile']['bounds']
     # The new runtime publishes its own addresses and allocates its own slots.
     # The transport still consumes the saved original relative indices and order.
     table.addresses.add_(0x10000)
@@ -247,3 +292,66 @@ def test_failed_profile_preserves_transport_error_when_sdk_stop_has_no_snapshot(
                          lambda: None, lambda step: None, instrumented=True)
     detail = '\n'.join(getattr(exc.value, '__notes__', [])) + capsys.readouterr().err
     assert 'no completed snapshot' in detail
+
+
+@pytest.mark.parametrize("field,value,message", [(0, 0, "magic=0x0"), (1, 65535, "processed"),
+                                                 (2, 19, "result=19")])
+def test_clean_aiv_device_status_fault_even_with_correct_output(case, tmp_path, field, value, message):
+    runtime, output = case[2], case[4]
+    initial = output.clone()
+
+    def fault(n, worker, fields):
+        if worker == 3:
+            fields[field] = value
+    runtime.status_fault = fault
+    with pytest.raises((ValueError, RuntimeError), match=message):
+        run_frozen_transport_probe(*case, ledger_path=tmp_path / 'status.npz')
+    assert torch.equal(initial, output)
+    assert not runtime.status_checks and not runtime.leases and not runtime.profile_reads
+
+
+def test_aiv_empty_chunk_and_profile_lifetime(case):
+    _, _, runtime, table, output, plans, _, _, _, stream = case
+    rows = torch.stack(plans[0].columns[:3], dim=1)[:9].numpy()
+    chunks = _device_requests(torch, rows, [0, 0, 0, 0, 4, 0, 0, 0, 5], 4, output.device)
+    calls = []
+    profile = _capture_samples(torch, runtime, 'aiv', 'aiv', table, output, chunks, stream,
+                               lambda: None, calls.append, instrumented=True)
+    assert calls == [0] and not runtime.status_checks and len(runtime.profile_reads) == 3
+    assert not runtime.leases and runtime.profile is None
+    assert [n['reads'] for n in profile['nodes']] == [0, 4, 5]
+    assert [n['active_workers'] for n in profile['nodes']] == [0, 4, 4]
+
+    def failed_empty_worker(n, worker, fields):
+        if not n and worker == 0:
+            fields[2] = 6
+    runtime.status_fault = failed_empty_worker
+    with pytest.raises(RuntimeError, match=r'rows \[0,4\) worker 0:.*result=6'):
+        _capture_samples(torch, runtime, 'aiv', 'aiv', table, output, chunks, stream,
+                         lambda: None, calls.append, instrumented=False)
+    assert not runtime.leases
+
+
+def test_aiv_profile_error_propagates_and_all_leases_discarded(case, monkeypatch):
+    _, _, runtime, table, output, plans, counts, _, _, stream = case
+    rows = torch.stack(plans[0].columns[:3], dim=1).numpy()
+    chunks = _device_requests(torch, rows, counts, 4, output.device)
+    def invalid_timeline(*, execution, graph_lease):
+        raise RuntimeError('BatchGet kernel returned an invalid profile timeline')
+    monkeypatch.setattr(runtime, 'batch_get_kernel_profile', invalid_timeline)
+    with pytest.raises(RuntimeError, match='invalid profile timeline'):
+        _capture_samples(torch, runtime, 'aiv', 'aiv', table, output, chunks, stream,
+                         lambda: None, lambda step: None, instrumented=True)
+    assert not runtime.leases and not runtime.saved_profile
+
+
+def test_aiv_resource_setup_failure_retires_uncaptured_leases(case, monkeypatch):
+    _, _, runtime, table, output, plans, counts, _, _, stream = case
+    rows = torch.stack(plans[0].columns[:3], dim=1).numpy()
+    chunks = _device_requests(torch, rows, counts, 4, output.device)
+    monkeypatch.setattr(runtime, 'get_graph_urma_resources',
+                        lambda lease: dict(worker_count=4, device_core_status=0))
+    with pytest.raises(ValueError, match='status unavailable'):
+        _capture_samples(torch, runtime, 'aiv', 'aiv', table, output, chunks, stream,
+                         lambda: None, lambda step: None, instrumented=False)
+    assert not runtime.leases and not runtime.submissions
