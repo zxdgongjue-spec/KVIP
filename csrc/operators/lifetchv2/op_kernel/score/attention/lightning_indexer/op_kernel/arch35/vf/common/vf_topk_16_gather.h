@@ -16,6 +16,10 @@
 #ifndef VF_TOP_K_16_GATHER_H
 #define VF_TOP_K_16_GATHER_H
 
+#if defined(KVIP_LIFETCHV2_BLOCK_SELECT_B1) && KVIP_LIFETCHV2_BLOCK_SELECT_B1
+#include "vf_block_select_b1.h"
+#endif
+
 namespace topkb16gather {
 
 template <typename T>
@@ -362,7 +366,7 @@ __simd_vf__ void FindRealIndexVFImpl(__ubuf__ uint32_t *outputIdxBuf, __ubuf__ u
  * @param validLen 有效元素个数，按 256 对齐后的 topkCountAlign256_ + validTrunkLen
  */
 template <bool ISOUTVALUE> // 是否输出VALUE
-__aicore__ inline void LiTopKVF(const LocalTensor<uint16_t> &tmpIdxLocal, const LocalTensor<uint16_t> &outputValueLocal,
+__aicore__ inline void LiTopKVF(LocalTensor<uint16_t> &tmpIdxLocal, const LocalTensor<uint16_t> &outputValueLocal,
                                 const LocalTensor<uint16_t> &inputValueLocal,
                                 const LocalTensor<uint32_t> &histogramsLocal, const LocalTensor<uint32_t> &idxHighLocal,
                                 const LocalTensor<uint32_t> &idxLowLocal, const LocalTensor<uint32_t> &nkValueLocal,
@@ -396,13 +400,19 @@ __aicore__ inline void LiTopKVF(const LocalTensor<uint16_t> &tmpIdxLocal, const 
     HistogramsLowVFImpl<uint16_t>(histogramsBuf, inputValueBuf, idxHighBuf, histogramsLoopNum, flag);
     FindKthVFImpl(nkValueBuf, histogramsBuf, idxHighBuf, idxLowBuf);
 
-    // filter
-    int32_t count = TopKGatherAlign(topK, (uint32_t)128) - topK / 128 * 128;
-    AscendC::Duplicate(tmpIdxLocal[topK / 128 * 128], (uint16_t)(0), count);
-    // 输出大于k-value的值idx
-    FindIdxGTOutputVFImpl(tmpIdxBuf, inputValueBuf, (uint32_t)(0), nkValueBuf, inputLoopNum);
-    // 输出等于k-value的值idx
-    FindIdxEQOutputVFImpl(tmpIdxBuf, inputValueBuf, (uint32_t)(0), nkValueBuf, inputLoopNum);
+#if defined(KVIP_LIFETCHV2_BLOCK_SELECT_B1) && KVIP_LIFETCHV2_BLOCK_SELECT_B1
+    if (TryBlockSelectB1(tmpIdxBuf, inputValueBuf, nkValueBuf, topK, validLen)) {
+        // Only rebase the caller's per-chunk view, never the persistent scratch.
+        tmpIdxLocal = tmpIdxLocal[kB1Capacity];
+        tmpIdxBuf += kB1Capacity;
+    } else
+#endif
+    {
+        int32_t count = TopKGatherAlign(topK, (uint32_t)128) - topK / 128 * 128;
+        AscendC::Duplicate(tmpIdxLocal[topK / 128 * 128], (uint16_t)(0), count);
+        FindIdxGTOutputVFImpl(tmpIdxBuf, inputValueBuf, 0, nkValueBuf, inputLoopNum);
+        FindIdxEQOutputVFImpl(tmpIdxBuf, inputValueBuf, 0, nkValueBuf, inputLoopNum);
+    }
 
     // 是否输出Value
     if constexpr (ISOUTVALUE) {

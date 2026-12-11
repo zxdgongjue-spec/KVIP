@@ -13,8 +13,13 @@ ascendc_library(lifetchv2 STATIC op_kernel/score.cpp)
 ascendc_include_directories(lifetchv2 PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/op_kernel/score/attention/quant_lightning_indexer/op_kernel")
+option(KVIP_LIFETCHV2_BLOCK_SELECT_B1 "Use tagged B16 Block Select on long chunks" OFF)
+set(b1_options "")
+if(KVIP_LIFETCHV2_BLOCK_SELECT_B1)
+    set(b1_options -DKVIP_LIFETCHV2_BLOCK_SELECT_B1=1)
+endif()
 # The SIMD VF call stack must sit beyond the TPipe-owned UB tensors.
-ascendc_compile_options(lifetchv2 PRIVATE -O2 -g --cce-auto-sync=off
+ascendc_compile_options(lifetchv2 PRIVATE ${b1_options} -O2 -g --cce-auto-sync=off
     -mllvm -user-reserved-ub-size=223232)
 
 add_library(lifetchv2_bridge SHARED op_host/launch.cpp)
