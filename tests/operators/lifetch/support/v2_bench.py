@@ -244,13 +244,18 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         return target_pages[row, slots // PAGE].long() * PAGE + slots % PAGE
 
     bridge = ctypes.CDLL(str(config.library.resolve()))
-    if chunk_rows:
+    batch_reset = bool(chunk_rows) and not getattr(probe, "legacy_chunk_abi", False)
+    if batch_reset:
+        launch = bridge.lifetch_v2_launch_model_export_chunk
+    elif chunk_rows:
         launch = bridge.lifetch_v2_launch_model_export_rounds
     else:
         launch = bridge.lifetch_v2_launch_model_export if export_plan else bridge.lifetch_v2_launch_model_fetch
     launch.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_uint32] * 8 + [ctypes.c_void_p, ctypes.c_uint32]
     if chunk_rows:
         launch.argtypes += [ctypes.c_uint32, ctypes.c_uint32]
+    if batch_reset:
+        launch.argtypes += [ctypes.c_void_p]
     launch.restype = ctypes.c_int
     copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
     copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
@@ -541,6 +546,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 gather_plans.append(SimpleNamespace(begin=begin, end=end, capacity=capacity,
                                                     columns=columns, binding=descriptor))
 
+        row_count_pointers = None
+        if batch_reset:
+            addresses_by_row = [0] * batch
+            for plan in gather_plans:
+                addresses_by_row[plan.begin] = plan.columns[3].data_ptr()
+            row_count_pointers = words(addresses_by_row)
+
         # Restore destination contents outside the event pair. The bound HBM buffer
         # and all per-chunk descriptors must outlive their captured graph leases.
         bound_output = output
@@ -552,6 +564,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                      model_pages.stride(0)) if owner_state is not None else (None,) * 5 + (32, 0)
             plan = gather_plans[index] if gather_plans else None
             rounds = (plan.begin // size, (plan.end - plan.begin + size - 1) // size) if chunk_rows else ()
+            if row_count_pointers is not None:
+                rounds += (row_count_pointers.data_ptr(),)
             code = launch(on_stream.npu_stream, binding.data_ptr(), plan.binding.data_ptr() if plan else None,
                           owner_state.data_ptr() if owner_state is not None else None,
                           *model, 2, batch, size, history, config.aic_count, lanes,

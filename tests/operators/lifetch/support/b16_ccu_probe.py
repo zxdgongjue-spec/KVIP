@@ -3,8 +3,11 @@
 import argparse
 from dataclasses import fields, replace
 import hashlib
+import importlib.util
 import json
 import os
+import subprocess
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,6 +22,12 @@ ARMS = ("aiv", "ccu-fixed", "ccu")
 CHUNK_ROWS = {"ccu-serial4": 4, "ccu-overlap4": 4, "ccu-overlap8": 8,
               "ccu-overlap4-prime2": 4, "ccu-overlap4-resolver2": 4}
 OPTIMIZE_ARMS = ("aiv", "ccu", *CHUNK_ROWS)
+HISTORICAL = {
+    "aiv": ("1ad360fc8460334e1f1ffc28825ac84d9060f848", "d64027e9e6c62cd0f06d83c98880fa0c18f3cf0a"),
+    "ccu": ("3fbf689b9025dcd43d30480d97a619018f871e6c", "275cbbc499849943e788510428490cb9b43588fd"),
+    "ccu-overlap4": ("a6cf2de054a6585a43cf757e473168cedc730caa", "d012a505945eb91c6764a71ff7321295c377dcb8"),
+}
+AUDIT_ARMS = (*(f"historical-{arm}" for arm in HISTORICAL), *OPTIMIZE_ARMS)
 CALLS = 10
 QUERY_DIGEST_FIELDS = ("selected_sha256", "logical_kv_sha256", "topk_order_sha256", "physical_slots_sha256")
 
@@ -121,6 +130,7 @@ class Probe:
         self.producer_aics = 31 if arm == "ccu-overlap4-resolver2" else 32
         self.serial_chunks = arm == "ccu-serial4"
         self.prime_waves = 2 if arm == "ccu-overlap4-prime2" else 8
+        self.legacy_chunk_abi = False
         self.collect_diagnostics = False
         self.diagnostic = None
         self.checks = []
@@ -199,6 +209,127 @@ class Probe:
         self.cache_evidence.append(cache)
 
 
+def operator_files_digest(checkout):
+    source = checkout / "csrc/operators/lifetchv2"
+    digest = hashlib.sha256()
+    for file in sorted(p for p in source.rglob("*") if p.is_file()):
+        digest.update(file.relative_to(source).as_posix().encode() + b"\0")
+        digest.update(hashlib.sha256(file.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def prepare_audit(directory, repo=ROOT):
+    """Export exact operator trees once, including for a depth-one B16 checkout."""
+    directory = Path(directory).resolve()
+    directory.mkdir(exist_ok=False, parents=True)
+    def git(source, *args):
+        return subprocess.check_output(["git", "-C", str(source), *args], text=True).strip()
+
+    current = git(repo, "rev-parse", "HEAD")
+    revisions = dict.fromkeys([current, *(rev for rev, _ in HISTORICAL.values())])
+    missing = [rev for rev in revisions if subprocess.run(
+        ["git", "-C", str(repo), "cat-file", "-e", rev + "^{commit}"], stderr=subprocess.DEVNULL).returncode]
+    if missing:
+        history = directory / "history.git"
+        subprocess.run(["git", "init", "--bare", "--quiet", str(history)], check=True)
+        remote = git(repo, "remote", "get-url", "origin")
+        fetch = ["git", "-c", "http.version=HTTP/1.1", "-C", str(history), "fetch", "--no-tags"]
+        for rev in missing:
+            if subprocess.run([*fetch, "--depth=1", remote, rev]).returncode:
+                subprocess.run([*fetch, "--depth=64", remote, "refs/heads/test/b16-ccu-lifetch"], check=True)
+            git(history, "rev-parse", "--verify", rev + "^{commit}")
+    sources = {}
+    for rev in revisions:
+        source = history if rev in missing else repo
+        tree = git(source, "rev-parse", rev + ":csrc/operators/lifetchv2")
+        checkout = directory / rev
+        checkout.mkdir()
+        with tempfile.TemporaryDirectory(dir=directory) as temporary:
+            archive = Path(temporary) / "source.tar"
+            git(source, "archive", "--format=tar", "--output=" + str(archive), rev,
+                "csrc/operators/lifetchv2", "python/kvip/runtime/build.py")
+            subprocess.run(["tar", "-xf", str(archive), "-C", str(checkout)], check=True)
+        builder = checkout / "python/kvip/runtime/build.py"
+        sources[rev] = dict(revision=rev, tree=tree, source_sha256=operator_files_digest(checkout),
+                            builder_sha256=hashlib.sha256(builder.read_bytes()).hexdigest())
+    for arm, (rev, tree) in HISTORICAL.items():
+        if sources[rev]["tree"] != tree:
+            raise ValueError(f"{arm}: unexpected historical operator tree for {rev}")
+    if len({s["builder_sha256"] for s in sources.values()}) != 1:
+        raise ValueError("Audit operator snapshots require the same build.py")
+    atomic_json(directory / "sources.json", dict(current=current, sources=sources))
+    return current
+
+
+def audit_builder(directory, arm, historical):
+    index = json.loads((directory / "sources.json").read_text())
+    rev = HISTORICAL[arm][0] if historical else index["current"]
+    source = index["sources"][rev]
+    checkout = directory / rev
+    path = checkout / "python/kvip/runtime/build.py"
+    if operator_files_digest(checkout) != source["source_sha256"]:
+        raise ValueError(f"Prepared operator source changed for {rev}")
+    if hashlib.sha256(path.read_bytes()).hexdigest() != source["builder_sha256"]:
+        raise ValueError(f"Prepared build helper changed for {rev}")
+    spec = importlib.util.spec_from_file_location("b16_operator_build", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.build_libraries, directory / "build" / rev, source, index["current"]
+
+
+READY_NUMBERS = ("workers", "aiv_cores", "wave_reads", "prime_waves", "pipeline",
+                 "sq_wqe_blocks", "sq_depth", "cq_depth")
+READY_FIELDS = ("mode", "resolver", *READY_NUMBERS)
+
+
+def read_ccu_ready(log, key, *, uses_ccu):
+    observed = None
+    with log.open(errors="replace") as stream:
+        for number, line in enumerate(stream, 1):
+            if not line.startswith("[KVAF_CCU] READY "):
+                continue
+            fields = dict(token.split("=", 1) for token in line.split() if "=" in token)
+            current = {}
+            for name in READY_FIELDS:
+                if name not in fields:
+                    raise ValueError(f"{key}: READY.{name} is missing at {log}:{number}")
+                value = fields[name]
+                if name in READY_NUMBERS:
+                    if not value.isdecimal():
+                        raise ValueError(f"{key}: invalid READY.{name}={value!r} at {log}:{number}")
+                    value = int(value)
+                current[name] = value
+                if observed is not None and value != observed[name]:
+                    raise ValueError(f"{key}: READY.{name} changed from {observed[name]!r} to {value!r} at {log}:{number}")
+            observed = current
+    if uses_ccu and observed is None:
+        raise ValueError(f"{key}: missing [KVAF_CCU] READY in {log}")
+    if not uses_ccu and observed is not None:
+        raise ValueError(f"{key}: AIV control unexpectedly initialized a CCU transport in {log}")
+    return observed
+
+
+def validate_audit_ready(record, reference):
+    key, actual = record["audit_key"], record.get("ccu_ready")
+    if record["arm"] == "aiv":
+        if actual is not None:
+            raise ValueError(f"{key}: unexpected CCU READY for AIV control")
+        return
+    if not isinstance(actual, dict) or not isinstance(reference, dict):
+        raise ValueError(f"{key}: missing actual CCU READY settings")
+    required = dict(mode="loop", resolver="aiv", pipeline=1, aiv_cores=2, prime_waves=record["prime_waves"])
+    for name in READY_FIELDS:
+        if name not in actual or name not in reference:
+            raise ValueError(f"{key}: missing READY.{name} in arm or historical-ccu")
+        value = actual[name]
+        if name in READY_NUMBERS and (type(value) is not int or value < 1):
+            raise ValueError(f"{key}: invalid READY.{name}={value!r}")
+        expected = required.get(name, reference[name])
+        if value != expected:
+            source = "arm configuration" if name in required else "historical-ccu"
+            raise ValueError(f"{key}: READY.{name}={value!r}, expected {expected!r} from {source}")
+
+
 def run_case(args):
     import acl
     import kvaf
@@ -216,7 +347,12 @@ def run_case(args):
     cores = query_device_resources(cann, args.device)["effective_aic"]
     if cores != 32:
         raise ValueError(f"Expected the 32-AIC B16 schedule; device reports {cores}")
-    (library,) = build_libraries(cache_dir=ROOT / "build/lifetch", cann=cann, headers=headers,
+    cache = ROOT / "build/lifetch"
+    source_revision = None
+    if args.audit_root:
+        build_libraries, cache, source_revision, harness_revision = audit_builder(
+            args.audit_root.resolve(), args.arm, args.historical)
+    (library,) = build_libraries(cache_dir=cache, cann=cann, headers=headers,
                                  soc=acl.get_soc_name(), operator="lifetchv2")
     source = read_input(args.snapshot, args.group)
     replay, donors = expand_bs20(source, args.donor_phase)
@@ -229,6 +365,7 @@ def run_case(args):
     resident = (max(replay.geometry["output_stride"], seeded + QUERIES * TOPK) + BLOCK - 1) // BLOCK * BLOCK
     probe = Probe(args.arm)
     probe.collect_diagnostics = args.diagnostics
+    probe.legacy_chunk_abi = args.historical and args.arm == "ccu-overlap4"
     config = SimpleNamespace(device=args.device, kvaf_root=sdk, kvaf_server=args.peer, library=library,
                              batch=args.batch, history=replay.geometry["history"], resident=resident,
                              batch_per_round=4, aic_count=probe.producer_aics, post_aiv_count=16,
@@ -238,7 +375,7 @@ def run_case(args):
     if probe.uses_ccu:
         expected = dict(KVAF_CCU_EXEC_MODE="loop", KVAF_CCU_RESOLVER="aiv", KVAF_CCU_AIV_CORES="2",
                         KVAF_CCU_PIPELINE="1", KVAF_CCU_WORKERS="0")
-        if args.diagnostics or probe.chunk_rows:
+        if args.diagnostics or probe.chunk_rows or args.audit_root:
             os.environ["KVAF_CCU_PIPELINE_PRIME_WAVES"] = str(probe.prime_waves)
         for key, value in expected.items():
             if os.environ.setdefault(key, value) != value:
@@ -260,8 +397,25 @@ def run_case(args):
                     host=os.uname().nodename, library_sha256=hashlib.sha256(library.read_bytes()).hexdigest(),
                     sdk_kernel_sha256=hashlib.sha256(
                         (sdk / "build-npu/bin/kvaf_execute_batch_get_kernels.o").read_bytes()).hexdigest())
+    extra = {}
+    if source_revision:
+        from kvaf import _kvaf
+        support = Path(__file__).parent
+        harness = hashlib.sha256()
+        for name in ("b16_ccu_probe.py", "b16_ccu_pipeline.py", "v2_bench.py", "workloads.py", "execution.py", "performance.py"):
+            harness.update(name.encode() + b"\0" + hashlib.sha256((support / name).read_bytes()).digest())
+        identity.update(harness_revision=harness_revision, harness_sha256=harness.hexdigest(),
+                        sdk_module_sha256=hashlib.sha256(
+            Path(_kvaf.__file__).read_bytes()).hexdigest(), sdk_put_sha256=hashlib.sha256(
+            (sdk / "build-npu/bin/kvaf_execute_batch_put_kernels.o").read_bytes()).hexdigest())
+        key = ("historical-" if args.historical else "") + args.arm
+        ready = read_ccu_ready(args.audit_log, key, uses_ccu=probe.uses_ccu) if args.audit_log else None
+        extra.update(operator_source=source_revision, operator_library_path=str(library.resolve()),
+                     audit_key=key, ccu_ready=ready)
+        print(f"OPERATOR arm={key} revision={source_revision['revision']} tree={source_revision['tree']} "
+              f"library_sha256={identity['library_sha256']} library={library}", flush=True)
     reads = sum(probe.checks[0]["counts"])
-    atomic_json(args.out, dict(arm=args.arm, identity=identity, correctness="PASS", timing=timing,
+    atomic_json(args.out, dict(**extra, arm=args.arm, identity=identity, correctness="PASS", timing=timing,
                                checked=probe.checks, query_evidence=probe.query_evidence, cache_evidence=probe.cache_evidence,
                                retained_gets=0, reads=reads, payload_bytes=reads * TOKEN_BYTES,
                                chunk_rows=probe.chunk_rows, producer_aics=probe.producer_aics, prime_waves=probe.prime_waves if probe.uses_ccu else None,
@@ -274,10 +428,12 @@ def is_digest(value):
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
 
 
-def validate_record(record, reference):
+def validate_record(record, reference, *, different_operator=False):
     arm = record["arm"]
     identity = record["identity"]
     for key in sorted(identity.keys() | reference["identity"].keys()):
+        if different_operator and key == "library_sha256":
+            continue
         if key not in identity or key not in reference["identity"] or identity[key] != reference["identity"][key]:
             raise ValueError(f"{arm}: identity.{key} differs from aiv "
                              f"(aiv={repr(reference['identity'].get(key))[:160]}, "
@@ -363,20 +519,24 @@ def compare(records):
                 correctness="PASS" if verified else "INCONCLUSIVE")
 
 
+def validate_schedule(record):
+    settings = Probe(record["arm"])
+    expected = {"chunk_rows": settings.chunk_rows, "producer_aics": settings.producer_aics,
+                "prime_waves": settings.prime_waves if settings.uses_ccu else None}
+    for key, value in expected.items():
+        if key not in record or record[key] != value:
+            raise ValueError(f"{settings.arm}: expected {key}={value}")
+    if "query_evidence" not in record or "cache_evidence" not in record:
+        raise ValueError(f"{settings.arm}: optimization requires per-query and live cache evidence")
+
+
 def compare_optimization(records):
     if tuple(record["arm"] for record in records) != OPTIMIZE_ARMS:
         raise ValueError(f"Expected ordered optimization arms {OPTIMIZE_ARMS}")
     reference = records[0]
     timings = {r["arm"]: validate_record(r, reference) for r in records}
     for record in records:
-        settings = Probe(record["arm"])
-        expected = {"chunk_rows": settings.chunk_rows, "producer_aics": settings.producer_aics,
-                    "prime_waves": settings.prime_waves if settings.uses_ccu else None}
-        for key, value in expected.items():
-            if key not in record or record[key] != value:
-                raise ValueError(f"{settings.arm}: expected {key}={value}")
-        if "query_evidence" not in record or "cache_evidence" not in record:
-            raise ValueError(f"{settings.arm}: optimization requires per-query and live cache evidence")
+        validate_schedule(record)
     evidence = {r["arm"]: compare_outputs(reference, r) for r in records[1:]}
     comparisons = {}
     for arm in CHUNK_ROWS:
@@ -400,6 +560,58 @@ def compare_optimization(records):
                                    if d["versus_ccu_mean_saved_us"] > 0 and d["versus_ccu_p50_saved_us"] > 0])
 
 
+def compare_audit(records):
+    by_key = {r["audit_key"]: r for r in records}
+    if len(records) != len(AUDIT_ARMS) or set(by_key) != set(AUDIT_ARMS):
+        raise ValueError("Audit requires the pinned AIV, CCU and overlap4 controls and all current candidates")
+    old_aiv = by_key["historical-aiv"]
+    current = by_key["aiv"]
+    reference_source = current["operator_source"]
+    if reference_source["revision"] != current["identity"]["harness_revision"]:
+        raise ValueError("Current operator was not built from the audit harness revision")
+    timings, outputs, binaries = {}, {}, {}
+    for key in AUDIT_ARMS:
+        record = by_key[key]
+        historical = key.startswith("historical-")
+        arm = key.removeprefix("historical-")
+        source = record["operator_source"]
+        binary = record["identity"]["library_sha256"]
+        expected_source = HISTORICAL[arm] if historical else (reference_source["revision"], reference_source["tree"])
+        if (record["arm"] != arm or (source["revision"], source["tree"]) != expected_source
+                or not is_digest(source["source_sha256"]) or not is_digest(source["builder_sha256"])
+                or source["builder_sha256"] != reference_source["builder_sha256"]
+                or (not historical and source != reference_source)
+                or not is_digest(binary) or (not historical and binary != current["identity"]["library_sha256"])):
+            raise ValueError(f"{key}: incorrect operator source, build helper or library digest")
+        for name in ("sdk_kernel_sha256", "sdk_module_sha256", "sdk_put_sha256", "operands_sha256", "harness_sha256"):
+            if not is_digest(record["identity"][name]):
+                raise ValueError(f"{key}: invalid identity.{name}")
+        validate_schedule(record)
+        validate_audit_ready(record, by_key["historical-ccu"].get("ccu_ready"))
+        timings[key] = validate_record(record, old_aiv, different_operator=True)
+        outputs[key] = compare_outputs(old_aiv, record)
+        binaries[key] = dict(**source, library_sha256=binary, library_path=record.get("operator_library_path"))
+    before_after = {}
+    for arm in HISTORICAL:
+        before, after = timings["historical-" + arm], timings[arm]
+        before_after[arm] = {metric: dict(before=before[metric], after=after[metric],
+                                          saved=before[metric] - after[metric]) for metric in ("mean_us", "p50_us")}
+    target = {}
+    for arm in OPTIMIZE_ARMS:
+        deltas = {baseline: {metric: timings["historical-" + baseline][metric] - timings[arm][metric]
+                             for metric in ("mean_us", "p50_us")} for baseline in ("aiv", "ccu")}
+        target[arm] = deltas
+    wins = {baseline: [arm for arm, vs in target.items() if arm != "aiv"
+                       and all(delta > 0 for delta in vs[baseline].values())] for baseline in ("aiv", "ccu")}
+    beats = [arm for arm in wins["aiv"] if arm in wins["ccu"]]
+    identity = {k: v for k, v in old_aiv["identity"].items() if k != "library_sha256"}
+    return dict(correctness="PASS", logical_output_match="MATCH", timing=timings, identity=identity,
+                reads=old_aiv["reads"], operators=binaries, output_checks=outputs, before_after=before_after,
+                ccu_ready={key: by_key[key]["ccu_ready"] for key in AUDIT_ARMS if by_key[key]["arm"] != "aiv"},
+                target_deltas=target, beat_historical_aiv=wins["aiv"], beat_historical_ccu=wins["ccu"],
+                beat_both_historical_baselines=beats)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -414,6 +626,14 @@ def main():
     run.add_argument("--donor-phase", choices=range(4), type=int, default=2)
     run.add_argument("--out", type=Path, required=True)
     run.add_argument("--diagnostics", action="store_true")
+    run.add_argument("--audit-root", type=Path)
+    run.add_argument("--audit-log", type=Path, help="existing log containing this worker's KVAF READY line")
+    run.add_argument("--historical", action="store_true")
+    prepare = sub.add_parser("prepare-audit")
+    prepare.add_argument("directory", type=Path)
+    audit = sub.add_parser("compare-audit")
+    audit.add_argument("records", type=Path, nargs=len(AUDIT_ARMS))
+    audit.add_argument("--out", type=Path, required=True)
     report = sub.add_parser("compare")
     report.add_argument("records", type=Path, nargs=3)
     report.add_argument("--out", type=Path)
@@ -422,11 +642,34 @@ def main():
     optimize.add_argument("records", type=Path, nargs=len(OPTIMIZE_ARMS))
     optimize.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if args.command == "prepare-audit":
+        print(f"AUDIT_SOURCE current={prepare_audit(args.directory)} directory={args.directory}")
+        return
     if args.command == "run":
+        if args.audit_root is not None and args.arm != "aiv" and args.audit_log is None:
+            parser.error("A CCU audit run requires --audit-log to record its actual transport settings")
+        if args.historical and (args.audit_root is None or args.arm not in HISTORICAL):
+            parser.error("--historical requires --audit-root and a pinned AIV, CCU or overlap4 control")
         run_case(args)
         return
     try:
         records = [json.loads(path.read_text()) for path in args.records]
+        if args.command == "compare-audit":
+            result = compare_audit(records)
+            atomic_json(args.out, result)
+            for arm, data in result["before_after"].items():
+                print(f"BEFORE_AFTER arm={arm} " + " ".join(
+                    f"{label}_{metric}={value:.2f}" for metric, values in data.items() for label, value in values.items()))
+            for arm, data in result["target_deltas"].items():
+                print(f"AUDIT_TARGET arm={arm} " + " ".join(
+                    f"historical_{baseline}_minus_current_{metric}={value:.2f}"
+                    for baseline, values in data.items() for metric, value in values.items()))
+            print("TARGET metric=mean_and_p50 references=1ad360fc_aiv,3fbf689b_ccu beat_both="
+                  + (",".join(result["beat_both_historical_baselines"]) or "NONE")
+                  + " beat_historical_aiv=" + (",".join(result["beat_historical_aiv"]) or "NONE")
+                  + " beat_historical_ccu=" + (",".join(result["beat_historical_ccu"]) or "NONE")
+                  + " logical_output_match=MATCH correctness=PASS")
+            return
         if args.command == "compare-optimization":
             result = compare_optimization(records)
             atomic_json(args.out, result)

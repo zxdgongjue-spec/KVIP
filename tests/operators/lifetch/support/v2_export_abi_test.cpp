@@ -12,15 +12,27 @@ unsigned resets = 0, launches = 0;
 void* resetPlan = nullptr;
 unsigned reserve = 0;
 unsigned resetFirst = 0, resetRows = 0;
+unsigned launchedFirst = 0, launchedEnd = 0;
+bool resetIssued = false;
+void* resetCountTable = nullptr;
 }
 
 extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_ready(
     uint32_t blocks, void*, void*, uint32_t, uint32_t rows, uint32_t, void*, uint32_t,
-    void* gather, uint32_t firstRow) {
+    void* gather, uint32_t firstRow, void* countTable) {
     assert(blocks == rows);
     resetFirst = firstRow;
     resetRows = rows;
     resetPlan = gather;
+    resetCountTable = countTable;
+    resetIssued = true;
+    if (countTable) {
+        assert(firstRow == 0 && gather == nullptr);
+        auto pointers = static_cast<const uint64_t*>(countTable);
+        for (unsigned row = 0; row < rows; ++row) {
+            if (pointers[row]) *reinterpret_cast<uint32_t*>(pointers[row]) = 0;
+        }
+    }
     ++resets;
     return 0;
 }
@@ -29,14 +41,21 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2(
     uint32_t cubes, void*, void*, void*, void*, uint32_t batch, uint32_t round, uint32_t,
     uint32_t post, void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, void*,
     uint32_t reserved, uint32_t firstRound, uint32_t endRound) {
-    assert(resets == launches + 1);
     lifetchv2::RoundSchedule schedule{};
     assert(lifetchv2::MakeRoundSchedule(batch, round, cubes, post, schedule, reserved));
     assert(schedule.ScoreCores(0) == 32);
     assert(schedule.ScoreCores(1) == (reserved == 4 ? 22 : 24));
     assert(firstRound < endRound && endRound <= schedule.RoundCount());
-    assert(resetFirst == schedule.FirstRow(firstRound));
-    assert(resetRows == schedule.PastLastRow(endRound) - resetFirst);
+    if (resetCountTable) {
+        assert(resetIssued == (firstRound == 0));
+        assert(resetFirst == 0 && resetRows == batch);
+    } else {
+        assert(resetIssued && resetFirst == schedule.FirstRow(firstRound));
+        assert(resetRows == schedule.PastLastRow(endRound) - resetFirst);
+    }
+    resetIssued = false;
+    launchedFirst = firstRound;
+    launchedEnd = endRound;
     reserve = reserved;
     ++launches;
     return 0;
@@ -131,6 +150,51 @@ int main() {
     assert(partition(20, UINT32_MAX, 1) == ACL_ERROR_INVALID_PARAM);
     assert(partition(20, 2, UINT32_MAX) == ACL_ERROR_INVALID_PARAM);
     assert(resets == validLaunches && launches == validLaunches);
+
+    auto graphChunk = [&](unsigned batch, unsigned first, unsigned rounds, void* countPointers,
+                          void* gather, void* fetch = nullptr) {
+        return lifetch_v2_launch_model_export_chunk(nullptr, &binding, gather, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 2, batch, 4, 131072, 32, 16,
+            fetch, 0, first, rounds, countPointers);
+    };
+    for (unsigned batch : {19U, 20U}) {
+        for (unsigned chunk : {1U, 2U}) {
+            std::array<uint32_t, 5> counts;
+            counts.fill(98);
+            std::array<uint64_t, 20> pointers{};
+            unsigned chunks = 0;
+            for (unsigned row = 0; row < batch; row += chunk * 4)
+                pointers[row] = reinterpret_cast<uintptr_t>(&counts[chunks++]);
+            for (unsigned replay = 0; replay < 2; ++replay) {
+                const unsigned initialResets = resets, initialLaunches = launches;
+                for (unsigned i = 0; i < chunks; ++i) {
+                    const unsigned first = i * chunk, rounds = std::min(chunk, 5U - first);
+                    assert(!graphChunk(batch, first, rounds, pointers.data(), &descriptor));
+                    assert(launchedFirst == first && launchedEnd == first + rounds);
+                    assert(resetCountTable == pointers.data() && resetRows == batch);
+                    assert(resets == initialResets + 1 && launches == initialLaunches + i + 1);
+                    for (unsigned j = 0; j < chunks; ++j)
+                        assert(counts[j] == (j < i && replay == 0 ? 11 + j : 0));
+                    for (unsigned j = chunks; j < counts.size(); ++j) assert(counts[j] == 98);
+                    // Simulate MIX count publication. A later chunk must keep the
+                    // earlier consumer's live count; a retained replay starts at zero.
+                    counts[i] = replay ? 0 : 11 + i;
+                }
+            }
+            const unsigned initialResets = resets, initialLaunches = launches;
+            assert(graphChunk(batch, 0, 1, nullptr, &descriptor) == ACL_ERROR_INVALID_PARAM);
+            assert(graphChunk(batch, 0, 1, reinterpret_cast<char*>(pointers.data()) + 1, &descriptor) == ACL_ERROR_INVALID_PARAM);
+            assert(graphChunk(batch, 0, 0, pointers.data(), &descriptor) == ACL_ERROR_INVALID_PARAM);
+            assert(graphChunk(batch, 0, 6, pointers.data(), &descriptor) == ACL_ERROR_INVALID_PARAM);
+            assert(graphChunk(batch, 4, UINT32_MAX, pointers.data(), &descriptor) == ACL_ERROR_INVALID_PARAM);
+            assert(graphChunk(batch, UINT32_MAX, 1, pointers.data(), &descriptor) == ACL_ERROR_INVALID_PARAM);
+            assert(graphChunk(batch, 0, 1, pointers.data(), nullptr) == ACL_ERROR_INVALID_PARAM);
+            assert(graphChunk(batch, 0, 1, pointers.data(), &descriptor, &transport) == ACL_ERROR_INVALID_PARAM);
+            assert(initialResets == resets && initialLaunches == launches);
+        }
+    }
+    // The same process can still run an independent middle range afterward.
+    assert(!partition(20, 2, 1) && resetFirst == 8 && resetRows == 4 && resetCountTable == nullptr);
 
     using namespace lifetchv2;
     constexpr unsigned batch = 3;

@@ -8,7 +8,7 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2(
     void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride, uint32_t tailStride, void* fetch, uint32_t fetchAivs, uint32_t firstRound, uint32_t endRound);
 
 extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_ready(
-    uint32_t blockDim, void* stream, void* bindings, uint32_t wordsPerRow, uint32_t rows, uint32_t history, void* fetch, uint32_t fetchAivs, void* exportGather, uint32_t firstRow);
+    uint32_t blockDim, void* stream, void* bindings, uint32_t wordsPerRow, uint32_t rows, uint32_t history, void* fetch, uint32_t fetchAivs, void* exportGather, uint32_t firstRow, void* rowCountPointers);
 
 extern "C" uint32_t lifetch_v2_binding_words() {
     return 32;
@@ -21,7 +21,7 @@ extern "C" uint32_t lifetch_v2_binding_words() {
 static int LaunchModel(
     void* stream, void* bindings, void* gather, void* ownerState, void* query, void* weights,
     void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride, uint32_t tailStride, uint32_t batch,
-    uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs, bool exportOnly, uint32_t firstRound, uint32_t roundCount) {
+    uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs, bool exportOnly, uint32_t firstRound, uint32_t roundCount, void* rowCountPointers = nullptr) {
     lifetchv2::RoundSchedule schedule;
     if ((rowSources && (!query || !weights || !scale || !pages || weightStride < 32 || !pageStride)) || tailStride < 2 || !bindings || !history || history % 128 || history > 524288 || cubeCores > 32 ||
         (exportOnly ? (!gather || fetch || fetchAivs > 48) : (!fetch || !fetchAivs || fetchAivs > 48)) ||
@@ -31,14 +31,16 @@ static int LaunchModel(
     const uint32_t rounds = schedule.RoundCount();
     if (firstRound >= rounds || roundCount > rounds - firstRound) return ACL_ERROR_INVALID_PARAM;
     const uint32_t endRound = roundCount ? firstRound + roundCount : rounds;
-    const uint32_t firstRow = schedule.FirstRow(firstRound);
-    const uint32_t rows = schedule.PastLastRow(endRound) - firstRow;
-    constexpr uint32_t wordsPerFlag = sizeof(uint64_t) / sizeof(uint32_t);
-    const uint32_t result = aclrtlaunch_lifetch_v2_reset_ready(
-        rows, stream, bindings, schedule.ReadyWord(1, 0) * wordsPerFlag, rows, history, fetch, fetchAivs,
-        exportOnly ? gather : nullptr, firstRow);
-    if (result != ACL_SUCCESS) {
-        return result;
+    // A graph of ordered chunks launches one full-batch reset before its first MIX.
+    // Independent ranges keep their own reset and never touch neighboring rows.
+    if (!rowCountPointers || firstRound == 0) {
+        const uint32_t firstRow = schedule.FirstRow(firstRound);
+        const uint32_t rows = rowCountPointers ? batch : schedule.PastLastRow(endRound) - firstRow;
+        constexpr uint32_t wordsPerFlag = sizeof(uint64_t) / sizeof(uint32_t);
+        const uint32_t result = aclrtlaunch_lifetch_v2_reset_ready(
+            rows, stream, bindings, schedule.ReadyWord(1, 0) * wordsPerFlag, rows, history, fetch, fetchAivs,
+            exportOnly && !rowCountPointers ? gather : nullptr, firstRow, rowCountPointers);
+        if (result != ACL_SUCCESS) return result;
     }
     return static_cast<int>(aclrtlaunch_lifetch_v2(
         cubeCores, stream, bindings, gather, ownerState, batch, batchPerRound, history, postAivs,
@@ -75,4 +77,20 @@ extern "C" int lifetch_v2_launch_model_export_rounds(
     return LaunchModel(stream, bindings, gather, ownerState, query, weights, scale, pages, rowSources,
         weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs,
         fetch, fetchAivs, true, firstRound, roundCount);
+}
+
+// Capture disjoint, consecutive round ranges on one producer stream, starting at round 0.
+// The batch-length GM table holds each chunk's uint32 count address at its first row
+// and zero at other rows. Keep it and all counts alive through the final consumer join.
+extern "C" int lifetch_v2_launch_model_export_chunk(
+    void* stream, void* bindings, void* gather, void* ownerState, void* query, void* weights,
+    void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride,
+    uint32_t tailStride, uint32_t batch, uint32_t batchPerRound, uint32_t history,
+    uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs,
+    uint32_t firstRound, uint32_t roundCount, void* rowCountPointers) {
+    if (!roundCount || !rowCountPointers || reinterpret_cast<uintptr_t>(rowCountPointers) % alignof(uint64_t))
+        return ACL_ERROR_INVALID_PARAM;
+    return LaunchModel(stream, bindings, gather, ownerState, query, weights, scale, pages, rowSources,
+        weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs,
+        fetch, fetchAivs, true, firstRound, roundCount, rowCountPointers);
 }
