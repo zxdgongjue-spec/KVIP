@@ -4,6 +4,7 @@
 #include "kvaf_ccu_mix_device.h"
 #include "score_bindings.h"
 #include "simt_api/asc_simt.h"
+#include "prefill_post.h"
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void ClearMixCount(__gm__ uint32_t* count) {
     if (!AscendC::Simt::GetThreadIdx()) asc_stcg(count, 0U);
@@ -28,6 +29,20 @@ extern "C" __global__ __aicore__ void lifetch_v2_reset_mix_ccu(GM_ADDR mixArgs, 
         wait_flag(PIPE_S, PIPE_MTE3, static_cast<event_t>(0));
         kvaf_ccu_aiv::WriteUbToGmUncached(reinterpret_cast<uint64_t>(ready) + round * 256, 0, 64);
         kvaf_ccu_aiv::WriteUbToGmUncached(gate, 0, 64);
+        PipeBarrier<PIPE_ALL>();
+    }
+#endif
+}
+
+extern "C" __global__ __aicore__ void lifetch_v2_prefill_post(GM_ADDR mixArgs) {
+#if defined(__CCE_AICORE__)
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    if ASCEND_IS_AIV {
+        using namespace AscendC;
+        const auto args = reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(mixArgs);
+        auto failures = reinterpret_cast<__ubuf__ uint32_t*>(get_imm(0U));
+        Simt::VF_CALL<prefill_post::Build>(Simt::Dim3{prefill_post::kLanes,1,1},
+                                           args + GetBlockIdx(), failures);
         PipeBarrier<PIPE_ALL>();
     }
 #endif

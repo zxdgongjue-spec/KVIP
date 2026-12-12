@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 
 from b16_ccu_probe import (MIX_CCU_ARMS, MIX_CCU_PATCHES, POST_CCU_ARMS, POST_CCU_PAIRS, POST_CCU_STRIPED,
-                           Probe, SPLIT_FIRST_ARMS, TARGETED_ARMS, compare_audit, read_ccu_ready, read_graph_order)
+                           Probe, SPLIT_FIRST_ARMS, TARGETED_ARMS, compare_audit, read_ccu_ready, read_graph_order,
+                           post_partitions)
 from b16_targeted_report import targeted_report
 from reporting import timing_summary
 from test_b16_ccu_probe import audit_records
@@ -75,12 +76,23 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
             if arms == POST_CCU_ARMS:
                 r["post_ccu"] = p.post_ccu
                 r["post_stripe"] = p.post_stripe
-                r.update(post_chain=p.post_chain, post_rotate=p.post_rotate, combined_reset=p.combined_reset)
-                if p.prefilled:
+                r.update(post_chain=p.post_chain, post_rotate=p.post_rotate, combined_reset=p.combined_reset,
+                         fast_publish=p.fast_publish)
+                if p.prefilled or key == "historical-aiv":
+                    lengths = post_partitions(counts)
                     r["transport_probe"] = dict(checked=10, gates_open=5, correctness="PASS",
                         row_counts=counts, reads=sum(counts), payload_bytes=656*sum(counts),
+                        group_reads=lengths["rows"], ledger_mode="reused",
                         ledger_sha256="3"*64, source_sha256="4"*64, oracle_sha256="5"*64,
                         timing=timing_summary([150-i]*10))
+                    probe = r["transport_probe"]
+                    aligned = dict(probe, group_reads=lengths["aligned"], ledger_mode="reused")
+                    if p.prefill_whole:
+                        probe["whole"] = dict(probe, group_reads=lengths["whole"], gates_open=1, ledger_mode="reused")
+                    if p.prefilled:
+                        probe["aligned"] = aligned
+                    else:
+                        probe.update(gates_open=0, group_reads=lengths["whole"], ledger_mode="captured")
                 for sample in r["diagnostic_samples"]:
                     shards = sample["producer_stages"]["score_shards"]
                     for row in range(0, 20, 4):
@@ -105,12 +117,13 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                     count = 972 if p.rolling_cke else (956 if p.fused_tail else 607)
                     r["ccu_ready"].update(workers=p.ccu_workers, ordinary_count=600,
                                            mix_start=600 * p.ccu_workers, mix_count=count)
-                    r["graph_order"].update(mix_leases=15 if p.prefilled else 10, resolver_blocks=p.fetch_aiv_count)
+                    r["graph_order"].update(mix_leases=21 if p.prefill_whole else (20 if p.prefilled else 10),
+                                            resolver_blocks=p.fetch_aiv_count)
                     if p.post_chain:
                         r["ccu_ready"].update(post_chain=1, post_rotate=int(p.post_rotate),
                                               mix_count=980 if p.post_rotate else 970)
                         r["graph_order"].update(missions_per_graph=6, joins_per_graph=1,
-                                                chain_captures=2+int(p.prefilled))
+                                                chain_captures=4 if p.prefilled else 2)
                     if p.post_stripe:
                         r["graph_order"]["post_stripe"] = 1
                     for report in r["diagnostic_samples"]:
@@ -351,7 +364,11 @@ def test_post_ccu_archive_and_strict_same_microcode_pair(tmp_path, monkeypatch):
         assert "beat_same_config=YES beat_pair_and_controls=YES" in pairs[0]
         assert "beat_same_config=NO beat_pair_and_controls=NO" in pairs[1]
         steps = [line for line in proc.stdout.splitlines() if line.startswith("POST_CCU_STEP ")]
-        assert len(steps) == 6
+        assert len(steps) == 7
+        assert "arm=ccu-post6-publish reference=ccu-post6-stream" in steps[6]
+        assert "arm=ccu-post6-whole producer=off gates_open=1 checked=10/10" in proc.stdout
+        assert "POST_CCU_WHOLE same_ledger=1 ccu_prefilled_minus_aiv_direct_mean_us=-9.00" in proc.stdout
+        assert proc.stdout.count("reference=ccu-post6-whole same_worker_order=1") == 2
         assert "arm=ccu-post6-chain reference=ccu-post6-stream" in steps[3]
         assert "arm=ccu-post6-reset reference=ccu-post6-chain" in steps[4]
         assert "arm=ccu-post6-rotate reference=ccu-post6-reset" in steps[5]
@@ -422,11 +439,18 @@ def test_prefilled_get_requires_paired_byte_evidence(monkeypatch):
         return targeted_report(compare_audit(list(records.values()), POST_CCU_ARMS), records, post_ccu=True)
     candidate = records["ccu-post6-chain"]
     prefilled = candidate["transport_probe"]
-    prefilled["oracle_sha256"] = "a"*64
-    with pytest.raises(ValueError, match="conflicting source"):
+    assert report()["prefilled_get"]["same_ledger"]
+    stream = records["ccu-post6-stream"]["transport_probe"]
+    for item in (prefilled, stream["whole"], stream["aligned"], prefilled["aligned"]):
+        for field in ("ledger_sha256", "oracle_sha256", "source_sha256"):
+            original, item[field] = item[field], "a"*64
+            with pytest.raises(ValueError, match=field):
+                report()
+            item[field] = original
+    stream["aligned"]["group_reads"][0] += 1
+    with pytest.raises(ValueError, match="incomplete prefilled"):
         report()
-    prefilled["ledger_sha256"] = "a"*64
-    assert report()["prefilled_get"]["comparison"] is None
+    stream["aligned"]["group_reads"][0] -= 1
     prefilled["checked"] = 9
     with pytest.raises(ValueError, match="incomplete prefilled"):
         report()
@@ -556,6 +580,7 @@ def test_post_ccu_validates_real_zero_resolver_leases_and_same_card(tmp_path):
 
 @pytest.mark.parametrize("key,workers,independent", [
     ("ccu-post4-stripe", 4, 0), ("ccu-post4-stream", 4, 1), ("ccu-post6-stream", 6, 1),
+    ("ccu-post6-publish", 6, 1),
 ])
 def test_striped_post_verifies_worker_programs_and_fork(tmp_path, key, workers, independent):
     log = tmp_path / "stripe.log"
@@ -567,7 +592,7 @@ def test_striped_post_verifies_worker_programs_and_fork(tmp_path, key, workers, 
     probe = Probe(key)
     flags = probe.microcode_flags(False, True)
     assert flags == dict(mix_gate=True, fused_tail=True, rolling_cke=False)
-    leases = 15 if probe.prefilled else 10
+    leases = 21 if probe.prefilled else 10
     log.write_text(ready + (order + lease) * leases)
     assert read_graph_order(log, key, probe) == dict(disjoint_worker_lookahead=independent, workers=workers,
         ready_wait=False, mix_leases=leases, resolver_blocks=0, post_stripe=1)
@@ -592,9 +617,9 @@ def test_chain_requires_real_missions_and_one_join(tmp_path):
     order = "[KVAF_CCU] GRAPH_ORDER disjoint_worker_lookahead=1 workers=6\n"
     lease = "[KVAF_CCU] GRAPH_MIX resolver_blocks=0 workers=6 wave_reads=64 stripe=1\n"
     data = "".join((order+lease)*5 + f"[KVAF_CCU] GRAPH_CHAIN leases=5 missions=6 joins=1 profile={p}\n"
-                   for p in (0, 0, 1))
+                   for p in (0, 0, 0, 1))
     log.write_text(data)
-    assert read_graph_order(log, key, probe)["chain_captures"] == 3
+    assert read_graph_order(log, key, probe)["chain_captures"] == 4
     for old, new in (("missions=6", "missions=30"), ("joins=1", "joins=5"), ("profile=1", "profile=0")):
         log.write_text(data.replace(old, new))
         with pytest.raises(ValueError, match="GRAPH_CHAIN"):

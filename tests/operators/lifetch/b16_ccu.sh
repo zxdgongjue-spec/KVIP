@@ -35,7 +35,7 @@ optimized_arms=("${persistent_arms[@]}" ccu-persistent4-8-8 ccu-persistent4-16 c
 targeted_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-early4 ccu-worker4 ccu-early-worker4 ccu-early-worker4-wide)
 split_first_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-split-first4 ccu-rolling4 ccu-split-first4-rolling)
 mix_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-split-first4 ccu-mix4 ccu-mix4-tail ccu-mix4-tail-rolling)
-post_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-mix4-tail ccu-mix4-tail-rolling ccu-post4-tail ccu-post4-tail-rolling ccu-post4-stripe ccu-post4-stream ccu-post6-stream ccu-post6-chain ccu-post6-reset ccu-post6-rotate)
+post_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-mix4-tail ccu-mix4-tail-rolling ccu-post4-tail ccu-post4-tail-rolling ccu-post4-stripe ccu-post4-stream ccu-post6-stream ccu-post6-chain ccu-post6-reset ccu-post6-rotate ccu-post6-publish)
 mode=
 case ${1:-} in
     --compare|--resume)
@@ -120,7 +120,13 @@ esac
 mkdir -p "$work"
 run=$(mktemp -d "$work/b16-lifetch-ccu-npu$card.XXXXXX")
 echo "RUN_LOG=$run/run.log"
-exec > >(tee "$run/run.log") 2>&1
+if [[ $mode == --post-ccu ]]; then
+    exec 8>&1 9>&2
+    exec > >(tee "$run/run.log" && touch "$run/.logged") 2>&1
+    archive_run=1
+else
+    exec > >(tee "$run/run.log") 2>&1
+fi
 stage=setup
 trap 'rc=$?; echo "FAILED stage=$stage rc=$rc RUN_LOG=$run/run.log" >&2' ERR
 if [[ $mode == --optimized || $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
@@ -455,4 +461,35 @@ PYTHON
     compare_args+=(--require-logical-match)
 fi
 "$py" "$probe" "${compare_args[@]}"
+extras=()
+if [[ $mode == --post-ccu && -s $run/compare.json ]]; then
+    if "$py" -S "$support/b16_trace_export.py" --out "$run/trace.json" \
+        "$run/historical-aiv.json" "$run/ccu-post6-stream.json" "$run/ccu-post6-publish.json"; then
+        extras+=(trace.json)
+        echo "PROFILE_TRACE=$run/trace.json replay=3 first_score_aligned=1 display_ticks_per_us=1000"
+    else
+        echo "WARNING trace export failed, device events retained in arm JSON" >&2
+    fi
+fi
 echo "COMPLETE RUN_LOG=$run/run.log"
+if [[ ${archive_run:-0} == 1 && $mode == --post-ccu ]]; then
+    # Flush the final comparison before packaging. Keep the large snapshots,
+    # live ledger, peer files and build trees out of the result bundle.
+    exec >&8 2>&9 8>&- 9>&-
+    for ((attempt=0; attempt<100; attempt++)); do
+        if [[ -f $run/.logged ]]; then break; fi
+        sleep .05
+    done
+    if [[ ! -f $run/.logged ]]; then echo "WARNING incomplete log at $run/run.log" >&2; fi
+    archive_dir=$work
+    if [[ $work == /home/c00982601/CacheOS/ubmem-validation/recent-index-threshold ]]; then
+        archive_dir=/home/c00982601/CacheOS
+    fi
+    archive="$archive_dir/ccu-perf-analysis-${run##*.}.tar.gz"
+    if (set -o noclobber
+        COPYFILE_DISABLE=1 tar -C "$run" -czf - run.log compare.json post-ccu "${arms[@]/%/.json}" "${extras[@]}" > "$archive"); then
+        echo "RESULT_ARCHIVE=$archive"
+    else
+        echo "WARNING archive export failed, results retained in $run" >&2
+    fi
+fi

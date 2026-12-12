@@ -197,13 +197,15 @@ def test_prefilled_get_poison_and_guard_slots(case):
         at += n
     graph, checks = Graph(), []
     graph.nodes.append(lambda: output[:at].copy_(initial[:at]))
+    frozen = _freeze(torch, table, output, groups, counts, source, pages, None, False)
 
     def run():
-        return measure_prefilled_post(torch, graph, stream, table, output, groups, counts, source, pages,
-                                       lambda: checks.append(1), 2, 10)
+        lengths = [sum(counts[p.begin:p.end]) for p in groups]
+        return measure_prefilled_post(torch, graph, stream, output, lengths, counts, frozen,
+                                      lambda: checks.append(1), 2, 10)
 
     result = run()
-    assert result["checked"] == len(checks) == 10
+    assert result["checked"] == 10 and len(checks) == 12
     assert result["reads"] == 14499 and result["gates_open"] == 5
     graph.nodes.append(lambda: output[-1].bitwise_not_())
     with pytest.raises(AssertionError, match="unrelated slots"):
@@ -211,6 +213,72 @@ def test_prefilled_get_poison_and_guard_slots(case):
     graph.nodes.clear()
     with pytest.raises(AssertionError, match="missed payload"):
         run()
+
+
+def test_same_post_ledger_survives_different_packing_and_group_cuts(case, tmp_path):
+    from b16_ccu_probe import post_partitions
+    from b16_transport_probe import freeze_post, load_post_columns, measure_aiv_whole
+
+    _, _, runtime, table, output, original, counts, source, pages, stream = case
+    path = tmp_path / "post6-get.npz"
+    plans = [SimpleNamespace(begin=i, end=i+4, columns=tuple(
+        torch.full((size,), -1, dtype=torch.int32) for size in (32768, 32768, 32768, 1))) for i in range(0, 20, 4)]
+    lengths = post_partitions(counts)
+    ledger = _freeze(torch, table, output, original, counts, source, pages, None, False)[0]
+    load_post_columns(torch, plans, lengths["rows"], ledger)
+    args = (torch, table, output, plans, counts, source, pages, path)
+    tokens = torch.zeros((20, max(counts)), dtype=torch.int32)
+    slots = tokens.clone()
+    start = 0
+    for r, n in enumerate(counts):
+        idx, off, dst = ledger[start:start+n].T
+        tokens[r, :n] = torch.from_numpy(idx % pages * BLOCK + off // TOKEN_BYTES)
+        slots[r, :n] = torch.from_numpy(dst.copy())
+        start += n
+    def measure():
+        return measure_aiv_whole(torch, runtime, "aiv", table, output, output.clone(), stream, counts, tokens, slots,
+                                 lambda row, slot: slot, source, pages, path)
+    direct = measure()
+    assert direct["ledger_mode"] == "captured" and direct["checked"] == 10
+    assert direct["group_reads"] == [14499] and direct["gates_open"] == 0 and not runtime.leases
+    frozen = freeze_post(*args)
+    assert frozen[2] == direct["ledger_sha256"] and frozen[3] == direct["oracle_sha256"]
+    # Change the producer's packed order and the token-to-slot assignment.
+    for c in plans[0].columns[:2]:
+        c[:counts[0]].copy_(c[:counts[0]].flip(0))
+    reused = freeze_post(*args)
+    assert np.array_equal(frozen[0], reused[0]) and frozen[2:] == reused[2:]
+    plans[0].columns[1][0] += TOKEN_BYTES
+    with pytest.raises(ValueError, match="per-owner misses"):
+        freeze_post(*args)
+    for cuts in lengths.values():
+        load_post_columns(torch, plans[:len(cuts)], cuts, reused[0])
+        assert [int(p.columns[-1].item()) for p in plans[:len(cuts)]] == cuts
+    with pytest.raises(ValueError, match="capacity"):
+        load_post_columns(torch, [SimpleNamespace(columns=tuple(t[:500] for t in plans[0].columns))],
+                          lengths["whole"], reused[0])
+    plans[0].columns = (plans[0].columns[1], *plans[0].columns[1:])
+    with pytest.raises(ValueError, match="readback"):
+        load_post_columns(torch, plans, lengths["rows"], ledger)
+    output[0].bitwise_not_()
+    with pytest.raises(AssertionError, match="AIV miss list"):
+        measure()
+
+
+def test_aligned_cuts_preserve_every_worker_request():
+    from b16_ccu_probe import post_partitions
+
+    lengths = post_partitions([v for n in (2953, 2981, 2830, 3271, 2464) for v in (n, 0, 0, 0)])
+    assert lengths["aligned"] == [2688, 3072, 2688, 3456, 2595]
+    def order(cuts):
+        start, workers = 0, [[] for _ in range(6)]
+        for n in cuts:
+            for i in range(n):
+                workers[(i // 64) % 6].append(start+i)
+            start += n
+        return workers
+    assert order(lengths["rows"]) != order(lengths["whole"])
+    assert order(lengths["aligned"]) == order(lengths["whole"])
 
 
 def test_rolling_control_replays_same_five_ccu_groups_without_producer(case, tmp_path):

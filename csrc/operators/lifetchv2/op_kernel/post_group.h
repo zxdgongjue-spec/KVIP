@@ -265,7 +265,7 @@ struct PostGatherConfig {
     lifetchv2::GatherBindings binding{};
     uint64_t outputCapacity{}, checkedSlots{}, groupLimit{};
     uint32_t sourcePages{}, layerGroups{}, ownerGroup{};
-    bool unorderedRows{}, preResolved{};
+    bool unorderedRows{}, preResolved{}, fastPublish{};
 };
 
 __aicore__ inline PostGatherConfig ReadPostGather(const __gm__ lifetchv2::GatherBindings* gather,
@@ -280,7 +280,8 @@ __aicore__ inline PostGatherConfig ReadPostGather(const __gm__ lifetchv2::Gather
     const uint64_t outputWord = exportOnly ? exported->outputCapacity : 0;
     config.unorderedRows = (outputWord & kExportUnorderedRows) != 0;
     config.preResolved = (outputWord & kExportPreResolved) != 0;
-    config.outputCapacity = exportOnly ? outputWord & ~(kExportUnorderedRows | kExportPreResolved) :
+    config.fastPublish = (outputWord & kExportFastPublish) != 0;
+    config.outputCapacity = exportOnly ? outputWord & ~(kExportUnorderedRows | kExportPreResolved | kExportFastPublish) :
         (tokenBytes ? entity->local_hbm_size / tokenBytes : 0);
     const uint64_t addressableSlots = exportOnly ? uint64_t(INT32_MAX) + 1 :
         (tokenBytes ? UINT32_MAX / tokenBytes : 0);
@@ -415,6 +416,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         const auto ccu = postCcuArgs ?
             reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(postCcuArgs) + round : nullptr;
         stripe = ccu && ccu->pipeline_prime_waves == 1;
+        const bool fastPublish = stripe && plan.fastPublish && !plan.unorderedRows &&
+            !plan.preResolved && ccu->worker_count == 6;
 #endif
         uint32_t lengths[kMaxBatch];
         ScoreRow ordered[kMaxBatch];
@@ -555,8 +558,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 }
                 if (!q) status |= control.GetValue(8);
             }
-            const uint32_t begin = unique * q / kQueries;
-            const uint32_t count = unique * (q + 1) / kQueries - begin;
+            uint32_t begin = unique * q / kQueries;
+            uint32_t count = unique * (q + 1) / kQueries - begin;
             if (!status && !q && unique &&
                 (!tokenBytes || args->resident > args->outputStride ||
                  (!pages && outputEnd > plan.checkedSlots) || remoteSize < tokenBytes)) {
@@ -644,8 +647,11 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             PublishPost(own, Validated, status, count);
             WaitPost(state, Validated, kQueries, control);
             for (uint32_t i = 0; i < kQueries; ++i) status |= control.GetValue(i);
-            // Each lane installs its own slice. Fetch owns the queues, and
-            // final status is gated on the round's completion receipts.
+            // Keep validation and stripe packing four-way. Only the map writes
+            // after this join may be redistributed. Posted still joins all Qs.
+#if defined(LIFETCH_V2_MIX_CCU)
+            if (fastPublish) post_ccu::InstallSlice(q, unique, begin, count);
+#endif
             auto inverse = reinterpret_cast<__gm__ uint32_t*>(args->slotToToken) + uint64_t(tableRow) * inverseStride;
             const bool installFollowerSlots = !status && q && count;
             // Descriptor conversion reads the validated plan. Start it alongside
@@ -671,7 +677,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
 #if defined(LIFETCH_V2_MIX_CCU)
                 if (ccu) {
                     FinishPostCcu(ccu, blockState, listRows, roundReady, trace != nullptr, control,
-                        stripe, row - listFirst, stripeFirst, unique, status);
+                        stripe, row - listFirst, stripeFirst, unique, status, fastPublish);
                 } else
 #endif
                 {

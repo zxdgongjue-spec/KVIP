@@ -29,6 +29,14 @@ void* clearArgs = nullptr;
 void* clearReady = nullptr;
 unsigned clearedRounds = 0;
 unsigned combinedResets = 0;
+unsigned prefillGroups = 0;
+void* prefillArgs = nullptr;
+}
+
+extern "C" uint32_t aclrtlaunch_lifetch_v2_prefill_post(uint32_t blocks, void*, void* mixArgs) {
+    prefillGroups = blocks;
+    prefillArgs = mixArgs;
+    return 0;
 }
 
 extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_mix_ccu(
@@ -194,6 +202,106 @@ uint64_t V2OutputSlot(int32_t* pages, uint32_t slot, uint32_t base, uint32_t ste
 }
 #include "follower_gather.h"
 #include "post_ccu_test.h"
+#include "post_publish_test.h"
+#include "prefill_post.h"
+
+void CheckPrefillPost() {
+    constexpr uint32_t cap = 32768, bytes = 656, page = 128 * bytes, entries = 257;
+    constexpr uint64_t marker = 0xfedcba98a1234567ULL;
+    const auto layout = lifetch_stripe::Make(6, cap);
+    const uint32_t words = layout.Body(6);
+    std::vector<uint64_t> mem(words + 32, marker);
+    auto desc = mem.data() + 8 + ((-uintptr_t(mem.data()) & 63U) / 8U);
+    alignas(64) uint64_t status[17]{};
+    status[16] = marker;
+    std::vector<uint32_t> index(cap), offset(cap), dst(cap);
+    std::array<uint64_t, entries> table{};
+    std::array<uint8_t, entries> valid{};
+    uint32_t count = 0;
+    kvaf::ccu::CcuResolveArgs a{};
+    a.address_table = uintptr_t(table.data());
+    a.valid_table = uintptr_t(valid.data());
+    a.indices = uintptr_t(index.data());
+    a.offsets = uintptr_t(offset.data());
+    a.output_indices = uintptr_t(dst.data());
+    a.miss_count = uintptr_t(&count);
+    a.output_base = 0x400000000ULL;
+    a.output_bytes = cap * bytes;
+    a.output_rows = a.request_capacity = cap;
+    a.table_capacity = a.available_table_entries = entries;
+    a.remote_region_base = 0x100000000ULL;
+    a.registered_remote_base = 0x200000000ULL;
+    a.registered_remote_bytes = a.remote_region_length = entries * page;
+    a.desc_hbm_base = uintptr_t(desc);
+    a.desc_hbm_bytes = words * 8;
+    a.status_hbm = uintptr_t(status);
+    a.token_bytes = bytes;
+    a.tokens_per_block = 128;
+    a.wave_reads = 64;
+    a.worker_count = 6;
+    a.pipeline_prime_waves = 1;
+    for (uint32_t i = 0; i < entries; ++i) {
+        table[i] = a.remote_region_base + (entries - i - 1) * page;
+        valid[i] = 1;
+    }
+    for (uint32_t i = 0; i < cap; ++i) {
+        index[i] = i % entries;
+        offset[i] = (127 - i % 128) * bytes;
+        dst[i] = cap - 1 - i;
+    }
+    uint64_t sequence = 0;
+    auto run = [&](uint32_t n, uint64_t bad = UINT64_MAX) {
+        count = n;
+        desc[words] = 0;
+        std::fill(status + 6, status + 16, marker);
+        uint32_t failures[prefill_post::kLanes];
+        // The shim runs the publishing lane last, after all other writes.
+        AscendC::Simt::VF_CALL<prefill_post::Build>({prefill_post::kLanes,1,1}, &a, failures);
+        const uint32_t total = bad == UINT64_MAX ? n : 0;
+        assert(status[0] == kvaf::ccu::kCcuResolveStatusMagic && status[1] == ++sequence);
+        assert(status[2] == (bad == UINT64_MAX ? 0U : 7U) && status[3] == bad);
+        assert(status[4] == total && status[5] == std::min(6U, (total + 63) / 64));
+        for (unsigned i = 6; i < 16; ++i) assert(!status[i]);
+        assert(desc[-1] == marker && desc[words + 1] == marker && status[16] == marker);
+        assert(desc[words] == 1 && desc[6 * 144] == (bad == UINT64_MAX ? 1U : 2U));
+        unsigned counts[6]{};
+        for (unsigned i = 0; i < total; ++i) {
+            const unsigned w = i / 64 % 6;
+            const unsigned p = layout.Pair(w, desc[w * 144 + 6], counts[w]++);
+            assert(desc[p] == a.output_base + dst[i] * bytes);
+            assert(desc[p + 1] == a.registered_remote_base + table[index[i]] - a.remote_region_base + offset[i]);
+        }
+        for (unsigned w = 0; w < 6; ++w) {
+            const auto h = desc + w * 144;
+            assert(h[6] == counts[w]);
+            if (!counts[w]) for (unsigned j = 0; j < 8; ++j) assert(!h[j]);
+        }
+    };
+    for (uint32_t n : {cap, 14499U, 2953U, 2981U, 2830U, 3271U, 2464U, 0U, 31U}) run(n);
+    run(cap + 1, 0);
+    valid[6] = 0;
+    run(14499, 6);
+    valid[6] = 1;
+    offset[1001] = 1;
+    offset[1024] = page;
+    run(14499, 1001);  // First bad index, even when lane 0 also fails.
+    offset[1001] = 0;
+    run(14499, 1024);
+    offset[1024] = 0;
+    index[97] = UINT32_MAX;
+    run(14499, 97);
+    index[97] = 97;
+    dst[9] = cap;
+    run(14499, 9);
+    dst[9] = cap - 10;
+    ++table[0];
+    run(14499, 0);
+    --table[0];
+    a.profile_enabled = 1;
+    run(14499, 0);
+    a.profile_enabled = 0;
+    run(14499);
+}
 
 void CheckUnorderedExport() {
     using namespace lifetchv2;
@@ -585,6 +693,8 @@ void CheckScoreActiveMask() {
 int main() {
     CheckScoreActiveMask();
     CheckPostCcu();
+    CheckFastPublish();
+    CheckPrefillPost();
     CheckUnorderedExport();
     CheckPersistentRounds();
     CheckPreResolvedExport();
@@ -715,6 +825,14 @@ int main() {
     using namespace lifetchv2;
     alignas(128) uint64_t readyLines[32 * 5]{};
     uint64_t mixArgs[24 * 5]{};
+    for (unsigned groups : {1U, 5U}) {
+        assert(!lifetch_v2_prefill_post(nullptr, mixArgs, groups));
+        assert(prefillGroups == groups && prefillArgs == mixArgs);
+    }
+    for (unsigned groups : {0U, 2U, 4U, 6U})
+        assert(lifetch_v2_prefill_post(nullptr, mixArgs, groups) == ACL_ERROR_INVALID_PARAM);
+    assert(lifetch_v2_prefill_post(nullptr, nullptr, 5) == ACL_ERROR_INVALID_PARAM);
+    assert(lifetch_v2_prefill_post(nullptr, reinterpret_cast<char*>(mixArgs) + 1, 1) == ACL_ERROR_INVALID_PARAM);
     assert(!lifetch_v2_reset_mix_ccu(nullptr, mixArgs, readyLines, 5));
     assert(clearArgs == mixArgs && clearReady == readyLines && clearedRounds == 5);
     for (unsigned rounds : {0U, 33U})

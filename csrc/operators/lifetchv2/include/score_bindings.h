@@ -71,6 +71,9 @@ constexpr uint64_t kExportUnorderedRows = uint64_t{1} << 63;
 // The last column is uint32: 25-bit destination slot and 7-bit token in page.
 // KVAF still checks both registered memory regions when translating addresses.
 constexpr uint64_t kExportPreResolved = uint64_t{1} << 62;
+// Only the embedded, ordered six-worker striped Post can delegate Q1's map
+// slice to the other three Qs. Eager exports still see the same capacity.
+constexpr uint64_t kExportFastPublish = uint64_t{1} << 61;
 constexpr uint32_t kPackedSlotLimit = 1U << 25;
 struct PreResolvedGatherBindings {
     ExportGatherBindings output;

@@ -21,6 +21,86 @@ def ccu_profile(start, resolved, finish, reads):
                  ccu=dict(reads=reads, resolve_cycles=resolved-start, device_ccu_cycles=finish-resolved))]
 
 
+def _shards(trace):
+    shards = np.zeros((len(trace), 3, 5), dtype=np.int64)
+    for row, q in enumerate(trace[:, 0]):
+        shards[row, 0] = [1, q[7], q[0] - 1, 7, 11]
+        shards[row, 1] = [0, q[7] - 1, q[0] + 1, 0, 4]  # stale, inactive
+        shards[row, 2] = [1, q[7] + 2, q[0], 0, 7]
+    return shards
+
+
+def test_device_events_use_measured_score_post_and_fetch_intervals_only():
+    import json
+    offset = 2**54 + 1
+    trace = post_trace(export=False) + offset
+    shards = _shards(trace)
+    # One row bypasses ScoreRange and one Q has no selection duration.
+    trace[2, :, 7] = trace[2, :, 0]
+    shards[2, :, 0] = 0
+    trace[1, 3, 2] = trace[1, 3, 1]
+    lanes = np.array([[[1, 96, 111, 0], [2, 111, 140, 0], [4, 140, 141, 0], [3, 141, 230, 0]],
+                      [[2, 110, 125, 0], [3, 125, 125, 0], [3, 125, 210, 0], [4, 210, 234, 0]]])
+    lanes[:, :, 1:3] += offset
+    fetch = lanes, np.array([[0, 0, 8, 4], [0, 0, 5, 3]])
+    base = diagnostic_report(trace, [1, 8, 4, 0], 2, 1.5, fetch=fetch)
+    assert "device_events" not in base
+    report = diagnostic_report(trace, [1, 8, 4, 0], 2, 1.5, fetch=fetch, score_shards=shards)
+    events = report["device_events"]
+    assert json.loads(json.dumps(events)) == events
+    assert report["origin_cycle"] == offset + 100
+    assert all(e["end_tick"] > e["start_tick"] for e in events)
+    assert events == sorted(events, key=lambda e: e["start_tick"])
+    assert [e for e in events if "worker" in e] == [
+        dict(stage=phase, start_tick=start, end_tick=end, worker=w, ordinal=i)
+        for phase, start, end, w, i in [("fifo_wait", -4, 11, 0, 0), ("submit", 10, 25, 1, 0),
+                                       ("submit", 11, 40, 0, 1), ("cq_poll", 25, 110, 1, 2),
+                                       ("pacing", 40, 41, 0, 2), ("cq_poll", 41, 130, 0, 3)]]
+    score = [e for e in events if e["stage"] == "score"]
+    assert len(score) == 6 and {e["row"] for e in score} == {0, 1, 3}
+    assert score[:2] == [dict(stage="score", start_tick=0, end_tick=9, row=0, aiv=0, tile_begin=7, tile_end=11),
+                         dict(stage="score", start_tick=2, end_tick=10, row=0, aiv=2, tile_begin=0, tile_end=7)]
+    post = [e for e in events if "q" in e]
+    assert len(post) == 4 * 4 * 3 - 1
+    assert [e for e in post if e["row"] == 0 and e["q"] == 3] == [
+        dict(stage=stage, start_tick=start, end_tick=end, row=0, q=3)
+        for stage, start, end in [("topk", 11, 14), ("lidu", 14, 20), ("plan_install", 20, 25)]]
+    assert report["producer_stages"]["queries"] == base["producer_stages"]["queries"]
+    assert report["get_nodes"] == base["get_nodes"]
+    from b16_trace_export import export_trace
+    result = export_trace([dict(audit_key="aiv", diagnostic_samples=[report])], 1, 1000)
+    assert result["metadata"]["first_score_display_tick"] == 4
+    spans = [e for e in result["traceEvents"] if e.get("cat") == "device"]
+    assert len(spans) == len(events)
+    assert all(e["ts"] >= 0 and e["dur"] == e["args"]["ticks"] / 1000 for e in spans)
+    assert min(e["ts"] for e in spans if e["name"] == "score") == .004
+
+
+@pytest.mark.parametrize("stripe", [None, False, True])
+def test_device_events_only_use_recorded_descriptor_lanes(stripe):
+    trace = np.pad(post_trace(), ((0, 0), (0, 0), (0, 7)))
+    trace[:, :, 13] = trace[:, :, 3]
+    trace[:, :, 14] = trace[:, :, 13] + [1, 2, 3, 4]
+    profile = ccu_profile(201, 209, 220, 13)
+    options = {}
+    if stripe is not None:
+        profile[0]["ccu"].update(missions=1 if stripe else 3, reads_per_mission=64)
+        options.update(round_release_ticks=[195], resolver_lookahead=True, mix_ccu=True,
+                       post_ccu=True, post_stripe=stripe, ccu_workers=6 if stripe else 4,
+                       worker_lookahead=stripe)
+    report = diagnostic_report(trace, [1, 8, 4, 0], 4, 1.3, score_shards=_shards(trace),
+                               gather_stamps=trace[:, 1, 3:5], ccu_profiles=[(0, 4, profile)], **options)
+    events = report["device_events"]
+    assert all("worker" not in e for e in events)
+    assert [e for e in events if e["stage"] == "gather"] == [
+        dict(stage="gather", row=r, q=1, start_tick=start, end_tick=start + 5)
+        for r, start in enumerate([20, 30, 70, 85])]
+    queries = range(4) if stripe else [2] if stripe is False else []
+    assert [e for e in events if e["stage"] == "post_descriptor"] == [
+        dict(stage="post_descriptor", row=r, q=q, start_tick=start, end_tick=start + q + 1)
+        for r, start in enumerate([20, 30, 70, 85]) for q in queries]
+
+
 def test_post_chain_one_shared_join_and_zero_intermediate_stamps():
     trace = np.pad(np.tile(post_trace(), (5, 1, 1)), ((0, 0), (0, 0), (0, 7)))
     trace[:, :, 13:15] = trace[:, :, 3:5]
@@ -40,6 +120,11 @@ def test_post_chain_one_shared_join_and_zero_intermediate_stamps():
     assert report["all_get_done_bound_tick"] == 220
     assert all(n["get_done_tick"] == 220 and n["join_scope"] == "chain" and not n["producer_overlap"]
                for n in report["get_nodes"])
+    from b16_trace_export import export_trace
+    trace_events = export_trace([dict(audit_key="chain", diagnostic_samples=[report])], 1, 1000)["traceEvents"]
+    bounds = [e for e in trace_events if e.get("cat") == "bound"]
+    assert len(bounds) == 1 and bounds[0]["args"]["end_tick"] == 220
+    assert all(e.get("cat") != "device" for e in trace_events)
     profiles[0][2][0]["ccu"]["device_ccu_cycles"] = 1
     with pytest.raises(ValueError, match="intermediate completion"):
         check()

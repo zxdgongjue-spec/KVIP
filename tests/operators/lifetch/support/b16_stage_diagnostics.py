@@ -81,6 +81,44 @@ def _producer_stages(raw, batch_per_round, score_shards, gather_stamps):
     return samples
 
 
+def _device_events(raw, origin, stages, score_shards, gather_stamps, fetch, post_ccu, post_stripe):
+    """Keep measured spans on a single clock. Add origin_cycle to recover absolute cycles."""
+    events = []
+
+    def emit(stage, begin, end, **coordinates):
+        begin, end = int(begin), int(end)
+        # Unwritten stamps and zero-duration placeholders do not establish a
+        # span. A real Fetch wait may start before the first scoring AIV.
+        if 0 < begin < end:
+            events.append(dict(stage=stage, start_tick=begin - origin, end_tick=end - origin, **coordinates))
+
+    shards = np.asarray(score_shards)
+    for shard in stages["score_shards"]:
+        row, aiv = shard["row"], shard["aiv"]
+        emit("score", *shards[row, aiv, 1:3], row=row, aiv=aiv,
+             tile_begin=shard["tile_begin"], tile_end=shard["tile_end"])
+    for row, lanes in enumerate(raw):
+        for q, stamps in enumerate(lanes):
+            for name in ("topk", "lidu", "plan_install"):
+                first, last = _STAGE_BOUNDS[name + "_ticks"]
+                emit(name, stamps[first], stamps[last], row=row, q=q)
+            # Descriptor generation and publication are nested inside the
+            # plan interval. Striped Q1 also overlaps the gather interval.
+            if post_ccu and (post_stripe or q == 2):
+                emit("post_descriptor", stamps[13], stamps[14], row=row, q=q)
+    if gather_stamps is not None:
+        for row, (start, finish) in enumerate(gather_stamps):
+            emit("gather", start, finish, row=row, q=1)
+    if fetch is not None:
+        # Only the recorded receipt prefix is valid. The shared Fetch queues
+        # have no measured per-row ownership or per-CCU-worker timestamps.
+        names = {1: "fifo_wait", 2: "submit", 3: "cq_poll", 4: "pacing"}
+        for worker, (lane, receipt) in enumerate(zip(*fetch)):
+            for ordinal, (phase, start, end, _) in enumerate(lane[:int(receipt[3])]):
+                emit(names[int(phase)], start, end, worker=worker, ordinal=ordinal)
+    return sorted(events, key=lambda event: event["start_tick"])
+
+
 def compare_producer_stages(base_reports, candidate_reports):
     """Compare medians of independent traces at matched zero-based coordinates."""
     if min(len(base_reports), len(candidate_reports)) < 2:
@@ -393,7 +431,7 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
         node["producer_overlap"] = intersections
     last_post = max(block["last_post_tick"] for block in rounds)
     last_get = max(node["get_done_tick"] for node in nodes)
-    return dict(producer_stages=stages,
+    report = dict(producer_stages=stages,
                 stage_meaning=dict(score_envelope_ticks="earliest active ScoreRange start to latest ScoreRange end for the row, shared by Qs",
                                    ready_to_post_ticks="observed score-ready stamp to this Post lane starting selection, including scheduling",
                                    topk_ticks="selection start through selected-ID write and wait",
@@ -415,6 +453,10 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                 aiv_bound="first observed submit phase start to first Post observation of every Fetch receipt",
                 overlap_bound="intersection of enclosing intervals, including idle time, gives an upper bound on concurrent work",
                 measurement="one independently profiled replay, excluded from clean graph samples")
+    if score_shards is not None:
+        report["device_events"] = _device_events(raw, origin, stages, score_shards, gather_stamps,
+                                                 fetch, post_ccu, post_stripe)
+    return report
 
 
 def print_diagnostic(arm, report):

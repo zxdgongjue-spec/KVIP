@@ -16,6 +16,13 @@ constexpr uint32_t kRem = kSub + 104;  // Three 33-word subwaves, rounded to a c
 constexpr uint32_t kRowWords = kRem + 40;  // 15 pairs and 4 flags, similarly rounded.
 static_assert(kRowWords == 17416 && kPrologue == 144);
 
+// Leave Q1 free to commit and publish, even for lists shorter than three.
+__aicore__ inline void InstallSlice(uint32_t q, uint32_t unique, uint32_t& begin, uint32_t& count) {
+    const uint32_t rank = q > 1 ? q - 1 : q;
+    begin = unique * rank / 3;
+    count = q == 1 ? 0 : unique * (rank + 1) / 3 - begin;
+}
+
 // PackUniqueLocal sets its four mapping flags only after reserving the
 // row cursor and draining the GM stores. Each of the at most four rows
 // has its own live group of four AIVs, so no wait depends on a later round.
@@ -215,20 +222,40 @@ __simt_callee__ inline void Release(__gm__ uint64_t* ready, __gm__ uint64_t* gat
 // on replay after a populated list. Unused workers also get fresh zeroes.
 __simt_vf__ __aicore__ LAUNCH_BOUND(64) inline void Publish(
     const __gm__ CcuResolveArgs* a, __gm__ uint32_t* state, uint32_t rows,
-    __gm__ uint64_t* ready, uint64_t start) {
+    __gm__ uint64_t* ready, uint64_t start, bool fastPublish) {
     using namespace lifetchv2;
     const uint32_t tid = AscendC::Simt::GetThreadIdx();
     const uint32_t worker = tid / 8, field = tid % 8;
     uint32_t total = 0, active = 0, count = 0;
     bool ok = true;
-    for (uint32_t r = 0; r < rows; ++r) {
-        auto entry = state + r * kStateWords + kGatherPrefixLine * kPostWords;
-        const uint32_t n = asc_ldcg(entry + ExportCount);
-        ok = ok && asc_ldcg(entry + ExportState) == ExportReady &&
-            asc_ldcg(entry + ExportFirst) == total && n <= kFetchRequestsPerRow;
-        total += n;
-        active += n != 0;
-        if (r == worker) count = n;
+    if (fastPublish) {
+        // CommitStripe already fenced every row before electing the final Q1.
+        // Both warps read the same immutable prefixes. All lanes participate
+        // in the shuffles and ballot, including the unused header lanes.
+        const uint32_t lane = tid % 32;
+        uint32_t n = 0, first = 0, phase = 0, expected = 0;
+        if (lane < rows) {
+            auto entry = state + lane * kStateWords + kGatherPrefixLine * kPostWords;
+            n = asc_ldcg(entry + ExportCount);
+            first = asc_ldcg(entry + ExportFirst);
+            phase = asc_ldcg(entry + ExportState);
+        }
+        for (uint32_t r = 0; r < rows; ++r) {
+            if (lane == r) expected = total;
+            total += asc_shfl(n, r);
+        }
+        ok = asc_ballot(lane >= rows ||
+            (phase == ExportReady && first == expected && n <= kFetchRequestsPerRow)) == UINT32_MAX;
+    } else {
+        for (uint32_t r = 0; r < rows; ++r) {
+            auto entry = state + r * kStateWords + kGatherPrefixLine * kPostWords;
+            const uint32_t n = asc_ldcg(entry + ExportCount);
+            ok = ok && asc_ldcg(entry + ExportState) == ExportReady &&
+                asc_ldcg(entry + ExportFirst) == total && n <= kFetchRequestsPerRow;
+            total += n;
+            active += n != 0;
+            if (r == worker) count = n;
+        }
     }
     const bool stripe = a->pipeline_prime_waves == 1;
     const uint32_t workers = stripe && a->worker_count == 6 ? 6U : kWorkers;
@@ -323,7 +350,7 @@ __aicore__ inline uint32_t WritePostCcuRow(const __gm__ kvaf::ccu::CcuResolveArg
 
 __aicore__ inline void FinishPostCcu(const __gm__ kvaf::ccu::CcuResolveArgs* a, __gm__ uint32_t* state,
     uint32_t rows, __gm__ uint64_t* ready, bool trace, AscendC::LocalTensor<uint32_t> scratch,
-    bool stripe, uint32_t row, uint32_t first, uint32_t count, uint32_t error) {
+    bool stripe, uint32_t row, uint32_t first, uint32_t count, uint32_t error, bool fastPublish = false) {
     using namespace AscendC;
     auto last = reinterpret_cast<__ubuf__ uint32_t*>(scratch.GetPhyAddr());
     if (stripe) {
@@ -335,7 +362,7 @@ __aicore__ inline void FinishPostCcu(const __gm__ kvaf::ccu::CcuResolveArgs* a, 
     PipeBarrier<PIPE_ALL>();
     if (!scratch.GetValue(0)) return;
     const uint64_t start = trace ? GetSystemCycle() : 0;
-    Simt::VF_CALL<post_ccu::Publish>(Simt::Dim3{64,1,1}, a, state, rows, ready, start);
+    Simt::VF_CALL<post_ccu::Publish>(Simt::Dim3{64,1,1}, a, state, rows, ready, start, fastPublish);
     PipeBarrier<PIPE_ALL>();
     if (trace) {
         Simt::VF_CALL<post_ccu::StampAndRelease>(Simt::Dim3{32,1,1}, a, ready, uint64_t(GetSystemCycle()));

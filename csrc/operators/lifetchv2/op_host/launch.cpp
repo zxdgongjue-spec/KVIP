@@ -118,9 +118,18 @@ extern "C" int lifetch_v2_launch_model_export_persistent(
 #if defined(LIFETCH_V2_MIX_CCU)
 extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_mix_ccu(
     uint32_t blockDim, void* stream, void* mixArgs, void* ready);
+extern "C" uint32_t aclrtlaunch_lifetch_v2_prefill_post(
+    uint32_t blockDim, void* stream, void* mixArgs);
 extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_mix_all(
     uint32_t blockDim, void* stream, void* bindings, void* rowCountPointers, void* mixArgs, void* ready,
     uint32_t rows, uint32_t rounds, uint32_t history, uint32_t wordsPerRow, uint32_t parts);
+
+// Populate an already captured consumer-only graph, outside the timed replay.
+extern "C" int lifetch_v2_prefill_post(void* stream, void* mixArgs, uint32_t groups) {
+    if (!mixArgs || reinterpret_cast<uintptr_t>(mixArgs) % alignof(uint64_t) ||
+        (groups != 1 && groups != 5)) return ACL_ERROR_INVALID_PARAM;
+    return static_cast<int>(aclrtlaunch_lifetch_v2_prefill_post(groups, stream, mixArgs));
+}
 
 // Enqueue before the graph forks to the CCU streams on every replay.
 extern "C" int lifetch_v2_reset_mix_ccu(void* stream, void* mixArgs, void* ready, uint32_t rounds) {

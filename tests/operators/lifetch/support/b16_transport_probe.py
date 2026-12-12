@@ -10,6 +10,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from statistics import mean, median
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -97,17 +98,50 @@ def _freeze(torch, expanded, output, plans, counts, payload, pages, path, reuse)
     return descriptors, expected, ledger_sha, oracle_sha
 
 
-def measure_prefilled_post(torch, graph, stream, expanded, output, plans, counts, payload,
-                           pages, check_leases, warmup, iterations):
-    """Replay just the gated Post consumers. No descriptor or gate changes inside this graph."""
-    from reporting import timing_summary
+def freeze_post(torch, expanded, output, plans, counts, payload, pages, path):
+    """Match a validated Post replay against the common AIV-derived ledger."""
+    if path is None or len(counts) != 20 or [(p.begin, p.end) for p in plans] != [(i, i+4) for i in range(0, 20, 4)]:
+        raise ValueError("Expected five ordered Post lists and a run-local ledger")
+    frozen = _freeze(torch, expanded, output, plans, counts, payload, pages, path, True)
+    # Q lanes reserve slots by arrival. The packed order and assigned
+    # destinations may change, but the per-owner miss multiset must not.
+    def source_keys(rows):
+        return np.sort(rows[:, 0].astype(np.int64) * (BLOCK * TOKEN_BYTES) + rows[:, 1])
+    if not np.array_equal(source_keys(_published(plans, counts)), source_keys(frozen[0])):
+        raise ValueError("Local Post sources differ from the frozen per-owner misses")
+    return frozen
 
-    ledger, records, ledger_sha, oracle_sha = _freeze(
-        torch, expanded, output, plans, counts, payload, pages, None, False)
+
+def load_post_columns(torch, plans, lengths, ledger):
+    """Install in the live consumer leases, then read back the three ordered columns."""
+    if (len(lengths) != len(plans) or len(plans) not in (1, 5) or ledger.dtype != np.int32
+            or min(lengths) < 0 or ledger.shape != (sum(lengths), 3)):
+        raise ValueError("Invalid Post prefill geometry")
+    start = 0
+    for plan, n in zip(plans, lengths):
+        *columns, count = plan.columns
+        if (len(columns) != 3 or count.numel() != 1 or count.dtype != torch.int32 or
+                any(c.numel() < n or c.dtype != torch.int32 or not c.is_contiguous() for c in columns)):
+            raise ValueError("Invalid Post prefill column capacity or dtype")
+        for column, values in zip(columns, ledger[start:start+n].T):
+            column[:n].copy_(torch.from_numpy(values.copy()))
+        count.fill_(n)
+        start += n
+    chunks = [SimpleNamespace(begin=i, end=i+1, columns=p.columns) for i, p in enumerate(plans)]
+    if not np.array_equal(_published(chunks, lengths), ledger):
+        raise ValueError("Post prefill readback differs from the frozen ledger")
+
+
+def _post_payload_check(torch, output, frozen, *, validated_output=None):
+    ledger, records, _, _ = frozen
     dst = torch.from_numpy(ledger[:, 2].astype(np.int64))
     # Keep a single host mirror. Transfer a poisoned copy before restoring
     # the oracle and bound temporary D2H storage during the full comparison.
-    expected = output.detach().to("cpu", copy=True)
+    expected = validated_output
+    if expected is None:
+        expected = output.detach().to("cpu", copy=True)
+    elif expected.shape != output.shape or not torch.equal(expected[dst], records):
+        raise AssertionError("AIV miss list disagrees with the final validated payload")
     expected[dst] = torch.bitwise_not(records)
     device_copy = expected.to(output.device, copy=True)
     expected[dst] = records
@@ -116,21 +150,59 @@ def measure_prefilled_post(torch, graph, stream, expanded, output, plans, counts
         output.copy_(device_copy)
 
     def verify(step):
-        check_leases()
         for first in range(0, len(output), 16384):
             span = slice(first, first + 16384)
             if not torch.equal(output[span].cpu(), expected[span]):
                 raise AssertionError(f"Prefilled Post GET missed payload bytes or changed unrelated slots at {step}")
+    return restore, verify
+
+
+def _post_evidence(frozen, counts, lengths, times, *, capture=False):
+    from reporting import timing_summary
+    ledger, _, ledger_sha, oracle_sha = frozen
+    return dict(reads=len(ledger), payload_bytes=len(ledger) * TOKEN_BYTES, row_counts=list(counts),
+                ledger_sha256=ledger_sha, source_sha256=_digest(ledger[:, :2].astype("<i4")),
+                oracle_sha256=oracle_sha, timing=timing_summary(times), checked=len(times),
+                ledger_mode="captured" if capture else "reused", group_reads=lengths,
+                gates_open=0 if capture else len(lengths), correctness="PASS")
+
+
+def measure_aiv_whole(torch, runtime, get, expanded, output, validated_output, stream, counts, tokens, slots,
+                      physical_slots, payload, pages, path):
+    """After the fused AIV lease retires, replay the final miss list in row order."""
+    batch = len(counts)
+    tokens, slots = (v.detach().cpu().reshape(batch, -1) for v in (tokens, slots))
+    parts = []
+    for row, n in enumerate(counts):
+        ids = tokens[row, :n]
+        dst = physical_slots(row, slots[row, :n].long()).to(torch.int32)
+        parts.append(torch.stack((row * pages + ids // BLOCK, (ids % BLOCK) * TOKEN_BYTES, dst), dim=1))
+    columns = (*torch.cat(parts).T, torch.tensor([sum(counts)], dtype=torch.int32))
+    plan = SimpleNamespace(begin=0, end=batch, columns=columns)
+    frozen = _freeze(torch, expanded, output, [plan], counts, payload, pages, path, False)
+    restore, verify = _post_payload_check(torch, output, frozen, validated_output=validated_output)
+    nodes = _device_requests(torch, frozen[0], counts, batch, output.device)
+    times = _capture_samples(torch, runtime, get, "aiv", expanded, output, nodes, stream, restore, verify,
+                             instrumented=False)
+    return _post_evidence(frozen, counts, [sum(counts)], times, capture=True)
+
+
+def measure_prefilled_post(torch, graph, stream, output, lengths, counts, frozen,
+                           check_leases, warmup, iterations):
+    """Replay just the gated Post consumers. No descriptor or gate changes inside this graph."""
+    restore, verify = _post_payload_check(torch, output, frozen)
+
+    def check(step):
+        check_leases()
+        verify(step)
 
     for _ in range(warmup):
         restore()
         graph.replay()
         stream.synchronize()
-    times = replay_graph_samples(torch, graph, stream, restore, iterations, validate_step=verify)
-    return dict(reads=len(ledger), payload_bytes=len(ledger) * TOKEN_BYTES, row_counts=list(counts),
-                ledger_sha256=ledger_sha, source_sha256=_digest(ledger[:, :2].astype("<i4")),
-                oracle_sha256=oracle_sha, timing=timing_summary(times), checked=len(times),
-                gates_open=len(plans), correctness="PASS")
+        check_leases()
+    times = replay_graph_samples(torch, graph, stream, restore, iterations, validate_step=check)
+    return _post_evidence(frozen, counts, lengths, times)
 
 
 def _device_requests(torch, descriptors, counts, rows_per_chunk, device):

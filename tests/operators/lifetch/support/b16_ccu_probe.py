@@ -54,12 +54,23 @@ MIX_CCU_PATCHES = ("kvaf-ccu-tail", "kvaf-ccu-mix-device", "kvaf-ccu-mix-host",
 POST_CCU_PAIRS = {"ccu-post4-tail": "ccu-mix4-tail", "ccu-post4-tail-rolling": "ccu-mix4-tail-rolling"}
 POST_CCU_CHAIN = ("ccu-post6-chain", "ccu-post6-reset", "ccu-post6-rotate")
 POST_CCU_PREFILLED = ("ccu-post6-stream", "ccu-post6-chain")
-POST_CCU_STRIPED = ("ccu-post4-stripe", "ccu-post4-stream", "ccu-post6-stream", *POST_CCU_CHAIN)
+POST_CCU_SIX = ("ccu-post6-stream", *POST_CCU_CHAIN, "ccu-post6-publish")
+POST_CCU_STRIPED = ("ccu-post4-stripe", "ccu-post4-stream", *POST_CCU_SIX)
 POST_CCU_ARMS = (*TARGETED_ARMS[:3], *POST_CCU_PAIRS.values(), *POST_CCU_PAIRS, *POST_CCU_STRIPED)
 FOCUSED_SUITES = {"targeted": TARGETED_ARMS, "split-first": SPLIT_FIRST_ARMS,
                   "mix-ccu": MIX_CCU_ARMS, "post-ccu": POST_CCU_ARMS}
 CALLS = 10
 QUERY_DIGEST_FIELDS = ("selected_sha256", "logical_kv_sha256", "topk_order_sha256", "physical_slots_sha256")
+
+
+def post_partitions(counts):
+    """Preserve the global W64 × 6 worker order across the aligned split."""
+    if len(counts) != 20 or any(n < 0 for n in counts):
+        raise ValueError("Expected twenty Post row counts")
+    stride = 64 * 6
+    cuts = [0] + [sum(counts[:i]) // stride * stride for i in range(4, 20, 4)] + [sum(counts)]
+    return dict(rows=[sum(counts[i:i+4]) for i in range(0, 20, 4)],
+                aligned=[b - a for a, b in zip(cuts, cuts[1:])], whole=[sum(counts)])
 
 
 def digest_arrays(arrays):
@@ -163,6 +174,8 @@ class Probe:
         self.post_rotate = arm == "ccu-post6-rotate"
         self.combined_reset = self.post_rotate or arm == "ccu-post6-reset"
         self.prefilled = arm in POST_CCU_PREFILLED
+        self.prefill_whole = arm == POST_CCU_PREFILLED[0]
+        self.fast_publish = arm == "ccu-post6-publish"
         self.post_ccu = self.post_stripe or arm in POST_CCU_PAIRS
         self.mix_ccu = self.post_ccu or arm in MIX_CCU_CANDIDATES
         self.fused_tail = self.post_ccu or arm in POST_CCU_PAIRS.values()
@@ -171,9 +184,9 @@ class Probe:
         self.prepared_addresses = arm in OPTIMIZED_GROUPS and arm.startswith("ccu-prepared")
         self.early_resolver_wait = arm in ("ccu-early4", "ccu-early-worker4", "ccu-early-worker4-wide")
         self.worker_lookahead = arm in ("ccu-worker4", "ccu-early-worker4", "ccu-early-worker4-wide",
-                                        "ccu-post4-stream", "ccu-post6-stream", *POST_CCU_CHAIN)
+                                        "ccu-post4-stream", *POST_CCU_SIX)
         wide = arm == "ccu-early-worker4-wide"
-        self.ccu_workers = 3 if wide else (6 if arm in ("ccu-persistent4-w6", "ccu-post6-stream", *POST_CCU_CHAIN) else 4)
+        self.ccu_workers = 3 if wide else (6 if arm in ("ccu-persistent4-w6", *POST_CCU_SIX) else 4)
         self.wave_reads = 128 if wide else (32 if arm == "ccu-wave32" else 64)
         self.sq_wqe_blocks = 1024 if wide else 512
         self.resolver_lookahead = (self.mix_ccu or self.prepared_addresses or arm.startswith("ccu-lookahead")
@@ -513,8 +526,8 @@ def read_graph_order(log, key, probe):
     order = dict(disjoint_worker_lookahead=int(probe.worker_lookahead), ready_wait=early_observed,
                  workers=probe.ccu_workers)
     if probe.mix_ccu:
-        captures = 2 + int(probe.prefilled)
-        if mix_leases != captures * len(probe.export_ranges(20)):
+        captures = 2 + 2 * int(probe.prefilled)
+        if mix_leases != captures * len(probe.export_ranges(20)) + int(probe.prefill_whole):
             raise ValueError(f"{key}: incomplete GRAPH_MIX lease evidence in {log}, observed {mix_leases}")
         order.update(mix_leases=mix_leases, resolver_blocks=probe.fetch_aiv_count)
         if probe.post_stripe:
@@ -535,7 +548,7 @@ def validate_audit_ready(record, reference):
     if not isinstance(actual, dict) or not isinstance(reference, dict):
         raise ValueError(f"{key}: missing actual CCU READY settings")
     required = dict(mode="loop", resolver="aiv", pipeline=1, aiv_cores=2, prime_waves=record["prime_waves"])
-    if record["arm"] in ("ccu-persistent4-w6", "ccu-post6-stream", *POST_CCU_CHAIN):
+    if record["arm"] in ("ccu-persistent4-w6", *POST_CCU_SIX):
         required["workers"] = 6
     if record["arm"] == "ccu-early-worker4-wide":
         required.update(workers=3, wave_reads=128, sq_wqe_blocks=1024, sq_depth=256, cq_depth=512)
@@ -620,7 +633,9 @@ def run_case(args):
     os.environ["KVAF_CCU_POST_STRIPE"] = str(int(probe.post_stripe))
     os.environ["KVAF_CCU_POST_CHAIN"] = str(int(probe.post_chain))
     os.environ["KVAF_CCU_POST_ROTATE"] = str(int(probe.post_rotate))
-    if probe.prefilled or probe.post_chain:
+    if probe.prefilled or (args.post_ccu and args.arm == "aiv"):
+        probe.post_ledger = args.out.parent / "post6-get.npz"
+    if args.arm in POST_CCU_SIX:
         # Compare the same token mode. The chained SQE has a single descriptor token.
         os.environ["KVAF_CCU_OUTPUT_TOKEN_MODE"] = "process"
     mix_suite = args.mix_ccu or args.post_ccu
@@ -722,7 +737,7 @@ def run_case(args):
             extra.update(mix_ccu=probe.mix_ccu, fused_tail=probe.fused_tail,
                          fetch_aiv_count=config.fetch_aiv_count, post_aiv_count=config.post_aiv_count)
         if args.post_ccu:
-            extra.update(post_ccu=probe.post_ccu, post_stripe=probe.post_stripe,
+            extra.update(post_ccu=probe.post_ccu, post_stripe=probe.post_stripe, fast_publish=probe.fast_publish,
                          post_chain=probe.post_chain, post_rotate=probe.post_rotate, combined_reset=probe.combined_reset)
         ready = read_ccu_ready(args.audit_log, key, uses_ccu=probe.uses_ccu,
                                physical_device=args.physical_device if args.post_ccu else None,
@@ -850,7 +865,7 @@ def validate_schedule(record):
             raise ValueError(f"{settings.arm}: expected {key}={value}")
     for name in ("resolver_lookahead", "prepared_addresses", "early_resolver_wait", "worker_lookahead",
                  "split_first", "rolling_cke", "mix_ccu", "fused_tail", "post_ccu", "post_stripe",
-                 "post_chain", "post_rotate", "combined_reset"):
+                 "post_chain", "post_rotate", "combined_reset", "fast_publish"):
         if record.get(name, False) is not getattr(settings, name):
             raise ValueError(f"{settings.arm}: unexpected {name} mode")
     if "query_evidence" not in record or "cache_evidence" not in record:

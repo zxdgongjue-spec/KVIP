@@ -18,6 +18,7 @@ HEADS = 32
 DIM = 128
 POST_TRACE_WORD = 23
 PREPARED_ADDRESS_FLAG = 1 << 62
+FAST_PUBLISH_FLAG = 1 << 61
 
 
 def round_export_table(plans, ready_addresses, batch, size):
@@ -289,6 +290,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     post_ccu = getattr(probe, "post_ccu", False)
     post_stripe = getattr(probe, "post_stripe", False)
     post_chain = getattr(probe, "post_chain", False)
+    fast_publish = getattr(probe, "fast_publish", False)
     combined_reset = getattr(probe, "combined_reset", False)
     ccu_workers = getattr(probe, "ccu_workers", 4)
     if post_ccu and (not mix_ccu or size != 4):
@@ -299,6 +301,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     if split_first and (not persistent or not lookahead or early or prepared or size >= batch):
         raise ValueError("Split-first needs a complete first list and an event-ordered resolver")
     independent_workers = getattr(probe, "worker_lookahead", False)
+    if fast_publish and (not post_stripe or not independent_workers or post_chain or ccu_workers != 6):
+        raise ValueError("Fast publication requires six independent striped Post workers")
     if post_chain and (not post_stripe or batch != 20 or not independent_workers or ccu_workers != 6):
         raise ValueError("Post chain requires five striped groups on six independent CCU workers")
     if combined_reset and not post_chain:
@@ -341,6 +345,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         clear_mix.argtypes = ([ctypes.c_void_p] * 5 + [ctypes.c_uint32] * 4 if combined_reset
                               else [ctypes.c_void_p] * 3 + [ctypes.c_uint32])
         clear_mix.restype = ctypes.c_int
+        if getattr(probe, "prefilled", False):
+            if not post_stripe or combined_reset or ccu_workers != 6:
+                raise ValueError("Prefilled GET requires six striped workers and standalone gate reset")
+            prefill_post = bridge.lifetch_v2_prefill_post
+            prefill_post.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+            prefill_post.restype = ctypes.c_int
     copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
     copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
                      ctypes.c_size_t, ctypes.c_int]
@@ -662,6 +672,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     backing = None
                     columns = (scratch((capacity,)), scratch((capacity,)), scratch((capacity,)), scratch((1,)))
                 output_capacity = output.numel() // TOKEN_BYTES
+                if fast_publish:
+                    output_capacity |= FAST_PUBLISH_FLAG
                 if getattr(probe, "unordered_rows", False):
                     # The opt-in flag occupies bit 63 of the uint64 binding word.
                     output_capacity -= 1 << 63
@@ -760,8 +772,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 if export_plan:
                     consume(index, on_stream, 0)
 
-        def begin_ccu_leases():
+        def begin_ccu_leases(plans=None):
             nonlocal lease, lease_stream, pipeline
+            if plans is None:
+                plans = gather_plans
             if chunk_rows:
                 from b16_ccu_pipeline import CcuPipeline
                 lease_stream = capture if probe.serial_chunks else torch.npu.Stream(device=device)
@@ -770,7 +784,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 fork = lookahead and (not mix_ccu or (post_stripe and independent_workers))
                 resolver = torch.npu.Stream(device=device) if fork else None
                 pipeline = CcuPipeline(runtime, get, bound_output, lease_stream,
-                                       [plan.capacity for plan in gather_plans], serial=probe.serial_chunks,
+                                       [plan.capacity for plan in plans], serial=probe.serial_chunks,
                                        resolver_stream=resolver, prepared_addresses=prepared,
                                        ready_words=round_ready.unbind() if early else None,
                                        mix_ccu=mix_ccu, post_ccu=post_ccu, post_stripe=post_stripe,
@@ -789,12 +803,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if code:
                 raise RuntimeError(f"LIFetchV2 CCU gate reset launch failed ({code})")
 
-        def install_mix_args(*, profiling):
+        def install_mix_args(*, profiling, plans=None):
             # The SDK fixes descriptor addresses and status slots during capture.
             # Refresh them once for each new graph before any replay can run.
-            blob = pipeline.mix_snapshot([plan.columns for plan in gather_plans], profiling=profiling)
+            if plans is None:
+                plans = gather_plans
+            blob = pipeline.mix_snapshot([plan.columns for plan in plans], profiling=profiling)
             host_args = torch.from_numpy(np.frombuffer(blob, dtype=np.int64))
-            mix_args.copy_(host_args.reshape_as(mix_args))
+            mix_args[:len(plans)].copy_(host_args.reshape(len(plans), -1))
             stream.synchronize()
 
         def submit_prepared(on_stream):
@@ -1091,33 +1107,50 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                         probe.producer_only["embedded_descriptors"] = isolated_mix
                     graph.reset()
                     graph = None
+                    if getattr(probe, "prefilled", False):
+                        from b16_transport_probe import freeze_post, load_post_columns, measure_prefilled_post
+                        frozen = freeze_post(torch, expanded, output, gather_plans, counts, payload, pages,
+                                             probe.post_ledger)
                     if isolated_mix:
                         end_ccu_leases(discard_result=True)
                     if getattr(probe, "prefilled", False):
-                        from b16_transport_probe import measure_prefilled_post
-                        # New leases and a new consumer-only graph. Capture first
-                        # to obtain the immutable SDK addresses. Then produce all
-                        # five lists once outside capture, leaving the gates open.
-                        begin_ccu_leases()
-                        graph = torch.npu.NPUGraph()
-                        with torch.npu.graph(graph, stream=capture):
-                            pipeline.submit_persistent(capture, lambda: None, lambda _: None,
-                                                       consume, ready_addresses)
-                        capture.synchronize()
-                        install_mix_args(profiling=False)
-                        reset()
-                        reset_mix_gates(stream)
-                        produce(0, stream, embedded=True)
-                        stream.synchronize()
-                        if check_status("prefilled Post") != counts:
-                            raise AssertionError("Prefilled GET row counts differ from clean replay")
-                        validate_gather(counts)
-                        probe.transport_probe = measure_prefilled_post(
-                            torch, graph, stream, expanded, output, gather_plans, counts,
-                            payload, pages, check_ccu_leases, config.warmup, config.iterations)
-                        graph.reset()
-                        graph = None
-                        end_ccu_leases(discard_result=True)
+                        # Only the independent-worker graph can use one lease.
+                        # Keep its full SDK capacity, including unused entries.
+                        from b16_ccu_probe import post_partitions
+                        for layout, lengths in post_partitions(counts).items():
+                            if layout == "whole" and not probe.prefill_whole:
+                                continue
+                            groups = len(lengths)
+                            plans = gather_plans[:groups]
+                            begin_ccu_leases(plans)
+                            graph = torch.npu.NPUGraph()
+                            with torch.npu.graph(graph, stream=capture):
+                                pipeline.submit_persistent(capture, lambda: None, lambda _: None,
+                                                           consume, ready_addresses[:groups])
+                            capture.synchronize()
+                            install_mix_args(profiling=False, plans=plans)
+                            reset()
+                            load_post_columns(torch, plans, lengths, frozen[0])
+                            # Only touch the active leases. The remaining slots
+                            # may still hold stale pointers from the last graph.
+                            rc = clear_mix(stream.npu_stream, mix_args.data_ptr(), round_ready.data_ptr(), groups)
+                            if not rc:
+                                rc = prefill_post(stream.npu_stream, mix_args.data_ptr(), groups)
+                            if rc:
+                                raise RuntimeError(f"CCU prefill launch failed ({rc}), groups={groups}")
+                            stream.synchronize()
+                            check_ccu_leases()
+                            control = measure_prefilled_post(
+                                torch, graph, stream, output, lengths, counts, frozen, check_ccu_leases,
+                                config.warmup, config.iterations)
+                            if layout == "rows":
+                                probe.transport_probe = control
+                            else:
+                                probe.transport_probe[layout] = control
+                            graph.reset()
+                            graph = None
+                            end_ccu_leases(discard_result=True)
+                        del frozen
                 runtime.start_batch_get_kernel_profile(execution=get)
                 begin_ccu_leases()
             post_trace = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device)
@@ -1396,6 +1429,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         if lease is not None:  # Embedded Fetch owns its AIV lease until all work completes.
             runtime.end_get_graph(lease, lease_stream, discard_result=True)
             lease = None
+        if getattr(probe, "post_suite", False) and not export_plan:
+            from b16_transport_probe import measure_aiv_whole
+            if slot_step != 1 or owners != list(range(batch)) or fetch_cores != 4:
+                raise ValueError("Expected four AIV Fetch workers with dense row ownership")
+            probe.transport_probe = measure_aiv_whole(
+                torch, runtime, get, expanded, bound_output, flat_output, stream, counts, tokens, destinations,
+                physical_slots, payload, pages, probe.post_ledger)
         runtime.release_access_table(table)
         table = None
         finished_runtime, runtime = runtime, None

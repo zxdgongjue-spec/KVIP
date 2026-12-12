@@ -5,10 +5,11 @@ from statistics import median
 from b16_cause_report import _checked_timing, _delta
 from b16_stage_diagnostics import compare_producer_stages, post_worker_reads
 from b16_ccu_probe import (FOCUSED_SUITES, MIX_CCU_PATCHES, POST_CCU_PAIRS, POST_CCU_STRIPED,
-                           POST_CCU_PREFILLED, Probe, is_digest, mix_entries)
+                           POST_CCU_PREFILLED, Probe, is_digest, mix_entries, post_partitions)
 
 
 _POST_PREVIOUS = dict(zip(POST_CCU_STRIPED, ("ccu-post4-tail", *POST_CCU_STRIPED[:-1])))
+_POST_PREVIOUS["ccu-post6-publish"] = "ccu-post6-stream"
 
 
 def _trace_samples(key, record, counts):
@@ -168,7 +169,7 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         flags.extend(("mix_ccu", "fused_tail"))
         expected_patches.update(MIX_CCU_PATCHES)
     if post_ccu:
-        flags.extend(("post_ccu", "post_stripe", "post_chain", "post_rotate", "combined_reset"))
+        flags.extend(("post_ccu", "post_stripe", "post_chain", "post_rotate", "combined_reset", "fast_publish"))
     if set(patches) != expected_patches or not all(map(is_digest, patches.values())):
         raise ValueError("Targeted SDK patch digests are missing or invalid")
     counts = records["historical-aiv"]["checked"][0]["counts"]
@@ -184,11 +185,12 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         expected = dict(disjoint_worker_lookahead=int(settings.worker_lookahead), workers=settings.ccu_workers,
                         ready_wait=settings.early_resolver_wait) if settings.uses_ccu else None
         if settings.mix_ccu:
-            expected.update(mix_leases=15 if settings.prefilled else 10, resolver_blocks=settings.fetch_aiv_count)
+            expected.update(mix_leases=10 + 10*int(settings.prefilled) + int(settings.prefill_whole),
+                            resolver_blocks=settings.fetch_aiv_count)
         if settings.post_stripe:
             expected.update(post_stripe=1)
         if settings.post_chain:
-            expected.update(missions_per_graph=6, joins_per_graph=1, chain_captures=2 + int(settings.prefilled))
+            expected.update(missions_per_graph=6, joins_per_graph=1, chain_captures=2 + 2*int(settings.prefilled))
         if "graph_order" not in record or record["graph_order"] != expected:
             raise ValueError(f"{key}: incorrect SDK GRAPH_ORDER/GRAPH_READY_WAIT/GRAPH_MIX evidence")
         if settings.uses_ccu:
@@ -377,23 +379,41 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
 
 
 def _prefilled_get(records, counts):
-    timings = {}
+    timings, groups = {}, {}
     before, after = POST_CCU_PREFILLED
-    for key in POST_CCU_PREFILLED:
-        probe = records[key].get("transport_probe")
+    whole = "ccu-post6-whole"
+    direct = "aiv-direct-whole"
+    layouts = post_partitions(counts)
+    a, b = (records[key].get("transport_probe") or {} for key in POST_CCU_PREFILLED)
+    reference = records["historical-aiv"].get("transport_probe") or {}
+    fields = ("ledger_sha256", "source_sha256", "oracle_sha256")
+    for key, layout, probe in (
+            (direct, "whole", reference),
+            (before, "rows", a), (after, "rows", b),
+            (before + "-aligned", "aligned", a.get("aligned")),
+            (after + "-aligned", "aligned", b.get("aligned")), (whole, "whole", a.get("whole"))):
+        lengths = layouts[layout]
+        gates = 0 if key == direct else len(lengths)
         if (not probe or probe.get("checked") != 10 or probe.get("correctness") != "PASS"
-                or probe.get("gates_open") != 5 or probe.get("reads") != sum(counts)
+                or probe.get("gates_open") != gates or probe.get("reads") != sum(counts)
+                or probe.get("group_reads") != lengths
+                or probe.get("ledger_mode") != ("captured" if key == direct else "reused")
                 or probe.get("payload_bytes") != 656 * sum(counts) or probe.get("row_counts") != counts
-                or not all(is_digest(probe.get(f)) for f in ("ledger_sha256", "source_sha256", "oracle_sha256"))):
+                or not all(is_digest(probe.get(f)) for f in fields)):
             raise ValueError(f"{key}: incomplete prefilled Post GET evidence")
+        for field in fields:
+            if probe[field] != reference[field]:
+                raise ValueError(f"{key}: prefilled GET {field} differs from the captured ledger")
+        groups[key] = lengths
         timings[key] = _checked_timing(probe["timing"])
-    a, b = (records[key]["transport_probe"] for key in POST_CCU_PREFILLED)
-    same = a["ledger_sha256"] == b["ledger_sha256"]
-    same_source = a["source_sha256"] == b["source_sha256"] and a["oracle_sha256"] == b["oracle_sha256"]
-    if same and not same_source:
-        raise ValueError("Identical prefilled GET ledgers have conflicting source or byte oracle evidence")
-    return dict(timing=timings, payload_bytes=a["payload_bytes"], same_source=same_source, same_ledger=same,
-                comparison=_delta(timings[before], timings[after], before, after) if same else None)
+    # Aligned cuts never restart a partial wave or a partial six-worker cycle.
+    # The whole control and both aligned graphs have identical per-worker lists.
+    split = {key: _delta(timings[whole], timings[key], whole, key)
+             for key in (before + "-aligned", after + "-aligned")}
+    return dict(timing=timings, group_reads=groups, payload_bytes=a["payload_bytes"],
+                same_source=True, same_ledger=True, ledger_sha256=a["ledger_sha256"],
+                whole_comparison=_delta(timings[direct], timings[whole], direct, whole),
+                comparison=_delta(timings[before], timings[after], before, after), split=split)
 
 
 def _compare_get_only(records, counts):
@@ -482,15 +502,23 @@ def print_targeted_report(report):
     if "prefilled_get" in report:
         control = report["prefilled_get"]
         for key, timing in control["timing"].items():
-            print(f"POST_CCU_PREFILLED arm={key} producer=off gates_open=5 checked=10/10 "
+            lengths = control["group_reads"][key]
+            gates = 0 if key == "aiv-direct-whole" else len(lengths)
+            print(f"POST_CCU_PREFILLED arm={key} producer=off gates_open={gates} checked=10/10 "
+                  f"group_reads={','.join(map(str, lengths))} "
                   f"mean_us={timing['mean_us']:.2f} p50_us={timing['p50_us']:.2f} "
                   f"effective_GBps={control['payload_bytes']/timing['mean_us']/1000:.3f}")
+        delta = control["whole_comparison"]
+        print(f"POST_CCU_WHOLE same_ledger=1 ccu_prefilled_minus_aiv_direct_mean_us={delta['delta_mean_us']:+.2f} "
+              f"p50_us={delta['delta_p50_us']:+.2f} sample_ranges={delta['sample_ranges']}")
         delta = control["comparison"]
-        detail = (f"chain_minus_stream_mean_us={delta['delta_mean_us']:+.2f} "
-                  f"p50_us={delta['delta_p50_us']:+.2f} sample_ranges={delta['sample_ranges']}" if delta
-                  else "comparison=SKIPPED_DIFFERENT_LEDGER")
-        print(f"POST_CCU_FLOW same_source={int(control['same_source'])} same_ledger={int(control['same_ledger'])} "
-              + detail)
+        print(f"POST_CCU_FLOW same_source=1 same_ledger=1 chain_minus_stream_mean_us={delta['delta_mean_us']:+.2f} "
+              f"p50_us={delta['delta_p50_us']:+.2f} sample_ranges={delta['sample_ranges']} "
+              f"ledger={control['ledger_sha256']}")
+        for key, delta in control["split"].items():
+            print(f"POST_CCU_SPLIT arm={key} reference={delta['reference']} same_worker_order=1 "
+                  f"split_minus_whole_mean_us={delta['delta_mean_us']:+.2f} "
+                  f"p50_us={delta['delta_p50_us']:+.2f} sample_ranges={delta['sample_ranges']}")
     if "get_only_control" in report:
         control = report["get_only_control"]
         for key, timing in control["timing"].items():

@@ -4,12 +4,36 @@ import os
 import socket
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
 
 
 GUARD = Path(__file__).parent / "support/b16_seed_guard.sh"
+
+
+def test_success_export_includes_flushed_log_and_no_raw_ledger(tmp_path):
+    runner = (GUARD.parent.parent / "b16_ccu.sh").read_text()
+    setup = runner.split('echo "RUN_LOG=$run/run.log"\n', 1)[1].split("stage=setup", 1)[0]
+    archive = runner.split('echo "COMPLETE RUN_LOG=$run/run.log"\n', 1)[1]
+    run = tmp_path / "b16-lifetch-ccu-npu1.xyz123"
+    run.mkdir()
+    files = {"post-ccu", "compare.json", "historical-aiv.json", "ccu-post6-stream.json", "trace.json"}
+    for name in files | {"post6-get.npz", "peer.log"}:
+        (run / name).write_text("{}")
+    script = "set -Eeuo pipefail\n" + setup + """
+arms=(historical-aiv ccu-post6-stream)
+extras=(trace.json)
+echo "COMPLETE RUN_LOG=$run/run.log"
+""" + archive
+    result = subprocess.run(["bash", "-c", script], check=True, text=True, capture_output=True,
+                            env=dict(os.environ, mode="--post-ccu", work=str(tmp_path), run=str(run)), timeout=12)
+    path = tmp_path / "ccu-perf-analysis-xyz123.tar.gz"
+    assert f"RESULT_ARCHIVE={path}" in result.stdout
+    with tarfile.open(path) as bundle:
+        assert set(bundle.getnames()) == files | {"run.log"}
+        assert b"COMPLETE RUN_LOG=" in bundle.extractfile("run.log").read()
 
 
 @pytest.mark.parametrize(("outcome", "expected_rc", "peer_alive"), [
