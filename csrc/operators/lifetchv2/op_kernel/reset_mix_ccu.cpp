@@ -48,6 +48,57 @@ extern "C" __global__ __aicore__ void lifetch_v2_prefill_post(GM_ADDR mixArgs) {
 #endif
 }
 
+// Only the consumer-only diagnostic captures this single AIV after the fork.
+// The first 64 bytes hold five relative delays and a replay ID. The second
+// line records the five issue stamps, first DMA completion, error and ID.
+extern "C" __global__ __aicore__ void lifetch_v2_release_mix_ccu(GM_ADDR mixArgs, GM_ADDR control) {
+#if defined(__CCE_AICORE__)
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    if ASCEND_IS_AIV {
+        using namespace AscendC;
+        const auto args = reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(mixArgs);
+        const uint64_t addr = reinterpret_cast<uint64_t>(control);
+        const auto input = reinterpret_cast<const volatile __gm__ uint64_t*>(control);
+        auto* gate = reinterpret_cast<__ubuf__ uint64_t*>(get_imm(0U));
+        auto* report = reinterpret_cast<__ubuf__ uint64_t*>(get_imm(64U));
+        uint64_t delays[5], gates[5];
+        kvaf_ccu_aiv::FlushCacheRange(addr, 64);
+        uint32_t error = 0;
+        for (unsigned i = 0; i < 5; ++i) {
+            gates[i] = args[i].desc_hbm_base + args[i].desc_hbm_bytes;
+            delays[i] = input[i];
+            if (delays[i] > 250000 || (i ? delays[i] < delays[i - 1] : delays[i] != 0)) error = 1;
+        }
+        report[7] = input[5];
+        for (unsigned i = 0; i < 8; ++i) gate[i] = uint64_t(i == 0);
+        uint64_t origin = 0;
+        for (unsigned i = 0; i < 5; ++i) {
+            // A malformed schedule or stalled counter must not strand the
+            // waiting CCU missions. Open every gate and reject the report.
+            uint64_t now = GetSystemCycle();
+            if (i && !error) {
+                for (uint32_t poll = 0; now - origin < delays[i] && poll < 1000000U; ++poll)
+                    now = GetSystemCycle();
+                if (now < origin || now - origin < delays[i]) error = 2;
+            }
+            report[i] = now;
+            set_flag(PIPE_S, PIPE_MTE3, static_cast<event_t>(0));
+            wait_flag(PIPE_S, PIPE_MTE3, static_cast<event_t>(0));
+            kvaf_ccu_aiv::WriteUbToGmUncached(gates[i], 0, 64);
+            set_flag(PIPE_MTE3, PIPE_S, static_cast<event_t>(0));
+            wait_flag(PIPE_MTE3, PIPE_S, static_cast<event_t>(0));
+            if (!i) origin = GetSystemCycle();
+        }
+        report[5] = origin;
+        report[6] = error;
+        set_flag(PIPE_S, PIPE_MTE3, static_cast<event_t>(0));
+        wait_flag(PIPE_S, PIPE_MTE3, static_cast<event_t>(0));
+        kvaf_ccu_aiv::WriteUbToGmUncached(addr + 64, 64, 64);
+        PipeBarrier<PIPE_ALL>();
+    }
+#endif
+}
+
 // Full batch reset before the CCU fork. At BS20, 60 independent AIVs each
 // fill one third of a pending-slot row. Only its first AIV resets row state.
 extern "C" __global__ __aicore__ void lifetch_v2_reset_mix_all(

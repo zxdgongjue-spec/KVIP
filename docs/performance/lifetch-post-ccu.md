@@ -1,6 +1,35 @@
 # LIFetch V2 零专职 AIV 的 CCU 对照实验
 
-在验证机服务容器中，从已核对提交的干净 KVIP 根目录执行以下命令。最后一个参数指定物理卡，所有组都使用同一张卡。
+## 服务器 16 复测 KVAF 微码和流控
+
+在服务容器中，从已核对提交的干净 KVIP 根目录运行。最后一个参数为物理卡号，沿用 hKTzvv 的卡 1。
+
+```bash
+env -u KVAF_CPU_SERVICE_ADDR bash tests/operators/lifetch/b16_ccu.sh --flow-ccu 1
+```
+
+卡 1 上一次的净图均值和 P50 分别为历史 AIV 487.34 / 498.91 µs，publish 572.28 / 581.90 µs，fastchain 574.66 / 578.46 µs。fastchain 落后 87.32 / 79.55 µs。另取 5 次诊断，以首次打分为零点，首组头完成的中位数为 96,380 ticks，最终汇合上界为 538,010 ticks。历史 AIV 首次观测到提交和最后完成上界的中位数分别为 86,991、458,194 ticks。逐次相减后再取中位数，fastchain 首组头到最终汇合为 440,584 ticks，历史 AIV 首次提交到最后完成为 369,670 ticks。两种起止点不完全相同，70,914 ticks 的差距包含等待后续发布、发令、传输和汇合。仅凭这个时间窗无法认定链路已饱和。
+
+本轮以历史 AIV、历史 CCU、lookahead4、publish 和 fastchain 为对照，新增下列四组。打分、TopK、映射安装及 Post 发布都沿用 fastchain。首轮 64 个 AIV 打分，后续 48 个打分、16 个后处理。Post 直接写地址对，零专职通信 AIV。六路各执行一条连续任务，共用一次最终汇合。五组分别读取 2,953、2,981、2,830、3,271、2,464 条，保持自然行边界和请求顺序。
+
+| 新组 | 直接对照 | 改动 | 每路图入口指令数 |
+| --- | --- | --- | ---: |
+| `ccu-post6-overlap` | fastchain | 无尾段且有下一组时，最后一波 GET 可与下一组的门控和表头读取重叠。复用同一组地址寄存器前等待完成 | 1,005 |
+| `ccu-post6-gsa8` | fastchain | 将完整波的地址寄存器装载提前 8 条 GET，保持发令顺序 | 970 |
+| `ccu-post6-flow` | fastchain | 同时启用上述两项。另与各单项比较 | 1,005 |
+| `ccu-post6-credit16` | flow | 两组各 64 个在途位置可跨组保留。每次等 16 个完成位再复用这些位置，提前装载限制在已收回的 16 个位置内 | 1,017 |
+
+KVAF 固定在 `612aac3610ab2e957fa9a0b9e2fbd80edd907218`，仅新入口追加 `scripts/patches/kvaf-ccu-post-flow.patch`。环境开关分别为 `KVAF_CCU_POST_OVERLAP`、`KVAF_CCU_POST_GSA8`、`KVAF_CCU_ROLLING_CKE`。每路队列仍为 128 个在途位置，普通 GET 保留 600 条指令。带尾段的组、空组、错误退出和最后一组均清空在途请求。日志里普通预热入口可显示 `aiv_cores=2`。融合路径核验 `GRAPH_MIX resolver_blocks=0`、`FLOW_CCU_PLAN` 的实际核数、各路头和 `GRAPH_CHAIN` 单次汇合。
+
+### 如何判定收益
+
+1. 先看 `FLOW_CCU_STEP` 的 `beat_aiv`。候选减同卡 AIV 的净图均值、P50 必须都小于零，同时 10 次各 14,499 条读取、逻辑输出、全命中回放和各组头全部通过。末尾 `beat_all` 还要求超过另两个 CCU 对照。旧数据只用于确定优化方向。
+2. `FLOW_CCU_GATE` 单独测 fastchain、flow 和 credit16。冻结同一份 AIV 读取清单，以同一张预填图做 ABBA 五轮，每种节奏各 10 次。每次先清门，A 连续释放五道门，B 在第一道门写完后按 53,801、108,004、157,542、209,415 ticks 释放后四道门。这些值取自 hKTzvv 每次回放相对首组头的间隔中位数。仅此独立图使用一个 AIV 模拟发布，记录实发时间，不参与净图计时。每次回放前覆盖目标字节，回放后核验整个输出区。
+3. 对同一微码，延迟开门减连续开门可估算指定发布节奏带来的代价。结合五个 ABBA 块判断方向是否稳定。`FLOW_CCU_GET_DELTA` 在相同节奏下对比两版微码。若两种节奏都快而融合图无收益，继续查真实 Post 发布、资源竞争和汇合。若连续开门仍慢，优先查发令和回收。这项对照包含门控操作，不能单独测出物理带宽上限。
+
+成功后 `RESULT_ARCHIVE` 指向 `/home/c00982601/CacheOS/ccu-perf-analysis-*.tar.gz`，包括净图、诊断、门控时间戳和时间线。若覆盖了工作根目录，以实际打印路径为准。
+
+## 复现上一轮 16 组对照
 
 ```bash
 env -u KVAF_CPU_SERVICE_ADDR bash tests/operators/lifetch/b16_ccu.sh --post-ccu 1

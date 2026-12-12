@@ -187,14 +187,87 @@ def measure_aiv_whole(torch, runtime, get, expanded, output, validated_output, s
     return _post_evidence(frozen, counts, [sum(counts)], times, capture=True)
 
 
+# Relative to the first gate. Median fastchain header intervals from hKTzvv.
+GATE_DELAY_TICKS = (0, 53801, 108004, 157542, 209415)
+GATE_ORDER = "ABBA" * 5
+
+
+def check_gate_stamps(ticks, first_done, delayed):
+    """Bound issue times using the completion of the first uncached write."""
+    if (not isinstance(ticks, list) or len(ticks) != 5 or type(delayed) is not bool or
+            any(type(t) is not int or not 0 < t < 1 << 63 for t in [*ticks, first_done]) or
+            any(a >= b for a, b in zip(ticks, ticks[1:])) or not ticks[0] <= first_done < ticks[1]):
+        raise ValueError(f"Invalid Post gate stamps {ticks}, first completion {first_done}")
+    for i in range(1, 5):
+        target = GATE_DELAY_TICKS[i] if delayed else 0
+        # Less than half the shortest interval. Reject late releases that
+        # would make the nominal schedules indistinguishable.
+        if not target <= ticks[i] - first_done <= target + 24000:
+            raise ValueError(f"Post gate {i} issued at {ticks[i] - first_done} ticks, target {target}")
+
+
+def _measure_post_gates(torch, graph, stream, control, restore, check, warmup):
+    warm = "AB" * warmup
+    schedule = warm + GATE_ORDER
+    # Refresh the mode and poison the report outside every event pair. The
+    # same graph, input tensor, leases and five descriptor lists stay alive.
+    requests = torch.tensor([
+        [*(GATE_DELAY_TICKS if mode == "B" else (0,) * 5), i + 1, 0, 0, *([-1] * 8)]
+        for i, mode in enumerate(schedule)
+    ], dtype=torch.int64, device="cpu")
+    reports = []
+
+    def prepare():
+        restore()
+        control.copy_(requests[len(reports)])
+
+    def validate(step):
+        check(step)
+        index = len(reports)
+        words = control.cpu().tolist()
+        ticks, first_done, error, replay_id = words[8:13], *words[13:16]
+        if error or replay_id != index + 1 or words[:8] != requests[index, :8].tolist():
+            raise ValueError(f"Invalid Post gate replay {index + 1}, control={words}")
+        check_gate_stamps(ticks, first_done, schedule[index] == "B")
+        if reports and ticks[0] <= reports[-1][0][-1]:
+            raise ValueError("Post gate clocks did not advance across replays")
+        reports.append((ticks, first_done))
+
+    for i in range(len(warm)):
+        prepare()
+        stream.synchronize()
+        graph.replay()
+        stream.synchronize()
+        validate(i)
+    times = replay_graph_samples(torch, graph, stream, prepare, len(GATE_ORDER), validate_step=validate)
+    if len(times) != len(GATE_ORDER) or len(reports) != len(schedule):
+        raise ValueError("Incomplete Post gate experiment")
+    return times, reports[len(warm):]
+
+
 def measure_prefilled_post(torch, graph, stream, output, lengths, counts, frozen,
-                           check_leases, warmup, iterations):
-    """Replay just the gated Post consumers. No descriptor or gate changes inside this graph."""
+                           check_leases, warmup, iterations, *, gate_control=None):
+    """Replay the same prefilled consumers, optionally with controlled launch gates."""
     restore, verify = _post_payload_check(torch, output, frozen)
 
     def check(step):
         check_leases()
         verify(step)
+
+    if gate_control is not None:
+        if (len(lengths) != 5 or iterations != 10 or warmup < 0 or gate_control.shape != (16,) or
+                gate_control.dtype != torch.int64 or gate_control.device != output.device or
+                not gate_control.is_contiguous() or gate_control.data_ptr() % 64):
+            raise ValueError("Expected five Post leases, ten samples per arm and aligned int64[16] control")
+        times, reports = _measure_post_gates(torch, graph, stream, gate_control, restore, check, warmup)
+        result = dict(order=GATE_ORDER, delayed_ticks=list(GATE_DELAY_TICKS))
+        for mode, key in (("A", "open"), ("B", "delayed")):
+            selected = [i for i, arm in enumerate(GATE_ORDER) if arm == mode]
+            evidence = _post_evidence(frozen, counts, lengths, [times[i] for i in selected])
+            evidence.update(gates_open=0, release_ticks=[reports[i][0] for i in selected],
+                            first_done_ticks=[reports[i][1] for i in selected])
+            result[key] = evidence
+        return result
 
     for _ in range(warmup):
         restore()

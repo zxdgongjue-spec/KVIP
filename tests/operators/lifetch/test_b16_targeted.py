@@ -8,10 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from b16_ccu_probe import (MIX_CCU_ARMS, MIX_CCU_PATCHES, POST_CCU_ARMS, POST_CCU_LEGACY_ARMS,
-                           POST_CCU_PAIRS, POST_CCU_STRIPED,
-                           Probe, SPLIT_FIRST_ARMS, TARGETED_ARMS, compare_audit, read_ccu_ready, read_graph_order,
-                           post_partitions)
+from b16_ccu_probe import (FLOW_CCU_ARMS, FLOW_CCU_PREFILLED, MIX_CCU_ARMS, MIX_CCU_PATCHES,
+                           POST_CCU_ARMS, POST_CCU_LEGACY_ARMS, POST_CCU_PAIRS, POST_CCU_STRIPED,
+                           Probe, SPLIT_FIRST_ARMS, TARGETED_ARMS, compare_audit, mix_entries,
+                           post_partitions, read_ccu_ready, read_graph_order)
 from b16_targeted_report import targeted_report
 from b16_stage_diagnostics import striped_worker_reads
 from reporting import timing_summary
@@ -37,9 +37,27 @@ def test_sdk_orders_and_ready_wait_require_actual_lease_records(tmp_path):
         read_graph_order(log, "historical-ccu", Probe("ccu"))
 
 
+def _flow_transport(probe, key):
+    order = "ABBA" * 5
+    delayed = [0, 53801, 108004, 157542, 209415]
+    result = dict(order=order, delayed_ticks=delayed)
+    durations = {"ccu-post6-fastchain": (130, 150), "ccu-post6-flow": (120, 162), "ccu-post6-credit16": (150, 154)}[key]
+    for letter, mode, duration in zip("AB", ("open", "delayed"), durations):
+        starts = [1000000 * (i + 1) for i, item in enumerate(order) if item == letter]
+        offsets = delayed if letter == "B" else [0] * 5
+        releases = [[s, *(s + 100 + offsets[i] + 30 * i for i in range(1, 5))] for s in starts]
+        result[mode] = dict(probe, gates_open=0, release_ticks=releases,
+                            first_done_ticks=[s + 100 for s in starts], timing=timing_summary([duration] * 10))
+    return result
+
+
 def targeted_records(monkeypatch, arms=TARGETED_ARMS):
+    flow = arms == FLOW_CCU_ARMS
+    post = arms == POST_CCU_ARMS or flow
     counts = [2000] * 7 + [499] + [0] * 12
-    if arms == POST_CCU_ARMS:
+    if flow:
+        counts = [441, 958, 564, 990, 565, 1171, 443, 802, 548, 848, 421, 1013, 927, 771, 1036, 537, 564, 443, 421, 1036]
+    elif arms == POST_CCU_ARMS:
         counts[7], counts[8] = counts[8], counts[7]
     monkeypatch.setattr(stages, "COUNTS", counts)
     controls = {r["audit_key"]: r for r in audit_records()}
@@ -48,6 +66,8 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
     for i, key in enumerate(arms):
         arm = key.removeprefix("historical-")
         p = Probe(arm)
+        if flow:
+            p.enable_flow_suite()
         r = deepcopy(controls.get(key, template))
         r["identity"].update(group=7, batch=20, donors=list(range(16)) + [2, 6, 10, 14],
                              targeted_sdk_patches_sha256={name: "a"*64 for name in
@@ -67,7 +87,7 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
         r["diagnostic_samples"] = [stages.stage_sample("ccu-lookahead4" if p.persistent else key,
             50000*j+i*5000, worker_lookahead=p.worker_lookahead, early_resolver_wait=p.early_resolver_wait,
             wide=key.endswith("-wide")) for j in range(5)]
-        if arms in (SPLIT_FIRST_ARMS, MIX_CCU_ARMS, POST_CCU_ARMS):
+        if post or arms in (SPLIT_FIRST_ARMS, MIX_CCU_ARMS):
             r.update(split_first=p.split_first, rolling_cke=p.rolling_cke)
             r["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-rolling-cke"] = "f"*64
             if p.split_first:
@@ -75,9 +95,12 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
             if p.uses_ccu:
                 r["ccu_ready"]["rolling_cke"] = int(p.rolling_cke)
                 r["producer_only"] = dict(timing=timing_summary([95+i]*10))
-            if arms == POST_CCU_ARMS:
+            if post:
                 r["post_ccu"] = p.post_ccu
                 r["post_stripe"] = p.post_stripe
+                if flow:
+                    r.update(post_overlap=p.post_overlap, post_gsa8=p.post_gsa8)
+                    r["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-post-flow"] = "c"*64
                 r.update(post_chain=p.post_chain, post_rotate=p.post_rotate, combined_reset=p.combined_reset,
                          fast_publish=p.fast_publish, post_aligned=p.post_aligned)
                 if p.prefilled or key == "historical-aiv":
@@ -91,7 +114,9 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                     aligned = dict(probe, group_reads=lengths["aligned"], ledger_mode="reused")
                     if p.prefill_whole:
                         probe["whole"] = dict(probe, group_reads=lengths["whole"], gates_open=1, ledger_mode="reused")
-                    if p.prefilled:
+                    if p.prefilled and flow:
+                        r["transport_probe"] = _flow_transport(probe, key)
+                    elif p.prefilled:
                         probe["aligned"] = aligned
                     else:
                         probe.update(gates_open=0, group_reads=lengths["whole"], ledger_mode="captured")
@@ -103,7 +128,7 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                 if p.uses_ccu:
                     r["ccu_ready"].update(device=0, physical=0)
                     r["producer_only"]["embedded_descriptors"] = p.mix_ccu
-            if arms in (MIX_CCU_ARMS, POST_CCU_ARMS):
+            if post or arms == MIX_CCU_ARMS:
                 r.update(mix_ccu=p.mix_ccu, fused_tail=p.fused_tail,
                          fetch_aiv_count=p.fetch_aiv_count, post_aiv_count=16)
                 r["identity"].update(physical_npu="0", device=0)
@@ -126,6 +151,12 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                                               mix_count=980 if p.post_rotate else 970)
                         r["graph_order"].update(missions_per_graph=6, joins_per_graph=1,
                                                 chain_captures=4 if p.prefilled else 2)
+                        if flow:
+                            r["ccu_ready"].update(post_overlap=int(p.post_overlap), post_gsa8=int(p.post_gsa8),
+                                                  **mix_entries(True, p.rolling_cke, 6, True, False,
+                                                                p.post_overlap, p.post_gsa8))
+                            if key in FLOW_CCU_PREFILLED:
+                                r["graph_order"].update(mix_leases=15, chain_captures=3)
                         if p.fast_publish:
                             lengths = post_partitions(counts)["aligned" if p.post_aligned else "rows"]
                             r["post_headers"] = [
@@ -535,6 +566,136 @@ def test_post_ccu_accepts_only_complete_archives(monkeypatch):
     assert "post_aligned" not in json.dumps(report)
 
 
+def test_flow_archive_separates_gate_effect_from_same_schedule_programs(monkeypatch, tmp_path):
+    records = targeted_records(monkeypatch, FLOW_CCU_ARMS)
+    runner = Path(__file__).with_name("b16_ccu.sh")
+    (tmp_path / "flow-ccu").write_text("\n".join(records) + "\n")
+    base, combo, credit = FLOW_CCU_PREFILLED
+    # The median alone is faster than AIV.
+    records[combo]["timing"] = timing_summary([190] * 9 + [310])
+    records[combo]["transport_probe"]["delayed"]["timing"] = timing_summary([168, 164, 156, 160] + [162] * 6)
+    for key, record in records.items():
+        (tmp_path / f"{key}.json").write_text(json.dumps(record))
+    for command in ("--compare", "--resume"):
+        proc = subprocess.run(["bash", str(runner), command, str(tmp_path)], capture_output=True, text=True,
+                              env=dict(os.environ, PEER_REPLAY_PYTHON=sys.executable))
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.count("FLOW_CCU_PLAN arm=") == 9
+        assert "FLOW_CCU_STEP arm=ccu-post6-credit16 reference=ccu-post6-flow " in proc.stdout
+        assert "FLOW_CCU_GATE arm=ccu-post6-flow delayed_minus_open_mean_us=+42.00" in proc.stdout
+        assert "FLOW_CCU_GATE arm=ccu-post6-credit16 delayed_minus_open_mean_us=+4.00" in proc.stdout
+        assert proc.stdout.count("FLOW_CCU_GET_DELTA ") == 6
+        for mode in ("open", "delayed"):
+            for key, ref in ((combo, base), (credit, combo), (credit, base)):
+                assert f"FLOW_CCU_GET_DELTA mode={mode} arm={key} reference={ref} " in proc.stdout
+    report = json.loads((tmp_path / "compare.json").read_text())["flow_ccu"]
+    assert tuple(report["timing"]) == FLOW_CCU_ARMS
+    assert combo not in report["beats_three_controls"] and not report["post_steps"][combo]["beats_aiv"]
+    assert report["post_steps"][base]["reference"] == "ccu-post6-publish"
+    assert "post_pairs" not in report
+    refs = {base, "ccu-post6-gsa8", "ccu-post6-overlap", "ccu-post6-publish"}
+    assert set(report["producer_comparisons"][combo]) == refs
+    assert all(refs <= report[field][combo].keys() for field in
+               ("comparisons", "producer_stages", "first_get_contrasts"))
+    assert credit == "ccu-post6-credit16"
+    assert set(report["comparisons"][credit]) == {*FLOW_CCU_ARMS[:3], combo, base}
+    assert set(report["producer_comparisons"][credit]) == {combo, base}
+    assert {combo, base} <= report["first_get_contrasts"][credit].keys()
+    for key in FLOW_CCU_ARMS[4:]:
+        if key != base:
+            assert report["post_steps"][key]["reference"] == (combo if key == credit else base)
+        assert report["geometry"][key]["min_observed_score_aivs_per_round"] == [64, 48, 48, 48, 48]
+        data = report["timelines"][key]
+        assert data["post_overlap"] == int(key in ("ccu-post6-overlap", combo, credit))
+        assert data["post_gsa8"] == int(key in ("ccu-post6-gsa8", combo, credit))
+        assert data["rolling_cke"] == int(key == credit)
+        assert data["joins"] == 1 and data["missions"] == 6
+        assert data["total_reads_per_group"] == [2953, 2981, 2830, 3271, 2464]
+    control = report["flow_get"]
+    assert set(control["timing"]) == {base, combo, credit}
+    assert control["same_ledger"] and control["same_source"]
+    assert control["order"] == "ABBA" * 5
+    assert control["gate_effect"][base]["delta_mean_us"] == 20
+    assert control["gate_effect"][combo]["delta_mean_us"] == 42
+    assert control["gate_effect"][combo]["abba_block_delta_mean_us"] == [46, 38, 42, 42, 42]
+    assert control["gate_effect"][credit]["abba_block_delta_mean_us"] == [4] * 5
+    for mode, expected in (("open", (-10, 30, 20)), ("delayed", (12, -8, 4))):
+        pairs = {(d["candidate"], d["reference"]): d["delta_mean_us"] for d in control["mode_comparisons"][mode]}
+        assert pairs == {(combo, base): expected[0], (credit, combo): expected[1], (credit, base): expected[2]}
+    stamps = control["stamps"][combo]["delayed"]
+    assert stamps["release_ticks"] == records[combo]["transport_probe"]["delayed"]["release_ticks"]
+    assert stamps["relative_ticks"] == [[-100, 53831, 108064, 157632, 209535]] * 10
+
+
+def test_flow_rejects_changed_program_geometry_and_status(monkeypatch):
+    records = targeted_records(monkeypatch, FLOW_CCU_ARMS)
+    audit = compare_audit(list(records.values()), FLOW_CCU_ARMS)
+    base, combo, credit = FLOW_CCU_PREFILLED
+    with pytest.raises(ValueError, match="complete"):
+        targeted_report(audit, {k: r for k, r in records.items() if k != base}, flow_ccu=True)
+    for obj, field, bad, error in (
+            (audit["identity"]["targeted_sdk_patches_sha256"], "kvaf-ccu-post-flow", None, "patch"),
+            (records["historical-aiv"], "post_overlap", None, "post_overlap"),
+            (records[base]["ccu_ready"], "post_overlap", 1, "READY.post_overlap"),
+            (records[combo]["ccu_ready"], "post_gsa8", 0, "READY.post_gsa8"),
+            (records[combo]["ccu_ready"], "mix_count", 0, "READY.mix_count"),
+            (records[credit]["ccu_ready"], "rolling_cke", 0, "READY.rolling_cke"),
+            (records[credit], "rolling_cke", False, "rolling_cke"),
+            (records[credit]["graph_order"], "mix_leases", 10, "GRAPH_MIX"),
+            (records[credit]["graph_order"], "chain_captures", 2, "GRAPH_ORDER"),
+            (records["ccu-post6-overlap"], "post_gsa8", True, "post_gsa8"),
+            (records["ccu-post6-gsa8"], "post_aligned", True, "post_aligned"),
+            (records[combo]["graph_order"], "mix_leases", 10, "GRAPH_MIX"),
+            (records[base]["graph_order"], "chain_captures", 2, "GRAPH_ORDER"),
+            (records[combo]["post_headers"][10][2], "reads", 1, "publication"),
+            (records[combo]["post_headers"][2][4], "worker_reads", [1] * 6, "publication"),
+            (records[combo]["producer_only"], "embedded_descriptors", False, "producer-only")):
+        original = obj.pop(field)
+        if bad is not None:
+            obj[field] = bad
+        with pytest.raises(ValueError, match=error):
+            targeted_report(audit, records, flow_ccu=True)
+        obj[field] = original
+
+
+def test_flow_rejects_missing_ledger_or_incorrect_release_evidence(monkeypatch):
+    from b16_targeted_report import _flow_get
+
+    records = targeted_records(monkeypatch, FLOW_CCU_ARMS)
+    counts = records["historical-aiv"]["checked"][0]["counts"]
+    fast, flow, credit = (records[key]["transport_probe"] for key in FLOW_CCU_PREFILLED)
+    delayed = fast["delayed"]
+    for obj, key, bad in (
+            (records["historical-aiv"]["transport_probe"], "ledger_mode", "reused"),
+            (flow, "order", "AABB" * 5), (fast, "delayed_ticks", [0] * 5),
+            (fast["open"], "gates_open", 5), (flow["delayed"], "checked", 9),
+            (credit["open"], "ledger_sha256", "7" * 64), (credit, "delayed", None),
+            (flow["open"], "source_sha256", "0" * 64), (delayed, "oracle_sha256", "1" * 64),
+            (delayed, "ledger_sha256", "2" * 64), (delayed, "group_reads", post_partitions(counts)["aligned"]),
+            (delayed, "first_done_ticks", delayed["first_done_ticks"][:-1]),
+            (flow["open"], "release_ticks", flow["open"]["release_ticks"][1:])):
+        original, obj[key] = obj[key], bad
+        with pytest.raises(ValueError):
+            _flow_get(records, counts)
+        obj[key] = original
+    # The lower bound uses actual first-gate completion, not the earlier issue stamp.
+    anchor = delayed["first_done_ticks"][-1]
+    original = delayed["release_ticks"][-1][-1]
+    for delta in (-1, 0, 24000, 24001):
+        delayed["release_ticks"][-1][-1] = anchor + 209415 + delta
+        if 0 <= delta <= 24000:
+            _flow_get(records, counts)
+        else:
+            with pytest.raises(ValueError):
+                _flow_get(records, counts)
+    delayed["release_ticks"][-1][-1] = original
+    # Individually valid releases are insufficient if the clocks show a different replay order.
+    for field in ("release_ticks", "first_done_ticks"):
+        flow["open"][field].reverse()
+    with pytest.raises(ValueError, match="ABBA"):
+        _flow_get(records, counts)
+
+
 def test_prefilled_get_requires_paired_byte_evidence(monkeypatch):
     records = targeted_records(monkeypatch, POST_CCU_ARMS)
     def report():
@@ -749,6 +910,14 @@ def test_post_ccu_cli_keeps_historical_arms_and_requires_masked_device(monkeypat
         invoke(key)
     assert [("historical-" if a.historical else "") + a.arm for a in calls] == list(POST_CCU_ARMS)
     assert all(a.post_ccu and not a.mix_ccu for a in calls)
+    calls.clear()
+    for key in FLOW_CCU_ARMS:
+        invoke(key, "--flow-ccu")
+    assert [("historical-" if a.historical else "") + a.arm for a in calls] == list(FLOW_CCU_ARMS)
+    assert all(a.flow_ccu and a.post_ccu for a in calls)
+    with pytest.raises(SystemExit):
+        invoke("ccu-post6-flow", "--post-ccu")
+    assert "matching arm" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         invoke("ccu-post4-tail", "--mix-ccu")
     assert "matching arm" in capsys.readouterr().err

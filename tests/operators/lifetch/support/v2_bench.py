@@ -389,8 +389,20 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                               else [ctypes.c_void_p] * 3 + [ctypes.c_uint32])
         clear_mix.restype = ctypes.c_int
         if getattr(probe, "prefilled", False):
-            if not post_stripe or combined_reset or ccu_workers != 6:
-                raise ValueError("Prefilled GET requires six striped workers and standalone gate reset")
+            gate_experiment = getattr(probe, "flow_suite", False)
+            if not post_stripe or ccu_workers != 6 or combined_reset != gate_experiment:
+                raise ValueError("Unexpected prefilled GET topology or reset mode")
+            # A prefilled lease only needs the gate reset, even when the real
+            # fused graph combines its row reset with the gate reset.
+            prefill_clear = bridge.lifetch_v2_reset_mix_ccu
+            prefill_clear.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint32]
+            prefill_clear.restype = ctypes.c_int
+            if gate_experiment:
+                if not post_chain or not fast_publish or post_aligned or probe.post_rotate:
+                    raise ValueError("Gate control requires five natural, unrotated fastchain leases")
+                release_gates = bridge.lifetch_v2_release_mix_ccu
+                release_gates.argtypes = [ctypes.c_void_p] * 3
+                release_gates.restype = ctypes.c_int
             prefill_post = bridge.lifetch_v2_prefill_post
             prefill_post.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
             prefill_post.restype = ctypes.c_int
@@ -1189,7 +1201,22 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                         # Only the independent-worker graph can use one lease.
                         # Keep its full SDK capacity, including unused entries.
                         from b16_ccu_probe import post_partitions
+                        gate_control = (torch.zeros(16, dtype=torch.int64, device=device)
+                                        if gate_experiment else None)
+
+                        def clear_frozen_gates():
+                            if gate_experiment and prefill_clear(capture.npu_stream, mix_args.data_ptr(),
+                                                                round_ready.data_ptr(), 5):
+                                raise RuntimeError("CCU gate control reset launch failed")
+
+                        def release_frozen_gates(on_stream):
+                            if gate_experiment and release_gates(on_stream.npu_stream, mix_args.data_ptr(),
+                                                                 gate_control.data_ptr()):
+                                raise RuntimeError("CCU gate control release launch failed")
+
                         for layout, lengths in post_partitions(counts).items():
+                            if gate_experiment and layout != "rows":
+                                continue
                             if layout == "whole" and not probe.prefill_whole:
                                 continue
                             groups = len(lengths)
@@ -1197,7 +1224,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                             begin_ccu_leases(plans)
                             graph = torch.npu.NPUGraph()
                             with torch.npu.graph(graph, stream=capture):
-                                pipeline.submit_persistent(capture, lambda: None, lambda _: None,
+                                pipeline.submit_persistent(capture, clear_frozen_gates, release_frozen_gates,
                                                            consume, ready_addresses[:groups])
                             capture.synchronize()
                             install_mix_args(profiling=False, plans=plans)
@@ -1205,7 +1232,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                             load_post_columns(torch, plans, lengths, frozen[0])
                             # Only touch the active leases. The remaining slots
                             # may still hold stale pointers from the last graph.
-                            rc = clear_mix(stream.npu_stream, mix_args.data_ptr(), round_ready.data_ptr(), groups)
+                            rc = prefill_clear(stream.npu_stream, mix_args.data_ptr(), round_ready.data_ptr(), groups)
                             if not rc:
                                 rc = prefill_post(stream.npu_stream, mix_args.data_ptr(), groups)
                             if rc:
@@ -1214,7 +1241,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                             check_ccu_leases()
                             control = measure_prefilled_post(
                                 torch, graph, stream, output, lengths, counts, frozen, check_ccu_leases,
-                                config.warmup, config.iterations)
+                                config.warmup, config.iterations, gate_control=gate_control)
                             if layout == "rows":
                                 probe.transport_probe = control
                             else:

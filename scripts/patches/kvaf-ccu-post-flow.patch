@@ -1,0 +1,773 @@
+diff --git a/access_operator/include/ccu/ccu_v1_isa.h b/access_operator/include/ccu/ccu_v1_isa.h
+index 7014722..19db18f 100644
+--- a/access_operator/include/ccu/ccu_v1_isa.h
++++ b/access_operator/include/ccu/ccu_v1_isa.h
+@@ -531,7 +531,8 @@ inline constexpr bool LoopParallelRemTailEnabled(std::uint32_t wave_reads,
+ // Exact instruction count emitted by BuildLoopBatchReadProgram for one worker.
+ inline constexpr std::uint32_t LoopProgramInstructionCount(
+     std::uint32_t wave_reads, bool parallel_rem_tail = true, bool rolling_cke = false,
+-    bool fused_tail = false, bool mix_gate = false, bool post_chain = false, bool post_rotate = false) {
++    bool fused_tail = false, bool mix_gate = false, bool post_chain = false, bool post_rotate = false,
++    bool post_overlap = false, bool /*post_gsa8*/ = false) {
+   const std::uint32_t c = LoopCkesPerBank(wave_reads);
+   const bool has_sub = LoopSubWaveReads(wave_reads) > 0U;
+   const std::uint32_t rem_groups = LoopRemTailGroupCount(wave_reads);
+@@ -561,7 +562,10 @@ inline constexpr std::uint32_t LoopProgramInstructionCount(
+     constexpr std::uint32_t issue_rem = 3U + 4U * 2U + 15U * 3U;
+     constexpr std::uint32_t drain_sub = 2U + 3U + 4U;
+     constexpr std::uint32_t drain_rem = 2U + 4U * 3U;
+-    return prologue + priming + loop_and_drains + epilogue + 2U +
++    // Entry checks and drains, two tail checks, two or three exits.
++    const auto overlap = !post_overlap ? 0U : rolling_cke
++        ? (7U + 2U * c) + 12U + 4U : (8U + 2U * c) + 12U + 7U;
++    return prologue + priming + loop_and_drains + epilogue + overlap + 2U +
+            2U * (prefetch + issue_sub + issue_rem + drain_sub + drain_rem);
+   }
+   return prologue + priming + loop_and_drains + sub16 + rem + epilogue;
+@@ -676,6 +680,8 @@ struct LoopBatchReadProgram {
+   bool mix_gate{false};
+   bool post_chain{false};
+   bool post_rotate{false};
++  bool post_overlap{false};
++  bool post_gsa8{false};
+   std::uint32_t used_xns{0};
+   std::uint32_t used_gsas{0};
+   std::uint32_t used_ckes{0};
+@@ -731,7 +737,7 @@ inline constexpr bool ValidLoopPostChainArgs(const std::uint64_t (&args)[kCcuSqe
+ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+     std::uint32_t wave_reads, std::uint64_t ccu_xn_base_va, const LoopWorkerSlice& slice,
+     bool rolling_cke = false, bool fused_tail = false, bool mix_gate = false,
+-    bool post_chain = false, bool post_rotate = false) {
++    bool post_chain = false, bool post_rotate = false, bool post_overlap = false, bool post_gsa8 = false) {
+   if (wave_reads == 0U || wave_reads > kMaxLoopWaveReads) {
+     throw std::invalid_argument("CCU loop wave_reads must be in [1, 128]");
+   }
+@@ -744,10 +750,14 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+                          (post_rotate ? kLoopPostRotateExtraXns : 0U);
+   if (post_rotate && (!post_chain || slice.data_channel_id >= 6U))
+     throw std::invalid_argument("Post rotation requires a chained six-worker lane");
+-  if (post_chain && (!mix_gate || !fused_tail || rolling_cke || wave_reads != 64U ||
++  if ((post_overlap || post_gsa8) && (!post_chain || post_rotate || slice.data_channel_id >= 6U))
++    throw std::invalid_argument("Post flow requires an unrotated six-worker chain");
++  const bool carry_credits = post_overlap && rolling_cke;
++  if (post_chain && (!mix_gate || !fused_tail || (rolling_cke && !(post_overlap && post_gsa8)) ||
++                     wave_reads != 64U ||
+                      slice.chain_xn_base < slice.xn_base + required_xns ||
+                      slice.chain_xn_base + extra_xns > 0xFFFFU)) {
+-    throw std::invalid_argument("chained Post requires private Xns and gated non-rolling W64 fused tail");
++    throw std::invalid_argument("chained Post requires private Xns, gated W64 fused tail and both flow flags if rolling");
+   }
+   if (static_cast<std::uint32_t>(slice.xn_base) + required_xns > 0xFFFFU ||
+       static_cast<std::uint32_t>(slice.gsa_base) + slice.gsa_budget > 0xFFFFU ||
+@@ -875,7 +885,7 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+ 
+   std::vector<Instruction> prog;
+   prog.reserve(LoopProgramInstructionCount(wave_reads, parallel_rem_tail, rolling_cke,
+-                                            fused_tail, mix_gate, post_chain, post_rotate));
++                                            fused_tail, mix_gate, post_chain, post_rotate, post_overlap, post_gsa8));
+ 
+   auto current_abs_pc = [&]() -> std::uint16_t {
+     const std::uint32_t abs_pc =
+@@ -904,23 +914,32 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+     }
+   };
+   auto emit_issue_wave = [&](std::uint32_t bank, std::uint16_t xn_buf, std::uint16_t bank_cke_base) {
+-    for (std::uint32_t j = 0U; j < wave_reads; ++j) {
+-      if (rolling_cke && (j % 16U) == 0U) {
+-        // Reuse only this group's CKE bits and addresses. An outstanding
+-        // older group in the same bank need not delay these 16 new READs.
+-        const auto id = static_cast<std::uint16_t>(bank_cke_base + j / 16U);
+-        prog.push_back(EncodeSetCke(0U, 0U, id, 0xFFFFU, true));
+-      }
+-      const std::uint16_t dst_gsa = read_gsa_dst(bank, j);
+-      const std::uint16_t src_gsa = read_gsa_src(bank, j);
+-      prog.push_back(EncodeLoadGsaXn(dst_gsa, kGsaZero,
++    // Tier 1 assigns every READ two private GSAs. Load the next addresses
++    // early without changing DMA order, bank ownership or instruction count.
++    const auto load_pair = [&](std::uint32_t j) {
++      prog.push_back(EncodeLoadGsaXn(read_gsa_dst(bank, j), kGsaZero,
+                                      static_cast<std::uint16_t>(xn_buf + 2U * j)));
+-      prog.push_back(EncodeLoadGsaXn(src_gsa, kGsaZero,
++      prog.push_back(EncodeLoadGsaXn(read_gsa_src(bank, j), kGsaZero,
+                                      static_cast<std::uint16_t>(xn_buf + 2U * j + 1U)));
+-      prog.push_back(EncodeTransRmtMemToLocMem(
+-          dst_gsa, kXnDstToken, src_gsa, kXnSrcToken, kXnTokenBytes, slice.data_channel_id,
+-          static_cast<std::uint16_t>(bank_cke_base + j / 16U),
+-          static_cast<std::uint16_t>(1U << (j % 16U))));
++    };
++    const std::uint32_t ahead = post_gsa8 ? 8U : 0U;
++    // In rolling mode acquire all 16 credits before even the first GSA
++    // load. Never let lookahead touch the next unretired group of slots.
++    const auto segment = rolling_cke ? 16U : wave_reads;
++    for (std::uint32_t first = 0U; first < wave_reads; first += segment) {
++      if (rolling_cke) {
++        const auto id = static_cast<std::uint16_t>(bank_cke_base + first / 16U);
++        prog.push_back(EncodeSetCke(0U, 0U, id, 0xFFFFU, true));
++      }
++      for (std::uint32_t j = first; j < first + ahead; ++j) load_pair(j);
++      for (std::uint32_t j = first; j < first + segment; ++j) {
++        if (j + ahead < first + segment) load_pair(j + ahead);
++        prog.push_back(EncodeTransRmtMemToLocMem(
++            read_gsa_dst(bank, j), kXnDstToken, read_gsa_src(bank, j), kXnSrcToken,
++            kXnTokenBytes, slice.data_channel_id,
++            static_cast<std::uint16_t>(bank_cke_base + j / 16U),
++            static_cast<std::uint16_t>(1U << (j % 16U))));
++      }
+     }
+   };
+   auto emit_async_wave_prefetch = [&](std::uint16_t dst_xn_buf_gsa, std::uint16_t load_cke_id) {
+@@ -1047,6 +1066,10 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+ 
+   prog.push_back(EncodeLoadImdToXn(kXnZero, 0U));
+   prog.push_back(EncodeLoadImdToGsa(kGsaZero, 0U));
++  // Across a group boundary only: 0 = drained, 1 = bank 1 live,
++  // 2 = bank 0 live. With rolling credits, 1 denotes two banks whose
++  // masks are valid (each bit is either seeded or backed by a READ).
++  if (post_overlap) prog.push_back(EncodeLoadImdToXn(kXnBank1Active, 0U));
+   const auto group_pc = current_abs_pc();
+   if (post_chain) {
+     // Reconstruct both pointers on every iteration. The first header must
+@@ -1088,14 +1111,44 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+   if (rem_groups > 0U) {
+     prog.push_back(EncodeLoadImdToXn(kXnRemLoadBytes, rem_load_bytes));
+   }
+-  if (!rolling_cke) prog.push_back(EncodeLoadImdToXn(kXnBank1Active, 0U));
++  if (carry_credits) {
++    // With full waves, retire each old 16-slot group only on actual
++    // reuse. Otherwise drain both banks before any tail can use a GSA.
++    const auto idle = emit_jump_placeholder(kXnBank1Active, 1U);
++    const auto full = emit_jump_placeholder(kXnHasFullWaves, 0U);
++    emit_bank_masks(bank0_cke_base);
++    emit_bank_masks(bank1_cke_base);
++    patch_jump(idle, current_abs_pc());
++    patch_jump(full, current_abs_pc());
++  } else if (post_overlap) {
++    // The new gate and header only touch the loopback CKE and Xns.
++    // Wave zero targets bank 0. Retire a previous bank 0 before reuse.
++    // A previous bank 1 can overlap the new wave zero, whose ordinary
++    // bank-1 wait still applies. Empty and sub-wave lists skip that wait.
++    const auto skip0 = emit_jump_placeholder(kXnBank1Active, 2U);
++    emit_bank_masks(bank0_cke_base);
++    prog.push_back(EncodeLoadImdToXn(kXnBank1Active, 0U));
++    patch_jump(skip0, current_abs_pc());
++    const auto skip1 = emit_jump_placeholder(kXnBank1Active, 1U);
++    const auto has_full = emit_jump_placeholder(kXnHasFullWaves, 0U);
++    emit_bank_masks(bank1_cke_base);
++    prog.push_back(EncodeLoadImdToXn(kXnBank1Active, 0U));
++    patch_jump(skip1, current_abs_pc());
++    patch_jump(has_full, current_abs_pc());
++  } else if (!rolling_cke) {
++    prog.push_back(EncodeLoadImdToXn(kXnBank1Active, 0U));
++  }
+   const std::size_t jmp_no_full_waves = emit_jump_placeholder(kXnHasFullWaves, 1U);
+   if (rolling_cke) {
++    // A previous full group may already own both banks. Reseeding
++    // would incorrectly let a new GSA overwrite an outstanding READ.
++    const auto skip_seed = carry_credits ? emit_jump_placeholder(kXnBank1Active, 0U) : 0U;
+     // Completed initial credits. Full-wave retirement below consumes both
+     // banks, including an unused one on a one-wave mission. Tail-only/empty
+     // missions skip seeding. No stale credits survive into a replay.
+     emit_bank_masks(bank0_cke_base, true);
+     emit_bank_masks(bank1_cke_base, true);
++    if (carry_credits) patch_jump(skip_seed, current_abs_pc());
+   }
+ 
+   // === PRE-LOOP PRIMING ===
+@@ -1143,8 +1196,19 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+   prog.push_back(EncodeLoadImdToXn(kXnJumpPc, wave_loop_pc));
+   prog.push_back(EncodeJump(kXnJumpPc, kXnZero, 1U));
+ 
++  // A group may carry its last full bank (both banks if rolling) only
++  // with no remaining tail and a non-null successor. Drain the final group.
++  std::array<std::size_t, 2> defer{};
++  const auto try_defer = [&](unsigned bank) {
++    const auto sub = emit_jump_placeholder(kXnHasSubWaves, 0U);
++    const auto rem = emit_jump_placeholder(kXnHasRemTail, 0U);
++    defer[bank] = emit_jump_placeholder(link(1), 0U);
++    patch_jump(sub, current_abs_pc());
++    patch_jump(rem, current_abs_pc());
++  };
+   // Last even wave. In rolling mode the prior odd bank may still be live.
+   patch_jump(jmp_drain_bank0, current_abs_pc());
++  if (post_overlap) try_defer(0U);
+   if (rolling_cke) emit_bank_masks(bank1_cke_base);
+   if (fused_tail) {
+     patch_jump(jmp_no_full_waves, current_abs_pc());
+@@ -1185,6 +1249,7 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+ 
+   // Last odd wave. Drain the earlier even bank before entering the tail.
+   patch_jump(jmp_drain_bank1, current_abs_pc());
++  if (post_overlap) try_defer(1U);
+   if (rolling_cke) emit_bank_masks(bank0_cke_base);
+   if (fused_tail) {
+     emit_fused_tail(1U);
+@@ -1295,10 +1360,26 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+ 
+   // === EPILOGUE (optional witness CKE + NOP landing pad) ===
+   patch_jump(jmp_abort_to_epilogue, current_abs_pc());
++  if (post_overlap) {
++    // Empty, failed, tail and final lists have retired both banks.
++    prog.push_back(EncodeLoadImdToXn(kXnBank1Active, 0U));
++    const auto drained = emit_jump_placeholder(kXnZero, 1U);
++    patch_jump(defer[0], current_abs_pc());
++    if (carry_credits) {
++      patch_jump(defer[1], current_abs_pc());
++      prog.push_back(EncodeLoadImdToXn(kXnBank1Active, 1U));
++    } else {
++      prog.push_back(EncodeLoadImdToXn(kXnBank1Active, 2U));
++      const auto bank0 = emit_jump_placeholder(kXnZero, 1U);
++      patch_jump(defer[1], current_abs_pc());
++      prog.push_back(EncodeLoadImdToXn(kXnBank1Active, 1U));
++      patch_jump(bank0, current_abs_pc());
++    }
++    patch_jump(drained, current_abs_pc());
++  }
+   if (post_chain) {
+-    // Both full-wave parities, tail-only, empty and abort paths have
+-    // drained the lane's READs and loopback CKEs. Shift the private queue,
+-    // preserving the header offset. Re-enter after the LOAD_ARG prefix.
++    // The loopback CKEs are idle. Shift the private gate queue and
++    // re-enter after the LOAD_ARG prefix, preserving the header offset.
+     for (unsigned i = 0; i + 1U < kLoopPostChainGroups; ++i)
+       prog.push_back(EncodeLoadXX(link(i), link(i + 1U), kXnZero));
+     prog.push_back(EncodeLoadImdToXn(link(kLoopPostChainGroups - 1U), 0U));
+@@ -1329,6 +1410,8 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+   out.mix_gate = mix_gate;
+   out.post_chain = post_chain;
+   out.post_rotate = post_rotate;
++  out.post_overlap = post_overlap;
++  out.post_gsa8 = post_gsa8;
+   out.used_xns = required_xns + extra_xns;
+   out.used_gsas = used_gsas;
+   out.used_ckes = required_ckes;
+@@ -1350,12 +1433,16 @@ struct LoopProgramImage {
+ inline LoopProgramImage BuildLoopProgramImage(
+     std::uint32_t workers, std::uint32_t wave_reads, std::uint32_t gsa_per_worker,
+     std::uint16_t loop_channel, std::uint64_t xn_va, bool rolling, bool fused,
+-    bool with_mix, std::uint16_t base_pc = 0U, bool post_chain = false, bool post_rotate = false) {
++    bool with_mix, std::uint16_t base_pc = 0U, bool post_chain = false, bool post_rotate = false,
++    bool post_overlap = false, bool post_gsa8 = false) {
++  if ((post_overlap || post_gsa8) && (!post_chain || post_rotate || workers != 6U))
++    throw std::invalid_argument("Post flow requires an unrotated six-worker chain");
+   if (post_rotate && (!post_chain || workers != 6U))
+     throw std::invalid_argument("Post rotation requires six chained workers");
+-  if (post_chain && (!with_mix || !fused || rolling || wave_reads != 64U ||
++  if (post_chain && (!with_mix || !fused || (rolling && !(post_overlap && post_gsa8)) ||
++                     wave_reads != 64U ||
+                      (workers != 4U && workers != 6U))) {
+-    throw std::invalid_argument("chained Post requires 4 or 6 gated W64 workers with non-rolling fused tail");
++    throw std::invalid_argument("chained Post requires 4 or 6 gated W64 workers and both flow flags if rolling");
+   }
+   LoopProgramImage image;
+   auto append = [&](bool graph) {
+@@ -1379,7 +1466,8 @@ inline LoopProgramImage BuildLoopProgramImage(
+       const bool optimized = graph || !with_mix;
+       auto program = BuildLoopBatchReadProgram(wave_reads, xn_va, slice,
+                                                optimized && rolling, optimized && fused, graph,
+-                                               graph && post_chain, graph && post_rotate);
++                                               graph && post_chain, graph && post_rotate,
++                                               graph && post_overlap, graph && post_gsa8);
+       image.code.insert(image.code.end(), program.instructions.begin(), program.instructions.end());
+       programs.push_back(std::move(program));
+     }
+diff --git a/access_operator/transports/ccu/ccu_transport.cc b/access_operator/transports/ccu/ccu_transport.cc
+index d2e186e..acfc09c 100644
+--- a/access_operator/transports/ccu/ccu_transport.cc
++++ b/access_operator/transports/ccu/ccu_transport.cc
+@@ -304,8 +304,8 @@ Status CcuTransport::ParseEnvironmentKnobs(std::uint32_t* requested_reads_per_mi
+     return Status::InvalidArgument("KVAF_CCU_MIX_GATE requires loop mode");
+   s = ParseEnvBool("KVAF_CCU_POST_STRIPE", false, &post_stripe_);
+   if (!s.ok()) return s;
+-  if (post_stripe_ && (!mix_gate_ || !fused_tail_ || rolling_cke_))
+-    return Status::InvalidArgument("KVAF_CCU_POST_STRIPE requires MIX gate and non-rolling fused tail");
++  if (post_stripe_ && (!mix_gate_ || !fused_tail_))
++    return Status::InvalidArgument("KVAF_CCU_POST_STRIPE requires MIX gate and fused tail");
+   s = ParseEnvBool("KVAF_CCU_POST_CHAIN", false, &post_chain_);
+   if (!s.ok()) return s;
+   if (post_chain_ && !post_stripe_)
+@@ -314,6 +314,14 @@ Status CcuTransport::ParseEnvironmentKnobs(std::uint32_t* requested_reads_per_mi
+   if (!s.ok()) return s;
+   if (post_rotate_ && !post_chain_)
+     return Status::InvalidArgument("KVAF_CCU_POST_ROTATE requires chained Post");
++  s = ParseEnvBool("KVAF_CCU_POST_OVERLAP", false, &post_overlap_);
++  if (!s.ok()) return s;
++  s = ParseEnvBool("KVAF_CCU_POST_GSA8", false, &post_gsa8_);
++  if (!s.ok()) return s;
++  if (post_stripe_ && rolling_cke_ && !(post_overlap_ && post_gsa8_))
++    return Status::InvalidArgument("Striped rolling credits require both Post overlap and GSA lookahead");
++  if ((post_overlap_ || post_gsa8_) && (!post_chain_ || post_rotate_))
++    return Status::InvalidArgument("Post overlap and GSA lookahead require a non-rotating Post chain");
+   s = ParseEnvUint32("KVAF_CCU_PIPELINE_PRIME_WAVES", 8U, &pipeline_prime_waves_);
+   if (!s.ok()) return s;
+   if (pipeline_prime_waves_ < 2U || pipeline_prime_waves_ > 64U ||
+@@ -1042,7 +1050,8 @@ Status CcuTransport::Initialize(const RemoteRegionDesc& remote_region) {
+       auto image = BuildLoopProgramImage(worker_count_, loop_wave_reads_, gsa_per_worker,
+                                          static_cast<std::uint16_t>(loop_channel_id_),
+                                          base_.resource_address + kCcuXnOffsetBytes,
+-                                         rolling_cke_, fused_tail_, mix_gate_, 0U, post_chain_, post_rotate_);
++                                         rolling_cke_, fused_tail_, mix_gate_, 0U, post_chain_, post_rotate_,
++                                         post_overlap_, post_gsa8_);
+       loop_programs_ = std::move(image.ordinary);
+       mix_programs_ = std::move(image.mix);
+       all_loop_instructions = std::move(image.code);
+@@ -1355,7 +1364,8 @@ Status CcuTransport::Initialize(const RemoteRegionDesc& remote_region) {
+                    " resolver=%s aiv_cores=%u aicpu_workers=%u wave_reads=%u pipeline=%d "
+                    "prime_waves=%u gsa_tier=%u parallel_rem=%d rolling_cke=%d fused_tail=%d mix_gate=%d "
+                    "ordinary_count=%u mix_start=%u mix_count=%u total_xns=%u total_gsas=%u "
+-                   "total_ckes=%u loop_ch=%u loop_fe=%u loop_tpn=%u loop_shared_ctx=%d post_chain=%u post_rotate=%u\n",
++                   "total_ckes=%u loop_ch=%u loop_fe=%u loop_tpn=%u loop_shared_ctx=%d post_chain=%u post_rotate=%u "
++                   "post_overlap=%u post_gsa8=%u\n",
+                    resolver_name, aiv_resolver_cores_, aicpu_resolver_workers_,
+                    loop_wave_reads_, static_cast<int>(pipeline_enabled_), pipeline_prime_waves_,
+                    selected.gsa_tier, static_cast<int>(selected.parallel_rem_tail),
+@@ -1364,7 +1374,8 @@ Status CcuTransport::Initialize(const RemoteRegionDesc& remote_region) {
+                    mix_gate_ ? selected.slot.start_id : 0U, mix_gate_ ? selected.slot.count : 0U,
+                    total_loop_xns_, total_loop_gsas_, total_loop_ckes_,
+                    static_cast<unsigned>(loop_channel_id_), loop_fe_id_, loop_tpn,
+-                   static_cast<int>(!owns_loop_ra_ctx_), unsigned(selected.post_chain), unsigned(selected.post_rotate));
++                   static_cast<int>(!owns_loop_ra_ctx_), unsigned(selected.post_chain), unsigned(selected.post_rotate),
++                   unsigned(selected.post_overlap), unsigned(selected.post_gsa8));
+     } else {
+       std::fprintf(stderr, " max_reads_per_mission=%u wave_missions=%u\n",
+                    max_reads_per_mission_, wave_missions_);
+diff --git a/access_operator/transports/ccu/ccu_transport.h b/access_operator/transports/ccu/ccu_transport.h
+index 52c6424..dbbcf5e 100644
+--- a/access_operator/transports/ccu/ccu_transport.h
++++ b/access_operator/transports/ccu/ccu_transport.h
+@@ -248,6 +248,8 @@ class CcuTransport {
+   bool post_stripe_{false};
+   bool post_chain_{false};
+   bool post_rotate_{false};
++  bool post_overlap_{false};
++  bool post_gsa8_{false};
+   std::uint32_t pipeline_prime_waves_{8U};
+   bool witness_check_enabled_{false};
+   bool force_device_table_{false};
+diff --git a/tests/ccu_v1_isa_test.cc b/tests/ccu_v1_isa_test.cc
+index 1eab863..8120b49 100644
+--- a/tests/ccu_v1_isa_test.cc
++++ b/tests/ccu_v1_isa_test.cc
+@@ -429,6 +429,9 @@ int main() {
+     enum class MixGate { Off, Bypass, Wait };
+     struct Chain {
+       bool rotate{};
++      bool overlap{};
++      bool gsa8{};
++      bool preopened{};
+       std::array<std::size_t, kLoopPostChainGroups> gate_words{};
+       std::array<std::vector<std::size_t>, kLoopPostChainGroups> counts;
+       std::size_t words{};
+@@ -447,6 +450,9 @@ int main() {
+                            MixGate gate = MixGate::Off, const Chain* chain = nullptr) -> bool {
+       const bool mix_gate = gate == MixGate::Wait;
+       const bool rotate = chain && chain->rotate;
++      const bool overlap = chain && chain->overlap;
++      const bool gsa8 = chain && chain->gsa8;
++      const bool rolling_chain = chain && rolling_cke;
+       if (expected_per_worker.size() != worker_count) return false;
+       const std::uint16_t loop_ch = static_cast<std::uint16_t>(worker_count);
+       const std::uint32_t xns_per_worker = LoopRequiredXns(wave_reads) +
+@@ -461,7 +467,8 @@ int main() {
+ 
+       const auto image = BuildLoopProgramImage(worker_count, wave_reads, per_worker_gsa, loop_ch,
+                                                kSimXnBase, rolling_cke, fused_tail,
+-                                               gate != MixGate::Off, base_pc, chain != nullptr, rotate);
++                                               gate != MixGate::Off, base_pc, chain != nullptr, rotate,
++                                               overlap, gsa8);
+       const auto& progs = mix_gate ? image.mix : image.ordinary;
+       const auto& all_insts = image.code;
+       if (gate == MixGate::Bypass) {
+@@ -471,8 +478,10 @@ int main() {
+       for (const auto& p : progs) {
+         if (p.rolling_cke != rolling_cke || p.fused_tail != fused_tail || p.mix_gate != mix_gate ||
+             p.post_chain != bool(chain) || p.post_rotate != rotate || p.used_xns != xns_per_worker ||
++            p.post_overlap != overlap || p.post_gsa8 != gsa8 ||
+             p.instructions.size() != LoopProgramInstructionCount(
+-                wave_reads, p.parallel_rem_tail, rolling_cke, fused_tail, mix_gate, bool(chain), rotate)) return false;
++                wave_reads, p.parallel_rem_tail, rolling_cke, fused_tail, mix_gate, bool(chain), rotate,
++                overlap, gsa8)) return false;
+         // Match the A5 translator. LOAD_ARG must be one ordered prefix.
+         for (std::size_t pc = 0; pc < p.instructions.size(); ++pc) {
+           const auto& words = p.instructions[pc].words;
+@@ -513,6 +522,8 @@ int main() {
+       std::uint64_t gate_polls = 0ULL;
+       std::vector<unsigned> mix_polls(worker_count);
+       std::array<unsigned, kLoopPostChainGroups> polls{};
++      std::array<unsigned, kLoopPostChainGroups> seen_gate_values{};
++      std::vector<bool> observed_release(worker_count, false);
+       std::vector<unsigned> groups(worker_count);
+       std::vector<std::size_t> maximum(worker_count), group_reads(worker_count);
+       for (unsigned m = 0; m < worker_count; ++m)
+@@ -532,6 +543,7 @@ int main() {
+         std::uint16_t dst_gsa;
+         std::uint16_t src_gsa;
+         std::uint32_t worker;
++        std::size_t ordinal;
+         SimRead read;
+       };
+       struct InflightLoopDma {
+@@ -546,9 +558,60 @@ int main() {
+       std::vector<InflightLoopDma> inflight_dmas;
+       std::vector<std::size_t> peak_worker_inflight(worker_count, 0U);
+       std::vector<std::size_t> issued_count(worker_count, 0U);
++      std::vector<std::size_t> total_issued(worker_count, 0U);
++      std::vector<std::size_t> full_gsa_loads(worker_count, 0U);
+       std::vector<std::size_t> inflight_before_third_wave(worker_count, 0U);
+       std::vector<std::size_t> worker_prefetch_overlaps(worker_count, 0U);
+       std::vector<std::vector<SimRead>> worker_completed(worker_count);
++      if (rolling_chain) for (unsigned m = 0; m < worker_count; ++m)
++        worker_completed[m].resize(expected_per_worker[m].size());
++
++      // In this model only a matching CKE wait completes a READ. Predict the
++      // banks that must survive through *completion* of the next header DMA.
++      // Nonrolling keeps the last bank only. Rolling keeps both, so a series
++      // of single waves replaces bank 0 but may leave an older bank 1 live.
++      const auto carried_bank = [&](unsigned m, unsigned next) -> int {
++        if (!overlap || !next) return -1;
++        const auto n = chain->counts[next - 1U][m];
++        if (!n || n % wave_reads) return -1;
++        return static_cast<int>((n / wave_reads - 1U) & 1U);
++      };
++      const auto check_carried_bank = [&](unsigned m, unsigned next) {
++        constexpr auto idle = std::numeric_limits<std::size_t>::max();
++        std::array<std::size_t, 2> begin{idle, idle}, seen{};
++        std::size_t offset = 0;
++        for (unsigned i = 0; i < next; ++i) {
++          const auto n = chain->counts[i][m];
++          offset += n;
++          const int last = carried_bank(m, i + 1U);
++          if (!rolling_chain || last < 0) begin = {idle, idle};
++          if (last < 0) continue;
++          begin[last] = offset - wave_reads;
++          if (rolling_chain && n >= 2U * wave_reads) begin[1U - last] = offset - 2U * wave_reads;
++        }
++        for (const auto& f : inflight_reads) {
++          if (f.worker != m) continue;
++          const auto bank = (f.cke_id - m * ckes_per_worker - kLoopFixedCkeCount) /
++                            LoopCkesPerBank(wave_reads);
++          if (bank >= 2U || begin[bank] == idle) return false;
++          const auto n = seen[bank]++;
++          const auto index = bank * wave_reads + n;
++          const auto dst = m * per_worker_gsa + kLoopFixedGsaCount + 2U * index;
++          const auto id = m * ckes_per_worker + kLoopFixedCkeCount + index / 16U;
++          if (f.ordinal != begin[bank] + n || f.dst_gsa != dst || f.src_gsa != dst + 1U || f.cke_id != id ||
++              f.cke_mask != (1U << (n % 16U))) return false;
++        }
++        for (unsigned b = 0; b < 2; ++b) {
++          if (seen[b] != (begin[b] == idle ? 0U : wave_reads)) return false;
++          // Valid credits without a live READ can only be bank 1's initial
++          // seed after one or more single-wave groups.
++          const auto seed = rolling_chain && begin[0] != idle && begin[b] == idle ? 0xFFFFU : 0U;
++          const auto base = m * ckes_per_worker + kLoopFixedCkeCount + b * LoopCkesPerBank(wave_reads);
++          for (unsigned c = 0; c < LoopCkesPerBank(wave_reads); ++c)
++            if (cke[base + c] != seed) return false;
++        }
++        return true;
++      };
+ 
+       std::vector<std::uint32_t> pcs(worker_count, 0U);
+       std::vector<std::uint32_t> end_pcs(worker_count, 0U);
+@@ -585,6 +648,9 @@ int main() {
+           } else if (type == 0U && code == 2U) {  // LoadImdToGSA
+             const std::uint16_t g = ins.words[1];
+             if (g >= gsa.size()) return false;
++            if (chain) for (const auto& f : inflight_reads) {
++              if (f.dst_gsa == g || f.src_gsa == g) return false;
++            }
+             gsa[g] = decode_u64(ins, 2U);
+           } else if (type == 0U && code == 3U) {  // LoadImdToXn
+             const std::uint16_t x = ins.words[1];
+@@ -602,6 +668,21 @@ int main() {
+                 if (f.dst_gsa == gd || f.src_gsa == gd) return false;
+               }
+             }
++            const auto first_pair = m * per_worker_gsa + kLoopFixedGsaCount;
++            if (chain && gd >= first_pair &&
++                issued_count[m] < group_reads[m] - group_reads[m] % wave_reads) {
++              const auto addr = full_gsa_loads[m]++;
++              const auto bank = (addr / (2U * wave_reads)) % 2U;
++              const auto word = addr % (2U * wave_reads);
++              const auto buf = m * LoopRequiredXns(wave_reads) + kLoopFixedXnCount +
++                               bank * LoopWaveRecordU64s(wave_reads);
++              if (gd != first_pair + 2U * bank * wave_reads + word || x != buf + word) return false;
++              // Even an unused bank's initial credits must be consumed
++              // before loading the addresses of that 16-READ segment.
++              const auto id = m * ckes_per_worker + kLoopFixedCkeCount +
++                              bank * LoopCkesPerBank(wave_reads) + word / 32U;
++              if (rolling_chain && cke[id]) return false;
++            }
+             gsa[gd] = gsa[gm] + xn[x];
+           } else if (type == 0U && code == 6U) {  // LoadXX
+             const std::uint16_t xd = ins.words[1];
+@@ -617,11 +698,28 @@ int main() {
+             const std::uint16_t wait_id = ins.words[4];
+             const std::uint16_t wait_mask = ins.words[5];
+             if (wait_mask != 0U) {
+-              if (wait_id >= cke.size()) return false;
++              if (wait_id >= cke.size() || (chain && wait_id / ckes_per_worker != m)) return false;
++              const auto bank_base = m * ckes_per_worker + kLoopFixedCkeCount;
++              if (rolling_chain && wait_id >= bank_base &&
++                  issued_count[m] < group_reads[m] - group_reads[m] % wave_reads) {
++                // A bank-wide wait, or a wait at the end of the previous
++                // list, would reduce the available window before reuse.
++                const auto segment = (issued_count[m] % (2U * wave_reads)) / 16U;
++                if (!clear_type || wait_mask != 0xFFFFU || wait_id != bank_base + segment ||
++                    issued_count[m] % 16U || full_gsa_loads[m] != 2U * issued_count[m]) return false;
++              }
+               // Complete matching in-flight loopback DMAs targeting wait_id.
+               std::vector<InflightLoopDma> rem_dmas;
+               for (const auto& d : inflight_dmas) {
+                 if (d.cke_id == wait_id && (d.cke_mask & wait_mask) != 0U) {
++                  if (chain && d.count_u64 == 1U) {
++                    const auto value = desc_hbm[d.src_idx];
++                    if (d.worker != m || value > 2U || groups[m] >= kLoopPostChainGroups) return false;
++                    seen_gate_values[groups[m]] |= 1U << value;
++                    observed_release[m] = value == 1U;
++                  }
++                  if (chain && d.count_u64 == LoopPrologueLoadU64s(wave_reads) &&
++                      !check_carried_bank(m, groups[m] - 1U)) return false;
+                   for (std::size_t k = 0U; k < d.count_u64; ++k) {
+                     xn[d.dst_idx + k] = desc_hbm[d.src_idx + k];
+                     xn_dma_locked[d.dst_idx + k] = false;
+@@ -638,7 +736,15 @@ int main() {
+               for (const auto& f : inflight_reads) {
+                 if (f.cke_id == wait_id && (f.cke_mask & wait_mask) != 0U) {
+                   cke[wait_id] |= f.cke_mask;
+-                  worker_completed[f.worker].push_back(f.read);
++                  if (rolling_chain) {
++                    // Reusing bank 0 may complete a newer READ before an
++                    // older one in bank 1. Verify each issued ordinal once.
++                    auto& slot = worker_completed[f.worker][f.ordinal];
++                    if (slot.bytes) return false;
++                    slot = f.read;
++                  } else {
++                    worker_completed[f.worker].push_back(f.read);
++                  }
+                 } else {
+                   rem_reads.push_back(f);
+                 }
+@@ -650,6 +756,7 @@ int main() {
+             }
+             if (set_mask != 0U) {
+               if (set_id >= cke.size()) return false;
++              if (rolling_chain && (set_id / ckes_per_worker != m || cke[set_id] & set_mask)) return false;
+               for (const auto& f : inflight_reads) {
+                 if (f.cke_id == set_id && (f.cke_mask & set_mask)) return false;
+               }
+@@ -676,12 +783,31 @@ int main() {
+             const std::uint16_t set_mask = ins.words[13];
+             if (ch != m || ins.words[11] != 3U) return false;
+             if (xn[dst_tok] != kSimDstToken || xn[src_tok] != kSimSrcToken) return false;
++            const auto ordinal = total_issued[m]++;
++            if (chain) {
++              if (!set_mask || set_id / ckes_per_worker != m) return false;
++              for (const auto& d : inflight_dmas)
++                if (d.cke_id == set_id && (d.cke_mask & set_mask)) return false;
++              if (!groups[m] || ordinal >= expected_per_worker[m].size()) return false;
++              const auto& expected = expected_per_worker[m][ordinal];
++              if (gsa[dst_gsa] != expected.dst_va || gsa[src_gsa] != expected.src_va ||
++                  xn[len_xn] != expected.bytes) return false;
++              const auto j = issued_count[m] % wave_reads;
++              const auto start = issued_count[m] - j;
++              if (start + wave_reads <= group_reads[m]) {
++                // Check the actual schedule on both banks including the last
++                // eight issues, where no new GSA operands may be loaded.
++                const auto limit = rolling_chain ? (j / 16U + 1U) * 16U : wave_reads;
++                const auto end = std::min<std::size_t>(limit, j + 1U + (gsa8 ? 8U : 0U));
++                if (full_gsa_loads[m] != 2U * (start + end)) return false;
++              }
++            }
+             if (set_id >= cke.size() || (cke[set_id] & set_mask) != 0U) return false;
+             for (const auto& f : inflight_reads) {
+               if (f.cke_id == set_id && (f.cke_mask & set_mask)) return false;
+             }
+             inflight_reads.push_back(InflightRead{
+-                set_id, set_mask, dst_gsa, src_gsa, m,
++                set_id, set_mask, dst_gsa, src_gsa, m, ordinal,
+                 SimRead{gsa[dst_gsa], gsa[src_gsa], xn[len_xn]}});
+             std::size_t my_inflight = 0U;
+             for (const auto& f : inflight_reads) {
+@@ -692,6 +818,12 @@ int main() {
+             peak_worker_inflight[m] = std::max(peak_worker_inflight[m], my_inflight);
+             if (my_inflight > 2U * wave_reads) return false;
+             if (issued_count[m] > group_reads[m]) return false;
++            if (chain && !rolling_chain && issued_count[m] <= wave_reads) {
++              // An old bank 1 can stay live *through* issue of the new bank 0.
++              // A carried bank 0, or either bank before a short list, cannot.
++              const bool carry = group_reads[m] >= wave_reads && carried_bank(m, groups[m] - 1U) == 1;
++              if (my_inflight != issued_count[m] + (carry ? wave_reads : 0U)) return false;
++            }
+             if (fused_tail && issued_count[m] == group_reads[m]) {
+               // All active subwaves and binary groups must coexist with the
+               // final full wave until the last READ has been submitted.
+@@ -730,30 +862,37 @@ int main() {
+               return false;
+             }
+             if (chain) {
++              if (!set_mask || set_id / ckes_per_worker != m) return false;
++              for (const auto& f : inflight_reads)
++                if (f.cke_id == set_id && (f.cke_mask & set_mask)) return false;
++              for (const auto& d : inflight_dmas)
++                if (d.cke_id == set_id && (d.cke_mask & set_mask)) return false;
+               // Missions can reach different rounds at different times.
+-              // A worker must consume exactly one gate and one header per
+-              // round and retire every prior READ before advancing.
++              // Each worker must observe the gate itself before its header.
+               if (count_u64 == 1U) {
+                 const auto i = groups[m];
+                 if (i >= kLoopPostChainGroups || src_idx != chain->gate_words[i] ||
+-                    issued_count[m] != group_reads[m]) return false;
+-                for (const auto& f : inflight_reads) if (f.worker == m) return false;
++                    issued_count[m] != group_reads[m] || !check_carried_bank(m, i)) return false;
+                 for (const auto& d : inflight_dmas) if (d.worker == m) return false;
+-                for (unsigned c = 0; c < ckes_per_worker; ++c)
++                for (unsigned c = 0; c < kLoopFixedCkeCount; ++c)
+                   if (cke[m * ckes_per_worker + c]) return false;
+                 ++mix_polls[m];
+                 ++polls[i];
+-                if (polls[i] == worker_count + 1U) desc_hbm[src_idx] = 2U;
+-                if (polls[i] == 2U * worker_count + 3U) desc_hbm[src_idx] = 1U;
++                if (!chain->preopened) {
++                  if (polls[i] == worker_count + 1U) desc_hbm[src_idx] = 2U;
++                  if (polls[i] == 2U * worker_count + 3U) desc_hbm[src_idx] = 1U;
++                }
+               } else {
+                 if (count_u64 == LoopPrologueLoadU64s(wave_reads)) {
+                   const auto i = groups[m]++;
+                   const auto logical = rotate ? (m + i) % worker_count : m;
+-                  if (i >= kLoopPostChainGroups || !mix_polls[m] ||
++                  if (i >= kLoopPostChainGroups || !mix_polls[m] || !observed_release[m] ||
+                       desc_hbm[chain->gate_words[i]] != 1U ||
+                       src_idx != chain->gate_words[i] - chain->words + 144U * logical) return false;
++                  observed_release[m] = false;
+                   mix_polls[m] = 0;
+                   issued_count[m] = 0;
++                  full_gsa_loads[m] = 0;
+                   group_reads[m] = chain->counts[i][m];
+                   maximum[m] = std::max(maximum[m], group_reads[m]);
+                 }
+@@ -795,15 +934,20 @@ int main() {
+       }
+ 
+       if (!inflight_reads.empty() || !inflight_dmas.empty()) return false;
++      if (chain) for (unsigned i = 0; i < kLoopPostChainGroups; ++i) {
++        if (seen_gate_values[i] != (chain->preopened ? 2U : 7U)) return false;
++        if (chain->preopened && polls[i] != worker_count) return false;
++      }
+       for (const bool locked : xn_dma_locked) {
+         if (locked) return false;
+       }
+ 
+-      // Verify every worker (active or idle) completed its exact slice in exact order.
++      // Every worker must complete its exact slice. In the rolling chain
++      // issue order was verified on every READ, retirement can be reordered.
+       for (std::uint32_t m = 0U; m < worker_count; ++m) {
+         if (chain) {
+           if (groups[m] != kLoopPostChainGroups || mix_polls[m] ||
+-              issued_count[m] != group_reads[m]) return false;
++              issued_count[m] != group_reads[m] || total_issued[m] != expected_per_worker[m].size()) return false;
+         } else if (mix_polls[m] != (gate == MixGate::Wait ? 4U : 0U)) return false;
+         const auto& exp_slice = expected_per_worker[m];
+         if (worker_completed[m].size() != exp_slice.size()) return false;
+@@ -1013,7 +1157,7 @@ int main() {
+         const auto i = chain->groups++;
+         const auto end = chain->gate_words[i];
+         std::copy(desc_hbm.begin(), desc_hbm.end(), chain->memory.begin() + (end - buf_u64s));
+-        chain->memory[end] = 0;
++        chain->memory[end] = chain->preopened ? 1U : 0U;
+         for (unsigned m = 0; m < worker_count; ++m) {
+           auto& reads = chain->expected[m];
+           const auto& group = expected_per_worker[chain->rotate ? (m + i) % worker_count : m];
+@@ -1121,11 +1265,16 @@ int main() {
+           CHECK(p.instructions[7U + i].words[1] == workers * 282U + m * 6U + i);
+         }
+       }
+-      const auto simulate_chain = [&](const std::array<unsigned, 5>& groups, bool rotate = false) {
++      const auto simulate_chain = [&](const std::array<unsigned, 5>& groups, bool rotate = false,
++                                      bool overlap = false, bool gsa8 = false, bool preopened = false,
++                                      bool rolling = false) {
+         Chain chain{};
+         chain.rotate = rotate;
++        chain.overlap = overlap;
++        chain.gsa8 = gsa8;
++        chain.preopened = preopened;
+         for (auto n : groups) {
+-          if (!simulate_multi_worker(workers, 64U, gsa, 16U, n, false, false, true,
++          if (!simulate_multi_worker(workers, 64U, gsa, 16U, n, false, rolling, true,
+                                      MixGate::Wait, {}, 32768U, &chain)) return false;
+         }
+         if (workers == 6U && groups == std::array<unsigned, 5>{2953, 2981, 2830, 3271, 2464}) {
+@@ -1135,7 +1284,7 @@ int main() {
+             if (chain.expected[m].size() != totals[m]) return false;
+         }
+         return run_ccu_sim(workers, 64U, gsa, 16U, chain.memory, kSimDescHbmBase,
+-                           chain.expected, false, nullptr, false, true, MixGate::Wait, &chain);
++                           chain.expected, false, nullptr, rolling, true, MixGate::Wait, &chain);
+       };
+       CHECK(simulate_chain({2953, 2981, 2830, 3271, 2464}));
+       CHECK(simulate_chain({0, 0, 0, 0, 0}));
+@@ -1143,6 +1292,64 @@ int main() {
+       CHECK(simulate_chain({32768, 0, 32767, 1, 0}));
+       CHECK(simulate_chain({384, 703, 0, 238, 1599}));
+       if (workers == 6U) {
++        // Cross-group retirement. Simulate a single shared instruction image
++        // for all five groups. Only the producer's gates change during it.
++        for (const auto flags : {
++                 std::array{false, true, false}, std::array{true, false, false},
++                 std::array{true, true, false}, std::array{true, true, true}}) {
++          const bool overlap = flags[0], gsa8 = flags[1], rolling = flags[2];
++          const auto candidate = BuildLoopProgramImage(workers, 64U, gsa, workers, kSimXnBase,
++              rolling, true, true, 0U, true, false, overlap, gsa8);
++          const auto count = LoopProgramInstructionCount(64U, true, rolling, true, true, true,
++                                                         false, overlap, gsa8);
++          CHECK(count == (rolling ? 1017U : overlap ? 1005U : 970U));
++          CHECK(candidate.code.size() == workers * (600U + count));
++          CHECK(std::memcmp(candidate.code.data(), image.code.data(),
++                            workers * 600U * sizeof(Instruction)) == 0);
++          for (unsigned m = 0; m < workers; ++m) {
++            const auto& p = candidate.mix[m];
++            CHECK(p.post_chain && !p.post_rotate && p.post_overlap == overlap && p.post_gsa8 == gsa8);
++            CHECK(p.rolling_cke == rolling && !candidate.ordinary[m].rolling_cke);
++            CHECK(!candidate.ordinary[m].post_overlap && !candidate.ordinary[m].post_gsa8);
++            CHECK(p.slot.start_id == 3600U + m * count && p.slot.count == count);
++            CHECK(p.used_xns == 288U && p.used_gsas == 263U && p.used_ckes == 15U);
++          }
++          for (auto cfg : {std::array{4U, 64U, 1U, 0U}, std::array{6U, 64U, 0U, 0U},
++                           std::array{6U, 64U, 1U, 1U}, std::array{6U, 32U, 1U, 0U}}) {
++            CHECK(ThrowsInvalidArgument([&] {
++              BuildLoopProgramImage(cfg[0], cfg[1], 3072U / cfg[0], cfg[0], kSimXnBase,
++                                    rolling, true, true, 0U, cfg[2], cfg[3], overlap, gsa8);
++            }));
++          }
++          const auto run = [&](const std::array<unsigned, 5>& groups, bool ready = false) {
++            return simulate_chain(groups, false, overlap, gsa8, ready, rolling);
++          };
++          CHECK(run({0, 0, 0, 0, 0}));
++          CHECK(run({1, 63, 0, 17, 7}));
++          CHECK(run({384, 768, 1152, 1536, 384}));  // ends in bank 0
++          CHECK(run({768, 768, 384, 384, 768}));    // ends in bank 1
++          CHECK(run({384, 384, 384, 384, 384}));    // bank 1 keeps seed only
++          CHECK(run({768, 384, 384, 384, 0}));      // old bank 1 survives three groups
++          CHECK(run({768, 0, 768, 63, 768}));       // reseed after empty and after tail
++          CHECK(run({384, 0, 768, 0, 0}));          // carry into empty lists
++          CHECK(run({768, 63, 384, 1, 0}));         // carry into tail only
++          CHECK(run({768, 385, 767, 447, 831}));    // mixed bank and tail paths per lane
++          CHECK(run({2953, 2981, 2830, 3271, 2464}));
++          CHECK(run({2688, 3072, 2688, 3456, 2595}));
++          CHECK(run({2688, 3072, 2688, 3456, 2595}, true));
++          CHECK(run({32768, 32767, 32768, 32768, 32768}));
++          CHECK(!run({0, 0, 32769, 0, 0}));
++          // Sweep 0..63 on the final worker. Surround each varying tail
++          // with a carried bank and an exact wave in the following group.
++          if (overlap && gsa8) for (unsigned n = 0; n < 64U; ++n)
++            CHECK(run({768, 704 + n, 384, 1088 + n, 768}));
++        }
++        for (auto flags : {std::array{false, false}, std::array{true, false}, std::array{false, true}}) {
++          CHECK(ThrowsInvalidArgument([&] {
++            BuildLoopProgramImage(workers, 64U, gsa, workers, kSimXnBase, true, true, true,
++                                  0U, true, false, flags[0], flags[1]);
++          }));
++        }
+         const auto rotated = BuildLoopProgramImage(workers, 64U, gsa, workers, kSimXnBase,
+                                                    false, true, true, 0U, true, true);
+         CHECK(rotated.code.size() == 9480U);

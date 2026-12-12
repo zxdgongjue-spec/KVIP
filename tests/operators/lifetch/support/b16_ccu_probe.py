@@ -59,8 +59,12 @@ POST_CCU_SIX = ("ccu-post6-stream", *POST_CCU_CHAIN[:3], "ccu-post6-publish", *P
 POST_CCU_STRIPED = ("ccu-post4-stripe", "ccu-post4-stream", *POST_CCU_SIX)
 POST_CCU_ARMS = (*TARGETED_ARMS[:3], *POST_CCU_PAIRS.values(), *POST_CCU_PAIRS, *POST_CCU_STRIPED)
 POST_CCU_LEGACY_ARMS = POST_CCU_ARMS[:-len(POST_CCU_FAST_CHAIN)]
+FLOW_CCU_CANDIDATES = ("ccu-post6-overlap", "ccu-post6-gsa8", "ccu-post6-flow", "ccu-post6-credit16")
+FLOW_CCU_ARMS = (*TARGETED_ARMS[:3], "ccu-post6-publish", "ccu-post6-fastchain", *FLOW_CCU_CANDIDATES)
+FLOW_CCU_PREFILLED = ("ccu-post6-fastchain", "ccu-post6-flow", "ccu-post6-credit16")
+FLOW_CCU_PATCH = "kvaf-ccu-post-flow"
 FOCUSED_SUITES = {"targeted": TARGETED_ARMS, "split-first": SPLIT_FIRST_ARMS,
-                  "mix-ccu": MIX_CCU_ARMS, "post-ccu": POST_CCU_ARMS}
+                  "mix-ccu": MIX_CCU_ARMS, "post-ccu": POST_CCU_ARMS, "flow-ccu": FLOW_CCU_ARMS}
 CALLS = 10
 QUERY_DIGEST_FIELDS = ("selected_sha256", "logical_kv_sha256", "topk_order_sha256", "physical_slots_sha256")
 
@@ -186,26 +190,30 @@ class Probe:
         self.uses_ccu = arm != "aiv"
         single_mix = arm in OPTIMIZED_GROUPS or arm in (*TARGETED_CANDIDATES, "ccu-persistent4", "ccu-persistent4-w6")
         self.split_first = arm in ("ccu-split-first4", "ccu-split-first4-rolling")
-        self.post_stripe = arm in POST_CCU_STRIPED
-        self.post_chain = arm in POST_CCU_CHAIN
+        self.post_stripe = arm in (*POST_CCU_STRIPED, *FLOW_CCU_CANDIDATES)
+        self.post_chain = arm in (*POST_CCU_CHAIN, *FLOW_CCU_CANDIDATES)
+        self.post_overlap = arm in ("ccu-post6-overlap", "ccu-post6-flow", "ccu-post6-credit16")
+        self.post_gsa8 = arm in ("ccu-post6-gsa8", "ccu-post6-flow", "ccu-post6-credit16")
+        self.flow_suite = False
         self.post_rotate = arm == "ccu-post6-rotate"
         self.combined_reset = self.post_chain and arm != "ccu-post6-chain"
         self.prefilled = arm in POST_CCU_PREFILLED
         self.prefill_whole = arm == POST_CCU_PREFILLED[0]
-        self.fast_publish = arm in ("ccu-post6-publish", *POST_CCU_FAST_CHAIN)
+        self.fast_publish = arm in ("ccu-post6-publish", *POST_CCU_FAST_CHAIN, *FLOW_CCU_CANDIDATES)
         self.post_aligned = arm == "ccu-post6-align"
         self.post_headers = []
         self.post_ccu = self.post_stripe or arm in POST_CCU_PAIRS
         self.mix_ccu = self.post_ccu or arm in MIX_CCU_CANDIDATES
         self.fused_tail = self.post_ccu or arm in POST_CCU_PAIRS.values()
-        self.rolling_cke = arm in ("ccu-rolling4", "ccu-split-first4-rolling", "ccu-mix4-tail-rolling", "ccu-post4-tail-rolling")
+        self.rolling_cke = arm in ("ccu-rolling4", "ccu-split-first4-rolling", "ccu-mix4-tail-rolling",
+                                    "ccu-post4-tail-rolling", "ccu-post6-credit16")
         self.persistent = single_mix or arm in SPLIT_FIRST_CANDIDATES or self.mix_ccu
         self.prepared_addresses = arm in OPTIMIZED_GROUPS and arm.startswith("ccu-prepared")
         self.early_resolver_wait = arm in ("ccu-early4", "ccu-early-worker4", "ccu-early-worker4-wide")
         self.worker_lookahead = arm in ("ccu-worker4", "ccu-early-worker4", "ccu-early-worker4-wide",
-                                        "ccu-post4-stream", *POST_CCU_SIX)
+                                        "ccu-post4-stream", *POST_CCU_SIX, *FLOW_CCU_CANDIDATES)
         wide = arm == "ccu-early-worker4-wide"
-        self.ccu_workers = 3 if wide else (6 if arm in ("ccu-persistent4-w6", *POST_CCU_SIX) else 4)
+        self.ccu_workers = 3 if wide else (6 if arm in ("ccu-persistent4-w6", *POST_CCU_SIX, *FLOW_CCU_CANDIDATES) else 4)
         self.wave_reads = 128 if wide else (32 if arm == "ccu-wave32" else 64)
         self.sq_wqe_blocks = 1024 if wide else 512
         self.resolver_lookahead = (self.mix_ccu or self.prepared_addresses or arm.startswith("ccu-lookahead")
@@ -235,6 +243,12 @@ class Probe:
         self.cache_evidence = []
         self.retained = False
 
+    def enable_flow_suite(self):
+        self.flow_suite = True
+        self.prefilled = self.arm in FLOW_CCU_PREFILLED
+        self.prefill_whole = False
+        return self
+
     def microcode_flags(self, split_suite, mix_suite):
         flags = {}
         if split_suite or mix_suite:
@@ -243,6 +257,8 @@ class Probe:
             flags.update(mix_gate=self.mix_ccu, fused_tail=self.fused_tail)
         if self.post_chain:
             flags.update(post_chain=True, post_rotate=self.post_rotate)
+            if self.flow_suite or self.post_overlap or self.post_gsa8:
+                flags.update(post_overlap=self.post_overlap, post_gsa8=self.post_gsa8)
         return flags
 
     def export_ranges(self, batch):
@@ -450,15 +466,17 @@ READY_NUMBERS = ("workers", "aiv_cores", "wave_reads", "prime_waves", "pipeline"
 READY_FIELDS = ("mode", "resolver", *READY_NUMBERS)
 
 
-def mix_entries(fused_tail, rolling_cke, workers=4, post_chain=False, post_rotate=False):
+def mix_entries(fused_tail, rolling_cke, workers=4, post_chain=False, post_rotate=False,
+                post_overlap=False, post_gsa8=False):
     # Ordinary 64-read workers precede the graph-only MIX entries.
     count = (956 if fused_tail else 607) + 16 * int(rolling_cke) + 14 * int(post_chain)
-    count += 10 * int(post_rotate)
+    # GSA8 reorders existing loads. Credit16 carries the two banks with a single live flag.
+    count += 10 * int(post_rotate) + (31 if rolling_cke else 35) * int(post_overlap)
     return dict(ordinary_count=600, mix_start=600 * workers, mix_count=count)
 
 
 def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None, mix_gate=None, fused_tail=None,
-                   post_chain=None, post_rotate=None, physical_device=None):
+                   post_chain=None, post_rotate=None, post_overlap=None, post_gsa8=None, physical_device=None):
     observed = None
     with log.open(errors="replace") as stream:
         for number, line in enumerate(stream, 1):
@@ -482,14 +500,16 @@ def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None, mix_gate=None, fused
                     raise ValueError(f"{key}: READY device does not match physical NPU {physical_device} at {log}:{number}")
                 current.update(device=0, physical=physical_device)
             for name, expected in (("rolling_cke", rolling_cke), ("mix_gate", mix_gate), ("fused_tail", fused_tail),
-                                   ("post_chain", post_chain), ("post_rotate", post_rotate)):
+                                   ("post_chain", post_chain), ("post_rotate", post_rotate),
+                                   ("post_overlap", post_overlap), ("post_gsa8", post_gsa8)):
                 if expected is None:
                     continue
                 if fields.get(name) != str(int(expected)):
                     raise ValueError(f"{key}: READY.{name}={fields.get(name)!r}, expected {int(expected)} at {log}:{number}")
                 current[name] = int(expected)
             if mix_gate:
-                entries = mix_entries(fused_tail, rolling_cke, current["workers"], bool(post_chain), bool(post_rotate))
+                entries = mix_entries(fused_tail, rolling_cke, current["workers"], bool(post_chain),
+                                      bool(post_rotate), bool(post_overlap), bool(post_gsa8))
                 for name, expected in entries.items():
                     if fields.get(name) != str(expected):
                         raise ValueError(f"{key}: READY.{name}={fields.get(name)!r}, expected {expected} at {log}:{number}")
@@ -545,7 +565,7 @@ def read_graph_order(log, key, probe):
     order = dict(disjoint_worker_lookahead=int(probe.worker_lookahead), ready_wait=early_observed,
                  workers=probe.ccu_workers)
     if probe.mix_ccu:
-        captures = 2 + 2 * int(probe.prefilled)
+        captures = 2 + (1 if probe.flow_suite else 2) * int(probe.prefilled)
         if mix_leases != captures * len(probe.export_ranges(20)) + int(probe.prefill_whole):
             raise ValueError(f"{key}: incomplete GRAPH_MIX lease evidence in {log}, observed {mix_leases}")
         order.update(mix_leases=mix_leases, resolver_blocks=probe.fetch_aiv_count)
@@ -567,7 +587,7 @@ def validate_audit_ready(record, reference):
     if not isinstance(actual, dict) or not isinstance(reference, dict):
         raise ValueError(f"{key}: missing actual CCU READY settings")
     required = dict(mode="loop", resolver="aiv", pipeline=1, aiv_cores=2, prime_waves=record["prime_waves"])
-    if record["arm"] in ("ccu-persistent4-w6", *POST_CCU_SIX):
+    if record["arm"] in ("ccu-persistent4-w6", *POST_CCU_SIX, *FLOW_CCU_CANDIDATES):
         required["workers"] = 6
     if record["arm"] == "ccu-early-worker4-wide":
         required.update(workers=3, wave_reads=128, sq_wqe_blocks=1024, sq_depth=256, cq_depth=512)
@@ -647,6 +667,10 @@ def run_case(args):
     seeded = max(map(len, captured_residency(replay)))
     resident = (max(replay.geometry["output_stride"], seeded + QUERIES * TOPK) + BLOCK - 1) // BLOCK * BLOCK
     probe = Probe(args.arm)
+    if getattr(args, "flow_ccu", False):
+        probe.enable_flow_suite()
+    os.environ["KVAF_CCU_POST_OVERLAP"] = str(int(probe.post_overlap))
+    os.environ["KVAF_CCU_POST_GSA8"] = str(int(probe.post_gsa8))
     probe.seed_cpu_pull = args.cpu_pull_seed
     probe.post_suite = args.post_ccu
     os.environ["KVAF_CCU_POST_STRIPE"] = str(int(probe.post_stripe))
@@ -654,7 +678,7 @@ def run_case(args):
     os.environ["KVAF_CCU_POST_ROTATE"] = str(int(probe.post_rotate))
     if probe.prefilled or (args.post_ccu and args.arm == "aiv"):
         probe.post_ledger = args.out.parent / "post6-get.npz"
-    if args.arm in POST_CCU_SIX:
+    if args.arm in (*POST_CCU_SIX, *FLOW_CCU_CANDIDATES):
         # Compare the same token mode. The chained SQE has a single descriptor token.
         os.environ["KVAF_CCU_OUTPUT_TOKEN_MODE"] = "process"
     mix_suite = args.mix_ccu or args.post_ccu
@@ -735,6 +759,8 @@ def run_case(args):
                 ccu_patches.append("kvaf-ccu-rolling-cke")
             if mix_suite:
                 ccu_patches.extend(MIX_CCU_PATCHES)
+            if probe.flow_suite:
+                ccu_patches.append(FLOW_CCU_PATCH)
             if args.post_ccu:
                 harness_files += ("b16_post_inputs.py", "b16_memory.py")
             identity["targeted_sdk_patches_sha256"] = {
@@ -759,6 +785,8 @@ def run_case(args):
             extra.update(post_ccu=probe.post_ccu, post_stripe=probe.post_stripe, fast_publish=probe.fast_publish,
                          post_aligned=probe.post_aligned,
                          post_chain=probe.post_chain, post_rotate=probe.post_rotate, combined_reset=probe.combined_reset)
+            if probe.flow_suite:
+                extra.update(post_overlap=probe.post_overlap, post_gsa8=probe.post_gsa8)
             if probe.post_chain and probe.fast_publish:
                 extra["post_headers"] = probe.post_headers
         ready = read_ccu_ready(args.audit_log, key, uses_ccu=probe.uses_ccu,
@@ -887,7 +915,8 @@ def validate_schedule(record):
             raise ValueError(f"{settings.arm}: expected {key}={value}")
     for name in ("resolver_lookahead", "prepared_addresses", "early_resolver_wait", "worker_lookahead",
                  "split_first", "rolling_cke", "mix_ccu", "fused_tail", "post_ccu", "post_stripe",
-                 "post_chain", "post_rotate", "combined_reset", "fast_publish", "post_aligned"):
+                 "post_chain", "post_rotate", "combined_reset", "fast_publish", "post_aligned",
+                 "post_overlap", "post_gsa8"):
         if record.get(name, False) is not getattr(settings, name):
             raise ValueError(f"{settings.arm}: unexpected {name} mode")
     if "query_evidence" not in record or "cache_evidence" not in record:
@@ -984,7 +1013,8 @@ def main():
     run = sub.add_parser("run")
     run.add_argument("--arm", choices=(*ARMS, *CHUNK_ROWS, *CAUSE_CHUNKS, "ccu-wave32",
                                       *PERSISTENT_CANDIDATES, *OPTIMIZED_GROUPS, *TARGETED_CANDIDATES,
-                                      *SPLIT_FIRST_CANDIDATES, *MIX_CCU_CANDIDATES, *POST_CCU_PAIRS, *POST_CCU_STRIPED), required=True)
+                                      *SPLIT_FIRST_CANDIDATES, *MIX_CCU_CANDIDATES, *POST_CCU_PAIRS, *POST_CCU_STRIPED,
+                                      *FLOW_CCU_CANDIDATES), required=True)
     run.add_argument("--snapshot", type=Path, required=True)
     run.add_argument("--group", choices=(4, 7), type=int, required=True)
     run.add_argument("--batch", choices=(20,), type=int, required=True)
@@ -1047,6 +1077,10 @@ def main():
             if getattr(args, name.replace("-", "_")) and (key not in arms or not args.persistent_suite
                                                          or not args.audit_root or not args.audit_log):
                 parser.error(f"--{name} requires a matching arm, --persistent-suite, --audit-root and --audit-log")
+        if args.arm in FLOW_CCU_CANDIDATES and not args.flow_ccu:
+            parser.error("Flow candidates require --flow-ccu")
+        if args.flow_ccu:
+            args.post_ccu = True
         if args.mix_ccu or args.post_ccu:
             if (args.physical_device not in range(8) or args.device != 0
                     or str(args.physical_device) != os.getenv("ASCEND_RT_VISIBLE_DEVICES")):
@@ -1079,7 +1113,7 @@ def main():
             result = compare_audit(records, arms)
             report = targeted_report(result, {r["audit_key"]: r for r in records},
                                      split_first=suite_name == "split-first", mix_ccu=suite_name == "mix-ccu",
-                                     post_ccu=suite_name == "post-ccu")
+                                     post_ccu=suite_name == "post-ccu", flow_ccu=suite_name == "flow-ccu")
             atomic_json(args.out, {"audit": result, suite_name.replace("-", "_"): report})
             print_targeted_report(report)
             return

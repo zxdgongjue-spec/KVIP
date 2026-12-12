@@ -1,18 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify the targeted same-card controls and compare their ten clean graph replays."""
-from statistics import median
+from statistics import mean, median
 
 from b16_cause_report import _checked_timing, _delta
 from b16_stage_diagnostics import compare_producer_stages, post_worker_reads, striped_worker_reads
-from b16_ccu_probe import (CALLS, FOCUSED_SUITES, MIX_CCU_PATCHES, POST_CCU_LEGACY_ARMS, POST_CCU_PAIRS,
-                           POST_CCU_PREFILLED, POST_CCU_STRIPED, Probe, check_post_headers, is_digest,
-                           mix_entries, post_partitions)
+from b16_ccu_probe import (CALLS, FLOW_CCU_PATCH, FLOW_CCU_PREFILLED, FOCUSED_SUITES, MIX_CCU_PATCHES,
+                           POST_CCU_LEGACY_ARMS, POST_CCU_PAIRS, POST_CCU_PREFILLED, POST_CCU_STRIPED,
+                           Probe, check_post_headers, is_digest, mix_entries, post_partitions)
 
 
 _POST_PREVIOUS = dict(zip(POST_CCU_STRIPED, ("ccu-post4-tail", *POST_CCU_STRIPED[:-1])))
 _POST_PREVIOUS["ccu-post6-publish"] = "ccu-post6-stream"
 _POST_PREVIOUS["ccu-post6-fastchain"] = "ccu-post6-reset"
 _POST_PREVIOUS["ccu-post6-align"] = "ccu-post6-fastchain"
+_FLOW_REFS = {
+    "ccu-post6-publish": (),
+    "ccu-post6-fastchain": ("ccu-post6-publish",),
+    "ccu-post6-overlap": ("ccu-post6-fastchain",),
+    "ccu-post6-gsa8": ("ccu-post6-fastchain",),
+    "ccu-post6-flow": ("ccu-post6-fastchain", "ccu-post6-overlap", "ccu-post6-gsa8", "ccu-post6-publish"),
+    "ccu-post6-credit16": ("ccu-post6-flow", "ccu-post6-fastchain"),
+}
 
 
 def _post_references(key):
@@ -170,13 +178,18 @@ def _round_stamps(record):
                          "last_topk_tick", "last_lidu_tick", "last_post_tick")}
 
 
-def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_ccu=False):
+def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_ccu=False, flow_ccu=False):
     suite = "split-first" if split_first else "targeted"
-    if mix_ccu or post_ccu:
+    if flow_ccu:
+        suite, post_ccu = "flow-ccu", True
+    elif mix_ccu or post_ccu:
         suite = "post-ccu" if post_ccu else "mix-ccu"
     mix_suite = mix_ccu or post_ccu
     arms = FOCUSED_SUITES[suite]
-    if post_ccu:
+    if flow_ccu:
+        if records.keys() != set(arms):
+            raise ValueError("Expected a complete Flow CCU suite")
+    elif post_ccu:
         if records.keys() == set(POST_CCU_LEGACY_ARMS):
             if any("post_aligned" in r for r in records.values()):
                 raise ValueError("Legacy Post CCU records must not contain post_aligned evidence")
@@ -184,6 +197,7 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         elif records.keys() != set(arms):
             raise ValueError("Expected a complete current or legacy Post CCU suite")
     candidates = arms[3:]
+    post_refs = _FLOW_REFS if flow_ccu else {key: _post_references(key) for key in candidates}
     identity = audit["identity"]
     if (identity["group"] != 7 or identity["batch"] != 20
             or identity["donors"] != list(range(16)) + [2, 6, 10, 14]):
@@ -203,6 +217,9 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         flags.extend(("post_ccu", "post_stripe", "post_chain", "post_rotate", "combined_reset", "fast_publish"))
         if arms != POST_CCU_LEGACY_ARMS:
             flags.append("post_aligned")
+    if flow_ccu:
+        expected_patches.add(FLOW_CCU_PATCH)
+        flags.extend(("post_overlap", "post_gsa8"))
     if set(patches) != expected_patches or not all(map(is_digest, patches.values())):
         raise ValueError("Targeted SDK patch digests are missing or invalid")
     counts = records["historical-aiv"]["checked"][0]["counts"]
@@ -212,18 +229,21 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
     for key in arms:
         record = records[key]
         settings = Probe(record["arm"])
+        if flow_ccu:
+            settings.enable_flow_suite()
         for name in flags:
             if record.get(name) is not getattr(settings, name):
                 raise ValueError(f"{key}: missing or incorrect {name} evidence")
         expected = dict(disjoint_worker_lookahead=int(settings.worker_lookahead), workers=settings.ccu_workers,
                         ready_wait=settings.early_resolver_wait) if settings.uses_ccu else None
         if settings.mix_ccu:
-            expected.update(mix_leases=10 + 10*int(settings.prefilled) + int(settings.prefill_whole),
+            captures = 2 + (1 if flow_ccu else 2) * int(settings.prefilled)
+            expected.update(mix_leases=5 * captures + int(settings.prefill_whole),
                             resolver_blocks=settings.fetch_aiv_count)
         if settings.post_stripe:
             expected.update(post_stripe=1)
         if settings.post_chain:
-            expected.update(missions_per_graph=6, joins_per_graph=1, chain_captures=2 + 2*int(settings.prefilled))
+            expected.update(missions_per_graph=6, joins_per_graph=1, chain_captures=captures)
             if settings.fast_publish:
                 headers = record.get("post_headers", [])
                 if len(headers) != CALLS + 1:
@@ -239,8 +259,9 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
                 raise ValueError(f"{key}: READY device does not match the physical NPU in the audit")
             microcode = settings.microcode_flags(split_first, mix_suite)
             if settings.mix_ccu:
-                microcode.update(mix_entries(settings.fused_tail, settings.rolling_cke,
-                                            settings.ccu_workers, settings.post_chain, settings.post_rotate))
+                microcode.update(mix_entries(settings.fused_tail, settings.rolling_cke, settings.ccu_workers,
+                                            settings.post_chain, settings.post_rotate,
+                                            settings.post_overlap, settings.post_gsa8))
             for field, required in microcode.items():
                 if type(ready.get(field)) is not int or ready[field] != int(required):
                     raise ValueError(f"{key}: READY.{field} does not match the requested microcode")
@@ -258,7 +279,7 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         stage_comparisons[key] = {}
         producer_refs = ["historical-aiv", "ccu-lookahead4"]
         if post_ccu:
-            producer_refs.extend(_post_references(key))
+            producer_refs.extend(post_refs[key])
         elif mix_ccu and key.startswith("ccu-mix4"):
             producer_refs.append("ccu-split-first4")
             if key != "ccu-mix4":
@@ -315,6 +336,10 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
                     median(n["stage1_end_cycle"] - s["origin_cycle"] for n, s in zip(g, samples))
                     for g in groups]
                 if records[key]["post_chain"]:
+                    if flow_ccu:
+                        summaries[key].update(post_overlap=int(records[key]["post_overlap"]),
+                                              post_gsa8=int(records[key]["post_gsa8"]),
+                                              rolling_cke=int(records[key]["rolling_cke"]))
                     summaries[key].update(join_scope="chain", median_chain_join_bound_ticks=median(final),
                                           missions=6, joins=1, combined_reset=int(records[key]["combined_reset"]),
                                           post_rotate=int(records[key]["post_rotate"]))
@@ -339,7 +364,7 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         if mix_ccu:
             refs = arms[:arms.index(key)]
         elif post_ccu:
-            refs.extend(_post_references(key))
+            refs.extend(post_refs[key])
             if key.endswith("-rolling"):
                 refs.append(key.removesuffix("-rolling"))
         if key == "ccu-early-worker4":
@@ -360,7 +385,10 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         result["timestamp_scope"] = ("For MIX, Stage1 covers the leader's ready observation through full resolution. "
                                      "GET completion is an AIV join stamp and may include AIV scheduling delay.")
     if post_ccu:
-        result["prefilled_get"] = _prefilled_get(records, counts)
+        if flow_ccu:
+            result["flow_get"] = _flow_get(records, counts)
+        else:
+            result["prefilled_get"] = _prefilled_get(records, counts)
         if "ccu-post6-align" in records:
             # Changing the cuts changes worker assignment. Compare each
             # transport to itself, using the same ordered global ledger.
@@ -374,12 +402,13 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
                                       "row publication to publishing the CCU header. Per-row descriptor "
                                       "generation is inside Post and precedes this interval. Chained groups "
                                       "share only a final join bound. No intermediate completion is measured.")
-        pairs = {}
-        for key, reference in POST_CCU_PAIRS.items():
-            delta = comparisons[key][reference]
-            faster = delta["direction"] == "faster"
-            pairs[key] = dict(**delta, beats_two_resolvers=faster, beats_pair_and_controls=faster and key in winners)
-        result["post_pairs"] = pairs
+        if not flow_ccu:
+            pairs = {}
+            for key, reference in POST_CCU_PAIRS.items():
+                delta = comparisons[key][reference]
+                faster = delta["direction"] == "faster"
+                pairs[key] = dict(**delta, beats_two_resolvers=faster, beats_pair_and_controls=faster and key in winners)
+            result["post_pairs"] = pairs
     if split_first or mix_suite:
         # Contrast independent same-card traces using device deltas within each
         # replay. The clean mean/P50 comparisons above use a separate event graph.
@@ -392,18 +421,24 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
                 if embedded is not records[key]["mix_ccu"]:
                     raise ValueError(f"{key}: producer-only capture must preserve embedded descriptor generation")
                 timing_only["embedded_descriptors"] = embedded
-            for key, reference in POST_CCU_PAIRS.items():
-                pairs[key]["producer_delta"] = _delta(producer_only[reference], producer_only[key], reference, key)
+            for key, pair in result.get("post_pairs", {}).items():
+                reference = pair["reference"]
+                pair["producer_delta"] = _delta(producer_only[reference], producer_only[key], reference, key)
             steps = {}
-            for key, reference in _POST_PREVIOUS.items():
-                if key not in comparisons:
+            for key, refs in post_refs.items():
+                if not refs or key in POST_CCU_PAIRS:
                     continue
+                reference = refs[0]
                 aiv = comparisons[key]["historical-aiv"]
                 steps[key] = dict(**comparisons[key][reference],
                                   producer_delta=_delta(producer_only[reference], producer_only[key], reference, key),
                                   aiv_delta=aiv, beats_aiv=aiv["direction"] == "faster",
                                   beats_three_controls=key in winners)
             result["post_steps"] = steps
+            if flow_ccu:
+                result["producer_comparisons"] = {
+                    key: {ref: _delta(producer_only[ref], producer_only[key], ref, key) for ref in refs}
+                    for key, refs in post_refs.items() if refs}
         if split_first:
             result["get_only_control"] = _compare_get_only(records, counts)
         gates = {}
@@ -428,6 +463,75 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
     return result
 
 
+def _checked_post_get(key, probe, reference, counts, lengths, gates, *, captured=False):
+    if (not isinstance(probe, dict) or probe.get("checked") != CALLS or probe.get("correctness") != "PASS"
+            or type(probe.get("gates_open")) is not int or probe["gates_open"] != gates
+            or probe.get("reads") != sum(counts) or probe.get("group_reads") != lengths
+            or probe.get("ledger_mode") != ("captured" if captured else "reused")
+            or probe.get("payload_bytes") != 656 * sum(counts) or probe.get("row_counts") != counts):
+        raise ValueError(f"{key}: incomplete prefilled Post GET evidence")
+    for field in ("ledger_sha256", "source_sha256", "oracle_sha256"):
+        if not is_digest(probe.get(field)) or probe[field] != reference[field]:
+            raise ValueError(f"{key}: prefilled GET {field} differs from the captured ledger")
+    return _checked_timing(probe["timing"])
+
+
+def _flow_get(records, counts):
+    """Compare release schedules within each program and programs under the same schedule."""
+    from b16_transport_probe import GATE_DELAY_TICKS, GATE_ORDER, check_gate_stamps
+
+    reference = records["historical-aiv"].get("transport_probe")
+    lengths = post_partitions(counts)["rows"]
+    direct = _checked_post_get("aiv-direct-whole", reference, reference, counts, [sum(counts)], 0, captured=True)
+    timing, stamps, gate_effect = {}, {}, {}
+    modes = ("open", "delayed")
+    for key in FLOW_CCU_PREFILLED:
+        probe = records[key].get("transport_probe")
+        if (not isinstance(probe, dict) or probe.get("order") != GATE_ORDER
+                or probe.get("delayed_ticks") != list(GATE_DELAY_TICKS)
+                or any(type(t) is not int for t in probe["delayed_ticks"])):
+            raise ValueError(f"{key}: incorrect ABBA order or delay targets")
+        timing[key], stamps[key] = {}, {}
+        for mode in modes:
+            trial = probe.get(mode)
+            timing[key][mode] = _checked_post_get(f"{key}/{mode}", trial, reference, counts, lengths, 0)
+            raw, anchors = trial.get("release_ticks"), trial.get("first_done_ticks")
+            if any(not isinstance(values, list) or len(values) != CALLS for values in (raw, anchors)):
+                raise ValueError(f"{key}/{mode}: missing gate release samples")
+            for ticks, done in zip(raw, anchors):
+                check_gate_stamps(ticks, done, mode == "delayed")
+            # The first gate stamp precedes its DMA completion fence. Preserve
+            # that signed offset and the actual release times of all four later gates.
+            relative = [[t - done for t in ticks] for ticks, done in zip(raw, anchors)]
+            stamps[key][mode] = dict(release_ticks=raw, first_done_ticks=anchors, relative_ticks=relative,
+                                     median_relative_ticks=list(map(median, zip(*relative))))
+        # Reconstruct device order before accepting the two separated sample lists.
+        by_letter = {letter: iter(stamps[key][mode]["release_ticks"]) for letter, mode in zip("AB", modes)}
+        last = 0
+        for letter in GATE_ORDER:
+            ticks = next(by_letter[letter])
+            if ticks[0] <= last:
+                raise ValueError(f"{key}: gate release samples out of ABBA order")
+            last = ticks[-1]
+        # Each ABBA block contains two consecutive samples of each schedule.
+        # Only pair samples within this process, never between CCU programs.
+        immediate, delayed = (timing[key][mode] for mode in modes)
+        gate_effect[key] = _delta(immediate, delayed, "open", "delayed")
+        gate_effect[key]["abba_block_delta_mean_us"] = [
+            mean(delayed["samples_us"][i:i+2]) - mean(immediate["samples_us"][i:i+2])
+            for i in range(0, CALLS, 2)]
+    comparison = {
+        mode: [_delta(timing[ref][mode], timing[key][mode], ref, key)
+               for key in FLOW_CCU_PREFILLED for ref in _FLOW_REFS[key] if ref in timing]
+        for mode in modes}
+    return dict(order=GATE_ORDER, delayed_ticks=list(GATE_DELAY_TICKS), group_reads=lengths, gates_open=0,
+                origin="first gate DMA completion", clock="AscendC GetSystemCycle", stamps=stamps,
+                same_source=True, same_ledger=True, ledger_sha256=reference["ledger_sha256"],
+                source_sha256=reference["source_sha256"], oracle_sha256=reference["oracle_sha256"],
+                payload_bytes=reference["payload_bytes"], aiv_direct_whole=direct, timing=timing,
+                gate_effect=gate_effect, mode_comparisons=comparison)
+
+
 def _prefilled_get(records, counts):
     timings, groups = {}, {}
     before, after = POST_CCU_PREFILLED
@@ -436,7 +540,6 @@ def _prefilled_get(records, counts):
     layouts = post_partitions(counts)
     a, b = (records[key].get("transport_probe") or {} for key in POST_CCU_PREFILLED)
     reference = records["historical-aiv"].get("transport_probe") or {}
-    fields = ("ledger_sha256", "source_sha256", "oracle_sha256")
     for key, layout, probe in (
             (direct, "whole", reference),
             (before, "rows", a), (after, "rows", b),
@@ -444,18 +547,8 @@ def _prefilled_get(records, counts):
             (after + "-aligned", "aligned", b.get("aligned")), (whole, "whole", a.get("whole"))):
         lengths = layouts[layout]
         gates = 0 if key == direct else len(lengths)
-        if (not probe or probe.get("checked") != 10 or probe.get("correctness") != "PASS"
-                or probe.get("gates_open") != gates or probe.get("reads") != sum(counts)
-                or probe.get("group_reads") != lengths
-                or probe.get("ledger_mode") != ("captured" if key == direct else "reused")
-                or probe.get("payload_bytes") != 656 * sum(counts) or probe.get("row_counts") != counts
-                or not all(is_digest(probe.get(f)) for f in fields)):
-            raise ValueError(f"{key}: incomplete prefilled Post GET evidence")
-        for field in fields:
-            if probe[field] != reference[field]:
-                raise ValueError(f"{key}: prefilled GET {field} differs from the captured ledger")
         groups[key] = lengths
-        timings[key] = _checked_timing(probe["timing"])
+        timings[key] = _checked_post_get(key, probe, reference, counts, lengths, gates, captured=key == direct)
     # Aligned cuts never restart a partial wave or a partial six-worker cycle.
     # The whole control and both aligned graphs have identical per-worker lists.
     split = {key: _delta(timings[whole], timings[key], whole, key)
@@ -513,8 +606,36 @@ def _first_get_contrast(reference, candidate):
                         median_delta_ticks=median(right[field]) - median(left[field])) for field in left}
 
 
+def _print_flow_get(control):
+    direct = control["aiv_direct_whole"]
+    print(f"FLOW_CCU_LEDGER same_source=1 same_ledger=1 ledger={control['ledger_sha256']} "
+          f"group_reads={','.join(map(str, control['group_reads']))} order={control['order']} "
+          f"delayed_ticks={','.join(map(str, control['delayed_ticks']))}")
+    print(f"FLOW_CCU_GET arm=aiv-direct-whole producer=off checked=10/10 "
+          f"mean_us={direct['mean_us']:.2f} p50_us={direct['p50_us']:.2f}")
+    for key, modes in control["timing"].items():
+        for mode, timing in modes.items():
+            offsets = control["stamps"][key][mode]["median_relative_ticks"]
+            print(f"FLOW_CCU_GET arm={key} producer=off mode={mode} gates_open=0 checked=10/10 "
+                  f"mean_us={timing['mean_us']:.2f} p50_us={timing['p50_us']:.2f} "
+                  f"effective_GBps={control['payload_bytes']/timing['mean_us']/1000:.3f} "
+                  f"origin=first_gate_dma_done median_release_ticks={','.join(map(str, offsets))}")
+        delta = control["gate_effect"][key]
+        blocks = ",".join(f"{value:+.2f}" for value in delta["abba_block_delta_mean_us"])
+        print(f"FLOW_CCU_GATE arm={key} delayed_minus_open_mean_us={delta['delta_mean_us']:+.2f} "
+              f"p50_us={delta['delta_p50_us']:+.2f} sample_ranges={delta['sample_ranges']} "
+              f"abba_block_delta_mean_us={blocks}")
+    for mode, comparisons in control["mode_comparisons"].items():
+        for delta in comparisons:
+            print(f"FLOW_CCU_GET_DELTA mode={mode} arm={delta['candidate']} reference={delta['reference']} "
+                  f"candidate_minus_reference_mean_us={delta['delta_mean_us']:+.2f} p50_us={delta['delta_p50_us']:+.2f} "
+                  f"sample_ranges={delta['sample_ranges']}")
+
+
 def print_targeted_report(report):
     prefix = "POST_CCU" if "post_pairs" in report else ("MIX_CCU" if "geometry" in report else "SPLIT_FIRST")
+    if "flow_get" in report:
+        prefix = "FLOW_CCU"
     for key, geometry in report.get("geometry", {}).items():
         fields = " ".join(f"{name}=" + (",".join(map(str, value)) if isinstance(value, list) else str(value))
                           for name, value in geometry.items())
@@ -533,7 +654,7 @@ def print_targeted_report(report):
         print(f"TARGETED_TRACE arm={key} samples=5 unit=device_ticks origin=first_score_start " + " ".join(values))
     for key, lanes in report.get("producer_swimlanes", {}).items():
         fields = " ".join(name + "=" + ",".join(map(str, stamps)) for name, stamps in lanes.items())
-        print(f"POST_CCU_LANES arm={key} origin=first_score_start unit=device_ticks samples=5 stat=median {fields}")
+        print(f"{prefix}_LANES arm={key} origin=first_score_start unit=device_ticks samples=5 stat=median {fields}")
     for key, refs in report["producer_stages"].items():
         for ref, entry in refs.items():
             if entry["status"] == "NOT_COMPARED":
@@ -549,6 +670,8 @@ def print_targeted_report(report):
             print(f"TARGETED_DELTA arm={key} reference={ref} candidate_minus_reference_mean_us="
                   f"{delta['delta_mean_us']:+.2f} p50_us={delta['delta_p50_us']:+.2f} "
                   f"sample_ranges={delta['sample_ranges']}")
+    if "flow_get" in report:
+        _print_flow_get(report["flow_get"])
     if "prefilled_get" in report:
         control = report["prefilled_get"]
         for key, timing in control["timing"].items():
@@ -605,7 +728,7 @@ def print_targeted_report(report):
               f"beat_pair_and_controls={'YES' if pair['beats_pair_and_controls'] else 'NO'}")
     for key, step in report.get("post_steps", {}).items():
         aiv, producer = step["aiv_delta"], step["producer_delta"]
-        print(f"POST_CCU_STEP arm={key} reference={step['reference']} "
+        print(f"{prefix}_STEP arm={key} reference={step['reference']} "
               f"candidate_minus_reference_mean_us={step['delta_mean_us']:+.2f} p50_us={step['delta_p50_us']:+.2f} "
               f"producer_only_delta_mean_us={producer['delta_mean_us']:+.2f} "
               f"producer_only_delta_p50_us={producer['delta_p50_us']:+.2f} "

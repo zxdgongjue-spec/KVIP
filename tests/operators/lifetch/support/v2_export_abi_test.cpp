@@ -39,6 +39,12 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2_prefill_post(uint32_t blocks, void*, 
     return 0;
 }
 
+extern "C" uint32_t aclrtlaunch_lifetch_v2_release_mix_ccu(
+    uint32_t blocks, void*, void* mixArgs, void* control) {
+    assert(blocks == 1 && mixArgs && control);
+    return 0;
+}
+
 extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_mix_ccu(
     uint32_t blocks, void*, void* mixArgs, void* ready) {
     clearedRounds = blocks;
@@ -834,6 +840,9 @@ int main() {
     assert(lifetch_v2_prefill_post(nullptr, nullptr, 5) == ACL_ERROR_INVALID_PARAM);
     assert(lifetch_v2_prefill_post(nullptr, reinterpret_cast<char*>(mixArgs) + 1, 1) == ACL_ERROR_INVALID_PARAM);
     assert(!lifetch_v2_reset_mix_ccu(nullptr, mixArgs, readyLines, 5));
+    assert(!lifetch_v2_release_mix_ccu(nullptr, mixArgs, readyLines));
+    assert(lifetch_v2_release_mix_ccu(nullptr, nullptr, readyLines) == ACL_ERROR_INVALID_PARAM);
+    assert(lifetch_v2_release_mix_ccu(nullptr, mixArgs, readyLines + 1) == ACL_ERROR_INVALID_PARAM);
     assert(clearArgs == mixArgs && clearReady == readyLines && clearedRounds == 5);
     for (unsigned rounds : {0U, 33U})
         assert(lifetch_v2_reset_mix_ccu(nullptr, mixArgs, readyLines, rounds) == ACL_ERROR_INVALID_PARAM);

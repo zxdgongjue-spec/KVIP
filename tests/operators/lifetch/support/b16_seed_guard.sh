@@ -124,7 +124,7 @@ b16_run_ccu_worker() {
     shift 5
     local log="$folder/$arm.log" peer_log="$folder/$arm.peer.log" saved="$folder/$arm.attempt1"
     b16_run_seed_worker "$folder" "$seconds" "$@" >"$log" 2>&1 || rc=$?
-    [[ $rc == 1 && ${mode:-} == --post-ccu && -n ${pid:-} &&
+    [[ $rc == 1 && ( ${mode:-} == --post-ccu || ${mode:-} == --flow-ccu ) && -n ${pid:-} &&
        ( $arm == historical-ccu || $arm == ccu || $arm == ccu-* ) &&
        ! -e "$folder/$arm.json" && ! -e "$saved.log" && ! -e "$saved.peer.log" ]] || return "$rc"
     # A traceback can include Python source such as "raise RuntimeError(...)".
@@ -145,7 +145,7 @@ b16_run_ccu_worker() {
     mv -- "$log" "$saved.log" && mv -- "$peer_log" "$saved.peer.log" || return "$rc"
     echo "CCU_INIT_RETRY arm=$arm op=54 rc=128300 attempt=2 backoff_s=2 LOG=$saved.log PEER_LOG=$saved.peer.log"
     grep -E '^\[KVAF_CCU\] (INIT_CKE|MISSION|INIT_ROLLBACK) ' "$saved.log" || true
-    b16_ccu_driver_detail "$saved.log" "$folder/post-ccu" || true
+    b16_ccu_driver_detail "$saved.log" "$folder/${mode#--}" || true
     sleep 2 || return "$rc"
     if ! b16_start_owned_peer "$service" "$port" "$peer_log" "$arm"; then
         echo "Peer restart failed for $arm LOG=$peer_log" >"$log"

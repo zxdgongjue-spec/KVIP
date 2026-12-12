@@ -118,6 +118,8 @@ extern "C" int lifetch_v2_launch_model_export_persistent(
 #if defined(LIFETCH_V2_MIX_CCU)
 extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_mix_ccu(
     uint32_t blockDim, void* stream, void* mixArgs, void* ready);
+extern "C" uint32_t aclrtlaunch_lifetch_v2_release_mix_ccu(
+    uint32_t blockDim, void* stream, void* mixArgs, void* control);
 extern "C" uint32_t aclrtlaunch_lifetch_v2_prefill_post(
     uint32_t blockDim, void* stream, void* mixArgs);
 extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_mix_all(
@@ -191,6 +193,20 @@ extern "C" int lifetch_v2_launch_model_export_mix_ccu_after_reset(
         fetch, fetchAivs, true, 0, 0, rowCountPointers, true, mixArgs, true);
 }
 #endif
+
+// Diagnostic only, for a captured consumer with five prefilled Post leases.
+extern "C" int lifetch_v2_release_mix_ccu(void* stream, void* mixArgs, void* control) {
+#if defined(LIFETCH_V2_MIX_CCU)
+    if (!mixArgs || reinterpret_cast<uintptr_t>(mixArgs) % alignof(uint64_t) ||
+        !control || reinterpret_cast<uintptr_t>(control) % 64) return ACL_ERROR_INVALID_PARAM;
+    return static_cast<int>(aclrtlaunch_lifetch_v2_release_mix_ccu(1, stream, mixArgs, control));
+#else
+    (void)stream;
+    (void)mixArgs;
+    (void)control;
+    return ACL_ERROR_INVALID_PARAM;
+#endif
+}
 
 // Both endpoints must fall between GET lists in the immutable full-batch table.
 // Only the segment starting at round zero resets the shared row state and counts.
