@@ -208,7 +208,7 @@ def compare_producer_stages(base_reports, candidate_reports):
 
 def post_worker_reads(counts, workers, striped):
     """Compute the assignment implied by the checked row counts, including an incomplete last wave."""
-    if (not 1 <= len(counts) <= 4 or workers not in ((4, 6) if striped else (4,))
+    if (not 1 <= len(counts) <= 4 or workers not in ((4, 6, 7) if striped else (4,))
             or any(not isinstance(n, (int, np.integer)) or not 0 <= n <= 8192 for n in counts)):
         raise ValueError("Invalid Post CCU worker or row geometry")
     if not striped:
@@ -218,7 +218,7 @@ def post_worker_reads(counts, workers, striped):
 
 def striped_worker_reads(total, workers):
     """A striped lease may include a prefix carried from another row group."""
-    if (workers not in (4, 6) or not isinstance(total, (int, np.integer)) or not 0 <= total <= 4 * 8192):
+    if (workers not in (4, 6, 7) or not isinstance(total, (int, np.integer)) or not 0 <= total <= 4 * 8192):
         raise ValueError("Invalid striped Post CCU lease size")
     cycles, remaining = divmod(int(total), 64 * workers)
     return [64 * cycles + min(64, max(0, remaining - 64 * w)) for w in range(workers)]
@@ -248,13 +248,13 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
         raise ValueError("Post finalization requires MIX transport")
     if post_stripe and not post_ccu:
         raise ValueError("Striped Post descriptors require Post finalization")
-    if post_stripe and ccu_workers == 6 and not worker_lookahead:
-        raise ValueError("Six striped CCU workers require independent streams")
-    if post_chain and (not post_stripe or ccu_workers != 6 or batch_per_round != 4 or len(counts) != 20
+    if post_stripe and ccu_workers in (6, 7) and not worker_lookahead:
+        raise ValueError("Six or seven striped CCU workers require independent streams")
+    if post_chain and (not post_stripe or ccu_workers not in (6, 7) or batch_per_round != 4 or len(counts) != 20
                        or len(ccu_profiles) != 5 or any(len(ps) != 1 for _, _, ps in ccu_profiles)):
-        raise ValueError("Post chain requires exactly five striped groups on six CCU workers")
+        raise ValueError("Post chain requires exactly five striped groups on six or seven CCU workers")
     if post_aligned:
-        if not post_chain:
+        if not post_chain or ccu_workers != 6:
             raise ValueError("Aligned Post needs the six-worker chain")
         from b16_ccu_probe import post_partitions
         aligned_lengths = post_partitions(counts)["aligned"]

@@ -96,9 +96,9 @@ class CcuPipeline:
         if post_ccu and (not mix_ccu or any(n % 8192 or n > 4 * 8192 for n in self.capacities)):
             raise ValueError("Post CCU requires one to four complete rows per MIX lease")
         self.post_ccu = post_ccu
-        if post_stripe and (not post_ccu or ccu_workers not in (4, 6)
-                            or (ccu_workers == 6 and resolver_stream is None)):
-            raise ValueError("Striped Post requires 4 workers or 6 independently scheduled workers")
+        if post_stripe and (not post_ccu or ccu_workers not in (4, 6, 7)
+                            or (ccu_workers in (6, 7) and resolver_stream is None)):
+            raise ValueError("Striped Post requires 4 workers or 6/7 independently scheduled workers")
         if mix_ccu and not post_stripe and ccu_workers != 4:
             raise ValueError("Non-striped MIX requires four workers")
         self.post_stripe, self.ccu_workers = post_stripe, ccu_workers

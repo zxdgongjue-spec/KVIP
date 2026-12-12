@@ -90,7 +90,7 @@ void CheckPostCcu() {
     constexpr uint64_t marker = 0xfeedface5aa5a55aULL;
     constexpr uint32_t invalid = uint32_t(LiduStatus::InvalidTransportAddress);
     constexpr uint32_t rowWords = 127 * 136 + 104 + 40;
-    constexpr uint32_t maxWords = 6 * 144 + 8 + 6 * (85 * 136 + 104 + 40);
+    constexpr uint32_t maxWords = 7 * 144 + 8 + 7 * (73 * 136 + 104 + 40);
     std::array<uint32_t, 4 * kStateWords> state{};
     std::array<uint32_t, 16> scratch{};
     AscendC::LocalTensor<uint32_t> local{scratch.data()};
@@ -241,7 +241,7 @@ void CheckPostCcu() {
         std::vector<Pair> expected;
         uint64_t address() { return uintptr_t(words.data() + 8); }
     };
-    enum class Fault { None, Binding, Cursor, LastCommit, Poison, Overflow };
+    enum class Fault { None, Binding, Cursor, LastCommit, Poison, Overflow, UnsupportedCarry };
     auto stripe = [&](unsigned workers, std::vector<uint32_t> counts, bool trace, Fault fault = Fault::None,
                       Boundary* prev = nullptr, Boundary* next = nullptr) {
         const unsigned rows = counts.size(), stage2 = workers * 144;
@@ -303,7 +303,7 @@ void CheckPostCcu() {
             assert(!ready[0] && !desc[words] && !total && status[1] == previous);
             // A late validation error must cancel even already-populated workers.
             if (fault == Fault::LastCommit && !r) error = invalid;
-            if (prev || next) {
+            if (prev || next || workers == 7) {
                 AscendC::Simt::VF_CALL<post_ccu::CommitStripe>(
                     {32,1,1}, state.data(), r, rows, first, counts[r], error, scratch.data());
                 assert(scratch[0] == (r == 0));
@@ -414,7 +414,7 @@ void CheckPostCcu() {
         else assert(!status[6] && !status[7]);
         return status[4];
     };
-    for (unsigned workers : {4U, 6U}) {
+    for (unsigned workers : {4U, 6U, 7U}) {
         stripe(workers, {limit, limit, limit, limit}, true);
         stripe(workers, {0, 0, 0, 0}, false);
         stripe(workers, {1}, false);
@@ -434,6 +434,15 @@ void CheckPostCcu() {
     const std::vector<std::vector<uint32_t>> real{
         {441, 958, 564, 990}, {565, 1171, 443, 802}, {548, 848, 421, 1013},
         {927, 771, 1036, 537}, {564, 443, 421, 1036}};
+    // Seven workers keep every wave in its own lease, including the five
+    // different tails. Check aggregate loads in addition to each full image.
+    std::array<uint32_t, 7> loads{};
+    for (unsigned i = 0; i < real.size(); ++i) {
+        stripe(7, real[i], i % 2);
+        for (unsigned w = 0; w < loads.size(); ++w) loads[w] += desc[144 * w + 6];
+    }
+    assert((loads == std::array<uint32_t, 7>{2240, 2240, 2133, 2080, 1966, 1920, 1920}));
+    stripe(7, real[0], false, Fault::UnsupportedCarry, nullptr, &carry[0]);
     const unsigned sent[] = {2688, 3072, 2688, 3456, 2595}, deferred[] = {265, 174, 316, 131};
     for (unsigned i = 0; i < real.size(); ++i) {
         const auto n = stripe(6, real[i], i % 2, Fault::None,

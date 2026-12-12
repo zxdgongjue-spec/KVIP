@@ -76,7 +76,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void GatherAndStripe(
     const uint32_t workers = a->worker_count;
     const uint64_t group = uint64_t(owner) * g->layerGroups + g->ownerGroup;
     const uint32_t capacity = rows * kFetchRequestsPerRow;
-    if (rows > 4 || row >= rows || (workers != 4 && workers != 6) ||
+    if (rows > 4 || row >= rows || (workers != 4 && workers != 6 && workers != 7) ||
         ((prevCarry || nextCarry) && (workers != 6 || rows != 4)) ||
         a->wave_reads != 64 || a->resolver_blocks || a->pipeline_stage ||
         a->pipeline_prime_waves != 1 || a->request_capacity != capacity || g->capacity != capacity ||
@@ -265,7 +265,7 @@ __simt_callee__ inline void Release(__gm__ uint64_t* ready, __gm__ uint64_t* gat
 }
 
 // The last Q1 arrives only after every group's Validated barrier, gather
-// publication and fence. Any row error poisons all four headers, including
+// publication and fence. Any row error poisons all worker headers, including
 // on replay after a populated list. Unused workers also get fresh zeroes.
 __simt_vf__ __aicore__ LAUNCH_BOUND(64) inline void Publish(
     const __gm__ CcuResolveArgs* a, __gm__ uint32_t* state, uint32_t rows,
@@ -306,7 +306,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(64) inline void Publish(
         }
     }
     const bool stripe = a->pipeline_prime_waves == 1;
-    const uint32_t workers = stripe && a->worker_count == 6 ? 6U : kWorkers;
+    const uint32_t configured = a->worker_count;
+    const uint32_t workers = stripe && (configured == 6 || configured == 7) ? configured : kWorkers;
     const auto layout = lifetch_stripe::Make(workers, stripe ? rows * kFetchRequestsPerRow :
                                                         kWorkers * kFetchRequestsPerRow);
     const uint32_t gathered = total;

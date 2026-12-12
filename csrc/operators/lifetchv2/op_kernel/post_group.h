@@ -419,7 +419,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(postCcuArgs) + round : nullptr;
         stripe = ccu && ccu->pipeline_prime_waves == 1;
         const bool fastPublish = stripe && plan.fastPublish && !plan.unorderedRows &&
-            !plan.preResolved && ccu->worker_count == 6;
+            !plan.preResolved && (ccu->worker_count == 6 || ccu->worker_count == 7);
         uint64_t prevCarry = 0, nextCarry = 0;
         bool badCarry = false;
         if (ccu && plan.aligned) {
@@ -430,7 +430,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             nextCarry = aligned->nextCarry;
             constexpr uint64_t limit = UINT64_MAX - kExportCarryWords * sizeof(uint64_t);
             const bool validNext = !(nextCarry & 63) && nextCarry <= limit;
-            badCarry = !fastPublish || !exportOnly || listRows != 4 || groups != 4 ||
+            badCarry = !fastPublish || ccu->worker_count != 6 || !exportOnly || listRows != 4 || groups != 4 ||
                 (prevCarry & 63) || prevCarry > limit || !validNext ||
                 bool(prevCarry) != (round != firstRound) || bool(nextCarry) != (round + 1 < endRound) ||
                 (prevCarry && prevCarry == nextCarry);

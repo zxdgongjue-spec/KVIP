@@ -13,7 +13,7 @@ import pytest
 GUARD = Path(__file__).parent / "support/b16_seed_guard.sh"
 
 
-@pytest.mark.parametrize("legacy,mode", [(True, "post-ccu"), (False, "post-ccu"), (False, "flow-ccu")])
+@pytest.mark.parametrize("legacy,mode", [(True, "post-ccu"), (False, "post-ccu"), (False, "flow-ccu"), (False, "scale-ccu")])
 def test_archive_existing_post_run_without_device_or_recomparison(tmp_path, legacy, mode):
     from b16_ccu_probe import FOCUSED_SUITES, POST_CCU_LEGACY_ARMS
 
@@ -297,7 +297,7 @@ b16_run_ccu_worker . 0 "$arm" service 1234 ignored || rc=$?
     assert not list(tmp_path.glob("*.attempt1.*"))
 
 
-@pytest.mark.parametrize("scope", ["per_arm", "shared_run", "external", "targeted", "split-first", "mix-ccu", "post-ccu", "flow-ccu"])
+@pytest.mark.parametrize("scope", ["per_arm", "shared_run", "external", "targeted", "split-first", "mix-ccu", "post-ccu", "flow-ccu", "scale-ccu"])
 def test_runner_connects_all_arms_to_same_address_and_correct_process(tmp_path, scope):
     runner = GUARD.parent.parent / "b16_ccu.sh"
     source = runner.read_text()
@@ -323,12 +323,13 @@ if sys.argv[1] == "run":
     assert sys.argv[sys.argv.index("--physical-device")+1] == "4"
     print("ACTIVE_NPU=4 logical_device=0 free_GiB=91.01")
     output = Path(sys.argv[sys.argv.index("--out") + 1])
-    if ("--post-ccu" in sys.argv or "--flow-ccu" in sys.argv) and output.stem == "historical-ccu" and not output.with_suffix(".attempt1.log").exists():
+    if set(sys.argv).intersection(("--post-ccu", "--flow-ccu", "--scale-ccu")) and output.stem == "historical-ccu" and not output.with_suffix(".attempt1.log").exists():
         print(os.environ["ROLLBACK"])
         raise RuntimeError(os.environ["TASK_KILL"].split(": ", 1)[1])
     output.write_text(json.dumps(dict(address=address, pid=peer_pid, seed="--cpu-pull-seed" in sys.argv,
                                       targeted="--targeted" in sys.argv, split="--split-first" in sys.argv,
                                       mix="--mix-ccu" in sys.argv, post="--post-ccu" in sys.argv, flow="--flow-ccu" in sys.argv,
+                                      scale="--scale-ccu" in sys.argv,
                                       historical="--historical" in sys.argv)))
     print("FIXTURE_DDR_READY backend=cpu_pull pages=1 source_closed=1")
     print("OPERATOR arm=aiv")
@@ -366,8 +367,8 @@ standard_arms=(aiv ccu)
             assert (run / scope).is_file() and not (run / "optimized").exists()
         records = [json.loads((run / f"{name}.json").read_text()) for name in files]
         assert result.stdout.count("ACTIVE_NPU=4 logical_device=0 free_GiB=91.01") == len(files)
-        assert result.stdout.count("CCU_INIT_RETRY arm=historical-ccu ") == int(scope in ("post-ccu", "flow-ccu"))
-        assert result.stdout.count("HOST_MEMORY scope=cgroup ") == (len(files) if scope in ("post-ccu", "flow-ccu") else 0)
+        assert result.stdout.count("CCU_INIT_RETRY arm=historical-ccu ") == int(scope in ("post-ccu", "flow-ccu", "scale-ccu"))
+        assert result.stdout.count("HOST_MEMORY scope=cgroup ") == (len(files) if scope in ("post-ccu", "flow-ccu", "scale-ccu") else 0)
         first = records[0]
         assert len({r["address"] for r in records}) == 1
         pids = {r["pid"] for r in records}
@@ -375,6 +376,7 @@ standard_arms=(aiv ccu)
         assert all(r["seed"] == isolated and r["targeted"] == (scope == "targeted")
                    and r["split"] == (scope == "split-first") and r["mix"] == (scope == "mix-ccu")
                    and r["post"] == (scope == "post-ccu") and r["flow"] == (scope == "flow-ccu")
+                   and r["scale"] == (scope == "scale-ccu")
                    and r["historical"] == name.startswith("historical-") for r, name in zip(records, files))
         assert f"PEER_SETUP scope={'per_arm' if isolated else scope} address={first['address']}" in result.stdout
         if external:

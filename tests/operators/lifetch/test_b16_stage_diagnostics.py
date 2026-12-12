@@ -101,8 +101,8 @@ def test_device_events_only_use_recorded_descriptor_lanes(stripe):
         for r, start in enumerate([20, 30, 70, 85]) for q in queries]
 
 
-@pytest.mark.parametrize("aligned", [False, True])
-def test_post_chain_one_shared_join_and_zero_intermediate_stamps(aligned):
+@pytest.mark.parametrize("aligned,workers", [(False, 6), (True, 6), (False, 7)])
+def test_post_chain_one_shared_join_and_zero_intermediate_stamps(aligned, workers):
     trace = np.pad(np.tile(post_trace(), (5, 1, 1)), ((0, 0), (0, 0), (0, 7)))
     trace[:, :, 13:15] = trace[:, :, 3:5]
     profiles = []
@@ -110,13 +110,13 @@ def test_post_chain_one_shared_join_and_zero_intermediate_stamps(aligned):
         start = 210 + i * 10
         issued = [384, 384, 384, 384, 464][i] if aligned else 400
         p = ccu_profile(start, start+5, 320 if i == 4 else start+5, issued)
-        p[0]["ccu"].update(missions=6, reads_per_mission=64)
+        p[0]["ccu"].update(missions=workers, reads_per_mission=64)
         profiles.append((4*i, 4*i+4, p))
 
     def check():
         return diagnostic_report(trace, [100]*20, 4, 1.1, ccu_profiles=profiles, round_release_ticks=[200]*5,
                                  resolver_lookahead=True, worker_lookahead=True, mix_ccu=True, post_ccu=True,
-                                 post_stripe=True, post_chain=True, ccu_workers=6, post_aligned=aligned)
+                                 post_stripe=True, post_chain=True, ccu_workers=workers, post_aligned=aligned)
 
     report = check()
     assert report["all_get_done_bound_tick"] == 220
@@ -365,9 +365,10 @@ def test_post_finalizers_can_overlap_but_must_publish_before_ordered_joins():
             diagnostic_report(trace, [1, 8, 4, 0], 2, 1.1, **options)
 
 
-@pytest.mark.parametrize("workers,independent", [(4, False), (4, True), (6, True)])
+@pytest.mark.parametrize("workers,independent", [(4, False), (4, True), (6, True), (7, True)])
 def test_striped_post_all_q_stamps_and_active_workers(workers, independent):
-    profiles = [(0, 2, ccu_profile(146, 201, 222, 321)), (2, 4, ccu_profile(190, 196, 229, 0))]
+    reads = 385 if workers == 7 else 321
+    profiles = [(0, 2, ccu_profile(146, 201, 222, reads)), (2, 4, ccu_profile(190, 196, 229, 0))]
     for group, active in zip(profiles, (workers, 0)):
         group[2][0]["ccu"].update(missions=active, reads_per_mission=64)
     options = dict(ccu_profiles=profiles, round_release_ticks=[146, 190], resolver_lookahead=True, mix_ccu=True,
@@ -379,7 +380,7 @@ def test_striped_post_all_q_stamps_and_active_workers(workers, independent):
     trace[1, 0, 14] = trace[1, 0, 4]
 
     def check(**changes):
-        return diagnostic_report(trace, [321, 0, 0, 0], 2, 1.1, **dict(options, **changes))
+        return diagnostic_report(trace, [reads, 0, 0, 0], 2, 1.1, **dict(options, **changes))
 
     first, last = check()["get_nodes"]
     assert first["active_ccu_workers"] == workers and last["active_ccu_workers"] == 0
@@ -389,7 +390,7 @@ def test_striped_post_all_q_stamps_and_active_workers(workers, independent):
     assert ("eligible_to_join_with_post_ticks" in first["producer_overlap"][0]) is not independent
     with pytest.raises(ValueError, match="Striped Post"):
         check(post_ccu=False)
-    if workers == 6:
+    if workers in (6, 7):
         with pytest.raises(ValueError, match="independent streams"):
             check(worker_lookahead=False)
     for q in range(4):
@@ -407,9 +408,9 @@ def test_striped_post_all_q_stamps_and_active_workers(workers, independent):
         check()
 
 
-@pytest.mark.parametrize("workers", [4, 6])
+@pytest.mark.parametrize("workers", [4, 6, 7])
 def test_striped_loads_include_only_one_partial_wave(workers):
-    for n in [0, 1, 63, 64, 65, 255, 256, 257, 383, 384, 385, 2953, 2981, 2830, 3271, 2464, 32768]:
+    for n in [0, 1, 63, 64, 65, 255, 256, 257, 383, 384, 385, 447, 448, 449, 2953, 2981, 2830, 3271, 2464, 32768]:
         expected = [0] * workers
         for i in range(n):
             expected[i // 64 % workers] += 1

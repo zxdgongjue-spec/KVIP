@@ -211,11 +211,11 @@ uint64_t V2OutputSlot(int32_t* pages, uint32_t slot, uint32_t base, uint32_t ste
 #include "post_publish_test.h"
 #include "prefill_post.h"
 
-void CheckPrefillPost() {
+void CheckPrefillPost(uint32_t workers) {
     constexpr uint32_t cap = 32768, bytes = 656, page = 128 * bytes, entries = 257;
     constexpr uint64_t marker = 0xfedcba98a1234567ULL;
-    const auto layout = lifetch_stripe::Make(6, cap);
-    const uint32_t words = layout.Body(6);
+    const auto layout = lifetch_stripe::Make(workers, cap);
+    const uint32_t words = layout.Body(workers);
     std::vector<uint64_t> mem(words + 32, marker);
     auto desc = mem.data() + 8 + ((-uintptr_t(mem.data()) & 63U) / 8U);
     alignas(64) uint64_t status[17]{};
@@ -244,7 +244,7 @@ void CheckPrefillPost() {
     a.token_bytes = bytes;
     a.tokens_per_block = 128;
     a.wave_reads = 64;
-    a.worker_count = 6;
+    a.worker_count = workers;
     a.pipeline_prime_waves = 1;
     for (uint32_t i = 0; i < entries; ++i) {
         table[i] = a.remote_region_base + (entries - i - 1) * page;
@@ -266,21 +266,25 @@ void CheckPrefillPost() {
         const uint32_t total = bad == UINT64_MAX ? n : 0;
         assert(status[0] == kvaf::ccu::kCcuResolveStatusMagic && status[1] == ++sequence);
         assert(status[2] == (bad == UINT64_MAX ? 0U : 7U) && status[3] == bad);
-        assert(status[4] == total && status[5] == std::min(6U, (total + 63) / 64));
+        assert(status[4] == total && status[5] == std::min(workers, (total + 63) / 64));
         for (unsigned i = 6; i < 16; ++i) assert(!status[i]);
         assert(desc[-1] == marker && desc[words + 1] == marker && status[16] == marker);
-        assert(desc[words] == 1 && desc[6 * 144] == (bad == UINT64_MAX ? 1U : 2U));
-        unsigned counts[6]{};
+        assert(desc[words] == 1 && desc[workers * 144] == (bad == UINT64_MAX ? 1U : 2U));
+        std::vector<unsigned> counts(workers);
         for (unsigned i = 0; i < total; ++i) {
-            const unsigned w = i / 64 % 6;
+            const unsigned w = i / 64 % workers;
             const unsigned p = layout.Pair(w, desc[w * 144 + 6], counts[w]++);
             assert(desc[p] == a.output_base + dst[i] * bytes);
             assert(desc[p + 1] == a.registered_remote_base + table[index[i]] - a.remote_region_base + offset[i]);
         }
-        for (unsigned w = 0; w < 6; ++w) {
+        for (unsigned w = 0; w < workers; ++w) {
             const auto h = desc + w * 144;
-            assert(h[6] == counts[w]);
-            if (!counts[w]) for (unsigned j = 0; j < 8; ++j) assert(!h[j]);
+            const auto body = desc + layout.Body(w);
+            const auto n = counts[w];
+            assert(h[0] == (n >= 128 ? uintptr_t(body) : 0) && h[1] == (n >= 64));
+            assert(h[2] == (n % 64 >= 16 ? uintptr_t(body + layout.sub) : 0) && h[3] == (n % 64 >= 16));
+            assert(h[4] == (n % 16 ? uintptr_t(body + layout.rem) : 0) && h[5] == (n % 16 != 0));
+            assert(h[6] == n && h[7] == (n ? uintptr_t(desc + workers * 144) : 0));
         }
     };
     for (uint32_t n : {cap, 14499U, 2953U, 2981U, 2830U, 3271U, 2464U, 0U, 31U}) run(n);
@@ -700,7 +704,8 @@ int main() {
     CheckScoreActiveMask();
     CheckPostCcu();
     CheckFastPublish();
-    CheckPrefillPost();
+    CheckPrefillPost(6);
+    CheckPrefillPost(7);
     CheckUnorderedExport();
     CheckPersistentRounds();
     CheckPreResolvedExport();

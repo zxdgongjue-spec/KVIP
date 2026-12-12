@@ -8,7 +8,7 @@ probe="$support/b16_ccu_probe.py"
 source "$support/b16_seed_guard.sh"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 usage() {
-    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --mix-ccu PHYSICAL_NPU | --post-ccu PHYSICAL_NPU | --flow-ccu PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR | --archive RUN_DIR" >&2
+    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --mix-ccu PHYSICAL_NPU | --post-ccu PHYSICAL_NPU | --flow-ccu PHYSICAL_NPU | --scale-ccu PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR | --archive RUN_DIR" >&2
     exit 2
 }
 find_python() {
@@ -27,7 +27,9 @@ find_python() {
 b16_archive_post() (
     local folder=$1 parent=${1%/*} archive scratch file
     local files=(run.log compare.json post-ccu "${post_ccu_arms[@]/%/.json}")
-    if [[ -f $folder/flow-ccu ]]; then
+    if [[ -f $folder/scale-ccu ]]; then
+        files=(run.log compare.json scale-ccu "${scale_ccu_arms[@]/%/.json}")
+    elif [[ -f $folder/flow-ccu ]]; then
         files=(run.log compare.json flow-ccu "${flow_ccu_arms[@]/%/.json}")
     fi
     if [[ -s "$folder/trace.json" ]]; then files+=(trace.json); fi
@@ -67,6 +69,7 @@ optimized_arms=("${persistent_arms[@]}" ccu-persistent4-8-8 ccu-persistent4-16 c
 targeted_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-early4 ccu-worker4 ccu-early-worker4 ccu-early-worker4-wide)
 split_first_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-split-first4 ccu-rolling4 ccu-split-first4-rolling)
 mix_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-split-first4 ccu-mix4 ccu-mix4-tail ccu-mix4-tail-rolling)
+scale_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-post6-overlap ccu-post6-balance ccu-post7-overlap ccu-post7-balance ccu-post7-pivot)
 flow_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-post6-publish ccu-post6-fastchain ccu-post6-overlap ccu-post6-gsa8 ccu-post6-flow ccu-post6-credit16)
 post_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-mix4-tail ccu-mix4-tail-rolling ccu-post4-tail ccu-post4-tail-rolling ccu-post4-stripe ccu-post4-stream ccu-post6-stream ccu-post6-chain ccu-post6-reset ccu-post6-rotate ccu-post6-publish ccu-post6-fastchain ccu-post6-align)
 mode=
@@ -84,6 +87,10 @@ case ${1:-} in
         fi
         [[ -d "$prior" ]] || { echo "Run directory missing: $prior" >&2; exit 1; }
         prior=$(cd "$prior" && pwd)
+        if [[ -e $prior/scale-ccu && ( ! -s $prior/scale-ccu || -e $prior/post-ccu || -e $prior/flow-ccu ) ]]; then
+            echo "Missing or ambiguous scale suite marker" >&2
+            exit 1
+        fi
         if [[ -e $prior/flow-ccu && ( ! -s $prior/flow-ccu || -e $prior/post-ccu ) ]]; then
             echo "Missing or ambiguous flow suite marker" >&2
             exit 1
@@ -100,7 +107,10 @@ case ${1:-} in
         fi
         archived_arms=("${standard_arms[@]}")
         report=compare
-        if [[ -f "$prior/flow-ccu" ]]; then
+        if [[ -f "$prior/scale-ccu" ]]; then
+            archived_arms=("${scale_ccu_arms[@]}")
+            report=compare-scale-ccu
+        elif [[ -f "$prior/flow-ccu" ]]; then
             archived_arms=("${flow_ccu_arms[@]}")
             report=compare-flow-ccu
         elif [[ -f "$prior/post-ccu" ]]; then
@@ -163,14 +173,14 @@ case ${1:-} in
         export CCU_LIFETCH_INPUT="$snapshot"
         echo "RESUME previous=$prior physical_NPU=$card snapshot=$snapshot"
         ;;
-    --optimize|--audit|--root-cause|--persistent|--optimized|--targeted|--split-first|--mix-ccu|--post-ccu|--flow-ccu) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
+    --optimize|--audit|--root-cause|--persistent|--optimized|--targeted|--split-first|--mix-ccu|--post-ccu|--flow-ccu|--scale-ccu) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
     [0-7]) [[ $# == 1 ]] || usage; card=$1 ;;
     *) usage ;;
 esac
 mkdir -p "$work"
 run=$(mktemp -d "$work/b16-lifetch-ccu-npu$card.XXXXXX")
 echo "RUN_LOG=$run/run.log"
-if [[ $mode == --post-ccu || $mode == --flow-ccu ]]; then
+if [[ $mode == --post-ccu || $mode == --flow-ccu || $mode == --scale-ccu ]]; then
     exec 8>&1 9>&2
     exec > >(tee "$run/run.log" && touch "$run/.logged") 2>&1
     archive_run=1
@@ -242,7 +252,7 @@ fi
 export TASK_QUEUE_ENABLE=0
 stage=card
 export ASCEND_RT_VISIBLE_DEVICES="$card"
-if [[ $mode == --post-ccu || $mode == --flow-ccu ]]; then
+if [[ $mode == --post-ccu || $mode == --flow-ccu || $mode == --scale-ccu ]]; then
     "$py" "$support/b16_card_probe.py" "$card" "$run/soc"
 else
     "$py" "$support/b16_card_probe.py" "$card"
@@ -281,7 +291,8 @@ if [[ $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
     if [[ $mode == --*-ccu ]]; then
         ccu_patches+=(kvaf-ccu-tail kvaf-ccu-mix-device kvaf-ccu-mix-host kvaf-ccu-die-init kvaf-ccu-split-entry kvaf-ccu-post-stripe kvaf-ccu-post-chain)
     fi
-    if [[ $mode == --flow-ccu ]]; then ccu_patches+=(kvaf-ccu-post-flow); fi
+    if [[ $mode == --flow-ccu || $mode == --scale-ccu ]]; then ccu_patches+=(kvaf-ccu-post-flow); fi
+    if [[ $mode == --scale-ccu ]]; then ccu_patches+=(kvaf-ccu-post-scale); fi
     for name in "${ccu_patches[@]}"; do
         patch="$repo/scripts/patches/$name.patch"
         git -C "$src" apply "$patch"
@@ -328,7 +339,7 @@ if ! cmake -S "$src" -B "$build" "-DCMAKE_BUILD_TYPE=Release" "-DPython_EXECUTAB
 fi
 export PYTHONPATH="$build/python:$PYTHONPATH"
 
-if [[ $mode == --post-ccu || $mode == --flow-ccu ]]; then
+if [[ $mode == --post-ccu || $mode == --flow-ccu || $mode == --scale-ccu ]]; then
     # The compiler and donor expansion must finish before a peer or a worker
     # holding a torch.npu context starts. Neither stage is part of graph timing.
     b16_prepare_post() {
@@ -386,7 +397,11 @@ if [[ $mode == --optimize ]]; then
     args+=(--diagnostics)
 elif [[ $mode == --optimized || $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
     touch "$run/${mode#--}"
-    if [[ $mode == --flow-ccu ]]; then
+    if [[ $mode == --scale-ccu ]]; then
+        arms=("${scale_ccu_arms[@]}")
+        printf '%s\n' "${arms[@]}" >"$run/scale-ccu"
+        args+=(--scale-ccu)
+    elif [[ $mode == --flow-ccu ]]; then
         arms=("${flow_ccu_arms[@]}")
         printf '%s\n' "${arms[@]}" >"$run/flow-ccu"
         args+=(--flow-ccu)
@@ -432,7 +447,7 @@ for key in "${arms[@]}"; do
     if ((audit_operator)); then arm_args+=(--audit-log "$run/$key.log"); fi
     if [[ $key != "$arm" ]]; then arm_args+=(--historical); fi
     records+=("$run/$key.json")
-    if [[ $mode == --post-ccu || $mode == --flow-ccu ]]; then
+    if [[ $mode == --post-ccu || $mode == --flow-ccu || $mode == --scale-ccu ]]; then
         "$py" -S "$support/b16_memory.py" before "$run/$key.memory.json" || true
     fi
     if [[ $cpu_pull_seed == ON ]]; then
@@ -445,20 +460,20 @@ for key in "${arms[@]}"; do
     runner=("$py")
     deadline=0
     # A stalled device memory wait has no per-wait timeout on the 950.
-    if [[ $mode == --flow-ccu || $arm == ccu-persistent* || $arm == ccu-lookahead* || $arm == ccu-prepared* || $arm == ccu-early* || $arm == ccu-worker* || $arm == ccu-split-first* || $arm == ccu-rolling* || $arm == ccu-mix* || $arm == ccu-post* ]]; then
+    if [[ $mode == --flow-ccu || $mode == --scale-ccu || $arm == ccu-persistent* || $arm == ccu-lookahead* || $arm == ccu-prepared* || $arm == ccu-early* || $arm == ccu-worker* || $arm == ccu-split-first* || $arm == ccu-rolling* || $arm == ccu-mix* || $arm == ccu-post* ]]; then
         deadline=900
         if [[ $cpu_pull_seed == OFF ]]; then runner=(timeout --kill-after=10s 15m "$py"); fi
     fi
     probe_args=(-X faulthandler "$probe" run --arm "$arm" "${arm_args[@]}" --out "$run/$key.json")
     rc=0
-    if [[ $cpu_pull_seed == ON && ( $mode == --post-ccu || $mode == --flow-ccu ) && $arm == ccu* ]]; then
+    if [[ $cpu_pull_seed == ON && ( $mode == --post-ccu || $mode == --flow-ccu || $mode == --scale-ccu ) && $arm == ccu* ]]; then
         b16_run_ccu_worker "$run" "$deadline" "$key" "$service" "$port" "$py" "${probe_args[@]}" || rc=$?
     else
         if [[ $cpu_pull_seed == ON ]]; then runner=(b16_run_seed_worker "$run" "$deadline" "$py"); fi
         "${runner[@]}" "${probe_args[@]}" >"$run/$key.log" 2>&1 || rc=$?
     fi
     if ((rc != 0)) && [[ $cpu_pull_seed == ON ]]; then b16_stop_owned_peer; fi
-    if [[ $mode == --post-ccu || $mode == --flow-ccu ]]; then
+    if [[ $mode == --post-ccu || $mode == --flow-ccu || $mode == --scale-ccu ]]; then
         "$py" -S "$support/b16_memory.py" after "$run/$key.memory.json" || true
     fi
     if ((rc == 0)); then
@@ -482,7 +497,7 @@ for key in "${arms[@]}"; do
             if [[ -r "$peer_log" ]]; then tail -30 "$peer_log" >&2; fi
         fi
         if [[ -r "$run/$key.log" ]]; then tail -60 "$run/$key.log" >&2; fi
-        if [[ $mode == --post-ccu || $mode == --flow-ccu ]]; then b16_ccu_driver_detail "$run/$key.log" "$run/${mode#--}" >&2 || true; fi
+        if [[ $mode == --post-ccu || $mode == --flow-ccu || $mode == --scale-ccu ]]; then b16_ccu_driver_detail "$run/$key.log" "$run/${mode#--}" >&2 || true; fi
         echo "FAILED arm=$key rc=$rc LOG=$run/$key.log RUN_LOG=$run/run.log" >&2
         exit "$rc"
     fi
@@ -518,10 +533,10 @@ PYTHON
 fi
 "$py" "$probe" "${compare_args[@]}"
 stage=trace
-if [[ ( $mode == --post-ccu || $mode == --flow-ccu ) && -s $run/compare.json ]]; then
+if [[ ( $mode == --post-ccu || $mode == --flow-ccu || $mode == --scale-ccu ) && -s $run/compare.json ]]; then
     trace_records=("$run/historical-aiv.json" "$run/ccu-post6-stream.json" "$run/ccu-post6-publish.json"
                    "$run/ccu-post6-fastchain.json" "$run/ccu-post6-align.json")
-    if [[ $mode == --flow-ccu ]]; then trace_records=("${records[@]}"); fi
+    if [[ $mode == --flow-ccu || $mode == --scale-ccu ]]; then trace_records=("${records[@]}"); fi
     if "$py" -S "$support/b16_trace_export.py" --out "$run/trace.json" "${trace_records[@]}"; then
         echo "PROFILE_TRACE=$run/trace.json replay=3 first_score_aligned=1 display_ticks_per_us=1000"
     else
@@ -529,7 +544,7 @@ if [[ ( $mode == --post-ccu || $mode == --flow-ccu ) && -s $run/compare.json ]];
     fi
 fi
 echo "COMPLETE RUN_LOG=$run/run.log"
-if [[ ${archive_run:-0} == 1 && ( $mode == --post-ccu || $mode == --flow-ccu ) ]]; then
+if [[ ${archive_run:-0} == 1 && ( $mode == --post-ccu || $mode == --flow-ccu || $mode == --scale-ccu ) ]]; then
     stage=archive
     # Flush the final comparison before packaging. Keep the large snapshots,
     # live ledger, peer files and build trees out of the result bundle.

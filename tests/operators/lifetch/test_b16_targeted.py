@@ -10,8 +10,8 @@ import pytest
 
 from b16_ccu_probe import (FLOW_CCU_ARMS, FLOW_CCU_PREFILLED, MIX_CCU_ARMS, MIX_CCU_PATCHES,
                            POST_CCU_ARMS, POST_CCU_LEGACY_ARMS, POST_CCU_PAIRS, POST_CCU_STRIPED,
-                           Probe, SPLIT_FIRST_ARMS, TARGETED_ARMS, compare_audit, mix_entries,
-                           post_partitions, read_ccu_ready, read_graph_order)
+                           SCALE_CCU_ARMS, SCALE_CCU_PREFILLED, Probe, SPLIT_FIRST_ARMS, TARGETED_ARMS,
+                           compare_audit, mix_entries, post_partitions, read_ccu_ready, read_graph_order)
 from b16_targeted_report import targeted_report
 from b16_stage_diagnostics import striped_worker_reads
 from reporting import timing_summary
@@ -41,7 +41,9 @@ def _flow_transport(probe, key):
     order = "ABBA" * 5
     delayed = [0, 53801, 108004, 157542, 209415]
     result = dict(order=order, delayed_ticks=delayed)
-    durations = {"ccu-post6-fastchain": (130, 150), "ccu-post6-flow": (120, 162), "ccu-post6-credit16": (150, 154)}[key]
+    durations = {"ccu-post6-fastchain": (130, 150), "ccu-post6-flow": (120, 162), "ccu-post6-credit16": (150, 154),
+                 "ccu-post6-overlap": (440, 445), "ccu-post6-balance": (416, 442),
+                 "ccu-post7-overlap": (390, 422), "ccu-post7-balance": (377, 399), "ccu-post7-pivot": (365, 374)}[key]
     for letter, mode, duration in zip("AB", ("open", "delayed"), durations):
         starts = [1000000 * (i + 1) for i, item in enumerate(order) if item == letter]
         offsets = delayed if letter == "B" else [0] * 5
@@ -52,10 +54,11 @@ def _flow_transport(probe, key):
 
 
 def targeted_records(monkeypatch, arms=TARGETED_ARMS):
-    flow = arms == FLOW_CCU_ARMS
-    post = arms == POST_CCU_ARMS or flow
+    scale = arms == SCALE_CCU_ARMS
+    gated = arms == FLOW_CCU_ARMS or scale
+    post = arms == POST_CCU_ARMS or gated
     counts = [2000] * 7 + [499] + [0] * 12
-    if flow:
+    if gated:
         counts = [441, 958, 564, 990, 565, 1171, 443, 802, 548, 848, 421, 1013, 927, 771, 1036, 537, 564, 443, 421, 1036]
     elif arms == POST_CCU_ARMS:
         counts[7], counts[8] = counts[8], counts[7]
@@ -66,7 +69,9 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
     for i, key in enumerate(arms):
         arm = key.removeprefix("historical-")
         p = Probe(arm)
-        if flow:
+        if scale:
+            p.enable_scale_suite()
+        elif gated:
             p.enable_flow_suite()
         r = deepcopy(controls.get(key, template))
         r["identity"].update(group=7, batch=20, donors=list(range(16)) + [2, 6, 10, 14],
@@ -98,9 +103,12 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
             if post:
                 r["post_ccu"] = p.post_ccu
                 r["post_stripe"] = p.post_stripe
-                if flow:
+                if gated:
                     r.update(post_overlap=p.post_overlap, post_gsa8=p.post_gsa8)
                     r["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-post-flow"] = "c"*64
+                    if scale:
+                        r["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-post-scale"] = "d"*64
+                        r["post_pivot"] = p.post_pivot
                 r.update(post_chain=p.post_chain, post_rotate=p.post_rotate, combined_reset=p.combined_reset,
                          fast_publish=p.fast_publish, post_aligned=p.post_aligned)
                 if p.prefilled or key == "historical-aiv":
@@ -114,7 +122,7 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                     aligned = dict(probe, group_reads=lengths["aligned"], ledger_mode="reused")
                     if p.prefill_whole:
                         probe["whole"] = dict(probe, group_reads=lengths["whole"], gates_open=1, ledger_mode="reused")
-                    if p.prefilled and flow:
+                    if p.prefilled and gated:
                         r["transport_probe"] = _flow_transport(probe, key)
                     elif p.prefilled:
                         probe["aligned"] = aligned
@@ -149,23 +157,29 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                     if p.post_chain:
                         r["ccu_ready"].update(post_chain=1, post_rotate=int(p.post_rotate),
                                               mix_count=980 if p.post_rotate else 970)
-                        r["graph_order"].update(missions_per_graph=6, joins_per_graph=1,
+                        r["graph_order"].update(missions_per_graph=p.ccu_workers, joins_per_graph=1,
                                                 chain_captures=4 if p.prefilled else 2)
-                        if flow:
+                        if gated:
                             r["ccu_ready"].update(post_overlap=int(p.post_overlap), post_gsa8=int(p.post_gsa8),
-                                                  **mix_entries(True, p.rolling_cke, 6, True, False,
-                                                                p.post_overlap, p.post_gsa8))
-                            if key in FLOW_CCU_PREFILLED:
+                                                  **mix_entries(True, p.rolling_cke, p.ccu_workers, True,
+                                                                p.post_rotate, p.post_overlap, p.post_gsa8,
+                                                                p.post_pivot))
+                            if scale:
+                                r["ccu_ready"].update(post_step=p.post_step, post_pivot=int(p.post_pivot))
+                            if p.prefilled:
                                 r["graph_order"].update(mix_leases=15, chain_captures=3)
                         if p.fast_publish:
                             lengths = post_partitions(counts)["aligned" if p.post_aligned else "rows"]
                             r["post_headers"] = [
-                                [dict(sequence=step + 3, reads=n, active_workers=min(6, (n + 63) // 64),
-                                      worker_reads=striped_worker_reads(n, 6))
+                                [dict(sequence=step + 3, reads=n, active_workers=min(p.ccu_workers, (n + 63) // 64),
+                                      worker_reads=striped_worker_reads(n, p.ccu_workers))
                                  for n in (lengths if step < 10 else [0] * 5)] for step in range(11)]
                     if p.post_stripe:
                         r["graph_order"]["post_stripe"] = 1
                     for report in r["diagnostic_samples"]:
+                        if scale and p.post_chain:
+                            report["worker_finish_bound_ticks"] = [
+                                report["all_get_done_bound_tick"] - i - 1 for i in range(p.ccu_workers)]
                         for node in report["get_nodes"]:
                             node["resolver_scope"] = "post_finalize" if p.post_ccu else "mix_full_leader"
                             if p.post_chain:
@@ -694,6 +708,116 @@ def test_flow_rejects_missing_ledger_or_incorrect_release_evidence(monkeypatch):
         flow["open"][field].reverse()
     with pytest.raises(ValueError, match="ABBA"):
         _flow_get(records, counts)
+
+
+def test_scale_report_verifies_rotated_loads_and_compares_all_prefilled_programs(monkeypatch, tmp_path):
+    records = targeted_records(monkeypatch, SCALE_CCU_ARMS)
+    runner = Path(__file__).with_name("b16_ccu.sh")
+    (tmp_path / "scale-ccu").write_text("\n".join(records) + "\n")
+    base, six, seven, balanced, pivot = SCALE_CCU_PREFILLED
+    totals = {base: [2560, 2560, 2478, 2375, 2286, 2240], six: [2389, 2368, 2432, 2469, 2409, 2432],
+              seven: [2240, 2240, 2133, 2080, 1966, 1920, 1920], balanced: [2055, 2085, 2112, 2062, 2057, 2080, 2048]}
+    totals[pivot] = totals[balanced]
+    pairs = {(six, base), (seven, base), (balanced, base), (balanced, six), (balanced, seven),
+             (pivot, balanced), (pivot, base)}
+    for key, record in records.items():
+        (tmp_path / f"{key}.json").write_text(json.dumps(record))
+    for command in ("--compare", "--resume"):
+        proc = subprocess.run(["bash", str(runner), command, str(tmp_path)], capture_output=True, text=True,
+                              env=dict(os.environ, PEER_REPLAY_PYTHON=sys.executable))
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.count("SCALE_CCU_PLAN arm=") == len(SCALE_CCU_ARMS)
+        assert proc.stdout.count("SCALE_CCU_STEP arm=") == len(pairs)
+        assert proc.stdout.count("SCALE_CCU_GATE arm=") == len(totals)
+        assert proc.stdout.count("SCALE_CCU_GET_DELTA ") == 2 * len(pairs)
+        for key, ref in pairs:
+            assert f"SCALE_CCU_STEP arm={key} reference={ref} " in proc.stdout
+            for mode in ("open", "delayed"):
+                assert f"SCALE_CCU_GET_DELTA mode={mode} arm={key} reference={ref} " in proc.stdout
+        for key, values in totals.items():
+            plan = next(line for line in proc.stdout.splitlines() if line.startswith(f"SCALE_CCU_PLAN arm={key} "))
+            assert f"post_pivot={int(key == pivot)} " in plan
+            assert f"planned_reads_per_worker={','.join(map(str, values))} " in plan
+            assert f"max_planned_worker_reads={max(values)}" in plan
+    report = json.loads((tmp_path / "compare.json").read_text())["scale_ccu"]
+    assert tuple(report["timing"]) == SCALE_CCU_ARMS
+    assert proc.stdout.count("SCALE_CCU_REPLAY arm=") == len(SCALE_CCU_ARMS)
+    for key in SCALE_CCU_ARMS:
+        values = report["timing"][key]["samples_us"]
+        assert len(values) == 10
+        assert report["replay_split"][key] == pytest.approx(dict(
+            first_us=values[0], later_mean_us=sum(values[1:])/9, later_p50_us=sorted(values[1:])[4]))
+    assert set(report["producer_swimlanes"]) == {"historical-aiv", *SCALE_CCU_PREFILLED}
+    assert "post_pairs" not in report and "flow_get" not in report
+    for key, values in totals.items():
+        timeline, geom = report["timelines"][key], report["geometry"][key]
+        assert timeline["missions"] == len(values) == geom["workers"]
+        assert timeline["median_worker_spread_ticks"] == len(values) - 1
+        assert timeline["median_last_worker_to_join_ticks"] == 1
+        assert len(timeline["median_worker_finish_bound_ticks"]) == len(values)
+        assert timeline["joins"] == 1 and timeline["post_overlap"] == 1
+        assert timeline["clean_headers_checked"] == 10 and timeline["retained_headers_checked"] == 1
+        assert timeline["post_rotate"] == int(key in (six, balanced, pivot))
+        assert timeline["post_step"] == geom["post_step"] == {six: 1, balanced: 3, pivot: 3}.get(key, 0)
+        assert timeline["post_pivot"] == geom["post_pivot"] == int(key == pivot)
+        if key in (balanced, pivot):
+            # Rotation by three puts each partial wave on a different physical worker.
+            tails = [idx for row in timeline["planned_worker_reads_per_group"]
+                     for idx, reads in enumerate(row) if reads % 64]
+            assert tails == [4, 1, 3, 0, 5]
+        assert timeline["planned_reads_per_worker"] == values and timeline["max_planned_worker_reads"] == max(values)
+        assert timeline["total_reads_per_group"] == [2953, 2981, 2830, 3271, 2464]
+        assert geom["min_observed_score_aivs_per_round"] == [64, 48, 48, 48, 48]
+    for field in ("producer_stages", "producer_comparisons", "comparisons", "first_get_contrasts"):
+        assert all(ref in report[field][key] for key, ref in pairs)
+    assert report["post_steps"][balanced]["reference"] == base
+    assert report["post_steps"][pivot]["reference"] == balanced
+    assert report["comparisons"][pivot][balanced]["delta_mean_us"] == pytest.approx(-10)
+    control = report["scale_get"]
+    assert set(control["timing"]) == set(totals)
+    assert control["same_ledger"] and control["same_source"]
+    for mode, reduction in (("open", -13), ("delayed", -23)):
+        deltas = {(d["candidate"], d["reference"]): d["delta_mean_us"] for d in control["mode_comparisons"][mode]}
+        assert set(deltas) == pairs and deltas[balanced, seven] == reduction
+        assert deltas[pivot, balanced] == (-12 if mode == "open" else -25)
+        assert deltas[pivot, base] == (-75 if mode == "open" else -71)
+
+
+def test_scale_rejects_incomplete_or_mismatched_evidence(monkeypatch):
+    records = targeted_records(monkeypatch, SCALE_CCU_ARMS)
+    audit = compare_audit(list(records.values()), SCALE_CCU_ARMS)
+    base, six, seven, balanced, pivot = SCALE_CCU_PREFILLED
+    with pytest.raises(ValueError, match="complete"):
+        targeted_report(audit, {k: v for k, v in records.items() if k != six}, scale_ccu=True)
+    for obj, field, bad, error in (
+            (audit["identity"]["targeted_sdk_patches_sha256"], "kvaf-ccu-post-scale", None, "patch"),
+            (audit["identity"]["targeted_sdk_patches_sha256"], "kvaf-ccu-post-flow", None, "patch"),
+            (records[base]["graph_order"], "mix_leases", 10, "GRAPH_MIX"),
+            (records["historical-aiv"], "post_pivot", None, "post_pivot"),
+            (records[pivot], "post_pivot", False, "post_pivot"),
+            (records[pivot]["ccu_ready"], "post_pivot", 0, "READY.post_pivot"),
+            (records[balanced]["ccu_ready"], "post_pivot", None, "READY.post_pivot"),
+            (records[pivot]["ccu_ready"], "mix_count", 0, "READY.mix_count"),
+            (records[pivot]["transport_probe"], "delayed", None, "prefilled"),
+            (records[balanced]["graph_order"], "missions_per_graph", 6, "GRAPH_ORDER"),
+            (records[balanced]["ccu_ready"], "mix_start", 3600, "READY.mix_start"),
+            (records[balanced]["ccu_ready"], "mix_count", 1005, "READY.mix_count"),
+            (records[six]["ccu_ready"], "post_rotate", 0, "READY.post_rotate"),
+            (records[balanced]["ccu_ready"], "post_step", 1, "READY.post_step"),
+            (records[seven]["ccu_ready"], "post_step", None, "READY.post_step"),
+            (records[balanced]["post_headers"][6][3], "worker_reads", [576, 576, 576, 519, 512, 512], "publication"),
+            (records[seven]["post_headers"][10][2], "worker_reads", [0] * 6, "publication"),
+            (records[seven]["diagnostic_samples"][1]["get_nodes"][2], "active_ccu_workers", 6, "worker"),
+            (records[seven]["diagnostic_samples"][0], "worker_finish_bound_ticks", [0]*7, "worker completion"),
+            (records[pivot]["diagnostic_samples"][2], "worker_finish_bound_ticks", [999999]*7, "worker completion"),
+            (records[seven]["transport_probe"]["delayed"], "ledger_sha256", "6"*64, "ledger"),
+            (records[balanced]["transport_probe"], "open", None, "prefilled")):
+        original = obj.pop(field)
+        if bad is not None:
+            obj[field] = bad
+        with pytest.raises(ValueError, match=error):
+            targeted_report(audit, records, scale_ccu=True)
+        obj[field] = original
 
 
 def test_prefilled_get_requires_paired_byte_evidence(monkeypatch):

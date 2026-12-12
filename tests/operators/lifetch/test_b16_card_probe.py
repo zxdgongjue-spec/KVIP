@@ -106,6 +106,7 @@ def test_targeted_cli_preflight_lifecycle_and_signals(runner, tmp_path, fault, c
 
 @pytest.mark.parametrize(("mode", "fault", "steps", "rc"), [
     ("--mix-ccu", "", ["init", "map", "finalize"], 78),
+    ("--scale-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--flow-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--post-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--post-ccu", "wrong_card", ["init", "map", "finalize"], 1),
@@ -125,7 +126,7 @@ def test_only_post_preflight_saves_soc_after_mapping(runner, tmp_path, mode, fau
     if rc != 78:
         assert f"FAILED stage=card rc={rc}" in output
     assert [path.read_text() for path in tmp_path.glob("*/soc")] == (
-        ["Ascend950DT"] if mode in ("--post-ccu", "--flow-ccu") and not fault else [])
+        ["Ascend950DT"] if mode in ("--post-ccu", "--flow-ccu", "--scale-ccu") and not fault else [])
 
 
 @pytest.mark.parametrize("fault", ["", "map", "wrong_card", "memory"])

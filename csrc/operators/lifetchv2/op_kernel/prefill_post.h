@@ -5,13 +5,14 @@
 // Untimed control only. The captured graph owns the workspace and columns.
 // Resolve the frozen ledger once and leave the trailing gate open for replay.
 namespace prefill_post {
-constexpr uint32_t kLanes = 256, kWorkers = 6, kCapacity = 32768;
+constexpr uint32_t kLanes = 256, kCapacity = 32768;
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void Build(
     const __gm__ kvaf::ccu::CcuResolveArgs* a, __ubuf__ uint32_t* failures) {
     constexpr uint32_t bytes = 656, pageBytes = 128 * bytes;
     const uint32_t tid = AscendC::Simt::GetThreadIdx();
-    const auto layout = lifetch_stripe::Make(kWorkers, kCapacity);
+    const uint32_t workers = a->worker_count == 7 ? 7U : 6U;
+    const auto layout = lifetch_stripe::Make(workers, kCapacity);
     const uint64_t base = a->desc_hbm_base, size = a->desc_hbm_bytes;
     // SDK and mix_snapshot validate these allocations, including the trailing
     // gate. Never use a malformed workspace to report an error.
@@ -19,8 +20,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void Build(
         size < 8 * layout.Body(0) || base > UINT64_MAX - size ||
         base + size > UINT64_MAX - 64 || a->status_hbm > UINT64_MAX - 128) return;
     auto desc = reinterpret_cast<__gm__ uint64_t*>(base);
-    const bool validArgs = size >= 8 * layout.Body(kWorkers) && a->wave_reads == 64 &&
-        a->worker_count == kWorkers && a->request_capacity == kCapacity &&
+    const bool validArgs = size >= 8 * layout.Body(workers) && a->wave_reads == 64 &&
+        a->worker_count == workers && a->request_capacity == kCapacity &&
         !a->resolver_blocks && !a->profile_enabled && !a->pipeline_stage &&
         a->pipeline_prime_waves == 1 && !a->ready_word && !a->sequence &&
         a->token_bytes == bytes && a->tokens_per_block == 128 &&
@@ -73,9 +74,9 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void Build(
     for (uint32_t lane = 1; lane < kLanes; ++lane)
         if (failures[lane] < failed) failed = failures[lane];
     const bool ok = failed == UINT32_MAX;
-    constexpr uint32_t stage2 = kWorkers * lifetch_stripe::prologue;
+    const uint32_t stage2 = workers * lifetch_stripe::prologue;
     uint64_t active = 0;
-    for (uint32_t w = 0; w < kWorkers; ++w) {
+    for (uint32_t w = 0; w < workers; ++w) {
         auto header = desc + w * lifetch_stripe::prologue;
         const uint32_t n = ok ? layout.Count(total, w) : 0;
         const uint64_t body = base + 8 * layout.Body(w);

@@ -115,7 +115,7 @@ void Check(uint32_t workers, const std::vector<uint32_t>& rows) {
 }  // namespace
 
 int main() {
-    for (uint32_t workers : {4U, 6U}) {
+    for (uint32_t workers : {4U, 6U, 7U}) {
         for (uint32_t n = 1; n <= 4; ++n) {
             auto split = [&](uint32_t total) {
                 std::vector<uint32_t> rows(n);

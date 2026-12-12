@@ -138,7 +138,7 @@ def test_mix_rejects_separate_resolver_stream():
         Capture(mix_ccu=True, post_ccu=True, resolver=None)
 
 
-@pytest.mark.parametrize("workers,fork,tail", [(4, None, 8192), (4, 3, 8192), (6, 3, 8192), (6, 3, 32768)])
+@pytest.mark.parametrize("workers,fork,tail", [(4, None, 8192), (4, 3, 8192), (6, 3, 8192), (6, 3, 32768), (7, 3, 32768)])
 @pytest.mark.parametrize("profile", [0, 1])
 def test_striped_post_forks_from_clear_and_checks_worker_workspace(workers, fork, tail, profile):
     f = Capture(capacities=(32768, 32768, 32768, 32768, tail), resolver=fork, mix_ccu=True,
@@ -167,7 +167,7 @@ def test_striped_post_forks_from_clear_and_checks_worker_workspace(workers, fork
                                1, 1, 1, 1, desc, size, status, status + 128, 0, capacity,
                                10, 10, 100, 656, 128, 64, workers, 0, profile, 0, 1, 0)
         assert len(f.pipeline.mix_snapshot(columns, profiling=profile)) == 192 * 5
-        if tail == 32768:
+        if tail == 32768 and workers == 6:
             assert len(f.pipeline.mix_snapshot(columns, profiling=profile, post_aligned=True)) == 192 * 5
             last = f.mix_args[f.pipeline.leases[-1]]
             valid = MIX_ARGS.unpack(last)
@@ -193,8 +193,8 @@ def test_striped_post_forks_from_clear_and_checks_worker_workspace(workers, fork
         f.pipeline.close()
 
 
-def test_stripe_requires_post_and_disjoint_fork_for_six_workers():
-    for workers, resolver, post in ((6, None, True), (5, 3, True), (4, None, False)):
+def test_stripe_requires_post_and_disjoint_fork_for_six_or_seven_workers():
+    for workers, resolver, post in ((6, None, True), (7, None, True), (8, 3, True), (5, 3, True), (4, None, False)):
         with pytest.raises(ValueError, match="Striped Post"):
             Capture(capacities=(32768,), resolver=resolver, mix_ccu=True, post_ccu=post,
                     post_stripe=True, ccu_workers=workers)

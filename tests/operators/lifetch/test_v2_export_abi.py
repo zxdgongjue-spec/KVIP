@@ -11,12 +11,40 @@ import pytest
 OPERATOR = Path(__file__).resolve().parents[3] / "csrc/operators/lifetchv2"
 
 
-def test_read_post_headers_uses_lease_status_and_w64_worker_slots():
+@pytest.mark.parametrize("workers", [6, 7])
+def test_post_worker_completion_bounds_are_per_stream_and_profile_only(workers):
+    from v2_bench import read_worker_bounds
+
+    data = (ctypes.c_uint64 * (16 + 2 * 17 * 8))()
+    args = [0] * 30
+    args[14] = (ctypes.addressof(data) + 63) & ~63
+    args[15] = args[14] + 128
+    args[24], args[26] = workers, 1
+    for i in range(workers):
+        ctypes.c_uint64.from_address(args[15] + (17 + i) * 64).value = 1200 - 10 * i
+
+    def copy(dst, capacity, src, size, mode):
+        assert mode == 2 and capacity == size == workers * 64
+        ctypes.memmove(dst, src, size)
+        return 0
+
+    assert read_worker_bounds(copy, args, workers, 1000) == [200 - 10 * i for i in range(workers)]
+    with pytest.raises(ValueError, match="stale"):
+        read_worker_bounds(copy, args, workers, 1200)
+    with pytest.raises(RuntimeError, match="stamp read"):
+        read_worker_bounds(lambda *args: 1, args, workers, 1000)
+    args[26] = 0
+    with pytest.raises(ValueError, match="profiled"):
+        read_worker_bounds(copy, args, workers, 1000)
+
+
+@pytest.mark.parametrize("workers", [6, 7])
+def test_read_post_headers_uses_lease_status_and_w64_worker_slots(workers):
     from v2_bench import read_post_headers
 
-    status = (ctypes.c_uint64 * 6)(0x4b56414643435552, 17, 0, 0, 557, 6)
-    headers = (ctypes.c_uint64 * (144 * 6))()
-    loads = [128, 128, 109, 64, 64, 64]
+    status = (ctypes.c_uint64 * 6)(0x4b56414643435552, 17, 0, 0, 557, workers)
+    headers = (ctypes.c_uint64 * (144 * workers))()
+    loads = [128, 128, 109, 64, 64, 64] if workers == 6 else [128, 109, 64, 64, 64, 64, 64]
     for i, n in enumerate(loads):
         headers[144 * i + 6] = n
     args = [0] * 12 + [ctypes.addressof(headers), ctypes.sizeof(headers), ctypes.addressof(status)]
@@ -26,10 +54,10 @@ def test_read_post_headers_uses_lease_status_and_w64_worker_slots():
         ctypes.memmove(dst, src, size)
         return 0
 
-    assert read_post_headers(copy, [args]) == [dict(sequence=17, reads=557, active_workers=6, worker_reads=loads)]
+    assert read_post_headers(copy, [args], workers) == [dict(sequence=17, reads=557, active_workers=workers, worker_reads=loads)]
     status[2] = 7
     with pytest.raises(AssertionError, match="publication"):
-        read_post_headers(copy, [args])
+        read_post_headers(copy, [args], workers)
     with pytest.raises(RuntimeError, match="publication"):
         read_post_headers(lambda *args: 1, [args])
 

@@ -24,7 +24,25 @@ POST_STRIDE = 6 * 64
 CARRY_WORDS = 8 + 2 * POST_STRIDE
 
 
-def read_post_headers(copy, leases):
+def read_worker_bounds(copy, lease, workers, origin):
+    """Diagnostic only. The final lease owns the post-mission stamp for each physical stream."""
+    # The second bank of 17 sync slots is unused by direct Post. The SDK
+    # appends a stamp to each worker's stream before recording its done event.
+    if (workers not in (6, 7) or lease[24] != workers or lease[25] or lease[26] != 1
+            or not lease[15] or lease[15] % 64 or lease[15] != lease[14] + 128):
+        raise ValueError("Expected a profiled Post lease with private CCU sync slots")
+    data = (ctypes.c_uint64 * (8 * workers))()
+    size = ctypes.sizeof(data)
+    rc = copy(data, size, lease[15] + 17 * 64, size, 2)
+    if rc:
+        raise RuntimeError(f"CCU worker completion stamp read failed ({rc})")
+    stamps = data[::8]
+    if any(t <= origin for t in stamps):
+        raise ValueError("Missing or stale CCU worker completion stamp")
+    return [t - origin for t in stamps]
+
+
+def read_post_headers(copy, leases, workers=6):
     """Inspect the published headers after the end event. Retain only counts and sequences."""
     def words(address, count):
         buf = (ctypes.c_uint64 * count)()
@@ -34,13 +52,15 @@ def read_post_headers(copy, leases):
             raise RuntimeError(f"Unable to read Post CCU publication ({rc})")
         return buf
 
+    if workers not in (6, 7):
+        raise ValueError("Expected six or seven W64 prologues")
     result = []
     for lease in leases:
-        # CcuResolveStatus and the six W64 prologues in this lease's HBM.
+        # CcuResolveStatus and the W64 prologues in this lease's HBM.
         magic, sequence, error, _, reads, active = words(lease[14], 6)
         if magic != 0x4b56414643435552 or error or not sequence:
             raise AssertionError("Missing or failed Post CCU publication")
-        headers = words(lease[12], 6 * 144)
+        headers = words(lease[12], workers * 144)
         result.append(dict(sequence=sequence, reads=reads, active_workers=active,
                            worker_reads=headers[6::144]))
     return result
@@ -342,12 +362,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     if split_first and (not persistent or not lookahead or early or prepared or size >= batch):
         raise ValueError("Split-first needs a complete first list and an event-ordered resolver")
     independent_workers = getattr(probe, "worker_lookahead", False)
-    if fast_publish and (not post_ccu or not post_stripe or not independent_workers or ccu_workers != 6):
-        raise ValueError("Fast publication requires six independent striped Post workers")
-    if post_aligned and (not fast_publish or not post_chain or not combined_reset or probe.post_rotate):
+    if fast_publish and (not post_ccu or not post_stripe or not independent_workers or ccu_workers not in (6, 7)):
+        raise ValueError("Fast publication requires six or seven independent striped Post workers")
+    if post_aligned and (ccu_workers != 6 or not fast_publish or not post_chain or not combined_reset or probe.post_rotate):
         raise ValueError("Aligned Post requires the fast non-rotating chain and combined reset")
-    if post_chain and (not post_stripe or batch != 20 or not independent_workers or ccu_workers != 6):
-        raise ValueError("Post chain requires five striped groups on six independent CCU workers")
+    if post_chain and (not post_stripe or batch != 20 or not independent_workers or ccu_workers not in (6, 7)):
+        raise ValueError("Post chain requires five striped groups on six or seven independent CCU workers")
     if combined_reset and not post_chain:
         raise ValueError("Combined reset requires the Post chain experiment")
     if early and (not lookahead or config.aic_count > 31 or not persistent):
@@ -389,8 +409,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                               else [ctypes.c_void_p] * 3 + [ctypes.c_uint32])
         clear_mix.restype = ctypes.c_int
         if getattr(probe, "prefilled", False):
-            gate_experiment = getattr(probe, "flow_suite", False)
-            if not post_stripe or ccu_workers != 6 or combined_reset != gate_experiment:
+            gate_experiment = getattr(probe, "flow_suite", False) or getattr(probe, "scale_suite", False)
+            if not post_stripe or ccu_workers not in (6, 7) or combined_reset != gate_experiment:
                 raise ValueError("Unexpected prefilled GET topology or reset mode")
             # A prefilled lease only needs the gate reset, even when the real
             # fused graph combines its row reset with the gate reset.
@@ -398,8 +418,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             prefill_clear.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint32]
             prefill_clear.restype = ctypes.c_int
             if gate_experiment:
-                if not post_chain or not fast_publish or post_aligned or probe.post_rotate:
-                    raise ValueError("Gate control requires five natural, unrotated fastchain leases")
+                if not post_chain or not fast_publish or post_aligned or (probe.post_rotate and not probe.scale_suite):
+                    raise ValueError("Gate control requires five natural fastchain leases")
                 release_gates = bridge.lifetch_v2_release_mix_ccu
                 release_gates.argtypes = [ctypes.c_void_p] * 3
                 release_gates.restype = ctypes.c_int
@@ -1104,9 +1124,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 validate_gather(counts)
                 if post_leases is not None:
                     from b16_ccu_probe import check_post_headers
-                    published_headers = read_post_headers(copy, post_leases)
+                    published_headers = read_post_headers(copy, post_leases, ccu_workers)
                     previous = probe.post_headers[-1] if probe.post_headers else None
-                    check_post_headers(published_headers, previous, counts, post_aligned)
+                    check_post_headers(published_headers, previous, counts, post_aligned, ccu_workers)
                     probe.post_headers.append(published_headers)
                 published = post_state[:, 26, 1:4].cpu().numpy()
                 for plan in gather_plans:
@@ -1323,6 +1343,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                             fields["resolver_wait_cycles"] = round_ready[:, 16:18].cpu().tolist()
                 report = diagnostic_report(post_trace.cpu().numpy(), profiled_counts, size,
                                            graph_us, ccu_profiles=profiles, fetch=fetch_stamps, **fields)
+                if post_chain and getattr(probe, "scale_suite", False):
+                    report["worker_finish_bound_ticks"] = read_worker_bounds(
+                        copy, post_leases[-1], ccu_workers, report["origin_cycle"])
                 if probe.root_cause:
                     probe.diagnostic_samples.append(report)
                 else:

@@ -62,6 +62,9 @@ def export_trace(records, replay, ticks_per_us):
                     span("CCU chain", "First header → shared join", header, end, "bound")
             else:
                 span(f"CCU G{i}", f"G{i} header → join", header, end, "bound", reads=node["reads"])
+        for lane, stamp in enumerate(report.get("worker_finish_bound_ticks", [])):
+            span(f"CCU worker {lane}", f"W{lane} completion upper bound", stamp, stamp,
+                 "marker", worker=lane, observer="AIV stamp on mission stream before join")
         for e in report.get("device_events", []):
             name = e["stage"]
             if "aiv" in e:
@@ -76,7 +79,7 @@ def export_trace(records, replay, ticks_per_us):
     return dict(traceEvents=events, displayTimeUnit="ns",
                 metadata=dict(ticks_per_display_us=ticks_per_us, first_score_display_tick=offset,
                               origin="Independent replays aligned to first score. Display scale is not a calibration.",
-                              bounds="Header to join includes waits. CCU worker execution was not sampled."))
+                              bounds="Header to join includes waits. Worker markers are completion upper bounds, including AIV scheduling."))
 
 
 def main():
