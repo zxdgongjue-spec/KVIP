@@ -5,6 +5,7 @@ using namespace AscendC;
 // V1 pack ABI. Each request owns the original claim and mapping flag lines.
 constexpr uint32_t kCursorLine = 28;
 constexpr uint32_t kStateWords = 29 * kPostWords;
+constexpr uint32_t kMappingFlags = 24 * kPostWords;
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
  __ubuf__ uint32_t* input, uint32_t misses, uint32_t q,
@@ -64,7 +65,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
   }
   asc_threadfence();
   uint32_t finished;do{bool done=lane>=2 || *reinterpret_cast<__ubuf__ volatile uint32_t*>(counter+3+lane)==1;finished=asc_ballot(done);}while(finished!=UINT32_MAX);
-  if(!lane){asc_stcg(flags+24*32+q,generation);asc_threadfence();}
+  if(!lane){asc_stcg(flags+kMappingFlags+q,generation);asc_threadfence();}
  }else if(tid<96){
   uint32_t ready;do{bool done=*reinterpret_cast<__ubuf__ volatile uint32_t*>(counter+2)==1;ready=asc_ballot(done);}while(ready!=UINT32_MAX);
   asc_threadfence_block();
@@ -84,7 +85,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
  }
  asc_syncthreads();
  if(tid<32){uint32_t ready;
-  do{ready=asc_ballot(lane>=4 || asc_ldcg(flags+24*32+lane)>=generation);}while(ready!=UINT32_MAX);
+  do{ready=asc_ballot(lane>=4 || asc_ldcg(flags+kMappingFlags+lane)>=generation);}while(ready!=UINT32_MAX);
   if(!lane)counter[13]=asc_ldcg(cursor);
  }
 }

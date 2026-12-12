@@ -32,7 +32,7 @@ patches=(kvaf-main-fused-device kvaf-main-fused-resources kvaf-prepared-get-leas
 if [[ $mode != --optimized ]]; then patches+=(kvaf-ccu-ready-wait kvaf-ccu-worker-lookahead); fi
 if [[ $mode == --split-first || $mode == --mix-ccu || $mode == --post-ccu ]]; then patches+=(kvaf-ccu-rolling-cke); fi
 if [[ $mode == --mix-ccu || $mode == --post-ccu ]]; then
-    patches+=(kvaf-ccu-tail kvaf-ccu-mix-device kvaf-ccu-mix-host kvaf-ccu-die-init kvaf-ccu-split-entry)
+    patches+=(kvaf-ccu-tail kvaf-ccu-mix-device kvaf-ccu-mix-host kvaf-ccu-die-init kvaf-ccu-split-entry kvaf-ccu-post-stripe)
 fi
 patches+=(kvaf-aiv-put-teardown kvaf-cpu-pull-target-teardown)
 for patch in "${patches[@]}"; do

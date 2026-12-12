@@ -168,10 +168,21 @@ def compare_producer_stages(base_reports, candidate_reports):
     return result
 
 
+def post_worker_reads(counts, workers, striped):
+    """Compute the assignment implied by the checked row counts, including an incomplete last wave."""
+    if (not 1 <= len(counts) <= 4 or workers not in ((4, 6) if striped else (4,))
+            or any(not isinstance(n, (int, np.integer)) or not 0 <= n <= 8192 for n in counts)):
+        raise ValueError("Invalid Post CCU worker or row geometry")
+    if not striped:
+        return [int(n) for n in counts] + [0] * (workers - len(counts))
+    cycles, remaining = divmod(sum(map(int, counts)), 64 * workers)
+    return [64 * cycles + min(64, max(0, remaining - 64 * w)) for w in range(workers)]
+
+
 def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=(), fetch=None,
                       score_shards=None, gather_stamps=None, round_release_ticks=None, resolver_lookahead=False,
                       worker_lookahead=False, early_resolver_wait=False, resolver_wait_cycles=None,
-                      mix_ccu=False, post_ccu=False):
+                      mix_ccu=False, post_ccu=False, post_stripe=False, ccu_workers=4):
     if not isinstance(batch_per_round, (int, np.integer)) or batch_per_round <= 0 or not len(counts):
         raise ValueError("Invalid score round geometry")
     if not math.isfinite(graph_us) or graph_us <= 0:
@@ -189,8 +200,12 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
         raise ValueError("Independent worker ordering and early ready waiting require resolver lookahead")
     if post_ccu and not mix_ccu:
         raise ValueError("Post finalization requires MIX transport")
-    if mix_ccu and (not resolver_lookahead or worker_lookahead or early_resolver_wait):
-        raise ValueError("MIX resolution requires ordered CCU workers and a producer release per list")
+    if post_stripe and not post_ccu:
+        raise ValueError("Striped Post descriptors require Post finalization")
+    if post_stripe and ccu_workers == 6 and not worker_lookahead:
+        raise ValueError("Six striped CCU workers require independent streams")
+    if mix_ccu and (not resolver_lookahead or (worker_lookahead and not post_stripe) or early_resolver_wait):
+        raise ValueError("Invalid MIX resolution order or producer release")
     if resolver_lookahead and round_release_ticks is None:
         raise ValueError("Resolver lookahead requires per-batch publication stamps")
     if round_release_ticks is not None:
@@ -207,11 +222,13 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
         raise ValueError("Unexpected core0 ready-wait timestamps in a control")
     stages = _producer_stages(raw, batch_per_round, score_shards, gather_stamps)
     if post_ccu:
-        # PostTrace::reserved on Q2 bounds descriptor generation, before
-        # the final Q1 publisher can start the group-wide header commit.
-        if (raw.shape[2] < 15 or np.any(raw[:, 2, 13] < raw[:, 2, 3])
-                or np.any(raw[:, 2, 14] < raw[:, 2, 13]) or np.any(raw[:, 2, 14] > raw[:, 2, 4])):
-            raise ValueError("Invalid Q2 descriptor generation timestamps")
+        # The row-local kernel only stamps Q2. In striped mode every Q
+        # contributes a slice and must finish before the group header commit.
+        pack = raw if post_stripe else raw[:, 2:3]
+        if (pack.shape[2] < 15 or np.any(pack[:, :, 13] < pack[:, :, 3])
+                or np.any(pack[:, :, 14] < pack[:, :, 13]) or np.any(pack[:, :, 14] > pack[:, :, 4])):
+            lanes = "striped Q0-Q3" if post_stripe else "Q2"
+            raise ValueError(f"Invalid {lanes} descriptor generation timestamps")
 
     origin = int(score_begin.min())
     def mark(first, last, column, reduction=max):
@@ -311,9 +328,12 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
             if mix_ccu:
                 node["resolver_scope"] = "post_finalize" if post_ccu else "mix_full_leader"
             if post_ccu:
-                if int(raw[begin:end, 2, 14].max()) > start + origin:
+                if int(pack[begin:end, :, 14].max()) > start + origin:
                     raise ValueError("Post finalized before all row descriptors were ready")
-                node["post_descriptor_ticks"] = (raw[begin:end, 2, 14] - raw[begin:end, 2, 13]).tolist()
+                times = pack[begin:end, :, 14] - pack[begin:end, :, 13]
+                node["post_descriptor_ticks"] = times.max(axis=1).tolist()
+                if post_stripe:
+                    node["post_descriptor_q_ticks"] = times.tolist()
             if early_resolver_wait:
                 node["ready_observation_bound_tick"] = start
                 node["core0_entry_cycle"], node["core0_acquired_cycle"] = map(int, waits[index])
@@ -325,8 +345,11 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                     node["consumer_eligible_tick"] = max(resolved, nodes[-1]["get_done_tick"] if nodes else 0)
             if "missions" in c and "reads_per_mission" in c:
                 node.update(active_ccu_workers=int(c["missions"]), wave_reads=int(c["reads_per_mission"]))
-            if post_ccu and node.get("active_ccu_workers") != sum(int(n) > 0 for n in counts[begin:end]):
-                raise ValueError(f"Post CCU workers do not match nonempty rows [{begin}, {end})")
+            if post_ccu:
+                loads = post_worker_reads(counts[begin:end], ccu_workers, post_stripe)
+                if node.get("active_ccu_workers") != sum(n > 0 for n in loads) or node.get("wave_reads") != 64:
+                    scope = "striped waves" if post_stripe else "nonempty rows"
+                    raise ValueError(f"Post CCU workers do not match {scope} [{begin}, {end})")
             nodes.append(node)
         if expected_begin != len(counts):
             raise ValueError("CCU graph profile row blocks are incomplete")

@@ -50,9 +50,10 @@ SPLIT_FIRST_ARMS = (*TARGETED_ARMS[:3], *SPLIT_FIRST_CANDIDATES)
 MIX_CCU_CANDIDATES = ("ccu-mix4", "ccu-mix4-tail", "ccu-mix4-tail-rolling")
 MIX_CCU_ARMS = (*SPLIT_FIRST_ARMS[:4], *MIX_CCU_CANDIDATES)
 MIX_CCU_PATCHES = ("kvaf-ccu-tail", "kvaf-ccu-mix-device", "kvaf-ccu-mix-host",
-                   "kvaf-ccu-die-init", "kvaf-ccu-split-entry")
+                   "kvaf-ccu-die-init", "kvaf-ccu-split-entry", "kvaf-ccu-post-stripe")
 POST_CCU_PAIRS = {"ccu-post4-tail": "ccu-mix4-tail", "ccu-post4-tail-rolling": "ccu-mix4-tail-rolling"}
-POST_CCU_ARMS = (*TARGETED_ARMS[:3], *POST_CCU_PAIRS.values(), *POST_CCU_PAIRS)
+POST_CCU_STRIPED = ("ccu-post4-stripe", "ccu-post4-stream", "ccu-post6-stream")
+POST_CCU_ARMS = (*TARGETED_ARMS[:3], *POST_CCU_PAIRS.values(), *POST_CCU_PAIRS, *POST_CCU_STRIPED)
 FOCUSED_SUITES = {"targeted": TARGETED_ARMS, "split-first": SPLIT_FIRST_ARMS,
                   "mix-ccu": MIX_CCU_ARMS, "post-ccu": POST_CCU_ARMS}
 CALLS = 10
@@ -155,16 +156,18 @@ class Probe:
         self.uses_ccu = arm != "aiv"
         single_mix = arm in OPTIMIZED_GROUPS or arm in (*TARGETED_CANDIDATES, "ccu-persistent4", "ccu-persistent4-w6")
         self.split_first = arm in ("ccu-split-first4", "ccu-split-first4-rolling")
-        self.post_ccu = arm in POST_CCU_PAIRS
+        self.post_stripe = arm in POST_CCU_STRIPED
+        self.post_ccu = self.post_stripe or arm in POST_CCU_PAIRS
         self.mix_ccu = self.post_ccu or arm in MIX_CCU_CANDIDATES
         self.fused_tail = self.post_ccu or arm in POST_CCU_PAIRS.values()
         self.rolling_cke = arm in ("ccu-rolling4", "ccu-split-first4-rolling", "ccu-mix4-tail-rolling", "ccu-post4-tail-rolling")
         self.persistent = single_mix or arm in SPLIT_FIRST_CANDIDATES or self.mix_ccu
         self.prepared_addresses = arm in OPTIMIZED_GROUPS and arm.startswith("ccu-prepared")
         self.early_resolver_wait = arm in ("ccu-early4", "ccu-early-worker4", "ccu-early-worker4-wide")
-        self.worker_lookahead = arm in ("ccu-worker4", "ccu-early-worker4", "ccu-early-worker4-wide")
+        self.worker_lookahead = arm in ("ccu-worker4", "ccu-early-worker4", "ccu-early-worker4-wide",
+                                        "ccu-post4-stream", "ccu-post6-stream")
         wide = arm == "ccu-early-worker4-wide"
-        self.ccu_workers = 3 if wide else (6 if arm == "ccu-persistent4-w6" else 4)
+        self.ccu_workers = 3 if wide else (6 if arm in ("ccu-persistent4-w6", "ccu-post6-stream") else 4)
         self.wave_reads = 128 if wide else (32 if arm == "ccu-wave32" else 64)
         self.sq_wqe_blocks = 1024 if wide else 512
         self.resolver_lookahead = (self.mix_ccu or self.prepared_addresses or arm.startswith("ccu-lookahead")
@@ -407,9 +410,9 @@ READY_NUMBERS = ("workers", "aiv_cores", "wave_reads", "prime_waves", "pipeline"
 READY_FIELDS = ("mode", "resolver", *READY_NUMBERS)
 
 
-def mix_entries(fused_tail, rolling_cke):
-    # Four ordinary 64-read workers precede the graph-only MIX entries.
-    return dict(ordinary_count=600, mix_start=2400, mix_count=(956 if fused_tail else 607) + 16 * int(rolling_cke))
+def mix_entries(fused_tail, rolling_cke, workers=4):
+    # Ordinary 64-read workers precede the graph-only MIX entries.
+    return dict(ordinary_count=600, mix_start=600 * workers, mix_count=(956 if fused_tail else 607) + 16 * int(rolling_cke))
 
 
 def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None, mix_gate=None, fused_tail=None, physical_device=None):
@@ -442,7 +445,7 @@ def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None, mix_gate=None, fused
                     raise ValueError(f"{key}: READY.{name}={fields.get(name)!r}, expected {int(expected)} at {log}:{number}")
                 current[name] = int(expected)
             if mix_gate:
-                for name, expected in mix_entries(fused_tail, rolling_cke).items():
+                for name, expected in mix_entries(fused_tail, rolling_cke, current["workers"]).items():
                     if fields.get(name) != str(expected):
                         raise ValueError(f"{key}: READY.{name}={fields.get(name)!r}, expected {expected} at {log}:{number}")
                     current[name] = expected
@@ -465,7 +468,8 @@ def read_graph_order(log, key, probe):
                 fields = dict(token.split("=", 1) for token in line.split() if "=" in token)
                 if (not probe.mix_ccu or fields.get("resolver_blocks") != str(probe.fetch_aiv_count)
                         or fields.get("workers") != str(probe.ccu_workers)
-                        or fields.get("wave_reads") != str(probe.wave_reads)):
+                        or fields.get("wave_reads") != str(probe.wave_reads)
+                        or fields.get("stripe", "0") != str(int(probe.post_stripe))):
                     raise ValueError(f"{key}: invalid GRAPH_MIX at {log}:{number}")
                 mix_leases += 1
             if line.startswith("[KVAF_CCU] GRAPH_READY_WAIT "):
@@ -493,6 +497,8 @@ def read_graph_order(log, key, probe):
         if mix_leases != 2 * len(probe.export_ranges(20)):
             raise ValueError(f"{key}: incomplete GRAPH_MIX lease evidence in {log}, observed {mix_leases}")
         order.update(mix_leases=mix_leases, resolver_blocks=probe.fetch_aiv_count)
+        if probe.post_stripe:
+            order["post_stripe"] = 1
     return order
 
 
@@ -505,7 +511,7 @@ def validate_audit_ready(record, reference):
     if not isinstance(actual, dict) or not isinstance(reference, dict):
         raise ValueError(f"{key}: missing actual CCU READY settings")
     required = dict(mode="loop", resolver="aiv", pipeline=1, aiv_cores=2, prime_waves=record["prime_waves"])
-    if record["arm"] == "ccu-persistent4-w6":
+    if record["arm"] in ("ccu-persistent4-w6", "ccu-post6-stream"):
         required["workers"] = 6
     if record["arm"] == "ccu-early-worker4-wide":
         required.update(workers=3, wave_reads=128, sq_wqe_blocks=1024, sq_depth=256, cq_depth=512)
@@ -587,6 +593,7 @@ def run_case(args):
     probe = Probe(args.arm)
     probe.seed_cpu_pull = args.cpu_pull_seed
     probe.post_suite = args.post_ccu
+    os.environ["KVAF_CCU_POST_STRIPE"] = str(int(probe.post_stripe))
     mix_suite = args.mix_ccu or args.post_ccu
     probe.targeted = args.targeted or args.split_first or mix_suite
     microcode = probe.microcode_flags(args.split_first, mix_suite)
@@ -686,7 +693,7 @@ def run_case(args):
             extra.update(mix_ccu=probe.mix_ccu, fused_tail=probe.fused_tail,
                          fetch_aiv_count=config.fetch_aiv_count, post_aiv_count=config.post_aiv_count)
         if args.post_ccu:
-            extra["post_ccu"] = probe.post_ccu
+            extra.update(post_ccu=probe.post_ccu, post_stripe=probe.post_stripe)
         ready = read_ccu_ready(args.audit_log, key, uses_ccu=probe.uses_ccu,
                                physical_device=args.physical_device if args.post_ccu else None,
                                **microcode) if args.audit_log else None
@@ -812,7 +819,7 @@ def validate_schedule(record):
         if key not in record or record[key] != value:
             raise ValueError(f"{settings.arm}: expected {key}={value}")
     for name in ("resolver_lookahead", "prepared_addresses", "early_resolver_wait", "worker_lookahead",
-                 "split_first", "rolling_cke", "mix_ccu", "fused_tail", "post_ccu"):
+                 "split_first", "rolling_cke", "mix_ccu", "fused_tail", "post_ccu", "post_stripe"):
         if record.get(name, False) is not getattr(settings, name):
             raise ValueError(f"{settings.arm}: unexpected {name} mode")
     if "query_evidence" not in record or "cache_evidence" not in record:
@@ -909,7 +916,7 @@ def main():
     run = sub.add_parser("run")
     run.add_argument("--arm", choices=(*ARMS, *CHUNK_ROWS, *CAUSE_CHUNKS, "ccu-wave32",
                                       *PERSISTENT_CANDIDATES, *OPTIMIZED_GROUPS, *TARGETED_CANDIDATES,
-                                      *SPLIT_FIRST_CANDIDATES, *MIX_CCU_CANDIDATES, *POST_CCU_PAIRS), required=True)
+                                      *SPLIT_FIRST_CANDIDATES, *MIX_CCU_CANDIDATES, *POST_CCU_PAIRS, *POST_CCU_STRIPED), required=True)
     run.add_argument("--snapshot", type=Path, required=True)
     run.add_argument("--group", choices=(4, 7), type=int, required=True)
     run.add_argument("--batch", choices=(20,), type=int, required=True)
@@ -982,7 +989,7 @@ def main():
             parser.error("Split-first candidates require --split-first or --mix-ccu")
         if args.arm in MIX_CCU_CANDIDATES and not (args.mix_ccu or args.post_ccu):
             parser.error("MIX CCU candidates require --mix-ccu or --post-ccu")
-        if args.arm in POST_CCU_PAIRS and not args.post_ccu:
+        if args.arm in (*POST_CCU_PAIRS, *POST_CCU_STRIPED) and not args.post_ccu:
             parser.error("Post CCU candidates require --post-ccu")
         if args.arm in OPTIMIZED_GROUPS and not args.persistent_suite:
             parser.error("Optimized CCU arms require --persistent-suite")

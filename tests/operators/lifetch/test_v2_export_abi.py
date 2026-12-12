@@ -24,3 +24,15 @@ def test_launch_and_descriptor_publication(tmp_path):
         "-o", str(binary),
     ], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_post_stripe_layout(tmp_path):
+    compiler = shutil.which("c++")
+    if not compiler:
+        pytest.skip("C++ compiler required")
+    binary = tmp_path / "stripe_test"
+    subprocess.run([
+        compiler, "-std=c++17", "-O2", "-I", str(OPERATOR / "include"),
+        str(Path(__file__).with_name("support") / "v2_post_stripe_test.cpp"), "-o", str(binary),
+    ], check=True)
+    subprocess.run([str(binary)], check=True)

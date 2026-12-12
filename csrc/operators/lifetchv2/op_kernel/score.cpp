@@ -22,6 +22,7 @@ struct QLITilingData {
 #include "simt_api/device_atomic_functions.h"
 #if defined(LIFETCH_V2_MIX_CCU)
 #include "kvaf_ccu_mix_device.h"
+#include "post_stripe_layout.h"
 #endif
 
 namespace {

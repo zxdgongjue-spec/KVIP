@@ -4,7 +4,7 @@ from copy import deepcopy
 import numpy as np
 import pytest
 
-from b16_stage_diagnostics import diagnostic_report, print_diagnostic
+from b16_stage_diagnostics import diagnostic_report, post_worker_reads, print_diagnostic
 
 
 def post_trace(export=True):
@@ -237,3 +237,58 @@ def test_post_finalizers_can_overlap_but_must_publish_before_ordered_joins():
         profiles[1] = (2, 4, broken)
         with pytest.raises(ValueError, match="Invalid CCU resolver"):
             diagnostic_report(trace, [1, 8, 4, 0], 2, 1.1, **options)
+
+
+@pytest.mark.parametrize("workers,independent", [(4, False), (4, True), (6, True)])
+def test_striped_post_all_q_stamps_and_active_workers(workers, independent):
+    profiles = [(0, 2, ccu_profile(146, 201, 222, 321)), (2, 4, ccu_profile(190, 196, 229, 0))]
+    for group, active in zip(profiles, (workers, 0)):
+        group[2][0]["ccu"].update(missions=active, reads_per_mission=64)
+    options = dict(ccu_profiles=profiles, round_release_ticks=[146, 190], resolver_lookahead=True, mix_ccu=True,
+                   worker_lookahead=independent, post_ccu=True, post_stripe=True, ccu_workers=workers)
+    trace = np.pad(post_trace(), ((0, 0), (0, 0), (0, 7)))
+    trace[:, :, 6] = 300
+    trace[:, :, 13] = trace[:, :, 3]
+    trace[:, :, 14] = trace[:, :, 13] + [1, 2, 3, 4]
+    trace[1, 0, 14] = trace[1, 0, 4]
+
+    def check(**changes):
+        return diagnostic_report(trace, [321, 0, 0, 0], 2, 1.1, **dict(options, **changes))
+
+    first, last = check()["get_nodes"]
+    assert first["active_ccu_workers"] == workers and last["active_ccu_workers"] == 0
+    assert first["post_descriptor_ticks"] == [4, 5]
+    assert first["post_descriptor_q_ticks"] == [[1, 2, 3, 4], [5, 2, 3, 4]]
+    assert ("consumer_eligible_tick" in last) is not independent
+    assert ("eligible_to_join_with_post_ticks" in first["producer_overlap"][0]) is not independent
+    with pytest.raises(ValueError, match="Striped Post"):
+        check(post_ccu=False)
+    if workers == 6:
+        with pytest.raises(ValueError, match="independent streams"):
+            check(worker_lookahead=False)
+    for q in range(4):
+        original = trace[2, q, 13]
+        trace[2, q, 13] -= 1
+        with pytest.raises(ValueError, match="Q0-Q3 descriptor"):
+            check()
+        trace[2, q, 13] = original
+    profiles[1][2][0]["ccu"]["missions"] = 1
+    with pytest.raises(ValueError, match="striped waves"):
+        check()
+    profiles[1][2][0]["ccu"]["missions"] = 0
+    trace[3, 3, 4] = trace[3, 3, 14] = 191
+    with pytest.raises(ValueError, match="Post finalized"):
+        check()
+
+
+@pytest.mark.parametrize("workers", [4, 6])
+def test_striped_loads_include_only_one_partial_wave(workers):
+    for n in [0, 1, 63, 64, 65, 255, 256, 257, 383, 384, 385, 2953, 2981, 2830, 3271, 2464, 32768]:
+        expected = [0] * workers
+        for i in range(n):
+            expected[i // 64 % workers] += 1
+        counts = [min(8192, max(0, n - i * 8192)) for i in range(4)]
+        assert post_worker_reads(counts, workers, True) == expected
+    assert post_worker_reads([0, 65, 3], 4, False) == [0, 65, 3, 0]
+    with pytest.raises(ValueError, match="geometry"):
+        post_worker_reads([8193], workers, True)

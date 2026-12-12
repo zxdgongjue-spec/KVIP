@@ -287,6 +287,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     split_first = getattr(probe, "split_first", False)
     mix_ccu = getattr(probe, "mix_ccu", False)
     post_ccu = getattr(probe, "post_ccu", False)
+    post_stripe = getattr(probe, "post_stripe", False)
+    ccu_workers = getattr(probe, "ccu_workers", 4)
     if post_ccu and (not mix_ccu or size != 4):
         raise ValueError("Post CCU requires four-row MIX rounds")
     if mix_ccu and (not persistent or not lookahead or early or prepared or split_first
@@ -755,12 +757,16 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if chunk_rows:
                 from b16_ccu_pipeline import CcuPipeline
                 lease_stream = capture if probe.serial_chunks else torch.npu.Stream(device=device)
-                resolver = torch.npu.Stream(device=device) if lookahead and not mix_ccu else None
+                # Striped workers use this stream only to fork from the gate reset.
+                # The actual address resolution remains inside the 16 Post lanes.
+                fork = lookahead and (not mix_ccu or (post_stripe and independent_workers))
+                resolver = torch.npu.Stream(device=device) if fork else None
                 pipeline = CcuPipeline(runtime, get, bound_output, lease_stream,
                                        [plan.capacity for plan in gather_plans], serial=probe.serial_chunks,
                                        resolver_stream=resolver, prepared_addresses=prepared,
                                        ready_words=round_ready.unbind() if early else None,
-                                       mix_ccu=mix_ccu, post_ccu=post_ccu)
+                                       mix_ccu=mix_ccu, post_ccu=post_ccu, post_stripe=post_stripe,
+                                       ccu_workers=ccu_workers)
                 pipeline.prepare()
             elif export_plan:
                 lease_stream = capture
@@ -1138,6 +1144,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                         fields["resolver_lookahead"] = lookahead
                         fields["mix_ccu"] = mix_ccu
                         fields["post_ccu"] = post_ccu
+                        fields["post_stripe"] = post_stripe
+                        fields["ccu_workers"] = ccu_workers
                         fields["worker_lookahead"] = independent_workers
                         fields["early_resolver_wait"] = early
                         if early:

@@ -143,6 +143,40 @@ LIFETCH_V2_DEVICE inline uint32_t ScoreBoundary(uint64_t total, uint32_t cores, 
     return snapped < row.tiles ? static_cast<uint32_t>(snapped) : row.tiles;
 }
 
+// Two adjacent ready bits per physical cube. LaunchModel caps the schedule
+// at 32 cubes and ScoreCoreShift returns a shift in [0, cores).
+LIFETCH_V2_DEVICE inline uint64_t ScoreActiveMask(uint64_t total, uint32_t cores,
+    const ScoreRow& row, uint32_t bias, uint32_t shift) {
+    if (!row.tiles) return 0;
+    if (kScoreAlignmentTiles == 1 && !bias && total >= cores && total <= UINT32_MAX / 32U) {
+        // With no empty cuts, all cores touching this row are contiguous.
+        // Invert floor(total * cut / cores) at the first and last tile.
+        const uint32_t tiles = static_cast<uint32_t>(total);
+        const uint32_t start = static_cast<uint32_t>(row.start);
+        const uint32_t lo = ((start + 1) * cores - 1) / tiles;
+        const uint32_t hi = ((start + row.tiles) * cores - 1) / tiles;
+        const uint32_t first = (lo < shift ? lo + cores : lo) - shift;
+        const uint32_t last = (hi < shift ? hi + cores : hi) - shift;
+        // Inclusive endpoints keep every shift below 64, even for a full mask.
+        const uint64_t fromFirst = UINT64_MAX << (2 * first);
+        const uint64_t throughLast = UINT64_MAX >> (2 * (31 - last));
+        if (first <= last) return fromFirst & throughLast;
+        return (fromFirst | throughLast) & (UINT64_MAX >> (2 * (32 - cores)));
+    }
+    // A snapped boundary or a zero-width shard can leave holes in the mask.
+    uint64_t active = 0;
+    uint32_t previous = 0;
+    for (uint32_t core = 0; core < cores; ++core) {
+        const uint32_t next = ScoreBoundary(total, cores, core + 1, row, bias);
+        if (previous != next) {
+            const uint32_t physical = (core + cores - shift) % cores;
+            active |= uint64_t{3} << (2 * physical);
+        }
+        previous = next;
+    }
+    return active;
+}
+
 }  // namespace lifetchv2
 
 #undef LIFETCH_V2_DEVICE

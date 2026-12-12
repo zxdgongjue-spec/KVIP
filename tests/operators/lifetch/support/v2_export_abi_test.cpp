@@ -97,10 +97,11 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2(
 class LaneBarrier {
 public:
     static constexpr unsigned lanes = 8;
+    explicit LaneBarrier(unsigned groupSize = lanes) : size_(groupSize) {}
     void wait() {
         std::unique_lock<std::mutex> lock(mutex_);
         const auto generation = generation_;
-        if (++arrived_ == lanes) {
+        if (++arrived_ == size_) {
             arrived_ = 0;
             ++generation_;
             cv_.notify_all();
@@ -109,6 +110,7 @@ public:
         }
     }
 private:
+    const unsigned size_;
     std::mutex mutex_;
     std::condition_variable cv_;
     unsigned arrived_{}, generation_{};
@@ -532,7 +534,41 @@ void CheckPreResolvedExport() {
     assert(ready[0] == 1 && total == 0 && blocks[1] == untouched);
 }
 
+void CheckScoreActiveMask() {
+    using namespace lifetchv2;
+    auto check = [](uint64_t total, uint32_t cores, ScoreRow row, uint32_t bias, uint32_t shift) {
+        // Follow the scorer's physical-core assignment independently of Post.
+        uint64_t expected = 0;
+        for (uint32_t core = 0; core < cores; ++core) {
+            const uint32_t cut = (core + shift) % cores;
+            if (ScoreBoundary(total, cores, cut, row, bias) != ScoreBoundary(total, cores, cut + 1, row, bias))
+                expected |= uint64_t{3} << (2 * core);
+        }
+        assert(ScoreActiveMask(total, cores, row, bias, shift) == expected);
+    };
+    // Exhaust all small intervals, including empty rows, exact cuts and
+    // total < cores, under both unrotated and wrapped core assignments.
+    for (uint32_t cores = 1; cores <= 32; ++cores) {
+        for (uint32_t total = 0; total <= 2 * cores + 1; ++total) {
+            for (uint32_t start = 0; start <= total; ++start) {
+                for (uint32_t end = start; end <= total; ++end) {
+                    const ScoreRow row{0, end - start, start};
+                    check(total, cores, row, 0, 0);
+                    check(total, cores, row, 0, cores - 1);
+                }
+            }
+        }
+        for (uint32_t shift = 0; shift < cores; ++shift) {
+            check(131072, cores, {0, 4096, 126976}, 0, shift);
+            check(131072, cores, {0, 4096, 3001}, 0, shift);
+            check(1024, cores, {0, 703, 4}, 1, shift);
+            check(UINT32_MAX, cores, {0, 4096, UINT32_MAX - 4096}, 0, shift);
+        }
+    }
+}
+
 int main() {
+    CheckScoreActiveMask();
     CheckPostCcu();
     CheckUnorderedExport();
     CheckPersistentRounds();

@@ -15,7 +15,7 @@ class Capture:
     """Record the ACL and graph-lease calls without importing a device runtime."""
 
     def __init__(self, capacities=(4, 12, 8, 12), *, resolver=3, prepared=False, caller=1, early=False,
-                 mix_ccu=False, post_ccu=False):
+                 mix_ccu=False, post_ccu=False, post_stripe=False, ccu_workers=4):
         self.caller, self.consumer = _stream(caller), _stream(2)
         self.resolver = None if resolver is None else _stream(resolver)
         self.prepared = prepared
@@ -28,7 +28,8 @@ class Capture:
         self.ops, self.events, self.nodes = [], [], {}
         self.pipeline = CcuPipeline(self, "ccu", self.output, self.consumer, capacities, acl=self,
                                     resolver_stream=self.resolver, prepared_addresses=prepared,
-                                    ready_words=self.ready_words, mix_ccu=mix_ccu, post_ccu=post_ccu)
+                                    ready_words=self.ready_words, mix_ccu=mix_ccu, post_ccu=post_ccu,
+                                    post_stripe=post_stripe, ccu_workers=ccu_workers)
 
     def create(self):
         event = len(self.events) + 1
@@ -135,6 +136,54 @@ def test_mix_rejects_separate_resolver_stream():
         Capture(mix_ccu=True)
     with pytest.raises(ValueError, match="complete rows"):
         Capture(mix_ccu=True, post_ccu=True, resolver=None)
+
+
+@pytest.mark.parametrize("workers,fork", [(4, None), (4, 3), (6, 3)])
+@pytest.mark.parametrize("profile", [0, 1])
+def test_striped_post_forks_from_clear_and_checks_worker_workspace(workers, fork, profile):
+    f = Capture(capacities=(32768, 32768, 32768, 32768, 8192), resolver=fork, mix_ccu=True,
+                post_ccu=True, post_stripe=True, ccu_workers=workers)
+    f.pipeline.prepare()
+    try:
+        f.capture()
+        expected = [("enable",), ("clear",), ("fork", 1, 1, 2)]
+        if fork:
+            expected.append(("fork", 2, 1, fork))
+        expected.append(("mix", 1))
+        expected.extend(("get", i, 2, lease) for i, lease in enumerate(f.pipeline.leases))
+        assert f.ops[:-1] == expected and f.ops[-1][:4] == ("join", 6, 2, 1)
+        columns = []
+        for i, lease in enumerate(f.pipeline.leases):
+            addrs = [0x10000 + 256 * i + j * 64 for j in range(4)]
+            columns.append([SimpleNamespace(data_ptr=lambda addr=addr: addr) for addr in addrs])
+            desc = 0x100000 * (i + 1)
+            capacity = f.nodes[lease]
+            # Each worker has a prologue, enough subsequent full waves for
+            # its longest possible list and two fixed tail records.
+            later = (capacity - 1) // (workers * 64)
+            size = 8 * (workers * (144 + later * 136 + 104 + 40) + 8)
+            status = desc + size + 64
+            MIX_ARGS.pack_into(f.mix_args[lease], 0, 1, 2, *addrs, f.output.data_ptr(), 65600,
+                               1, 1, 1, 1, desc, size, status, status + 128, 0, capacity,
+                               10, 10, 100, 656, 128, 64, workers, 0, profile, 0, 1, 0)
+        assert len(f.pipeline.mix_snapshot(columns, profiling=profile)) == 192 * 5
+        blob = f.mix_args[f.pipeline.leases[0]]
+        original = MIX_ARGS.unpack(blob)
+        for index, wrong in ((13, original[13] - 64), (24, 10 - workers), (25, 2), (28, 0)):
+            fields = list(original)
+            fields[index] = wrong
+            MIX_ARGS.pack_into(blob, 0, *fields)
+            with pytest.raises(ValueError, match="producer list 0"):
+                f.pipeline.mix_snapshot(columns, profiling=profile)
+    finally:
+        f.pipeline.close()
+
+
+def test_stripe_requires_post_and_disjoint_fork_for_six_workers():
+    for workers, resolver, post in ((6, None, True), (5, 3, True), (4, None, False)):
+        with pytest.raises(ValueError, match="Striped Post"):
+            Capture(capacities=(32768,), resolver=resolver, mix_ccu=True, post_ccu=post,
+                    post_stripe=True, ccu_workers=workers)
 
 
 def test_first_mix_completion_releases_one_get_and_tail_uses_per_list_waits():

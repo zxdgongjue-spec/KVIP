@@ -410,6 +410,12 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         const uint32_t bias = ScoreAlignmentBias(round);
         const uint32_t shift = ScoreCoreShift(round, scoreCores);
         const uint32_t producers = scoreCores * lifetchv2::kVectorsPerCube;
+        bool stripe = false;
+#if defined(LIFETCH_V2_MIX_CCU)
+        const auto ccu = postCcuArgs ?
+            reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(postCcuArgs) + round : nullptr;
+        stripe = ccu && ccu->pipeline_prime_waves == 1;
+#endif
         uint32_t lengths[kMaxBatch];
         ScoreRow ordered[kMaxBatch];
         for (uint32_t i = 0; i < n; ++i) lengths[i] = Shorter(keyLengths[first + i], history);
@@ -423,9 +429,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             uint32_t rank = 0;
             while (ordered[rank].row != row) ++rank;
             // Match the scorer's snapped boundaries, including empty shards.
-            uint64_t active = 0;
+            uint64_t active = stripe ? ScoreActiveMask(total, scoreCores, ordered[rank], bias, shift) : 0;
             uint32_t previous = 0;
-            for (uint32_t core = 0; core < scoreCores; ++core) {
+            for (uint32_t core = 0; !stripe && core < scoreCores; ++core) {
                 const uint32_t next = ScoreBoundary(total, scoreCores, core + 1, ordered[rank], bias);
                 if (previous != next) {
                     const uint32_t physical = (core + scoreCores - shift) % scoreCores;
@@ -600,14 +606,20 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             if (timings) timings->liduDone = GetSystemCycle();
 #if defined(LIFETCH_V2_MIX_CCU)
-            // Q2 works on its own dense row. It never waits for a list prefix,
-            // other rows or CCU. Errors join the existing four-Q validation.
-            const auto ccu = postCcuArgs ?
-                reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(postCcuArgs) + round : nullptr;
-            if (ccu && q == 2 && !status) {
+            // The control packs one row on Q2. Striped Post instead shares
+            // both the gather and the CCU writes across the existing Q lanes.
+            uint32_t stripeFirst = 0;
+            if (ccu && (stripe || q == 2) && !status) {
                 if (timings) timings->reserved[0] = GetSystemCycle();
                 if (SplitsExportList(roundExports, round, round + 1, endRound)) {
                     status = uint32_t(LiduStatus::SplitExportList);
+                } else if (stripe) {
+                    Simt::VF_CALL<post_ccu::GatherAndStripe>(Simt::Dim3{256,1,1}, ccu, gather,
+                        allState + listFirst * kStateWords, tokens, destinations, row - listFirst,
+                        listRows, owner, uint32_t(outputBase), slotStep, pages, unique, q, controlUb);
+                    PipeBarrier<PIPE_ALL>();
+                    status |= control.GetValue(8);
+                    if (!status) stripeFirst = control.GetValue(9);
                 } else {
                     status |= WritePostCcuRow(ccu, gather, tokens, destinations, row - listFirst, listRows,
                         owner, uint32_t(outputBase), slotStep, pages, unique, control);
@@ -639,7 +651,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             // Descriptor conversion reads the validated plan. Start it alongside
             // the leader's HBM plan writes before installing this lane's map slice.
             if (gather && q == 1) {
-                const auto start = plan.preResolved ? prepareBegin : (trace ? GetSystemCycle() : 0);
+                const auto start = plan.preResolved ? prepareBegin :
+                    (trace ? (stripe ? timings->reserved[0] : GetSystemCycle()) : 0);
                 const bool finalRow = row + groups >= listEnd;
                 const uint32_t finalGroups = finalRow ? activeGroups : 0U;
                 // Prefixes and completion are local to this independent CCU list.
@@ -650,14 +663,15 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                         listRows, prepared.first, unique, prepared.skip || status != 0, finalGroups,
                         reinterpret_cast<__gm__ uint32_t*>(plan.binding.count));
                     PipeBarrier<PIPE_ALL>();
-                } else if (BuildFollowerRow(plan.binding, blockState, tokens, destinations, row - listFirst, listRows,
+                } else if (!stripe && BuildFollowerRow(plan.binding, blockState, tokens, destinations, row - listFirst, listRows,
                     owner, uint32_t(outputBase), slotStep, pages, unique, status, finalGroups,
                     activeGroups == 1 ? &localGatherPrefix : nullptr, exportOnly, control, plan.unorderedRows)) {
                     status |= static_cast<uint32_t>(LiduStatus::GatherCapacity);
                 }
 #if defined(LIFETCH_V2_MIX_CCU)
                 if (ccu) {
-                    FinishPostCcu(ccu, blockState, listRows, roundReady, trace != nullptr, control);
+                    FinishPostCcu(ccu, blockState, listRows, roundReady, trace != nullptr, control,
+                        stripe, row - listFirst, stripeFirst, unique, status);
                 } else
 #endif
                 {

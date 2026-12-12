@@ -1,0 +1,448 @@
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/include/ccu_device_resolve_abi.h b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_device_resolve_abi.h
+index 89f885d..dda89c9 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/include/ccu_device_resolve_abi.h
++++ b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_device_resolve_abi.h
+@@ -148,7 +148,7 @@ struct CcuResolveArgs {
+   uint32_t resolver_blocks;
+   uint32_t profile_enabled;
+   uint32_t pipeline_stage;        // 0 = full atomic, 1 = Stage 1 prime+tail, 2 = Stage 2 rest
+-  uint32_t pipeline_prime_waves;  // Even P >= 2 waves/worker primed in Stage 1 (default 8)
++  uint32_t pipeline_prime_waves;  // Stage 1/2: even P >= 2. Full Post: 1 striped, 0 per row.
+   uint64_t ready_word;            // Optional graph Stage 1 producer publication.
+ };
+ static_assert(sizeof(CcuResolveArgs) == 192U, "CcuResolveArgs must be 192 bytes");
+@@ -243,6 +243,23 @@ KVAF_CCU_RESOLVE_FN uint64_t CcuDescriptorBufferMinU64s(uint32_t capacity,
+   return CcuAlignUpU64(raw, kCcuResolveAlignU64s);
+ }
+ 
++// W=64 Post stripes need one private fixed-size region per worker, including
++// both tail records. Wave zero lives in the prologue. The trailing MIX gate
++// is registered separately from the descriptor bounds.
++KVAF_CCU_RESOLVE_FN uint64_t CcuPostStripeBufferMinU64s(uint32_t capacity, uint32_t workers) {
++  if (!capacity || (workers != 4U && workers != 6U)) return 0ULL;
++  constexpr uint32_t wave = 64U;
++  const uint64_t group = workers * wave;
++  const uint64_t later_waves = (capacity - 1ULL) / group;
++  const uint64_t sub = CcuAlignUpU64(3U * kCcuResolveSubWaveRecordU64s, kCcuResolveAlignU64s);
++  const uint64_t rem = CcuAlignUpU64(CcuRemTailRecordU64s(wave), kCcuResolveAlignU64s);
++  const uint64_t stride = later_waves * CcuWaveStrideU64s(wave) + sub + rem;
++  const uint64_t layout = CcuStage2GateOffsetU64(workers, wave) + kCcuResolveAlignU64s +
++                          workers * stride;
++  const uint64_t ordinary = CcuDescriptorBufferMinU64s(capacity, workers, wave);
++  return layout > ordinary ? layout : ordinary;
++}
++
+ // Computes exact wave-aligned worker partitions and 64-byte-aligned descriptor
+ // offsets in O(worker_count). Every inline prologue slot (Header + Wave 0),
+ // Stage-2 gate line, and subsequent full wave [1..full_waves-1] starts and ends
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/include/ccu_graph_worker_schedule.h b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_graph_worker_schedule.h
+index 485d354..4105234 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/include/ccu_graph_worker_schedule.h
++++ b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_graph_worker_schedule.h
+@@ -7,6 +7,14 @@
+ 
+ namespace kvaf::ccu {
+ 
++// In MIX the CCU itself waits on the lease gate. Only striped Post with
++// independent worker queues may have a separate (fork-only) resolver stream.
++inline bool ValidMixWorkerSchedule(std::uint32_t workers, bool stripe,
++                                   bool disjoint, bool has_fork_stream) {
++  if (!stripe) return workers == 4U && !disjoint && !has_fork_stream;
++  return disjoint == has_fork_stream && (workers == 4U || (workers == 6U && disjoint));
++}
++
+ inline Status RecordGraphWorkerReady(const std::vector<void*>& events, aclrtStream source) {
+   for (void* event : events) {
+     const auto rc = aclrtRecordEvent(static_cast<aclrtEvent>(event), source);
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
+index 643eb01..2629a98 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
++++ b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
+@@ -1841,23 +1841,27 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+     return Status::InvalidArgument("lookahead requires a distinct stream and pipelined CCU AIV resolver");
+   }
+   const bool mix = options.mix_args != nullptr;
++  const bool stripe = options.post_ccu && transport_.post_stripe_enabled();
+   constexpr std::uint32_t kPostRowCapacity = 4U * 2048U;
+   if (options.post_ccu && (!mix || !options.request_capacity ||
+       options.request_capacity % kPostRowCapacity || options.request_capacity > 4U * kPostRowCapacity))
+     return Status::InvalidArgument("CCU Post requires 1..4 complete row workspaces and MIX bindings");
+-  if (mix && (options.resolver_stream || options.prepared_addresses || options.ready_word ||
+-              !transport_.mix_gate_enabled() || transport_.resolver_mode() != CcuResolverMode::kAiv ||
+-              transport_.worker_count() != 4U || transport_.aiv_resolver_cores() != 2U ||
+-              transport_.loop_wave_reads() != 64U)) {
+-    return Status::InvalidArgument("CCU MIX requires gate microcode, ordinary indices, 2 AIVs and 4x64 CCU");
+-  }
+-
+   const char* policy = std::getenv("KVAF_CCU_GRAPH_DISJOINT_WORKER_LOOKAHEAD");
+   if (policy && std::strcmp(policy, "0") && std::strcmp(policy, "1"))
+     return Status::InvalidArgument("KVAF_CCU_GRAPH_DISJOINT_WORKER_LOOKAHEAD must be 0 or 1");
+   const bool disjoint = policy && std::strcmp(policy, "1") == 0;
+   if (disjoint && !options.resolver_stream)
+     return Status::InvalidArgument("disjoint worker lookahead requires a distinct CCU resolver stream");
++  if (mix && (options.prepared_addresses || options.ready_word || !transport_.mix_gate_enabled() ||
++              transport_.resolver_mode() != CcuResolverMode::kAiv || transport_.aiv_resolver_cores() != 2U ||
++              transport_.loop_wave_reads() != 64U)) {
++    return Status::InvalidArgument("CCU MIX requires gate microcode, ordinary indices, 2 eager AIVs and W64");
++  }
++  if (mix && !ValidMixWorkerSchedule(transport_.worker_count(), stripe, disjoint,
++                                     options.resolver_stream != nullptr)) {
++    return Status::InvalidArgument("CCU MIX requires four workers unless Post stripes use disjoint queues; "
++                                   "only disjoint Post stripes accept a fork stream");
++  }
+ 
+   aclmdlRICaptureStatus capture = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+   aclmdlRI graph = nullptr;
+@@ -1880,12 +1884,13 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+   s = EnsureResolverKernel();
+   if (s.ok()) s = EnsureDeviceResolveBuffers();
+   if (s.ok() && transport_.worker_count() > 1U) s = EnsureWorkerStreams();
+-  if (s.ok() && !mix && transport_.pipeline_enabled()) s = EnsureStage2Stream();
++  if (s.ok() && (disjoint || (!mix && transport_.pipeline_enabled()))) s = EnsureStage2Stream();
+   if (!s.ok()) return s;
+ 
+   const std::uint32_t worker_count = std::max<std::uint32_t>(1U, transport_.worker_count());
+-  const std::uint64_t u64_count = CcuDescriptorBufferMinU64s(
+-      options.request_capacity, worker_count, transport_.loop_wave_reads());
++  const std::uint64_t u64_count = stripe
++      ? CcuPostStripeBufferMinU64s(options.request_capacity, worker_count)
++      : CcuDescriptorBufferMinU64s(options.request_capacity, worker_count, transport_.loop_wave_reads());
+   const std::size_t extra = mix ? kMixGateBytes : 0U;
+   if (u64_count > (std::numeric_limits<std::size_t>::max() - extra) / sizeof(std::uint64_t)) {
+     return Status::InvalidArgument("CCU graph descriptor buffer size overflow");
+@@ -2072,6 +2077,7 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+   }
+   const bool lookahead = node->options.resolver_stream != nullptr;
+   const bool mix = node->options.mix_args != nullptr;
++  const bool stripe = node->options.post_ccu && transport_.post_stripe_enabled();
+   if (mix && (layout.request_capacity != node->options.request_capacity ||
+               layout.token_bytes != 656U || layout.tokens_per_block != 128U)) {
+     return Status::InvalidArgument("CCU MIX requires exact request capacity and 128x656-byte pages");
+@@ -2139,7 +2145,7 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+   rargs.profile_enabled = profiling_enabled_ ? 1U : 0U;
+   rargs.pipeline_stage =
+       pipelined ? kCcuResolvePipelineStage1 : kCcuResolvePipelineStageFull;
+-  rargs.pipeline_prime_waves = pipelined ? transport_.pipeline_prime_waves() : 0U;
++  rargs.pipeline_prime_waves = pipelined ? transport_.pipeline_prime_waves() : unsigned(stripe);
+ 
+   const std::uint64_t launch_start_ns =
+       exec.host_timing != nullptr ? BatchGetProfileNowNs() : 0U;
+@@ -2151,6 +2157,13 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+   if (!mix) {
+     s = LaunchDeviceResolver(rargs, resolve_stream);
+     if (!s.ok()) return s;
++  } else if (disjoint) {
++    // This fork follows the caller's graph-wide gate clear, independent of
++    // previous payload joins. Each lane waits on its own prior mission and
++    // polls the new lease gate in the CCU. All done events still join the
++    // consumer before the profile stamp, covering the fork transitively.
++    s = RecordGraphWorkerReady(node->ready_events, resolve_stream);
++    if (!s.ok()) return s;
+   }
+ 
+   if (pipelined) {
+@@ -2245,8 +2258,8 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+     // No per-replay host transfer. The caller installs these immutable args
+     // once and clears every lease gate before the producer/consumer fork.
+     std::memcpy(node->options.mix_args, &rargs, sizeof(rargs));
+-    std::fprintf(stderr, "[KVAF_CCU] GRAPH_MIX resolver_blocks=%u workers=%u wave_reads=%u\n",
+-                 rargs.resolver_blocks, worker_count, rargs.wave_reads);
++    std::fprintf(stderr, "[KVAF_CCU] GRAPH_MIX resolver_blocks=%u workers=%u wave_reads=%u stripe=%u\n",
++                 rargs.resolver_blocks, worker_count, rargs.wave_reads, unsigned(stripe));
+   }
+   node->profile_enabled = profiling_enabled_;
+   node->needs_recovery = false;
+diff --git a/access_operator/transports/ccu/ccu_transport.cc b/access_operator/transports/ccu/ccu_transport.cc
+index 289c639..29dbb08 100644
+--- a/access_operator/transports/ccu/ccu_transport.cc
++++ b/access_operator/transports/ccu/ccu_transport.cc
+@@ -302,6 +302,10 @@ Status CcuTransport::ParseEnvironmentKnobs(std::uint32_t* requested_reads_per_mi
+   if (!s.ok()) return s;
+   if (mix_gate_ && exec_mode_ != CcuExecMode::kLoop)
+     return Status::InvalidArgument("KVAF_CCU_MIX_GATE requires loop mode");
++  s = ParseEnvBool("KVAF_CCU_POST_STRIPE", false, &post_stripe_);
++  if (!s.ok()) return s;
++  if (post_stripe_ && (!mix_gate_ || !fused_tail_ || rolling_cke_))
++    return Status::InvalidArgument("KVAF_CCU_POST_STRIPE requires MIX gate and non-rolling fused tail");
+   s = ParseEnvUint32("KVAF_CCU_PIPELINE_PRIME_WAVES", 8U, &pipeline_prime_waves_);
+   if (!s.ok()) return s;
+   if (pipeline_prime_waves_ < 2U || pipeline_prime_waves_ > 64U ||
+@@ -1004,10 +1008,17 @@ Status CcuTransport::Initialize(const RemoteRegionDesc& remote_region) {
+     }
+ 
+     const std::uint32_t gsa_per_worker = caps_.gsa_num / worker_count_;
++    // One prologue/gate DMA or two tail DMAs per worker share the loop SQ.
++    // Full waves in both banks still need 128 READs per private data SQ.
++    if (post_stripe_ &&
++        ((worker_count_ != 4U && worker_count_ != 6U) || sq_wqe_blocks_ != 512U ||
++         2U * worker_count_ > kLoopSqWqeBlocks / kWqeBlocksPerSqe)) {
++      return fail(Status::InvalidArgument("striped CCU Post requires 4 or 6 workers and 512 WQEBB"));
++    }
+     if ((rolling_cke_ || fused_tail_) &&
+-        (worker_count_ != 4U || loop_wave_reads_ != 64U || sq_depth < 128U ||
++        ((!post_stripe_ && worker_count_ != 4U) || loop_wave_reads_ != 64U || sq_depth < 128U ||
+          gsa_per_worker < kLoopFixedGsaCount + 4U * loop_wave_reads_)) {
+-      return fail(Status::InvalidArgument("rolling CKE / fused tail requires four workers, 64 READs/wave, "
++      return fail(Status::InvalidArgument("rolling CKE / fused tail requires four workers (or striped Post), 64 READs/wave, "
+                                           "bank-private GSA pairs and at least 128 SQ entries"));
+     }
+     total_loop_xns_ = 0U;
+diff --git a/access_operator/transports/ccu/ccu_transport.h b/access_operator/transports/ccu/ccu_transport.h
+index 0f78b59..1281d73 100644
+--- a/access_operator/transports/ccu/ccu_transport.h
++++ b/access_operator/transports/ccu/ccu_transport.h
+@@ -76,6 +76,7 @@ class CcuTransport {
+   std::uint32_t wave_missions() const { return wave_missions_; }
+   bool pipeline_enabled() const { return pipeline_enabled_; }
+   bool mix_gate_enabled() const { return mix_gate_; }
++  bool post_stripe_enabled() const { return post_stripe_; }
+   std::uint32_t pipeline_prime_waves() const { return pipeline_prime_waves_; }
+   bool witness_check_enabled() const { return witness_check_enabled_; }
+   bool force_device_table() const { return force_device_table_; }
+@@ -243,6 +244,7 @@ class CcuTransport {
+   bool rolling_cke_{false};
+   bool fused_tail_{false};
+   bool mix_gate_{false};
++  bool post_stripe_{false};
+   std::uint32_t pipeline_prime_waves_{8U};
+   bool witness_check_enabled_{false};
+   bool force_device_table_{false};
+diff --git a/bindings/src/npu_python_runtime.cc b/bindings/src/npu_python_runtime.cc
+index 7eaac88..176199d 100644
+--- a/bindings/src/npu_python_runtime.cc
++++ b/bindings/src/npu_python_runtime.cc
+@@ -2228,7 +2228,8 @@ void BindNpuPythonRuntime(py::module_& module) {
+            py::arg("ready_word") = py::none(), py::arg("mix_args") = py::none(),
+            py::arg("post_ccu") = false,
+            "mix_args receives one embedded CCU resolver ABI during capture. Upload it before replay. "
+-           "post_ccu binds one worker per Post row with no dedicated resolver blocks. "
++           "post_ccu uses no dedicated resolver blocks. Striped Post can fork disjoint worker queues "
++           "from resolver_stream after all gate clears. Each lease must write disjoint output rows. "
+            "For CCU lookahead, fork resolver_stream into the same graph and order request data there. "
+            "prepared_addresses requires a trusted producer of validated raw page bases and packed slots.")
+       .def("get_graph_urma_resources", &NpuPythonRuntime::GetGraphUrmaResources, py::arg("lease"),
+diff --git a/runtime/execution/execution_dispatcher.cc b/runtime/execution/execution_dispatcher.cc
+index a938f73..9729c41 100644
+--- a/runtime/execution/execution_dispatcher.cc
++++ b/runtime/execution/execution_dispatcher.cc
+@@ -867,7 +867,10 @@ Status ExecutionDispatcher::BeginGetGraph(GetExecutionConfig c, const GetGraphOp
+     return Status::InvalidArgument("CCU graph lookahead requires a separate ccu_direct resolver stream");
+   if (r.post_ccu && !r.mix_args)
+     return Status::InvalidArgument("CCU Post requires MIX graph bindings");
+-  if (r.mix_args && (!IsCcuDirectGet(resolved) || r.resolver_stream || r.prepared_addresses || r.ready_word))
++  // The CCU provider also validates that Post's optional fork stream is
++  // enabled only for striped, disjoint worker lookahead.
++  if (r.mix_args && (!IsCcuDirectGet(resolved) || (r.resolver_stream && !r.post_ccu) ||
++                     r.prepared_addresses || r.ready_word))
+     return Status::InvalidArgument("MIX resolution requires an exclusive ccu_direct graph binding");
+   auto* instance = FindGetInstanceLocked(resolved);
+   if (instance && (instance->cleanup_only || instance->graph_recovery_required))
+diff --git a/tests/ccu_graph_worker_schedule_test.cc b/tests/ccu_graph_worker_schedule_test.cc
+index ef988bc..8de63c8 100644
+--- a/tests/ccu_graph_worker_schedule_test.cc
++++ b/tests/ccu_graph_worker_schedule_test.cc
+@@ -14,16 +14,17 @@ void Check(bool ok, const char* message) {
+   if (!ok) throw std::runtime_error(message);
+ }
+ 
+-void Schedule(bool disjoint, unsigned workers, unsigned failing_step = 0) {
++void Schedule(bool disjoint, unsigned workers, unsigned failing_step = 0, bool post = false) {
+   Stream caller{}, resolver{}, worker_zero{};
++  if (post) caller.time = resolver.time = 5; // Producer cleared every lease gate before the fork.
+   std::vector<Stream> secondary(workers - 1U);
+   std::vector<void*> streams;
+   for (auto& stream : secondary) streams.push_back(&stream);
+-  std::vector<unsigned> first_end(workers);
++  std::vector<unsigned> previous_end(workers);
+   bool early = false;
+   calls = 0;
+   fail_at = failing_step;
+-  for (unsigned node = 0; node < 2; ++node) {
++  for (unsigned node = 0; node < (post ? 5U : 2U); ++node) {
+     const unsigned forks = disjoint ? workers : workers - 1;
+     std::vector<Event> ready_events(forks), done_events(forks);
+     std::vector<void*> ready, done;
+@@ -31,7 +32,8 @@ void Schedule(bool disjoint, unsigned workers, unsigned failing_step = 0) {
+       ready.push_back(&ready_events[i]);
+       done.push_back(&done_events[i]);
+     }
+-    resolver.time += 2; // Each prime stage publishes its own lease descriptors.
++    if (!post) resolver.time += 2; // Only a normal resolver launches a prime stage.
++    const auto prior_join = *std::max_element(previous_end.begin(), previous_end.end());
+     if (!disjoint) caller.time = std::max(caller.time, resolver.time);
+     auto status = kvaf::ccu::RecordGraphWorkerReady(ready, disjoint ? &resolver : &caller);
+     if (status.ok()) {
+@@ -39,18 +41,21 @@ void Schedule(bool disjoint, unsigned workers, unsigned failing_step = 0) {
+           streams, ready, done, [&](unsigned worker, aclrtStream raw) {
+         if (++calls == fail_at) return kvaf::Status::DeviceError("injected mission failure");
+         auto& stream = *static_cast<Stream*>(raw);
+-        Check(stream.time >= resolver.time, "mission must follow its own Stage 1");
++        Check(stream.time >= resolver.time, "mission must follow its own fork");
+         if (node) {
+-          Check(stream.time >= first_end[worker], "same worker mission overlapped across leases");
+-          if (stream.time < *std::max_element(first_end.begin(), first_end.end())) early = true;
++          Check(stream.time >= previous_end[worker], "same worker mission overlapped across leases");
++          if (stream.time < prior_join) early = true;
+         }
++        // The CCU waits on its own MIX gate. The fork-only stream never polls
++        // that gate or waits on the consumer's per-lease profile stamps.
++        if (post) stream.time = std::max(stream.time, 10U + 7U * node);
+         // Worker 1 has a long first mission. Other workers have light/empty tails.
+         stream.time += !node && worker == 1 ? 100 : 1;
+-        if (!node) first_end[worker] = stream.time;
++        previous_end[worker] = stream.time;
+         return kvaf::Status::OK();
+       });
+     }
+-    if (failing_step) {
++    if (failing_step && calls >= fail_at) {
+       Check(!status.ok() && calls == fail_at, "schedule continued after injected failure");
+       return;
+     }
+@@ -60,7 +65,14 @@ void Schedule(bool disjoint, unsigned workers, unsigned failing_step = 0) {
+       Check(done_events[i].recorded == 1 && done_events[i].waited == 1, "bad done event lifetime");
+       Check(caller.time >= done_events[i].time, "caller missed a worker completion");
+     }
++    if (post) {
++      Check(resolver.time == 5, "fork stream blocked on prior join");
++      Check(caller.time >= *std::max_element(previous_end.begin(), previous_end.end()),
++            "profile stamp preceded payload");
++      ++caller.time;
++    }
+   }
++  Check(!failing_step, "failure not injected");
+   Check(early == (disjoint && workers > 1), "unexpected dependency on the slowest previous worker");
+ }
+ }  // namespace
+@@ -82,6 +94,22 @@ extern "C" aclError aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent raw) {
+ }
+ 
+ int main() {
++  using kvaf::ccu::ValidMixWorkerSchedule;
++  Check(ValidMixWorkerSchedule(4, false, false, false), "legacy MIX should remain available");
++  Check(!ValidMixWorkerSchedule(4, false, true, true), "legacy MIX accepted fork");
++  Check(!ValidMixWorkerSchedule(6, false, false, false), "legacy MIX accepted six workers");
++  Check(!ValidMixWorkerSchedule(6, true, false, false), "striped six requires disjoint queues");
++  Check(!ValidMixWorkerSchedule(5, true, true, true), "unexpected stripe geometry");
++  for (unsigned workers : {4U, 6U}) {
++    Check(!ValidMixWorkerSchedule(workers, true, false, true), "stray fork stream");
++    Check(!ValidMixWorkerSchedule(workers, true, true, false), "missing fork stream");
++    Check(ValidMixWorkerSchedule(workers, true, true, true), "disjoint stripes rejected");
++    Schedule(true, workers, 0, true);
++    for (unsigned failure = 1; failure <= 5 * 5 * workers; ++failure)
++      Schedule(true, workers, failure, true);
++  }
++  Check(ValidMixWorkerSchedule(4, true, false, false), "joined four worker stripes rejected");
++  Schedule(false, 4U, 0, true);
+   for (auto workers : {1U, 2U, 4U, 6U}) {
+     Schedule(false, workers);
+     Schedule(true, workers);
+diff --git a/tests/ccu_v1_isa_test.cc b/tests/ccu_v1_isa_test.cc
+index 70f7690..4926566 100644
+--- a/tests/ccu_v1_isa_test.cc
++++ b/tests/ccu_v1_isa_test.cc
+@@ -679,7 +679,7 @@ int main() {
+                 if (gate != MixGate::Wait) return false;
+                 ++mix_polls[m];
+                 // Both 0 and 2 must keep the loop waiting. Release after
+-                // multiple round trips, with the four workers in lockstep.
++                // multiple round trips, with the workers in lockstep.
+                 if (mix_polls[m] == 2U) desc_hbm[mix_slot] = 2U;
+                 if (mix_polls[m] == 4U) desc_hbm[mix_slot] = 1U;
+               } else if (src_idx + count_u64 > mix_slot ||
+@@ -762,7 +762,8 @@ int main() {
+                                      std::uint32_t total_reads, bool want_witness,
+                                      bool rolling_cke = false, bool fused_tail = false,
+                                      MixGate gate = MixGate::Off,
+-                                     const std::vector<std::uint32_t>& rows = {}) -> bool {
++                                     const std::vector<std::uint32_t>& rows = {},
++                                     unsigned stripe_capacity = 0U) -> bool {
+       std::vector<SimRead> expected;
+       expected.reserve(total_reads);
+       for (std::uint32_t i = 0U; i < total_reads; ++i) {
+@@ -775,7 +776,36 @@ int main() {
+       CcuWorkerPlan plans[kCcuResolveMaxWorkers]{};
+       std::uint64_t total_u64s = 0ULL;
+       auto capacity = total_reads;
+-      if (rows.empty()) {
++      if (stripe_capacity) {
++        if (total_reads > stripe_capacity || wave_reads != 64U || !rows.empty()) return false;
++        capacity = stripe_capacity;
++        const unsigned width = 64U * worker_count;
++        const unsigned waves = (capacity + width - 1U) / width;
++        const unsigned later = (waves - 1U) * 136U;
++        total_u64s = 144U * worker_count + 8U;
++        // Concatenate waves m, m+M, m+2M, ... in each worker's private
++        // region. Poison all unused records, including empty worker slots.
++        const auto logical = expected;
++        expected.clear();
++        for (unsigned m = 0; m < worker_count; ++m) {
++          auto& p = plans[m];
++          p.read_offset = static_cast<unsigned>(expected.size());
++          for (unsigned i = m * 64U; i < total_reads; i += width) {
++            expected.insert(expected.end(), logical.begin() + i,
++                            logical.begin() + std::min(i + 64U, total_reads));
++          }
++          p.read_count = static_cast<unsigned>(expected.size()) - p.read_offset;
++          p.full_waves = p.read_count / 64U;
++          p.sub_waves = (p.read_count % 64U) / 16U;
++          p.rem_reads = p.read_count % 16U;
++          p.prologue_offset_u64 = m * 144U;
++          p.wave_offset_u64 = total_u64s;
++          p.sub_offset_u64 = total_u64s + later;
++          p.rem_offset_u64 = p.sub_offset_u64 + 104U;
++          total_u64s += later + 144U;
++        }
++        if (expected.size() != total_reads) return false;
++      } else if (rows.empty()) {
+         CcuComputeAllWorkerPlans(total_reads, wave_reads, worker_count, plans,
+                                  nullptr, nullptr, &total_u64s);
+       } else {
+@@ -805,8 +835,9 @@ int main() {
+         }
+         if (cursor != total_reads) return false;
+       }
+-      const std::uint64_t buf_u64s =
+-          CcuDescriptorBufferMinU64s(capacity, worker_count, wave_reads);
++      const std::uint64_t buf_u64s = stripe_capacity
++          ? CcuPostStripeBufferMinU64s(capacity, worker_count)
++          : CcuDescriptorBufferMinU64s(capacity, worker_count, wave_reads);
+       if (total_u64s > buf_u64s) return false;
+       std::vector<std::uint64_t> desc_hbm(static_cast<std::size_t>(buf_u64s),
+                                          fused_tail ? 0xdeadbeefdeadbeefULL : 0ULL);
+@@ -948,6 +979,35 @@ int main() {
+       }
+     }
+ 
++    // Fixed Post stripes including a partial final cycle on six workers.
++    CHECK(CcuPostStripeBufferMinU64s(0U, 4U) == 0U);
++    CHECK(CcuPostStripeBufferMinU64s(8192U, 5U) == 0U);
++    for (unsigned workers : {4U, 6U}) {
++      const unsigned gsa = 3072U / workers;
++      CHECK(SelectLoopSqWqeBlocks(workers, 512U) == 512U);
++      const auto image = BuildLoopProgramImage(workers, 64U, gsa, workers, kSimXnBase, false, true, true);
++      CHECK(image.code.size() == workers * (600U + 956U));
++      CHECK(image.mix.back().slot.start_id == workers * 600U + (workers - 1U) * 956U);
++      for (unsigned cap : {8192U, 16384U, 24576U, 32768U}) {
++        const auto waves = (cap + workers * 64U - 1U) / (workers * 64U);
++        const std::uint64_t layout = workers * (144U + (waves - 1U) * 136U + 144U) + 8U;
++        const auto ordinary = CcuDescriptorBufferMinU64s(cap, workers, 64U);
++        CHECK(CcuPostStripeBufferMinU64s(cap, workers) == std::max(layout, ordinary));
++        for (unsigned n : {cap - 1U, cap}) {
++          CHECK(simulate_multi_worker(workers, 64U, gsa, 0U, n, false, false, true, MixGate::Wait, {}, cap));
++        }
++      }
++      for (unsigned n : {0U, 1U, 63U, 64U, 65U, 2953U, 2981U, 2830U, 3271U, 2464U}) {
++        CHECK(simulate_multi_worker(workers, 64U, gsa, 0U, n, false, false, true, MixGate::Wait, {}, 32768U));
++        CHECK(simulate_multi_worker(workers, 64U, gsa, 0U, n, false, false, true, MixGate::Bypass));
++      }
++      // Place all 64 tail lengths on the last lane, at the highest PCs.
++      for (unsigned n = 0; n < 64U; ++n) {
++        const auto total = (workers * 3U - 1U) * 64U + n;
++        CHECK(simulate_multi_worker(workers, 64U, gsa, 0U, total, false, false, true, MixGate::Wait, {}, 8192U));
++      }
++    }
++
+     // 9b. Two-stage pipeline gate simulation:
+     //     (a) Delayed Stage-2 ready (gate: 0 -> 0 -> 1) across P = 2, 4, 8 and
+     //         counts with/without sub16+rem tail; Stage-2 waves remain poisoned

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-// One Post group owns one worker. Rows need no global prefix to calculate
-// their CCU addresses. The public three-column gather remains independently
-// checked and supplies the ordered per-row commit records.
+// The row control assigns one worker per Post group. The striped variant
+// distributes whole 64-read waves from the same ordered gather across workers.
 namespace post_ccu {
 using kvaf::ccu::CcuResolveArgs;
 constexpr uint32_t kWorkers = 4;
@@ -16,6 +15,129 @@ constexpr uint32_t kSub = (lifetchv2::kFetchRequestsPerRow / kWave - 1) * kStrid
 constexpr uint32_t kRem = kSub + 104;  // Three 33-word subwaves, rounded to a cache line.
 constexpr uint32_t kRowWords = kRem + 40;  // 15 pairs and 4 flags, similarly rounded.
 static_assert(kRowWords == 17416 && kPrologue == 144);
+
+// PackUniqueLocal sets its four mapping flags only after reserving the
+// row cursor and draining the GM stores. Each of the at most four rows
+// has its own live group of four AIVs, so no wait depends on a later round.
+// The cursor survives until replay reset. Read it once per row, independently
+// of whether any later validation will succeed, including for zero misses.
+__simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void GatherAndStripe(
+    const __gm__ CcuResolveArgs* a, const __gm__ lifetchv2::GatherBindings* g,
+    __gm__ uint32_t* state, __gm__ uint32_t* tokens, __gm__ uint32_t* slots,
+    uint32_t row, uint32_t rows, uint32_t owner, uint32_t slotBase, uint32_t step,
+    __gm__ int32_t* pages, uint32_t unique, uint32_t q, __ubuf__ uint32_t* scratch) {
+    using namespace lifetchv2;
+    constexpr uint32_t invalid = uint32_t(LiduStatus::InvalidTransportAddress);
+    constexpr uint32_t bytes = 656, pageBytes = 128 * bytes;
+    const uint32_t tid = AscendC::Simt::GetThreadIdx();
+    const uint32_t workers = a->worker_count;
+    const uint64_t group = uint64_t(owner) * g->layerGroups + g->ownerGroup;
+    const uint32_t capacity = rows * kFetchRequestsPerRow;
+    if (rows > 4 || row >= rows || (workers != 4 && workers != 6) ||
+        a->wave_reads != 64 || a->resolver_blocks || a->pipeline_stage ||
+        a->pipeline_prime_waves != 1 || a->request_capacity != capacity || g->capacity != capacity ||
+        a->token_bytes != bytes || a->tokens_per_block != 128 || !a->address_table || !a->valid_table ||
+        !a->output_base || a->output_bytes < bytes || a->output_base > UINT64_MAX - a->output_bytes ||
+        a->remote_region_length < pageBytes || a->remote_region_base > UINT64_MAX - a->remote_region_length ||
+        a->registered_remote_bytes < a->remote_region_length ||
+        a->registered_remote_base > UINT64_MAX - a->registered_remote_bytes ||
+        !g->qcap || group >= (uint64_t(INT32_MAX) + 1) / g->qcap ||
+        a->indices != g->indices || a->offsets != g->offsets || a->output_indices != g->outputIndices ||
+        a->miss_count != g->count) {
+        if (!tid) scratch[8] = invalid;
+        return;
+    }
+    const auto layout = lifetch_stripe::Make(workers, capacity);
+    if (a->desc_hbm_bytes < 8 * layout.Body(workers)) {
+        if (!tid) scratch[8] = invalid;
+        return;
+    }
+    if (tid < 32) {
+        uint32_t done;
+        do {
+            done = asc_ballot(tid >= rows * 4 || asc_ldcg(state + (tid / 4) * kStateWords +
+                kMappingFlags + tid % 4) != 0);
+        } while (done != UINT32_MAX);
+        const uint32_t n = tid < rows ? asc_ldcg(state + tid * kStateWords + kCursorLine * kPostWords) : 0;
+        uint32_t first = 0, total = 0;
+        const uint32_t bad = asc_ballot(n > kFetchRequestsPerRow || (tid == row && n != unique));
+        for (uint32_t r = 0; r < rows; ++r) {
+            const uint32_t count = asc_shfl(n, r);
+            if (r < row) first += count;
+            total += count;
+        }
+        if (!tid) {
+            scratch[8] = bad ? invalid : 0U;
+            scratch[9] = first;
+            scratch[10] = total;
+        }
+    }
+    asc_syncthreads();
+    if (scratch[8]) return;
+    const uint32_t first = scratch[9], total = scratch[10];
+    const uint32_t end = unique * (q + 1) / 4;
+    auto desc = reinterpret_cast<__gm__ uint64_t*>(a->desc_hbm_base);
+    auto addresses = reinterpret_cast<__gm__ uint64_t*>(a->address_table);
+    auto valid = reinterpret_cast<__gm__ uint8_t*>(a->valid_table);
+    for (uint32_t i = unique * q / 4 + tid; i < end; i += 256) {
+        const uint32_t token = asc_ldcg(tokens + i);
+        const uint32_t index = uint32_t(group * g->qcap) + token / 128;
+        if (token / 128 >= g->qcap || index >= a->table_capacity || index >= a->available_table_entries ||
+            !asc_ldcg(valid + index)) {
+            asc_atomic_or(scratch + 8, invalid);
+            continue;
+        }
+        const uint64_t block = asc_ldcg(addresses + index);
+        const uint64_t dst = V2OutputSlot(pages, asc_ldcg(slots + i), slotBase, step);
+        const uint64_t relative = block - a->remote_region_base;
+        const uint32_t offset = (token % 128) * bytes;
+        if (!block || block < a->remote_region_base || relative > a->remote_region_length - pageBytes ||
+            relative + offset > a->registered_remote_bytes - bytes || dst >= a->output_rows ||
+            dst > INT32_MAX || dst * bytes > a->output_bytes - bytes) {
+            asc_atomic_or(scratch + 8, invalid);
+            continue;
+        }
+        // Generate both representations from the same validated token and slot.
+        const uint32_t j = first + i;
+        asc_stcg(reinterpret_cast<__gm__ uint32_t*>(a->indices) + j, index);
+        asc_stcg(reinterpret_cast<__gm__ uint32_t*>(a->offsets) + j, offset);
+        asc_stcg(reinterpret_cast<__gm__ uint32_t*>(a->output_indices) + j, uint32_t(dst));
+        const uint32_t w = layout.Worker(j), local = layout.Local(j), n = layout.Count(total, w);
+        const uint32_t word = layout.Pair(w, n, local);
+        asc_stwt(desc + word, a->output_base + dst * bytes);
+        asc_stwt(desc + word + 1, a->registered_remote_base + relative + offset);
+        // A wave can span Q and row boundaries. Only its first entry owns
+        // the continuation bit. Each remainder also has exactly one writer.
+        if (local % 64 == 0 && local / 64 < n / 64) {
+            asc_stwt(desc + word + 128, uint64_t(local / 64 + 1 < n / 64));
+        } else if (local / 64 == n / 64 && local % 16 == 0) {
+            if (local / 16 < n / 16) {
+                asc_stwt(desc + word + 32, uint64_t(local / 16 + 1 < n / 16));
+            } else {
+                for (uint32_t bit = 0; bit < 4; ++bit)
+                    asc_stwt(desc + layout.Body(w) + layout.rem + 30 + bit, uint64_t((n >> bit) & 1));
+            }
+        }
+    }
+    asc_threadfence();
+}
+
+// The existing Validated join has collected all four Q statuses and fenced
+// their writes. Q1 commits the row exactly once, even on a failed validation.
+__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void CommitStripe(
+    __gm__ uint32_t* state, uint32_t row, uint32_t rows, uint32_t first,
+    uint32_t count, uint32_t error, __ubuf__ uint32_t* last) {
+    using namespace lifetchv2;
+    if (AscendC::Simt::GetThreadIdx()) return;
+    auto entry = state + row * kStateWords + kGatherPrefixLine * kPostWords;
+    asc_stcg(entry + ExportFirst, error ? 0U : first);
+    asc_stcg(entry + ExportCount, error ? 0U : count);
+    asc_threadfence();
+    asc_stcg(entry + ExportState, uint32_t(error ? ExportFailed : ExportReady));
+    asc_threadfence();
+    *last = rows == 1 || asc_atomic_add(state + kGatherControlLine * kPostWords + 2, 1U) + 1 == rows;
+    asc_threadfence();
+}
 
 // The remainder is a set of independent groups of 1, 2, 4 and 8 reads.
 // Inactive groups have no input entries but still occupy their full slots.
@@ -91,7 +213,7 @@ __simt_callee__ inline void Release(__gm__ uint64_t* ready, __gm__ uint64_t* gat
 // The last Q1 arrives only after every group's Validated barrier, gather
 // publication and fence. Any row error poisons all four headers, including
 // on replay after a populated list. Unused workers also get fresh zeroes.
-__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void Publish(
+__simt_vf__ __aicore__ LAUNCH_BOUND(64) inline void Publish(
     const __gm__ CcuResolveArgs* a, __gm__ uint32_t* state, uint32_t rows,
     __gm__ uint64_t* ready, uint64_t start) {
     using namespace lifetchv2;
@@ -108,29 +230,41 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void Publish(
         active += n != 0;
         if (r == worker) count = n;
     }
+    const bool stripe = a->pipeline_prime_waves == 1;
+    const uint32_t workers = stripe && a->worker_count == 6 ? 6U : kWorkers;
+    const auto layout = lifetch_stripe::Make(workers, stripe ? rows * kFetchRequestsPerRow :
+                                                        kWorkers * kFetchRequestsPerRow);
+    if (stripe) {
+        active = (total + kWave - 1) / kWave;
+        if (active > workers) active = workers;
+        count = worker < workers ? layout.Count(total, worker) : 0U;
+        // The trusted rowCountPointers reset already wrote zero. On a binding
+        // mismatch the lease's count address may belong to another round.
+        if (!tid && ok) asc_stcg(reinterpret_cast<__gm__ uint32_t*>(a->miss_count), total);
+    }
     const uint64_t base = a->desc_hbm_base;
     auto desc = reinterpret_cast<__gm__ uint64_t*>(base);
-    const uint64_t row = base + 8 * (kRowBase + worker * kRowWords);
-    const uint64_t stage2 = base + 8 * kStage2;
+    const uint64_t row = base + 8 * layout.Body(worker);
+    const uint64_t stage2 = base + 8 * workers * kPrologue;
     uint64_t value = 0;
     if (ok && count) {
         const bool sub = (count % kWave) >= 16, rem = (count % 16) != 0;
         switch (field) {
             case 0: value = count >= 2 * kWave ? row : 0; break;
             case 1: value = count >= kWave; break;
-            case 2: value = sub ? row + 8 * kSub : 0; break;
+            case 2: value = sub ? row + 8 * layout.sub : 0; break;
             case 3: value = sub; break;
-            case 4: value = rem ? row + 8 * kRem : 0; break;
+            case 4: value = rem ? row + 8 * layout.rem : 0; break;
             case 5: value = rem; break;
             case 6: value = count; break;
             default: value = stage2;
         }
     }
-    asc_stwt(desc + worker * kPrologue + field, value);
+    if (worker < workers) asc_stwt(desc + worker * kPrologue + field, value);
     if (!tid) {
         auto status = reinterpret_cast<__gm__ uint64_t*>(a->status_hbm);
         const uint64_t sequence = asc_ldcg(status + 1) + 1;
-        asc_stwt(desc + kStage2, uint64_t(ok ? 1 : 2));
+        asc_stwt(desc + workers * kPrologue, uint64_t(ok ? 1 : 2));
         asc_stwt(status, uint64_t(kvaf::ccu::kCcuResolveStatusMagic));
         asc_stwt(status + 1, sequence);
         asc_stwt(status + 2, uint64_t(ok ? kvaf::ccu::kCcuResolveOk : kvaf::ccu::kCcuResolveInternalError));
@@ -188,15 +322,20 @@ __aicore__ inline uint32_t WritePostCcuRow(const __gm__ kvaf::ccu::CcuResolveArg
 }
 
 __aicore__ inline void FinishPostCcu(const __gm__ kvaf::ccu::CcuResolveArgs* a, __gm__ uint32_t* state,
-    uint32_t rows, __gm__ uint64_t* ready, bool trace, AscendC::LocalTensor<uint32_t> scratch) {
+    uint32_t rows, __gm__ uint64_t* ready, bool trace, AscendC::LocalTensor<uint32_t> scratch,
+    bool stripe, uint32_t row, uint32_t first, uint32_t count, uint32_t error) {
     using namespace AscendC;
     auto last = reinterpret_cast<__ubuf__ uint32_t*>(scratch.GetPhyAddr());
-    Simt::VF_CALL<SignalExportRound>(Simt::Dim3{32,1,1}, state + kGatherControlLine * kPostWords + 2,
-        rows, ready, last);
+    if (stripe) {
+        Simt::VF_CALL<post_ccu::CommitStripe>(Simt::Dim3{32,1,1}, state, row, rows, first, count, error, last);
+    } else {
+        Simt::VF_CALL<SignalExportRound>(Simt::Dim3{32,1,1}, state + kGatherControlLine * kPostWords + 2,
+            rows, ready, last);
+    }
     PipeBarrier<PIPE_ALL>();
     if (!scratch.GetValue(0)) return;
     const uint64_t start = trace ? GetSystemCycle() : 0;
-    Simt::VF_CALL<post_ccu::Publish>(Simt::Dim3{32,1,1}, a, state, rows, ready, start);
+    Simt::VF_CALL<post_ccu::Publish>(Simt::Dim3{64,1,1}, a, state, rows, ready, start);
     PipeBarrier<PIPE_ALL>();
     if (trace) {
         Simt::VF_CALL<post_ccu::StampAndRelease>(Simt::Dim3{32,1,1}, a, ready, uint64_t(GetSystemCycle()));

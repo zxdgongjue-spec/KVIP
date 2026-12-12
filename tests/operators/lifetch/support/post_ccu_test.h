@@ -24,7 +24,48 @@ struct CcuResolveArgs {
 }
 #endif
 static_assert(sizeof(kvaf::ccu::CcuResolveArgs) == 192);
+#include "post_stripe_layout.h"
+
+constexpr uint32_t kMappingFlags = 24 * kPostWords;
+constexpr uint32_t kCursorLine = 28;
+thread_local uint32_t* warpInputs = nullptr;
+uint32_t asc_ballot(bool yes) {
+    warpInputs[AscendC::Simt::GetThreadIdx()] = yes;
+    barrier->wait();
+    uint32_t mask = 0;
+    for (unsigned lane = 0; lane < 32; ++lane) mask |= warpInputs[lane] << lane;
+    barrier->wait();
+    return mask;
+}
+uint32_t asc_shfl(uint32_t x, unsigned src) {
+    warpInputs[AscendC::Simt::GetThreadIdx()] = x;
+    barrier->wait();
+    const auto result = warpInputs[src];
+    barrier->wait();
+    return result;
+}
 #include "post_ccu.h"
+
+// Only warp 0 votes and exchanges counts. The remaining lanes do independent
+// work after the prefix barrier, so they can run serially once warp 0 retires.
+template<class... Args> void RunGatherAndStripe(Args... args) {
+    LaneBarrier rendezvous(32);
+    uint32_t inputs[32]{};
+    std::array<std::thread, 32> threads;
+    for (unsigned i = 0; i < threads.size(); ++i) {
+        threads[i] = std::thread([&, i] {
+            AscendC::Simt::lane = i;
+            barrier = &rendezvous;
+            warpInputs = inputs;
+            post_ccu::GatherAndStripe(args...);
+        });
+    }
+    for (auto& t : threads) t.join();
+    for (unsigned i = 32; i < 256; ++i) {
+        AscendC::Simt::lane = i;
+        post_ccu::GatherAndStripe(args...);
+    }
+}
 
 void CheckPostCcu() {
     using namespace lifetchv2;
@@ -32,7 +73,7 @@ void CheckPostCcu() {
     constexpr uint64_t marker = 0xfeedface5aa5a55aULL;
     constexpr uint32_t invalid = uint32_t(LiduStatus::InvalidTransportAddress);
     constexpr uint32_t rowWords = 127 * 136 + 104 + 40;
-    constexpr uint32_t maxWords = 584 + 4 * rowWords;
+    constexpr uint32_t maxWords = 6 * 144 + 8 + 6 * (85 * 136 + 104 + 40);
     std::array<uint32_t, 4 * kStateWords> state{};
     std::array<uint32_t, 16> scratch{};
     AscendC::LocalTensor<uint32_t> local{scratch.data()};
@@ -154,7 +195,7 @@ void CheckPostCcu() {
         }
         assert(total == (badBinding ? 0U : first));
         for (unsigned left = rows; left; --left) {
-            FinishPostCcu(&a, state.data(), rows, ready.data(), trace, local);
+            FinishPostCcu(&a, state.data(), rows, ready.data(), trace, local, false, 0, 0, 0, 0);
             if (left > 1) assert(!ready[0] && !*gate && status[1] == previous);
         }
         image[576] = badBinding ? 2 : 1;
@@ -176,6 +217,140 @@ void CheckPostCcu() {
     replay({0}, false);
     for (unsigned tail = 0; tail < 64; ++tail)
         replay({tail, 64 + tail, 128 + tail, 256 + tail}, tail % 2);
+
+    enum class Fault { None, Binding, Cursor, LastCommit };
+    auto stripe = [&](unsigned workers, std::vector<uint32_t> counts, bool trace, Fault fault = Fault::None) {
+        const unsigned rows = counts.size(), stage2 = workers * 144;
+        const unsigned rounds = (rows * limit + workers * 64 - 1) / (workers * 64);
+        const unsigned stride = (rounds - 1) * 136 + 104 + 40;
+        const unsigned words = stage2 + 8 + workers * stride;
+        const bool failed = fault != Fault::None;
+        const bool rejected = failed && fault != Fault::LastCommit;
+        assert(words <= maxWords);
+        auto lease = a;
+        auto binding = gather;
+        lease.worker_count = workers;
+        lease.pipeline_prime_waves = 1;
+        lease.request_capacity = binding.capacity = rows * limit;
+        lease.desc_hbm_bytes = words * 8ULL;
+        uint32_t otherCount = 1234;
+        if (fault == Fault::Binding) lease.miss_count = uintptr_t(&otherCount);
+        total = 0;
+        desc[words] = 0;
+        const auto previous = status[1];
+        state.fill(0);
+        ready.fill(0);
+        std::vector<uint32_t> prefix{0};
+        for (unsigned r = 0; r < rows; ++r) {
+            auto flags = state.data() + r * kStateWords;
+            std::fill_n(flags + kMappingFlags, 4, 1U);
+            flags[kCursorLine * kPostWords] = counts[r];
+            prefix.push_back(prefix.back() + counts[r]);
+        }
+        if (fault == Fault::Cursor) state[kCursorLine * kPostWords] = limit + 1;
+        auto expected = memory;
+        auto image = expected.data() + (desc - memory.data());
+        std::fill(indices.begin(), indices.end(), UINT32_MAX);
+        std::fill(offsets.begin(), offsets.end(), UINT32_MAX);
+        std::fill(output.begin(), output.end(), UINT32_MAX);
+        // Last row first, including cases in which an entire row has no requests.
+        for (unsigned r = rows; r--;) {
+            const unsigned owner = (r + 1) % 4, base = owner * limit * 2;
+            uint32_t error = 0, first = 0;
+            for (unsigned q = 0; q < 4; ++q) {
+                scratch.fill(0);
+                RunGatherAndStripe(&lease, &binding, state.data(), tokens.data(), slots.data(),
+                    r, rows, owner, base, 2U, nullptr, counts[r], q, scratch.data());
+                assert(scratch[8] == (rejected ? invalid : 0U));
+                if (!rejected) assert(scratch[9] == prefix[r] && scratch[10] == prefix.back());
+                if (q == 1) first = scratch[9];
+                error |= scratch[8];
+            }
+            assert(!ready[0] && !desc[words] && !total && status[1] == previous);
+            // A late validation error must cancel even already-populated workers.
+            if (fault == Fault::LastCommit && !r) error = invalid;
+            FinishPostCcu(&lease, state.data(), rows, ready.data(), trace, local, true, r, first, counts[r], error);
+            const auto row = state.data() + r * kStateWords + kGatherPrefixLine * kPostWords;
+            assert(row[ExportFirst] == (error ? 0U : prefix[r]) && row[ExportCount] == (error ? 0U : counts[r]));
+            assert(row[ExportState] == (error ? ExportFailed : ExportReady));
+            if (r) assert(!ready[0] && !desc[words] && !total && status[1] == previous);
+        }
+        assert(total == (failed ? 0U : prefix.back()) && otherCount == 1234);
+        const auto packed = rejected ? 0U : prefix.back();
+        unsigned active = 0;
+        // Reconstruct each worker's expected reads from logical row order,
+        // including partial waves crossing row and query boundaries.
+        for (unsigned w = 0; w < workers; ++w) {
+            const unsigned header = w * 144, body = stage2 + 8 + w * stride;
+            const unsigned sub = body + stride - 144, rem = sub + 104;
+            std::vector<uint32_t> list;
+            for (unsigned j = w * 64; j < packed; j += workers * 64)
+                for (unsigned i = 0; i < 64 && j + i < packed; ++i) list.push_back(j + i);
+            std::fill_n(image + header, 8, 0ULL);
+            if (list.empty()) continue;
+            ++active;
+            const unsigned waves = list.size() / 64, subs = list.size() % 64 / 16, tail = list.size() % 16;
+            image[header] = waves > 1 ? uintptr_t(desc + body) : 0;
+            image[header + 1] = waves != 0;
+            image[header + 2] = subs ? uintptr_t(desc + sub) : 0;
+            image[header + 3] = subs != 0;
+            image[header + 4] = tail ? uintptr_t(desc + rem) : 0;
+            image[header + 5] = tail != 0;
+            image[header + 6] = list.size();
+            image[header + 7] = uintptr_t(desc + stage2);
+            if (failed) std::fill_n(image + header, 8, 0ULL);
+            unsigned at = 0;
+            auto pairs = [&](unsigned word, unsigned n) {
+                while (n--) {
+                    const auto j = list.at(at++);
+                    const unsigned r = std::upper_bound(prefix.begin(), prefix.end(), j) - prefix.begin() - 1;
+                    const unsigned i = j - prefix[r], owner = (r + 1) % 4;
+                    const auto page = (2 * owner + 1) * 64 + tokens[i] / 128;
+                    const auto dst = 2 * (owner * limit + slots[i]);
+                    const auto offset = tokens[i] % 128 * 656;
+                    assert(indices[j] == page && offsets[j] == offset && output[j] == dst);
+                    image[word++] = lease.output_base + dst * 656ULL;
+                    image[word++] = lease.registered_remote_base + (entries - page - 1) * pageBytes + offset;
+                }
+            };
+            for (unsigned k = 0; k < waves; ++k) {
+                const auto word = k ? body + (k - 1) * 136 : header + 8;
+                pairs(word, 64);
+                image[word + 128] = k + 1 < waves;
+            }
+            for (unsigned k = 0; k < subs; ++k) {
+                pairs(sub + 33 * k, 16);
+                image[sub + 33 * k + 32] = k + 1 < subs;
+            }
+            for (unsigned b = 0; tail && b < 4; ++b) {
+                const auto n = 1U << b;
+                image[rem + 30 + b] = (tail & n) != 0;
+                if (tail & n) pairs(rem + 2 * (n - 1), n);
+            }
+            assert(at == list.size());
+        }
+        for (unsigned i = packed; i < indices.size(); ++i)
+            assert(indices[i] == UINT32_MAX && offsets[i] == UINT32_MAX && output[i] == UINT32_MAX);
+        image[stage2] = failed ? 2 : 1;
+        image[words] = 1;
+        assert(expected == memory && ready[0] == 1 && ready[1] == status[6]);
+        assert(status[0] == kvaf::ccu::kCcuResolveStatusMagic && status[1] == previous + 1);
+        assert(status[2] == (failed ? kvaf::ccu::kCcuResolveInternalError : kvaf::ccu::kCcuResolveOk));
+        assert(status[4] == total && status[5] == (failed ? 0U : active));
+        if (trace) assert(status[6] && status[7] > status[6]);
+        else assert(!status[6] && !status[7]);
+    };
+    for (unsigned workers : {4U, 6U}) {
+        stripe(workers, {limit, limit, limit, limit}, true);
+        stripe(workers, {0, 0, 0, 0}, false);
+        stripe(workers, {1}, false);
+        stripe(workers, {63, 2}, false);
+        stripe(workers, {254, 0, 257}, true);
+        stripe(workers, {641, 990, 662, 660}, false);
+        stripe(workers, {63, 65, 0, 315}, true, Fault::LastCommit);
+        stripe(workers, {1, 2, 3, 4}, false, Fault::Binding);
+        stripe(workers, {2, 0}, true, Fault::Cursor);
+    }
 
     // Single-read paged output. Leave the tail flags for this shape in
     // place while checking that an invalid read never overwrites its pair.

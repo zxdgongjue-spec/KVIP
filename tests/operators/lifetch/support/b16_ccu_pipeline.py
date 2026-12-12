@@ -75,7 +75,8 @@ class CcuPipeline:
     """One ready event and graph lease per chunk, plus a final join event."""
 
     def __init__(self, runtime, execution, output, consumer_stream, capacities, *, serial=False, acl=None,
-                 resolver_stream=None, prepared_addresses=False, ready_words=None, mix_ccu=False, post_ccu=False):
+                 resolver_stream=None, prepared_addresses=False, ready_words=None, mix_ccu=False, post_ccu=False,
+                 post_stripe=False, ccu_workers=4):
         self.capacities = tuple(capacities)
         if not self.capacities or any(not 0 < size <= 0xffffffff for size in self.capacities):
             raise ValueError("CCU chunk capacities must be positive uint32 values")
@@ -89,11 +90,18 @@ class CcuPipeline:
         if self.ready_words is not None and (resolver_stream is None or len(self.ready_words) != len(self.capacities)):
             raise ValueError("Early CCU requires a resolver stream and one publication line per lease")
         self.resolver = resolver_stream
-        if mix_ccu and (serial or resolver_stream is not None):
+        if mix_ccu and (serial or (resolver_stream is not None and not post_stripe)
+                        or prepared_addresses or ready_words is not None):
             raise ValueError("MIX resolution requires a separate CCU stream and no external resolver")
         if post_ccu and (not mix_ccu or any(n % 8192 or n > 4 * 8192 for n in self.capacities)):
             raise ValueError("Post CCU requires one to four complete rows per MIX lease")
         self.post_ccu = post_ccu
+        if post_stripe and (not post_ccu or ccu_workers not in (4, 6)
+                            or (ccu_workers == 6 and resolver_stream is None)):
+            raise ValueError("Striped Post requires 4 workers or 6 independently scheduled workers")
+        if mix_ccu and not post_stripe and ccu_workers != 4:
+            raise ValueError("Non-striped MIX requires four workers")
+        self.post_stripe, self.ccu_workers = post_stripe, ccu_workers
         self._mix_args = [bytearray(MIX_ARGS.size) for _ in self.capacities] if mix_ccu else None
         self.prepared_addresses = prepared_addresses
         self._serial = serial
@@ -152,11 +160,18 @@ class CcuPipeline:
         for i, (blob, tensors) in enumerate(zip(self._mix_args, columns)):
             args = MIX_ARGS.unpack(blob)
             desc, size, status, sync, sequence = args[12:17]
-            if self.post_ccu and size < 8 * (584 + (self.capacities[i] // 8192) * 17416):
-                raise ValueError(f"CCU Post workspace too small at producer list {i}")
+            if self.post_ccu:
+                words = 584 + (self.capacities[i] // 8192) * 17416
+                if self.post_stripe:
+                    width = self.ccu_workers * 64
+                    waves = (self.capacities[i] + width - 1) // width
+                    words = self.ccu_workers * (144 + (waves - 1) * 136 + 144) + 8
+                if size < 8 * words:
+                    raise ValueError(f"CCU Post workspace too small at producer list {i}")
             if (args[2:6] != tuple(value.data_ptr() for value in tensors) or args[6] != self.output.data_ptr()
                     or args[17] != self.capacities[i]
-                    or args[21:] != (656, 128, 64, 4, resolver_blocks, int(profiling), 0, 0, 0)
+                    or args[21:] != (656, 128, 64, self.ccu_workers, resolver_blocks,
+                                     int(profiling), 0, int(self.post_stripe), 0)
                     or not desc or not size or not status or (desc | size | status) % 64
                     or sync != status + _STATUS_BYTES or sequence):
                 raise ValueError(f"CCU MIX graph arguments differ from producer list {i}")

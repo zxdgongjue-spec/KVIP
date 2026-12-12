@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <vector>
+
+#include "post_stripe_layout.h"
+
+namespace {
+constexpr uint32_t empty = UINT32_MAX;
+
+void Check(uint32_t workers, const std::vector<uint32_t>& rows) {
+    const uint32_t capacity = rows.size() * 8192;
+    const auto layout = lifetch_stripe::Make(workers, capacity);
+    std::vector<uint32_t> prefix{0};
+    for (auto n : rows) {
+        assert(n <= 8192);
+        prefix.push_back(prefix.back() + n);
+    }
+    const auto total = prefix.back();
+
+    // Independent assignment. Deal one 64-read packet to each worker in turn.
+    std::vector<std::vector<uint32_t>> expected(workers);
+    uint32_t next = 0, rounds = 0;
+    while (next < capacity) {
+        ++rounds;
+        for (auto& list : expected)
+            for (unsigned i = 0; i < 64 && next < capacity; ++i, ++next)
+                if (next < total) list.push_back(next);
+    }
+    const uint32_t body = 144 * workers + 8;  // inline slots, then the shared gate
+    const uint32_t bodyWords = (rounds - 1) * 136 + 104 + 40;
+    assert(layout.workers == workers && layout.words == bodyWords);
+    assert(layout.sub == bodyWords - 144 && layout.rem == bodyWords - 40);
+    std::vector<uint32_t> image(body + workers * bodyWords, empty);
+    assert(layout.Body(workers) == image.size());
+    auto put = [&](uint32_t word, uint32_t value) {
+        assert(word < image.size() && image[word] == empty);
+        image[word] = value;
+    };
+
+    // Write in reverse row and lane order. Wave and tail boundaries need not
+    // coincide with any of the four Post slices, or even with a row boundary.
+    for (uint32_t r = rows.size(); r--;) {
+        for (uint32_t q = 4; q--;) {
+            const uint32_t begin = prefix[r] + rows[r] * q / 4;
+            const uint32_t end = prefix[r] + rows[r] * (q + 1) / 4;
+            for (uint32_t i = begin; i < end; ++i) {
+                const auto w = layout.Worker(i), local = layout.Local(i);
+                assert(w < workers && local < expected[w].size() && expected[w][local] == i);
+                const auto n = layout.Count(total, w);
+                const auto word = layout.Pair(w, n, local);
+                put(word, 2 * i);
+                put(word + 1, 2 * i + 1);
+                // Only the slice with the first entry of a segment owns its flags.
+                if (local < n - n % 64) {
+                    if (local % 64 == 0) {
+                        assert(word == layout.FullBase(w, local / 64));
+                        put(word + 128, n - local >= 128);
+                    }
+                } else if (local % 16 == 0) {
+                    if (n - local >= 16) {
+                        put(word + 32, n - local >= 32);
+                    } else {
+                        for (unsigned b = 0; b < 4; ++b)
+                            put(layout.Body(w) + layout.rem + 30 + b, (n >> b) & 1);
+                    }
+                }
+            }
+        }
+    }
+    for (uint32_t w = 0; w < workers; ++w) {
+        assert(layout.Count(total, w) == expected[w].size() && layout.Body(w) == body + w * bodyWords);
+    }
+
+    // Decode from the CCU ABI alone. Consume each word exactly once and leave
+    // all header, gate, inactive group and padding words untouched.
+    auto take = [&](uint32_t word, uint32_t value) {
+        assert(word < image.size() && image[word] == value);
+        image[word] = empty;
+    };
+    for (uint32_t w = 0; w < workers; ++w) {
+        const uint32_t start = body + w * bodyWords;
+        const uint32_t sub = start + bodyWords - 144, rem = sub + 104;
+        const auto& list = expected[w];
+        uint32_t pos = 0;
+        auto pairs = [&](uint32_t word, unsigned count) {
+            for (unsigned j = 0; j < count; ++j) {
+                assert(pos < list.size());
+                take(word++, 2 * list[pos]);
+                take(word++, 2 * list[pos++] + 1);
+            }
+        };
+        for (uint32_t word = w * 144 + 8; list.size() - pos >= 64; ) {
+            pairs(word, 64);
+            take(word + 128, list.size() - pos >= 64);
+            word = pos == 64 ? start : word + 136;
+        }
+        for (uint32_t word = sub; list.size() - pos >= 16; word += 33) {
+            pairs(word, 16);
+            take(word + 32, list.size() - pos >= 16);
+        }
+        const auto tail = list.size() - pos;
+        constexpr uint32_t slots[] = {0, 2, 6, 14};
+        for (unsigned b = 0; tail && b < 4; ++b) {
+            const bool present = tail & (1U << b);
+            take(rem + 30 + b, present);
+            if (present) pairs(rem + slots[b], 1U << b);
+        }
+        assert(pos == list.size());
+    }
+    assert(std::all_of(image.begin(), image.end(), [](uint32_t x) { return x == empty; }));
+}
+}  // namespace
+
+int main() {
+    for (uint32_t workers : {4U, 6U}) {
+        for (uint32_t n = 1; n <= 4; ++n) {
+            auto split = [&](uint32_t total) {
+                std::vector<uint32_t> rows(n);
+                for (unsigned r = 0; r < n; ++r) rows[r] = total * (r + 1) / n - total * r / n;
+                Check(workers, rows);
+            };
+            split(n * 8192);
+            for (uint32_t tail = 0; tail < 64; ++tail) {
+                for (uint32_t waves = 0; waves <= 2 * workers; ++waves) split(waves * 64 + tail);
+                split(n * 8192 - 64 + tail);
+            }
+        }
+        Check(workers, {0, 1, 0, 8192});
+        Check(workers, {63, 2, 14, 48});
+        // Five captured BS20 group totals and maxima. The other three row
+        // lengths are synthetic to exercise unaligned prefix boundaries.
+        for (auto [total, peak] : std::array<std::array<uint32_t, 2>, 5>{{
+                 {2953, 990}, {2981, 1171}, {2830, 1013}, {3271, 1036}, {2464, 1036}}}) {
+            const auto rest = total - peak;
+            Check(workers, {rest / 3, peak, rest / 3 + 1, rest - 2 * (rest / 3) - 1});
+        }
+    }
+}
