@@ -35,7 +35,7 @@ optimized_arms=("${persistent_arms[@]}" ccu-persistent4-8-8 ccu-persistent4-16 c
 targeted_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-early4 ccu-worker4 ccu-early-worker4 ccu-early-worker4-wide)
 split_first_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-split-first4 ccu-rolling4 ccu-split-first4-rolling)
 mix_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-split-first4 ccu-mix4 ccu-mix4-tail ccu-mix4-tail-rolling)
-post_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-mix4-tail ccu-mix4-tail-rolling ccu-post4-tail ccu-post4-tail-rolling ccu-post4-stripe ccu-post4-stream ccu-post6-stream)
+post_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-mix4-tail ccu-mix4-tail-rolling ccu-post4-tail ccu-post4-tail-rolling ccu-post4-stripe ccu-post4-stream ccu-post6-stream ccu-post6-chain ccu-post6-reset ccu-post6-rotate)
 mode=
 case ${1:-} in
     --compare|--resume)
@@ -223,7 +223,7 @@ if [[ $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
     ccu_patches=(kvaf-ccu-ready-wait kvaf-ccu-worker-lookahead)
     if [[ $mode == --split-first || $mode == --*-ccu ]]; then ccu_patches+=(kvaf-ccu-rolling-cke); fi
     if [[ $mode == --*-ccu ]]; then
-        ccu_patches+=(kvaf-ccu-tail kvaf-ccu-mix-device kvaf-ccu-mix-host kvaf-ccu-die-init kvaf-ccu-split-entry kvaf-ccu-post-stripe)
+        ccu_patches+=(kvaf-ccu-tail kvaf-ccu-mix-device kvaf-ccu-mix-host kvaf-ccu-die-init kvaf-ccu-split-entry kvaf-ccu-post-stripe kvaf-ccu-post-chain)
     fi
     for name in "${ccu_patches[@]}"; do
         patch="$repo/scripts/patches/$name.patch"

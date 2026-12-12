@@ -184,6 +184,35 @@ def case(monkeypatch):
         torch.set_num_threads(threads)
 
 
+def test_prefilled_get_poison_and_guard_slots(case):
+    from b16_transport_probe import measure_prefilled_post
+
+    _, _, _, table, output, plans, counts, source, pages, stream = case
+    initial = output.clone()
+    groups, at = [], 0
+    for row in range(0, 20, 4):
+        n = sum(counts[row:row+4])
+        cols = tuple(c[at:at+n] for c in plans[0].columns[:3]) + (torch.tensor([n]),)
+        groups.append(SimpleNamespace(begin=row, end=row+4, columns=cols))
+        at += n
+    graph, checks = Graph(), []
+    graph.nodes.append(lambda: output[:at].copy_(initial[:at]))
+
+    def run():
+        return measure_prefilled_post(torch, graph, stream, table, output, groups, counts, source, pages,
+                                       lambda: checks.append(1), 2, 10)
+
+    result = run()
+    assert result["checked"] == len(checks) == 10
+    assert result["reads"] == 14499 and result["gates_open"] == 5
+    graph.nodes.append(lambda: output[-1].bitwise_not_())
+    with pytest.raises(AssertionError, match="unrelated slots"):
+        run()
+    graph.nodes.clear()
+    with pytest.raises(AssertionError, match="missed payload"):
+        run()
+
+
 def test_rolling_control_replays_same_five_ccu_groups_without_producer(case, tmp_path):
     ledger = tmp_path / 'frozen-get.npz'
     initial = case[4].clone()

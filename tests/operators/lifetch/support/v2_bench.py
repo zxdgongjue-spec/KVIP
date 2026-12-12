@@ -288,6 +288,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     mix_ccu = getattr(probe, "mix_ccu", False)
     post_ccu = getattr(probe, "post_ccu", False)
     post_stripe = getattr(probe, "post_stripe", False)
+    post_chain = getattr(probe, "post_chain", False)
+    combined_reset = getattr(probe, "combined_reset", False)
     ccu_workers = getattr(probe, "ccu_workers", 4)
     if post_ccu and (not mix_ccu or size != 4):
         raise ValueError("Post CCU requires four-row MIX rounds")
@@ -297,6 +299,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     if split_first and (not persistent or not lookahead or early or prepared or size >= batch):
         raise ValueError("Split-first needs a complete first list and an event-ordered resolver")
     independent_workers = getattr(probe, "worker_lookahead", False)
+    if post_chain and (not post_stripe or batch != 20 or not independent_workers or ccu_workers != 6):
+        raise ValueError("Post chain requires five striped groups on six independent CCU workers")
+    if combined_reset and not post_chain:
+        raise ValueError("Combined reset requires the Post chain experiment")
     if early and (not lookahead or config.aic_count > 31 or not persistent):
         raise ValueError("Early publication wait requires a persistent producer and a free resolver pair")
     if independent_workers:
@@ -327,11 +333,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         launch.argtypes += [ctypes.c_uint32, ctypes.c_uint32]
     launch.restype = ctypes.c_int
     if mix_ccu:
-        launch_mix = bridge.lifetch_v2_launch_model_export_mix_ccu
+        launch_mix = (bridge.lifetch_v2_launch_model_export_mix_ccu_after_reset if combined_reset
+                      else bridge.lifetch_v2_launch_model_export_mix_ccu)
         launch_mix.argtypes = [*launch.argtypes, ctypes.c_void_p]
         launch_mix.restype = ctypes.c_int
-        clear_mix = bridge.lifetch_v2_reset_mix_ccu
-        clear_mix.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint32]
+        clear_mix = bridge.lifetch_v2_reset_mix_all if combined_reset else bridge.lifetch_v2_reset_mix_ccu
+        clear_mix.argtypes = ([ctypes.c_void_p] * 5 + [ctypes.c_uint32] * 4 if combined_reset
+                              else [ctypes.c_void_p] * 3 + [ctypes.c_uint32])
         clear_mix.restype = ctypes.c_int
     copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
     copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
@@ -773,7 +781,11 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 lease = runtime.begin_get_graph(get, bound_output, gather_plans[0].capacity, capture)
 
         def reset_mix_gates(on_stream):
-            code = clear_mix(on_stream.npu_stream, mix_args.data_ptr(), round_ready.data_ptr(), len(gather_plans))
+            if combined_reset:
+                code = clear_mix(on_stream.npu_stream, binding.data_ptr(), row_count_pointers.data_ptr(),
+                                 mix_args.data_ptr(), round_ready.data_ptr(), batch, size, history, config.aic_count)
+            else:
+                code = clear_mix(on_stream.npu_stream, mix_args.data_ptr(), round_ready.data_ptr(), len(gather_plans))
             if code:
                 raise RuntimeError(f"LIFetchV2 CCU gate reset launch failed ({code})")
 
@@ -1081,6 +1093,31 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     graph = None
                     if isolated_mix:
                         end_ccu_leases(discard_result=True)
+                    if getattr(probe, "prefilled", False):
+                        from b16_transport_probe import measure_prefilled_post
+                        # New leases and a new consumer-only graph. Capture first
+                        # to obtain the immutable SDK addresses. Then produce all
+                        # five lists once outside capture, leaving the gates open.
+                        begin_ccu_leases()
+                        graph = torch.npu.NPUGraph()
+                        with torch.npu.graph(graph, stream=capture):
+                            pipeline.submit_persistent(capture, lambda: None, lambda _: None,
+                                                       consume, ready_addresses)
+                        capture.synchronize()
+                        install_mix_args(profiling=False)
+                        reset()
+                        reset_mix_gates(stream)
+                        produce(0, stream, embedded=True)
+                        stream.synchronize()
+                        if check_status("prefilled Post") != counts:
+                            raise AssertionError("Prefilled GET row counts differ from clean replay")
+                        validate_gather(counts)
+                        probe.transport_probe = measure_prefilled_post(
+                            torch, graph, stream, expanded, output, gather_plans, counts,
+                            payload, pages, check_ccu_leases, config.warmup, config.iterations)
+                        graph.reset()
+                        graph = None
+                        end_ccu_leases(discard_result=True)
                 runtime.start_batch_get_kernel_profile(execution=get)
                 begin_ccu_leases()
             post_trace = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device)
@@ -1145,6 +1182,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                         fields["mix_ccu"] = mix_ccu
                         fields["post_ccu"] = post_ccu
                         fields["post_stripe"] = post_stripe
+                        fields["post_chain"] = post_chain
                         fields["ccu_workers"] = ccu_workers
                         fields["worker_lookahead"] = independent_workers
                         fields["early_resolver_wait"] = early

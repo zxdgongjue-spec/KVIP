@@ -28,6 +28,7 @@ void* launchedMix = nullptr;
 void* clearArgs = nullptr;
 void* clearReady = nullptr;
 unsigned clearedRounds = 0;
+unsigned combinedResets = 0;
 }
 
 extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_mix_ccu(
@@ -35,6 +36,20 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_mix_ccu(
     clearedRounds = blocks;
     clearArgs = mixArgs;
     clearReady = ready;
+    return 0;
+}
+
+extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_mix_all(
+    uint32_t blocks, void*, void* bindings, void* counts, void* mixArgs, void* ready,
+    uint32_t rows, uint32_t rounds, uint32_t history, uint32_t wordsPerRow, uint32_t parts) {
+    assert(bindings && counts && mixArgs && ready);
+    assert(rows == 20 && rounds == 5 && history == 131328 && wordsPerRow == 2048);
+    assert(blocks == 60 && parts == 3 && !resetIssued);
+    resetCountTable = counts;
+    resetFirst = 0;
+    resetRows = rows;
+    resetIssued = true;
+    ++combinedResets;
     return 0;
 }
 
@@ -729,6 +744,33 @@ int main() {
     assert(mixed(mixArgs, 0, &transport) == ACL_ERROR_INVALID_PARAM);
     for (unsigned lanes : {1U, 4U}) assert(mixed(mixArgs, lanes) == ACL_ERROR_INVALID_PARAM);
     assert(resets == beforeReset + 2 && launches == beforeLaunch + 2);
+
+    // A combined clear before the fork must never be repeated by the MIX.
+    ScoreBindings score{};
+    std::array<uint64_t, 20> fullCounts{};
+    auto clearAll = [&](void* counts, void* ready, unsigned batch, unsigned size, unsigned history) {
+        return lifetch_v2_reset_mix_all(nullptr, &score, counts, mixArgs, ready, batch, size, history, 32);
+    };
+    auto afterReset = [&](void* args, unsigned lanes) {
+        return lifetch_v2_launch_model_export_mix_ccu_after_reset(nullptr, &score, roundBindings, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 2, 20, 4, 131328, 32, 16, nullptr, lanes,
+            fullCounts.data(), args);
+    };
+    assert(clearAll(nullptr, readyLines, 20, 4, 131328) == ACL_ERROR_INVALID_PARAM);
+    assert(clearAll(fullCounts.data(), readyLines + 1, 20, 4, 131328) == ACL_ERROR_INVALID_PARAM);
+    assert(clearAll(fullCounts.data(), readyLines, 20, 0, 131328) == ACL_ERROR_INVALID_PARAM);
+    assert(clearAll(fullCounts.data(), readyLines, 20, 4, 131329) == ACL_ERROR_INVALID_PARAM);
+    assert(clearAll(fullCounts.data(), readyLines, 33, 4, 131328) == ACL_ERROR_INVALID_PARAM);
+    assert(afterReset(nullptr, 0) == ACL_ERROR_INVALID_PARAM);
+    assert(afterReset(mixArgs, 1) == ACL_ERROR_INVALID_PARAM);
+    beforeLaunch = launches;
+    beforeReset = resets;
+    for (unsigned lanes : {0U, 2U}) {
+        assert(!clearAll(fullCounts.data(), readyLines, 20, 4, 131328));
+        assert(!afterReset(mixArgs, lanes));
+        assert(launchedMix == mixArgs && reserve == lanes && launchedPerRound && launchedEnd == 5);
+    }
+    assert(combinedResets == 2 && launches == beforeLaunch + 2 && resets == beforeReset);
 
     // Segment 0 resets all rows/counts once. Segment 1 keeps an already
     // published count, including when its final score round is a short tail.

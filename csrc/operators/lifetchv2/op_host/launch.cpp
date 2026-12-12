@@ -23,7 +23,7 @@ static int LaunchModel(
     void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride, uint32_t tailStride, uint32_t batch,
     uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs,
     bool exportOnly, uint32_t firstRound, uint32_t roundCount, void* rowCountPointers = nullptr,
-    bool perRoundGather = false, void* mixArgs = nullptr) {
+    bool perRoundGather = false, void* mixArgs = nullptr, bool resetBeforeFork = false) {
     lifetchv2::RoundSchedule schedule;
     if ((rowSources && (!query || !weights || !scale || !pages || weightStride < 32 || !pageStride)) || tailStride < 2 || !bindings || !history || history % 128 || history > 524288 || cubeCores > 32 ||
         (exportOnly ? (!gather || fetch || fetchAivs > 48) : (!fetch || !fetchAivs || fetchAivs > 48)) ||
@@ -38,7 +38,7 @@ static int LaunchModel(
     const uint32_t endRound = roundCount ? firstRound + roundCount : rounds;
     // A graph of ordered chunks launches one full-batch reset before its first MIX.
     // Independent ranges keep their own reset and never touch neighboring rows.
-    if (!rowCountPointers || firstRound == 0) {
+    if (!resetBeforeFork && (!rowCountPointers || firstRound == 0)) {
         const uint32_t firstRow = schedule.FirstRow(firstRound);
         const uint32_t rows = rowCountPointers ? batch : schedule.PastLastRow(endRound) - firstRow;
         constexpr uint32_t wordsPerFlag = sizeof(uint64_t) / sizeof(uint32_t);
@@ -118,6 +118,9 @@ extern "C" int lifetch_v2_launch_model_export_persistent(
 #if defined(LIFETCH_V2_MIX_CCU)
 extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_mix_ccu(
     uint32_t blockDim, void* stream, void* mixArgs, void* ready);
+extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_mix_all(
+    uint32_t blockDim, void* stream, void* bindings, void* rowCountPointers, void* mixArgs, void* ready,
+    uint32_t rows, uint32_t rounds, uint32_t history, uint32_t wordsPerRow, uint32_t parts);
 
 // Enqueue before the graph forks to the CCU streams on every replay.
 extern "C" int lifetch_v2_reset_mix_ccu(void* stream, void* mixArgs, void* ready, uint32_t rounds) {
@@ -125,6 +128,29 @@ extern "C" int lifetch_v2_reset_mix_ccu(void* stream, void* mixArgs, void* ready
         !ready || reinterpret_cast<uintptr_t>(ready) % 128 || !rounds || rounds > lifetchv2::kMaxBatch)
         return ACL_ERROR_INVALID_PARAM;
     return static_cast<int>(aclrtlaunch_lifetch_v2_reset_mix_ccu(rounds, stream, mixArgs, ready));
+}
+
+// This full-batch reset and the matching after_reset producer must be captured
+// on the same stream, with both CCU forks between them. Each round owns a gate.
+extern "C" int lifetch_v2_reset_mix_all(void* stream, void* bindings, void* rowCountPointers,
+    void* mixArgs, void* ready, uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t cubeCores) {
+    if (!bindings || !rowCountPointers || !mixArgs || !ready ||
+        reinterpret_cast<uintptr_t>(bindings) % alignof(uint64_t) ||
+        reinterpret_cast<uintptr_t>(rowCountPointers) % alignof(uint64_t) ||
+        reinterpret_cast<uintptr_t>(mixArgs) % alignof(uint64_t) || reinterpret_cast<uintptr_t>(ready) % 128 ||
+        !batch || batch > lifetchv2::kMaxBatch || !batchPerRound || !history || history % 128 ||
+        history > 524288 || !cubeCores || cubeCores > 32) return ACL_ERROR_INVALID_PARAM;
+    const uint32_t rounds = 1 + (batch - 1) / batchPerRound;
+    const uint32_t vectors = cubeCores * lifetchv2::kVectorsPerCube;
+    const uint32_t words = vectors * lifetchv2::kReadyWords * (sizeof(uint64_t) / sizeof(uint32_t));
+    const uint32_t parts = vectors >= 3 * batch ? 3 : vectors >= 2 * batch ? 2 : 1;
+    return static_cast<int>(aclrtlaunch_lifetch_v2_reset_mix_all(batch * parts, stream, bindings,
+        rowCountPointers, mixArgs, ready, batch, rounds, history, words, parts));
+}
+
+static bool ValidMix(void* args, uint32_t fetchAivs, uint32_t cubeCores, uint32_t postAivs, uint32_t batchPerRound) {
+    const bool postCcu = !fetchAivs && cubeCores == 32 && postAivs == 16 && batchPerRound == 4;
+    return args && !(reinterpret_cast<uintptr_t>(args) % alignof(uint64_t)) && (postCcu || fetchAivs == 2);
 }
 
 // mixArgs contains one device CcuResolveArgs per round, backed by distinct
@@ -136,12 +162,24 @@ extern "C" int lifetch_v2_launch_model_export_mix_ccu(
     uint32_t tailStride, uint32_t batch, uint32_t batchPerRound, uint32_t history,
     uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs, void* rowCountPointers,
     void* mixArgs) {
-    const bool postCcu = !fetchAivs && cubeCores == 32 && postAivs == 16 && batchPerRound == 4;
-    if (!mixArgs || reinterpret_cast<uintptr_t>(mixArgs) % alignof(uint64_t) || (!postCcu && fetchAivs != 2))
+    if (!ValidMix(mixArgs, fetchAivs, cubeCores, postAivs, batchPerRound))
         return ACL_ERROR_INVALID_PARAM;
     return LaunchModel(stream, bindings, roundGathers, ownerState, query, weights, scale, pages, rowSources,
         weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs,
         fetch, fetchAivs, true, 0, 0, rowCountPointers, true, mixArgs);
+}
+
+extern "C" int lifetch_v2_launch_model_export_mix_ccu_after_reset(
+    void* stream, void* bindings, void* roundGathers, void* ownerState, void* query, void* weights,
+    void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride,
+    uint32_t tailStride, uint32_t batch, uint32_t batchPerRound, uint32_t history,
+    uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs, void* rowCountPointers,
+    void* mixArgs) {
+    if (!ValidMix(mixArgs, fetchAivs, cubeCores, postAivs, batchPerRound))
+        return ACL_ERROR_INVALID_PARAM;
+    return LaunchModel(stream, bindings, roundGathers, ownerState, query, weights, scale, pages, rowSources,
+        weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs,
+        fetch, fetchAivs, true, 0, 0, rowCountPointers, true, mixArgs, true);
 }
 #endif
 

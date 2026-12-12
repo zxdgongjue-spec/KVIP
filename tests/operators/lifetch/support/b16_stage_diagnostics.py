@@ -182,7 +182,7 @@ def post_worker_reads(counts, workers, striped):
 def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=(), fetch=None,
                       score_shards=None, gather_stamps=None, round_release_ticks=None, resolver_lookahead=False,
                       worker_lookahead=False, early_resolver_wait=False, resolver_wait_cycles=None,
-                      mix_ccu=False, post_ccu=False, post_stripe=False, ccu_workers=4):
+                      mix_ccu=False, post_ccu=False, post_stripe=False, ccu_workers=4, post_chain=False):
     if not isinstance(batch_per_round, (int, np.integer)) or batch_per_round <= 0 or not len(counts):
         raise ValueError("Invalid score round geometry")
     if not math.isfinite(graph_us) or graph_us <= 0:
@@ -204,6 +204,9 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
         raise ValueError("Striped Post descriptors require Post finalization")
     if post_stripe and ccu_workers == 6 and not worker_lookahead:
         raise ValueError("Six striped CCU workers require independent streams")
+    if post_chain and (not post_stripe or ccu_workers != 6 or batch_per_round != 4 or len(counts) != 20
+                       or len(ccu_profiles) != 5 or any(len(ps) != 1 for _, _, ps in ccu_profiles)):
+        raise ValueError("Post chain requires exactly five striped groups on six CCU workers")
     if mix_ccu and (not resolver_lookahead or (worker_lookahead and not post_stripe) or early_resolver_wait):
         raise ValueError("Invalid MIX resolution order or producer release")
     if resolver_lookahead and round_release_ticks is None:
@@ -294,6 +297,13 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
             start = int(p["kernel_start_cycle"]) - origin
             resolved = start + int(c["resolve_cycles"])
             done = int(p["kernel_finish_cycle"]) - origin
+            cycles = int(c["device_ccu_cycles"])
+            if post_chain and index < 4:
+                # No per-group stamp is issued. KVAF reports max(start+1,
+                # header_end) and zero CCU cycles for these four statuses.
+                if (cycles or done != max(start + 1, resolved) or (begin, end) != (4 * index, 4 * index + 4)):
+                    raise ValueError("Unexpected intermediate completion stamp or range in Post chain")
+                done = int(ccu_profiles[-1][2][0]["kernel_finish_cycle"]) - origin
             # commitDone is the last stamp of each Post lane before its mixed kernel returns.
             last_post_mark = mark(begin, end, 6)
             publish_bound = last_post_mark
@@ -314,7 +324,7 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                     or (nodes and not post_ccu and start < nodes[-1][previous_boundary])
                     or (nodes and done < nodes[-1]["get_done_tick"])
                     or resolved < start
-                    or done <= resolved or done - resolved != int(c["device_ccu_cycles"])):
+                    or done <= resolved or ((not post_chain or index == 4) and done - resolved != cycles)):
                 raise ValueError(f"Invalid CCU resolver/consumer evidence for rows [{begin}, {end})")
             node = dict(row_begin=begin, row_end=end, reads=reads, kind="ccu",
                         producer_last_stamp_tick=last_post_mark,
@@ -322,6 +332,8 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                         get_done_tick=done, resolver_stage1_ticks=resolved - start,
                         stage1_end_to_join_stamp_ticks=done - resolved,
                         producer_stamp_to_resolver_start_ticks=start - publish_bound)
+            if post_chain:
+                node["join_scope"] = "chain"
             if round_release_ticks is not None:
                 node["round_release_tick"] = publish_bound
                 node["round_release_to_resolver_start_ticks"] = start - publish_bound
@@ -357,7 +369,7 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
     for node in nodes:
         start, end = node["get_start_tick"], node["get_done_tick"]
         intersections = []
-        for block in rounds:
+        for block in ([] if post_chain else rounds):
             if node["kind"] == "ccu" and block["row_begin"] < node["row_end"]:
                 continue
             post_begin, post_end = block["first_post_start_tick"], block["last_post_tick"]
@@ -396,7 +408,8 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                 get_done_minus_last_post_ticks=last_get - last_post,
                 unit="ticks relative to first LI score start", rounds=rounds, get_nodes=nodes,
                 producer_envelope="first score start through last Post plan/map-write stamp per round",
-                ccu_bound=("Post finalization start to the AIV stamp after the CCU workers rejoin"
+                ccu_bound=("Five header stamps share one final chain join bound. Per-group completions are unavailable."
+                           if post_chain else "Post finalization start to the AIV stamp after the CCU workers rejoin"
                            if post_ccu else "MIX leader's ready observation to the AIV stamp after the CCU workers rejoin"
                            if mix_ccu else "resolver stage 1 start to the AIV stamp after all CCU workers and resolver stage 2 rejoin"),
                 aiv_bound="first observed submit phase start to first Post observation of every Fetch receipt",

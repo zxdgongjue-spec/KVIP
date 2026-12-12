@@ -1,0 +1,828 @@
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/include/ccu_batch_get_executor.h b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_batch_get_executor.h
+index b8cd107..a377b92 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/include/ccu_batch_get_executor.h
++++ b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_batch_get_executor.h
+@@ -165,6 +165,10 @@ class CcuBatchGetExecutor {
+   std::uint64_t pending_active_requests_{0};
+ 
+   bool profiling_enabled_{false};
++  // The provider serializes capture and lease destruction. These references
++  // exist only between the first and fifth submissions of one active graph.
++  std::vector<CcuGraphNodeResources*> post_chain_nodes_;
++  void* post_chain_graph_{nullptr};
+   void* start_event_{nullptr};
+   void* resolve_end_event_{nullptr};
+   void* end_event_{nullptr};
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
+index 2629a98..604dfad 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
++++ b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
+@@ -1687,6 +1687,10 @@ Status CcuBatchGetExecutor::CopyKernelProfiles(
+ 
+ void CcuBatchGetExecutor::ReleaseGraphNodeResources(CcuGraphNodeResources* node) {
+   if (node == nullptr) return;
++  if (std::find(post_chain_nodes_.begin(), post_chain_nodes_.end(), node) != post_chain_nodes_.end()) {
++    post_chain_nodes_.clear();
++    post_chain_graph_ = nullptr;
++  }
+   if (!node->ready_events.empty() || !node->done_events.empty() ||
+       node->stage2_start_event != nullptr || node->stage2_done_event != nullptr ||
+       node->desc_hbm != nullptr || node->status_hbm != nullptr ||
+@@ -1743,6 +1747,10 @@ void CcuBatchGetExecutor::ReleaseGraphNodeResources(CcuGraphNodeResources* node)
+ }
+ 
+ void CcuBatchGetExecutor::CleanupGraphNodeOnDestroy(CcuGraphNodeResources* node) {
++  if (std::find(post_chain_nodes_.begin(), post_chain_nodes_.end(), node) != post_chain_nodes_.end()) {
++    post_chain_nodes_.clear();
++    post_chain_graph_ = nullptr;
++  }
+   if (node == nullptr || !node->active) return;
+   if (node->needs_recovery || poisoned_) return;
+   ReleaseGraphNodeResources(node);
+@@ -1850,6 +1858,10 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+   if (policy && std::strcmp(policy, "0") && std::strcmp(policy, "1"))
+     return Status::InvalidArgument("KVAF_CCU_GRAPH_DISJOINT_WORKER_LOOKAHEAD must be 0 or 1");
+   const bool disjoint = policy && std::strcmp(policy, "1") == 0;
++  if (transport_.post_chain_enabled() &&
++      (!stripe || !disjoint || options.request_capacity != 4U * kPostRowCapacity)) {
++    return Status::InvalidArgument("Post chain requires five disjoint four-row striped leases");
++  }
+   if (disjoint && !options.resolver_stream)
+     return Status::InvalidArgument("disjoint worker lookahead requires a distinct CCU resolver stream");
+   if (mix && (options.prepared_addresses || options.ready_word || !transport_.mix_gate_enabled() ||
+@@ -2151,6 +2163,52 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+       exec.host_timing != nullptr ? BatchGetProfileNowNs() : 0U;
+ 
+   const bool disjoint = node->disjoint_worker_lookahead;
++  const bool chain = transport_.post_chain_enabled();
++  const auto bind_mix = [&]() {
++    // The caller installs each immutable binding once and clears all gates
++    // before the replay fork. No per-replay host transfer is required.
++    std::memcpy(node->options.mix_args, &rargs, sizeof(rargs));
++    std::fprintf(stderr, "[KVAF_CCU] GRAPH_MIX resolver_blocks=%u workers=%u wave_reads=%u stripe=%u\n",
++                 rargs.resolver_blocks, worker_count, rargs.wave_reads, unsigned(stripe));
++  };
++  std::vector<CcuGraphNodeResources*> slots;
++  if (chain) {
++    // One worker's five gated descriptor slots are separate allocations.
++    // The single SQE may only name them with identical process credentials.
++    if (!stripe || !mix || !disjoint || !graph || node->desc_hbm_lease.used_lmem_fallback ||
++        node->output_lease.used_lmem_fallback || node->desc_hbm_lease.transient_mr ||
++        node->output_lease.transient_mr) {
++      return Status::InvalidArgument("Post chain requires process tokens and disjoint striped Post");
++    }
++    if (post_chain_nodes_.empty()) post_chain_graph_ = graph;
++    if (post_chain_graph_ != graph)
++      return Status::InvalidState("unfinished Post chain belongs to another capture");
++    for (const auto* prev : post_chain_nodes_) {
++      if (prev == node || prev->options.stream != node->options.stream ||
++          prev->options.resolver_stream != node->options.resolver_stream ||
++          prev->options.output.data != node->options.output.data ||
++          prev->options.output.bytes != node->options.output.bytes ||
++          prev->options.mix_args == node->options.mix_args || prev->desc_hbm == node->desc_hbm ||
++          prev->desc_hbm_bytes != node->desc_hbm_bytes ||
++          prev->desc_hbm_lease.encoded_token != node->desc_hbm_lease.encoded_token ||
++          prev->output_lease.encoded_token != node->output_lease.encoded_token ||
++          prev->profile_enabled != profiling_enabled_) {
++        return Status::InvalidArgument("mismatched Post chain streams, slots or memory tokens");
++      }
++    }
++    if (post_chain_nodes_.size() < 4U) {
++      // No CCU work yet. Leave status unavailable until the entire chain
++      // has been captured, even if a caller aborts after a partial group.
++      bind_mix();
++      node->profile_enabled = profiling_enabled_;
++      post_chain_nodes_.push_back(node);
++      return Status::OK();
++    }
++    slots.swap(post_chain_nodes_);
++    post_chain_graph_ = nullptr;
++    slots.push_back(node);
++    for (auto* slot : slots) slot->needs_recovery = true;
++  }
+   // A premature return after a partial fork has no caller join. FinishGetGraph
+   // must fence every independent worker before releasing its descriptor MR.
+   if (disjoint || mix) node->needs_recovery = true;
+@@ -2215,6 +2273,12 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+     if (mix) {
+       args[7] = desc_base_va + node->desc_hbm_bytes;
+     }
++    if (chain) {
++      for (std::size_t i = 0; i < slots.size(); ++i)
++        args[7 + i] = reinterpret_cast<std::uintptr_t>(slots[i]->desc_hbm) + slots[i]->desc_hbm_bytes;
++      args[12] = m * prologue_slot_bytes - node->desc_hbm_bytes;
++      args[3] = args[7] + args[12];
++    }
+   };
+ 
+   if (!disjoint) {
+@@ -2255,11 +2319,16 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+     exec.host_timing->submit_ns += BatchGetProfileNowNs() - launch_start_ns;
+   }
+   if (mix) {
+-    // No per-replay host transfer. The caller installs these immutable args
+-    // once and clears every lease gate before the producer/consumer fork.
+-    std::memcpy(node->options.mix_args, &rargs, sizeof(rargs));
+-    std::fprintf(stderr, "[KVAF_CCU] GRAPH_MIX resolver_blocks=%u workers=%u wave_reads=%u stripe=%u\n",
+-                 rargs.resolver_blocks, worker_count, rargs.wave_reads, unsigned(stripe));
++    bind_mix();
++    if (chain) {
++      // Only the last slot receives a cycle stamp, after the shared join.
++      for (auto* slot : slots) {
++        slot->needs_recovery = false;
++        slot->captured = true;
++      }
++      std::fprintf(stderr, "[KVAF_CCU] GRAPH_CHAIN leases=5 missions=%u joins=1 profile=%u\n",
++                   worker_count, unsigned(profiling_enabled_));
++    }
+   }
+   node->profile_enabled = profiling_enabled_;
+   node->needs_recovery = false;
+diff --git a/access_operator/include/ccu/ccu_v1_isa.h b/access_operator/include/ccu/ccu_v1_isa.h
+index db520a2..7014722 100644
+--- a/access_operator/include/ccu/ccu_v1_isa.h
++++ b/access_operator/include/ccu/ccu_v1_isa.h
+@@ -59,6 +59,10 @@ inline constexpr std::uint32_t kMaxLoopWorkers = 16U;
+ inline constexpr std::uint16_t kLoopHeaderXnOffset = 16U;
+ inline constexpr std::uint16_t kLoopHeaderU64s = 8U;
+ inline constexpr std::uint16_t kLoopFixedXnCount = 24U;
++inline constexpr std::uint32_t kLoopPostChainGroups = 5U;
++inline constexpr std::uint32_t kLoopPostChainExtraXns = kLoopPostChainGroups + 1U;
++inline constexpr std::uint32_t kLoopPostRotateExtraXns = kLoopPostChainGroups;
++static_assert(7U + kLoopPostChainExtraXns == kCcuSqeArgsLen);
+ inline constexpr std::uint16_t kLoopFixedGsaCount = 7U;
+ inline constexpr std::uint16_t kLoopFixedCkeCount = 7U;
+ inline constexpr std::uint32_t kLoopSubWaveBatchSize = 16U;
+@@ -527,13 +531,15 @@ inline constexpr bool LoopParallelRemTailEnabled(std::uint32_t wave_reads,
+ // Exact instruction count emitted by BuildLoopBatchReadProgram for one worker.
+ inline constexpr std::uint32_t LoopProgramInstructionCount(
+     std::uint32_t wave_reads, bool parallel_rem_tail = true, bool rolling_cke = false,
+-    bool fused_tail = false, bool mix_gate = false) {
++    bool fused_tail = false, bool mix_gate = false, bool post_chain = false, bool post_rotate = false) {
+   const std::uint32_t c = LoopCkesPerBank(wave_reads);
+   const bool has_sub = LoopSubWaveReads(wave_reads) > 0U;
+   const std::uint32_t rem_groups = LoopRemTailGroupCount(wave_reads);
+   const std::uint32_t rem_max_reads = LoopRemTailMaxReads(wave_reads);
+   const std::uint32_t prologue = 23U + (has_sub ? 1U : 0U) + (rem_groups > 0U ? 1U : 0U) +
+-                                 (mix_gate ? 7U : 0U);
++                                 (mix_gate ? 7U : 0U) +
++                                 (post_chain ? kLoopPostChainGroups + 2U : 0U) +
++                                 (post_rotate ? kLoopPostRotateExtraXns + 1U : 0U);
+   const std::uint32_t priming = 4U;
+   // Rolling mode seeds both banks, drops the active-bank flag and conditional
+   // drain, and clears both banks on the three exit paths (odd, even, abort).
+@@ -544,7 +550,8 @@ inline constexpr std::uint32_t LoopProgramInstructionCount(
+       rem_groups > 0U
+           ? (4U + (parallel_rem_tail ? 5U : 3U) * rem_groups + 3U * rem_max_reads)
+           : 0U;
+-  const std::uint32_t epilogue = 4U;
++  const std::uint32_t epilogue = 4U + (post_chain ? kLoopPostChainGroups + 2U : 0U) +
++                                 (post_rotate ? kLoopPostRotateExtraXns - 1U : 0U);
+   if (fused_tail) {
+     // Two symmetric endings reuse the idle bank while the final bank is live.
+     // Each prefetches two regions, issues <=3 subwaves and <=4 remainder
+@@ -657,6 +664,7 @@ struct LoopWorkerSlice {
+   std::uint16_t cke_base{0};
+   std::uint16_t base_instruction_id{0};
+   std::uint32_t gsa_budget{0};
++  std::uint16_t chain_xn_base{0};  // Beyond the last worker's two DMA buffers.
+ };
+ 
+ struct LoopBatchReadProgram {
+@@ -666,6 +674,8 @@ struct LoopBatchReadProgram {
+   bool rolling_cke{false};
+   bool fused_tail{false};
+   bool mix_gate{false};
++  bool post_chain{false};
++  bool post_rotate{false};
+   std::uint32_t used_xns{0};
+   std::uint32_t used_gsas{0};
+   std::uint32_t used_ckes{0};
+@@ -678,9 +688,25 @@ inline constexpr bool ValidLoopMixGate(bool enabled, std::uint64_t wait, std::ui
+   return wait == 0U ? addr == 0U : enabled && wait == 1U && addr != 0U && addr % 64U == 0U;
+ }
+ 
++// The caller also checks equal descriptor sizes and common tokens across
++// the leases. No arithmetic here assumes any ordering of their addresses.
++inline constexpr bool ValidLoopPostChainArgs(const std::uint64_t (&args)[kCcuSqeArgsLen]) {
++  const std::uint64_t distance = 0ULL - args[12];
++  if (args[6] || distance < LoopPrologueSlotU64s(64U) * 8U || distance > (1ULL << 63U) ||
++      distance % 64U || args[3] != args[7] - distance) return false;
++  for (unsigned i = 7U; i < 12U; ++i) {
++    if (args[i] <= distance || args[i] % 64U) return false;
++    for (unsigned j = 7U; j < i; ++j) {
++      const auto delta = args[i] > args[j] ? args[i] - args[j] : args[j] - args[i];
++      if (delta <= distance) return false;
++    }
++  }
++  return true;
++}
++
+ // Builds the static Route 2 P2 header-driven double-buffered Xn-prefetch loop
+ // program with batched sub-16 + binary-decomposed remainder tail for one worker.
+-// SQE args layout (7 or 8 of 13 slots — fixed per-worker header VA enables zero-D2H
++// SQE args layout (7, 8 or 13 slots — fixed per-worker header VA enables zero-D2H
+ // launch from AIV SIMT or AICPU resolvers as well as Host resolver):
+ //   args[0] = dst_hbm_token        -> Xn[base + 0]
+ //   args[1] = src_cpu_token        -> Xn[base + 1]
+@@ -690,6 +716,8 @@ inline constexpr bool ValidLoopMixGate(bool enabled, std::uint64_t wait, std::ui
+ //   args[5] = ccu_res_token        -> Xn[base + 4]
+ //   args[6] = want_witness (0/1)   -> Xn[base + 5]
+ //   args[7] = MIX graph only: gate VA in descriptor MR -> GSA[base + 4]
++//   Chained Post uses args[7..11] for five gates and args[12] for the
++//   constant unsigned byte delta from a gate to this worker's header.
+ //
+ // 64-byte worker header in HBM (CcuWorkerHeader, pulled into Xn[base + 16..23]):
+ //   [0] wave_desc_hbm_va   -> Xn[base + 16] -> GSA[base + 3]
+@@ -702,7 +730,8 @@ inline constexpr bool ValidLoopMixGate(bool enabled, std::uint64_t wait, std::ui
+ //   [7] stage2_gate_va     -> Xn[base + 23]
+ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+     std::uint32_t wave_reads, std::uint64_t ccu_xn_base_va, const LoopWorkerSlice& slice,
+-    bool rolling_cke = false, bool fused_tail = false, bool mix_gate = false) {
++    bool rolling_cke = false, bool fused_tail = false, bool mix_gate = false,
++    bool post_chain = false, bool post_rotate = false) {
+   if (wave_reads == 0U || wave_reads > kMaxLoopWaveReads) {
+     throw std::invalid_argument("CCU loop wave_reads must be in [1, 128]");
+   }
+@@ -711,6 +740,15 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+   }
+   const std::uint32_t required_xns = LoopRequiredXns(wave_reads);
+   const std::uint32_t required_ckes = LoopRequiredCkes(wave_reads);
++  const auto extra_xns = (post_chain ? kLoopPostChainExtraXns : 0U) +
++                         (post_rotate ? kLoopPostRotateExtraXns : 0U);
++  if (post_rotate && (!post_chain || slice.data_channel_id >= 6U))
++    throw std::invalid_argument("Post rotation requires a chained six-worker lane");
++  if (post_chain && (!mix_gate || !fused_tail || rolling_cke || wave_reads != 64U ||
++                     slice.chain_xn_base < slice.xn_base + required_xns ||
++                     slice.chain_xn_base + extra_xns > 0xFFFFU)) {
++    throw std::invalid_argument("chained Post requires private Xns and gated non-rolling W64 fused tail");
++  }
+   if (static_cast<std::uint32_t>(slice.xn_base) + required_xns > 0xFFFFU ||
+       static_cast<std::uint32_t>(slice.gsa_base) + slice.gsa_budget > 0xFFFFU ||
+       static_cast<std::uint32_t>(slice.cke_base) + required_ckes > 0xFFFFU) {
+@@ -836,7 +874,8 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+       ccu_xn_base_va + static_cast<std::uint64_t>(xn_buf1_base) * kCcuXnStrideBytes;
+ 
+   std::vector<Instruction> prog;
+-  prog.reserve(LoopProgramInstructionCount(wave_reads, parallel_rem_tail, rolling_cke, fused_tail, mix_gate));
++  prog.reserve(LoopProgramInstructionCount(wave_reads, parallel_rem_tail, rolling_cke,
++                                            fused_tail, mix_gate, post_chain, post_rotate));
+ 
+   auto current_abs_pc = [&]() -> std::uint16_t {
+     const std::uint32_t abs_pc =
+@@ -987,10 +1026,35 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+   prog.push_back(EncodeLoadSqeArgsToXn(kXnWantWitness, 6U));
+   // Match the A5 translator: consume the entire SQE in one prefix before
+   // immediates, jumps or DMA. The host selects a separate ordinary entry.
+-  if (mix_gate) prog.push_back(EncodeLoadSqeArgsToGsa(kGsaSubPtr, 7U));
++  const auto link = [&](unsigned i) { return static_cast<std::uint16_t>(slice.chain_xn_base + i); };
++  const auto rotation = [&](unsigned i) { return link(kLoopPostChainExtraXns + i); };
++  if (post_chain) {
++    for (unsigned i = 0; i < kLoopPostChainExtraXns; ++i)
++      prog.push_back(EncodeLoadSqeArgsToXn(link(i), static_cast<std::uint16_t>(7U + i)));
++    if (post_rotate) {
++      // The physical channel and register slice are constant. Rotate only
++      // the logical header slot, including backward deltas after wraparound.
++      const std::uint64_t slot_bytes = LoopPrologueSlotU64s(wave_reads) * 8ULL;
++      const std::uint64_t lane = slice.data_channel_id;
++      for (unsigned i = 0; i < kLoopPostRotateExtraXns; ++i) {
++        const auto logical = (lane + i) % 6U;
++        prog.push_back(EncodeLoadImdToXn(rotation(i), (logical - lane) * slot_bytes));
++      }
++    }
++  } else if (mix_gate) {
++    prog.push_back(EncodeLoadSqeArgsToGsa(kGsaSubPtr, 7U));
++  }
+ 
+   prog.push_back(EncodeLoadImdToXn(kXnZero, 0U));
+   prog.push_back(EncodeLoadImdToGsa(kGsaZero, 0U));
++  const auto group_pc = current_abs_pc();
++  if (post_chain) {
++    // Reconstruct both pointers on every iteration. The first header must
++    // agree with SQE[3], validated before launch. No DMA before gate release.
++    prog.push_back(EncodeLoadGsaXn(kGsaSubPtr, kGsaZero, link(0)));
++    prog.push_back(EncodeLoadGsaXn(kGsaWavePtr, kGsaSubPtr, link(kLoopPostChainGroups)));
++    if (post_rotate) prog.push_back(EncodeLoadGsaXn(kGsaWavePtr, kGsaWavePtr, rotation(0)));
++  }
+   if (mix_gate) {
+     // Captured MIX writes the whole descriptor list and releases its gate
+     // last, including on empty/error. Never fetch a header before release.
+@@ -1231,6 +1295,22 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+ 
+   // === EPILOGUE (optional witness CKE + NOP landing pad) ===
+   patch_jump(jmp_abort_to_epilogue, current_abs_pc());
++  if (post_chain) {
++    // Both full-wave parities, tail-only, empty and abort paths have
++    // drained the lane's READs and loopback CKEs. Shift the private queue,
++    // preserving the header offset. Re-enter after the LOAD_ARG prefix.
++    for (unsigned i = 0; i + 1U < kLoopPostChainGroups; ++i)
++      prog.push_back(EncodeLoadXX(link(i), link(i + 1U), kXnZero));
++    prog.push_back(EncodeLoadImdToXn(link(kLoopPostChainGroups - 1U), 0U));
++    if (post_rotate) {
++      // Only the gate queue controls termination. The final delta is
++      // unreachable after its gate is consumed and reloaded on next SQE.
++      for (unsigned i = 0; i + 1U < kLoopPostRotateExtraXns; ++i)
++        prog.push_back(EncodeLoadXX(rotation(i), rotation(i + 1U), kXnZero));
++    }
++    prog.push_back(EncodeLoadImdToXn(kXnJumpPc, group_pc));
++    prog.push_back(EncodeJump(kXnJumpPc, link(0), 0U));
++  }
+   const std::size_t jmp_skip_witness = emit_jump_placeholder(kXnWantWitness, 1U);
+   prog.push_back(EncodeSetCke(kWitnessCke, kWitnessCkeMask, 0U, 0U, true));
+   patch_jump(jmp_skip_witness, current_abs_pc());
+@@ -1247,7 +1327,9 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+   out.rolling_cke = rolling_cke;
+   out.fused_tail = fused_tail;
+   out.mix_gate = mix_gate;
+-  out.used_xns = required_xns;
++  out.post_chain = post_chain;
++  out.post_rotate = post_rotate;
++  out.used_xns = required_xns + extra_xns;
+   out.used_gsas = used_gsas;
+   out.used_ckes = required_ckes;
+   out.witness_cke_id = kWitnessCke;
+@@ -1268,7 +1350,13 @@ struct LoopProgramImage {
+ inline LoopProgramImage BuildLoopProgramImage(
+     std::uint32_t workers, std::uint32_t wave_reads, std::uint32_t gsa_per_worker,
+     std::uint16_t loop_channel, std::uint64_t xn_va, bool rolling, bool fused,
+-    bool with_mix, std::uint16_t base_pc = 0U) {
++    bool with_mix, std::uint16_t base_pc = 0U, bool post_chain = false, bool post_rotate = false) {
++  if (post_rotate && (!post_chain || workers != 6U))
++    throw std::invalid_argument("Post rotation requires six chained workers");
++  if (post_chain && (!with_mix || !fused || rolling || wave_reads != 64U ||
++                     (workers != 4U && workers != 6U))) {
++    throw std::invalid_argument("chained Post requires 4 or 6 gated W64 workers with non-rolling fused tail");
++  }
+   LoopProgramImage image;
+   auto append = [&](bool graph) {
+     auto& programs = graph ? image.mix : image.ordinary;
+@@ -1283,9 +1371,15 @@ inline LoopProgramImage BuildLoopProgramImage(
+       if (image.code.size() + base_pc > 0xFFFFU) throw std::overflow_error("CCU image PC overflow");
+       slice.base_instruction_id = static_cast<std::uint16_t>(image.code.size() + base_pc);
+       slice.gsa_budget = gsa_per_worker;
++      if (graph && post_chain) {
++        const auto stride = kLoopPostChainExtraXns + (post_rotate ? kLoopPostRotateExtraXns : 0U);
++        slice.chain_xn_base = static_cast<std::uint16_t>(
++            workers * LoopRequiredXns(wave_reads) + m * stride);
++      }
+       const bool optimized = graph || !with_mix;
+       auto program = BuildLoopBatchReadProgram(wave_reads, xn_va, slice,
+-                                               optimized && rolling, optimized && fused, graph);
++                                               optimized && rolling, optimized && fused, graph,
++                                               graph && post_chain, graph && post_rotate);
+       image.code.insert(image.code.end(), program.instructions.begin(), program.instructions.end());
+       programs.push_back(std::move(program));
+     }
+diff --git a/access_operator/transports/ccu/ccu_transport.cc b/access_operator/transports/ccu/ccu_transport.cc
+index 29dbb08..d2e186e 100644
+--- a/access_operator/transports/ccu/ccu_transport.cc
++++ b/access_operator/transports/ccu/ccu_transport.cc
+@@ -306,6 +306,14 @@ Status CcuTransport::ParseEnvironmentKnobs(std::uint32_t* requested_reads_per_mi
+   if (!s.ok()) return s;
+   if (post_stripe_ && (!mix_gate_ || !fused_tail_ || rolling_cke_))
+     return Status::InvalidArgument("KVAF_CCU_POST_STRIPE requires MIX gate and non-rolling fused tail");
++  s = ParseEnvBool("KVAF_CCU_POST_CHAIN", false, &post_chain_);
++  if (!s.ok()) return s;
++  if (post_chain_ && !post_stripe_)
++    return Status::InvalidArgument("KVAF_CCU_POST_CHAIN requires striped Post");
++  s = ParseEnvBool("KVAF_CCU_POST_ROTATE", false, &post_rotate_);
++  if (!s.ok()) return s;
++  if (post_rotate_ && !post_chain_)
++    return Status::InvalidArgument("KVAF_CCU_POST_ROTATE requires chained Post");
+   s = ParseEnvUint32("KVAF_CCU_PIPELINE_PRIME_WAVES", 8U, &pipeline_prime_waves_);
+   if (!s.ok()) return s;
+   if (pipeline_prime_waves_ < 2U || pipeline_prime_waves_ > 64U ||
+@@ -1021,14 +1029,20 @@ Status CcuTransport::Initialize(const RemoteRegionDesc& remote_region) {
+       return fail(Status::InvalidArgument("rolling CKE / fused tail requires four workers (or striped Post), 64 READs/wave, "
+                                           "bank-private GSA pairs and at least 128 SQ entries"));
+     }
+-    total_loop_xns_ = 0U;
++    const auto extra_xns = (post_chain_ ? kLoopPostChainExtraXns : 0U) +
++                           (post_rotate_ ? kLoopPostRotateExtraXns : 0U);
++    if (post_chain_ && (worker_count_ != 6U || caps_.xn_num / worker_count_ <
++        LoopRequiredXns(loop_wave_reads_) + extra_xns)) {
++      return fail(Status::InvalidArgument("Post chain requires six workers with private gate registers"));
++    }
++    total_loop_xns_ = worker_count_ * extra_xns;
+     total_loop_gsas_ = 0U;
+     total_loop_ckes_ = 0U;
+     try {
+       auto image = BuildLoopProgramImage(worker_count_, loop_wave_reads_, gsa_per_worker,
+                                          static_cast<std::uint16_t>(loop_channel_id_),
+                                          base_.resource_address + kCcuXnOffsetBytes,
+-                                         rolling_cke_, fused_tail_, mix_gate_);
++                                         rolling_cke_, fused_tail_, mix_gate_, 0U, post_chain_, post_rotate_);
+       loop_programs_ = std::move(image.ordinary);
+       mix_programs_ = std::move(image.mix);
+       all_loop_instructions = std::move(image.code);
+@@ -1341,7 +1355,7 @@ Status CcuTransport::Initialize(const RemoteRegionDesc& remote_region) {
+                    " resolver=%s aiv_cores=%u aicpu_workers=%u wave_reads=%u pipeline=%d "
+                    "prime_waves=%u gsa_tier=%u parallel_rem=%d rolling_cke=%d fused_tail=%d mix_gate=%d "
+                    "ordinary_count=%u mix_start=%u mix_count=%u total_xns=%u total_gsas=%u "
+-                   "total_ckes=%u loop_ch=%u loop_fe=%u loop_tpn=%u loop_shared_ctx=%d\n",
++                   "total_ckes=%u loop_ch=%u loop_fe=%u loop_tpn=%u loop_shared_ctx=%d post_chain=%u post_rotate=%u\n",
+                    resolver_name, aiv_resolver_cores_, aicpu_resolver_workers_,
+                    loop_wave_reads_, static_cast<int>(pipeline_enabled_), pipeline_prime_waves_,
+                    selected.gsa_tier, static_cast<int>(selected.parallel_rem_tail),
+@@ -1350,7 +1364,7 @@ Status CcuTransport::Initialize(const RemoteRegionDesc& remote_region) {
+                    mix_gate_ ? selected.slot.start_id : 0U, mix_gate_ ? selected.slot.count : 0U,
+                    total_loop_xns_, total_loop_gsas_, total_loop_ckes_,
+                    static_cast<unsigned>(loop_channel_id_), loop_fe_id_, loop_tpn,
+-                   static_cast<int>(!owns_loop_ra_ctx_));
++                   static_cast<int>(!owns_loop_ra_ctx_), unsigned(selected.post_chain), unsigned(selected.post_rotate));
+     } else {
+       std::fprintf(stderr, " max_reads_per_mission=%u wave_missions=%u\n",
+                    max_reads_per_mission_, wave_missions_);
+@@ -1592,7 +1606,8 @@ Status CcuTransport::LaunchLoopMission(std::uint32_t worker_idx,
+     return Status::InvalidArgument("invalid CCU loop mission launch parameters");
+   }
+ 
+-  if (!ValidLoopMixGate(programs[worker_idx].mix_gate, mix, args[7]) || args[8] != 0U) {
++  if (!ValidLoopMixGate(programs[worker_idx].mix_gate, mix, args[7]) ||
++      (programs[worker_idx].post_chain ? !ValidLoopPostChainArgs(args) : args[8] != 0U)) {
+     return Status::InvalidArgument("invalid or unsupported CCU loop MIX gate");
+   }
+   const ProgramSlot& slot = programs[worker_idx].slot;
+diff --git a/access_operator/transports/ccu/ccu_transport.h b/access_operator/transports/ccu/ccu_transport.h
+index 1281d73..52c6424 100644
+--- a/access_operator/transports/ccu/ccu_transport.h
++++ b/access_operator/transports/ccu/ccu_transport.h
+@@ -77,6 +77,7 @@ class CcuTransport {
+   bool pipeline_enabled() const { return pipeline_enabled_; }
+   bool mix_gate_enabled() const { return mix_gate_; }
+   bool post_stripe_enabled() const { return post_stripe_; }
++  bool post_chain_enabled() const { return post_chain_; }
+   std::uint32_t pipeline_prime_waves() const { return pipeline_prime_waves_; }
+   bool witness_check_enabled() const { return witness_check_enabled_; }
+   bool force_device_table() const { return force_device_table_; }
+@@ -245,6 +246,8 @@ class CcuTransport {
+   bool fused_tail_{false};
+   bool mix_gate_{false};
+   bool post_stripe_{false};
++  bool post_chain_{false};
++  bool post_rotate_{false};
+   std::uint32_t pipeline_prime_waves_{8U};
+   bool witness_check_enabled_{false};
+   bool force_device_table_{false};
+diff --git a/tests/ccu_v1_isa_test.cc b/tests/ccu_v1_isa_test.cc
+index 4926566..1eab863 100644
+--- a/tests/ccu_v1_isa_test.cc
++++ b/tests/ccu_v1_isa_test.cc
+@@ -325,6 +325,37 @@ int main() {
+     CHECK(!ValidLoopMixGate(true, 1U, 0U));
+     CHECK(!ValidLoopMixGate(true, 1U, 4096U + 8U));
+ 
++    std::uint64_t links[kCcuSqeArgsLen]{};
++    links[3] = 0x1000;
++    for (unsigned i = 7; i < 12; ++i) links[i] = 0x2000 + (i - 7U) * 0x3000;
++    links[12] = links[3] - links[7];
++    CHECK(ValidLoopPostChainArgs(links));
++    for (auto bad : {0U, 0x1000U, 0x2000U, 0x2400U, 0xA001U}) {
++      std::swap(links[9], links[10]);
++      const auto saved = links[9];
++      links[9] = bad;
++      CHECK(!ValidLoopPostChainArgs(links));
++      links[9] = saved;
++    }
++    links[12] += 64U;
++    CHECK(!ValidLoopPostChainArgs(links));
++    for (auto workers : {3U, 5U, 7U}) {
++      CHECK(ThrowsInvalidArgument([&] {
++        BuildLoopProgramImage(workers, 64U, 512U, workers, kCcuXnOffsetBytes, false, true, true, 0, true);
++      }));
++    }
++    CHECK(ThrowsInvalidArgument([&] {
++      BuildLoopProgramImage(4U, 64U, 768U, 4U, kCcuXnOffsetBytes, false, true, true, 0, true, true);
++    }));
++    CHECK(ThrowsInvalidArgument([&] {
++      BuildLoopProgramImage(6U, 64U, 512U, 6U, kCcuXnOffsetBytes, false, true, true, 0, false, true);
++    }));
++    for (auto flags : {std::array{true, true, true}, {false, false, true}, {false, true, false}}) {
++      CHECK(ThrowsInvalidArgument([&] {
++        BuildLoopProgramImage(6U, 64U, 512U, 6U, kCcuXnOffsetBytes, flags[0], flags[1], flags[2], 0, true);
++      }));
++    }
++
+     // Verify wave-aligned PartitionLoopReads across boundary counts.
+     {
+       const auto p0 = PartitionLoopReads(0U, 128U, 3U);
+@@ -396,6 +427,15 @@ int main() {
+     }
+ 
+     enum class MixGate { Off, Bypass, Wait };
++    struct Chain {
++      bool rotate{};
++      std::array<std::size_t, kLoopPostChainGroups> gate_words{};
++      std::array<std::vector<std::size_t>, kLoopPostChainGroups> counts;
++      std::size_t words{};
++      unsigned groups{};
++      std::vector<std::uint64_t> memory;
++      std::vector<std::vector<SimRead>> expected;
++    };
+     auto run_ccu_sim = [&](std::uint32_t worker_count, std::uint32_t wave_reads,
+                            std::uint32_t per_worker_gsa, std::uint16_t base_pc,
+                            std::vector<std::uint64_t>& desc_hbm,
+@@ -404,11 +444,14 @@ int main() {
+                            bool want_witness,
+                            std::function<void(std::uint64_t)> on_gate_poll = nullptr,
+                            bool rolling_cke = false, bool fused_tail = false,
+-                           MixGate gate = MixGate::Off) -> bool {
++                           MixGate gate = MixGate::Off, const Chain* chain = nullptr) -> bool {
+       const bool mix_gate = gate == MixGate::Wait;
++      const bool rotate = chain && chain->rotate;
+       if (expected_per_worker.size() != worker_count) return false;
+       const std::uint16_t loop_ch = static_cast<std::uint16_t>(worker_count);
+-      const std::uint32_t xns_per_worker = LoopRequiredXns(wave_reads);
++      const std::uint32_t xns_per_worker = LoopRequiredXns(wave_reads) +
++                                           (chain ? kLoopPostChainExtraXns : 0U) +
++                                           (rotate ? kLoopPostRotateExtraXns : 0U);
+       const std::uint32_t ckes_per_worker = LoopRequiredCkes(wave_reads);
+       const std::uint64_t prologue_slot_bytes =
+           static_cast<std::uint64_t>(LoopPrologueSlotU64s(wave_reads)) * sizeof(std::uint64_t);
+@@ -418,7 +461,7 @@ int main() {
+ 
+       const auto image = BuildLoopProgramImage(worker_count, wave_reads, per_worker_gsa, loop_ch,
+                                                kSimXnBase, rolling_cke, fused_tail,
+-                                               gate != MixGate::Off, base_pc);
++                                               gate != MixGate::Off, base_pc, chain != nullptr, rotate);
+       const auto& progs = mix_gate ? image.mix : image.ordinary;
+       const auto& all_insts = image.code;
+       if (gate == MixGate::Bypass) {
+@@ -427,13 +470,14 @@ int main() {
+       }
+       for (const auto& p : progs) {
+         if (p.rolling_cke != rolling_cke || p.fused_tail != fused_tail || p.mix_gate != mix_gate ||
++            p.post_chain != bool(chain) || p.post_rotate != rotate || p.used_xns != xns_per_worker ||
+             p.instructions.size() != LoopProgramInstructionCount(
+-                wave_reads, p.parallel_rem_tail, rolling_cke, fused_tail, mix_gate)) return false;
++                wave_reads, p.parallel_rem_tail, rolling_cke, fused_tail, mix_gate, bool(chain), rotate)) return false;
+         // Match the A5 translator. LOAD_ARG must be one ordered prefix.
+         for (std::size_t pc = 0; pc < p.instructions.size(); ++pc) {
+           const auto& words = p.instructions[pc].words;
+           const bool load = words[0] == MakeInstrHeader(0U, 0U) || words[0] == MakeInstrHeader(0U, 1U);
+-          if (load != (pc < (mix_gate ? 8U : 7U)) || (load && words[2] != pc)) return false;
++          if (load != (pc < (chain ? 13U : mix_gate ? 8U : 7U)) || (load && words[2] != pc)) return false;
+         }
+       }
+ 
+@@ -441,7 +485,7 @@ int main() {
+       // distinct from the Stage-2 gate referenced by each worker header.
+       const auto mix_slot = desc_hbm.size();
+       const auto mix_va = desc_hbm_base_va + mix_slot * sizeof(std::uint64_t);
+-      if (gate == MixGate::Wait) {
++      if (gate == MixGate::Wait && !chain) {
+         if (mix_va % 64U) return false;
+         desc_hbm.resize(mix_slot + 8U, 0U);
+       }
+@@ -456,13 +500,23 @@ int main() {
+         a[4] = kSimDescToken;
+         a[5] = kSimCcuResToken;
+         a[6] = want_witness ? 1ULL : 0ULL;
+-        if (gate == MixGate::Wait) {
++        if (chain) {
++          for (unsigned i = 0; i < kLoopPostChainGroups; ++i)
++            a[7 + i] = desc_hbm_base_va + 8U * chain->gate_words[i];
++          a[3] += 8U * (chain->gate_words[0] - chain->words);
++          a[12] = m * prologue_slot_bytes - 8U * chain->words;
++        } else if (gate == MixGate::Wait) {
+           a[7] = mix_va;
+         }
+       }
+ 
+       std::uint64_t gate_polls = 0ULL;
+       std::vector<unsigned> mix_polls(worker_count);
++      std::array<unsigned, kLoopPostChainGroups> polls{};
++      std::vector<unsigned> groups(worker_count);
++      std::vector<std::size_t> maximum(worker_count), group_reads(worker_count);
++      for (unsigned m = 0; m < worker_count; ++m)
++        maximum[m] = group_reads[m] = chain ? 0U : expected_per_worker[m].size();
+ 
+       // Shared die-wide register files (tests strict disjointness across workers).
+       std::vector<std::uint64_t> xn(static_cast<std::size_t>(worker_count) * xns_per_worker,
+@@ -637,7 +691,8 @@ int main() {
+               inflight_before_third_wave[m] = my_inflight - 1U;
+             peak_worker_inflight[m] = std::max(peak_worker_inflight[m], my_inflight);
+             if (my_inflight > 2U * wave_reads) return false;
+-            if (fused_tail && issued_count[m] == expected_per_worker[m].size()) {
++            if (issued_count[m] > group_reads[m]) return false;
++            if (fused_tail && issued_count[m] == group_reads[m]) {
+               // All active subwaves and binary groups must coexist with the
+               // final full wave until the last READ has been submitted.
+               const auto tail = issued_count[m] % wave_reads;
+@@ -674,7 +729,39 @@ int main() {
+             if (dst_idx + count_u64 > xn.size() || src_idx + count_u64 > desc_hbm.size()) {
+               return false;
+             }
+-            if (mix_gate) {
++            if (chain) {
++              // Missions can reach different rounds at different times.
++              // A worker must consume exactly one gate and one header per
++              // round and retire every prior READ before advancing.
++              if (count_u64 == 1U) {
++                const auto i = groups[m];
++                if (i >= kLoopPostChainGroups || src_idx != chain->gate_words[i] ||
++                    issued_count[m] != group_reads[m]) return false;
++                for (const auto& f : inflight_reads) if (f.worker == m) return false;
++                for (const auto& d : inflight_dmas) if (d.worker == m) return false;
++                for (unsigned c = 0; c < ckes_per_worker; ++c)
++                  if (cke[m * ckes_per_worker + c]) return false;
++                ++mix_polls[m];
++                ++polls[i];
++                if (polls[i] == worker_count + 1U) desc_hbm[src_idx] = 2U;
++                if (polls[i] == 2U * worker_count + 3U) desc_hbm[src_idx] = 1U;
++              } else {
++                if (count_u64 == LoopPrologueLoadU64s(wave_reads)) {
++                  const auto i = groups[m]++;
++                  const auto logical = rotate ? (m + i) % worker_count : m;
++                  if (i >= kLoopPostChainGroups || !mix_polls[m] ||
++                      desc_hbm[chain->gate_words[i]] != 1U ||
++                      src_idx != chain->gate_words[i] - chain->words + 144U * logical) return false;
++                  mix_polls[m] = 0;
++                  issued_count[m] = 0;
++                  group_reads[m] = chain->counts[i][m];
++                  maximum[m] = std::max(maximum[m], group_reads[m]);
++                }
++                if (!groups[m]) return false;
++                const auto end = chain->gate_words[groups[m] - 1U];
++                if (src_idx < end - chain->words || src_idx + count_u64 > end) return false;
++              }
++            } else if (mix_gate) {
+               if (src_va == mix_va && len == sizeof(std::uint64_t)) {
+                 if (gate != MixGate::Wait) return false;
+                 ++mix_polls[m];
+@@ -714,7 +801,10 @@ int main() {
+ 
+       // Verify every worker (active or idle) completed its exact slice in exact order.
+       for (std::uint32_t m = 0U; m < worker_count; ++m) {
+-        if (mix_polls[m] != (gate == MixGate::Wait ? 4U : 0U)) return false;
++        if (chain) {
++          if (groups[m] != kLoopPostChainGroups || mix_polls[m] ||
++              issued_count[m] != group_reads[m]) return false;
++        } else if (mix_polls[m] != (gate == MixGate::Wait ? 4U : 0U)) return false;
+         const auto& exp_slice = expected_per_worker[m];
+         if (worker_completed[m].size() != exp_slice.size()) return false;
+         for (std::size_t i = 0U; i < exp_slice.size(); ++i) {
+@@ -724,7 +814,7 @@ int main() {
+             return false;
+           }
+         }
+-        const std::size_t w_full_waves = exp_slice.size() / wave_reads;
++        const std::size_t w_full_waves = maximum[m] / wave_reads;
+         if (w_full_waves >= 2U) {
+           // Must sustain 2*W in-flight URMA READs AND overlap prefetch DMA with READ issue.
+           if (peak_worker_inflight[m] != 2U * wave_reads) return false;
+@@ -736,10 +826,10 @@ int main() {
+           const auto expected = rolling_cke ? 2U * wave_reads - 16U : wave_reads;
+           if (inflight_before_third_wave[m] != expected) return false;
+         }
+-        if (w_full_waves == 0U && !exp_slice.empty() && exp_slice.size() < 16U &&
++        if (w_full_waves == 0U && maximum[m] && maximum[m] < 16U &&
+             progs[m].parallel_rem_tail) {
+           // Binary-decomposed remainder tail must keep all rem READs concurrently in flight.
+-          if (peak_worker_inflight[m] != exp_slice.size()) return false;
++          if (peak_worker_inflight[m] != maximum[m]) return false;
+         }
+       }
+ 
+@@ -763,13 +853,14 @@ int main() {
+                                      bool rolling_cke = false, bool fused_tail = false,
+                                      MixGate gate = MixGate::Off,
+                                      const std::vector<std::uint32_t>& rows = {},
+-                                     unsigned stripe_capacity = 0U) -> bool {
++                                     unsigned stripe_capacity = 0U, Chain* chain = nullptr) -> bool {
+       std::vector<SimRead> expected;
+       expected.reserve(total_reads);
++      const std::uint64_t tag = chain ? (std::uint64_t(chain->groups) << 32U) : 0U;
+       for (std::uint32_t i = 0U; i < total_reads; ++i) {
+         expected.push_back(SimRead{
+-            0x700000000ULL + static_cast<std::uint64_t>(i) * kSimTokenBytes,
+-            0x900000000ULL + static_cast<std::uint64_t>(i * 3U + 7U) * kSimTokenBytes,
++            0x700000000ULL + tag + static_cast<std::uint64_t>(i) * kSimTokenBytes,
++            0x900000000ULL + tag + static_cast<std::uint64_t>(i * 3U + 7U) * kSimTokenBytes,
+             kSimTokenBytes});
+       }
+ 
+@@ -841,18 +932,33 @@ int main() {
+       if (total_u64s > buf_u64s) return false;
+       std::vector<std::uint64_t> desc_hbm(static_cast<std::size_t>(buf_u64s),
+                                          fused_tail ? 0xdeadbeefdeadbeefULL : 0ULL);
++      std::uint64_t base = kSimDescHbmBase;
++      if (chain) {
++        if (!chain->groups) {
++          chain->words = buf_u64s;
++          chain->memory.assign((buf_u64s + 16U) * kLoopPostChainGroups, 0xdeadbeefdeadbeefULL);
++          chain->expected.resize(worker_count);
++        }
++        if (chain->groups >= kLoopPostChainGroups || chain->words != buf_u64s) return false;
++        // Capture order is unrelated to allocation order. Leave poison
++        // between each gate cache line and the next descriptor lease.
++        constexpr unsigned order[] = {3, 1, 4, 0, 2};
++        const auto begin = (buf_u64s + 16U) * order[chain->groups];
++        chain->gate_words[chain->groups] = begin + buf_u64s;
++        base += 8U * begin;
++      }
+ 
+       const std::uint32_t wave_stride_u64s = CcuWaveStrideU64s(wave_reads);
+       const std::uint32_t prologue_slot_u64s = CcuPrologueSlotU64s(wave_reads);
+       const std::uint64_t gate_offset_u64 = CcuStage2GateOffsetU64(worker_count, wave_reads);
+-      const std::uint64_t gate_va = kSimDescHbmBase + gate_offset_u64 * sizeof(std::uint64_t);
++      const std::uint64_t gate_va = base + gate_offset_u64 * sizeof(std::uint64_t);
+       desc_hbm[gate_offset_u64] = kCcuStage2GateReady;
+ 
+       std::vector<std::vector<SimRead>> expected_per_worker(worker_count);
+       for (std::uint32_t m = 0U; m < worker_count; ++m) {
+         auto* hdr = reinterpret_cast<CcuWorkerHeader*>(
+             desc_hbm.data() + static_cast<std::size_t>(m) * prologue_slot_u64s);
+-        *hdr = CcuBuildWorkerHeader(kSimDescHbmBase, gate_va, plans[m], /*valid=*/true);
++        *hdr = CcuBuildWorkerHeader(base, gate_va, plans[m], /*valid=*/true);
+         const CcuWorkerPlan& p = plans[m];
+         if (p.read_count == 0U) continue;
+         expected_per_worker[m].assign(expected.begin() + p.read_offset,
+@@ -903,6 +1009,19 @@ int main() {
+         }
+       }
+ 
++      if (chain) {
++        const auto i = chain->groups++;
++        const auto end = chain->gate_words[i];
++        std::copy(desc_hbm.begin(), desc_hbm.end(), chain->memory.begin() + (end - buf_u64s));
++        chain->memory[end] = 0;
++        for (unsigned m = 0; m < worker_count; ++m) {
++          auto& reads = chain->expected[m];
++          const auto& group = expected_per_worker[chain->rotate ? (m + i) % worker_count : m];
++          chain->counts[i].push_back(group.size());
++          reads.insert(reads.end(), group.begin(), group.end());
++        }
++        return true;
++      }
+       return run_ccu_sim(worker_count, wave_reads, per_worker_gsa, base_pc,
+                          desc_hbm, kSimDescHbmBase, expected_per_worker, want_witness,
+                          nullptr, rolling_cke, fused_tail, gate);
+@@ -988,6 +1107,67 @@ int main() {
+       const auto image = BuildLoopProgramImage(workers, 64U, gsa, workers, kSimXnBase, false, true, true);
+       CHECK(image.code.size() == workers * (600U + 956U));
+       CHECK(image.mix.back().slot.start_id == workers * 600U + (workers - 1U) * 956U);
++      const auto chained = BuildLoopProgramImage(workers, 64U, gsa, workers, kSimXnBase,
++                                                 false, true, true, 0U, true);
++      CHECK(chained.code.size() == workers * (600U + 970U));
++      CHECK(std::memcmp(chained.code.data(), image.code.data(),
++                        workers * 600U * sizeof(Instruction)) == 0);
++      for (unsigned m = 0; m < workers; ++m) {
++        const auto& p = chained.mix[m];
++        CHECK(p.post_chain && !p.post_rotate && !chained.ordinary[m].post_chain);
++        CHECK(p.slot.start_id == workers * 600U + m * 970U && p.slot.count == 970U);
++        CHECK(p.used_xns == 288U && p.used_gsas == 263U && p.used_ckes == 15U);
++        for (unsigned i = 0; i < kLoopPostChainExtraXns; ++i) {
++          CHECK(p.instructions[7U + i].words[1] == workers * 282U + m * 6U + i);
++        }
++      }
++      const auto simulate_chain = [&](const std::array<unsigned, 5>& groups, bool rotate = false) {
++        Chain chain{};
++        chain.rotate = rotate;
++        for (auto n : groups) {
++          if (!simulate_multi_worker(workers, 64U, gsa, 16U, n, false, false, true,
++                                     MixGate::Wait, {}, 32768U, &chain)) return false;
++        }
++        if (workers == 6U && groups == std::array<unsigned, 5>{2953, 2981, 2830, 3271, 2464}) {
++          const auto totals = rotate ? std::array{2389U, 2368U, 2432U, 2469U, 2409U, 2432U}
++                                     : std::array{2560U, 2560U, 2478U, 2375U, 2286U, 2240U};
++          for (unsigned m = 0; m < workers; ++m)
++            if (chain.expected[m].size() != totals[m]) return false;
++        }
++        return run_ccu_sim(workers, 64U, gsa, 16U, chain.memory, kSimDescHbmBase,
++                           chain.expected, false, nullptr, false, true, MixGate::Wait, &chain);
++      };
++      CHECK(simulate_chain({2953, 2981, 2830, 3271, 2464}));
++      CHECK(simulate_chain({0, 0, 0, 0, 0}));
++      CHECK(simulate_chain({1, 63, 0, 64, 65}));
++      CHECK(simulate_chain({32768, 0, 32767, 1, 0}));
++      CHECK(simulate_chain({384, 703, 0, 238, 1599}));
++      if (workers == 6U) {
++        const auto rotated = BuildLoopProgramImage(workers, 64U, gsa, workers, kSimXnBase,
++                                                   false, true, true, 0U, true, true);
++        CHECK(rotated.code.size() == 9480U);
++        CHECK(std::memcmp(rotated.code.data(), image.code.data(),
++                          workers * 600U * sizeof(Instruction)) == 0);
++        for (unsigned m = 0; m < workers; ++m) {
++          const auto& p = rotated.mix[m];
++          CHECK(p.post_chain && p.post_rotate && !rotated.ordinary[m].post_rotate);
++          CHECK(p.slot.start_id == 3600U + m * 980U && p.slot.count == 980U);
++          CHECK(p.used_xns == 293U && p.used_gsas == 263U && p.used_ckes == 15U);
++          for (unsigned i = 0; i < 11U; ++i) {
++            const auto& ins = p.instructions[7U + i];
++            CHECK(ins.words[1] == workers * 282U + m * 11U + i);
++            if (i >= 6U) {
++              CHECK(ins.words[0] == MakeInstrHeader(0U, 3U));
++              CHECK(decode_u64(ins, 2U) + m * 1152ULL == ((m + i - 6U) % 6U) * 1152ULL);
++            }
++          }
++        }
++        CHECK(simulate_chain({2953, 2981, 2830, 3271, 2464}, true));
++        CHECK(simulate_chain({0, 0, 0, 0, 0}, true));
++        CHECK(simulate_chain({1, 63, 0, 64, 65}, true));
++        CHECK(simulate_chain({32768, 0, 32767, 1, 0}, true));
++        CHECK(simulate_chain({384, 703, 0, 238, 1599}, true));
++      }
+       for (unsigned cap : {8192U, 16384U, 24576U, 32768U}) {
+         const auto waves = (cap + workers * 64U - 1U) / (workers * 64U);
+         const std::uint64_t layout = workers * (144U + (waves - 1U) * 136U + 144U) + 8U;

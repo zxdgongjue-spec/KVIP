@@ -21,6 +21,34 @@ def ccu_profile(start, resolved, finish, reads):
                  ccu=dict(reads=reads, resolve_cycles=resolved-start, device_ccu_cycles=finish-resolved))]
 
 
+def test_post_chain_one_shared_join_and_zero_intermediate_stamps():
+    trace = np.pad(np.tile(post_trace(), (5, 1, 1)), ((0, 0), (0, 0), (0, 7)))
+    trace[:, :, 13:15] = trace[:, :, 3:5]
+    profiles = []
+    for i in range(5):
+        start = 210 + i * 10
+        p = ccu_profile(start, start+5, 320 if i == 4 else start+5, 400)
+        p[0]["ccu"].update(missions=6, reads_per_mission=64)
+        profiles.append((4*i, 4*i+4, p))
+
+    def check():
+        return diagnostic_report(trace, [100]*20, 4, 1.1, ccu_profiles=profiles, round_release_ticks=[200]*5,
+                                 resolver_lookahead=True, worker_lookahead=True, mix_ccu=True, post_ccu=True,
+                                 post_stripe=True, post_chain=True, ccu_workers=6)
+
+    report = check()
+    assert report["all_get_done_bound_tick"] == 220
+    assert all(n["get_done_tick"] == 220 and n["join_scope"] == "chain" and not n["producer_overlap"]
+               for n in report["get_nodes"])
+    profiles[0][2][0]["ccu"]["device_ccu_cycles"] = 1
+    with pytest.raises(ValueError, match="intermediate completion"):
+        check()
+    profiles[0][2][0]["ccu"]["device_ccu_cycles"] = 0
+    profiles[-1][2][0]["ccu"]["device_ccu_cycles"] = 0
+    with pytest.raises(ValueError, match="resolver/consumer"):
+        check()
+
+
 def test_ccu_chunk_observes_later_producer_and_join_bound(capsys):
     profiles = [(0, 2, ccu_profile(146, 158, 200, 9)), (2, 4, ccu_profile(205, 214, 220, 4))]
     r = diagnostic_report(post_trace(), [1, 8, 4, 0], 2, 1.1, ccu_profiles=profiles)

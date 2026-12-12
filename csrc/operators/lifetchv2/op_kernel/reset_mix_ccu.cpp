@@ -2,6 +2,12 @@
 
 #if defined(__CCE_AICORE__)
 #include "kvaf_ccu_mix_device.h"
+#include "score_bindings.h"
+#include "simt_api/asc_simt.h"
+
+__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void ClearMixCount(__gm__ uint32_t* count) {
+    if (!AscendC::Simt::GetThreadIdx()) asc_stcg(count, 0U);
+}
 #endif
 
 // Keep the vector-only reset separate. CANN 9.2 uses the first task type
@@ -23,6 +29,60 @@ extern "C" __global__ __aicore__ void lifetch_v2_reset_mix_ccu(GM_ADDR mixArgs, 
         kvaf_ccu_aiv::WriteUbToGmUncached(reinterpret_cast<uint64_t>(ready) + round * 256, 0, 64);
         kvaf_ccu_aiv::WriteUbToGmUncached(gate, 0, 64);
         PipeBarrier<PIPE_ALL>();
+    }
+#endif
+}
+
+// Full batch reset before the CCU fork. At BS20, 60 independent AIVs each
+// fill one third of a pending-slot row. Only its first AIV resets row state.
+extern "C" __global__ __aicore__ void lifetch_v2_reset_mix_all(
+    GM_ADDR bindings, GM_ADDR rowCountPointers, GM_ADDR mixArgs, GM_ADDR ready,
+    uint32_t rows, uint32_t rounds, uint32_t history, uint32_t wordsPerRow, uint32_t parts) {
+#if defined(__CCE_AICORE__)
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    if ASCEND_IS_AIV {
+        using namespace AscendC;
+        const uint32_t block = GetBlockIdx();
+        const uint32_t row = block % rows, part = block / rows;
+        if (part >= parts) return;
+        const auto args = reinterpret_cast<const __gm__ lifetchv2::ScoreBindings*>(bindings);
+        constexpr uint32_t stateWords = 29 * lifetchv2::kPostLineWords;
+        constexpr uint32_t tile = 4096;
+        TPipe pipe;
+        TBuf<TPosition::VECCALC> buffer;
+        pipe.InitBuffer(buffer, tile * sizeof(uint32_t));
+        auto data = buffer.Get<uint32_t>();
+        GlobalTensor<uint32_t> output;
+        if (!part) {
+            Duplicate(data, 0U, tile);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            if (row < rounds) {
+                const auto leases = reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(mixArgs);
+                const auto gate = leases[row].desc_hbm_base + leases[row].desc_hbm_bytes;
+                const auto offset = static_cast<uint32_t>(data.GetPhyAddr());
+                kvaf_ccu_aiv::WriteUbToGmUncached(reinterpret_cast<uint64_t>(ready) + row * 256, offset, 64);
+                kvaf_ccu_aiv::WriteUbToGmUncached(gate, offset, 64);
+            }
+            output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->ready));
+            DataCopy(output[row * wordsPerRow], data, wordsPerRow);
+            output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->postState));
+            DataCopy(output[row * stateWords], data, stateWords);
+            // Use the trusted row table even if a lease has a stale count pointer.
+            const auto count = reinterpret_cast<const __gm__ uint64_t*>(rowCountPointers)[row];
+            if (count) Simt::VF_CALL<ClearMixCount>(Simt::Dim3{32,1,1}, reinterpret_cast<__gm__ uint32_t*>(count));
+            PipeBarrier<PIPE_ALL>();
+        }
+        Duplicate(data, UINT32_MAX, tile);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->pendingSlots));
+        for (uint32_t offset = part * tile; offset < history; offset += parts * tile) {
+            const uint32_t count = history - offset < tile ? history - offset : tile;
+            DataCopy(output[uint64_t(row) * history + offset], data, count);
+        }
+        PipeBarrier<PIPE_ALL>();
+        pipe.Destroy();
     }
 #endif
 }

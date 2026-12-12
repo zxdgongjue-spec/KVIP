@@ -84,7 +84,7 @@ def _freeze(torch, expanded, output, plans, counts, payload, pages, path, reuse)
     if reuse:
         if ledger_sha != saved_ledger or oracle_sha != saved_oracle:
             raise ValueError("Frozen GET ledger or logical KV byte oracle differs from original capture")
-    else:
+    elif path is not None:
         path = Path(path)
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + '.', delete=False) as temp:
             try:
@@ -95,6 +95,42 @@ def _freeze(torch, expanded, output, plans, counts, payload, pages, path, reuse)
             finally:
                 Path(temp.name).unlink(missing_ok=True)
     return descriptors, expected, ledger_sha, oracle_sha
+
+
+def measure_prefilled_post(torch, graph, stream, expanded, output, plans, counts, payload,
+                           pages, check_leases, warmup, iterations):
+    """Replay just the gated Post consumers. No descriptor or gate changes inside this graph."""
+    from reporting import timing_summary
+
+    ledger, records, ledger_sha, oracle_sha = _freeze(
+        torch, expanded, output, plans, counts, payload, pages, None, False)
+    dst = torch.from_numpy(ledger[:, 2].astype(np.int64))
+    # Keep a single host mirror. Transfer a poisoned copy before restoring
+    # the oracle and bound temporary D2H storage during the full comparison.
+    expected = output.detach().to("cpu", copy=True)
+    expected[dst] = torch.bitwise_not(records)
+    device_copy = expected.to(output.device, copy=True)
+    expected[dst] = records
+
+    def restore():
+        output.copy_(device_copy)
+
+    def verify(step):
+        check_leases()
+        for first in range(0, len(output), 16384):
+            span = slice(first, first + 16384)
+            if not torch.equal(output[span].cpu(), expected[span]):
+                raise AssertionError(f"Prefilled Post GET missed payload bytes or changed unrelated slots at {step}")
+
+    for _ in range(warmup):
+        restore()
+        graph.replay()
+        stream.synchronize()
+    times = replay_graph_samples(torch, graph, stream, restore, iterations, validate_step=verify)
+    return dict(reads=len(ledger), payload_bytes=len(ledger) * TOKEN_BYTES, row_counts=list(counts),
+                ledger_sha256=ledger_sha, source_sha256=_digest(ledger[:, :2].astype("<i4")),
+                oracle_sha256=oracle_sha, timing=timing_summary(times), checked=len(times),
+                gates_open=len(plans), correctness="PASS")
 
 
 def _device_requests(torch, descriptors, counts, rows_per_chunk, device):
