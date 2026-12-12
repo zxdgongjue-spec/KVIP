@@ -333,7 +333,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             data = torch.from_numpy(replay_pages.page_payload(keys)).to(device)
             return data, [i * block_bytes for i in range(len(keys))]
 
-        upload_kv_pages(runtime, stream, page_count, block_bytes, source_batch)
+        if getattr(probe, "seed_cpu_pull", False):
+            from ragged_seed import upload_pages as upload_replay_pages
+            if replay is None or replay_pages is None:
+                raise ValueError("The B16 CPU Pull seed requires replay pages")
+            upload_replay_pages(torch, kvaf, runtime, stream, device, page_count,
+                                block_bytes, replay_pages.page_payload)
+        else:
+            upload_kv_pages(runtime, stream, page_count, block_bytes, source_batch)
         return runtime.prepare_access_table(list(range(page_count)))
 
     def request_table(runtime, table):

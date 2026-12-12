@@ -1,0 +1,476 @@
+diff --git a/access_operator/algorithms/put/urma_aiv/host/batch_put_host.cpp b/access_operator/algorithms/put/urma_aiv/host/batch_put_host.cpp
+index 05c823c0f0028a35c6ba26216ba23946c44a3491..1d18fb71528770e7bc9bd521fce68182dff4bfbf 100644
+--- a/access_operator/algorithms/put/urma_aiv/host/batch_put_host.cpp
++++ b/access_operator/algorithms/put/urma_aiv/host/batch_put_host.cpp
+@@ -82,6 +82,8 @@ struct KvafBatchPutTransport {
+   std::mutex launch_mutex{};
+   hccp::PeerLink *peer_link{nullptr};
+   bool closing{false};
++  bool ra_close_failed{false};
++  char close_detail[160]{};
+ };
+ 
+ std::string EidToHex(const std::array<uint8_t, hccp::kEidBytes> &eid) {
+@@ -215,82 +217,106 @@ bool CreateCq(const DirectHccpApi &api, void *context, uint32_t mode, uint32_t d
+   return true;
+ }
+ 
++// CANN HCCP releases the host wrapper after dispatching a synchronous RA
++// destroy/unimport/unregister, including when the driver reports an error.
++// A failure can leave the remote operation live, so keep dependent storage,
++// stop the domain, and never dispatch another close against that wrapper.
++int32_t PutCloseFailure(KvafBatchPutTransport* transport, const char* action,
++                        int worker, int result, bool from_ra) {
++  if (from_ra) {
++    transport->closing = true;
++    transport->ra_close_failed = true;
++  }
++  std::snprintf(transport->close_detail, sizeof(transport->close_detail),
++                "action=%s worker=%d rc=%d retryable=%d", action, worker, result, !from_ra);
++  std::fprintf(stderr, "[KVAF_AIV] DIRECT_PUT_TEARDOWN_FAILED %s\n", transport->close_detail);
++  return from_ra ? KVAF_BATCH_PUT_DIRECT_HCCP_ERROR : KVAF_BATCH_PUT_RUNTIME_ERROR;
++}
++
++template<class Fn, class... Context>
++int32_t RetireRaHandle(KvafBatchPutTransport* transport, const char* action, int worker,
++                       void*& handle, Fn release, Context... context) {
++  if (!handle) return KVAF_BATCH_PUT_SUCCESS;
++  if (!release || (... || !context)) {
++    // No call was dispatched; there is no driver return code to report.
++    std::snprintf(transport->close_detail, sizeof(transport->close_detail),
++                  "action=%s worker=%d reason=missing_function_or_context", action, worker);
++    return KVAF_BATCH_PUT_DIRECT_HCCP_ERROR;
++  }
++  void* consumed = handle;
++  handle = nullptr;
++  const int rc = release(context..., consumed);
++  return rc ? PutCloseFailure(transport, action, worker, rc, true) : KVAF_BATCH_PUT_SUCCESS;
++}
++
++int32_t FreePutAllocation(KvafBatchPutTransport* transport, void*& address, const char* action) {
++  if (!address) return KVAF_BATCH_PUT_SUCCESS;
++  const auto rc = aclrtFree(address);
++  if (rc != ACL_SUCCESS) return PutCloseFailure(transport, action, -1, rc, false);
++  address = nullptr;
++  return KVAF_BATCH_PUT_SUCCESS;
++}
++
+ int32_t ReleaseLocalBufferResources(KvafBatchPutTransport* transport, KvafBatchPutLocalBuffer* local) {
+-  auto& api = transport->api;
++  if (transport->ra_close_failed) return KVAF_BATCH_PUT_DIRECT_HCCP_ERROR;
+   auto* context = transport->device_context;
+-  if (local->memory.handle) {
+-    if (!api.lmem_unregister || !context || api.lmem_unregister(context, local->memory.handle))
+-      return KVAF_BATCH_PUT_DIRECT_HCCP_ERROR;
+-    local->memory.handle = nullptr;
+-  }
+-  if (local->token_handle) {
+-    if (!api.token_free || !context || api.token_free(context, local->token_handle))
+-      return KVAF_BATCH_PUT_DIRECT_HCCP_ERROR;
+-    local->token_handle = nullptr;
+-  }
+-  if (local->device_entities) {
+-    if (aclrtFree(local->device_entities) != ACL_SUCCESS) return KVAF_BATCH_PUT_RUNTIME_ERROR;
+-    local->device_entities = nullptr;
+-    local->device_channel_entity = 0;
+-  }
++  int32_t rc = RetireRaHandle(transport, "RaCtxLmemUnregister", -1, local->memory.handle,
++                              transport->api.lmem_unregister, context);
++  if (rc) return rc;
++  rc = RetireRaHandle(transport, "RaCtxTokenIdFree(input)", -1, local->token_handle,
++                      transport->api.token_free, context);
++  if (rc) return rc;
++  rc = FreePutAllocation(transport, local->device_entities, "aclrtFree(input_entities)");
++  if (rc) return rc;
++  local->device_channel_entity = 0;
+   return KVAF_BATCH_PUT_SUCCESS;
+ }
+ 
+ int32_t ReleaseTransport(KvafBatchPutTransport *transport) {
+   if (transport == nullptr) return KVAF_BATCH_PUT_SUCCESS;
+-  // After the first close attempt the partially retired transport cannot be
+-  // used again. Keep every remaining handle available for a later close retry.
++  if (transport->ra_close_failed) return KVAF_BATCH_PUT_DIRECT_HCCP_ERROR;
+   transport->closing = true;
+   auto& api = transport->api;
+   auto* context = transport->device_context;
+   // A synchronized kernel can still have outstanding remote WRs after an error.
+   // Retire all queue references before releasing entities, MRs or their tokens.
+   for (uint32_t i = 0; i < transport->worker_count; ++i) {
+-    auto& worker = transport->workers[i];
+-    if (worker.device_peer_target_jetty) {
+-      if (!api.qp_unimport || !context || api.qp_unimport(context, worker.device_peer_target_jetty))
+-        return KVAF_BATCH_PUT_DIRECT_HCCP_ERROR;
+-      worker.device_peer_target_jetty = nullptr;
+-    }
++    auto rc = RetireRaHandle(transport, "RaCtxQpUnimport", i,
++                             transport->workers[i].device_peer_target_jetty, api.qp_unimport, context);
++    if (rc) return rc;
+   }
+   for (uint32_t i = 0; i < transport->worker_count; ++i) {
+-    auto& worker = transport->workers[i];
+-    if (worker.device_user_ctl_jetty.handle) {
+-      if (!api.qp_destroy || api.qp_destroy(worker.device_user_ctl_jetty.handle))
+-        return KVAF_BATCH_PUT_DIRECT_HCCP_ERROR;
+-      worker.device_user_ctl_jetty.handle = nullptr;
+-    }
++    auto rc = RetireRaHandle(transport, "RaCtxQpDestroy", i,
++                             transport->workers[i].device_user_ctl_jetty.handle, api.qp_destroy);
++    if (rc) return rc;
+   }
+   for (uint32_t i = 0; i < transport->worker_count; ++i) {
+-    auto& worker = transport->workers[i];
+-    if (worker.device_user_ctl_cq) {
+-      if (!api.cq_destroy || !context || api.cq_destroy(context, worker.device_user_ctl_cq))
+-        return KVAF_BATCH_PUT_DIRECT_HCCP_ERROR;
+-      worker.device_user_ctl_cq = nullptr;
+-    }
++    auto rc = RetireRaHandle(transport, "RaCtxCqDestroy", i,
++                             transport->workers[i].device_user_ctl_cq, api.cq_destroy, context);
++    if (rc) return rc;
+   }
+   for (auto& local : transport->local_buffers) {
+     const auto released = ReleaseLocalBufferResources(transport, local.get());
+     if (released != KVAF_BATCH_PUT_SUCCESS) return released;
+   }
+-  // Preserve opaque LocalBuffer objects until the whole close succeeds. The
+-  // owning invocation can still hold their addresses while teardown retries.
+-  if (transport->device_queue_state) {
+-    if (aclrtFree(transport->device_queue_state) != ACL_SUCCESS) return KVAF_BATCH_PUT_RUNTIME_ERROR;
+-    transport->device_queue_state = nullptr;
+-  }
+-  if (!transport->bindings.Release(&transport->peer_binding).ok())
++  // Preserve opaque LocalBuffer objects until the whole close succeeds.
++  auto rc = FreePutAllocation(transport, transport->device_queue_state, "aclrtFree(queue_state)");
++  if (rc) return rc;
++  auto binding_status = transport->bindings.Release(&transport->peer_binding);
++  if (!binding_status.ok()) {
++    if (transport->peer_binding && transport->peer_binding->unimport_error()) {
++      return PutCloseFailure(transport, "RaCtxRmemUnimport", -1,
++                             transport->peer_binding->unimport_error(), true);
++    }
++    std::snprintf(transport->close_detail, sizeof(transport->close_detail),
++                  "action=ReleaseRemoteBinding worker=-1 reason=%s", binding_status.message().c_str());
+     return KVAF_BATCH_PUT_DIRECT_HCCP_ERROR;
+-  if (transport->device_transport_token_handle) {
+-    if (!api.token_free || !context || api.token_free(context, transport->device_transport_token_handle))
+-      return KVAF_BATCH_PUT_DIRECT_HCCP_ERROR;
+-    transport->device_transport_token_handle = nullptr;
+-  }
+-  if (transport->device_context) {
+-    if (!api.ctx_deinit || api.ctx_deinit(transport->device_context))
+-      return KVAF_BATCH_PUT_DIRECT_HCCP_ERROR;
+-    transport->device_context = nullptr;
+   }
++  rc = RetireRaHandle(transport, "RaCtxTokenIdFree(transport)", -1, transport->device_transport_token_handle,
++                      api.token_free, context);
++  if (rc) return rc;
++  rc = RetireRaHandle(transport, "RaCtxDeinit", -1, transport->device_context, api.ctx_deinit);
++  if (rc) return rc;
+   if (transport->session) {
+     hccp::ReleaseDirectHccpSession(transport->session);
+     transport->session = nullptr;
+@@ -458,6 +484,10 @@ extern "C" int32_t KvafBatchPutTransportCreateWithPeerLink(
+                                  jettys_per_core, peer_link, peer_local_eid, transport);
+ }
+ 
++extern "C" const char* KvafBatchPutTransportCloseDetail(const KvafBatchPutTransport* transport) {
++  return transport ? transport->close_detail : "";
++}
++
+ extern "C" int32_t KvafBatchPutTransportClose(KvafBatchPutTransport *transport) {
+   return ReleaseTransport(transport);
+ }
+diff --git a/access_operator/algorithms/put/urma_aiv/include/kvaf_aiv_batch_put.h b/access_operator/algorithms/put/urma_aiv/include/kvaf_aiv_batch_put.h
+index ee397268ffe1e0205dfdbfcbbdcfb22e614988aa..53f7ee9f2b19267a92e8f81f98bc1a8f5bb69a71 100644
+--- a/access_operator/algorithms/put/urma_aiv/include/kvaf_aiv_batch_put.h
++++ b/access_operator/algorithms/put/urma_aiv/include/kvaf_aiv_batch_put.h
+@@ -23,15 +23,16 @@ typedef struct KvafBatchPutTransport KvafBatchPutTransport;
+ typedef struct KvafBatchPutLocalBuffer KvafBatchPutLocalBuffer;
+ 
+ // On creation failure, a non-null *transport owns partially initialized
+-// resources whose cleanup failed. Retain it and retry TransportClose.
++// resources whose cleanup failed. Keep it alive until Close succeeds.
+ int32_t KvafBatchPutTransportCreateWithPeerLink(
+     void *host_ddr, uint64_t host_ddr_bytes, uint32_t aiv_core_count,
+     uint32_t jettys_per_core, void *peer_link,
+     const uint8_t *peer_local_eid, KvafBatchPutTransport **transport);
+ // Caller must stop submitting work and synchronize kernel streams first.
+-// SUCCESS destroys transport. Failure keeps its handles for Close retry; no
+-// further acquisitions/launches are allowed after a close attempt.
++// SUCCESS destroys transport. ACL allocation-release errors permit retry. A
++// failed dispatched RA teardown quarantines the domain and retains dependencies.
+ int32_t KvafBatchPutTransportClose(KvafBatchPutTransport *transport);
++const char* KvafBatchPutTransportCloseDetail(const KvafBatchPutTransport* transport);
+ // Compatibility wrapper: retain on failure, with no status/retry guarantee.
+ void KvafBatchPutTransportDestroy(KvafBatchPutTransport *transport);
+ 
+diff --git a/access_operator/include/direct_hccp/remote_memory_binding.h b/access_operator/include/direct_hccp/remote_memory_binding.h
+index 27561c5842eed1ab6161dc3bb6839b6d5c5d0679..7bfe141413c1f9bc84c735dc1fa664643c3d5a84 100644
+--- a/access_operator/include/direct_hccp/remote_memory_binding.h
++++ b/access_operator/include/direct_hccp/remote_memory_binding.h
+@@ -27,20 +27,26 @@ class HccpRemoteMemoryBinding {
+     return result == 0 && handle_ ? Status::OK()
+         : Status::Internal("HCCP remote DDR import failed: " + std::to_string(result));
+   }
++  int unimport_error() const { return unimport_error_; }
+   Status Close() {
++    if (unimport_error_)
++      return Status::Internal("HCCP remote DDR unimport failed: " + std::to_string(unimport_error_));
+     if (handle_) {
+-      const auto result = unimport_(context_, handle_);
++      auto* wrapper = handle_;
++      handle_ = nullptr;
++      const auto result = unimport_(context_, wrapper);
+       if (result) {
+-        std::fprintf(stderr, "[KVAF_AIV] DIRECT_REMOTE_DDR_UNIMPORT_FAILED ret=%d handle=%p\n", result, handle_);
++        unimport_error_ = result;
++        std::fprintf(stderr, "[KVAF_AIV] DIRECT_REMOTE_DDR_UNIMPORT_FAILED ret=%d\n", result);
+         return Status::Internal("HCCP remote DDR unimport failed: " + std::to_string(result));
+       }
+-      handle_ = nullptr;
+     }
+     context_ = nullptr;
+     return Status::OK();
+   }
+   const UrmaRemoteMemoryDesc& descriptor() const { return descriptor_; }
+  private:
++  int unimport_error_{};
+   void* context_{};
+   void* handle_{};
+   RmemUnimportFn unimport_{};
+diff --git a/access_operator/providers/urma_aiv/execution_resources.cc b/access_operator/providers/urma_aiv/execution_resources.cc
+index 1126569fcda29fb5b757485d501afd88c1e98520..e6b71cfb79c017c50e8b96a6c0b215a462a7ed75 100644
+--- a/access_operator/providers/urma_aiv/execution_resources.cc
++++ b/access_operator/providers/urma_aiv/execution_resources.cc
+@@ -608,7 +608,8 @@ Status AivExecutionResources::Close() {
+   // before touching their buffers, preserving partial teardown for retry.
+   if (state_->put.transport != nullptr) {
+     if (KvafBatchPutTransportClose(state_->put.transport) != KVAF_BATCH_PUT_SUCCESS)
+-      return Status::CompletionUnknown("Put transport teardown failed; resources retained");
++      return Status::CompletionUnknown(std::string("Put transport teardown failed; ") +
++          KvafBatchPutTransportCloseDetail(state_->put.transport) + "; resources retained");
+   }
+   state_->put.transport = nullptr;
+   state_->active->pending_put_buffer = nullptr;
+diff --git a/tests/diagnostics/aiv_put_input_cache.cc b/tests/diagnostics/aiv_put_input_cache.cc
+index 0694c8ee237cb87f3cf2a14b69816bc9de110492..6c4093da1cfb444f95a5fe682d16c2dd8155a782 100644
+--- a/tests/diagnostics/aiv_put_input_cache.cc
++++ b/tests/diagnostics/aiv_put_input_cache.cc
+@@ -6,10 +6,11 @@
+ 
+ #include <iostream>
+ #include <stdexcept>
++#include <algorithm>
+ 
+ namespace {
+ int registrations{}, unregisters{}, allocations{}, tokens{};
+-int fail_unregister{}, fail_token_free{}, fail_copy{};
++int fail_free{}, fail_copy{};
+ int fail_sync{}, report_reads{};
+ bool require_closed_queues{}, queues_closed{};
+ 
+@@ -29,7 +30,6 @@ KvafBatchPutTransport* Transport() {
+     return 0;
+   };
+   transport->api.token_free = [](void*, void* token) {
+-    if (fail_token_free) { --fail_token_free; return -1; }
+     --tokens;
+     delete static_cast<int*>(token);
+     return 0;
+@@ -42,7 +42,6 @@ KvafBatchPutTransport* Transport() {
+   };
+   transport->api.lmem_unregister = [](void*, void* handle) {
+     if (require_closed_queues) Check(queues_closed, "close queues before retiring cached MR");
+-    if (fail_unregister) { --fail_unregister; return -1; }
+     ++unregisters;
+     delete static_cast<int*>(handle);
+     return 0;
+@@ -116,9 +115,9 @@ void PartialCleanupAndUnknownUse() {
+   Check(KvafBatchPutClearCachedInputs(transport) != 0 && !weak.expired(),
+         "unresolved invocation blocks cache clearing and preserves owner");
+   Check(KvafBatchPutLocalBufferComplete(active) == 0, "completion releases in-flight reference");
+-  fail_token_free = 1;
++  fail_free = 1;
+   Check(KvafBatchPutClearCachedInputs(transport) != 0, "partial cleanup reported");
+-  Check(!active->ready && !active->memory.handle && active->token_handle && !weak.expired(),
++  Check(!active->ready && !active->memory.handle && !active->token_handle && active->device_entities && !weak.expired(),
+         "partially retired entry quarantines handles and owner");
+   auto* replacement = Acquire(transport, source, 4096, weak.lock());
+   Check(replacement != active, "partial registration can never be a cache hit");
+@@ -132,7 +131,7 @@ void RegistrationRollbackAndShutdown() {
+   auto allocation = std::make_shared<std::vector<uint8_t>>(4096);
+   std::weak_ptr<const void> weak = allocation;
+   KvafBatchPutLocalBuffer* partial = nullptr;
+-  fail_copy = fail_unregister = 1;
++  fail_copy = fail_free = 1;
+   Check(KvafBatchPutLocalBufferAcquireOwned(transport, allocation->data(), allocation->size(),
+                                            allocation, &partial) != 0 && partial,
+         "failed upload/rollback returns owned partial registration");
+@@ -148,7 +147,7 @@ void RegistrationRollbackAndShutdown() {
+   transport->workers[0].device_user_ctl_jetty.handle = new int;
+   require_closed_queues = true;
+   queues_closed = false;
+-  fail_unregister = 1;
++  fail_free = 1;
+   Check(KvafBatchPutTransportClose(transport) != 0 && !weak.expired(),
+         "failed shutdown retains cached allocation");
+   KvafBatchPutLocalBuffer* rejected = nullptr;
+@@ -234,7 +233,7 @@ void ProviderRecovery() {
+     auto* transient = Acquire(transport, allocation->data(), allocation->size(), {});
+     Recovery recovery(transient, true);
+     kvaf::PutCompletion completion;
+-    fail_token_free = 1;
++    fail_free = 1;
+     Check(!recovery.Resolve(&completion).ok() && !transient->ready && transient->reference_count == 1,
+           "partial retirement preserves invocation and quarantined registration");
+     Check(recovery.Resolve(&completion).ok() && completion.outcome == kvaf::PutOutcome::Succeeded &&
+@@ -243,6 +242,92 @@ void ProviderRecovery() {
+   Check(KvafBatchPutClearCachedInputs(transport) == 0, "clear resolved automatic input");
+   Check(KvafBatchPutTransportClose(transport) == 0, "close recovery fixture");
+ }
++// RA 9.2 consumes these host wrappers after driver dispatch, even on a
++// reported error. Model each wrapper as a single-use token. Retrying one
++// fails the test without accessing freed host memory.
++struct RaStep { const char* action; int worker; bool consumed = false; };
++std::vector<const RaStep*> calls;
++const RaStep* fail_step;
++RaStep* remote_wrapper;
++int Consume(void* handle) {
++  auto* step = static_cast<RaStep*>(handle);
++  Check(!step->consumed, "RA wrapper submitted twice");
++  step->consumed = true;
++  calls.push_back(step);
++  return step == fail_step ? -37 : 0;
++}
++int ConsumeInContext(void*, void* handle) { return Consume(handle); }
++int ImportRemote(void*, hccp::MrImportInfo*, void** out) {
++  *out = remote_wrapper;
++  return 0;
++}
++
++void PutCloseOwnership() {
++  std::array<RaStep, 11> steps{{
++      {"RaCtxQpUnimport", 0}, {"RaCtxQpUnimport", 1},
++      {"RaCtxQpDestroy", 0}, {"RaCtxQpDestroy", 1},
++      {"RaCtxCqDestroy", 0}, {"RaCtxCqDestroy", 1},
++      {"RaCtxLmemUnregister", -1}, {"RaCtxTokenIdFree(input)", -1},
++      {"RaCtxRmemUnimport", -1}, {"RaCtxTokenIdFree(transport)", -1}, {"RaCtxDeinit", -1}}};
++  // Stop at each possible dispatched error. Also verify ordered, complete
++  // cleanup on success and retirement of an input outside TransportClose.
++  for (unsigned scenario = 0; scenario <= steps.size() + 1; ++scenario) {
++    for (auto& step : steps) step.consumed = false;
++    calls.clear();
++    const bool input_retire = scenario == steps.size() + 1;
++    fail_step = input_retire ? &steps[6] : (scenario < steps.size() ? &steps[scenario] : nullptr);
++    auto t = std::make_unique<KvafBatchPutTransport>();
++    auto& api = t->api;
++    api.qp_unimport = ConsumeInContext; api.qp_destroy = Consume; api.cq_destroy = ConsumeInContext;
++    api.lmem_unregister = ConsumeInContext; api.token_free = ConsumeInContext; api.ctx_deinit = Consume;
++    t->worker_count = 2;
++    t->device_context = &steps[10];
++    t->device_transport_token_handle = &steps[9];
++    for (unsigned i = 0; i < 2; ++i) {
++      t->workers[i].device_peer_target_jetty = &steps[i];
++      t->workers[i].device_user_ctl_jetty.handle = &steps[i + 2];
++      t->workers[i].device_user_ctl_cq = &steps[i + 4];
++    }
++    auto local = std::make_unique<KvafBatchPutLocalBuffer>();
++    local->transport = t.get(); local->memory.handle = &steps[6]; local->token_handle = &steps[7];
++    local->reference_count = 1;
++    auto owner = std::make_shared<int>(1);
++    std::weak_ptr<const void> owner_lifetime = owner;
++    local->input_owner = std::move(owner);
++    auto* input = local.get();
++    t->local_buffers.push_back(std::move(local));
++    remote_wrapper = &steps[8];
++    auto& mr = t->peer_memory;
++    mr.registered_address = 4096; mr.registered_bytes = 4096; mr.key_bytes = 1; mr.token_value = 1;
++    auto key = kvaf::UrmaBindingKey::Make(kvaf::MemoryDirection::Put, t->device_context, t->context_generation, mr, 1);
++    Check(t->bindings.Acquire(key, [&](hccp::HccpRemoteMemoryBinding& binding) {
++      return binding.Import(t->device_context, ImportRemote, ConsumeInContext, mr);
++    }, &t->peer_binding).ok(), "mock remote binding");
++
++    auto* transport = t.release(); // success destroys it, failure retains it
++    int rc = input_retire ? KvafBatchPutLocalBufferRetire(input) : KvafBatchPutTransportClose(transport);
++    Check(input_retire ? calls.size() == 1 : calls.size() == std::min<size_t>(scenario + 1, steps.size()),
++          "release stops at the first driver error");
++    if (!input_retire) {
++      for (size_t i = 0; i < calls.size(); ++i) Check(calls[i] == &steps[i], "Put close order");
++    }
++    if (!fail_step) {
++      Check(rc == 0 && owner_lifetime.expired(), "successful close retires retained owner");
++      continue;
++    }
++    t.reset(transport); // all hardware resources in this fixture are stack tokens
++    const std::string expected = std::string("action=") + fail_step->action +
++        " worker=" + std::to_string(fail_step->worker) + " rc=-37 retryable=0";
++    const size_t before = calls.size();
++    Check(rc == KVAF_BATCH_PUT_DIRECT_HCCP_ERROR && KvafBatchPutTransportCloseDetail(transport) == expected,
++          "first actionable RA failure with worker and raw result");
++    Check(KvafBatchPutTransportClose(transport) == rc, "close retry returns the same failure");
++    KvafBatchPutTransportDestroy(transport);
++    Check(KvafBatchPutLocalBufferRetire(input) == rc, "local cleanup cannot unpin frozen dependencies");
++    Check(calls.size() == before && !owner_lifetime.expired() && KvafBatchPutTransportCloseDetail(transport) == expected,
++          "implicit destroy, explicit close and local retire preserve failed domain");
++  }
++}
+ }  // namespace
+ 
+ namespace kvaf::direct_hccp {
+@@ -257,6 +342,7 @@ extern "C" aclError aclrtMalloc(void** output, size_t bytes, int) {
+   return *output ? 0 : 1;
+ }
+ extern "C" aclError aclrtFree(void* pointer) {
++  if (fail_free) { --fail_free; return 701; }
+   if (pointer) --allocations;
+   std::free(pointer);
+   return 0;
+@@ -284,6 +370,7 @@ int main() {
+     PartialCleanupAndUnknownUse();
+     RegistrationRollbackAndShutdown();
+     ProviderRecovery();
++    PutCloseOwnership();
+     Check(registrations == unregisters && !allocations && !tokens, "all native resources released");
+     std::cout << "AIV Put input cache and provider recovery checks passed\n";
+   } catch (const std::exception& error) {
+diff --git a/tests/hbm_read_transport_test.cc b/tests/hbm_read_transport_test.cc
+index 8fe1d6e4715c87af9400aaf5da548a1501f715da..42019dea0bc1b201386bddae14815b30baab6e41 100644
+--- a/tests/hbm_read_transport_test.cc
++++ b/tests/hbm_read_transport_test.cc
+@@ -6,7 +6,7 @@
+ #include <iostream>
+ 
+ namespace {
+-int device_allocations{}, local_mrs{}, tokens{}, remote_mrs{}, import_calls{}, fail_import{}, fail_unimport{}, fail_copy{};
++int device_allocations{}, local_mrs{}, tokens{}, remote_mrs{}, import_calls{}, fail_import{}, fail_free{}, fail_copy{};
+ int bad_local_segment{}, fail_unregister{}, register_calls{};
+ void Check(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
+ class Link final:public kvaf::peer::PeerLink {
+@@ -53,7 +53,7 @@ KvafBatchGetTransport* Transport(Link& link) {
+     --local_mrs;delete static_cast<int*>(p);return 0;};
+   t->api.rmem_import=[](void*,hccp::MrImportInfo*,void** out){
+     *out=new int;++remote_mrs;return ++import_calls==fail_import?-1:0;};
+-  t->api.rmem_unimport=[](void*,void* p){if(fail_unimport){--fail_unimport;return -1;}--remote_mrs;delete static_cast<int*>(p);return 0;};
++  t->api.rmem_unimport=[](void*,void* p){--remote_mrs;delete static_cast<int*>(p);return 0;};
+   t->api.ctx_deinit=[](void* p){delete static_cast<int*>(p);return 0;};
+   auto& path=t->paths[0];
+   auto key=kvaf::UrmaBindingKey::Make(kvaf::MemoryDirection::Get,path.device_context,
+@@ -128,7 +128,7 @@ void TestOwnedOutputs(Link& link) {
+ }
+ extern "C" aclError aclrtGetDevice(int32_t* d){*d=0;return 0;}
+ extern "C" aclError aclrtMalloc(void** p,size_t n,int){*p=std::malloc(n);if(*p)++device_allocations;return *p?0:1;}
+-extern "C" aclError aclrtFree(void* p){if(p)--device_allocations;std::free(p);return 0;}
++extern "C" aclError aclrtFree(void* p){if(fail_free){--fail_free;return 1;}if(p)--device_allocations;std::free(p);return 0;}
+ extern "C" aclError aclrtMemcpy(void* d,size_t capacity,const void* s,size_t n,int){if(fail_copy){--fail_copy;return 1;}if(n>capacity)return 1;std::memcpy(d,s,n);return 0;}
+ int main(){try{
+   Link link;
+@@ -155,7 +155,7 @@ int main(){try{
+     KvafBatchGetLocalBufferRelease(local);
+   }
+   Check(local_mrs==1 && tokens==1 && device_allocations==78,"78 lightweight views; one output MR");
+-  fail_unimport=1;Check(Close(&t)!=0 && t,"partial teardown retained");
++  fail_free=1;Check(Close(&t)!=0 && t,"retryable ACL free retains the transport");
+   Check(!Close(&t) && !t,"retry teardown");
+   Check(!local_mrs && !tokens && !device_allocations && !remote_mrs,"all resources freed");
+   t=Transport(link);fail_import=import_calls+1;

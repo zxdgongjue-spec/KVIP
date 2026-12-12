@@ -23,10 +23,10 @@ git -c http.version=HTTP/1.1 clone -q --depth 1 -b "$branch" "$origin" "$tmp/KVI
 [[ "$(git -C "$tmp/KVIP" rev-parse HEAD)" == "$rev" ]] || { echo "KVIP branch has moved" >&2; exit 1; }
 git -c http.version=HTTP/1.1 clone -q --depth 1 -b test/b16-get656-v1 "$sdk" "$tmp/KVAF"
 [[ "$(git -C "$tmp/KVAF" rev-parse HEAD)" == "$sdk_rev" ]] || { echo "KVAF branch has moved" >&2; exit 1; }
-for patch in kvaf-main-fused-device kvaf-main-fused-resources kvaf-prepared-get-lease kvaf-live-descriptors kvaf-ccu-lookahead; do
+for patch in kvaf-main-fused-device kvaf-main-fused-resources kvaf-prepared-get-lease kvaf-live-descriptors kvaf-ccu-lookahead kvaf-aiv-put-teardown; do
     git -C "$tmp/KVAF" apply "$tmp/KVIP/scripts/patches/$patch.patch"
 done
 bash -n "$tmp/KVIP/tests/operators/lifetch/b16_ccu.sh"
 echo "VERIFIED KVIP=$rev KVAF=$sdk_rev"
 echo "Server 20, serving container, physical NPU 4"
-printf 'd=$(mktemp -d) && git -c http.version=HTTP/1.1 clone -q --depth 1 -b %s %s "$d" && test "$(git -C "$d" rev-parse HEAD)" = %s && bash "$d/tests/operators/lifetch/b16_ccu.sh" --optimized 4\n' "$branch" "$origin" "$rev"
+printf 'd=$(mktemp -d) && git -c http.version=HTTP/1.1 clone -q --depth 1 -b %s %s "$d" && test "$(git -C "$d" rev-parse HEAD)" = %s && env -u KVAF_CPU_SERVICE_ADDR bash "$d/tests/operators/lifetch/b16_ccu.sh" --optimized 4\n' "$branch" "$origin" "$rev"

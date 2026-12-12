@@ -401,6 +401,12 @@ def run_case(args):
     sdk = args.kvaf_root.resolve()
     if not Path(kvaf.__file__).resolve().is_relative_to(sdk / "build-npu/python"):
         raise ValueError("Loaded KVAF module does not belong to the requested build")
+    if args.cpu_pull_seed:
+        if not os.environ.get("RAGGED_SEED_GUARD_FD"):
+            raise ValueError("Use b16_ccu.sh --optimized with its supervised local DDR peer for CPU Pull seeding")
+        if not hasattr(kvaf, "CpuPullHbmSource") or not all(hasattr(kvaf.NpuRuntime, method) for method in
+                ("offload_region", "batch_cpu_pull", "resolve_cpu_pull", "cancel_cpu_pull", "pending_offload")):
+            raise RuntimeError("The selected KVAF build is missing CPU Pull fixture support")
     torch.npu.set_device(args.device)
     cann, headers = kvaf_build_paths(sdk / "build-npu")
     cores = query_device_resources(cann, args.device)["effective_aic"]
@@ -423,6 +429,7 @@ def run_case(args):
     seeded = max(map(len, captured_residency(replay)))
     resident = (max(replay.geometry["output_stride"], seeded + QUERIES * TOPK) + BLOCK - 1) // BLOCK * BLOCK
     probe = Probe(args.arm)
+    probe.seed_cpu_pull = args.cpu_pull_seed
     probe.persistent_suite = args.persistent_suite
     probe.root_cause = args.root_cause or args.persistent_suite
     probe.collect_diagnostics = args.diagnostics or probe.root_cause
@@ -483,6 +490,9 @@ def run_case(args):
             harness_files += ("b16_stage_diagnostics.py", "b16_transport_probe.py", "b16_cause_report.py")
         if args.persistent_suite:
             harness_files += ("b16_persistent_report.py",)
+        if probe.seed_cpu_pull:
+            harness_files += ("ragged_seed.py",)
+        identity["ddr_seed_backend"] = "cpu_pull" if probe.seed_cpu_pull else "aiv_put"
         for name in harness_files:
             harness.update(name.encode() + b"\0" + hashlib.sha256((support / name).read_bytes()).digest())
         identity.update(harness_revision=harness_revision, harness_sha256=harness.hexdigest(),
@@ -715,6 +725,7 @@ def main():
     run.add_argument("--diagnostics", action="store_true")
     run.add_argument("--root-cause", action="store_true")
     run.add_argument("--persistent-suite", action="store_true")
+    run.add_argument("--cpu-pull-seed", action="store_true", help="Stage DDR through the supervised local CPU peer before opening GET queues")
     run.add_argument("--audit-root", type=Path)
     run.add_argument("--audit-log", type=Path, help="existing log containing this worker's KVAF READY line")
     run.add_argument("--historical", action="store_true")

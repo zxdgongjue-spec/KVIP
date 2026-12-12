@@ -5,6 +5,7 @@ repo=$(cd "$(dirname "$0")/../../.." && pwd)
 support="$repo/tests/operators/lifetch/support"
 work=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
 probe="$support/b16_ccu_probe.py"
+source "$support/b16_seed_guard.sh"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 usage() {
     echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR" >&2
@@ -211,13 +212,21 @@ if [[ $mode == --optimized ]]; then
     git -C "$src" apply "$patch"
     echo "KVAF_BASE=$revision LOOKAHEAD_PATCH_SHA256=$(sha256sum "$patch" | cut -d' ' -f1)"
 fi
+git -C "$src" apply "$repo/scripts/patches/kvaf-aiv-put-teardown.patch"
 
 stage=build
 # Build a single package containing both direct GET backends and the common PUT path.
 build="$src/build-npu"
 echo "BUILD_LOG=$run/build.log"
+cpu_pull_seed=OFF
+if [[ $mode == --optimized && -z ${KVAF_CPU_SERVICE_ADDR:-} ]]; then
+    cpu_pull_seed=ON
+    BOOST_INCLUDEDIR=$(PYTHON="$py" bash "$repo/tests/operators/lifetch/pr55_boost_headers.sh" \
+        "$work/fused-scan-sources" "$src" "$root" "$repo" "$(git -C "$repo" rev-parse HEAD)") || exit $?
+    export BOOST_INCLUDEDIR
+fi
 options=(-DKVAF_ENABLE_AIV_BATCH_GET=ON -DKVAF_ENABLE_AIV_BATCH_PUT=ON -DKVAF_ENABLE_CCU_BATCH_GET=ON
-         -DKVAF_ENABLE_NPU_PULL=OFF -DKVAF_ENABLE_CPU_OFFLOAD=OFF -DKVAF_ENABLE_AICPU_URMA=OFF
+         -DKVAF_ENABLE_NPU_PULL=OFF "-DKVAF_ENABLE_CPU_OFFLOAD=$cpu_pull_seed" -DKVAF_ENABLE_AICPU_URMA=OFF
          -DKVAF_BUILD_REMOTE_CPU_SERVICE=OFF -DBUILD_TESTING=OFF -DKVAF_BUILD_PYTHON=ON)
 if ! "$py" -m pybind11 --cmakedir >/dev/null 2>&1; then
     for wheel in "$work"/peer-baseline/*/pybind11-*.whl "$work"/wheels/pybind11-*.whl; do
@@ -257,7 +266,7 @@ if [[ -z "$peer" ]]; then
     "$src/build-cpu/runtime/kvaf_cpu_service" --listen 127.0.0.1 --port "$port" \
         --memory-page-mode thp >"$run/peer.log" 2>&1 &
     pid=$!
-    trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+    trap b16_stop_children EXIT
     for ((i=0; i<100; i++)); do
         kill -0 "$pid" 2>/dev/null || { cat "$run/peer.log" >&2; exit 1; }
         if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then break; fi
@@ -279,6 +288,12 @@ elif [[ $mode == --optimized ]]; then
     touch "$run/optimized"
     arms=("${optimized_arms[@]}")
     args+=(--persistent-suite --audit-root "$run/operators")
+    if [[ $cpu_pull_seed == ON ]]; then
+        args+=(--cpu-pull-seed)
+        echo "FIXTURE_SETUP backend=cpu_pull peer=local"
+    else
+        echo "FIXTURE_SETUP backend=aiv_put peer=external"
+    fi
 elif [[ $mode == --persistent ]]; then
     touch "$run/persistent"
     arms=("${persistent_arms[@]}")
@@ -301,11 +316,15 @@ for key in "${arms[@]}"; do
     stage=$key
     echo "RUN arm=$key LOG=$run/$key.log"
     runner=("$py")
+    deadline=0
     # A stalled device memory wait has no per-wait timeout on the 950.
     if [[ $arm == ccu-persistent* || $arm == ccu-lookahead* || $arm == ccu-prepared* ]]; then
-        runner=(timeout --kill-after=10s 15m "$py")
+        deadline=900
+        if [[ $cpu_pull_seed == OFF ]]; then runner=(timeout --kill-after=10s 15m "$py"); fi
     fi
+    if [[ $cpu_pull_seed == ON ]]; then runner=(b16_run_seed_worker "$run" "$deadline" "$py"); fi
     if "${runner[@]}" -X faulthandler "$probe" run --arm "$arm" "${args[@]}" "${extra[@]}" --out "$run/$key.json" >"$run/$key.log" 2>&1; then
+        if [[ $cpu_pull_seed == ON ]]; then grep '^FIXTURE_DDR_READY backend=cpu_pull .*source_closed=1$' "$run/$key.log"; fi
         grep -E '^\[KVAF_CCU\] (DRIVER_API|READY) ' "$run/$key.log" || true
         if ((audit_operator)); then grep '^OPERATOR ' "$run/$key.log"; fi
         grep '^RESULT ' "$run/$key.log"
