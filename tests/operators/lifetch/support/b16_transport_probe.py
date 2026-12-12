@@ -269,7 +269,7 @@ def _capture_samples(torch, runtime, execution, backend, expanded, output, nodes
 
 
 def run_frozen_transport_probe(torch, kvaf, runtime, expanded, bound_output, gather_plans,
-                               first_counts, payload, pages, stream, *, ledger_path, reuse_ledger=False):
+                               first_counts, payload, pages, stream, *, ledger_path, reuse_ledger=False, ccu_rows_only=False):
     """Run after the fresh profiled fused graph completed and released its leases."""
     counts = list(map(int, first_counts))
     if len(counts) != 20 or sum(counts) != 14499:
@@ -298,9 +298,13 @@ def run_frozen_transport_probe(torch, kvaf, runtime, expanded, bound_output, gat
     payload_bytes = reads * TOKEN_BYTES
     measurements = {}
     try:
-        for width in ([len(counts)] if reuse_ledger else [len(counts), 4]):
+        widths = [len(counts)] if reuse_ledger else [len(counts), 4]
+        if ccu_rows_only:
+            widths = [4]
+        backends = ['ccu'] if ccu_rows_only or reuse_ledger else ['aiv', 'ccu']
+        for width in widths:
             nodes = _device_requests(torch, ledger, counts, width, bound_output.device)
-            for backend in (['ccu'] if reuse_ledger else ['aiv', 'ccu']):
+            for backend in backends:
                 execution = kvaf.GetExecutionConfig('urma', backend, 'direct')
                 key = backend + ('_whole' if width == len(counts) else '_rows4')
                 args = (torch, runtime, execution, backend, expanded, bound_output, nodes, stream, reset, verify)

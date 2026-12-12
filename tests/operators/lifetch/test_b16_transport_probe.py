@@ -184,6 +184,23 @@ def case(monkeypatch):
         torch.set_num_threads(threads)
 
 
+def test_rolling_control_replays_same_five_ccu_groups_without_producer(case, tmp_path):
+    ledger = tmp_path / 'frozen-get.npz'
+    initial = case[4].clone()
+    records = [run_frozen_transport_probe(*case, ledger_path=ledger, reuse_ledger=reuse, ccu_rows_only=True)
+               for reuse in (False, True)]
+    assert {r['ledger_mode'] for r in records} == {'captured', 'reused'}
+    for field in ('ledger_sha256', 'oracle_sha256', 'row_counts'):
+        assert records[0][field] == records[1][field]
+    for record in records:
+        assert list(record['measurements']) == ['ccu_rows4']
+        sample = record['measurements']['ccu_rows4']
+        assert len(sample['samples_us']) == 10
+        assert [(g['begin_row'], g['end_row']) for g in sample['chunks']] == [(i, i+4) for i in range(0, 20, 4)]
+        assert sum(g['reads'] for g in sample['chunks']) == 14499
+    assert torch.equal(initial, case[4])
+
+
 def test_real_count_ledger_order_bytes_clock_and_reuse(case, tmp_path, capsys):
     path = tmp_path / 'frozen-get.npz'
     runtime, table, output, plans = case[2:6]

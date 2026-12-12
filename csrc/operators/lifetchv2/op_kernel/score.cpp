@@ -44,7 +44,7 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     lifetchv2::RoundSchedule schedule;
     if (!lifetchv2::MakeRoundSchedule(batch, batchPerRound, GetBlockNum(), postAivs, schedule, fetchAivs) ||
         firstRound >= endRound || endRound > schedule.RoundCount() ||
-        (perRoundGather && (fetchBindings || !gather || firstRound || endRound != schedule.RoundCount()))) {
+        (perRoundGather && (fetchBindings || !gather))) {
         return;
     }
     const uint32_t block = GetBlockIdx();

@@ -301,6 +301,24 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const uint32_t group = lane / kQueries, q = lane % kQueries;
     const uint32_t groups = schedule.postAivs / kQueries;
     if (group >= schedule.batch) return;
+    if (roundExports && SplitsExportList(roundExports, firstRound, endRound, schedule.RoundCount())) {
+        if (!lane) {
+            auto status = reinterpret_cast<__gm__ uint32_t*>(args->rowStatus);
+            auto misses = reinterpret_cast<__gm__ uint32_t*>(args->missCounts);
+            auto state = reinterpret_cast<__gm__ uint32_t*>(args->postState);
+            for (uint32_t round = firstRound; round < endRound;) {
+                const uint32_t listEnd = ExportListEndRow(schedule, roundExports, round, endRound);
+                auto desc = reinterpret_cast<__gm__ const GatherBindings*>(roundExports[round].gather);
+                auto ready = reinterpret_cast<__gm__ uint64_t*>(roundExports[round].ready);
+                Simt::VF_CALL<FailExportList>(Simt::Dim3{32,1,1}, status, misses, state,
+                    schedule.FirstRow(round), listEnd, reinterpret_cast<__gm__ uint32_t*>(desc->count), ready,
+                    args->postTrace ? uint64_t(GetSystemCycle()) : uint64_t{0});
+                PipeBarrier<PIPE_ALL>();
+                round = 1 + (listEnd - 1) / schedule.batchPerRound;
+            }
+        }
+        return;
+    }
     uint32_t localGatherPrefix = 0;
     const uint32_t firstRow = schedule.FirstRow(firstRound);
     const uint32_t endRow = schedule.PastLastRow(endRound);

@@ -14,6 +14,7 @@ enum class LiduStatus : uint32_t {
     TransportFailure,
     InvalidTransportAddress,
     GatherCapacity = 1U << 8,
+    SplitExportList = 1U << 9,
 };
 
 }  // namespace lifetchv2

@@ -156,8 +156,12 @@ class CcuPipeline:
             _unreleased.add(self)
             raise
 
-    def submit_persistent(self, producer_stream, clear_ready, launch_producer, consume, ready_addresses):
-        """Capture one MIX producer and ordered CCU Gets on a separate stream.
+    def submit_persistent(self, producer_stream, clear_ready, launch_producer, consume, ready_addresses,
+                          *, launch_tail=None):
+        """Capture a persistent producer and ordered CCU Gets on a separate stream.
+
+        With launch_tail, the first MIX produces only lease 0 and its completion
+        event releases that GET. The second MIX publishes the remaining leases.
 
         Each ready word is private to one round. The producer publishes 1
         after its descriptor/count stores (including empty rounds). The
@@ -169,6 +173,8 @@ class CcuPipeline:
             raise ValueError("Persistent CCU capture requires two distinct streams")
         if self.resolver is not None and self.resolver.npu_stream == producer_stream.npu_stream:
             raise ValueError("Producer, resolver and consumer must use distinct streams")
+        if launch_tail is not None and (self.resolver is None or self.ready_words is not None or len(self._leases) < 2):
+            raise ValueError("Split-first requires at least two leases and an event-ordered resolver stream")
         addresses = tuple(ready_addresses)
         if (len(addresses) != len(self._leases) or len(set(addresses)) != len(addresses) or
                 any(type(addr) is not int or not 0 < addr < 1 << 64 or addr % 128 for addr in addresses)):
@@ -178,7 +184,7 @@ class CcuPipeline:
         self._acl.enable_value_wait()
         self._persistent = self._captured = True
         self._producers[producer_stream.npu_stream] = producer_stream
-        self._callbacks = (clear_ready, launch_producer, consume)
+        self._callbacks = (clear_ready, launch_producer, consume, launch_tail)
         try:
             clear_ready()
             self._acl.record_and_wait(self._events[0], producer_stream, self.consumer)
@@ -186,12 +192,22 @@ class CcuPipeline:
             # missions. KVAF joins both resolver stages on the consumer for
             # each lease, so its final join also covers the resolver stream.
             wait_stream = self.consumer
+            if launch_tail is not None:
+                # The first MIX commits one complete list. Its completion event
+                # orders the first resolver without a device poll or ValueWait.
+                launch_producer(producer_stream)
             if self.resolver is not None:
                 self._acl.record_and_wait(self._events[1], producer_stream, self.resolver)
                 wait_stream = self.resolver
-            if self.ready_words is None:
+            first_wait = 0
+            if launch_tail is not None:
+                consume(0, self.consumer, self._leases[0])
+                launch_tail(producer_stream)
+                first_wait = 1
+            elif self.ready_words is None:
                 launch_producer(producer_stream)
-            for i, address in enumerate(addresses):
+            for i in range(first_wait, len(addresses)):
+                address = addresses[i]
                 if self.ready_words is None:
                     self._acl.wait_ready(address, wait_stream)
                 consume(i, self.consumer, self._leases[i])

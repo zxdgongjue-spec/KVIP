@@ -45,6 +45,8 @@ OPTIMIZED_GROUPS = {
 OPTIMIZED_ARMS = (*PERSISTENT_ARMS, *OPTIMIZED_GROUPS)
 TARGETED_CANDIDATES = ("ccu-early4", "ccu-worker4", "ccu-early-worker4", "ccu-early-worker4-wide")
 TARGETED_ARMS = ("historical-aiv", "historical-ccu", "ccu-lookahead4", *TARGETED_CANDIDATES)
+SPLIT_FIRST_CANDIDATES = ("ccu-split-first4", "ccu-rolling4", "ccu-split-first4-rolling")
+SPLIT_FIRST_ARMS = (*TARGETED_ARMS[:3], *SPLIT_FIRST_CANDIDATES)
 CALLS = 10
 QUERY_DIGEST_FIELDS = ("selected_sha256", "logical_kv_sha256", "topk_order_sha256", "physical_slots_sha256")
 
@@ -144,7 +146,9 @@ class Probe:
         self.arm = arm
         self.uses_ccu = arm != "aiv"
         single_mix = arm in OPTIMIZED_GROUPS or arm in (*TARGETED_CANDIDATES, "ccu-persistent4", "ccu-persistent4-w6")
-        self.persistent = single_mix
+        self.split_first = arm in ("ccu-split-first4", "ccu-split-first4-rolling")
+        self.rolling_cke = arm in ("ccu-rolling4", "ccu-split-first4-rolling")
+        self.persistent = single_mix or arm in SPLIT_FIRST_CANDIDATES
         self.prepared_addresses = arm in OPTIMIZED_GROUPS and arm.startswith("ccu-prepared")
         self.early_resolver_wait = arm in ("ccu-early4", "ccu-early-worker4", "ccu-early-worker4-wide")
         self.worker_lookahead = arm in ("ccu-worker4", "ccu-early-worker4", "ccu-early-worker4-wide")
@@ -152,8 +156,8 @@ class Probe:
         self.ccu_workers = 3 if wide else (6 if arm == "ccu-persistent4-w6" else 4)
         self.wave_reads = 128 if wide else (32 if arm == "ccu-wave32" else 64)
         self.sq_wqe_blocks = 1024 if wide else 512
-        self.resolver_lookahead = self.prepared_addresses or arm.startswith("ccu-lookahead") or arm in TARGETED_CANDIDATES
-        reserve_pair = single_mix or arm in ("ccu-stagger4-8-8", "ccu-overlap4-resolver2")
+        self.resolver_lookahead = self.prepared_addresses or arm.startswith("ccu-lookahead") or arm in (*TARGETED_CANDIDATES, *SPLIT_FIRST_CANDIDATES)
+        reserve_pair = self.persistent or arm in ("ccu-stagger4-8-8", "ccu-overlap4-resolver2")
         self.chunk_rows = 4 if reserve_pair else CHUNK_ROWS.get(arm, CAUSE_CHUNKS.get(arm, 0))
         self.unordered_rows = arm == "ccu-overlap4-unordered"
         self.producer_aics = 31 if reserve_pair else 32
@@ -162,6 +166,7 @@ class Probe:
         self.legacy_chunk_abi = False
         self.root_cause = False
         self.targeted = False
+        self.rolling_control = False
         self.persistent_suite = False
         self.diagnostic_samples = []
         self.producer_only = None
@@ -345,7 +350,7 @@ READY_NUMBERS = ("workers", "aiv_cores", "wave_reads", "prime_waves", "pipeline"
 READY_FIELDS = ("mode", "resolver", *READY_NUMBERS)
 
 
-def read_ccu_ready(log, key, *, uses_ccu):
+def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None):
     observed = None
     with log.open(errors="replace") as stream:
         for number, line in enumerate(stream, 1):
@@ -364,6 +369,10 @@ def read_ccu_ready(log, key, *, uses_ccu):
                 current[name] = value
                 if observed is not None and value != observed[name]:
                     raise ValueError(f"{key}: READY.{name} changed from {observed[name]!r} to {value!r} at {log}:{number}")
+            if rolling_cke is not None:
+                if fields.get("rolling_cke") != str(int(rolling_cke)):
+                    raise ValueError(f"{key}: READY.rolling_cke={fields.get('rolling_cke')!r}, expected {int(rolling_cke)} at {log}:{number}")
+                current["rolling_cke"] = int(rolling_cke)
             observed = current
     if uses_ccu and observed is None:
         raise ValueError(f"{key}: missing [KVAF_CCU] READY in {log}")
@@ -471,9 +480,11 @@ def run_case(args):
     resident = (max(replay.geometry["output_stride"], seeded + QUERIES * TOPK) + BLOCK - 1) // BLOCK * BLOCK
     probe = Probe(args.arm)
     probe.seed_cpu_pull = args.cpu_pull_seed
-    probe.targeted = args.targeted
+    probe.targeted = args.targeted or args.split_first
+    if args.split_first:
+        os.environ["KVAF_CCU_ROLLING_CKE"] = str(int(probe.rolling_cke))
     worker_setting = "KVAF_CCU_GRAPH_DISJOINT_WORKER_LOOKAHEAD"
-    if args.targeted:
+    if probe.targeted:
         os.environ[worker_setting] = str(int(probe.worker_lookahead))
     else:
         os.environ.pop(worker_setting, None)
@@ -481,7 +492,8 @@ def run_case(args):
     probe.root_cause = args.root_cause or args.persistent_suite
     probe.collect_diagnostics = args.diagnostics or probe.root_cause
     probe.legacy_chunk_abi = (args.historical and args.arm == "ccu-overlap4") or args.arm in CAUSE_CHUNKS
-    if args.root_cause and not args.historical and args.arm in ("ccu", "ccu-wave32"):
+    probe.rolling_control = args.split_first and args.arm in ("ccu-lookahead4", "ccu-rolling4")
+    if probe.rolling_control or (args.root_cause and not args.historical and args.arm in ("ccu", "ccu-wave32")):
         probe.frozen_ledger = args.out.parent / "frozen-get.npz"
     config = SimpleNamespace(device=args.device, kvaf_root=sdk, kvaf_server=args.peer, library=library,
                              batch=args.batch, history=replay.geometry["history"], resident=resident,
@@ -537,11 +549,14 @@ def run_case(args):
             harness_files += ("b16_stage_diagnostics.py", "b16_transport_probe.py", "b16_cause_report.py")
         if args.persistent_suite:
             harness_files += ("b16_persistent_report.py",)
-        if args.targeted:
+        if probe.targeted:
             harness_files += ("b16_targeted_report.py",)
+            ccu_patches = ["kvaf-ccu-ready-wait", "kvaf-ccu-worker-lookahead"]
+            if args.split_first:
+                ccu_patches.append("kvaf-ccu-rolling-cke")
             identity["targeted_sdk_patches_sha256"] = {
                 name: hashlib.sha256((ROOT / "scripts/patches" / f"{name}.patch").read_bytes()).hexdigest()
-                for name in ("kvaf-ccu-ready-wait", "kvaf-ccu-worker-lookahead")}
+                for name in ccu_patches}
         if probe.seed_cpu_pull:
             harness_files += ("ragged_seed.py",)
         identity["ddr_seed_backend"] = "cpu_pull" if probe.seed_cpu_pull else "aiv_put"
@@ -552,8 +567,11 @@ def run_case(args):
             Path(_kvaf.__file__).read_bytes()).hexdigest(), sdk_put_sha256=hashlib.sha256(
             (sdk / "build-npu/bin/kvaf_execute_batch_put_kernels.o").read_bytes()).hexdigest())
         key = ("historical-" if args.historical else "") + args.arm
-        ready = read_ccu_ready(args.audit_log, key, uses_ccu=probe.uses_ccu) if args.audit_log else None
-        if args.targeted:
+        ready = read_ccu_ready(args.audit_log, key, uses_ccu=probe.uses_ccu,
+                               rolling_cke=probe.rolling_cke if args.split_first else None) if args.audit_log else None
+        if args.split_first:
+            extra.update(split_first=probe.split_first, rolling_cke=probe.rolling_cke)
+        if probe.targeted:
             extra.update(early_resolver_wait=probe.early_resolver_wait, worker_lookahead=probe.worker_lookahead,
                          graph_order=read_graph_order(args.audit_log, key, probe))
         extra.update(operator_source=source_revision, operator_library_path=str(library.resolve()),
@@ -674,7 +692,7 @@ def validate_schedule(record):
     for key, value in expected.items():
         if key not in record or record[key] != value:
             raise ValueError(f"{settings.arm}: expected {key}={value}")
-    for name in ("resolver_lookahead", "prepared_addresses", "early_resolver_wait", "worker_lookahead"):
+    for name in ("resolver_lookahead", "prepared_addresses", "early_resolver_wait", "worker_lookahead", "split_first", "rolling_cke"):
         if record.get(name, False) is not getattr(settings, name):
             raise ValueError(f"{settings.arm}: unexpected {name} mode")
     if "query_evidence" not in record or "cache_evidence" not in record:
@@ -770,7 +788,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
     run.add_argument("--arm", choices=(*ARMS, *CHUNK_ROWS, *CAUSE_CHUNKS, "ccu-wave32",
-                                      *PERSISTENT_CANDIDATES, *OPTIMIZED_GROUPS, *TARGETED_CANDIDATES), required=True)
+                                      *PERSISTENT_CANDIDATES, *OPTIMIZED_GROUPS, *TARGETED_CANDIDATES, *SPLIT_FIRST_CANDIDATES), required=True)
     run.add_argument("--snapshot", type=Path, required=True)
     run.add_argument("--group", choices=(4, 7), type=int, required=True)
     run.add_argument("--batch", choices=(20,), type=int, required=True)
@@ -783,7 +801,9 @@ def main():
     run.add_argument("--diagnostics", action="store_true")
     run.add_argument("--root-cause", action="store_true")
     run.add_argument("--persistent-suite", action="store_true")
-    run.add_argument("--targeted", action="store_true")
+    suite = run.add_mutually_exclusive_group()
+    suite.add_argument("--targeted", action="store_true")
+    suite.add_argument("--split-first", action="store_true")
     run.add_argument("--cpu-pull-seed", action="store_true", help="Stage DDR through the supervised local CPU peer before opening GET queues")
     run.add_argument("--audit-root", type=Path)
     run.add_argument("--audit-log", type=Path, help="existing log containing this worker's KVAF READY line")
@@ -813,16 +833,22 @@ def main():
     targeted = sub.add_parser("compare-targeted")
     targeted.add_argument("records", type=Path, nargs=len(TARGETED_ARMS))
     targeted.add_argument("--out", type=Path, required=True)
+    split = sub.add_parser("compare-split-first")
+    split.add_argument("records", type=Path, nargs=len(SPLIT_FIRST_ARMS))
+    split.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "prepare-audit":
         print(f"AUDIT_SOURCE current={prepare_audit(args.directory, targeted=args.targeted)} directory={args.directory}")
         return
     if args.command == "run":
         key = ("historical-" if args.historical else "") + args.arm
-        if args.targeted and (key not in TARGETED_ARMS or not args.persistent_suite or not args.audit_root or not args.audit_log):
+        focused_arms = SPLIT_FIRST_ARMS if args.split_first else TARGETED_ARMS
+        if (args.targeted or args.split_first) and (key not in focused_arms or not args.persistent_suite or not args.audit_root or not args.audit_log):
             parser.error("A targeted run requires one targeted arm, --persistent-suite, --audit-root and --audit-log")
         if args.arm in TARGETED_CANDIDATES and not args.targeted:
             parser.error("Targeted CCU candidates require --targeted")
+        if args.arm in SPLIT_FIRST_CANDIDATES and not args.split_first:
+            parser.error("Split-first candidates require --split-first")
         if args.arm in OPTIMIZED_GROUPS and not args.persistent_suite:
             parser.error("Optimized CCU arms require --persistent-suite")
         if args.audit_root is not None and args.arm != "aiv" and args.audit_log is None:
@@ -833,11 +859,12 @@ def main():
         return
     try:
         records = [json.loads(path.read_text()) for path in args.records]
-        if args.command == "compare-targeted":
+        if args.command in ("compare-targeted", "compare-split-first"):
             from b16_targeted_report import targeted_report, print_targeted_report
-            result = compare_audit(records, TARGETED_ARMS)
-            report = targeted_report(result, {r["audit_key"]: r for r in records})
-            atomic_json(args.out, dict(audit=result, targeted=report))
+            split_first = args.command == "compare-split-first"
+            result = compare_audit(records, SPLIT_FIRST_ARMS if split_first else TARGETED_ARMS)
+            report = targeted_report(result, {r["audit_key"]: r for r in records}, split_first=split_first)
+            atomic_json(args.out, {"audit": result, "split_first" if split_first else "targeted": report})
             print_targeted_report(report)
             return
         if args.command in ("compare-persistent", "compare-optimized"):

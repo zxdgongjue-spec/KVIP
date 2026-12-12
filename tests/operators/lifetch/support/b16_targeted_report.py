@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify the targeted same-card controls and compare their ten clean graph replays."""
+from statistics import median
+
 from b16_cause_report import _checked_timing, _delta
 from b16_stage_diagnostics import compare_producer_stages
-from b16_ccu_probe import Probe, TARGETED_ARMS, TARGETED_CANDIDATES, is_digest
+from b16_ccu_probe import Probe, TARGETED_ARMS, TARGETED_CANDIDATES, SPLIT_FIRST_ARMS, SPLIT_FIRST_CANDIDATES, is_digest
 
 
 def _trace_samples(key, record, counts):
     probe = Probe(record["arm"])
     ranges = probe.export_ranges(len(counts)) if probe.persistent else [(0, len(counts))]
     gets = [list(part) for part in ranges] if probe.uses_ccu else []
-    if record["captured_launches"] != dict(mix=[[0, len(counts)]], ccu_get=gets):
+    mixes = [[0, 4], [4, len(counts)]] if probe.split_first else [[0, len(counts)]]
+    if record["captured_launches"] != dict(mix=mixes, ccu_get=gets):
         raise ValueError(f"{key}: clean capture did not submit the prescribed MIX/GET groups")
     evidence = record["diagnostic_samples"]
     if len(evidence) != 5 or len({r["origin_cycle"] for r in evidence}) != 5:
@@ -62,22 +65,28 @@ def _trace_samples(key, record, counts):
     return samples
 
 
-def targeted_report(audit, records):
+def targeted_report(audit, records, *, split_first=False):
+    arms = SPLIT_FIRST_ARMS if split_first else TARGETED_ARMS
+    candidates = SPLIT_FIRST_CANDIDATES if split_first else TARGETED_CANDIDATES
     identity = audit["identity"]
     if (identity["group"] != 7 or identity["batch"] != 20
             or identity["donors"] != list(range(16)) + [2, 6, 10, 14]):
         raise ValueError("Expected G7 BS20 with donor phase 2")
     patches = identity["targeted_sdk_patches_sha256"]
-    if set(patches) != {"kvaf-ccu-ready-wait", "kvaf-ccu-worker-lookahead"} or not all(map(is_digest, patches.values())):
+    expected_patches = {"kvaf-ccu-ready-wait", "kvaf-ccu-worker-lookahead"}
+    if split_first:
+        expected_patches.add("kvaf-ccu-rolling-cke")
+    if set(patches) != expected_patches or not all(map(is_digest, patches.values())):
         raise ValueError("Targeted SDK patch digests are missing or invalid")
     counts = records["historical-aiv"]["checked"][0]["counts"]
     if len(counts) != 20 or sum(counts) != 14499 or audit["reads"] != sum(counts):
         raise ValueError("Targeted comparison requires the G7 BS20 ledger with 14499 GETs")
     timing, profiles = {}, {}
-    for key in TARGETED_ARMS:
+    for key in arms:
         record = records[key]
         settings = Probe(record["arm"])
-        for name in ("early_resolver_wait", "worker_lookahead"):
+        flags = ("early_resolver_wait", "worker_lookahead", "split_first", "rolling_cke") if split_first else ("early_resolver_wait", "worker_lookahead")
+        for name in flags:
             if record.get(name) is not getattr(settings, name):
                 raise ValueError(f"{key}: missing or incorrect {name} evidence")
         expected = dict(disjoint_worker_lookahead=int(settings.worker_lookahead), workers=settings.ccu_workers,
@@ -86,6 +95,8 @@ def targeted_report(audit, records):
             raise ValueError(f"{key}: incorrect SDK GRAPH_ORDER/GRAPH_READY_WAIT evidence")
         if settings.uses_ccu:
             ready = record["ccu_ready"]
+            if split_first and (type(ready.get("rolling_cke")) is not int or ready["rolling_cke"] != int(settings.rolling_cke)):
+                raise ValueError(f"{key}: READY.rolling_cke does not match the requested microcode")
             expected_budget = (settings.ccu_workers, settings.wave_reads, settings.sq_wqe_blocks,
                                settings.sq_wqe_blocks // 4, settings.sq_wqe_blocks // 2)
             if tuple(ready[k] for k in ("workers", "wave_reads", "sq_wqe_blocks", "sq_depth", "cq_depth")) != expected_budget:
@@ -94,7 +105,7 @@ def targeted_report(audit, records):
         profiles[key] = _trace_samples(key, record, counts)
 
     stage_comparisons = {}
-    for key in TARGETED_CANDIDATES:
+    for key in candidates:
         stage_comparisons[key] = {}
         for ref in ("historical-aiv", "ccu-lookahead4"):
             try:
@@ -127,19 +138,87 @@ def targeted_report(audit, records):
                     first_core0_entered_before_publication=[int(n["core0_entry_cycle"] < n["producer_publication_bound_cycle"])
                                                           for n in first])
     comparisons = {}
-    for key in TARGETED_CANDIDATES:
+    for key in candidates:
         refs = ["historical-aiv", "historical-ccu", "ccu-lookahead4"]
         if key == "ccu-early-worker4":
             refs += ["ccu-early4", "ccu-worker4"]
         elif key == "ccu-early-worker4-wide":
             refs += ["ccu-early-worker4"]
+        elif key == "ccu-split-first4-rolling":
+            refs += ["ccu-split-first4", "ccu-rolling4"]
         comparisons[key] = {ref: _delta(timing[ref], timing[key], ref, key) for ref in refs}
     winners = [key for key, refs in comparisons.items()
-               if all(refs[ref]["direction"] == "faster" for ref in TARGETED_ARMS[:3])]
-    return dict(timing=timing, comparisons=comparisons, beats_three_controls=winners,
+               if all(refs[ref]["direction"] == "faster" for ref in arms[:3])]
+    result = dict(timing=timing, comparisons=comparisons, beats_three_controls=winners,
                 clock="AscendC GetSystemCycle", diagnostic_samples=profiles, timelines=summaries, producer_stages=stage_comparisons,
                 timestamp_scope="Stage1 starts after the ready observation in the early-wait arms. "
                                 "GET completion is a join bound. Individual worker start cycles are unavailable.")
+    if split_first:
+        # Contrast independent same-card traces using device deltas within each
+        # replay. The clean mean/P50 comparisons above use a separate event graph.
+        producer_only = {key: _checked_timing(records[key]["producer_only"]["timing"])
+                         for key in arms if key != "historical-aiv"}
+        result["isolated_producer_timing"] = producer_only
+        result["get_only_control"] = _compare_get_only(records, counts)
+        result["configured_gates"] = {key: (
+            ["first_mix_complete_event"] + ["producer_value_wait"] * 4 if Probe(key).split_first
+            else ["producer_value_wait"] * 5) for key in ("ccu-lookahead4", *candidates)}
+        matched = {}
+        for key, refs in comparisons.items():
+            matched[key] = {}
+            for ref in refs:
+                if ref.startswith("historical-"):
+                    continue
+                matched[key][ref] = _first_get_contrast(profiles[ref], profiles[key])
+        result["first_get_contrasts"] = matched
+    return result
+
+
+def _compare_get_only(records, counts):
+    original, rolling = "ccu-lookahead4", "ccu-rolling4"
+    expected_chunks = [dict(begin_row=i, end_row=i+4, reads=sum(counts[i:i+4])) for i in range(0, len(counts), 4)]
+    source = records[original]["transport_probe"]
+    timing = {}
+    for key, mode in ((original, "captured"), (rolling, "reused")):
+        probe = records[key]["transport_probe"]
+        if (probe["ledger_mode"] != mode or probe["same_order"] is not True or probe["row_counts"] != counts
+                or probe["reads"] != sum(counts) or probe["payload_bytes"] != 656 * sum(counts)
+                or set(probe["measurements"]) != {"ccu_rows4"}):
+            raise ValueError(f"{key}: incomplete GET-only ledger or five-group graph evidence")
+        for field in ("ledger_sha256", "oracle_sha256"):
+            if not is_digest(probe[field]) or probe[field] != source[field]:
+                raise ValueError(f"{key}: captured/reused GET-only {field} differs")
+        item = probe["measurements"]["ccu_rows4"]
+        if item["correctness"] != "PASS" or item["chunks"] != expected_chunks:
+            raise ValueError(f"{key}: GET-only byte oracle or five-group row coverage failed")
+        timing[key] = _checked_timing(item)
+    return dict(ledger_sha256=source["ledger_sha256"], oracle_sha256=source["oracle_sha256"],
+                reads=sum(counts), chunks=expected_chunks, timing=timing,
+                comparison=_delta(timing[original], timing[rolling], original, rolling))
+
+
+def _first_get_contrast(reference, candidate):
+    def boundaries(samples):
+        points = []
+        for sample in samples:
+            first, origin = sample["nodes"][0], sample["origin_cycle"]
+            payload = [n for n in sample["nodes"] if n["reads"]]
+            finish = sample["final_done_bound_cycle"]
+            last_payload = payload[-1]["done_bound_cycle"]
+            points.append(dict(
+                first_release=first["producer_publication_bound_cycle"] - origin,
+                first_release_to_stage1=first["stage1_start_cycle"] - first["producer_publication_bound_cycle"],
+                first_stage1_start=first["stage1_start_cycle"] - origin,
+                first_stage1_end=first["stage1_end_cycle"] - origin,
+                first_join=first["done_bound_cycle"] - origin,
+                last_payload_join=last_payload - origin,
+                final_join=finish - origin,
+                tail_after_first_stage1_end=finish - first["stage1_end_cycle"],
+                tail_after_last_payload_join=finish - last_payload))
+        return {field: [point[field] for point in points] for field in points[0]}
+    left, right = boundaries(reference), boundaries(candidate)
+    return {field: dict(reference_ticks=left[field], candidate_ticks=right[field],
+                        median_delta_ticks=median(right[field]) - median(left[field])) for field in left}
 
 
 def print_targeted_report(report):
@@ -165,5 +244,26 @@ def print_targeted_report(report):
             print(f"TARGETED_DELTA arm={key} reference={ref} candidate_minus_reference_mean_us="
                   f"{delta['delta_mean_us']:+.2f} p50_us={delta['delta_p50_us']:+.2f} "
                   f"sample_ranges={delta['sample_ranges']}")
+    if "get_only_control" in report:
+        control = report["get_only_control"]
+        for key, timing in control["timing"].items():
+            print(f"GET_ONLY_CONTROL arm={key} rows_per_group=4 reads={control['reads']} samples={timing['samples']} "
+                  f"mean_us={timing['mean_us']:.2f} p50_us={timing['p50_us']:.2f} ledger={control['ledger_sha256']}")
+        delta = control["comparison"]
+        print(f"GET_ONLY_DELTA arm={delta['candidate']} reference={delta['reference']} "
+              f"candidate_minus_reference_mean_us={delta['delta_mean_us']:+.2f} p50_us={delta['delta_p50_us']:+.2f} "
+              f"sample_ranges={delta['sample_ranges']}")
+    for key, timing in report.get("isolated_producer_timing", {}).items():
+        print(f"SPLIT_FIRST_PRODUCER_ONLY arm={key} samples={timing['samples']} mean_us={timing['mean_us']:.2f} "
+              f"p50_us={timing['p50_us']:.2f}")
+    for key, refs in report.get("first_get_contrasts", {}).items():
+        for ref, phases in refs.items():
+            deltas = " ".join(f"{name}={data['median_delta_ticks']:+g}" for name, data in phases.items())
+            print(f"SPLIT_FIRST_TIMELINE arm={key} reference={ref} candidate_minus_reference_median_ticks {deltas}")
+            window = phases["tail_after_first_stage1_end"]
+            print(f"SPLIT_FIRST_WINDOW arm={key} reference={ref} scope=first_stage1_end_to_final_join_including_later_groups "
+                  f"reference_median_ticks={median(window['reference_ticks']):g} "
+                  f"candidate_median_ticks={median(window['candidate_ticks']):g} "
+                  f"delta_median_ticks={window['median_delta_ticks']:+g}")
     print("TARGET metric=mean_and_p50 references=historical-aiv,historical-ccu,ccu-lookahead4 beat_all="
           + (",".join(report["beats_three_controls"]) or "NONE") + " reads=14499 logical_output_match=MATCH correctness=PASS")

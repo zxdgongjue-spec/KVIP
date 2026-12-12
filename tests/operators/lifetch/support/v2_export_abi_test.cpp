@@ -642,6 +642,58 @@ int main() {
     assert(persistent(roundBindings, countPointers.data(), &transport) == ACL_ERROR_INVALID_PARAM);
 
     using namespace lifetchv2;
+    // Segment 0 resets all rows/counts once. Segment 1 keeps an already
+    // published count, including when its final score round is a short tail.
+    auto range = [&](uint32_t first, uint32_t n, void* table, void* counts) {
+        return lifetch_v2_launch_model_export_persistent_range(nullptr, &binding, table, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, 0, 0, 2, 19, 4, 131072, 31, 16, nullptr, 0, counts, first, n);
+    };
+    for (unsigned replay = 0; replay < 2; ++replay) {
+        persistentCounts.fill(77);
+        beforeReset = resets;
+        beforeLaunch = launches;
+        assert(!range(0, 1, roundBindings, countPointers.data()));
+        assert(launchedFirst == 0 && launchedEnd == 1 && launchedPerRound && resetRows == 19);
+        for (auto count : persistentCounts) assert(!count);
+        persistentCounts[0] = 13;
+        assert(!range(1, 4, roundBindings, countPointers.data()));
+        assert(launchedFirst == 1 && launchedEnd == 5 && launchedPerRound);
+        assert(persistentCounts[0] == 13 && resets == beforeReset + 1 && launches == beforeLaunch + 2);
+    }
+    beforeReset = resets;
+    beforeLaunch = launches;
+    for (auto bad : {std::array<unsigned, 2>{0, 0}, {5, 1}, {4, 2}, {1, UINT32_MAX}})
+        assert(range(bad[0], bad[1], roundBindings, countPointers.data()) == ACL_ERROR_INVALID_PARAM);
+    assert(range(0, 1, nullptr, countPointers.data()) == ACL_ERROR_INVALID_PARAM);
+    assert(range(1, 4, roundBindings, nullptr) == ACL_ERROR_INVALID_PARAM);
+    assert(range(1, 4, reinterpret_cast<char*>(roundBindings) + 1, countPointers.data()) == ACL_ERROR_INVALID_PARAM);
+    assert(range(1, 4, roundBindings, reinterpret_cast<char*>(countPointers.data()) + 1) == ACL_ERROR_INVALID_PARAM);
+    assert(resets == beforeReset && launches == beforeLaunch);
+
+    // Three GET lists span five immutable score-round entries. A cut at
+    // either interior endpoint must fail, even when the other endpoint is valid.
+    RoundExportBinding grouped[5]{{1, 10}, {2, 20}, {2, 20}, {3, 30}, {3, 30}};
+    assert(!SplitsExportList(grouped, 0, 1, 5) && !SplitsExportList(grouped, 1, 5, 5));
+    assert(!SplitsExportList(grouped, 1, 3, 5) && !SplitsExportList(grouped, 0, 5, 5));
+    assert(SplitsExportList(grouped, 0, 2, 5) && SplitsExportList(grouped, 2, 5, 5));
+    assert(SplitsExportList(grouped, 1, 4, 5) && SplitsExportList(grouped, 2, 4, 5));
+    std::array<uint32_t, 4 * kPostWords> statuses, miss;
+    std::array<uint32_t, 4 * kStateWords> rejected;
+    statuses.fill(9); miss.fill(9); rejected.fill(9);
+    uint32_t failedCount = 9;
+    uint64_t failedReady[2]{};
+    AscendC::Simt::VF_CALL<FailExportList>({32, 1, 1}, statuses.data(), miss.data(), rejected.data(),
+        1U, 3U, &failedCount, failedReady, uint64_t{42});
+    assert(failedCount == 0 && failedReady[0] == 1 && failedReady[1] == 42);
+    for (unsigned row = 0; row < 4; ++row) {
+        const bool cut = row == 1 || row == 2;
+        const auto plan = rejected.data() + row * kStateWords + kGatherPrefixLine * kPostWords;
+        assert(statuses[row*kPostWords] == (cut ? uint32_t(LiduStatus::SplitExportList) : 9));
+        assert(miss[row*kPostWords] == (cut ? 0U : 9U));
+        assert(plan[ExportFirst] == (cut ? 0U : 9U) && plan[ExportCount] == (cut ? 0U : 9U));
+        assert(plan[ExportState] == (cut ? uint32_t(ExportFailed) : 9U));
+    }
+
     constexpr unsigned batch = 3;
     std::array<uint32_t, batch * kStateWords> state{};
     std::array<uint32_t, 16> scratch{};

@@ -76,6 +76,25 @@ class Capture:
             lambda stream: self.ops.append(("mix", stream.npu_stream)), consume, self.words)
 
 
+def test_first_mix_completion_releases_one_get_and_tail_uses_per_list_waits():
+    f = Capture(capacities=(4, 3, 1))
+    f.pipeline.prepare()
+    try:
+        f.pipeline.submit_persistent(f.caller, lambda: f.ops.append(("clear",)),
+            lambda s: f.ops.append(("head_mix", s.npu_stream)),
+            lambda i, s, lease: f.ops.append(("get", i, s.npu_stream, lease)), f.words,
+            launch_tail=lambda s: f.ops.append(("tail_mix", s.npu_stream)))
+        assert [op[0] for op in f.ops] == [
+            "enable", "clear", "fork", "head_mix", "fork", "get", "tail_mix",
+            "wait", "get", "wait", "get", "join"]
+        assert [op[2:] for op in f.ops if op[0] == "fork"] == [(1, 2), (1, 3)]
+        assert [(op[1], op[2]) for op in f.ops if op[0] == "wait"] == [(f.words[1], 3), (f.words[2], 3)]
+        assert [op[3] for op in f.ops if op[0] == "get"] == list(f.pipeline.leases)
+        assert f.ops[-1][2:] == (2, 1)
+    finally:
+        f.pipeline.close()
+
+
 def test_early_resolver_uses_the_matching_lease_and_queues_before_mix():
     f = Capture(early=True)
     f.pipeline.prepare()

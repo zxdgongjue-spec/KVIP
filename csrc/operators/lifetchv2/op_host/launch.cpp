@@ -28,6 +28,9 @@ static int LaunchModel(
         !lifetchv2::MakeRoundSchedule(batch, batchPerRound, cubeCores, postAivs, schedule, fetchAivs)) {
         return ACL_ERROR_INVALID_PARAM;
     }
+    if (perRoundGather && (!rowCountPointers ||
+        reinterpret_cast<uintptr_t>(rowCountPointers) % alignof(uint64_t) ||
+        reinterpret_cast<uintptr_t>(gather) % alignof(uint64_t))) return ACL_ERROR_INVALID_PARAM;
     const uint32_t rounds = schedule.RoundCount();
     if (firstRound >= rounds || roundCount > rounds - firstRound) return ACL_ERROR_INVALID_PARAM;
     const uint32_t endRound = roundCount ? firstRound + roundCount : rounds;
@@ -104,10 +107,21 @@ extern "C" int lifetch_v2_launch_model_export_persistent(
     void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride,
     uint32_t tailStride, uint32_t batch, uint32_t batchPerRound, uint32_t history,
     uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs, void* rowCountPointers) {
-    if (!rowCountPointers || reinterpret_cast<uintptr_t>(rowCountPointers) % alignof(uint64_t) ||
-        !roundGathers || reinterpret_cast<uintptr_t>(roundGathers) % alignof(uint64_t))
-        return ACL_ERROR_INVALID_PARAM;
     return LaunchModel(stream, bindings, roundGathers, ownerState, query, weights, scale, pages, rowSources,
         weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs,
         fetch, fetchAivs, true, 0, 0, rowCountPointers, true);
+}
+
+// Both endpoints must fall between GET lists in the immutable full-batch table.
+// Only the segment starting at round zero resets the shared row state and counts.
+extern "C" int lifetch_v2_launch_model_export_persistent_range(
+    void* stream, void* bindings, void* roundGathers, void* ownerState, void* query, void* weights,
+    void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride,
+    uint32_t tailStride, uint32_t batch, uint32_t batchPerRound, uint32_t history,
+    uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs, void* rowCountPointers,
+    uint32_t firstRound, uint32_t roundCount) {
+    if (!roundCount) return ACL_ERROR_INVALID_PARAM;
+    return LaunchModel(stream, bindings, roundGathers, ownerState, query, weights, scale, pages, rowSources,
+        weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs,
+        fetch, fetchAivs, true, firstRound, roundCount, rowCountPointers, true);
 }

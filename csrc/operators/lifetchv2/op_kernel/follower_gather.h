@@ -15,6 +15,33 @@ __aicore__ inline uint32_t ExportListEndRow(const lifetchv2::RoundSchedule& sche
     return schedule.PastLastRow(end);
 }
 
+__aicore__ inline bool SplitsExportList(const __gm__ lifetchv2::RoundExportBinding* table,
+    uint32_t first, uint32_t end, uint32_t rounds) {
+    return (first && table[first - 1].gather == table[first].gather) ||
+        (end < rounds && table[end - 1].gather == table[end].gather);
+}
+
+// The immutable table lives on the device. If a range cuts a list, fail its
+// rows and publish an empty count before waking consumers waiting for it.
+__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void FailExportList(
+    __gm__ uint32_t* status, __gm__ uint32_t* misses, __gm__ uint32_t* state,
+    uint32_t first, uint32_t end, __gm__ uint32_t* count, __gm__ uint64_t* ready, uint64_t tick) {
+    if (AscendC::Simt::GetThreadIdx() != 0) return;
+    for (uint32_t row = first; row < end; ++row) {
+        asc_stcg(status + row * kPostWords, uint32_t(lifetchv2::LiduStatus::SplitExportList));
+        asc_stcg(misses + row * kPostWords, 0U);
+        auto plan = state + row * kStateWords + lifetchv2::kGatherPrefixLine * kPostWords;
+        asc_stcg(plan + lifetchv2::ExportFirst, 0U);
+        asc_stcg(plan + lifetchv2::ExportCount, 0U);
+        asc_stcg(plan + lifetchv2::ExportState, uint32_t(lifetchv2::ExportFailed));
+    }
+    asc_stcg(count, 0U);
+    if (tick) asc_stwt(ready + 1, tick);
+    asc_threadfence();
+    asc_stwt(ready, uint64_t{1});
+    asc_threadfence();
+}
+
 __simt_callee__ inline void StoreFollowerEntry(
     __gm__ uint32_t* indices, __gm__ uint32_t* offsets, __gm__ uint32_t* output,
     uint32_t index, uint32_t token, uint32_t slot, uint32_t pageBase, uint32_t slotBase,
