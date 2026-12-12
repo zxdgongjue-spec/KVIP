@@ -188,3 +188,21 @@ def test_persistent_round_release_can_precede_gather_return_and_mix_tail():
                               ([first_release+2, second_release], 'Invalid CCU')]:
         with pytest.raises(ValueError, match=message):
             diagnostic_report(trace, [1, 8, 4, 0], 2, 1.1, round_release_ticks=releases, **params)
+
+
+def test_mix_resolver_profiles_leader_and_requires_ordered_resolution():
+    trace = post_trace()
+    trace[:, :, 6] = 300
+    profiles = [(0, 2, ccu_profile(146, 195, 222, 9)), (2, 4, ccu_profile(196, 203, 229, 4))]
+    options = dict(ccu_profiles=profiles, round_release_ticks=[135, 190], resolver_lookahead=True, mix_ccu=True)
+    report = diagnostic_report(trace, [1, 8, 4, 0], 2, 1.1, **options)
+    assert "MIX leader" in report["ccu_bound"]
+    first, last = report["get_nodes"]
+    assert first["resolver_scope"] == last["resolver_scope"] == "mix_full_leader"
+    assert last["resolver_stage1_ticks"] == 7
+    assert last["get_start_tick"] < first["get_done_tick"]
+    with pytest.raises(ValueError, match="MIX resolution"):
+        diagnostic_report(trace, [1, 8, 4, 0], 2, 1.1, worker_lookahead=True, **options)
+    profiles[1] = (2, 4, ccu_profile(194, 203, 229, 4))
+    with pytest.raises(ValueError, match="Invalid CCU resolver"):
+        diagnostic_report(trace, [1, 8, 4, 0], 2, 1.1, **options)

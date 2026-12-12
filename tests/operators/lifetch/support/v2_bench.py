@@ -279,6 +279,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     prepared = getattr(probe, "prepared_addresses", False)
     early = getattr(probe, "early_resolver_wait", False)
     split_first = getattr(probe, "split_first", False)
+    mix_ccu = getattr(probe, "mix_ccu", False)
+    if mix_ccu and (not persistent or not lookahead or early or prepared or split_first
+                    or fetch_cores != 2 or config.aic_count != 32 or lanes != 16):
+        raise ValueError("Embedded CCU requires one 32-AIC MIX with 16 Post and 2 resolver lanes")
     if split_first and (not persistent or not lookahead or early or prepared or size >= batch):
         raise ValueError("Split-first needs a complete first list and an event-ordered resolver")
     independent_workers = getattr(probe, "worker_lookahead", False)
@@ -311,6 +315,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     if split_first:
         launch.argtypes += [ctypes.c_uint32, ctypes.c_uint32]
     launch.restype = ctypes.c_int
+    if mix_ccu:
+        launch_mix = bridge.lifetch_v2_launch_model_export_mix_ccu
+        launch_mix.argtypes = [*launch.argtypes, ctypes.c_void_p]
+        launch_mix.restype = ctypes.c_int
+        clear_mix = bridge.lifetch_v2_reset_mix_ccu
+        clear_mix.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint32]
+        clear_mix.restype = ctypes.c_int
     copy = ctypes.CDLL("libascendcl.so").aclrtMemcpy
     copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
                      ctypes.c_size_t, ctypes.c_int]
@@ -641,10 +652,16 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             # Keep each device-ready flag and its optional release timestamp on a private cache line.
             # Early resolvers stamp entry and acquisition on a separate line in diagnostic replays.
             # Match the clear size across the lookahead control and all targeted candidates.
-            ready_line_words = 32 if getattr(probe, "targeted", False) or early else 16
+            ready_line_words = 32 if getattr(probe, "targeted", False) or early or mix_ccu else 16
             round_ready = torch.zeros((len(gather_plans), ready_line_words), dtype=torch.int64, device=device)
             ready_addresses = [round_ready[i].data_ptr() for i in range(len(gather_plans))]
             round_bindings = words(round_export_table(gather_plans, ready_addresses, batch, size))
+            if mix_ccu:
+                from b16_ccu_pipeline import MIX_ARGS
+                if any(plan.begin != i * size or plan.end != min(batch, (i + 1) * size)
+                       for i, plan in enumerate(gather_plans)):
+                    raise ValueError("Embedded resolution needs one list per score round")
+                mix_args = torch.zeros((len(gather_plans), MIX_ARGS.size // 8), dtype=torch.int64, device=device)
 
         row_count_pointers = None
         if batch_reset:
@@ -668,7 +685,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         else:
             mix_ranges = [(plan.begin, plan.end) for plan in gather_plans]
 
-        def produce(index, on_stream):
+        def produce(index, on_stream, *, embedded=False):
             model = (model_query.data_ptr(), model_weights.data_ptr(), model_scale.data_ptr(),
                      model_pages.data_ptr(), model_sources.data_ptr(), model_weights.stride(0),
                      model_pages.stride(0)) if owner_state is not None else (None,) * 5 + (32, 0)
@@ -681,11 +698,15 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if split_first:
                 begin, end = mix_ranges[index]
                 rounds += (begin // size, (end - begin + size - 1) // size)
+            if embedded:
+                rounds += (mix_args.data_ptr(),)
             descriptor = round_bindings if persistent else (plan.binding if plan else None)
-            code = launch(on_stream.npu_stream, binding.data_ptr(), descriptor.data_ptr() if descriptor is not None else None,
-                          owner_state.data_ptr() if owner_state is not None else None,
-                          *model, 2, batch, size, history, config.aic_count, lanes,
-                          fetch_binding.data_ptr() if fetch_binding is not None else None, fetch_cores, *rounds)
+            submit_model = launch_mix if embedded else launch
+            code = submit_model(
+                on_stream.npu_stream, binding.data_ptr(), descriptor.data_ptr() if descriptor is not None else None,
+                owner_state.data_ptr() if owner_state is not None else None,
+                *model, 2, batch, size, history, config.aic_count, lanes,
+                fetch_binding.data_ptr() if fetch_binding is not None else None, fetch_cores, *rounds)
             if code:
                 raise RuntimeError(f"LIFetchV2 launch failed ({code}), chunk={index}")
             if captured_launches is not None:
@@ -719,19 +740,33 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if chunk_rows:
                 from b16_ccu_pipeline import CcuPipeline
                 lease_stream = capture if probe.serial_chunks else torch.npu.Stream(device=device)
-                resolver = torch.npu.Stream(device=device) if lookahead else None
+                resolver = torch.npu.Stream(device=device) if lookahead and not mix_ccu else None
                 pipeline = CcuPipeline(runtime, get, bound_output, lease_stream,
                                        [plan.capacity for plan in gather_plans], serial=probe.serial_chunks,
                                        resolver_stream=resolver, prepared_addresses=prepared,
-                                       ready_words=round_ready.unbind() if early else None)
+                                       ready_words=round_ready.unbind() if early else None, mix_ccu=mix_ccu)
                 pipeline.prepare()
             elif export_plan:
                 lease_stream = capture
                 lease = runtime.begin_get_graph(get, bound_output, gather_plans[0].capacity, capture)
 
+        def reset_mix_gates(on_stream):
+            code = clear_mix(on_stream.npu_stream, mix_args.data_ptr(), round_ready.data_ptr(), len(gather_plans))
+            if code:
+                raise RuntimeError(f"LIFetchV2 CCU gate reset launch failed ({code})")
+
+        def install_mix_args(*, profiling):
+            # The SDK fixes descriptor addresses and status slots during capture.
+            # Refresh them once for each new graph before any replay can run.
+            blob = pipeline.mix_snapshot([plan.columns for plan in gather_plans], profiling=profiling)
+            host_args = torch.from_numpy(np.frombuffer(blob, dtype=np.int64))
+            mix_args.copy_(host_args.reshape_as(mix_args))
+            stream.synchronize()
+
         def submit_prepared(on_stream):
             if persistent:
-                pipeline.submit_persistent(on_stream, round_ready.zero_, partial(produce, 0), consume, ready_addresses,
+                clear = partial(reset_mix_gates, on_stream) if mix_ccu else round_ready.zero_
+                pipeline.submit_persistent(on_stream, clear, partial(produce, 0, embedded=mix_ccu), consume, ready_addresses,
                                            launch_tail=partial(produce, 1) if split_first else None)
             elif pipeline is not None:
                 pipeline.submit(on_stream, produce, consume, capture=True, serial=probe.serial_chunks)
@@ -841,7 +876,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                   f"arm={probe.arm} first_round_score_aics={config.aic_count} first_round_score_aivs={2 * config.aic_count} "
                   f"later_score_aics={config.aic_count - (lanes + fetch_cores) // 2} "
                   f"later_score_aivs={2 * config.aic_count - lanes - fetch_cores} post_aivs={lanes} "
-                  f"reserved_idle_aivs={fetch_cores if export_plan else 0} "
+                  f"reserved_idle_aivs={fetch_cores if export_plan and not mix_ccu else 0} "
                   f"fetch_aivs={0 if export_plan else fetch_cores} ccu_resolver_aivs={2 if export_plan else 0}")
         else:
             print(f"Running LIFetchV2, library={config.library.resolve()}, sha256={digest}, "
@@ -899,6 +934,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         with torch.npu.graph(graph, stream=capture):
             submit_prepared(capture)
         capture.synchronize()
+        if mix_ccu:
+            install_mix_args(profiling=False)
         if captured_launches is not None:
             expected_gets = [[p.begin, p.end] for p in gather_plans] if export_plan else []
             expected_mix = [list(span) for span in mix_ranges]
@@ -1015,6 +1052,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             with torch.npu.graph(graph, stream=capture):
                 submit_prepared(capture)
             capture.synchronize()
+            if mix_ccu:
+                install_mix_args(profiling=True)
             for _ in range(5 if probe.root_cause else 1):
                 reset()
                 stream.synchronize()
@@ -1064,6 +1103,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     if persistent:
                         fields["round_release_ticks"] = round_ready[:, 1].cpu().tolist()
                         fields["resolver_lookahead"] = lookahead
+                        fields["mix_ccu"] = mix_ccu
                         fields["worker_lookahead"] = independent_workers
                         fields["early_resolver_wait"] = early
                         if early:

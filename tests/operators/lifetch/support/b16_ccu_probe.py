@@ -47,6 +47,10 @@ TARGETED_CANDIDATES = ("ccu-early4", "ccu-worker4", "ccu-early-worker4", "ccu-ea
 TARGETED_ARMS = ("historical-aiv", "historical-ccu", "ccu-lookahead4", *TARGETED_CANDIDATES)
 SPLIT_FIRST_CANDIDATES = ("ccu-split-first4", "ccu-rolling4", "ccu-split-first4-rolling")
 SPLIT_FIRST_ARMS = (*TARGETED_ARMS[:3], *SPLIT_FIRST_CANDIDATES)
+MIX_CCU_CANDIDATES = ("ccu-mix4", "ccu-mix4-tail", "ccu-mix4-tail-rolling")
+MIX_CCU_ARMS = (*SPLIT_FIRST_ARMS[:4], *MIX_CCU_CANDIDATES)
+MIX_CCU_PATCHES = ("kvaf-ccu-tail", "kvaf-ccu-mix-device", "kvaf-ccu-mix-host")
+FOCUSED_SUITES = {"targeted": TARGETED_ARMS, "split-first": SPLIT_FIRST_ARMS, "mix-ccu": MIX_CCU_ARMS}
 CALLS = 10
 QUERY_DIGEST_FIELDS = ("selected_sha256", "logical_kv_sha256", "topk_order_sha256", "physical_slots_sha256")
 
@@ -147,8 +151,10 @@ class Probe:
         self.uses_ccu = arm != "aiv"
         single_mix = arm in OPTIMIZED_GROUPS or arm in (*TARGETED_CANDIDATES, "ccu-persistent4", "ccu-persistent4-w6")
         self.split_first = arm in ("ccu-split-first4", "ccu-split-first4-rolling")
-        self.rolling_cke = arm in ("ccu-rolling4", "ccu-split-first4-rolling")
-        self.persistent = single_mix or arm in SPLIT_FIRST_CANDIDATES
+        self.mix_ccu = arm in MIX_CCU_CANDIDATES
+        self.fused_tail = arm in ("ccu-mix4-tail", "ccu-mix4-tail-rolling")
+        self.rolling_cke = arm in ("ccu-rolling4", "ccu-split-first4-rolling", "ccu-mix4-tail-rolling")
+        self.persistent = single_mix or arm in SPLIT_FIRST_CANDIDATES or self.mix_ccu
         self.prepared_addresses = arm in OPTIMIZED_GROUPS and arm.startswith("ccu-prepared")
         self.early_resolver_wait = arm in ("ccu-early4", "ccu-early-worker4", "ccu-early-worker4-wide")
         self.worker_lookahead = arm in ("ccu-worker4", "ccu-early-worker4", "ccu-early-worker4-wide")
@@ -156,11 +162,14 @@ class Probe:
         self.ccu_workers = 3 if wide else (6 if arm == "ccu-persistent4-w6" else 4)
         self.wave_reads = 128 if wide else (32 if arm == "ccu-wave32" else 64)
         self.sq_wqe_blocks = 1024 if wide else 512
-        self.resolver_lookahead = self.prepared_addresses or arm.startswith("ccu-lookahead") or arm in (*TARGETED_CANDIDATES, *SPLIT_FIRST_CANDIDATES)
-        reserve_pair = self.persistent or arm in ("ccu-stagger4-8-8", "ccu-overlap4-resolver2")
-        self.chunk_rows = 4 if reserve_pair else CHUNK_ROWS.get(arm, CAUSE_CHUNKS.get(arm, 0))
+        self.resolver_lookahead = (self.mix_ccu or self.prepared_addresses or arm.startswith("ccu-lookahead")
+                                   or arm in (*TARGETED_CANDIDATES, *SPLIT_FIRST_CANDIDATES))
+        four_row_rounds = self.persistent or arm in ("ccu-stagger4-8-8", "ccu-overlap4-resolver2")
+        self.chunk_rows = 4 if four_row_rounds else CHUNK_ROWS.get(arm, CAUSE_CHUNKS.get(arm, 0))
         self.unordered_rows = arm == "ccu-overlap4-unordered"
-        self.producer_aics = 31 if reserve_pair else 32
+        # MIX reuses two first-round scoring lanes for descriptor resolution.
+        self.producer_aics = 31 if four_row_rounds and not self.mix_ccu else 32
+        self.fetch_aiv_count = 2 if self.mix_ccu else (4 if arm in ("aiv", "ccu-fixed") else 0)
         self.serial_chunks = arm == "ccu-serial4"
         self.prime_waves = 2 if arm == "ccu-overlap4-prime2" else 8
         self.legacy_chunk_abi = False
@@ -178,6 +187,14 @@ class Probe:
         self.query_evidence = []
         self.cache_evidence = []
         self.retained = False
+
+    def microcode_flags(self, split_suite, mix_suite):
+        flags = {}
+        if split_suite or mix_suite:
+            flags["rolling_cke"] = self.rolling_cke
+        if mix_suite:
+            flags.update(mix_gate=self.mix_ccu, fused_tail=self.fused_tail)
+        return flags
 
     def export_ranges(self, batch):
         if self.arm in OPTIMIZED_GROUPS:
@@ -350,7 +367,7 @@ READY_NUMBERS = ("workers", "aiv_cores", "wave_reads", "prime_waves", "pipeline"
 READY_FIELDS = ("mode", "resolver", *READY_NUMBERS)
 
 
-def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None):
+def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None, mix_gate=None, fused_tail=None):
     observed = None
     with log.open(errors="replace") as stream:
         for number, line in enumerate(stream, 1):
@@ -369,10 +386,12 @@ def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None):
                 current[name] = value
                 if observed is not None and value != observed[name]:
                     raise ValueError(f"{key}: READY.{name} changed from {observed[name]!r} to {value!r} at {log}:{number}")
-            if rolling_cke is not None:
-                if fields.get("rolling_cke") != str(int(rolling_cke)):
-                    raise ValueError(f"{key}: READY.rolling_cke={fields.get('rolling_cke')!r}, expected {int(rolling_cke)} at {log}:{number}")
-                current["rolling_cke"] = int(rolling_cke)
+            for name, expected in (("rolling_cke", rolling_cke), ("mix_gate", mix_gate), ("fused_tail", fused_tail)):
+                if expected is None:
+                    continue
+                if fields.get(name) != str(int(expected)):
+                    raise ValueError(f"{key}: READY.{name}={fields.get(name)!r}, expected {int(expected)} at {log}:{number}")
+                current[name] = int(expected)
             observed = current
     if uses_ccu and observed is None:
         raise ValueError(f"{key}: missing [KVAF_CCU] READY in {log}")
@@ -385,8 +404,16 @@ def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None):
 def read_graph_order(log, key, probe):
     observed = set()
     early_observed = False
+    mix_leases = 0
     with log.open(errors="replace") as stream:
         for number, line in enumerate(stream, 1):
+            if line.startswith("[KVAF_CCU] GRAPH_MIX "):
+                fields = dict(token.split("=", 1) for token in line.split() if "=" in token)
+                if (not probe.mix_ccu or fields.get("resolver_blocks") != str(probe.fetch_aiv_count)
+                        or fields.get("workers") != str(probe.ccu_workers)
+                        or fields.get("wave_reads") != str(probe.wave_reads)):
+                    raise ValueError(f"{key}: invalid GRAPH_MIX at {log}:{number}")
+                mix_leases += 1
             if line.startswith("[KVAF_CCU] GRAPH_READY_WAIT "):
                 if "enabled=1" not in line.split():
                     raise ValueError(f"{key}: invalid GRAPH_READY_WAIT at {log}:{number}")
@@ -403,8 +430,16 @@ def read_graph_order(log, key, probe):
         raise ValueError(f"{key}: expected GRAPH_ORDER {expected}, observed {observed} in {log}")
     if early_observed is not probe.early_resolver_wait:
         raise ValueError(f"{key}: actual GRAPH_READY_WAIT={early_observed}, expected {probe.early_resolver_wait}")
-    return dict(disjoint_worker_lookahead=int(probe.worker_lookahead), ready_wait=early_observed,
-                workers=probe.ccu_workers) if observed else None
+    if not observed:
+        return None
+    order = dict(disjoint_worker_lookahead=int(probe.worker_lookahead), ready_wait=early_observed,
+                 workers=probe.ccu_workers)
+    if probe.mix_ccu:
+        # Each four-row lease is prepared once for clean capture and once for profiling.
+        if mix_leases != 2 * len(probe.export_ranges(20)):
+            raise ValueError(f"{key}: incomplete GRAPH_MIX lease evidence in {log}, observed {mix_leases}")
+        order.update(mix_leases=mix_leases, resolver_blocks=probe.fetch_aiv_count)
+    return order
 
 
 def validate_audit_ready(record, reference):
@@ -451,7 +486,7 @@ def run_case(args):
         raise ValueError("Loaded KVAF module does not belong to the requested build")
     if args.cpu_pull_seed:
         if not os.environ.get("RAGGED_SEED_GUARD_FD"):
-            raise ValueError("Use b16_ccu.sh --optimized or --targeted with its supervised local DDR peer for CPU Pull seeding")
+            raise ValueError("Use b16_ccu.sh with its supervised local DDR peer for CPU Pull seeding")
         if not hasattr(kvaf, "CpuPullHbmSource") or not all(hasattr(kvaf.NpuRuntime, method) for method in
                 ("offload_region", "batch_cpu_pull", "resolve_cpu_pull", "cancel_cpu_pull", "pending_offload")):
             raise RuntimeError("The selected KVAF build is missing CPU Pull fixture support")
@@ -480,9 +515,10 @@ def run_case(args):
     resident = (max(replay.geometry["output_stride"], seeded + QUERIES * TOPK) + BLOCK - 1) // BLOCK * BLOCK
     probe = Probe(args.arm)
     probe.seed_cpu_pull = args.cpu_pull_seed
-    probe.targeted = args.targeted or args.split_first
-    if args.split_first:
-        os.environ["KVAF_CCU_ROLLING_CKE"] = str(int(probe.rolling_cke))
+    probe.targeted = args.targeted or args.split_first or args.mix_ccu
+    microcode = probe.microcode_flags(args.split_first, args.mix_ccu)
+    for name, enabled in microcode.items():
+        os.environ[f"KVAF_CCU_{name.upper()}"] = str(int(enabled))
     worker_setting = "KVAF_CCU_GRAPH_DISJOINT_WORKER_LOOKAHEAD"
     if probe.targeted:
         os.environ[worker_setting] = str(int(probe.worker_lookahead))
@@ -498,7 +534,7 @@ def run_case(args):
     config = SimpleNamespace(device=args.device, kvaf_root=sdk, kvaf_server=args.peer, library=library,
                              batch=args.batch, history=replay.geometry["history"], resident=resident,
                              batch_per_round=4, aic_count=probe.producer_aics, post_aiv_count=16,
-                             fetch_aiv_count=4 if args.arm in ("aiv", "ccu-fixed") else 0, fetch_jettys_per_core=1,
+                             fetch_aiv_count=probe.fetch_aiv_count, fetch_jettys_per_core=1,
                              fetch_pipeline_depth=4, fetch_submit_gap_ticks=0, fetch_inflight_total=1280,
                              iterations=CALLS, warmup=2, ccu_probe=probe)
     if probe.uses_ccu:
@@ -552,8 +588,10 @@ def run_case(args):
         if probe.targeted:
             harness_files += ("b16_targeted_report.py",)
             ccu_patches = ["kvaf-ccu-ready-wait", "kvaf-ccu-worker-lookahead"]
-            if args.split_first:
+            if args.split_first or args.mix_ccu:
                 ccu_patches.append("kvaf-ccu-rolling-cke")
+            if args.mix_ccu:
+                ccu_patches.extend(MIX_CCU_PATCHES)
             identity["targeted_sdk_patches_sha256"] = {
                 name: hashlib.sha256((ROOT / "scripts/patches" / f"{name}.patch").read_bytes()).hexdigest()
                 for name in ccu_patches}
@@ -567,10 +605,12 @@ def run_case(args):
             Path(_kvaf.__file__).read_bytes()).hexdigest(), sdk_put_sha256=hashlib.sha256(
             (sdk / "build-npu/bin/kvaf_execute_batch_put_kernels.o").read_bytes()).hexdigest())
         key = ("historical-" if args.historical else "") + args.arm
-        ready = read_ccu_ready(args.audit_log, key, uses_ccu=probe.uses_ccu,
-                               rolling_cke=probe.rolling_cke if args.split_first else None) if args.audit_log else None
-        if args.split_first:
+        if args.split_first or args.mix_ccu:
             extra.update(split_first=probe.split_first, rolling_cke=probe.rolling_cke)
+        if args.mix_ccu:
+            extra.update(mix_ccu=probe.mix_ccu, fused_tail=probe.fused_tail,
+                         fetch_aiv_count=config.fetch_aiv_count, post_aiv_count=config.post_aiv_count)
+        ready = read_ccu_ready(args.audit_log, key, uses_ccu=probe.uses_ccu, **microcode) if args.audit_log else None
         if probe.targeted:
             extra.update(early_resolver_wait=probe.early_resolver_wait, worker_lookahead=probe.worker_lookahead,
                          graph_order=read_graph_order(args.audit_log, key, probe))
@@ -692,7 +732,8 @@ def validate_schedule(record):
     for key, value in expected.items():
         if key not in record or record[key] != value:
             raise ValueError(f"{settings.arm}: expected {key}={value}")
-    for name in ("resolver_lookahead", "prepared_addresses", "early_resolver_wait", "worker_lookahead", "split_first", "rolling_cke"):
+    for name in ("resolver_lookahead", "prepared_addresses", "early_resolver_wait", "worker_lookahead",
+                 "split_first", "rolling_cke", "mix_ccu", "fused_tail"):
         if record.get(name, False) is not getattr(settings, name):
             raise ValueError(f"{settings.arm}: unexpected {name} mode")
     if "query_evidence" not in record or "cache_evidence" not in record:
@@ -788,7 +829,8 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
     run.add_argument("--arm", choices=(*ARMS, *CHUNK_ROWS, *CAUSE_CHUNKS, "ccu-wave32",
-                                      *PERSISTENT_CANDIDATES, *OPTIMIZED_GROUPS, *TARGETED_CANDIDATES, *SPLIT_FIRST_CANDIDATES), required=True)
+                                      *PERSISTENT_CANDIDATES, *OPTIMIZED_GROUPS, *TARGETED_CANDIDATES,
+                                      *SPLIT_FIRST_CANDIDATES, *MIX_CCU_CANDIDATES), required=True)
     run.add_argument("--snapshot", type=Path, required=True)
     run.add_argument("--group", choices=(4, 7), type=int, required=True)
     run.add_argument("--batch", choices=(20,), type=int, required=True)
@@ -802,8 +844,8 @@ def main():
     run.add_argument("--root-cause", action="store_true")
     run.add_argument("--persistent-suite", action="store_true")
     suite = run.add_mutually_exclusive_group()
-    suite.add_argument("--targeted", action="store_true")
-    suite.add_argument("--split-first", action="store_true")
+    for name in FOCUSED_SUITES:
+        suite.add_argument(f"--{name}", action="store_true")
     run.add_argument("--cpu-pull-seed", action="store_true", help="Stage DDR through the supervised local CPU peer before opening GET queues")
     run.add_argument("--audit-root", type=Path)
     run.add_argument("--audit-log", type=Path, help="existing log containing this worker's KVAF READY line")
@@ -830,25 +872,29 @@ def main():
     optimized = sub.add_parser("compare-optimized")
     optimized.add_argument("records", type=Path, nargs=len(OPTIMIZED_ARMS))
     optimized.add_argument("--out", type=Path, required=True)
-    targeted = sub.add_parser("compare-targeted")
-    targeted.add_argument("records", type=Path, nargs=len(TARGETED_ARMS))
-    targeted.add_argument("--out", type=Path, required=True)
-    split = sub.add_parser("compare-split-first")
-    split.add_argument("records", type=Path, nargs=len(SPLIT_FIRST_ARMS))
-    split.add_argument("--out", type=Path, required=True)
+    for name, arms in FOCUSED_SUITES.items():
+        focused = sub.add_parser(f"compare-{name}")
+        focused.add_argument("records", type=Path, nargs=len(arms))
+        focused.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "prepare-audit":
         print(f"AUDIT_SOURCE current={prepare_audit(args.directory, targeted=args.targeted)} directory={args.directory}")
         return
     if args.command == "run":
         key = ("historical-" if args.historical else "") + args.arm
-        focused_arms = SPLIT_FIRST_ARMS if args.split_first else TARGETED_ARMS
-        if (args.targeted or args.split_first) and (key not in focused_arms or not args.persistent_suite or not args.audit_root or not args.audit_log):
-            parser.error("A targeted run requires one targeted arm, --persistent-suite, --audit-root and --audit-log")
+        for name, arms in FOCUSED_SUITES.items():
+            if getattr(args, name.replace("-", "_")) and (key not in arms or not args.persistent_suite
+                                                         or not args.audit_root or not args.audit_log):
+                parser.error(f"--{name} requires a matching arm, --persistent-suite, --audit-root and --audit-log")
+        if args.mix_ccu and (args.physical_device not in range(8) or args.device != 0
+                             or str(args.physical_device) != os.getenv("ASCEND_RT_VISIBLE_DEVICES")):
+            parser.error("--mix-ccu requires a single visible --physical-device at logical device 0")
         if args.arm in TARGETED_CANDIDATES and not args.targeted:
             parser.error("Targeted CCU candidates require --targeted")
-        if args.arm in SPLIT_FIRST_CANDIDATES and not args.split_first:
-            parser.error("Split-first candidates require --split-first")
+        if args.arm in SPLIT_FIRST_CANDIDATES and not (args.split_first or args.mix_ccu):
+            parser.error("Split-first candidates require --split-first or --mix-ccu")
+        if args.arm in MIX_CCU_CANDIDATES and not args.mix_ccu:
+            parser.error("MIX CCU candidates require --mix-ccu")
         if args.arm in OPTIMIZED_GROUPS and not args.persistent_suite:
             parser.error("Optimized CCU arms require --persistent-suite")
         if args.audit_root is not None and args.arm != "aiv" and args.audit_log is None:
@@ -859,12 +905,13 @@ def main():
         return
     try:
         records = [json.loads(path.read_text()) for path in args.records]
-        if args.command in ("compare-targeted", "compare-split-first"):
+        suite_name = args.command.removeprefix("compare-")
+        if suite_name in FOCUSED_SUITES:
             from b16_targeted_report import targeted_report, print_targeted_report
-            split_first = args.command == "compare-split-first"
-            result = compare_audit(records, SPLIT_FIRST_ARMS if split_first else TARGETED_ARMS)
-            report = targeted_report(result, {r["audit_key"]: r for r in records}, split_first=split_first)
-            atomic_json(args.out, {"audit": result, "split_first" if split_first else "targeted": report})
+            result = compare_audit(records, FOCUSED_SUITES[suite_name])
+            report = targeted_report(result, {r["audit_key"]: r for r in records},
+                                     split_first=suite_name == "split-first", mix_ccu=suite_name == "mix-ccu")
+            atomic_json(args.out, {"audit": result, suite_name.replace("-", "_"): report})
             print_targeted_report(report)
             return
         if args.command in ("compare-persistent", "compare-optimized"):

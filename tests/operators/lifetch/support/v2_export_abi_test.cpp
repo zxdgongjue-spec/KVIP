@@ -9,6 +9,7 @@
 #include <mutex>
 #include <thread>
 
+#define LIFETCH_V2_MIX_CCU
 #include "launch.cpp"
 #include "lidu_plan.h"
 #include "score_bindings.h"
@@ -22,12 +23,26 @@ unsigned launchedFirst = 0, launchedEnd = 0;
 bool resetIssued = false;
 bool launchedPerRound = false;
 void* resetCountTable = nullptr;
+void* resetFetch = nullptr;
+void* launchedMix = nullptr;
+void* clearArgs = nullptr;
+void* clearReady = nullptr;
+unsigned clearedRounds = 0;
+}
+
+extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_mix_ccu(
+    uint32_t blocks, void*, void* mixArgs, void* ready) {
+    clearedRounds = blocks;
+    clearArgs = mixArgs;
+    clearReady = ready;
+    return 0;
 }
 
 extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_ready(
-    uint32_t blocks, void*, void*, uint32_t, uint32_t rows, uint32_t, void*, uint32_t,
+    uint32_t blocks, void*, void*, uint32_t, uint32_t rows, uint32_t, void* fetch, uint32_t,
     void* gather, uint32_t firstRow, void* countTable) {
     assert(blocks == rows);
+    resetFetch = fetch;
     resetFirst = firstRow;
     resetRows = rows;
     resetPlan = gather;
@@ -46,14 +61,15 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_ready(
 
 extern "C" uint32_t aclrtlaunch_lifetch_v2(
     uint32_t cubes, void*, void*, void*, void*, uint32_t batch, uint32_t round, uint32_t,
-    uint32_t post, void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, void*,
+    uint32_t post, void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, void* fetch,
     uint32_t reserved, uint32_t firstRound, uint32_t endRound) {
     lifetchv2::RoundSchedule schedule{};
     assert(lifetchv2::MakeRoundSchedule(batch, round, cubes, post, schedule, reserved));
     assert(schedule.ScoreCores(0) == cubes);
     assert(schedule.ScoreCores(1) == cubes - post / 2 - (reserved + 1) / 2);
     launchedPerRound = (endRound & lifetchv2::kPerRoundGather) != 0;
-    endRound &= ~lifetchv2::kPerRoundGather;
+    launchedMix = (endRound & lifetchv2::kMixCcu) ? fetch : nullptr;
+    endRound &= ~(lifetchv2::kPerRoundGather | lifetchv2::kMixCcu);
     assert(firstRound < endRound && endRound <= schedule.RoundCount());
     if (resetCountTable) {
         assert(resetIssued == (firstRound == 0));
@@ -642,6 +658,29 @@ int main() {
     assert(persistent(roundBindings, countPointers.data(), &transport) == ACL_ERROR_INVALID_PARAM);
 
     using namespace lifetchv2;
+    alignas(128) uint64_t readyLines[32 * 5]{};
+    uint64_t mixArgs[24 * 5]{};
+    assert(!lifetch_v2_reset_mix_ccu(nullptr, mixArgs, readyLines, 5));
+    assert(clearArgs == mixArgs && clearReady == readyLines && clearedRounds == 5);
+    for (unsigned rounds : {0U, 33U})
+        assert(lifetch_v2_reset_mix_ccu(nullptr, mixArgs, readyLines, rounds) == ACL_ERROR_INVALID_PARAM);
+    assert(lifetch_v2_reset_mix_ccu(nullptr, nullptr, readyLines, 5) == ACL_ERROR_INVALID_PARAM);
+    assert(lifetch_v2_reset_mix_ccu(nullptr, mixArgs, readyLines + 1, 5) == ACL_ERROR_INVALID_PARAM);
+    auto mixed = [&](void* args, unsigned lanes, void* fetch = nullptr) {
+        return lifetch_v2_launch_model_export_mix_ccu(nullptr, &binding, roundBindings, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, 0, 0, 2, 19, 4, 131072, 32, 16, fetch, lanes, countPointers.data(), args);
+    };
+    assert(!launchedMix);
+    beforeReset = resets;
+    beforeLaunch = launches;
+    assert(!mixed(mixArgs, 2));
+    assert(launchedMix == mixArgs && launchedPerRound && !resetFetch && reserve == 2 && resetRows == 19);
+    assert(mixed(nullptr, 2) == ACL_ERROR_INVALID_PARAM);
+    assert(mixed(reinterpret_cast<char*>(mixArgs) + 1, 2) == ACL_ERROR_INVALID_PARAM);
+    assert(mixed(mixArgs, 2, &transport) == ACL_ERROR_INVALID_PARAM);
+    for (unsigned lanes : {0U, 1U, 4U}) assert(mixed(mixArgs, lanes) == ACL_ERROR_INVALID_PARAM);
+    assert(resets == beforeReset + 1 && launches == beforeLaunch + 1);
+
     // Segment 0 resets all rows/counts once. Segment 1 keeps an already
     // published count, including when its final score round is a short tail.
     auto range = [&](uint32_t first, uint32_t n, void* table, void* counts) {

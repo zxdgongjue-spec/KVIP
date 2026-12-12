@@ -1,0 +1,287 @@
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/include/kvaf_ccu_mix_device.h b/access_operator/algorithms/get/direct/urma_ccu/include/kvaf_ccu_mix_device.h
+new file mode 100644
+index 00000000..d04f425f
+--- /dev/null
++++ b/access_operator/algorithms/get/direct/urma_ccu/include/kvaf_ccu_mix_device.h
+@@ -0,0 +1,65 @@
++#pragma once
++
++// Caller owns two AIVs for the whole call, with the first 64 KiB of UB and
++// the resolver's event IDs free. Each lease owns independent descriptors,
++// a trailing 64-byte launch gate, status and per-core sync slots.
++#ifndef KVAF_AIV_MODEL
++#define KVAF_CCU_MIX_INCLUDE_ONLY
++#include "../kernel/resolve_ccu_descriptors_aiv.asc"
++#undef KVAF_CCU_MIX_INCLUDE_ONLY
++#endif
++
++namespace kvaf_ccu_aiv {
++// Load immutable graph arguments across the GM/private address spaces.
++__aicore__ inline CcuResolveArgs LoadMixArgs(const __gm__ CcuResolveArgs* a) {
++  return {a->address_table, a->valid_table, a->indices, a->offsets, a->output_indices, a->miss_count,
++          a->output_base, a->output_bytes, a->remote_region_base, a->remote_region_length,
++          a->registered_remote_base, a->registered_remote_bytes, a->desc_hbm_base, a->desc_hbm_bytes,
++          a->status_hbm, a->sync_hbm, a->sequence, a->request_capacity, a->table_capacity,
++          a->available_table_entries, a->output_rows, a->token_bytes, a->tokens_per_block,
++          a->wave_reads, a->worker_count, a->resolver_blocks, a->profile_enabled, a->pipeline_stage,
++          a->pipeline_prime_waves, a->ready_word};
++}
++
++__aicore__ inline void ResolveMixRound(const CcuResolveArgs& a, uint32_t core,
++                                      uint64_t ready, bool matches_gather) {
++  const uint64_t required =
++      (CcuStage2GateOffsetU64(4U, 64U) + kCcuResolveAlignU64s) * sizeof(uint64_t);
++  if (core >= 2U || !a.desc_hbm_base || !a.status_hbm || !a.sync_hbm ||
++      a.desc_hbm_bytes < required || a.desc_hbm_base > UINT64_MAX - a.desc_hbm_bytes ||
++      a.desc_hbm_base + a.desc_hbm_bytes > UINT64_MAX - kGateScratchBytes ||
++      (a.desc_hbm_base | a.desc_hbm_bytes | a.status_hbm | a.sync_hbm) % kCacheLineBytes) {
++    // No safe destination for an empty mission. Fail the task.
++#ifdef KVAF_AIV_MODEL
++    std::abort();
++#else
++    trap();
++#endif
++    return;
++  }
++  const bool valid = matches_gather && ready && !(ready % sizeof(uint64_t)) &&
++      a.miss_count && a.worker_count == 4U && a.wave_reads == 64U &&
++      a.resolver_blocks == 2U && a.pipeline_stage == kCcuResolvePipelineStageFull &&
++      !a.ready_word && a.token_bytes == 656U && a.tokens_per_block == 128U;
++  // The registered MIX layout always has four 64-READ prologues. Also zero
++  // all four on metadata rejection, regardless of the rejected arguments.
++  CcuResolveArgs args = a;
++  args.worker_count = 4U;
++  args.wave_reads = 64U;
++  args.resolver_blocks = 2U;
++  args.pipeline_stage = kCcuResolvePipelineStageFull;
++  args.ready_word = 0ULL;
++  ResolveDescriptors(args, core, ready, valid);
++  if (core != 0U) return;
++
++  // Publish even for empty or failed rounds. ResolveDescriptors has retired
++  // the header and status stores, and invalid headers describe no reads.
++  auto* gate = reinterpret_cast<__ubuf__ uint64_t*>(get_imm(kGateScratchOffset));
++  gate[0] = 1ULL;
++  set_flag(PIPE_S, PIPE_MTE3, static_cast<event_t>(0));
++  wait_flag(PIPE_S, PIPE_MTE3, static_cast<event_t>(0));
++  WriteUbToGmUncached(a.desc_hbm_base + a.desc_hbm_bytes, kGateScratchOffset, kGateScratchBytes);
++  set_flag(PIPE_MTE3, PIPE_S, static_cast<event_t>(0));
++  wait_flag(PIPE_MTE3, PIPE_S, static_cast<event_t>(0));
++}
++}  // namespace kvaf_ccu_aiv
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/kernel/resolve_ccu_descriptors_aiv.asc b/access_operator/algorithms/get/direct/urma_ccu/kernel/resolve_ccu_descriptors_aiv.asc
+index 1a28e9c1..ebf20ff7 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/kernel/resolve_ccu_descriptors_aiv.asc
++++ b/access_operator/algorithms/get/direct/urma_ccu/kernel/resolve_ccu_descriptors_aiv.asc
+@@ -4,7 +4,7 @@
+ #endif
+ 
+ #define KVAF_CCU_RESOLVE_FN __aicore__ inline
+-#include "ccu_device_resolve_abi.h"
++#include "../include/ccu_device_resolve_abi.h"
+ #undef KVAF_CCU_RESOLVE_FN
+ 
+ // Ascend 950 V1 AIV SIMT address-resolution & descriptor-packing kernel for
+@@ -458,12 +458,12 @@ __aicore__ inline void PublishStage2GateAndOptionalError(const CcuResolveArgs& a
+ 
+ }  // namespace kvaf_ccu_aiv
+ 
+-extern "C" __global__ __aicore__ void KvafCcuResolveDescriptorsAivV1(
+-    kvaf::ccu::CcuResolveArgs a) {
++namespace kvaf_ccu_aiv {
++__aicore__ inline void ResolveDescriptors(const kvaf::ccu::CcuResolveArgs& a, uint32_t core,
++                                          uint64_t mix_ready, bool valid_binding) {
+   using namespace kvaf::ccu;
+   using namespace kvaf_ccu_aiv;
+ 
+-  const uint32_t core = AscendC::GetBlockIdx();
+   const uint32_t stage = a.pipeline_stage;
+   uint64_t start_cycle =
+       (a.profile_enabled && stage != kCcuResolvePipelineStage2)
+@@ -473,7 +473,7 @@ extern "C" __global__ __aicore__ void KvafCcuResolveDescriptorsAivV1(
+       (a.resolver_blocks > 0U && a.resolver_blocks <= kCcuResolveMaxAivCores)
+           ? a.resolver_blocks
+           : 1U;
+-  if (core >= blocks || a.miss_count == 0U || a.desc_hbm_base == 0U ||
++  if (core >= blocks || (valid_binding && a.miss_count == 0U) || a.desc_hbm_base == 0U ||
+       a.status_hbm == 0U || a.sync_hbm == 0U || a.worker_count == 0U ||
+       a.worker_count > kCcuResolveMaxWorkers ||
+       a.wave_reads == 0U || a.wave_reads > kCcuResolveMaxWaveReads ||
+@@ -507,29 +507,31 @@ extern "C" __global__ __aicore__ void KvafCcuResolveDescriptorsAivV1(
+   CcuWorkerPlan plans[kCcuResolveMaxWorkers];
+   for (uint32_t m = 0U; m < a.worker_count; ++m) plans[m] = {};
+ 
+-  if (stage == kCcuResolvePipelineStage1 && a.ready_word != 0U) {
++  const auto publication = mix_ready ? mix_ready : (stage == kCcuResolvePipelineStage1 ? a.ready_word : 0ULL);
++  if (publication || !valid_binding) {
+     bool published = false;
+-    for (uint32_t poll = 0; poll < kMaxSyncPolls; ++poll) {
+-      if (LoadCoherentU64(a.ready_word) == 1ULL) {
++    for (uint32_t poll = 0; valid_binding && poll < kMaxSyncPolls; ++poll) {
++      if (LoadCoherentU64(publication) == 1ULL) {
+         published = true;
+         break;
+       }
+     }
+     if (!published) {
++      const uint32_t error = valid_binding ? kCcuResolvePublicationTimeout : kCcuResolveInternalError;
+       if (core == 0U) {
+         PublishCoherentU64(my_slot_addr, core_seq);
+-        PublishHeadersGateAndStatus(a, plans, 0U, 0U, kCcuResolvePublicationTimeout, 0U,
++        PublishHeadersGateAndStatus(a, plans, 0U, 0U, error, 0U,
+                                     kCcuStage2GateAbort, status_seq, start_cycle);
+         PipeBarrier<PIPE_ALL>();
+       } else {
+-        FinishFollower(my_slot_addr, core_seq, kCcuResolvePublicationTimeout, 0U, start_cycle);
++        FinishFollower(my_slot_addr, core_seq, error, 0U, start_cycle);
+       }
+       return;
+     }
+     // Profile the first legal descriptor access, as on the stream-wait path.
+     if (a.profile_enabled) {
+       const uint64_t observed = static_cast<uint64_t>(AscendC::GetSystemCycle());
+-      if (core == 0U) {
++      if (!mix_ready && core == 0U) {
+         // Separate from the line written by the producer, and read by the host
+         // only after the profiled graph has joined all missions.
+         const auto trace_addr = a.ready_word + 128U;
+@@ -862,7 +864,9 @@ extern "C" __global__ __aicore__ void KvafCcuResolveDescriptorsAivV1(
+       const uint32_t c_code = static_cast<uint32_t>(slot->word1);
+       const uint32_t c_req = static_cast<uint32_t>(slot->word2);
+       const uint64_t c_start = slot->start_cycle;
+-      if (a.profile_enabled && stage != kCcuResolvePipelineStage2 && c_start > 0ULL &&
++      // In MIX a follower can start the next lease before the previous leader
++      // publishes. Report each leader's acquire to preserve the ordered timeline.
++      if (!mix_ready && a.profile_enabled && stage != kCcuResolvePipelineStage2 && c_start > 0ULL &&
+           (min_start_cycle == 0ULL || c_start < min_start_cycle)) {
+         min_start_cycle = c_start;
+       }
+@@ -888,6 +892,14 @@ extern "C" __global__ __aicore__ void KvafCcuResolveDescriptorsAivV1(
+   PipeBarrier<PIPE_ALL>();
+ }
+ 
++}  // namespace kvaf_ccu_aiv
++
++#ifndef KVAF_CCU_MIX_INCLUDE_ONLY
++extern "C" __global__ __aicore__ void KvafCcuResolveDescriptorsAivV1(
++    kvaf::ccu::CcuResolveArgs a) {
++  kvaf_ccu_aiv::ResolveDescriptors(a, AscendC::GetBlockIdx(), 0ULL, true);
++}
++
+ #ifndef KVAF_AIV_MODEL
+ static const struct FunLevelKType KvafCcuResolveDescriptorsAivV1_kernel_type_section
+     __attribute__((used, section(".ascend.meta.KvafCcuResolveDescriptorsAivV1"))) = {
+@@ -925,3 +937,4 @@ static const struct FunLevelKType KvafCcuStampCycleAivV1_kernel_type_section
+     __attribute__((used, section(".ascend.meta.KvafCcuStampCycleAivV1"))) = {
+         {F_TYPE_KTYPE, sizeof(unsigned int), K_TYPE_AIV}};
+ #endif
++#endif  // KVAF_CCU_MIX_INCLUDE_ONLY
+diff --git a/tests/ccu_aiv_resolve_kernel_model_test.cc b/tests/ccu_aiv_resolve_kernel_model_test.cc
+index fa6d6dfa..41cbad62 100644
+--- a/tests/ccu_aiv_resolve_kernel_model_test.cc
++++ b/tests/ccu_aiv_resolve_kernel_model_test.cc
+@@ -5,6 +5,7 @@
+ 
+ #include "aiv_model/kernel_operator.h"
+ #include "../access_operator/algorithms/get/direct/urma_ccu/kernel/resolve_ccu_descriptors_aiv.asc"
++#include "kvaf_ccu_mix_device.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -73,7 +74,7 @@ int main() {
+       static_cast<std::size_t>(CcuDescriptorBufferMinU64s(kReqCap, 4U));
+   std::vector<std::uint64_t> desc_aiv(desc_u64s, 0ULL);
+   std::vector<std::uint64_t> desc_aicpu(desc_u64s, 0ULL);
+-  CcuResolveStatus status_aiv{};
++  alignas(64) CcuResolveStatus status_aiv{};
+   CcuResolveStatus status_aicpu{};
+   alignas(64) std::array<CcuResolveSyncSlot, kCcuResolveTotalSyncSlots> sync_aiv{};
+   alignas(64) std::array<CcuResolveSyncSlot, kCcuResolveSyncSlots> sync_aicpu{};
+@@ -92,7 +93,7 @@ int main() {
+     add(out_indices.data(), out_indices.size() * sizeof(std::int32_t));
+   };
+ 
+-  auto run_aiv_cores = [&](const CcuResolveArgs& rargs) {
++  auto run_aiv_cores = [&](const CcuResolveArgs& rargs, bool mix = false, bool matches = true) {
+     const std::uint32_t k = rargs.resolver_blocks;
+     auto run_one = [&](std::uint32_t c) {
+       aiv_model::core = c;
+@@ -100,7 +101,13 @@ int main() {
+       aiv_model::descriptor_begin = static_cast<uintptr_t>(rargs.desc_hbm_base);
+       aiv_model::descriptor_end =
+           static_cast<uintptr_t>(rargs.desc_hbm_base + rargs.desc_hbm_bytes);
+-      KvafCcuResolveDescriptorsAivV1(rargs);
++      if (mix) {
++        aiv_model::core = c + 62;  // Actual MIX block IDs differ from the two lease lanes.
++        kvaf_ccu_aiv::ResolveMixRound(kvaf_ccu_aiv::LoadMixArgs(&rargs), c,
++            reinterpret_cast<uintptr_t>(aiv_model::ready_line), matches);
++      } else {
++        KvafCcuResolveDescriptorsAivV1(rargs);
++      }
+       if (!aiv_model::mte3.empty() || !aiv_model::mte2.empty()) std::abort();
+       for (const auto& p : model_events)
+         for (const auto& d : p)
+@@ -220,6 +227,63 @@ int main() {
+     sync_aiv = {};
+   }
+ 
++  // The final AIV pair resolves exactly the same headers and payload as the
++  // standalone kernel. In particular, every failure overwrites old headers
++  // with a no-op before publishing the extra CCU launch gate.
++  {
++    std::vector<uint64_t> storage(desc_u64s + 24, 0ULL);
++    auto a = make_args(4, 64, 2, 0, true);
++    a.desc_hbm_base = (reinterpret_cast<uintptr_t>(storage.data()) + 63U) & ~63ULL;
++    auto* desc = reinterpret_cast<uint64_t*>(a.desc_hbm_base);
++    auto* gate = desc + desc_u64s;
++    gate[8] = 0xfeedface;
++    const auto ready = reinterpret_cast<uintptr_t>(aiv_model::ready_line);
++    auto empty = [&] {
++      for (unsigned m = 0; m < 4; ++m) {
++        const auto begin = m * CcuPrologueSlotU64s(64);
++        for (unsigned j = 0; j < kCcuResolveHeaderU64s; ++j)
++          if (desc[begin + j] != 0ULL) return false;
++      }
++      return *gate == 1 && gate[8] == 0xfeedface && status_aiv.active_workers == 0;
++    };
++    for (const unsigned n : {2953U, 2981U, 2830U, 3271U, 2464U}) {
++      aiv_model::AtomicStoreWord(ready, 1);
++      fill_valid_requests(n);
++      run_aiv_cores(a);
++      std::vector<uint64_t> expected(desc, gate);
++      std::fill(desc, gate + 8, 0ULL);
++      run_aiv_cores(a, true);
++      CHECK(std::equal(expected.begin(), expected.end(), desc));
++      CHECK(status_aiv.result == kCcuResolveOk && status_aiv.active_count == n);
++      CHECK(*gate == 1 && gate[8] == 0xfeedface);
++      *gate = 0;
++      fill_valid_requests(0);
++      run_aiv_cores(a, true);
++      CHECK(status_aiv.result == kCcuResolveOk && empty());
++      std::fill(desc, gate + 8, 0ULL);
++    }
++    fill_valid_requests(299);
++    indices[298] = -1;
++    run_aiv_cores(a, true);
++    CHECK(status_aiv.result == kCcuResolveInvalidTableIndex && empty());
++    *gate = 0;
++    run_aiv_cores(a, true, false);
++    CHECK(status_aiv.result == kCcuResolveInternalError && empty());
++    *gate = 0;
++    aiv_model::AtomicStoreWord(ready, 0);
++    run_aiv_cores(a, true);
++    CHECK(status_aiv.result == kCcuResolvePublicationTimeout && empty());
++    *gate = 0;
++    fill_valid_requests(299);
++    aiv_model::producer_polls.store(0);
++    aiv_model::delayed_count = &miss_count;
++    miss_count = -1;
++    run_aiv_cores(a, true);
++    aiv_model::delayed_count = nullptr;
++    CHECK(status_aiv.result == kCcuResolveOk && status_aiv.active_count == 299 && *gate == 1);
++    sync_aiv = {};
++  }
++
+   // 1. Entry null/undersized guards must return safely without crashing or mutating status.
+   {
+     status_aiv = {};

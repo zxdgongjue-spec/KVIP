@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Capture a producer stream and serial CCU Gets in one B16 graph."""
 import ctypes
+import struct
+
+
+# KVAF's CcuResolveArgs, CcuResolveStatus and two banks of 17 sync slots.
+MIX_ARGS = struct.Struct("<17Q12IQ")
+_STATUS_BYTES = 128
+_SYNC_BYTES = 2 * 17 * 64
 
 
 class _SyncEvents:
@@ -68,7 +75,7 @@ class CcuPipeline:
     """One ready event and graph lease per chunk, plus a final join event."""
 
     def __init__(self, runtime, execution, output, consumer_stream, capacities, *, serial=False, acl=None,
-                 resolver_stream=None, prepared_addresses=False, ready_words=None):
+                 resolver_stream=None, prepared_addresses=False, ready_words=None, mix_ccu=False):
         self.capacities = tuple(capacities)
         if not self.capacities or any(not 0 < size <= 0xffffffff for size in self.capacities):
             raise ValueError("CCU chunk capacities must be positive uint32 values")
@@ -82,6 +89,9 @@ class CcuPipeline:
         if self.ready_words is not None and (resolver_stream is None or len(self.ready_words) != len(self.capacities)):
             raise ValueError("Early CCU requires a resolver stream and one publication line per lease")
         self.resolver = resolver_stream
+        if mix_ccu and (serial or resolver_stream is not None):
+            raise ValueError("MIX resolution requires a separate CCU stream and no external resolver")
+        self._mix_args = [bytearray(MIX_ARGS.size) for _ in self.capacities] if mix_ccu else None
         self.prepared_addresses = prepared_addresses
         self._serial = serial
         self._acl = _SyncEvents() if acl is None and not serial else acl
@@ -119,6 +129,8 @@ class CcuPipeline:
             for index in order:
                 if self.ready_words is not None:
                     options["ready_word"] = self.ready_words[index]
+                if self._mix_args is not None:
+                    options["mix_args"] = self._mix_args[index]
                 self._leases[index] = self.runtime.begin_get_graph(
                     self.execution, self.output, self.capacities[index], self.consumer, **options)
         except BaseException:
@@ -126,9 +138,30 @@ class CcuPipeline:
             raise
         return self
 
+    def mix_snapshot(self, columns, *, profiling):
+        """Match the SDK's frozen lease arguments to the actual producer buffers."""
+        if self._closing or not self._captured or self._mix_args is None or len(columns) != len(self._leases):
+            raise ValueError("Missing captured CCU MIX bindings")
+        workspaces = []
+        for i, (blob, tensors) in enumerate(zip(self._mix_args, columns)):
+            args = MIX_ARGS.unpack(blob)
+            desc, size, status, sync, sequence = args[12:17]
+            if (args[2:6] != tuple(value.data_ptr() for value in tensors) or args[6] != self.output.data_ptr()
+                    or args[17] != self.capacities[i] or args[21:] != (656, 128, 64, 4, 2, int(profiling), 0, 0, 0)
+                    or not desc or not size or not status or (desc | size | status) % 64
+                    or sync != status + _STATUS_BYTES or sequence):
+                raise ValueError(f"CCU MIX graph arguments differ from producer list {i}")
+            # Include the trailing gate. Even distinct base addresses can alias
+            # another gate or the sequence slots used to synchronize both lanes.
+            for start, end in ((desc, desc + size + 64), (status, sync + _SYNC_BYTES)):
+                if end > 1 << 64 or any(start < hi and lo < end for lo, hi in workspaces):
+                    raise ValueError(f"CCU MIX workspace overlap or overflow at producer list {i}")
+                workspaces.append((start, end))
+        return bytearray().join(self._mix_args)
+
     def submit(self, producer_stream, produce, consume, *, capture=False, serial=None):
         """Enqueue explicit-stream callbacks. An eager consume gets lease zero."""
-        if self.resolver is not None:
+        if self.resolver is not None or self._mix_args is not None:
             raise ValueError("Lookahead requires persistent publication")
         if self._closing or self._captured or capture and not all(self._leases):
             raise RuntimeError("CCU pipeline is closing, already captured, or lacks graph leases")
@@ -160,6 +193,8 @@ class CcuPipeline:
                           *, launch_tail=None):
         """Capture a persistent producer and ordered CCU Gets on a separate stream.
 
+        With embedded resolution, the initial clear covers the CCU gates as
+        well as the producer ready lines. The CCU prologue waits in hardware.
         With launch_tail, the first MIX produces only lease 0 and its completion
         event releases that GET. The second MIX publishes the remaining leases.
 
@@ -208,7 +243,7 @@ class CcuPipeline:
                 launch_producer(producer_stream)
             for i in range(first_wait, len(addresses)):
                 address = addresses[i]
-                if self.ready_words is None:
+                if self.ready_words is None and self._mix_args is None:
                     self._acl.wait_ready(address, wait_stream)
                 consume(i, self.consumer, self._leases[i])
             if self.ready_words is not None:

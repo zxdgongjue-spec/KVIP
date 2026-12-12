@@ -170,7 +170,7 @@ def compare_producer_stages(base_reports, candidate_reports):
 
 def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=(), fetch=None,
                       score_shards=None, gather_stamps=None, round_release_ticks=None, resolver_lookahead=False,
-                      worker_lookahead=False, early_resolver_wait=False, resolver_wait_cycles=None):
+                      worker_lookahead=False, early_resolver_wait=False, resolver_wait_cycles=None, mix_ccu=False):
     if not isinstance(batch_per_round, (int, np.integer)) or batch_per_round <= 0 or not len(counts):
         raise ValueError("Invalid score round geometry")
     if not math.isfinite(graph_us) or graph_us <= 0:
@@ -186,6 +186,8 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
         raise ValueError("Each diagnostic arm must supply either CCU profiles or Fetch receipts")
     if (worker_lookahead or early_resolver_wait) and not resolver_lookahead:
         raise ValueError("Independent worker ordering and early ready waiting require resolver lookahead")
+    if mix_ccu and (not resolver_lookahead or worker_lookahead or early_resolver_wait):
+        raise ValueError("MIX resolution requires ordered CCU workers and a producer release per list")
     if resolver_lookahead and round_release_ticks is None:
         raise ValueError("Resolver lookahead requires per-batch publication stamps")
     if round_release_ticks is not None:
@@ -277,8 +279,9 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                 publish_bound = int(releases[index]) - origin
                 if publish_bound < int(writer_starts.max()) - origin:
                     raise ValueError(f"Round release precedes descriptor production for rows [{begin}, {end})")
-            # Stage 1 of batch i+1 may run during the preceding CCU mission.
-            # Resolver launches remain ordered, as do all CCU joins.
+            # MIX records the leader's start and finish for each full resolution.
+            # Both those intervals and separate resolver launches remain ordered.
+            # Either may overlap the preceding CCU mission.
             previous_boundary = "resolver_stage1_end_tick" if resolver_lookahead else "get_done_tick"
             if (int(c["reads"]) != reads or int(p["active_requests"]) != reads or start < publish_bound
                     or (nodes and (start < nodes[-1][previous_boundary] or done < nodes[-1]["get_done_tick"]))
@@ -294,6 +297,8 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
             if round_release_ticks is not None:
                 node["round_release_tick"] = publish_bound
                 node["round_release_to_resolver_start_ticks"] = start - publish_bound
+            if mix_ccu:
+                node["resolver_scope"] = "mix_full_leader"
             if early_resolver_wait:
                 node["ready_observation_bound_tick"] = start
                 node["core0_entry_cycle"], node["core0_acquired_cycle"] = map(int, waits[index])
@@ -351,7 +356,8 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                 get_done_minus_last_post_ticks=last_get - last_post,
                 unit="ticks relative to first LI score start", rounds=rounds, get_nodes=nodes,
                 producer_envelope="first score start through last Post plan/map-write stamp per round",
-                ccu_bound="resolver stage 1 start to the AIV stamp after all CCU workers and resolver stage 2 rejoin",
+                ccu_bound=("MIX leader's ready observation to the AIV stamp after the CCU workers rejoin"
+                           if mix_ccu else "resolver stage 1 start to the AIV stamp after all CCU workers and resolver stage 2 rejoin"),
                 aiv_bound="first observed submit phase start to first Post observation of every Fetch receipt",
                 overlap_bound="intersection of enclosing intervals, including idle time, gives an upper bound on concurrent work",
                 measurement="one independently profiled replay, excluded from clean graph samples")

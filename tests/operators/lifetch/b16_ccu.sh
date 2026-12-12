@@ -8,7 +8,7 @@ probe="$support/b16_ccu_probe.py"
 source "$support/b16_seed_guard.sh"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 usage() {
-    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR" >&2
+    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --mix-ccu PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR" >&2
     exit 2
 }
 find_python() {
@@ -34,6 +34,7 @@ optimized_arms=("${persistent_arms[@]}" ccu-persistent4-8-8 ccu-persistent4-16 c
                 ccu-lookahead4 ccu-lookahead4-8-8 ccu-prepared4 ccu-prepared4-8-8)
 targeted_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-early4 ccu-worker4 ccu-early-worker4 ccu-early-worker4-wide)
 split_first_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-split-first4 ccu-rolling4 ccu-split-first4-rolling)
+mix_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-split-first4 ccu-mix4 ccu-mix4-tail ccu-mix4-tail-rolling)
 mode=
 case ${1:-} in
     --compare|--resume)
@@ -51,7 +52,10 @@ case ${1:-} in
         prior=$(cd "$prior" && pwd)
         archived_arms=("${standard_arms[@]}")
         report=compare
-        if [[ -f "$prior/split-first" ]]; then
+        if [[ -f "$prior/mix-ccu" ]]; then
+            archived_arms=("${mix_ccu_arms[@]}")
+            report=compare-mix-ccu
+        elif [[ -f "$prior/split-first" ]]; then
             archived_arms=("${split_first_arms[@]}")
             report=compare-split-first
         elif [[ -f "$prior/targeted" ]]; then
@@ -105,7 +109,7 @@ case ${1:-} in
         export CCU_LIFETCH_INPUT="$snapshot"
         echo "RESUME previous=$prior physical_NPU=$card snapshot=$snapshot"
         ;;
-    --optimize|--audit|--root-cause|--persistent|--optimized|--targeted|--split-first) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
+    --optimize|--audit|--root-cause|--persistent|--optimized|--targeted|--split-first|--mix-ccu) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
     [0-7]) [[ $# == 1 ]] || usage; card=$1 ;;
     *) usage ;;
 esac
@@ -115,7 +119,7 @@ echo "RUN_LOG=$run/run.log"
 exec > >(tee "$run/run.log") 2>&1
 stage=setup
 trap 'rc=$?; echo "FAILED stage=$stage rc=$rc RUN_LOG=$run/run.log" >&2' ERR
-if [[ $mode == --optimized || $mode == --targeted || $mode == --split-first ]]; then
+if [[ $mode == --optimized || $mode == --targeted || $mode == --split-first || $mode == --mix-ccu ]]; then
     git -C "$repo" status --short --branch
     [[ -z $(git -C "$repo" status --porcelain) ]] || { echo "Require a clean KVIP checkout" >&2; exit 1; }
     echo "KVIP_REVISION=$(git -C "$repo" rev-parse HEAD)"
@@ -181,10 +185,10 @@ export ASCEND_RT_VISIBLE_DEVICES="$card"
 "$py" "$support/b16_card_probe.py" "$card"
 
 audit_operator=0
-if [[ $mode == --audit || $mode == --root-cause || $mode == --persistent || $mode == --optimized || $mode == --targeted || $mode == --split-first ]]; then
+if [[ $mode == --audit || $mode == --root-cause || $mode == --persistent || $mode == --optimized || $mode == --targeted || $mode == --split-first || $mode == --mix-ccu ]]; then
     audit_operator=1
     stage=operator_sources
-    if [[ $mode == --targeted || $mode == --split-first ]]; then
+    if [[ $mode == --targeted || $mode == --split-first || $mode == --mix-ccu ]]; then
         "$py" "$probe" prepare-audit "$run/operators" --targeted
     else
         "$py" "$probe" prepare-audit "$run/operators"
@@ -200,16 +204,19 @@ actual=$(git -C "$src" rev-parse HEAD)
 for patch in kvaf-main-fused-device kvaf-main-fused-resources kvaf-prepared-get-lease kvaf-live-descriptors; do
     git -C "$src" apply "$repo/scripts/patches/$patch.patch"
 done
-if [[ $mode == --optimized || $mode == --targeted || $mode == --split-first ]]; then
+if [[ $mode == --optimized || $mode == --targeted || $mode == --split-first || $mode == --mix-ccu ]]; then
     stage=ccu_sdk
     patch="$repo/scripts/patches/kvaf-ccu-lookahead.patch"
     git -C "$src" apply --check "$patch"
     git -C "$src" apply "$patch"
     echo "KVAF_BASE=$revision LOOKAHEAD_PATCH_SHA256=$(sha256sum "$patch" | cut -d' ' -f1)"
 fi
-if [[ $mode == --targeted || $mode == --split-first ]]; then
+if [[ $mode == --targeted || $mode == --split-first || $mode == --mix-ccu ]]; then
     ccu_patches=(kvaf-ccu-ready-wait kvaf-ccu-worker-lookahead)
-    if [[ $mode == --split-first ]]; then ccu_patches+=(kvaf-ccu-rolling-cke); fi
+    if [[ $mode == --split-first || $mode == --mix-ccu ]]; then ccu_patches+=(kvaf-ccu-rolling-cke); fi
+    if [[ $mode == --mix-ccu ]]; then
+        ccu_patches+=(kvaf-ccu-tail kvaf-ccu-mix-device kvaf-ccu-mix-host)
+    fi
     for name in "${ccu_patches[@]}"; do
         patch="$repo/scripts/patches/$name.patch"
         git -C "$src" apply "$patch"
@@ -218,7 +225,7 @@ if [[ $mode == --targeted || $mode == --split-first ]]; then
 fi
 git -C "$src" apply "$repo/scripts/patches/kvaf-aiv-put-teardown.patch"
 cpu_pull_seed=OFF
-if [[ ( $mode == --optimized || $mode == --targeted || $mode == --split-first ) && -z ${KVAF_CPU_SERVICE_ADDR:-} ]]; then
+if [[ ( $mode == --optimized || $mode == --targeted || $mode == --split-first || $mode == --mix-ccu ) && -z ${KVAF_CPU_SERVICE_ADDR:-} ]]; then
     cpu_pull_seed=ON
     patch="$repo/scripts/patches/kvaf-cpu-pull-target-teardown.patch"
     git -C "$src" apply "$patch"
@@ -295,9 +302,12 @@ arms=("${standard_arms[@]}")
 if [[ $mode == --optimize ]]; then
     arms=("${optimization_arms[@]}")
     args+=(--diagnostics)
-elif [[ $mode == --optimized || $mode == --targeted || $mode == --split-first ]]; then
+elif [[ $mode == --optimized || $mode == --targeted || $mode == --split-first || $mode == --mix-ccu ]]; then
     touch "$run/${mode#--}"
-    if [[ $mode == --split-first ]]; then
+    if [[ $mode == --mix-ccu ]]; then
+        arms=("${mix_ccu_arms[@]}")
+        args+=(--mix-ccu)
+    elif [[ $mode == --split-first ]]; then
         arms=("${split_first_arms[@]}")
         args+=(--split-first)
     elif [[ $mode == --targeted ]]; then
@@ -342,7 +352,7 @@ for key in "${arms[@]}"; do
     runner=("$py")
     deadline=0
     # A stalled device memory wait has no per-wait timeout on the 950.
-    if [[ $arm == ccu-persistent* || $arm == ccu-lookahead* || $arm == ccu-prepared* || $arm == ccu-early* || $arm == ccu-worker* || $arm == ccu-split-first* || $arm == ccu-rolling* ]]; then
+    if [[ $arm == ccu-persistent* || $arm == ccu-lookahead* || $arm == ccu-prepared* || $arm == ccu-early* || $arm == ccu-worker* || $arm == ccu-split-first* || $arm == ccu-rolling* || $arm == ccu-mix* ]]; then
         deadline=900
         if [[ $cpu_pull_seed == OFF ]]; then runner=(timeout --kill-after=10s 15m "$py"); fi
     fi
@@ -357,11 +367,11 @@ for key in "${arms[@]}"; do
         if ((audit_operator)); then grep '^OPERATOR ' "$run/$key.log"; fi
         grep '^RESULT ' "$run/$key.log"
         if [[ $mode == --optimize ]]; then grep '^STAGE ' "$run/$key.log" || true; fi
-        if [[ $mode == --root-cause || $mode == --persistent || $mode == --optimized || $mode == --targeted || $mode == --split-first ]]; then
+        if [[ $mode == --root-cause || $mode == --persistent || $mode == --optimized || $mode == --targeted || $mode == --split-first || $mode == --mix-ccu ]]; then
             grep '^LIFetchV2 library=' "$run/$key.log"
             grep '^TRANSPORT ' "$run/$key.log" || true
         fi
-        if [[ $mode == --persistent || $mode == --optimized || $mode == --targeted || $mode == --split-first ]]; then grep '^CAPTURE ' "$run/$key.log"; fi
+        if [[ $mode == --persistent || $mode == --optimized || $mode == --targeted || $mode == --split-first || $mode == --mix-ccu ]]; then grep '^CAPTURE ' "$run/$key.log"; fi
     else
         rc=$?
         if [[ $cpu_pull_seed == ON ]]; then
@@ -375,7 +385,9 @@ for key in "${arms[@]}"; do
     fi
 done
 stage=compare
-if [[ $mode == --split-first ]]; then
+if [[ $mode == --mix-ccu ]]; then
+    compare_args=(compare-mix-ccu "${records[@]}" --out "$run/compare.json")
+elif [[ $mode == --split-first ]]; then
     compare_args=(compare-split-first "${records[@]}" --out "$run/compare.json")
 elif [[ $mode == --targeted ]]; then
     compare_args=(compare-targeted "${records[@]}" --out "$run/compare.json")

@@ -20,6 +20,9 @@ struct QLITilingData {
 #include "lidu.h"
 #include "simt_api/asc_simt.h"
 #include "simt_api/device_atomic_functions.h"
+#if defined(LIFETCH_V2_MIX_CCU)
+#include "kvaf_ccu_mix_device.h"
+#endif
 
 namespace {
 constexpr uint32_t kQueries = 4;
@@ -30,6 +33,21 @@ __aicore__ inline uint32_t Shorter(uint32_t a, uint32_t b) {
 
 #include "post_group.h"
 #include "fetch_group.h"
+#if defined(LIFETCH_V2_MIX_CCU)
+__aicore__ inline void ResolveRounds(const __gm__ lifetchv2::RoundExportBinding* table,
+    const __gm__ kvaf::ccu::CcuResolveArgs* args, uint32_t rounds, uint32_t lane) {
+    for (uint32_t i = 0; i < rounds; ++i) {
+        const auto gather = reinterpret_cast<const __gm__ lifetchv2::GatherBindings*>(table[i].gather);
+        const auto ready = table[i].ready;
+        const auto a = kvaf_ccu_aiv::LoadMixArgs(args + i);
+        const bool singleList = !SplitsExportList(table, i, i + 1, rounds);
+        const bool matches = singleList && gather && a.miss_count == gather->count &&
+            a.indices == gather->indices && a.offsets == gather->offsets &&
+            a.output_indices == gather->outputIndices && a.request_capacity == gather->capacity;
+        kvaf_ccu_aiv::ResolveMixRound(a, lane, ready, matches);
+    }
+}
+#endif
 }  // namespace
 #endif
 
@@ -41,6 +59,15 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     using namespace AscendC;
     const bool perRoundGather = (endRound & lifetchv2::kPerRoundGather) != 0;
     endRound &= ~lifetchv2::kPerRoundGather;
+#if defined(LIFETCH_V2_MIX_CCU)
+    const bool mixCcu = (endRound & lifetchv2::kMixCcu) != 0;
+    endRound &= ~lifetchv2::kMixCcu;
+    const auto mixArgs = mixCcu ? reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(fetchBindings) : nullptr;
+    if (mixCcu) {
+        if (!perRoundGather || !mixArgs || fetchAivs != 2 || firstRound) return;
+        fetchBindings = nullptr;
+    }
+#endif
     lifetchv2::RoundSchedule schedule;
     if (!lifetchv2::MakeRoundSchedule(batch, batchPerRound, GetBlockNum(), postAivs, schedule, fetchAivs) ||
         firstRound >= endRound || endRound > schedule.RoundCount() ||
@@ -125,6 +152,13 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         const auto fetch = reinterpret_cast<__gm__ const lifetchv2::FetchBindings*>(fetchBindings);
         if (block >= schedule.FirstFetchVector()) {
             const uint32_t lane = block - schedule.FirstFetchVector();
+#if defined(LIFETCH_V2_MIX_CCU)
+            if (mixArgs) {
+                ResolveRounds(reinterpret_cast<const __gm__ lifetchv2::RoundExportBinding*>(gather),
+                    mixArgs, endRound, lane);
+                return;
+            }
+#endif
             if (fetch && lane < fetchAivs) RunFetch(args, fetch, fetchAivs, lane);
         } else if (block >= schedule.FirstPostVector()) {
             const auto owners = reinterpret_cast<__gm__ const lifetchv2::OwnerStateLayout*>(ownerState);

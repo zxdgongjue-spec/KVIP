@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from b16_ccu_probe import Probe, SPLIT_FIRST_ARMS, TARGETED_ARMS, read_ccu_ready, read_graph_order
+from b16_ccu_probe import MIX_CCU_ARMS, MIX_CCU_PATCHES, Probe, SPLIT_FIRST_ARMS, TARGETED_ARMS, read_ccu_ready, read_graph_order
 from reporting import timing_summary
 from test_b16_ccu_probe import audit_records
 import test_b16_persistent_report as stages
@@ -60,7 +60,7 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
         r["diagnostic_samples"] = [stages.stage_sample("ccu-lookahead4" if p.persistent else key,
             50000*j+i*5000, worker_lookahead=p.worker_lookahead, early_resolver_wait=p.early_resolver_wait,
             wide=key.endswith("-wide")) for j in range(5)]
-        if arms == SPLIT_FIRST_ARMS:
+        if arms in (SPLIT_FIRST_ARMS, MIX_CCU_ARMS):
             r.update(split_first=p.split_first, rolling_cke=p.rolling_cke)
             r["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-rolling-cke"] = "f"*64
             if p.split_first:
@@ -68,7 +68,24 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
             if p.uses_ccu:
                 r["ccu_ready"]["rolling_cke"] = int(p.rolling_cke)
                 r["producer_only"] = dict(timing=timing_summary([95+i]*10))
-            if key in ("ccu-lookahead4", "ccu-rolling4"):
+            if arms == MIX_CCU_ARMS:
+                r.update(mix_ccu=p.mix_ccu, fused_tail=p.fused_tail,
+                         fetch_aiv_count=p.fetch_aiv_count, post_aiv_count=16)
+                r["identity"].update(physical_npu="0", device=0)
+                r["identity"]["targeted_sdk_patches_sha256"].update({name: "b"*64 for name in MIX_CCU_PATCHES})
+                if p.uses_ccu:
+                    r["ccu_ready"].update(mix_gate=int(p.mix_ccu), fused_tail=int(p.fused_tail))
+                else:
+                    for sample in r["diagnostic_samples"]:
+                        workers = sample["get_nodes"][0]["workers"]
+                        for worker in range(1, 4):
+                            workers.append(dict(workers[0], worker=worker, reads=0))
+                if p.mix_ccu:
+                    r["graph_order"].update(mix_leases=10, resolver_blocks=2)
+                    for report in r["diagnostic_samples"]:
+                        for node in report["get_nodes"]:
+                            node["resolver_scope"] = "mix_full_leader"
+            elif key in ("ccu-lookahead4", "ccu-rolling4"):
                 chunks = [dict(begin_row=b, end_row=b+4, reads=sum(counts[b:b+4])) for b in range(0, 20, 4)]
                 r["transport_probe"] = dict(ledger_mode="reused" if p.rolling_cke else "captured", same_order=True,
                     ledger_sha256="3"*64, oracle_sha256="4"*64, row_counts=counts, reads=sum(counts),
@@ -191,3 +208,73 @@ def test_head_and_tail_use_each_replay_clock_and_include_empty_joins():
     assert result["last_payload_join"]["median_delta_ticks"] == 20
     assert result["tail_after_last_payload_join"]["median_delta_ticks"] == 6
     assert result["final_join"]["median_delta_ticks"] == 26
+
+
+def test_mix_ccu_archive_and_implementation_evidence(tmp_path, monkeypatch):
+    runner = Path(__file__).with_name("b16_ccu.sh")
+    (tmp_path / "mix-ccu").touch()
+    records = targeted_records(monkeypatch, MIX_CCU_ARMS)
+    for key, record in records.items():
+        (tmp_path / f"{key}.json").write_text(json.dumps(record))
+
+    def compare(command):
+        return subprocess.run(["bash", str(runner), command, str(tmp_path)], capture_output=True, text=True,
+                              env=dict(os.environ, PEER_REPLAY_PYTHON=sys.executable))
+
+    for command in ("--compare", "--resume"):
+        proc = compare(command)
+        assert proc.returncode == 0, proc.stderr
+        assert "MIX_CCU_PLAN arm=ccu-mix4 first_score_aivs=64 later_score_aivs=46 post_aivs=16 mix_resolver_aivs=2" in proc.stdout
+        assert "MIX_CCU_WINDOW arm=ccu-mix4 reference=ccu-split-first4" in proc.stdout
+        assert "MIX_CCU_TIMELINE arm=ccu-mix4-tail-rolling reference=ccu-mix4-tail " in proc.stdout
+        assert "beat_all=ccu-split-first4,ccu-mix4,ccu-mix4-tail,ccu-mix4-tail-rolling" in proc.stdout
+        assert "reads=14499 logical_output_match=MATCH correctness=PASS" in proc.stdout
+    report = json.loads((tmp_path / "compare.json").read_text())["mix_ccu"]
+    assert report["configured_gates"]["ccu-mix4"] == ["mix_resolver_to_ccu"] * 5
+    assert report["geometry"]["historical-aiv"]["later_score_aivs"] == 44
+    assert report["geometry"]["ccu-lookahead4"]["first_score_aivs"] == 62
+    assert report["geometry"]["ccu-lookahead4"]["later_score_aivs"] == 46
+    assert report["comparisons"]["ccu-mix4-tail"]["ccu-mix4"]["delta_p50_us"] == pytest.approx(-10)
+
+    path = tmp_path / "ccu-mix4-tail-rolling.json"
+    for section, key, value, expected in [
+            ("graph_order", "mix_leases", 9, "GRAPH_MIX"),
+            ("ccu_ready", "mix_gate", 0, "READY.mix_gate"),
+            ("ccu_ready", "fused_tail", 0, "READY.fused_tail"),
+            ("identity", "physical_npu", "4", "identity.physical_npu")]:
+        bad = deepcopy(records["ccu-mix4-tail-rolling"])
+        bad[section][key] = value
+        path.write_text(json.dumps(bad))
+        assert expected in compare("--compare").stderr
+    bad = deepcopy(records["ccu-mix4-tail-rolling"])
+    bad["diagnostic_samples"][0]["producer_stages"]["score_shards"][4]["aiv"] = 46
+    path.write_text(json.dumps(bad))
+    assert "score shard outside" in compare("--resume").stderr
+
+
+def test_mix_ccu_requires_five_native_leases_per_capture_and_transport_flags(tmp_path):
+    log = tmp_path / "arm.log"
+    key = "ccu-mix4-tail"
+    order = "[KVAF_CCU] GRAPH_ORDER disjoint_worker_lookahead=0 workers=4\n"
+    lease = "[KVAF_CCU] GRAPH_MIX resolver_blocks=2 workers=4 wave_reads=64\n"
+    ready = ("[KVAF_CCU] READY mode=loop resolver=aiv workers=4 aiv_cores=2 wave_reads=64 "
+             "prime_waves=8 pipeline=1 sq_wqe_blocks=512 sq_depth=128 cq_depth=256 "
+             "mix_gate=1 fused_tail=1 rolling_cke=0\n")
+    log.write_text(ready + (order + lease) * 10)
+    observed = read_graph_order(log, key, Probe(key))
+    assert observed["mix_leases"] == 10 and observed["resolver_blocks"] == 2
+    flags = Probe(key).microcode_flags(False, True)
+    assert flags == dict(mix_gate=True, fused_tail=True, rolling_cke=False)
+    assert Probe("ccu-mix4").microcode_flags(False, True) == dict(mix_gate=True, fused_tail=False, rolling_cke=False)
+    assert all(Probe("ccu-mix4-tail-rolling").microcode_flags(False, True).values())
+    assert all(not any(Probe(k).microcode_flags(False, True).values()) for k in MIX_CCU_ARMS[:4])
+    assert read_ccu_ready(log, key, uses_ccu=True, **flags)["mix_gate"] == 1
+    with pytest.raises(ValueError, match="GRAPH_MIX"):
+        read_graph_order(log, "ccu-split-first4", Probe("ccu-split-first4"))
+    log.write_text(ready + ready.replace("fused_tail=1", "fused_tail=0"))
+    with pytest.raises(ValueError, match="READY.fused_tail"):
+        read_ccu_ready(log, key, uses_ccu=True, **flags)
+    for broken in [(order+lease)*9, (order+lease)*10 + lease, (order+lease.replace("blocks=2", "blocks=4"))*10]:
+        log.write_text(broken)
+        with pytest.raises(ValueError, match="GRAPH_MIX"):
+            read_graph_order(log, key, Probe(key))

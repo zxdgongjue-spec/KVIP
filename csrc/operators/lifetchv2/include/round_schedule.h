@@ -19,6 +19,7 @@ constexpr uint32_t kReadyWords = 16;  // One cache line per scoring AIV.
 // The persistent host entry marks the existing MIX end-round argument. Legal
 // round numbers fit in [1, kMaxBatch]. Older callers pass an ordinary end round.
 constexpr uint32_t kPerRoundGather = uint32_t{1} << 31;
+constexpr uint32_t kMixCcu = uint32_t{1} << 30;
 
 struct RoundSchedule {
     uint32_t batch;

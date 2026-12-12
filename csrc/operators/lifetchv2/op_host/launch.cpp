@@ -21,7 +21,9 @@ extern "C" uint32_t lifetch_v2_binding_words() {
 static int LaunchModel(
     void* stream, void* bindings, void* gather, void* ownerState, void* query, void* weights,
     void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride, uint32_t tailStride, uint32_t batch,
-    uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs, bool exportOnly, uint32_t firstRound, uint32_t roundCount, void* rowCountPointers = nullptr, bool perRoundGather = false) {
+    uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs,
+    bool exportOnly, uint32_t firstRound, uint32_t roundCount, void* rowCountPointers = nullptr,
+    bool perRoundGather = false, void* mixArgs = nullptr) {
     lifetchv2::RoundSchedule schedule;
     if ((rowSources && (!query || !weights || !scale || !pages || weightStride < 32 || !pageStride)) || tailStride < 2 || !bindings || !history || history % 128 || history > 524288 || cubeCores > 32 ||
         (exportOnly ? (!gather || fetch || fetchAivs > 48) : (!fetch || !fetchAivs || fetchAivs > 48)) ||
@@ -47,8 +49,9 @@ static int LaunchModel(
     }
     return static_cast<int>(aclrtlaunch_lifetch_v2(
         cubeCores, stream, bindings, gather, ownerState, batch, batchPerRound, history, postAivs,
-        query, weights, scale, pages, rowSources, weightStride, pageStride, tailStride, fetch, fetchAivs,
-        firstRound, perRoundGather ? endRound | lifetchv2::kPerRoundGather : endRound));
+        query, weights, scale, pages, rowSources, weightStride, pageStride, tailStride,
+        mixArgs ? mixArgs : fetch, fetchAivs, firstRound, endRound |
+        (perRoundGather ? lifetchv2::kPerRoundGather : 0U) | (mixArgs ? lifetchv2::kMixCcu : 0U)));
 }
 
 extern "C" int lifetch_v2_launch_model_fetch(
@@ -111,6 +114,34 @@ extern "C" int lifetch_v2_launch_model_export_persistent(
         weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs,
         fetch, fetchAivs, true, 0, 0, rowCountPointers, true);
 }
+
+#if defined(LIFETCH_V2_MIX_CCU)
+extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_mix_ccu(
+    uint32_t blockDim, void* stream, void* mixArgs, void* ready);
+
+// Enqueue before the graph forks to the CCU streams on every replay.
+extern "C" int lifetch_v2_reset_mix_ccu(void* stream, void* mixArgs, void* ready, uint32_t rounds) {
+    if (!mixArgs || reinterpret_cast<uintptr_t>(mixArgs) % alignof(uint64_t) ||
+        !ready || reinterpret_cast<uintptr_t>(ready) % 128 || !rounds || rounds > lifetchv2::kMaxBatch)
+        return ACL_ERROR_INVALID_PARAM;
+    return static_cast<int>(aclrtlaunch_lifetch_v2_reset_mix_ccu(rounds, stream, mixArgs, ready));
+}
+
+// mixArgs contains one device CcuResolveArgs per round, backed by distinct
+// graph leases. The two final AIVs switch from first-round score to resolve.
+extern "C" int lifetch_v2_launch_model_export_mix_ccu(
+    void* stream, void* bindings, void* roundGathers, void* ownerState, void* query, void* weights,
+    void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride,
+    uint32_t tailStride, uint32_t batch, uint32_t batchPerRound, uint32_t history,
+    uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs, void* rowCountPointers,
+    void* mixArgs) {
+    if (!mixArgs || reinterpret_cast<uintptr_t>(mixArgs) % alignof(uint64_t) || fetchAivs != 2)
+        return ACL_ERROR_INVALID_PARAM;
+    return LaunchModel(stream, bindings, roundGathers, ownerState, query, weights, scale, pages, rowSources,
+        weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs,
+        fetch, fetchAivs, true, 0, 0, rowCountPointers, true, mixArgs);
+}
+#endif
 
 // Both endpoints must fall between GET lists in the immutable full-batch table.
 // Only the segment starting at round zero resets the shared row state and counts.

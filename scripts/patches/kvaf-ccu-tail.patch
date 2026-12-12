@@ -1,0 +1,585 @@
+diff --git a/access_operator/include/ccu/ccu_v1_isa.h b/access_operator/include/ccu/ccu_v1_isa.h
+index 098bc99b4aff0a35c38caf9c0b69de6bdc1c7b43..d14baec5451cdbf9afdc1b04b3de44f8929c2ce1 100644
+--- a/access_operator/include/ccu/ccu_v1_isa.h
++++ b/access_operator/include/ccu/ccu_v1_isa.h
+@@ -525,12 +525,14 @@ inline constexpr bool LoopParallelRemTailEnabled(std::uint32_t wave_reads,
+ 
+ // Exact instruction count emitted by BuildLoopBatchReadProgram for one worker.
+ inline constexpr std::uint32_t LoopProgramInstructionCount(
+-    std::uint32_t wave_reads, bool parallel_rem_tail = true, bool rolling_cke = false) {
++    std::uint32_t wave_reads, bool parallel_rem_tail = true, bool rolling_cke = false,
++    bool fused_tail = false, bool mix_gate = false) {
+   const std::uint32_t c = LoopCkesPerBank(wave_reads);
+   const bool has_sub = LoopSubWaveReads(wave_reads) > 0U;
+   const std::uint32_t rem_groups = LoopRemTailGroupCount(wave_reads);
+   const std::uint32_t rem_max_reads = LoopRemTailMaxReads(wave_reads);
+-  const std::uint32_t prologue = 23U + (has_sub ? 1U : 0U) + (rem_groups > 0U ? 1U : 0U);
++  const std::uint32_t prologue = 23U + (has_sub ? 1U : 0U) + (rem_groups > 0U ? 1U : 0U) +
++                                 (mix_gate ? 10U : 0U);
+   const std::uint32_t priming = 4U;
+   // Rolling mode seeds both banks, drops the active-bank flag and conditional
+   // drain, and clears both banks on the three exit paths (odd, even, abort).
+@@ -542,6 +544,18 @@ inline constexpr std::uint32_t LoopProgramInstructionCount(
+           ? (4U + (parallel_rem_tail ? 5U : 3U) * rem_groups + 3U * rem_max_reads)
+           : 0U;
+   const std::uint32_t epilogue = 4U;
++  if (fused_tail) {
++    // Two symmetric endings reuse the idle bank while the final bank is live.
++    // Each prefetches two regions, issues <=3 subwaves and <=4 remainder
++    // groups, then drains them. The even ending also handles no full waves.
++    constexpr std::uint32_t prefetch = 6U;
++    constexpr std::uint32_t issue_sub = 3U + 3U * 16U * 3U + 4U;
++    constexpr std::uint32_t issue_rem = 3U + 4U * 2U + 15U * 3U;
++    constexpr std::uint32_t drain_sub = 2U + 3U + 4U;
++    constexpr std::uint32_t drain_rem = 2U + 4U * 3U;
++    return prologue + priming + loop_and_drains + epilogue + 2U +
++           2U * (prefetch + issue_sub + issue_rem + drain_sub + drain_rem);
++  }
+   return prologue + priming + loop_and_drains + sub16 + rem + epilogue;
+ }
+ 
+@@ -649,6 +663,8 @@ struct LoopBatchReadProgram {
+   std::uint32_t gsa_tier{0};  // 1: disjoint across banks, 2: disjoint per wave, 3: rotating
+   bool parallel_rem_tail{false};
+   bool rolling_cke{false};
++  bool fused_tail{false};
++  bool mix_gate{false};
+   std::uint32_t used_xns{0};
+   std::uint32_t used_gsas{0};
+   std::uint32_t used_ckes{0};
+@@ -657,9 +673,13 @@ struct LoopBatchReadProgram {
+   std::vector<Instruction> instructions;
+ };
+ 
++inline constexpr bool ValidLoopMixGate(bool enabled, std::uint64_t wait, std::uint64_t addr) {
++  return wait == 0U ? addr == 0U : enabled && wait == 1U && addr != 0U && addr % 64U == 0U;
++}
++
+ // Builds the static Route 2 P2 header-driven double-buffered Xn-prefetch loop
+ // program with batched sub-16 + binary-decomposed remainder tail for one worker.
+-// SQE args layout (7 of 13 slots — fixed per-worker header VA enables zero-D2H
++// SQE args layout (7 or 9 of 13 slots — fixed per-worker header VA enables zero-D2H
+ // launch from AIV SIMT or AICPU resolvers as well as Host resolver):
+ //   args[0] = dst_hbm_token        -> Xn[base + 0]
+ //   args[1] = src_cpu_token        -> Xn[base + 1]
+@@ -668,6 +688,8 @@ struct LoopBatchReadProgram {
+ //   args[4] = desc_hbm_token       -> Xn[base + 3]
+ //   args[5] = ccu_res_token        -> Xn[base + 4]
+ //   args[6] = want_witness (0/1)   -> Xn[base + 5]
++//   args[7] = wait for MIX (0/1)   -> Xn[base + 13] (optional)
++//   args[8] = MIX gate VA in descriptor MR, or zero if skipped
+ //
+ // 64-byte worker header in HBM (CcuWorkerHeader, pulled into Xn[base + 16..23]):
+ //   [0] wave_desc_hbm_va   -> Xn[base + 16] -> GSA[base + 3]
+@@ -677,10 +699,10 @@ struct LoopBatchReadProgram {
+ //   [4] rem_desc_hbm_va    -> Xn[base + 20] -> GSA[base + 5]
+ //   [5] has_rem_tail       -> Xn[base + 21]
+ //   [6] active_reads       -> Xn[base + 22]
+-//   [7] reserved           -> Xn[base + 23]
++//   [7] stage2_gate_va     -> Xn[base + 23]
+ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+     std::uint32_t wave_reads, std::uint64_t ccu_xn_base_va, const LoopWorkerSlice& slice,
+-    bool rolling_cke = false) {
++    bool rolling_cke = false, bool fused_tail = false, bool mix_gate = false) {
+   if (wave_reads == 0U || wave_reads > kMaxLoopWaveReads) {
+     throw std::invalid_argument("CCU loop wave_reads must be in [1, 128]");
+   }
+@@ -765,8 +787,8 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+           ? (2U * wave_reads)
+           : (gsa_tier == 2U ? std::max<std::uint32_t>(wave_reads, parallel_rem_tail ? rem_max_reads : 0U)
+                             : pairs_avail);
+-  if (rolling_cke && (wave_reads != 64U || gsa_tier != 1U))
+-    throw std::invalid_argument("rolling CKE requires 64 reads and bank-private GSA pairs");
++  if ((rolling_cke || fused_tail) && (wave_reads != 64U || gsa_tier != 1U))
++    throw std::invalid_argument("rolling CKE / fused tail requires 64 reads and bank-private GSA pairs");
+   const std::uint32_t used_gsas = kLoopFixedGsaCount + 2U * used_pairs;
+ 
+   auto read_gsa_dst = [&](std::uint32_t bank, std::uint32_t j) -> std::uint16_t {
+@@ -796,7 +818,8 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+   const std::uint64_t wave_stride_bytes =
+       static_cast<std::uint64_t>(wave_stride_u64s) * kCcuXnStrideBytes;
+   const std::uint64_t sub_load_bytes =
+-      static_cast<std::uint64_t>(kLoopSubWaveRecordU64s) * kCcuXnStrideBytes;
++      static_cast<std::uint64_t>(kLoopSubWaveRecordU64s) * kCcuXnStrideBytes *
++      (fused_tail ? 3U : 1U);
+   const std::uint64_t rem_load_bytes =
+       static_cast<std::uint64_t>(LoopRemTailRecordU64s(wave_reads)) * kCcuXnStrideBytes;
+   // Merged Prologue load pulls CcuWorkerHeader (8 u64s -> Xn[16..23]) plus
+@@ -813,7 +836,7 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+       ccu_xn_base_va + static_cast<std::uint64_t>(xn_buf1_base) * kCcuXnStrideBytes;
+ 
+   std::vector<Instruction> prog;
+-  prog.reserve(LoopProgramInstructionCount(wave_reads, parallel_rem_tail, rolling_cke));
++  prog.reserve(LoopProgramInstructionCount(wave_reads, parallel_rem_tail, rolling_cke, fused_tail, mix_gate));
+ 
+   auto current_abs_pc = [&]() -> std::uint16_t {
+     const std::uint32_t abs_pc =
+@@ -868,6 +891,90 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+     prog.push_back(EncodeLoadGsaXn(kGsaWavePtr, kGsaWavePtr, kXnWaveStrideBytes));
+   };
+ 
++  // The final wave has already consumed its Xns. Both prefetch slots are free,
++  // but its GSA/CKE bank may still be live. Reuse only the retired opposite bank
++  // for the tail: <= 64 full + 48 sub + 15 binary READs in flight on this SQ.
++  // Emit both parities to keep the bank choice static in every instruction.
++  auto emit_fused_tail = [&](std::uint32_t last_bank) {
++    const std::uint32_t tail_bank = 1U - last_bank;
++    const auto sub_cke = last_bank ? bank0_cke_base : bank1_cke_base;
++    // Only the last active worker owns a tail. All its sub records precede the
++    // remainder and the 320-word allowance in CcuDescriptorBufferMinU64s.
++    // The fixed 99-word load fits in the 129-word Xn slot. Follow has_more
++    // strictly, so unused words (possibly stale from a prior replay) are inert.
++    auto prefetch = [&](std::uint16_t present, std::uint16_t dst, std::uint16_t src,
++                        std::uint16_t bytes, std::uint16_t done) {
++      const auto skip = emit_jump_placeholder(present, 1U);
++      prog.push_back(EncodeTransLocMemToLocMem(dst, kXnCcuResToken, src, kXnDescToken,
++                                              bytes, slice.loop_channel_id, done, 1U, 0U, 0U, true));
++      patch_jump(skip, current_abs_pc());
++    };
++    prefetch(kXnHasSubWaves, kGsaXnBuf0Va, kGsaSubPtr, kXnSubLoadBytes, kLoadCke0);
++    prefetch(kXnHasRemTail, kGsaXnBuf1Va, kGsaRemPtr, kXnRemLoadBytes, kLoadCke1);
++
++    auto issue = [&](std::uint16_t pair, std::uint32_t slot, std::uint16_t done, std::uint32_t bit) {
++      const auto dst = read_gsa_dst(tail_bank, slot);
++      const auto src = read_gsa_src(tail_bank, slot);
++      prog.push_back(EncodeLoadGsaXn(dst, kGsaZero, pair));
++      prog.push_back(EncodeLoadGsaXn(src, kGsaZero, static_cast<std::uint16_t>(pair + 1U)));
++      prog.push_back(EncodeTransRmtMemToLocMem(dst, kXnDstToken, src, kXnSrcToken, kXnTokenBytes,
++                                               slice.data_channel_id, done,
++                                               static_cast<std::uint16_t>(1U << bit)));
++    };
++    auto subwaves = [&](bool drain) {
++      std::array<std::size_t, 3> exits{};
++      exits[0] = emit_jump_placeholder(kXnHasSubWaves, 1U);
++      if (!drain) prog.push_back(EncodeSetCke(0U, 0U, kLoadCke0, 1U, true));
++      for (std::uint32_t group = 0U; group < 3U; ++group) {
++        const auto base = xn_buf0_base + group * kLoopSubWaveRecordU64s;
++        const auto done = static_cast<std::uint16_t>(sub_cke + group);
++        if (drain) {
++          prog.push_back(EncodeSetCke(0U, 0U, done, 0xFFFFU, true));
++        } else {
++          for (std::uint32_t j = 0U; j < 16U; ++j) {
++            issue(static_cast<std::uint16_t>(base + 2U * j), 16U * group + j, done, j);
++          }
++        }
++        if (group < 2U) {
++          exits[group + 1U] = emit_jump_placeholder(static_cast<std::uint16_t>(base + 32U), 1U);
++        }
++      }
++      for (auto exit : exits) patch_jump(exit, current_abs_pc());
++    };
++    auto remainder = [&](bool drain) {
++      const auto skip_all = emit_jump_placeholder(kXnHasRemTail, 1U);
++      if (!drain) prog.push_back(EncodeSetCke(0U, 0U, kLoadCke1, 1U, true));
++      for (std::uint32_t group = 0U; group < rem_groups; ++group) {
++        const auto flag = static_cast<std::uint16_t>(xn_buf1_base + 2U * rem_max_reads + group);
++        const auto skip = emit_jump_placeholder(flag, 1U);
++        const auto done = static_cast<std::uint16_t>(kTailCkeBase + group);
++        const std::uint32_t count = 1U << group;
++        if (drain) {
++          const auto mask = static_cast<std::uint16_t>((1U << count) - 1U);
++          prog.push_back(EncodeSetCke(0U, 0U, done, mask, true));
++        } else {
++          for (std::uint32_t j = 0U; j < count; ++j) {
++            const auto pair = count - 1U + j;
++            issue(static_cast<std::uint16_t>(xn_buf1_base + 2U * pair), 48U + pair, done, j);
++          }
++        }
++        patch_jump(skip, current_abs_pc());
++      }
++      patch_jump(skip_all, current_abs_pc());
++    };
++    subwaves(false);
++    remainder(false);
++    if (last_bank) {
++      emit_bank_masks(bank1_cke_base);
++    } else {
++      const auto no_full = emit_jump_placeholder(kXnHasFullWaves, 1U);
++      emit_bank_masks(bank0_cke_base);
++      patch_jump(no_full, current_abs_pc());
++    }
++    subwaves(true);
++    remainder(true);
++  };
++
+   // === MERGED PROLOGUE ===
+   // Single blocking loopback DMA pulls CcuWorkerHeader (Xn[base+16..23]) AND
+   // inline Wave 0 (Xn_buf_0) together, saving one full loopback RTT per call.
+@@ -881,6 +988,24 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+ 
+   prog.push_back(EncodeLoadImdToXn(kXnZero, 0U));
+   prog.push_back(EncodeLoadImdToGsa(kGsaZero, 0U));
++  if (mix_gate) {
++    // Captured MIX writes the whole descriptor list and releases its gate
++    // last, including on empty/error. Never fetch a header before release.
++    // Ordinary leases and eager warmup have a zero flag and skip this poll.
++    prog.push_back(EncodeLoadSqeArgsToXn(kXnGateVal, 7U));
++    const auto skip = emit_jump_placeholder(kXnGateVal, 1U);
++    prog.push_back(EncodeLoadSqeArgsToGsa(kGsaSubPtr, 8U));
++    prog.push_back(EncodeLoadImdToGsa(kGsaXnHdrVa, xn_gate_va));
++    prog.push_back(EncodeLoadImdToXn(kXnGateLoadBytes, kCcuXnStrideBytes));
++    const auto poll_pc = current_abs_pc();
++    prog.push_back(EncodeTransLocMemToLocMem(
++        kGsaXnHdrVa, kXnCcuResToken, kGsaSubPtr, kXnDescToken, kXnGateLoadBytes,
++        slice.loop_channel_id, kLoadCke0, 1U, 0U, 0U, true));
++    prog.push_back(EncodeSetCke(0U, 0U, kLoadCke0, 1U, true));
++    prog.push_back(EncodeLoadImdToXn(kXnJumpPc, poll_pc));
++    prog.push_back(EncodeJump(kXnJumpPc, kXnGateVal, kLoopGateReady));
++    patch_jump(skip, current_abs_pc());
++  }
+   prog.push_back(EncodeLoadImdToGsa(kGsaXnHdrVa, xn_hdr_va));
+   prog.push_back(EncodeLoadImdToXn(kXnHdrLoadBytes, prologue_load_bytes));
+   prog.push_back(EncodeTransLocMemToLocMem(
+@@ -959,7 +1084,12 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+   // Last even wave. In rolling mode the prior odd bank may still be live.
+   patch_jump(jmp_drain_bank0, current_abs_pc());
+   if (rolling_cke) emit_bank_masks(bank1_cke_base);
+-  emit_bank_masks(bank0_cke_base);
++  if (fused_tail) {
++    patch_jump(jmp_no_full_waves, current_abs_pc());
++    emit_fused_tail(0U);
++  } else {
++    emit_bank_masks(bank0_cke_base);
++  }
+   const std::size_t jmp_after_drain_bank0 = emit_jump_placeholder(kXnZero, 1U);
+ 
+   // Cold Stage-2 Gate block (reached ONLY when has_more1_xn != 1):
+@@ -994,14 +1124,18 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+   // Last odd wave. Drain the earlier even bank before entering the tail.
+   patch_jump(jmp_drain_bank1, current_abs_pc());
+   if (rolling_cke) emit_bank_masks(bank0_cke_base);
+-  emit_bank_masks(bank1_cke_base);
++  if (fused_tail) {
++    emit_fused_tail(1U);
++  } else {
++    emit_bank_masks(bank1_cke_base);
++  }
+ 
+   // === TAIL STAGE A: SUB-WAVE BATCHED LOOP (16 READs/batch, when W > 16) ===
+   const std::uint16_t tail_entry_pc = current_abs_pc();
+-  patch_jump(jmp_no_full_waves, tail_entry_pc);
++  if (!fused_tail) patch_jump(jmp_no_full_waves, tail_entry_pc);
+   patch_jump(jmp_after_drain_bank0, tail_entry_pc);
+ 
+-  if (sub_width > 0U) {
++  if (!fused_tail && sub_width > 0U) {
+     const std::size_t jmp_no_sub_waves = emit_jump_placeholder(kXnHasSubWaves, 1U);
+     const std::uint16_t sub_loop_pc = current_abs_pc();
+     prog.push_back(EncodeTransLocMemToLocMem(
+@@ -1027,7 +1161,7 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+   }
+ 
+   // === TAIL STAGE B: BINARY-DECOMPOSED REMAINDER (1..15 READs in ONE DMA) ===
+-  if (rem_groups > 0U) {
++  if (!fused_tail && rem_groups > 0U) {
+     const std::size_t jmp_no_rem_tail = emit_jump_placeholder(kXnHasRemTail, 1U);
+     prog.push_back(EncodeTransLocMemToLocMem(
+         kGsaXnBuf0Va, kXnCcuResToken, kGsaRemPtr, kXnDescToken, kXnRemLoadBytes,
+@@ -1113,6 +1247,8 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+   out.gsa_tier = gsa_tier;
+   out.parallel_rem_tail = parallel_rem_tail;
+   out.rolling_cke = rolling_cke;
++  out.fused_tail = fused_tail;
++  out.mix_gate = mix_gate;
+   out.used_xns = required_xns;
+   out.used_gsas = used_gsas;
+   out.used_ckes = required_ckes;
+diff --git a/access_operator/transports/ccu/ccu_transport.cc b/access_operator/transports/ccu/ccu_transport.cc
+index 8d4f84cb8939da122ee171e978039ee5909fb2ca..cc8d7501ae826aed9c5379b94bf0be7cb561216f 100644
+--- a/access_operator/transports/ccu/ccu_transport.cc
++++ b/access_operator/transports/ccu/ccu_transport.cc
+@@ -294,6 +294,14 @@ Status CcuTransport::ParseEnvironmentKnobs(std::uint32_t* requested_reads_per_mi
+   if (!s.ok()) return s;
+   if (rolling_cke_ && exec_mode_ != CcuExecMode::kLoop)
+     return Status::InvalidArgument("KVAF_CCU_ROLLING_CKE requires loop mode");
++  s = ParseEnvBool("KVAF_CCU_FUSED_TAIL", false, &fused_tail_);
++  if (!s.ok()) return s;
++  if (fused_tail_ && exec_mode_ != CcuExecMode::kLoop)
++    return Status::InvalidArgument("KVAF_CCU_FUSED_TAIL requires loop mode");
++  s = ParseEnvBool("KVAF_CCU_MIX_GATE", false, &mix_gate_);
++  if (!s.ok()) return s;
++  if (mix_gate_ && exec_mode_ != CcuExecMode::kLoop)
++    return Status::InvalidArgument("KVAF_CCU_MIX_GATE requires loop mode");
+   s = ParseEnvUint32("KVAF_CCU_PIPELINE_PRIME_WAVES", 8U, &pipeline_prime_waves_);
+   if (!s.ok()) return s;
+   if (pipeline_prime_waves_ < 2U || pipeline_prime_waves_ > 64U ||
+@@ -953,9 +961,10 @@ Status CcuTransport::Initialize(const RemoteRegionDesc& remote_region) {
+     const std::uint32_t xns_per_worker = LoopRequiredXns(loop_wave_reads_);
+     const std::uint32_t gsa_per_worker = caps_.gsa_num / worker_count_;
+     const std::uint32_t ckes_per_worker = LoopRequiredCkes(loop_wave_reads_);
+-    if (rolling_cke_ && (worker_count_ != 4U || loop_wave_reads_ != 64U || sq_depth < 128U ||
+-                         gsa_per_worker < kLoopFixedGsaCount + 4U * loop_wave_reads_)) {
+-      return fail(Status::InvalidArgument("rolling CKE requires four workers, 64 READs/wave, "
++    if ((rolling_cke_ || fused_tail_) &&
++        (worker_count_ != 4U || loop_wave_reads_ != 64U || sq_depth < 128U ||
++         gsa_per_worker < kLoopFixedGsaCount + 4U * loop_wave_reads_)) {
++      return fail(Status::InvalidArgument("rolling CKE / fused tail requires four workers, 64 READs/wave, "
+                                           "bank-private GSA pairs and at least 128 SQ entries"));
+     }
+     loop_programs_.clear();
+@@ -975,7 +984,8 @@ Status CcuTransport::Initialize(const RemoteRegionDesc& remote_region) {
+         slice.base_instruction_id = static_cast<std::uint16_t>(inst_cursor);
+         slice.gsa_budget = gsa_per_worker;
+         LoopBatchReadProgram prog = BuildLoopBatchReadProgram(
+-            loop_wave_reads_, base_.resource_address + kCcuXnOffsetBytes, slice, rolling_cke_);
++            loop_wave_reads_, base_.resource_address + kCcuXnOffsetBytes, slice,
++            rolling_cke_, fused_tail_, mix_gate_);
+         inst_cursor += static_cast<std::uint32_t>(prog.instructions.size());
+         total_loop_xns_ += prog.used_xns;
+         total_loop_gsas_ += prog.used_gsas;
+@@ -1282,13 +1292,16 @@ Status CcuTransport::Initialize(const RemoteRegionDesc& remote_region) {
+                                       : (resolver_mode_ == CcuResolverMode::kAicpu ? "aicpu" : "host");
+       std::fprintf(stderr,
+                    " resolver=%s aiv_cores=%u aicpu_workers=%u wave_reads=%u pipeline=%d "
+-                   "prime_waves=%u gsa_tier=%u parallel_rem=%d rolling_cke=%d total_xns=%u total_gsas=%u "
++                   "prime_waves=%u gsa_tier=%u parallel_rem=%d rolling_cke=%d fused_tail=%d mix_gate=%d "
++                   "total_xns=%u total_gsas=%u "
+                    "total_ckes=%u loop_ch=%u loop_fe=%u loop_tpn=%u loop_shared_ctx=%d\n",
+                    resolver_name, aiv_resolver_cores_, aicpu_resolver_workers_,
+                    loop_wave_reads_, static_cast<int>(pipeline_enabled_), pipeline_prime_waves_,
+                    loop_programs_[0].gsa_tier,
+                    static_cast<int>(loop_programs_[0].parallel_rem_tail),
+                    static_cast<int>(loop_programs_[0].rolling_cke),
++                   static_cast<int>(loop_programs_[0].fused_tail),
++                   static_cast<int>(loop_programs_[0].mix_gate),
+                    total_loop_xns_, total_loop_gsas_, total_loop_ckes_,
+                    static_cast<unsigned>(loop_channel_id_), loop_fe_id_, loop_tpn,
+                    static_cast<int>(!owns_loop_ra_ctx_));
+@@ -1533,6 +1546,9 @@ Status CcuTransport::LaunchLoopMission(std::uint32_t worker_idx,
+     return Status::InvalidArgument("invalid CCU loop mission launch parameters");
+   }
+ 
++  if (!ValidLoopMixGate(loop_programs_[worker_idx].mix_gate, args[7], args[8])) {
++    return Status::InvalidArgument("invalid or unsupported CCU loop MIX gate");
++  }
+   const ProgramSlot& slot = loop_programs_[worker_idx].slot;
+   RtCcuTaskInfo task{};
+   task.die_id = static_cast<std::uint8_t>(die_id_);
+diff --git a/access_operator/transports/ccu/ccu_transport.h b/access_operator/transports/ccu/ccu_transport.h
+index 356eca3d25b63518b487ce3fbec0690a0902563b..a898ff3d8a27032111c0240ddf3652f2939c2ee7 100644
+--- a/access_operator/transports/ccu/ccu_transport.h
++++ b/access_operator/transports/ccu/ccu_transport.h
+@@ -75,6 +75,7 @@ class CcuTransport {
+   std::uint32_t sq_wqe_blocks() const { return sq_wqe_blocks_; }
+   std::uint32_t wave_missions() const { return wave_missions_; }
+   bool pipeline_enabled() const { return pipeline_enabled_; }
++  bool mix_gate_enabled() const { return mix_gate_; }
+   std::uint32_t pipeline_prime_waves() const { return pipeline_prime_waves_; }
+   bool witness_check_enabled() const { return witness_check_enabled_; }
+   bool force_device_table() const { return force_device_table_; }
+@@ -237,6 +238,8 @@ class CcuTransport {
+   std::uint32_t wave_missions_{0};
+   bool pipeline_enabled_{false};
+   bool rolling_cke_{false};
++  bool fused_tail_{false};
++  bool mix_gate_{false};
+   std::uint32_t pipeline_prime_waves_{8U};
+   bool witness_check_enabled_{false};
+   bool force_device_table_{false};
+diff --git a/tests/ccu_v1_isa_test.cc b/tests/ccu_v1_isa_test.cc
+index fbc165f04970bb977d02b33494750f83c2b49013..88851ea02ceaffb27aab2f29424f42ee52d8ebbd 100644
+--- a/tests/ccu_v1_isa_test.cc
++++ b/tests/ccu_v1_isa_test.cc
+@@ -305,11 +305,26 @@ int main() {
+     CHECK(ThrowsInvalidArgument([&] {
+       BuildLoopBatchReadProgram(32U, kCcuXnOffsetBytes, rolling_slice, true);
+     }));
++    CHECK(ThrowsInvalidArgument([&] {
++      BuildLoopBatchReadProgram(32U, kCcuXnOffsetBytes, rolling_slice, false, true);
++    }));
+     --rolling_slice.gsa_budget;
+     CHECK(ThrowsInvalidArgument([&] {
+       BuildLoopBatchReadProgram(64U, kCcuXnOffsetBytes, rolling_slice, true);
+     }));
+ 
++    CHECK(ThrowsInvalidArgument([&] {
++      BuildLoopBatchReadProgram(64U, kCcuXnOffsetBytes, rolling_slice, false, true);
++    }));
++    CHECK(ValidLoopMixGate(false, 0U, 0U));
++    CHECK(ValidLoopMixGate(true, 0U, 0U));
++    CHECK(ValidLoopMixGate(true, 1U, 4096U));
++    CHECK(!ValidLoopMixGate(false, 1U, 4096U));
++    CHECK(!ValidLoopMixGate(true, 0U, 4096U));
++    CHECK(!ValidLoopMixGate(true, 2U, 4096U));
++    CHECK(!ValidLoopMixGate(true, 1U, 0U));
++    CHECK(!ValidLoopMixGate(true, 1U, 4096U + 8U));
++
+     // Verify wave-aligned PartitionLoopReads across boundary counts.
+     {
+       const auto p0 = PartitionLoopReads(0U, 128U, 3U);
+@@ -355,6 +370,7 @@ int main() {
+              (static_cast<std::uint64_t>(ins.words[start_word + 3U]) << 48U);
+     };
+ 
++    enum class MixGate { Off, Bypass, Wait };
+     auto run_ccu_sim = [&](std::uint32_t worker_count, std::uint32_t wave_reads,
+                            std::uint32_t per_worker_gsa, std::uint16_t base_pc,
+                            std::vector<std::uint64_t>& desc_hbm,
+@@ -362,7 +378,9 @@ int main() {
+                            const std::vector<std::vector<SimRead>>& expected_per_worker,
+                            bool want_witness,
+                            std::function<void(std::uint64_t)> on_gate_poll = nullptr,
+-                           bool rolling_cke = false) -> bool {
++                           bool rolling_cke = false, bool fused_tail = false,
++                           MixGate gate = MixGate::Off) -> bool {
++      const bool mix_gate = gate != MixGate::Off;
+       if (expected_per_worker.size() != worker_count) return false;
+       const std::uint16_t loop_ch = static_cast<std::uint16_t>(worker_count);
+       const std::uint32_t xns_per_worker = LoopRequiredXns(wave_reads);
+@@ -385,8 +403,10 @@ int main() {
+         slice.cke_base = static_cast<std::uint16_t>(m * ckes_per_worker);
+         slice.base_instruction_id = static_cast<std::uint16_t>(inst_cursor);
+         slice.gsa_budget = per_worker_gsa;
+-        auto p = BuildLoopBatchReadProgram(wave_reads, kSimXnBase, slice, rolling_cke);
+-        if (p.instructions.size() != LoopProgramInstructionCount(wave_reads, p.parallel_rem_tail, rolling_cke)) {
++        auto p = BuildLoopBatchReadProgram(wave_reads, kSimXnBase, slice, rolling_cke, fused_tail, mix_gate);
++        if (p.rolling_cke != rolling_cke || p.fused_tail != fused_tail || p.mix_gate != mix_gate ||
++            p.instructions.size() != LoopProgramInstructionCount(
++                wave_reads, p.parallel_rem_tail, rolling_cke, fused_tail, mix_gate)) {
+           return false;
+         }
+         inst_cursor += static_cast<std::uint32_t>(p.instructions.size());
+@@ -406,9 +426,19 @@ int main() {
+         a[4] = kSimDescToken;
+         a[5] = kSimCcuResToken;
+         a[6] = want_witness ? 1ULL : 0ULL;
++        if (gate == MixGate::Wait) {
++          a[7] = 1U;
++          a[8] = gate_va;
++        }
+       }
+ 
+       std::uint64_t gate_polls = 0ULL;
++      std::vector<unsigned> mix_polls(worker_count);
++      if (gate == MixGate::Wait) {
++        // For these single-stage fixtures the idle Stage-2 line is the MIX
++        // publication word. No header DMA is legal until publication.
++        desc_hbm[CcuStage2GateOffsetU64(worker_count, wave_reads)] = 0U;
++      }
+ 
+       // Shared die-wide register files (tests strict disjointness across workers).
+       std::vector<std::uint64_t> xn(static_cast<std::size_t>(worker_count) * xns_per_worker,
+@@ -582,6 +612,14 @@ int main() {
+             if (issued_count[m]++ == 2U * wave_reads)
+               inflight_before_third_wave[m] = my_inflight - 1U;
+             peak_worker_inflight[m] = std::max(peak_worker_inflight[m], my_inflight);
++            if (my_inflight > 2U * wave_reads) return false;
++            if (fused_tail && issued_count[m] == expected_per_worker[m].size()) {
++              // All active subwaves and binary groups must coexist with the
++              // final full wave until the last READ has been submitted.
++              const auto tail = issued_count[m] % wave_reads;
++              const auto full = issued_count[m] >= wave_reads ? wave_reads : 0U;
++              if (tail && my_inflight != full + tail) return false;
++            }
+             for (const auto& d : inflight_dmas) {
+               if (d.worker == m) {
+                 ++worker_prefetch_overlaps[m];
+@@ -612,6 +650,19 @@ int main() {
+             if (dst_idx + count_u64 > xn.size() || src_idx + count_u64 > desc_hbm.size()) {
+               return false;
+             }
++            if (mix_gate) {
++              if (src_va == gate_va && len == sizeof(std::uint64_t)) {
++                if (gate != MixGate::Wait) return false;
++                ++mix_polls[m];
++                // Both 0 and 2 must keep the loop waiting. Release after
++                // multiple round trips, with the four workers in lockstep.
++                const auto slot = CcuStage2GateOffsetU64(worker_count, wave_reads);
++                if (mix_polls[m] == 2U) desc_hbm[slot] = 2U;
++                if (mix_polls[m] == 4U) desc_hbm[slot] = 1U;
++              } else if (gate == MixGate::Wait && mix_polls[m] < 4U) {
++                return false;
++              }
++            }
+             if (src_va == gate_va && len == sizeof(std::uint64_t) && on_gate_poll) {
+               ++gate_polls;
+               on_gate_poll(gate_polls);
+@@ -638,6 +689,7 @@ int main() {
+ 
+       // Verify every worker (active or idle) completed its exact slice in exact order.
+       for (std::uint32_t m = 0U; m < worker_count; ++m) {
++        if (mix_polls[m] != (gate == MixGate::Wait ? 4U : 0U)) return false;
+         const auto& exp_slice = expected_per_worker[m];
+         if (worker_completed[m].size() != exp_slice.size()) return false;
+         for (std::size_t i = 0U; i < exp_slice.size(); ++i) {
+@@ -683,7 +735,8 @@ int main() {
+     auto simulate_multi_worker = [&](std::uint32_t worker_count, std::uint32_t wave_reads,
+                                      std::uint32_t per_worker_gsa, std::uint16_t base_pc,
+                                      std::uint32_t total_reads, bool want_witness,
+-                                     bool rolling_cke = false) -> bool {
++                                     bool rolling_cke = false, bool fused_tail = false,
++                                     MixGate gate = MixGate::Off) -> bool {
+       std::vector<SimRead> expected;
+       expected.reserve(total_reads);
+       for (std::uint32_t i = 0U; i < total_reads; ++i) {
+@@ -701,7 +754,8 @@ int main() {
+       const std::uint64_t buf_u64s =
+           CcuDescriptorBufferMinU64s(total_reads, worker_count, wave_reads);
+       if (total_u64s > buf_u64s) return false;
+-      std::vector<std::uint64_t> desc_hbm(static_cast<std::size_t>(buf_u64s), 0ULL);
++      std::vector<std::uint64_t> desc_hbm(static_cast<std::size_t>(buf_u64s),
++                                         fused_tail ? 0xdeadbeefdeadbeefULL : 0ULL);
+ 
+       const std::uint32_t wave_stride_u64s = CcuWaveStrideU64s(wave_reads);
+       const std::uint32_t prologue_slot_u64s = CcuPrologueSlotU64s(wave_reads);
+@@ -765,7 +819,8 @@ int main() {
+       }
+ 
+       return run_ccu_sim(worker_count, wave_reads, per_worker_gsa, base_pc,
+-                         desc_hbm, kSimDescHbmBase, expected_per_worker, want_witness, nullptr, rolling_cke);
++                         desc_hbm, kSimDescHbmBase, expected_per_worker, want_witness,
++                         nullptr, rolling_cke, fused_tail, gate);
+     };
+ 
+     // Single-worker sweep across wave widths (including non-power-of-two W=6) and
+@@ -799,13 +854,31 @@ int main() {
+       CHECK(simulate_multi_worker(4U, 64U, 768U, 16U, n, true, true));
+     }
+ 
++    // Check every remainder and both last-bank parities, including a
++    // no-full-wave worker, the real five B16 groups, and a zero-miss replay.
++    for (bool rolling : {false, true}) {
++      for (unsigned tail = 0U; tail < 64U; ++tail) {
++        for (unsigned full : {0U, 4U, 8U}) {
++          CHECK(simulate_multi_worker(4U, 64U, 768U, 16U, full * 64U + tail,
++                                      false, rolling, true, MixGate::Wait));
++        }
++      }
++      for (auto gate : {MixGate::Off, MixGate::Bypass, MixGate::Wait}) {
++        for (unsigned n : {2953U, 2981U, 2830U, 3271U, 2464U, 14499U, 0U}) {
++          CHECK(simulate_multi_worker(4U, 64U, 768U, 16U, n, true, rolling, true, gate));
++          CHECK(simulate_multi_worker(4U, 64U, 768U, 16U, n, false, rolling, false, gate));
++        }
++      }
++    }
++
+     // 9b. Two-stage pipeline gate simulation:
+     //     (a) Delayed Stage-2 ready (gate: 0 -> 0 -> 1) across P = 2, 4, 8 and
+     //         counts with/without sub16+rem tail; Stage-2 waves remain poisoned
+     //         until gate releases to prove zero premature prefetch!
+     //     (b) Stage-2 abort (gate: 0 -> 2): verifies full payload drain, zero
+     //         invalid reads from Stage-2/tail, and zero leaked CKEs.
+-    for (const bool rolling : {false, true}) {
++    for (const auto& [rolling, fused] : {std::pair{false, false}, std::pair{true, false},
++                                         std::pair{false, true}, std::pair{true, true}}) {
+       for (const std::uint32_t prime_waves : {2U, 4U, 8U}) {
+         for (const std::uint32_t total_reads : {2085U, 2149U, 4096U, 8192U}) {
+           constexpr std::uint32_t kM = 4U;
+@@ -936,7 +1009,7 @@ int main() {
+                   }
+                   desc_ready[gate_offset_u64] = kCcuStage2GateReady;
+                 }
+-              }, rolling));
++              }, rolling, fused));
+           CHECK(!any_s2 || s2_published);
+ 
+           // (b) Stage-2 Abort (release gate=Abort on 6th poll; Stage-2 stays poisoned).
+@@ -964,7 +1037,7 @@ int main() {
+                   if (polls >= 6ULL) {
+                     desc_abort[gate_offset_u64] = kCcuStage2GateAbort;
+                   }
+-                }, rolling));
++                }, rolling, fused));
+           }
+         }
+       }
