@@ -56,14 +56,24 @@ b16_stop_children() {
 }
 
 b16_run_seed_worker() {
-    local folder=$1 seconds=$2 message= read_status=0 status=0
+    local folder=$1 seconds=$2 status=0 worker_status=0
     shift 2
     local request="$folder/seed-request" ack="$folder/seed-ack"
     mkfifo "$request" "$ack" || return 1
     RAGGED_SEED_GUARD_FD=4 B16_SEED_GUARD_WRITE_FD=3 "$@" 3>"$request" 4<"$ack" &
     b16_worker_pid=$!
-    exec 7<"$request" 8>"$ack"
-    rm -f -- "$request" "$ack"
+    # Scope both pipe descriptors to the handshake. The caller may already
+    # own fd 8 (the Post runner saves its terminal there for archive output).
+    b16_seed_handshake "$seconds" "$request" "$ack" 7<"$request" 8>"$ack" || status=$?
+    wait "$b16_worker_pid" || worker_status=$?
+    b16_worker_pid=
+    if ((status)); then return "$status"; fi
+    return "$worker_status"
+}
+
+b16_seed_handshake() {
+    local seconds=$1 message= read_status=0 status=0
+    rm -f -- "$2" "$3"
 
     # A successful worker closes its request pipe on exit. If the CPU pull
     # disposition is unknown, it requests a fence and stays alive for the ACK.
@@ -88,12 +98,7 @@ b16_run_seed_worker() {
         kill -KILL "$b16_worker_pid" 2>/dev/null || true
         if (( read_status > 128 )); then status=124; else status=70; fi
     fi
-    exec 7<&- 8>&-
-    local worker_status=0
-    wait "$b16_worker_pid" || worker_status=$?
-    b16_worker_pid=
-    if ((status)); then return "$status"; fi
-    return "$worker_status"
+    return "$status"
 }
 
 # HCCP maps different failure sites to the same public return code. Only

@@ -13,27 +13,66 @@ import pytest
 GUARD = Path(__file__).parent / "support/b16_seed_guard.sh"
 
 
-def test_success_export_includes_flushed_log_and_no_raw_ledger(tmp_path):
-    runner = (GUARD.parent.parent / "b16_ccu.sh").read_text()
-    setup = runner.split('echo "RUN_LOG=$run/run.log"\n', 1)[1].split("stage=setup", 1)[0]
-    archive = runner.split('echo "COMPLETE RUN_LOG=$run/run.log"\n', 1)[1]
+def test_archive_existing_post_run_without_device_or_recomparison(tmp_path):
+    from b16_ccu_probe import POST_CCU_ARMS
+
+    runner = GUARD.parent.parent / "b16_ccu.sh"
     run = tmp_path / "b16-lifetch-ccu-npu1.xyz123"
     run.mkdir()
-    files = {"post-ccu", "compare.json", "historical-aiv.json", "ccu-post6-stream.json", "trace.json"}
+    files = {"post-ccu", "compare.json", "run.log", "trace.json", *(arm + ".json" for arm in POST_CCU_ARMS)}
     for name in files | {"post6-get.npz", "peer.log"}:
         (run / name).write_text("{}")
-    script = "set -Eeuo pipefail\n" + setup + """
-arms=(historical-aiv ccu-post6-stream)
-extras=(trace.json)
-echo "COMPLETE RUN_LOG=$run/run.log"
-""" + archive
-    result = subprocess.run(["bash", "-c", script], check=True, text=True, capture_output=True,
-                            env=dict(os.environ, mode="--post-ccu", work=str(tmp_path), run=str(run)), timeout=12)
+    (run / "post-ccu").write_text("")
+    (run / "run.log").write_text("COMPLETE RUN_LOG=original\n8: Bad file descriptor\nFAILED stage=compare rc=1\n")
+    env = dict(os.environ, PEER_G2_WORK=str(tmp_path), PEER_REPLAY_PYTHON="/bin/false")
+
+    def recover(folder):
+        return subprocess.run(["bash", str(runner), "--archive", str(folder)], text=True,
+                              capture_output=True, env=env, timeout=12)
+
     path = tmp_path / "ccu-perf-analysis-xyz123.tar.gz"
+    (run / "compare.json").write_text("")
+    assert recover(run).returncode != 0
+    assert not path.exists()
+    (run / "compare.json").write_text('{"saved":true}')
+    result = recover(run.name)
+    assert result.returncode == 0, result.stderr
     assert f"RESULT_ARCHIVE={path}" in result.stdout
     with tarfile.open(path) as bundle:
-        assert set(bundle.getnames()) == files | {"run.log"}
+        assert set(bundle.getnames()) == files
+        for name in files:
+            assert bundle.extractfile(name).read() == (run / name).read_bytes()
+    prior = path.read_bytes()
+    assert recover(run).returncode != 0
+    assert path.read_bytes() == prior
+    assert not list(tmp_path.glob(".ccu-export.*"))
+
+
+def test_post_archive_after_seed_handshakes_restores_saved_terminal(tmp_path):
+    # Keep the actual CLI, tee, peer handshakes and archive code together.
+    # Substitute only the device work and its outputs.
+    runner = GUARD.parent.parent / "b16_ccu.sh"
+    header, body = runner.read_text().split("\nstage=setup\n", 1)
+    script = header + """
+touch "$run/post-ccu"
+echo '{}' >"$run/compare.json"
+for arm in "${post_ccu_arms[@]}"; do
+    b16_run_seed_worker "$run" 2 true >"$run/$arm.log" 2>&1
+    echo '{}' >"$run/$arm.json"
+done
+echo "COMPLETE RUN_LOG=$run/run.log"
+""" + body.split('echo "COMPLETE RUN_LOG=$run/run.log"\n', 1)[1]
+    result = subprocess.run(["bash", "-c", script, str(runner), "--post-ccu", "1"],
+                            check=True, text=True, capture_output=True,
+                            env=dict(os.environ, PEER_G2_WORK=str(tmp_path)), timeout=12)
+    path, = tmp_path.glob("ccu-perf-analysis-*.tar.gz")
+    assert f"RESULT_ARCHIVE={path}" in result.stdout
+    assert "Bad file descriptor" not in result.stdout + result.stderr
+    with tarfile.open(path) as bundle:
         assert b"COMPLETE RUN_LOG=" in bundle.extractfile("run.log").read()
+        assert "trace.json" not in bundle.getnames()
+        assert len(bundle.getnames()) == 17
+    assert not list(tmp_path.glob(".ccu-export.*"))
 
 
 @pytest.mark.parametrize(("outcome", "expected_rc", "peer_alive"), [

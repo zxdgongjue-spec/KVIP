@@ -8,7 +8,7 @@ probe="$support/b16_ccu_probe.py"
 source "$support/b16_seed_guard.sh"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 usage() {
-    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --mix-ccu PHYSICAL_NPU | --post-ccu PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR" >&2
+    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --mix-ccu PHYSICAL_NPU | --post-ccu PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR | --archive RUN_DIR" >&2
     exit 2
 }
 find_python() {
@@ -21,6 +21,35 @@ find_python() {
     done
     return 1
 }
+
+# Export only completed Post results. Recovery reads the original files
+# without rebuilding, initializing a device or rerunning comparison.
+b16_archive_post() (
+    local folder=$1 parent=${1%/*} archive scratch file
+    local files=(run.log compare.json post-ccu "${post_ccu_arms[@]/%/.json}")
+    if [[ -s "$folder/trace.json" ]]; then files+=(trace.json); fi
+    for file in "${files[@]}"; do
+        if [[ ! -f $folder/$file || -L $folder/$file || ( $file != post-ccu && ! -s $folder/$file ) ]]; then
+            echo "Missing or invalid Post result: $folder/$file" >&2
+            return 1
+        fi
+    done
+    if [[ $parent == /home/c00982601/CacheOS/ubmem-validation/recent-index-threshold ]]; then
+        parent=/home/c00982601/CacheOS
+    fi
+    archive="$parent/ccu-perf-analysis-${folder##*.}.tar.gz"
+    if [[ -e $archive || -L $archive ]]; then
+        echo "Archive already exists, keeping $archive" >&2
+        return 1
+    fi
+    # Publish a verified complete file without replacing an existing archive.
+    scratch=$(mktemp -d "$parent/.ccu-export.XXXXXX") || return 1
+    trap 'rm -f -- "$scratch/results.tar.gz"; rmdir -- "$scratch"' EXIT
+    COPYFILE_DISABLE=1 tar -C "$folder" -czf "$scratch/results.tar.gz" "${files[@]}" || return 1
+    tar -tzf "$scratch/results.tar.gz" >/dev/null || return 1
+    ln "$scratch/results.tar.gz" "$archive" || return 1
+    echo "RESULT_ARCHIVE=$archive"
+)
 
 standard_arms=(aiv ccu-fixed ccu)
 optimization_arms=(aiv ccu ccu-serial4 ccu-overlap4 ccu-overlap8 ccu-overlap4-prime2 ccu-overlap4-resolver2)
@@ -38,7 +67,7 @@ mix_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-split-first4 ccu-
 post_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-mix4-tail ccu-mix4-tail-rolling ccu-post4-tail ccu-post4-tail-rolling ccu-post4-stripe ccu-post4-stream ccu-post6-stream ccu-post6-chain ccu-post6-reset ccu-post6-rotate ccu-post6-publish)
 mode=
 case ${1:-} in
-    --compare|--resume)
+    --compare|--resume|--archive)
         [[ $# == 2 ]] || usage
         mode=$1
         if [[ $2 == /* ]]; then
@@ -51,6 +80,11 @@ case ${1:-} in
         fi
         [[ -d "$prior" ]] || { echo "Run directory missing: $prior" >&2; exit 1; }
         prior=$(cd "$prior" && pwd)
+        if [[ $mode == --archive ]]; then
+            [[ ${prior##*/} =~ ^b16-lifetch-ccu-npu[0-7]\.[[:alnum:]]+$ ]] || usage
+            b16_archive_post "$prior"
+            exit 0
+        fi
         archived_arms=("${standard_arms[@]}")
         report=compare
         if [[ -f "$prior/post-ccu" ]]; then
@@ -461,11 +495,10 @@ PYTHON
     compare_args+=(--require-logical-match)
 fi
 "$py" "$probe" "${compare_args[@]}"
-extras=()
+stage=trace
 if [[ $mode == --post-ccu && -s $run/compare.json ]]; then
     if "$py" -S "$support/b16_trace_export.py" --out "$run/trace.json" \
         "$run/historical-aiv.json" "$run/ccu-post6-stream.json" "$run/ccu-post6-publish.json"; then
-        extras+=(trace.json)
         echo "PROFILE_TRACE=$run/trace.json replay=3 first_score_aligned=1 display_ticks_per_us=1000"
     else
         echo "WARNING trace export failed, device events retained in arm JSON" >&2
@@ -473,6 +506,7 @@ if [[ $mode == --post-ccu && -s $run/compare.json ]]; then
 fi
 echo "COMPLETE RUN_LOG=$run/run.log"
 if [[ ${archive_run:-0} == 1 && $mode == --post-ccu ]]; then
+    stage=archive
     # Flush the final comparison before packaging. Keep the large snapshots,
     # live ledger, peer files and build trees out of the result bundle.
     exec >&8 2>&9 8>&- 9>&-
@@ -481,15 +515,7 @@ if [[ ${archive_run:-0} == 1 && $mode == --post-ccu ]]; then
         sleep .05
     done
     if [[ ! -f $run/.logged ]]; then echo "WARNING incomplete log at $run/run.log" >&2; fi
-    archive_dir=$work
-    if [[ $work == /home/c00982601/CacheOS/ubmem-validation/recent-index-threshold ]]; then
-        archive_dir=/home/c00982601/CacheOS
-    fi
-    archive="$archive_dir/ccu-perf-analysis-${run##*.}.tar.gz"
-    if (set -o noclobber
-        COPYFILE_DISABLE=1 tar -C "$run" -czf - run.log compare.json post-ccu "${arms[@]/%/.json}" "${extras[@]}" > "$archive"); then
-        echo "RESULT_ARCHIVE=$archive"
-    else
-        echo "WARNING archive export failed, results retained in $run" >&2
+    if ! b16_archive_post "$run"; then
+        echo "WARNING results retained in $run. To retry: bash $0 --archive $run" >&2
     fi
 fi

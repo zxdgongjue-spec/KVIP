@@ -48,6 +48,12 @@ env -u KVAF_CPU_SERVICE_ADDR bash tests/operators/lifetch/b16_ccu.sh --post-ccu 
 
 成功后按 `RESULT_ARCHIVE` 获取结果包。默认位置为 `/home/c00982601/CacheOS/`。只打包日志、比较结果、实验标记、各组 JSON 和时间线，不打包输入快照或原始请求文件。每组 JSON 的 `diagnostic_samples[].device_events` 以首次打分为零点，记录打分 AIV、各行各 Q 的 Post、描述符和 AIV Fetch 事件。CCU 只展示实测发布时刻至汇合上界，连续任务仅有一个汇合点。
 
+如果已经生成 `compare.json`，但输出 `COMPLETE` 后没有得到压缩包，可以从当前版本仓库根目录执行 `--archive`。以下命令只读取已有的 14 组结果，保留原日志和已有的 `trace.json`，无需初始化 NPU 或重跑比较。脚本校验压缩包后再发布，已有同名文件会保留。
+
+```bash
+bash tests/operators/lifetch/b16_ccu.sh --archive b16-lifetch-ccu-npu1.kgHd2K
+```
+
 `trace.json` 使用 Chrome Trace Event 格式，默认对齐第三次独立诊断。默认显示比例按 KVAF 的 1000 ticks/µs，原始 tick 保留在事件参数中。该比例未经本次校准，净图耗时以设备 Event 为准。需要其他样本时在解包目录下运行以下命令，将脚本路径指向本版本仓库。
 
 ```bash
