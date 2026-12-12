@@ -96,8 +96,9 @@ extern "C" int lifetch_v2_launch_model_export_chunk(
         fetch, fetchAivs, true, firstRound, roundCount, rowCountPointers);
 }
 
-// One full reset and one persistent MIX. Each completed logical round
-// publishes its own compact descriptor list while other rounds keep scoring.
+// One full reset and one persistent MIX. Contiguous score rounds may share a
+// GET list. rowCountPointers holds its count address at the list's first row
+// only. The consumer waits once per list while later rounds keep scoring.
 extern "C" int lifetch_v2_launch_model_export_persistent(
     void* stream, void* bindings, void* roundGathers, void* ownerState, void* query, void* weights,
     void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride,

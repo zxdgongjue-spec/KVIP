@@ -7,7 +7,7 @@ work=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-thres
 probe="$support/b16_ccu_probe.py"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 usage() {
-    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR" >&2
+    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR" >&2
     exit 2
 }
 find_python() {
@@ -29,6 +29,8 @@ cause_arms=(historical-aiv aiv historical-ccu ccu-fixed ccu historical-ccu-overl
             ccu-serial4 ccu-overlap4-local ccu-overlap4-unordered ccu-wave32)
 persistent_arms=(historical-aiv aiv historical-ccu ccu historical-ccu-overlap4 ccu-overlap4
                  ccu-overlap4-resolver2 ccu-stagger4-8-8 ccu-persistent4 ccu-persistent4-w6)
+optimized_arms=("${persistent_arms[@]}" ccu-persistent4-8-8 ccu-persistent4-16 ccu-persistent8-12
+                ccu-lookahead4 ccu-lookahead4-8-8 ccu-prepared4 ccu-prepared4-8-8)
 mode=
 case ${1:-} in
     --compare|--resume)
@@ -46,7 +48,10 @@ case ${1:-} in
         prior=$(cd "$prior" && pwd)
         archived_arms=("${standard_arms[@]}")
         report=compare
-        if [[ -f "$prior/persistent" ]]; then
+        if [[ -f "$prior/optimized" ]]; then
+            archived_arms=("${optimized_arms[@]}")
+            report=compare-optimized
+        elif [[ -f "$prior/persistent" ]]; then
             archived_arms=("${persistent_arms[@]}")
             report=compare-persistent
         elif [[ -f "$prior/root-cause" ]]; then
@@ -91,7 +96,7 @@ case ${1:-} in
         export CCU_LIFETCH_INPUT="$snapshot"
         echo "RESUME previous=$prior physical_NPU=$card snapshot=$snapshot"
         ;;
-    --optimize|--audit|--root-cause|--persistent) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
+    --optimize|--audit|--root-cause|--persistent|--optimized) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
     [0-7]) [[ $# == 1 ]] || usage; card=$1 ;;
     *) usage ;;
 esac
@@ -101,6 +106,11 @@ echo "RUN_LOG=$run/run.log"
 exec > >(tee "$run/run.log") 2>&1
 stage=setup
 trap 'rc=$?; echo "FAILED stage=$stage rc=$rc RUN_LOG=$run/run.log" >&2' ERR
+if [[ $mode == --optimized ]]; then
+    git -C "$repo" status --short --branch
+    [[ -z $(git -C "$repo" status --porcelain) ]] || { echo "Require a clean KVIP checkout" >&2; exit 1; }
+    echo "KVIP_REVISION=$(git -C "$repo" rev-parse HEAD)"
+fi
 
 for root in "${ASCEND_HOME_PATH:-}" "${ASCEND_CANN_PACKAGE_PATH:-}" /usr/local/Ascend/cann-9.2.0 /usr/local/Ascend/ascend-toolkit/latest /usr/local/Ascend/cann; do
     if [[ -n "$root" && -f "$root/include/acl/acl.h" ]]; then break; fi
@@ -179,7 +189,7 @@ finally:
 PY
 
 audit_operator=0
-if [[ $mode == --audit || $mode == --root-cause || $mode == --persistent ]]; then
+if [[ $mode == --audit || $mode == --root-cause || $mode == --persistent || $mode == --optimized ]]; then
     audit_operator=1
     stage=operator_sources
     "$py" "$probe" prepare-audit "$run/operators"
@@ -194,6 +204,13 @@ actual=$(git -C "$src" rev-parse HEAD)
 for patch in kvaf-main-fused-device kvaf-main-fused-resources kvaf-prepared-get-lease kvaf-live-descriptors; do
     git -C "$src" apply "$repo/scripts/patches/$patch.patch"
 done
+if [[ $mode == --optimized ]]; then
+    stage=ccu_sdk
+    patch="$repo/scripts/patches/kvaf-ccu-lookahead.patch"
+    git -C "$src" apply --check "$patch"
+    git -C "$src" apply "$patch"
+    echo "KVAF_BASE=$revision LOOKAHEAD_PATCH_SHA256=$(sha256sum "$patch" | cut -d' ' -f1)"
+fi
 
 stage=build
 # Build a single package containing both direct GET backends and the common PUT path.
@@ -258,6 +275,10 @@ arms=("${standard_arms[@]}")
 if [[ $mode == --optimize ]]; then
     arms=("${optimization_arms[@]}")
     args+=(--diagnostics)
+elif [[ $mode == --optimized ]]; then
+    touch "$run/optimized"
+    arms=("${optimized_arms[@]}")
+    args+=(--persistent-suite --audit-root "$run/operators")
 elif [[ $mode == --persistent ]]; then
     touch "$run/persistent"
     arms=("${persistent_arms[@]}")
@@ -281,17 +302,19 @@ for key in "${arms[@]}"; do
     echo "RUN arm=$key LOG=$run/$key.log"
     runner=("$py")
     # A stalled device memory wait has no per-wait timeout on the 950.
-    if [[ $arm == ccu-persistent4* ]]; then runner=(timeout --kill-after=10s 15m "$py"); fi
+    if [[ $arm == ccu-persistent* || $arm == ccu-lookahead* || $arm == ccu-prepared* ]]; then
+        runner=(timeout --kill-after=10s 15m "$py")
+    fi
     if "${runner[@]}" -X faulthandler "$probe" run --arm "$arm" "${args[@]}" "${extra[@]}" --out "$run/$key.json" >"$run/$key.log" 2>&1; then
         grep -E '^\[KVAF_CCU\] (DRIVER_API|READY) ' "$run/$key.log" || true
         if ((audit_operator)); then grep '^OPERATOR ' "$run/$key.log"; fi
         grep '^RESULT ' "$run/$key.log"
         if [[ $mode == --optimize ]]; then grep '^STAGE ' "$run/$key.log" || true; fi
-        if [[ $mode == --root-cause || $mode == --persistent ]]; then
+        if [[ $mode == --root-cause || $mode == --persistent || $mode == --optimized ]]; then
             grep '^LIFetchV2 library=' "$run/$key.log"
             grep '^TRANSPORT ' "$run/$key.log" || true
         fi
-        if [[ $mode == --persistent ]]; then grep '^CAPTURE ' "$run/$key.log"; fi
+        if [[ $mode == --persistent || $mode == --optimized ]]; then grep '^CAPTURE ' "$run/$key.log"; fi
     else
         rc=$?
         tail -45 "$run/$key.log" >&2
@@ -300,7 +323,9 @@ for key in "${arms[@]}"; do
     fi
 done
 stage=compare
-if [[ $mode == --persistent ]]; then
+if [[ $mode == --optimized ]]; then
+    compare_args=(compare-optimized "${records[@]}" --out "$run/compare.json")
+elif [[ $mode == --persistent ]]; then
     compare_args=(compare-persistent "${records[@]}" --out "$run/compare.json")
 elif [[ $mode == --root-cause ]]; then
     compare_args=(compare-root-cause "${records[@]}" --out "$run/compare.json")

@@ -17,6 +17,36 @@ from workloads import ReplayPagePlan, ReplaySequence, configuration, validate_v2
 HEADS = 32
 DIM = 128
 POST_TRACE_WORD = 23
+PREPARED_ADDRESS_FLAG = 1 << 62
+
+
+def round_export_table(plans, ready_addresses, batch, size):
+    """The kernel looks up a binding per score round but publishes per GET."""
+    if len(plans) != len(ready_addresses) or len(set(ready_addresses)) != len(plans) or not plans:
+        raise ValueError("Each GET must own a separate ready line")
+    table, cursor = [], 0
+    for plan, address in zip(plans, ready_addresses):
+        if (plan.begin != cursor or not cursor < plan.end <= batch or cursor % size
+                or (plan.end != batch and plan.end % size)):
+            raise ValueError("CCU batches must partition the input at whole score rounds")
+        table.extend([[plan.binding.data_ptr(), address] for _ in range(cursor, plan.end, size)])
+        cursor = plan.end
+    if cursor != batch or len({p.binding.data_ptr() for p in plans}) != len(plans):
+        raise ValueError("Incomplete or aliased CCU gather table")
+    return table
+
+
+def check_prepared_row(raw_bases, packed, indices, offsets, outputs, page_bases, valid, output_capacity):
+    """Compare the actual graph ABI against the independent logical-slot oracle."""
+    if (np.any(indices < 0) or np.any(indices >= len(page_bases)) or np.any(indices >= len(valid))
+            or np.any(valid[indices] == 0) or np.any(page_bases[indices] == 0)
+            or np.any(page_bases[indices] > np.uint64((1 << 64) - 1 - PAGE * TOKEN_BYTES))
+            or np.any(offsets < 0) or np.any(offsets % TOKEN_BYTES) or np.any(offsets >= PAGE * TOKEN_BYTES)
+            or np.any(outputs < 0) or np.any(outputs >= min(output_capacity, 1 << 25))):
+        raise AssertionError("Invalid prepared page, offset or output slot")
+    expected = (outputs.astype(np.uint32) << 7) | (offsets // TOKEN_BYTES).astype(np.uint32)
+    if not np.array_equal(raw_bases, page_bases[indices]) or not np.array_equal(packed, expected):
+        raise AssertionError("Prepared CCU page or packed output differs from the original descriptor")
 
 
 class ReplayPayload:
@@ -245,6 +275,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
     bridge = ctypes.CDLL(str(config.library.resolve()))
     persistent = getattr(probe, "persistent", False)
+    lookahead = getattr(probe, "resolver_lookahead", False)
+    prepared = getattr(probe, "prepared_addresses", False)
+    if prepared and (not lookahead or not persistent or PAGE != 128 or TOKEN_BYTES != 656):
+        raise ValueError("Prepared CCU requires the persistent 128-token, 656-byte lookahead path")
     batch_reset = bool(chunk_rows) and not getattr(probe, "legacy_chunk_abi", False)
     if persistent:
         launch = bridge.lifetch_v2_launch_model_export_persistent
@@ -543,6 +577,16 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         round_bindings = None
         round_ready = None
         ready_addresses = []
+        using_prepared = False
+        if prepared:
+            if (expanded.addresses.element_size() != 8 or expanded.valid.element_size() != 1
+                    or not expanded.addresses.is_contiguous() or not expanded.valid.is_contiguous()
+                    or expanded.addresses.numel() != expanded.valid.numel()
+                    or expanded.addresses.numel() != batch * pages or output.numel() // TOKEN_BYTES > 1 << 25):
+                raise ValueError("Invalid prepared CCU address table or output capacity")
+            # These independent snapshots are for checks outside the timed graph.
+            oracle_bases = expanded.addresses.cpu().numpy().view(np.uint64).reshape(-1)
+            oracle_valid = expanded.valid.cpu().numpy().reshape(-1)
         if export_plan or mixed or slot_case in {"owner_interleaved", "abc_without_ddr"} or getattr(config, "follower_gather", False):
             layer_groups, owner_group = (1, 0) if export_plan else (8, 2)
             if chunk_rows and chunk_rows % size:
@@ -550,7 +594,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             ranges = probe.export_ranges(batch) if export_plan else [(0, batch)]
             for begin, end in ranges:
                 capacity = (end - begin) * QUERIES * TOPK
-                columns = (scratch((capacity,)), scratch((capacity,)), scratch((capacity,)), scratch((1,)))
+                if prepared:
+                    # The ordinary eager warmup sees two int32 columns. The
+                    # graph lease reuses this contiguous storage as one u64 column.
+                    backing = scratch((2 * capacity,))
+                    columns = (backing[:capacity], backing[capacity:], scratch((capacity,)), scratch((1,)))
+                else:
+                    backing = None
+                    columns = (scratch((capacity,)), scratch((capacity,)), scratch((capacity,)), scratch((1,)))
                 output_capacity = output.numel() // TOKEN_BYTES
                 if getattr(probe, "unordered_rows", False):
                     # The opt-in flag occupies bit 63 of the uint64 binding word.
@@ -559,15 +610,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                                     capacity | (layer_groups << 32), owner_group | (pages << 32),
                                     *([output_capacity] if export_plan else [])])
                 gather_plans.append(SimpleNamespace(begin=begin, end=end, capacity=capacity,
-                                                    columns=columns, binding=descriptor))
+                                                    columns=columns, binding=descriptor, backing=backing))
         if persistent:
             if chunk_rows != size:
-                raise ValueError("Persistent CCU needs one descriptor list per score round")
+                raise ValueError("The atomic producer unit must match the score round")
             # Keep each device-ready flag and its optional release timestamp on a private cache line.
             round_ready = torch.zeros((len(gather_plans), 16), dtype=torch.int64, device=device)
             ready_addresses = [round_ready[i].data_ptr() for i in range(len(gather_plans))]
-            round_bindings = words([[plan.binding.data_ptr(), address]
-                                    for plan, address in zip(gather_plans, ready_addresses)])
+            round_bindings = words(round_export_table(gather_plans, ready_addresses, batch, size))
 
         row_count_pointers = None
         if batch_reset:
@@ -630,8 +680,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if chunk_rows:
                 from b16_ccu_pipeline import CcuPipeline
                 lease_stream = capture if probe.serial_chunks else torch.npu.Stream(device=device)
+                resolver = torch.npu.Stream(device=device) if lookahead else None
                 pipeline = CcuPipeline(runtime, get, bound_output, lease_stream,
-                                       [plan.capacity for plan in gather_plans], serial=probe.serial_chunks)
+                                       [plan.capacity for plan in gather_plans], serial=probe.serial_chunks,
+                                       resolver_stream=resolver, prepared_addresses=prepared)
                 pipeline.prepare()
             elif export_plan:
                 lease_stream = capture
@@ -705,11 +757,19 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             logical_tokens = tokens.cpu().reshape(batch, -1)
             local_slots = destinations.cpu().reshape(batch, -1)
             for plan in gather_plans:
-                indices, offsets, outputs, total = (column.cpu() for column in plan.columns)
+                if using_prepared:
+                    raw_bases = plan.backing.cpu().numpy().view(np.uint64)
+                    packed = plan.columns[2].cpu().numpy().view(np.uint32)
+                    total = plan.columns[3].cpu()
+                else:
+                    indices, offsets, outputs, total = (column.cpu() for column in plan.columns)
                 length = int(total[0])
-                if length != sum(counts[plan.begin:plan.end]):
+                if not 0 <= length <= plan.capacity or length != sum(counts[plan.begin:plan.end]):
                     raise AssertionError(f"incorrect descriptor count for rows {plan.begin}:{plan.end}")
-                if fresh and any(bool((column[length:] != -1).any()) for column in (indices, offsets, outputs)):
+                if fresh and using_prepared and (np.any(raw_bases[length:] != np.iinfo(np.uint64).max)
+                                                or np.any(packed[length:] != np.iinfo(np.uint32).max)):
+                    raise AssertionError("Prepared CCU gather wrote past its published count")
+                if fresh and not using_prepared and any(bool((column[length:] != -1).any()) for column in (indices, offsets, outputs)):
                     raise AssertionError("follower Gather exceeded its effective count")
                 if unordered:
                     probe.check_row_publication(publication[plan.begin:plan.end], counts[plan.begin:plan.end],
@@ -725,8 +785,11 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     expected = ((owners[row] * layer_groups + owner_group) * pages + token // PAGE,
                                 (token % PAGE) * TOKEN_BYTES,
                                 (physical_slots(row, slot.long()) * slot_step).to(torch.int32))
-                    if any(not torch.equal(values[active], want)
-                           for values, want in zip((indices, offsets, outputs), expected)):
+                    if using_prepared:
+                        check_prepared_row(raw_bases[active], packed[active], *(x.numpy() for x in expected),
+                                           oracle_bases, oracle_valid, output_capacity)
+                    elif any(not torch.equal(values[active], want)
+                             for values, want in zip((indices, offsets, outputs), expected)):
                         raise AssertionError(f"row {row} has incorrect follower Gather descriptors")
                     at += count
 
@@ -766,6 +829,25 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if posted != sum(first_counts):
                 raise AssertionError(f"KVAF SQ cursors account for {posted} of {sum(first_counts)} misses")
         validate_gather(first_counts, fresh=True)
+        if prepared:
+            # The compact ABI is opt-in and graph-only. Prime the SDK using
+            # ordinary indices first, then verify the new producer before DMA.
+            using_prepared = True
+            for plan in gather_plans:
+                plan.backing.fill_(-1)
+                plan.columns[2].fill_(-1)
+                plan.binding = words([*(column.data_ptr() for column in plan.columns),
+                                      plan.capacity | (layer_groups << 32), owner_group | (pages << 32),
+                                      output_capacity | PREPARED_ADDRESS_FLAG, expanded.addresses.data_ptr(),
+                                      expanded.valid.data_ptr(), expanded.addresses.numel()])
+            round_bindings = words(round_export_table(gather_plans, ready_addresses, batch, size))
+            reset()
+            round_ready.zero_()
+            produce(0, stream)
+            stream.synchronize()
+            if check_status("prepared descriptor preflight") != first_counts:
+                raise AssertionError("Prepared CCU changed per-row misses before capture")
+            validate_gather(first_counts, fresh=True)
         capture = torch.npu.Stream(device=device)
         begin_ccu_leases()
         graph = torch.npu.NPUGraph()
@@ -782,7 +864,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if captured_launches != dict(mix=expected_mix, ccu_get=expected_gets):
                 raise AssertionError(f"Captured graph topology differs from plan: {captured_launches}")
             probe.captured_launches = captured_launches
-            print(f"CAPTURE arm={probe.arm} mix={captured_launches['mix']} ccu_get={captured_launches['ccu_get']}")
+            print(f"CAPTURE arm={probe.arm} mix={captured_launches['mix']} ccu_get={captured_launches['ccu_get']} "
+                  f"resolver_lookahead={lookahead} prepared_addresses={prepared}")
             captured_launches = None
         for _ in range(config.warmup):
             reset()
@@ -939,6 +1022,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                         fields["gather_stamps"] = post_state[:, 1, 8:12].cpu().numpy().copy().view(np.int64)
                     if persistent:
                         fields["round_release_ticks"] = round_ready[:, 1].cpu().tolist()
+                        fields["resolver_lookahead"] = lookahead
                 report = diagnostic_report(post_trace.cpu().numpy(), profiled_counts, size,
                                            graph_us, ccu_profiles=profiles, fetch=fetch_stamps, **fields)
                 if probe.root_cause:

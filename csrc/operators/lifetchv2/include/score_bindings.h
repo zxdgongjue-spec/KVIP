@@ -52,10 +52,11 @@ struct ExportGatherBindings {
     uint64_t outputCapacity;
 };
 static_assert(sizeof(ExportGatherBindings) == 7 * sizeof(uint64_t));
-// One entry per logical round, in schedule order. The counter in each gather
-// is distinct. The consumer waits for uint64 value 1 in its round's ready word.
-// Give each signal a private 128-byte line. Trace writes the release tick
-// in uint64 word 1. Clear the lines before forking the consumer on every replay.
+// One entry per score round, in schedule order. Repeat the same (gather, ready)
+// pair across consecutive rounds to publish them together as one GET list.
+// Lists have disjoint gather storage, counters and private 128-byte signal lines.
+// The consumer waits for uint64 value 1 in word 0. Trace writes the release tick
+// in word 1. Clear the lines before forking the consumer on every replay.
 struct RoundExportBinding {
     uint64_t gather;  // device address of one ExportGatherBindings
     uint64_t ready;   // base of the private 128-byte line, kept alive through join
@@ -65,6 +66,19 @@ static_assert(sizeof(RoundExportBinding) == 2 * sizeof(uint64_t));
 // low bits still give the number of bound output slots. Each row reports
 // its actual range through ExportFirst/ExportCount in postState.
 constexpr uint64_t kExportUnorderedRows = uint64_t{1} << 63;
+// Ordered persistent exports only. The first two int32[capacity] columns now
+// share one uint64[capacity] allocation for raw, unregistered block addresses.
+// The last column is uint32: 25-bit destination slot and 7-bit token in page.
+// KVAF still checks both registered memory regions when translating addresses.
+constexpr uint64_t kExportPreResolved = uint64_t{1} << 62;
+constexpr uint32_t kPackedSlotLimit = 1U << 25;
+struct PreResolvedGatherBindings {
+    ExportGatherBindings output;
+    uint64_t addresses; // uint64[tableCapacity] page bases
+    uint64_t valid;     // uint8[tableCapacity]
+    uint64_t tableCapacity;
+};
+static_assert(sizeof(PreResolvedGatherBindings) == 10 * sizeof(uint64_t));
 
 // postState[row][26][1..3] describes this row's range in the three output columns.
 // Ready is published only after all writes. A ready empty row has count zero.

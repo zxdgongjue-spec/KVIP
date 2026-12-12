@@ -5,10 +5,12 @@
 #include <cassert>
 #include <cstdint>
 #include <condition_variable>
+#include <initializer_list>
 #include <mutex>
 #include <thread>
 
 #include "launch.cpp"
+#include "lidu_plan.h"
 #include "score_bindings.h"
 
 namespace {
@@ -48,8 +50,8 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2(
     uint32_t reserved, uint32_t firstRound, uint32_t endRound) {
     lifetchv2::RoundSchedule schedule{};
     assert(lifetchv2::MakeRoundSchedule(batch, round, cubes, post, schedule, reserved));
-    assert(schedule.ScoreCores(0) == 32);
-    assert(schedule.ScoreCores(1) == (reserved == 4 ? 22 : 24));
+    assert(schedule.ScoreCores(0) == cubes);
+    assert(schedule.ScoreCores(1) == cubes - post / 2 - (reserved + 1) / 2);
     launchedPerRound = (endRound & lifetchv2::kPerRoundGather) != 0;
     endRound &= ~lifetchv2::kPerRoundGather;
     assert(firstRound < endRound && endRound <= schedule.RoundCount());
@@ -325,9 +327,205 @@ void CheckPersistentRounds() {
     }
 }
 
+// Run the actual ordered publication code with repeated per-round bindings.
+// Each list gets a single release, including retained and invalid requests.
+void CheckGroupedRounds(std::initializer_list<unsigned> spans, unsigned batch, unsigned groups) {
+    using namespace lifetchv2;
+    constexpr unsigned maxRows = 20, rounds = 5, capacity = 3 * maxRows;
+    struct alignas(128) Signal { uint64_t words[16]; };
+    std::array<Signal, rounds> signals{};
+    std::array<ExportGatherBindings, rounds> descriptors{};
+    std::array<RoundExportBinding, rounds> table{};
+    std::array<uint64_t, maxRows> countPointers{};
+    std::array<uint32_t, rounds> counts{};
+    std::array<std::array<uint32_t, capacity>, rounds> indices{}, offsets{}, outputs{};
+    std::array<uint32_t, maxRows * kStateWords> state{};
+    uint32_t tokens[]{0, 1, 2}, slots[]{2, 1, 0};
+    RoundSchedule schedule{};
+    assert(MakeRoundSchedule(batch, 4, 31, 4 * groups, schedule));
+    assert(schedule.RoundCount() == rounds);
+    unsigned cursor = 0, index = 0;
+    for (unsigned span : spans) {
+        assert(span && cursor + span <= rounds);
+        auto& desc = descriptors[index];
+        desc = {{uintptr_t(indices[index].data()), uintptr_t(offsets[index].data()),
+                 uintptr_t(outputs[index].data()), uintptr_t(&counts[index]), capacity, 1, 0, 1}, capacity};
+        countPointers[4 * cursor] = desc.gather.count;
+        for (unsigned r = 0; r < span; ++r)
+            table[cursor++] = {uintptr_t(&desc), uintptr_t(signals[index].words)};
+        ++index;
+    }
+    assert(cursor == rounds);
+    for (unsigned replay = 0; replay < 3; ++replay) {
+        // A fresh replay may reuse old nonzero count storage. Ready flags are
+        // cleared before the graph forks and the producer reset owns counts.
+        counts.fill(99);
+        signals.fill({});
+        state.fill(0);
+        auto resetBefore = resets, launchBefore = launches;
+        int binding = 0;
+        assert(!lifetch_v2_launch_model_export_persistent(nullptr, &binding, table.data(), nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 2, batch, 4, 131072, 31, groups * 4,
+            nullptr, 0, countPointers.data()));
+        assert(resets == resetBefore + 1 && launches == launchBefore + 1 && launchedPerRound);
+        assert(launchedFirst == 0 && launchedEnd == rounds && resetRows == batch);
+        for (unsigned j = 0; j < rounds; ++j) assert(counts[j] == (j < spans.size() ? 0 : 99));
+        unsigned listFirst = 0, listEnd = 0, prefix = 0, total = 0, list = 0;
+        for (unsigned r = 0; r < rounds; ++r) {
+            const auto first = schedule.FirstRow(r);
+            if (first == listEnd) {
+                if (r) ++list;
+                listFirst = first;
+                listEnd = ExportListEndRow(schedule, table.data(), r, rounds);
+                assert(listEnd == std::min(batch, first + spans.begin()[list] * 4));
+                prefix = total = 0;
+            }
+            const auto size = listEnd - listFirst, active = std::min(size, groups);
+            auto block = state.data() + listFirst * kStateWords;
+            auto ready = reinterpret_cast<uint64_t*>(table[r].ready);
+            auto& desc = *reinterpret_cast<const ExportGatherBindings*>(table[r].gather);
+            const bool poisonList = replay == 2 && list == 0;
+            for (unsigned row = first; row < first + schedule.RowCount(r); ++row) {
+                const unsigned n = replay == 1 ? 0 : row % 3 + 1;
+                const unsigned finals = row + groups >= listEnd ? active : 0;
+                const bool failed = poisonList && row == 1;
+                uint32_t scratch[8]{};
+                AscendC::LocalTensor<uint32_t> work{scratch};
+                assert(!BuildFollowerRow(desc.gather, block, tokens, slots, row - listFirst, size, row,
+                    row * 3, 1, nullptr, n, failed, finals, active == 1 ? &prefix : nullptr, true, work));
+                FinishExportRound(block, finals, ready, replay != 1, work);
+                auto plan = state.data() + row * kStateWords + kGatherPrefixLine * kPostWords;
+                const bool skip = poisonList && row >= 1;
+                assert(plan[ExportState] == (skip ? ExportFailed : ExportReady));
+                assert(plan[ExportCount] == (skip ? 0U : n));
+                if (!skip) {
+                    assert(plan[ExportFirst] == total);
+                    for (unsigned i = 0; i < n; ++i) {
+                        assert(indices[list][total + i] == row);
+                        assert(offsets[list][total + i] == i * 656);
+                        assert(outputs[list][total + i] == row * 3 + slots[i]);
+                    }
+                    total += n;
+                }
+                const bool done = row + 1 == listEnd;
+                assert(ready[0] == done && (ready[1] != 0) == (done && replay != 1));
+                assert(counts[list] == (done && !poisonList ? total : 0));
+                for (unsigned j = list + 1; j < spans.size(); ++j) assert(!signals[j].words[0] && !counts[j]);
+            }
+        }
+        assert(list + 1 == spans.size());
+    }
+}
+
+void CheckPreResolvedExport() {
+    using namespace lifetchv2;
+    constexpr unsigned rows = 3, capacity = 9;
+    constexpr uint64_t untouched = 0xabcdef0123456789ULL;
+    constexpr uint64_t pageBytes = 128ULL * 656;
+    std::array<uint32_t, rows * kStateWords> state{};
+    std::array<uint64_t, capacity + 2> blocks{};
+    std::array<uint32_t, capacity + 2> packed{};
+    std::array<uint64_t, 6> bases{};
+    std::array<uint8_t, 6> valid{};
+    uint32_t total = 0;
+    uint64_t ready[2]{};
+    const uint64_t first = uintptr_t(blocks.data() + 1);
+    const PreResolvedGatherBindings original{
+        {{first, first + 4 * capacity, uintptr_t(packed.data() + 1), uintptr_t(&total), capacity, 1, 0, 2},
+         kExportPreResolved | kPackedSlotLimit}, uintptr_t(bases.data()), uintptr_t(valid.data()), bases.size()};
+    auto desc = original;
+    auto reset = [&] {
+        total = 0;
+        ready[0] = ready[1] = 0;
+        state.fill(0);
+        blocks.fill(untouched);
+        packed.fill(0xdeadbeef);
+        valid.fill(1);
+        for (unsigned p = 0; p < bases.size(); ++p) bases[p] = 0x123400000000ULL + p * pageBytes;
+        desc = original;
+    };
+    enum class Failure {
+        None, Page, Unavailable, Absent, AddressOverflow, TableEnd, Destination, Slot, Count,
+        WrongLayout, Unordered, NonPersistent, AnotherQ, NullValid
+    };
+    auto submit = [&](unsigned row, unsigned n, Failure failure = Failure::None) {
+        uint32_t tokens[]{127, 128, 255}, slots[]{0, 1, 2};
+        unsigned outputBase = row == 2 ? kPackedSlotLimit - 3 : row * 16;
+        auto binding = desc;
+        switch (failure) {
+        case Failure::Page: tokens[1] = 256; break;  // Page 2 belongs to the next owner.
+        case Failure::Unavailable: valid[1] = 0; break;
+        case Failure::Absent: bases[1] = 0; break;
+        case Failure::AddressOverflow: bases[1] = UINT64_MAX - pageBytes + 1; break;
+        case Failure::TableEnd: binding.tableCapacity = 1; break;
+        case Failure::Destination: outputBase = kPackedSlotLimit - 2; break;
+        case Failure::Slot: slots[2] = 3; break;
+        case Failure::Count: binding.output.gather.capacity = 2; binding.output.gather.offsets = first + 8; break;
+        case Failure::WrongLayout: ++binding.output.gather.offsets; break;
+        case Failure::Unordered: binding.output.outputCapacity |= kExportUnorderedRows; break;
+        case Failure::NullValid: binding.valid = 0; break;
+        default: break;
+        }
+        uint32_t scratch[8]{};
+        AscendC::LocalTensor<uint32_t> work{scratch};
+        auto plan = PreparePreResolvedRow(&binding, state.data(), tokens, slots, row, row, outputBase, 1,
+            nullptr, 3, n, 0, failure != Failure::NonPersistent, work);
+        if (failure == Failure::Count) assert(plan.error == static_cast<uint32_t>(LiduStatus::GatherCapacity));
+        else if (failure != Failure::None && failure != Failure::AnotherQ)
+            assert(plan.error == static_cast<uint32_t>(LiduStatus::InvalidTransportAddress));
+        else if (!plan.skip) assert(!plan.error);
+        const unsigned finals = row + 2 >= rows ? 2U : 0U;
+        const bool failed = plan.skip || plan.error || failure == Failure::AnotherQ;
+        AscendC::Simt::VF_CALL<PublishPreResolvedRow>(AscendC::Simt::Dim3{32, 1, 1}, state.data(), row,
+            rows, plan.first, n, failed, finals, &total);
+        FinishExportRound(state.data(), finals, ready, true, work);
+        const auto stamp = state.data() + row * kStateWords + kGatherPrefixLine * kPostWords;
+        assert(stamp[ExportState] == (failed ? ExportFailed : ExportReady));
+        assert(stamp[ExportCount] == (failed ? 0U : n));
+        assert((ready[0] == 1) == (row + 1 == rows) && (ready[1] != 0) == (row + 1 == rows));
+        assert(blocks.front() == untouched && blocks.back() == untouched);
+        assert(packed.front() == 0xdeadbeef && packed.back() == 0xdeadbeef);
+    };
+    for (auto failure : {Failure::Page, Failure::Unavailable, Failure::Absent, Failure::AddressOverflow,
+                         Failure::TableEnd, Failure::Destination, Failure::Slot, Failure::Count,
+                         Failure::WrongLayout, Failure::Unordered, Failure::NonPersistent,
+                         Failure::AnotherQ, Failure::NullValid}) {
+        reset();
+        submit(0, 3, failure);
+        submit(1, 3);
+        submit(2, 3);
+        assert(ready[0] == 1 && total == 0);
+    }
+    reset();
+    for (unsigned row = 0; row < rows; ++row) submit(row, 3);
+    assert(total == capacity);
+    for (unsigned row = 0; row < rows; ++row) {
+        for (unsigned pos = 0; pos < 3; ++pos) {
+            const unsigned i = row * 3 + pos + 1;
+            assert(blocks[i] == bases[2 * row + (pos != 0)]);
+            assert((packed[i] & 127U) == (pos == 1 ? 0 : 127));
+            assert((packed[i] >> 7) == (row == 2 ? kPackedSlotLimit - 3 : row * 16) + pos);
+        }
+    }
+    assert(packed[capacity] == UINT32_MAX);
+    reset();
+    for (unsigned row = 0; row < rows; ++row) submit(row, 0);
+    assert(ready[0] == 1 && total == 0 && blocks[1] == untouched);
+}
+
 int main() {
     CheckUnorderedExport();
     CheckPersistentRounds();
+    CheckPreResolvedExport();
+    for (unsigned batch : {19U, 20U}) {
+        for (unsigned groups : {1U, 4U, 5U}) {
+            CheckGroupedRounds({1, 1, 1, 1, 1}, batch, groups);
+            CheckGroupedRounds({1, 2, 2}, batch, groups);
+            CheckGroupedRounds({1, 4}, batch, groups);
+            CheckGroupedRounds({2, 3}, batch, groups);
+        }
+    }
+    resets = launches = 0;
     int binding = 0, descriptor = 0, transport = 0;
     auto invoke = [&](auto launch, void* gather, void* fetch, unsigned lanes) {
         return launch(nullptr, &binding, gather, nullptr, nullptr, nullptr, nullptr, nullptr,

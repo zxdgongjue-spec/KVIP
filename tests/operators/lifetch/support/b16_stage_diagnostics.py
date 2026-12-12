@@ -169,7 +169,7 @@ def compare_producer_stages(base_reports, candidate_reports):
 
 
 def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=(), fetch=None,
-                      score_shards=None, gather_stamps=None, round_release_ticks=None):
+                      score_shards=None, gather_stamps=None, round_release_ticks=None, resolver_lookahead=False):
     if not isinstance(batch_per_round, (int, np.integer)) or batch_per_round <= 0 or not len(counts):
         raise ValueError("Invalid score round geometry")
     if not math.isfinite(graph_us) or graph_us <= 0:
@@ -183,6 +183,8 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
         raise ValueError("Invalid LI/Post device timestamps")
     if bool(ccu_profiles) == (fetch is not None):
         raise ValueError("Each diagnostic arm must supply either CCU profiles or Fetch receipts")
+    if resolver_lookahead and round_release_ticks is None:
+        raise ValueError("Resolver lookahead requires per-batch publication stamps")
     if round_release_ticks is not None:
         releases = np.asarray(round_release_ticks)
         if (not ccu_profiles or releases.shape != (len(ccu_profiles),)
@@ -265,8 +267,12 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                 publish_bound = int(releases[index]) - origin
                 if publish_bound < int(writer_starts.max()) - origin:
                     raise ValueError(f"Round release precedes descriptor production for rows [{begin}, {end})")
+            # Stage 1 of batch i+1 may run during the preceding CCU mission.
+            # Resolver launches remain ordered, as do all CCU joins.
+            previous_boundary = "resolver_stage1_end_tick" if resolver_lookahead else "get_done_tick"
             if (int(c["reads"]) != reads or int(p["active_requests"]) != reads or start < publish_bound
-                    or (nodes and start < nodes[-1]["get_done_tick"]) or resolved < start
+                    or (nodes and (start < nodes[-1][previous_boundary] or done < nodes[-1]["get_done_tick"]))
+                    or resolved < start
                     or done <= resolved or done - resolved != int(c["device_ccu_cycles"])):
                 raise ValueError(f"Invalid CCU resolver/consumer evidence for rows [{begin}, {end})")
             node = dict(row_begin=begin, row_end=end, reads=reads, kind="ccu",
@@ -278,6 +284,9 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
             if round_release_ticks is not None:
                 node["round_release_tick"] = publish_bound
                 node["round_release_to_resolver_start_ticks"] = start - publish_bound
+            if resolver_lookahead:
+                node["resolver_lookahead"] = True
+                node["consumer_eligible_tick"] = max(resolved, nodes[-1]["get_done_tick"] if nodes else 0)
             if "missions" in c and "reads_per_mission" in c:
                 node.update(active_ccu_workers=int(c["missions"]), wave_reads=int(c["reads_per_mission"]))
             nodes.append(node)
@@ -301,6 +310,9 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                 resolved = node["resolver_stage1_end_tick"]
                 entry.update(stage1_with_post_ticks=_overlap(start, resolved, post_begin, post_end),
                              stage1_end_to_join_with_post_ticks=_overlap(resolved, end, post_begin, post_end))
+                if resolver_lookahead:
+                    entry["eligible_to_join_with_post_ticks"] = _overlap(
+                        node["consumer_eligible_tick"], end, post_begin, post_end)
             else:
                 entry.update(submit_with_post_ticks=sum(_overlap(a, b, post_begin, post_end) for a, b in observed_submit),
                              cq_poll_with_post_ticks=sum(_overlap(a, b, post_begin, post_end) for a, b in observed_cq))

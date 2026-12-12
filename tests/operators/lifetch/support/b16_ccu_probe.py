@@ -33,6 +33,16 @@ CAUSE_CHUNKS = {"ccu-overlap4-local": 4, "ccu-overlap4-unordered": 4}
 PERSISTENT_CANDIDATES = ("ccu-stagger4-8-8", "ccu-persistent4", "ccu-persistent4-w6")
 PERSISTENT_ARMS = ("historical-aiv", "aiv", "historical-ccu", "ccu", "historical-ccu-overlap4",
                    "ccu-overlap4", "ccu-overlap4-resolver2", *PERSISTENT_CANDIDATES)
+OPTIMIZED_GROUPS = {
+    "ccu-persistent4-8-8": (4, 8, 8),
+    "ccu-persistent4-16": (4, 16),
+    "ccu-persistent8-12": (8, 12),
+    "ccu-lookahead4": (4,) * 5,
+    "ccu-lookahead4-8-8": (4, 8, 8),
+    "ccu-prepared4": (4,) * 5,
+    "ccu-prepared4-8-8": (4, 8, 8),
+}
+OPTIMIZED_ARMS = (*PERSISTENT_ARMS, *OPTIMIZED_GROUPS)
 CALLS = 10
 QUERY_DIGEST_FIELDS = ("selected_sha256", "logical_kv_sha256", "topk_order_sha256", "physical_slots_sha256")
 
@@ -131,10 +141,14 @@ class Probe:
     def __init__(self, arm):
         self.arm = arm
         self.uses_ccu = arm != "aiv"
-        self.chunk_rows = 4 if arm in PERSISTENT_CANDIDATES else CHUNK_ROWS.get(arm, CAUSE_CHUNKS.get(arm, 0))
-        self.persistent = arm in ("ccu-persistent4", "ccu-persistent4-w6")
+        single_mix = arm in OPTIMIZED_GROUPS or arm in ("ccu-persistent4", "ccu-persistent4-w6")
+        self.persistent = single_mix
+        self.prepared_addresses = arm in OPTIMIZED_GROUPS and arm.startswith("ccu-prepared")
+        self.resolver_lookahead = self.prepared_addresses or (arm in OPTIMIZED_GROUPS and arm.startswith("ccu-lookahead"))
+        reserve_pair = single_mix or arm in ("ccu-stagger4-8-8", "ccu-overlap4-resolver2")
+        self.chunk_rows = 4 if reserve_pair else CHUNK_ROWS.get(arm, CAUSE_CHUNKS.get(arm, 0))
         self.unordered_rows = arm == "ccu-overlap4-unordered"
-        self.producer_aics = 31 if arm in ("ccu-overlap4-resolver2", *PERSISTENT_CANDIDATES) else 32
+        self.producer_aics = 31 if reserve_pair else 32
         self.serial_chunks = arm == "ccu-serial4"
         self.prime_waves = 2 if arm == "ccu-overlap4-prime2" else 8
         self.legacy_chunk_abi = False
@@ -152,6 +166,15 @@ class Probe:
         self.retained = False
 
     def export_ranges(self, batch):
+        if self.arm in OPTIMIZED_GROUPS:
+            widths = OPTIMIZED_GROUPS[self.arm]
+            if batch != sum(widths):
+                raise ValueError("Optimized CCU comparisons require the complete BS20 ledger")
+            start, ranges = 0, []
+            for width in widths:
+                ranges.append((start, start + width))
+                start += width
+            return ranges
         if self.arm == "ccu-stagger4-8-8":
             return [(0, min(4, batch))] + [(i, min(i + 8, batch)) for i in range(4, batch, 8)]
         width = self.chunk_rows or batch
@@ -449,6 +472,7 @@ def run_case(args):
                      transport_probe=probe.transport_probe)
     if args.persistent_suite:
         extra["captured_launches"] = probe.captured_launches
+        extra.update(resolver_lookahead=probe.resolver_lookahead, prepared_addresses=probe.prepared_addresses)
     if source_revision:
         from kvaf import _kvaf
         support = Path(__file__).parent
@@ -585,6 +609,9 @@ def validate_schedule(record):
     for key, value in expected.items():
         if key not in record or record[key] != value:
             raise ValueError(f"{settings.arm}: expected {key}={value}")
+    for name in ("resolver_lookahead", "prepared_addresses"):
+        if record.get(name, False) is not getattr(settings, name):
+            raise ValueError(f"{settings.arm}: unexpected {name} mode")
     if "query_evidence" not in record or "cache_evidence" not in record:
         raise ValueError(f"{settings.arm}: optimization requires per-query and live cache evidence")
 
@@ -675,7 +702,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
-    run.add_argument("--arm", choices=(*ARMS, *CHUNK_ROWS, *CAUSE_CHUNKS, "ccu-wave32", *PERSISTENT_CANDIDATES), required=True)
+    run.add_argument("--arm", choices=(*ARMS, *CHUNK_ROWS, *CAUSE_CHUNKS, "ccu-wave32",
+                                      *PERSISTENT_CANDIDATES, *OPTIMIZED_GROUPS), required=True)
     run.add_argument("--snapshot", type=Path, required=True)
     run.add_argument("--group", choices=(4, 7), type=int, required=True)
     run.add_argument("--batch", choices=(20,), type=int, required=True)
@@ -708,11 +736,16 @@ def main():
     persist = sub.add_parser("compare-persistent")
     persist.add_argument("records", type=Path, nargs=len(PERSISTENT_ARMS))
     persist.add_argument("--out", type=Path, required=True)
+    optimized = sub.add_parser("compare-optimized")
+    optimized.add_argument("records", type=Path, nargs=len(OPTIMIZED_ARMS))
+    optimized.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "prepare-audit":
         print(f"AUDIT_SOURCE current={prepare_audit(args.directory)} directory={args.directory}")
         return
     if args.command == "run":
+        if args.arm in OPTIMIZED_GROUPS and not args.persistent_suite:
+            parser.error("Optimized CCU arms require --persistent-suite")
         if args.audit_root is not None and args.arm != "aiv" and args.audit_log is None:
             parser.error("A CCU audit run requires --audit-log to record its actual transport settings")
         if args.historical and (args.audit_root is None or args.arm not in HISTORICAL):
@@ -721,9 +754,9 @@ def main():
         return
     try:
         records = [json.loads(path.read_text()) for path in args.records]
-        if args.command == "compare-persistent":
+        if args.command in ("compare-persistent", "compare-optimized"):
             from b16_persistent_report import persistent_report, print_persistent_report
-            result = compare_audit(records, PERSISTENT_ARMS)
+            result = compare_audit(records, OPTIMIZED_ARMS if args.command == "compare-optimized" else PERSISTENT_ARMS)
             report = persistent_report(result, {r["audit_key"]: r for r in records})
             atomic_json(args.out, dict(audit=result, persistent=report))
             print_persistent_report(report)
@@ -743,7 +776,7 @@ def main():
                 print(f"AUDIT_TARGET arm={arm} " + " ".join(
                     f"historical_{baseline}_minus_current_{metric}={value:.2f}"
                     for baseline, values in data.items() for metric, value in values.items()))
-        if args.command in ("compare-audit", "compare-root-cause", "compare-persistent"):
+        if args.command in ("compare-audit", "compare-root-cause", "compare-persistent", "compare-optimized"):
             print("TARGET metric=mean_and_p50 references=1ad360fc_aiv,3fbf689b_ccu beat_both="
                   + (",".join(result["beat_both_historical_baselines"]) or "NONE")
                   + " beat_historical_aiv=" + (",".join(result["beat_historical_aiv"]) or "NONE")

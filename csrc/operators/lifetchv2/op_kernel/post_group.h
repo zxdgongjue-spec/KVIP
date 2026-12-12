@@ -262,7 +262,7 @@ struct PostGatherConfig {
     lifetchv2::GatherBindings binding{};
     uint64_t outputCapacity{}, checkedSlots{}, groupLimit{};
     uint32_t sourcePages{}, layerGroups{}, ownerGroup{};
-    bool unorderedRows{};
+    bool unorderedRows{}, preResolved{};
 };
 
 __aicore__ inline PostGatherConfig ReadPostGather(const __gm__ lifetchv2::GatherBindings* gather,
@@ -276,7 +276,8 @@ __aicore__ inline PostGatherConfig ReadPostGather(const __gm__ lifetchv2::Gather
     const auto exported = reinterpret_cast<__gm__ const ExportGatherBindings*>(gather);
     const uint64_t outputWord = exportOnly ? exported->outputCapacity : 0;
     config.unorderedRows = (outputWord & kExportUnorderedRows) != 0;
-    config.outputCapacity = exportOnly ? outputWord & ~kExportUnorderedRows :
+    config.preResolved = (outputWord & kExportPreResolved) != 0;
+    config.outputCapacity = exportOnly ? outputWord & ~(kExportUnorderedRows | kExportPreResolved) :
         (tokenBytes ? entity->local_hbm_size / tokenBytes : 0);
     const uint64_t addressableSlots = exportOnly ? uint64_t(INT32_MAX) + 1 :
         (tokenBytes ? UINT32_MAX / tokenBytes : 0);
@@ -356,27 +357,29 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const uint64_t remoteBase = exportOnly ? 0 : leaderEntity->remote_host_ddr_address;
     const uint64_t remoteSize = exportOnly ? UINT64_MAX : leaderEntity->remote_host_ddr_size;
     const uint64_t maxOffset = remoteSize >= tokenBytes ? remoteSize - tokenBytes : 0;
-    if (roundExports) gather = reinterpret_cast<__gm__ const GatherBindings*>(roundExports[firstRound].gather);
-    auto plan = ReadPostGather(gather, exportOnly, q, tokenBytes, leaderEntity);
+    uint32_t listFirst = firstRow, listEnd = roundExports ? firstRow : endRow;
+    __gm__ uint64_t* roundReady = nullptr;
+    PostGatherConfig plan{};
+    if (!roundExports) plan = ReadPostGather(gather, exportOnly, q, tokenBytes, leaderEntity);
     GlobalTensor<uint32_t> statusOut, countOut;
     statusOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->rowStatus));
     countOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->missCounts));
 
     for (uint32_t round = firstRound; round < endRound; ++round) {
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
-        const uint32_t firstLocal = (group + groups - first % groups) % groups;
-        if (firstLocal >= n) continue;
-        __gm__ uint64_t* roundReady = nullptr;
-        if (roundExports) {
-            if (round != firstRound) {
-                gather = reinterpret_cast<__gm__ const GatherBindings*>(roundExports[round].gather);
-                plan = ReadPostGather(gather, exportOnly, q, tokenBytes, leaderEntity);
-            }
+        // Advance even on rounds skipped by this Post group. Its first assigned
+        // row may be in a later round of the same list. Keep the prefix and the
+        // list's completion counters alive across all its constituent rounds.
+        if (roundExports && first == listEnd) {
+            listFirst = first;
+            listEnd = ExportListEndRow(schedule, roundExports, round, endRound);
+            gather = reinterpret_cast<__gm__ const GatherBindings*>(roundExports[round].gather);
+            plan = ReadPostGather(gather, exportOnly, q, tokenBytes, leaderEntity);
             roundReady = reinterpret_cast<__gm__ uint64_t*>(roundExports[round].ready);
             localGatherPrefix = 0;
         }
-        const uint32_t listFirst = roundExports ? first : firstRow;
-        const uint32_t listEnd = roundExports ? first + n : endRow;
+        const uint32_t firstLocal = (group + groups - first % groups) % groups;
+        if (firstLocal >= n) continue;
         const uint32_t listRows = listEnd - listFirst;
         const uint32_t activeGroups = Shorter(groups, listRows);
         const uint32_t scoreCores = schedule.ScoreCores(round);
@@ -572,6 +575,18 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 }
             }
             if (timings) timings->liduDone = GetSystemCycle();
+            // Q1 pre-resolves this row while the other Qs complete their own
+            // checks. Resolve errors participate in the original validation
+            // barrier before any Q installs cache state or publishes a count.
+            PreResolvedRow prepared{};
+            uint64_t prepareBegin = 0;
+            if (plan.preResolved && q == 1) {
+                if (trace) prepareBegin = GetSystemCycle();
+                prepared = PreparePreResolvedRow(reinterpret_cast<const __gm__ PreResolvedGatherBindings*>(gather),
+                    allState + listFirst * kStateWords, tokens, destinations, row - listFirst, owner,
+                    uint32_t(outputBase), slotStep, pages, args->resident, unique, status, roundExports != nullptr, control);
+                status |= prepared.error;
+            }
             // Every lane validates its assigned addresses before the row
             // becomes available to Fetch.
             PublishPost(own, Validated, status, count);
@@ -584,13 +599,18 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             // Descriptor conversion reads the validated plan. Start it alongside
             // the leader's HBM plan writes before installing this lane's map slice.
             if (gather && q == 1) {
-                const auto start = trace ? GetSystemCycle() : 0;
+                const auto start = plan.preResolved ? prepareBegin : (trace ? GetSystemCycle() : 0);
                 const bool finalRow = row + groups >= listEnd;
                 const uint32_t finalGroups = finalRow ? activeGroups : 0U;
                 // Prefixes and completion are local to this independent CCU list.
                 // Advancing the state base keeps each row's public Post record global.
                 auto blockState = allState + listFirst * kStateWords;
-                if (BuildFollowerRow(plan.binding, blockState, tokens, destinations, row - listFirst, listRows,
+                if (plan.preResolved) {
+                    Simt::VF_CALL<PublishPreResolvedRow>(Simt::Dim3{32,1,1}, blockState, row - listFirst,
+                        listRows, prepared.first, unique, prepared.skip || status != 0, finalGroups,
+                        reinterpret_cast<__gm__ uint32_t*>(plan.binding.count));
+                    PipeBarrier<PIPE_ALL>();
+                } else if (BuildFollowerRow(plan.binding, blockState, tokens, destinations, row - listFirst, listRows,
                     owner, uint32_t(outputBase), slotStep, pages, unique, status, finalGroups,
                     activeGroups == 1 ? &localGatherPrefix : nullptr, exportOnly, control, plan.unorderedRows)) {
                     status |= static_cast<uint32_t>(LiduStatus::GatherCapacity);

@@ -5,6 +5,16 @@
 constexpr uint32_t kGatherControlLine = 27;
 constexpr uint32_t kGatherFailed = 1U << 31;
 
+// Round bindings are immutable for the graph lifetime. Look ahead only on
+// list entry, never waiting for future score or Post work to finish.
+__aicore__ inline uint32_t ExportListEndRow(const lifetchv2::RoundSchedule& schedule,
+    const __gm__ lifetchv2::RoundExportBinding* table, uint32_t round, uint32_t endRound) {
+    const uint64_t gather = table[round].gather;
+    uint32_t end = round + 1;
+    while (end < endRound && table[end].gather == gather) ++end;
+    return schedule.PastLastRow(end);
+}
+
 __simt_callee__ inline void StoreFollowerEntry(
     __gm__ uint32_t* indices, __gm__ uint32_t* offsets, __gm__ uint32_t* output,
     uint32_t index, uint32_t token, uint32_t slot, uint32_t pageBase, uint32_t slotBase,
@@ -182,6 +192,112 @@ __aicore__ inline uint32_t BuildFollowerRow(
         skip ? 0U : at + count, exportOnly ? first + row * kStateWords : nullptr, at, skip);
     PipeBarrier<PIPE_ALL>();
     return overflow;
+}
+
+// Compact exports resolve a logical page once in Post, before the existing
+// four-Q validation join. Never issue a GET for a failed list. In particular,
+// a failure discovered *after* prefix reservation must still poison the count.
+struct PreResolvedRow {
+    uint32_t first{};
+    uint32_t error{};
+    bool skip{};
+};
+
+__simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void WritePreResolvedEntries(
+    __gm__ uint32_t* tokens, __gm__ uint32_t* slots, uint32_t count,
+    __gm__ uint64_t* blocks, __gm__ uint32_t* packed, __gm__ uint64_t* addresses, __gm__ uint8_t* valid,
+    uint64_t tableCapacity, uint32_t pageBase, uint32_t sourcePages, uint32_t slotBase, uint32_t step,
+    __gm__ int32_t* pages, uint32_t resident, uint64_t outputCapacity, __ubuf__ uint32_t* result) {
+    constexpr uint32_t pageTokens = 128, tokenBytes = 656;
+    for (uint32_t i = AscendC::Simt::GetThreadIdx(); i < count; i += 256) {
+        const uint32_t token = asc_ldcg(tokens + i);
+        const uint32_t slot = asc_ldcg(slots + i);
+        const uint32_t page = token / pageTokens;
+        const uint64_t index = uint64_t(pageBase) + page;
+        if (page >= sourcePages || index >= tableCapacity || slot >= resident ||
+            !asc_ldcg(valid + index)) {
+            asc_atomic_or(result, kGatherFailed);
+            continue;
+        }
+        const uint64_t block = asc_ldcg(addresses + index);
+        const uint64_t dst = V2OutputSlot(pages, slot, slotBase, step);
+        if (!block || block > UINT64_MAX - pageTokens * tokenBytes ||
+            dst >= outputCapacity || dst >= lifetchv2::kPackedSlotLimit) {
+            asc_atomic_or(result, kGatherFailed);
+            continue;
+        }
+        asc_stcg(blocks + i, block);
+        asc_stcg(packed + i, (uint32_t(dst) << 7) | (token % pageTokens));
+    }
+    asc_threadfence();
+}
+
+__aicore__ inline PreResolvedRow PreparePreResolvedRow(
+    const __gm__ lifetchv2::PreResolvedGatherBindings* desc, __gm__ uint32_t* state,
+    __gm__ uint32_t* tokens, __gm__ uint32_t* slots, uint32_t row, uint32_t owner,
+    uint32_t outputBase, uint32_t step, __gm__ int32_t* pages, uint32_t resident, uint32_t count,
+    uint32_t status, bool persistent, AscendC::LocalTensor<uint32_t> scratch) {
+    using namespace AscendC;
+    using namespace lifetchv2;
+    constexpr uint32_t invalid = static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
+    PreResolvedRow plan{};
+    const __gm__ GatherBindings* g = &desc->output.gather;
+    const uint64_t flags = desc->output.outputCapacity;
+    const uint64_t group = uint64_t(owner) * g->layerGroups + g->ownerGroup;
+    const uint64_t halfBytes = uint64_t(g->capacity) * sizeof(uint32_t);
+    if (!persistent || (flags & kExportUnorderedRows) || !(flags & kExportPreResolved) ||
+        !g->indices || g->indices % 8 || g->indices > UINT64_MAX - 2 * halfBytes ||
+        g->offsets != g->indices + halfBytes || !g->outputIndices || g->outputIndices % 4 ||
+        !g->capacity || g->capacity > INT32_MAX || !g->qcap || g->ownerGroup >= g->layerGroups ||
+        group >= (uint64_t(INT32_MAX) + 1) / g->qcap || !step || step >= kPackedSlotLimit ||
+        !desc->addresses || desc->addresses % 8 || !desc->valid || !desc->tableCapacity ||
+        desc->tableCapacity > UINT32_MAX) {
+        plan.error = invalid;
+    }
+    auto current = state + kGatherPrefixLine * kPostWords + row * kStateWords;
+    auto result = reinterpret_cast<__ubuf__ uint32_t*>(scratch.GetPhyAddr());
+    do {
+        Simt::VF_CALL<ReserveFollowerRow>(Simt::Dim3{32,1,1},
+            row ? current - kStateWords : nullptr, current, result, count, g->capacity, status || plan.error);
+        PipeBarrier<PIPE_ALL>();
+    } while (!scratch.GetValue(0));
+    plan.first = scratch.GetValue(1);
+    plan.skip = scratch.GetValue(2);
+    if (scratch.GetValue(3)) plan.error = static_cast<uint32_t>(LiduStatus::GatherCapacity);
+    if (!plan.skip && count) {
+        // The reservation returned a non-poisoned prefix in result[0].
+        // Reuse its high bit to collect validation failures across SIMT lanes.
+        Simt::VF_CALL<WritePreResolvedEntries>(Simt::Dim3{256,1,1}, tokens, slots, count,
+            reinterpret_cast<__gm__ uint64_t*>(g->indices) + plan.first,
+            reinterpret_cast<__gm__ uint32_t*>(g->outputIndices) + plan.first,
+            reinterpret_cast<__gm__ uint64_t*>(desc->addresses), reinterpret_cast<__gm__ uint8_t*>(desc->valid),
+            desc->tableCapacity, uint32_t(group * g->qcap), g->qcap, outputBase, step, pages, resident,
+            flags & ~kExportPreResolved, result);
+        PipeBarrier<PIPE_ALL>();
+        if (scratch.GetValue(0) & kGatherFailed) plan.error = invalid;
+    }
+    return plan;
+}
+
+__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void PublishPreResolvedRow(
+    __gm__ uint32_t* state, uint32_t row, uint32_t rows, uint32_t first, uint32_t count,
+    bool failed, uint32_t finalGroups, __gm__ uint32_t* publishedCount) {
+    if (AscendC::Simt::GetThreadIdx() != 0) return;
+    auto control = state + kGatherControlLine * kPostWords;
+    auto prefix = state + lifetchv2::kGatherPrefixLine * kPostWords;
+    auto plan = prefix + row * kStateWords;
+    if (failed) asc_atomic_or(control + 3, kGatherFailed);
+    asc_stcg(plan + lifetchv2::ExportFirst, first);
+    asc_stcg(plan + lifetchv2::ExportCount, failed ? 0U : count);
+    asc_threadfence();
+    asc_stcg(plan + lifetchv2::ExportState, uint32_t(failed ? lifetchv2::ExportFailed : lifetchv2::ExportReady));
+    asc_threadfence();
+    if (finalGroups && (finalGroups == 1 || asc_atomic_add(control, 1U) + 1 == finalGroups)) {
+        asc_threadfence();
+        const uint32_t end = asc_ldcg(prefix + (rows - 1) * kStateWords);
+        asc_stcg(publishedCount, end && !(end & kGatherFailed) && !asc_ldcg(control + 3) ? end - 1 : 0U);
+        asc_threadfence();
+    }
 }
 
 // Each participating Q1 group signals once, after returning from its final

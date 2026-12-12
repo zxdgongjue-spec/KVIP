@@ -67,12 +67,19 @@ _unreleased = set()
 class CcuPipeline:
     """One ready event and graph lease per chunk, plus a final join event."""
 
-    def __init__(self, runtime, execution, output, consumer_stream, capacities, *, serial=False, acl=None):
+    def __init__(self, runtime, execution, output, consumer_stream, capacities, *, serial=False, acl=None,
+                 resolver_stream=None, prepared_addresses=False):
         self.capacities = tuple(capacities)
         if not self.capacities or any(not 0 < size <= 0xffffffff for size in self.capacities):
             raise ValueError("CCU chunk capacities must be positive uint32 values")
         self.runtime, self.execution, self.output = runtime, execution, output
         self.consumer = consumer_stream
+        if prepared_addresses and resolver_stream is None:
+            raise ValueError("Prepared addresses require an independent resolver stream")
+        if resolver_stream is not None and (serial or resolver_stream.npu_stream == consumer_stream.npu_stream):
+            raise ValueError("Lookahead requires distinct streams for resolver and consumer")
+        self.resolver = resolver_stream
+        self.prepared_addresses = prepared_addresses
         self._serial = serial
         self._acl = _SyncEvents() if acl is None and not serial else acl
         self._events = []
@@ -86,7 +93,7 @@ class CcuPipeline:
         self._closed = False
         try:
             if not serial:
-                for _ in range(len(self.capacities) + 1):
+                for _ in range(max(len(self.capacities), 2 if self.resolver is not None else 1) + 1):
                     self._events.append(self._acl.create())
         except BaseException:
             self.close()
@@ -103,10 +110,12 @@ class CcuPipeline:
             raise RuntimeError("CCU pipeline is already prepared or closing")
         # Once the first graph lease is pinned KVAF cannot grow shared staging.
         order = sorted(range(len(self.capacities)), key=self.capacities.__getitem__, reverse=True)
+        options = {} if self.resolver is None else dict(resolver_stream=self.resolver,
+                                                        prepared_addresses=self.prepared_addresses)
         try:
             for index in order:
                 self._leases[index] = self.runtime.begin_get_graph(
-                    self.execution, self.output, self.capacities[index], self.consumer)
+                    self.execution, self.output, self.capacities[index], self.consumer, **options)
         except BaseException:
             self.close()
             raise
@@ -114,6 +123,8 @@ class CcuPipeline:
 
     def submit(self, producer_stream, produce, consume, *, capture=False, serial=None):
         """Enqueue explicit-stream callbacks. An eager consume gets lease zero."""
+        if self.resolver is not None:
+            raise ValueError("Lookahead requires persistent publication")
         if self._closing or self._captured or capture and not all(self._leases):
             raise RuntimeError("CCU pipeline is closing, already captured, or lacks graph leases")
         serial = self._serial if serial is None else serial
@@ -151,6 +162,8 @@ class CcuPipeline:
             raise RuntimeError("Persistent CCU capture requires fresh, prepared graph leases")
         if self._serial or producer_stream.npu_stream == self.consumer.npu_stream:
             raise ValueError("Persistent CCU capture requires two distinct streams")
+        if self.resolver is not None and self.resolver.npu_stream == producer_stream.npu_stream:
+            raise ValueError("Producer, resolver and consumer must use distinct streams")
         addresses = tuple(ready_addresses)
         if (len(addresses) != len(self._leases) or len(set(addresses)) != len(addresses) or
                 any(type(addr) is not int or not 0 < addr < 1 << 64 or addr % 128 for addr in addresses)):
@@ -162,9 +175,16 @@ class CcuPipeline:
         try:
             clear_ready()
             self._acl.record_and_wait(self._events[0], producer_stream, self.consumer)
+            # Keep the waits for later batches off the stream executing CCU
+            # missions. KVAF joins both resolver stages on the consumer for
+            # each lease, so its final join also covers the resolver stream.
+            wait_stream = self.consumer
+            if self.resolver is not None:
+                self._acl.record_and_wait(self._events[1], producer_stream, self.resolver)
+                wait_stream = self.resolver
             launch_producer(producer_stream)
             for i, address in enumerate(addresses):
-                self._acl.wait_ready(address, self.consumer)
+                self._acl.wait_ready(address, wait_stream)
                 consume(i, self.consumer, self._leases[i])
             self._acl.join_with_timeout(self._events[-1], self.consumer, producer_stream, self._fence_ms)
         except BaseException:
@@ -209,6 +229,8 @@ class CcuPipeline:
                 self.synchronize_replay(stream)
             if self.consumer.npu_stream not in self._producers:
                 self.synchronize_replay(self.consumer)
+            if self.resolver is not None:
+                self.synchronize_replay(self.resolver)
         if self._graph is not None:
             self._graph.reset()
             self._graph = None

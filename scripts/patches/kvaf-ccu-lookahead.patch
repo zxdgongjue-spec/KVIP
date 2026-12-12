@@ -1,0 +1,1034 @@
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/include/ccu_address_resolver.h b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_address_resolver.h
+index ed927713..c96d51a2 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/include/ccu_address_resolver.h
++++ b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_address_resolver.h
+@@ -37,6 +37,11 @@ Status ValidateBatchGetRequestLayout(const BatchGetRequest& request,
+                                      std::uint32_t expected_tokens_per_block,
+                                      CcuRequestLayout* out_layout);
+ 
++// Additional format checks after ordinary request validation. No raw address
++// representation is accepted by default or for ordinary eager submissions.
++Status ValidatePreparedAddressLayout(const BatchGetRequest& request,
++                                     const CcuRequestLayout& layout);
++
+ // Atomically validates active prefix [0, active_count) against access_table,
+ // remote_region, and output bounds, then emits flat (dst_va, src_va) pairs.
+ // On any error, out_reads is cleared and an error Status is returned so zero
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/include/ccu_device_resolve_abi.h b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_device_resolve_abi.h
+index e8add667..13cfaf69 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/include/ccu_device_resolve_abi.h
++++ b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_device_resolve_abi.h
+@@ -40,6 +40,8 @@ inline constexpr uint32_t kCcuResolvePipelineStage1 = 1U;
+ inline constexpr uint32_t kCcuResolvePipelineStage2 = 2U;
+ inline constexpr uint32_t kCcuResolveDefaultPrimeWaves = 8U;
+ inline constexpr uint32_t kCcuResolveMaxPrimeWaves = 64U;
++// Set only by the CCU AIV graph executor after validating a packed-address lease.
++inline constexpr uint32_t kCcuPreparedAddresses = 1U << 31U;  // tokens_per_block flag
+ 
+ inline constexpr uint64_t kCcuWaveHasMoreDone = 0ULL;
+ inline constexpr uint64_t kCcuWaveHasMoreNext = 1ULL;
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/kernel/resolve_ccu_descriptors_aiv.asc b/access_operator/algorithms/get/direct/urma_ccu/kernel/resolve_ccu_descriptors_aiv.asc
+index ca39c204..913c33ab 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/kernel/resolve_ccu_descriptors_aiv.asc
++++ b/access_operator/algorithms/get/direct/urma_ccu/kernel/resolve_ccu_descriptors_aiv.asc
+@@ -132,31 +132,84 @@ __aicore__ inline void ScanFailCodes(const __ubuf__ uint8_t* fail_c_ub,
+   }
+ }
+ 
++// The prepared producer validates the logical page index and page validity
++// before publication. Its first two adjacent int32 buffers are a single array
++// of uint64 raw block addresses. The last column is an unsigned slot/token pair.
++// Both encodings go through the same region, registration and destination checks.
++template <bool Prepared>
++#ifndef KVAF_AIV_MODEL
++__simt_callee__
++#endif
++inline uint32_t ResolveCcuRead(__ubuf__ const uint64_t* params, uint32_t req,
++                               __ubuf__ uint64_t* pair) {
++  const uint32_t token_bytes = static_cast<uint32_t>(params[13] >> 32U);
++  const uint32_t output_rows = static_cast<uint32_t>(params[13]);
++  uint64_t block_base = 0ULL;
++  uint64_t byte_offset = 0ULL;
++  uint32_t out_row = 0U;
++  uint32_t err = kCcuResolveOk;
++  if constexpr (Prepared) {
++    block_base = asc_ldcg(reinterpret_cast<__gm__ uint64_t*>(params[2]) + req);
++    const uint32_t packed = asc_ldcg(reinterpret_cast<__gm__ uint32_t*>(params[4]) + req);
++    byte_offset = (packed & 127U) * 656U;
++    out_row = packed >> 7U;
++    if (block_base == 0ULL) {
++      err = kCcuResolveInvalidRemoteAddr;
++    } else if (byte_offset > params[5]) {
++      err = kCcuResolveInvalidOffset;
++    } else if (out_row >= output_rows) {
++      err = kCcuResolveInvalidOutputRow;
++    }
++  } else {
++    const int32_t index = asc_ldcg(reinterpret_cast<__gm__ int32_t*>(params[2]) + req);
++    const uint32_t uidx = static_cast<uint32_t>(index);
++    byte_offset = static_cast<uint64_t>(asc_ldcg(reinterpret_cast<__gm__ int32_t*>(params[3]) + req));
++    const int32_t row = asc_ldcg(reinterpret_cast<__gm__ int32_t*>(params[4]) + req);
++    out_row = static_cast<uint32_t>(row);
++    if (index < 0 || uidx >= static_cast<uint32_t>(params[12])) {
++      err = kCcuResolveInvalidTableIndex;
++    } else if (uidx >= static_cast<uint32_t>(params[12] >> 32U) ||
++               !asc_ldcg(reinterpret_cast<__gm__ uint8_t*>(params[1]) + uidx)) {
++      err = kCcuResolveInvalidTableEntry;
++    } else if (byte_offset > params[5]) {
++      err = kCcuResolveInvalidOffset;
++    } else if (row < 0 || out_row >= output_rows) {
++      err = kCcuResolveInvalidOutputRow;
++    } else {
++      block_base = asc_ldcg(reinterpret_cast<__gm__ uint64_t*>(params[0]) + uidx);
++    }
++  }
++
++  uint64_t dst_va = 0ULL;
++  uint64_t src_va = 0ULL;
++  if (err == kCcuResolveOk) {
++    const uint64_t relative_block = block_base - params[8];
++    const uint64_t relative_read = relative_block + byte_offset;
++    const uint64_t dst_offset = static_cast<uint64_t>(out_row) * token_bytes;
++    if (block_base < params[8] || relative_block > params[9] || relative_read > params[11]) {
++      err = kCcuResolveInvalidRemoteAddr;
++    } else if (dst_offset > params[7]) {
++      err = kCcuResolveInvalidOutputRow;
++    } else {
++      dst_va = params[6] + dst_offset;
++      src_va = params[10] + relative_read;
++    }
++  }
++  pair[0] = dst_va;
++  pair[1] = src_va;
++  return err;
++}
++
+ // SIMT VF: resolves up to 8 consecutive 64B-aligned full waves for one CCU
+ // worker directly into a UB bank. Uses asc_ldcg to bypass private SIMT DCache
+ // so in-place tensor updates from prior ops are always observed.
++template <bool Prepared>
+ __simt_vf__ __aicore__ LAUNCH_BOUND(256)
+ inline void ResolveCcuWaveChunkSimt(
+     __ubuf__ const uint64_t* params, uint32_t req_base, uint32_t chunk_waves,
+     uint32_t first_wave_in_worker, uint32_t worker_full_waves, uint32_t gate_wave_idx,
+     __ubuf__ uint64_t* out_ub, __ubuf__ uint8_t* fail_codes, __ubuf__ uint32_t* fail_reqs) {
+   const uint32_t tid = threadIdx.x;
+-  auto* address_table = reinterpret_cast<__gm__ uint64_t*>(params[0]);
+-  auto* valid_table = reinterpret_cast<__gm__ uint8_t*>(params[1]);
+-  auto* indices = reinterpret_cast<__gm__ int32_t*>(params[2]);
+-  auto* offsets = reinterpret_cast<__gm__ int32_t*>(params[3]);
+-  auto* output_indices = reinterpret_cast<__gm__ int32_t*>(params[4]);
+-  const uint64_t max_offset = params[5];
+-  const uint64_t output_base = params[6];
+-  const uint64_t max_dst_offset = params[7];
+-  const uint64_t remote_region_base = params[8];
+-  const uint64_t max_relative_block = params[9];
+-  const uint64_t registered_remote_base = params[10];
+-  const uint64_t max_registered_read = params[11];
+-  const uint32_t table_limit = static_cast<uint32_t>(params[12]);
+-  const uint32_t avail_limit = static_cast<uint32_t>(params[12] >> 32U);
+-  const uint32_t output_rows = static_cast<uint32_t>(params[13]);
+-  const uint32_t token_bytes = static_cast<uint32_t>(params[13] >> 32U);
+   const uint32_t wave_reads = static_cast<uint32_t>(params[14]);
+   const uint32_t wave_shift = static_cast<uint32_t>(params[14] >> 32U);
+ 
+@@ -188,57 +241,11 @@ inline void ResolveCcuWaveChunkSimt(
+       }
+     }
+ 
+-    const int32_t table_index = asc_ldcg(indices + req);
+-    const int32_t byte_offset = asc_ldcg(offsets + req);
+-    const int32_t out_row = asc_ldcg(output_indices + req);
+-
+-    uint32_t err = kCcuResolveOk;
+-    uint64_t dst_va = 0ULL;
+-    uint64_t src_va = 0ULL;
+-    if (table_index < 0 || static_cast<uint32_t>(table_index) >= table_limit) {
+-      err = kCcuResolveInvalidTableIndex;
+-    } else {
+-      const uint32_t uidx = static_cast<uint32_t>(table_index);
+-      if (uidx >= avail_limit || asc_ldcg(valid_table + uidx) == 0U) {
+-        err = kCcuResolveInvalidTableEntry;
+-      } else if (byte_offset < 0 || static_cast<uint64_t>(byte_offset) > max_offset) {
+-        err = kCcuResolveInvalidOffset;
+-      } else if (out_row < 0 || static_cast<uint32_t>(out_row) >= output_rows) {
+-        err = kCcuResolveInvalidOutputRow;
+-      } else {
+-        const uint64_t block_base = asc_ldcg(address_table + uidx);
+-        if (block_base < remote_region_base) {
+-          err = kCcuResolveInvalidRemoteAddr;
+-        } else {
+-          const uint64_t relative_block = block_base - remote_region_base;
+-          if (relative_block > max_relative_block) {
+-            err = kCcuResolveInvalidRemoteAddr;
+-          } else {
+-            const uint64_t relative_read =
+-                relative_block + static_cast<uint64_t>(byte_offset);
+-            if (relative_read > max_registered_read) {
+-              err = kCcuResolveInvalidRemoteAddr;
+-            } else {
+-              const uint64_t dst_offset =
+-                  static_cast<uint64_t>(out_row) * static_cast<uint64_t>(token_bytes);
+-              if (dst_offset > max_dst_offset) {
+-                err = kCcuResolveInvalidOutputRow;
+-              } else {
+-                dst_va = output_base + dst_offset;
+-                src_va = registered_remote_base + relative_read;
+-              }
+-            }
+-          }
+-        }
+-      }
+-    }
+-
++    const uint32_t err = ResolveCcuRead<Prepared>(params, req, out_ub + out_pos);
+     if (err != kCcuResolveOk && req < first_req) {
+       first_req = req;
+       first_code = err;
+     }
+-    out_ub[out_pos] = dst_va;
+-    out_ub[out_pos + 1U] = src_va;
+   }
+ 
+   fail_codes[tid] = static_cast<uint8_t>(first_code);
+@@ -247,27 +254,12 @@ inline void ResolveCcuWaveChunkSimt(
+ 
+ // SIMT VF: resolves all sub-16 batches (up to 7 * 16 = 112 reads) for the
+ // tail worker in a single launch.
++template <bool Prepared>
+ __simt_vf__ __aicore__ LAUNCH_BOUND(128)
+ inline void ResolveCcuSub16Simt(
+     __ubuf__ const uint64_t* params, uint32_t req_base, uint32_t sub_waves, uint32_t padded_u64s,
+     __ubuf__ uint64_t* out_ub, __ubuf__ uint8_t* fail_codes, __ubuf__ uint32_t* fail_reqs) {
+   const uint32_t tid = threadIdx.x;
+-  auto* address_table = reinterpret_cast<__gm__ uint64_t*>(params[0]);
+-  auto* valid_table = reinterpret_cast<__gm__ uint8_t*>(params[1]);
+-  auto* indices = reinterpret_cast<__gm__ int32_t*>(params[2]);
+-  auto* offsets = reinterpret_cast<__gm__ int32_t*>(params[3]);
+-  auto* output_indices = reinterpret_cast<__gm__ int32_t*>(params[4]);
+-  const uint64_t max_offset = params[5];
+-  const uint64_t output_base = params[6];
+-  const uint64_t max_dst_offset = params[7];
+-  const uint64_t remote_region_base = params[8];
+-  const uint64_t max_relative_block = params[9];
+-  const uint64_t registered_remote_base = params[10];
+-  const uint64_t max_registered_read = params[11];
+-  const uint32_t table_limit = static_cast<uint32_t>(params[12]);
+-  const uint32_t avail_limit = static_cast<uint32_t>(params[12] >> 32U);
+-  const uint32_t output_rows = static_cast<uint32_t>(params[13]);
+-  const uint32_t token_bytes = static_cast<uint32_t>(params[13] >> 32U);
+ 
+   const uint32_t total_rows = sub_waves * kCcuResolveSubWaveReads;
+   uint32_t first_req = UINT32_MAX;
+@@ -283,56 +275,11 @@ inline void ResolveCcuSub16Simt(
+           (s + 1U < sub_waves) ? 1ULL : 0ULL;
+     }
+ 
+-    const int32_t table_index = asc_ldcg(indices + req);
+-    const int32_t byte_offset = asc_ldcg(offsets + req);
+-    const int32_t out_row = asc_ldcg(output_indices + req);
+-
+-    uint32_t err = kCcuResolveOk;
+-    uint64_t dst_va = 0ULL;
+-    uint64_t src_va = 0ULL;
+-    if (table_index < 0 || static_cast<uint32_t>(table_index) >= table_limit) {
+-      err = kCcuResolveInvalidTableIndex;
+-    } else {
+-      const uint32_t uidx = static_cast<uint32_t>(table_index);
+-      if (uidx >= avail_limit || asc_ldcg(valid_table + uidx) == 0U) {
+-        err = kCcuResolveInvalidTableEntry;
+-      } else if (byte_offset < 0 || static_cast<uint64_t>(byte_offset) > max_offset) {
+-        err = kCcuResolveInvalidOffset;
+-      } else if (out_row < 0 || static_cast<uint32_t>(out_row) >= output_rows) {
+-        err = kCcuResolveInvalidOutputRow;
+-      } else {
+-        const uint64_t block_base = asc_ldcg(address_table + uidx);
+-        if (block_base < remote_region_base) {
+-          err = kCcuResolveInvalidRemoteAddr;
+-        } else {
+-          const uint64_t relative_block = block_base - remote_region_base;
+-          if (relative_block > max_relative_block) {
+-            err = kCcuResolveInvalidRemoteAddr;
+-          } else {
+-            const uint64_t relative_read =
+-                relative_block + static_cast<uint64_t>(byte_offset);
+-            if (relative_read > max_registered_read) {
+-              err = kCcuResolveInvalidRemoteAddr;
+-            } else {
+-              const uint64_t dst_offset =
+-                  static_cast<uint64_t>(out_row) * static_cast<uint64_t>(token_bytes);
+-              if (dst_offset > max_dst_offset) {
+-                err = kCcuResolveInvalidOutputRow;
+-              } else {
+-                dst_va = output_base + dst_offset;
+-                src_va = registered_remote_base + relative_read;
+-              }
+-            }
+-          }
+-        }
+-      }
+-    }
++    const uint32_t err = ResolveCcuRead<Prepared>(params, req, out_ub + out_pos);
+     if (err != kCcuResolveOk) {
+       first_req = req;
+       first_code = err;
+     }
+-    out_ub[out_pos] = dst_va;
+-    out_ub[out_pos + 1U] = src_va;
+   }
+ 
+   const uint32_t used_u64s = sub_waves * kCcuResolveSubWaveRecordU64s;
+@@ -345,27 +292,12 @@ inline void ResolveCcuSub16Simt(
+ 
+ // SIMT VF: resolves 1..15 binary-decomposed remainder reads into one flat
+ // record [pairs for bit groups 1, 2, 4, 8][G active flags].
++template <bool Prepared>
+ __simt_vf__ __aicore__ LAUNCH_BOUND(32)
+ inline void ResolveCcuRemTailSimt(
+     __ubuf__ const uint64_t* params, uint32_t req_base, uint32_t rem_reads, uint32_t padded_u64s,
+     __ubuf__ uint64_t* out_ub, __ubuf__ uint8_t* fail_codes, __ubuf__ uint32_t* fail_reqs) {
+   const uint32_t tid = threadIdx.x;
+-  auto* address_table = reinterpret_cast<__gm__ uint64_t*>(params[0]);
+-  auto* valid_table = reinterpret_cast<__gm__ uint8_t*>(params[1]);
+-  auto* indices = reinterpret_cast<__gm__ int32_t*>(params[2]);
+-  auto* offsets = reinterpret_cast<__gm__ int32_t*>(params[3]);
+-  auto* output_indices = reinterpret_cast<__gm__ int32_t*>(params[4]);
+-  const uint64_t max_offset = params[5];
+-  const uint64_t output_base = params[6];
+-  const uint64_t max_dst_offset = params[7];
+-  const uint64_t remote_region_base = params[8];
+-  const uint64_t max_relative_block = params[9];
+-  const uint64_t registered_remote_base = params[10];
+-  const uint64_t max_registered_read = params[11];
+-  const uint32_t table_limit = static_cast<uint32_t>(params[12]);
+-  const uint32_t avail_limit = static_cast<uint32_t>(params[12] >> 32U);
+-  const uint32_t output_rows = static_cast<uint32_t>(params[13]);
+-  const uint32_t token_bytes = static_cast<uint32_t>(params[13] >> 32U);
+   const uint32_t rem_groups = static_cast<uint32_t>(params[15]);
+   const uint32_t rem_max_reads = static_cast<uint32_t>(params[15] >> 32U);
+ 
+@@ -385,62 +317,19 @@ inline void ResolveCcuRemTailSimt(
+       ++g;
+       bit_count <<= 1U;
+     }
+-    uint64_t dst_va = 0ULL;
+-    uint64_t src_va = 0ULL;
++    auto* pair = out_ub + 2U * tid;
+     if ((rem_reads & bit_count) != 0U) {
+       const uint32_t prior_reads = rem_reads & (bit_count - 1U);
+-      const uint32_t k = tid - pair_start;
+-      const uint32_t req = req_base + prior_reads + k;
+-
+-      const int32_t table_index = asc_ldcg(indices + req);
+-      const int32_t byte_offset = asc_ldcg(offsets + req);
+-      const int32_t out_row = asc_ldcg(output_indices + req);
+-
+-      uint32_t err = kCcuResolveOk;
+-      if (table_index < 0 || static_cast<uint32_t>(table_index) >= table_limit) {
+-        err = kCcuResolveInvalidTableIndex;
+-      } else {
+-        const uint32_t uidx = static_cast<uint32_t>(table_index);
+-        if (uidx >= avail_limit || asc_ldcg(valid_table + uidx) == 0U) {
+-          err = kCcuResolveInvalidTableEntry;
+-        } else if (byte_offset < 0 || static_cast<uint64_t>(byte_offset) > max_offset) {
+-          err = kCcuResolveInvalidOffset;
+-        } else if (out_row < 0 || static_cast<uint32_t>(out_row) >= output_rows) {
+-          err = kCcuResolveInvalidOutputRow;
+-        } else {
+-          const uint64_t block_base = asc_ldcg(address_table + uidx);
+-          if (block_base < remote_region_base) {
+-            err = kCcuResolveInvalidRemoteAddr;
+-          } else {
+-            const uint64_t relative_block = block_base - remote_region_base;
+-            if (relative_block > max_relative_block) {
+-              err = kCcuResolveInvalidRemoteAddr;
+-            } else {
+-              const uint64_t relative_read =
+-                  relative_block + static_cast<uint64_t>(byte_offset);
+-              if (relative_read > max_registered_read) {
+-                err = kCcuResolveInvalidRemoteAddr;
+-              } else {
+-                const uint64_t dst_offset =
+-                    static_cast<uint64_t>(out_row) * static_cast<uint64_t>(token_bytes);
+-                if (dst_offset > max_dst_offset) {
+-                  err = kCcuResolveInvalidOutputRow;
+-                } else {
+-                  dst_va = output_base + dst_offset;
+-                  src_va = registered_remote_base + relative_read;
+-                }
+-              }
+-            }
+-          }
+-        }
+-      }
++      const uint32_t req = req_base + prior_reads + tid - pair_start;
++      const uint32_t err = ResolveCcuRead<Prepared>(params, req, pair);
+       if (err != kCcuResolveOk) {
+         first_req = req;
+         first_code = err;
+       }
++    } else {
++      pair[0] = 0ULL;
++      pair[1] = 0ULL;
+     }
+-    out_ub[2U * tid] = dst_va;
+-    out_ub[2U * tid + 1U] = src_va;
+   } else if (tid >= 16U && tid < 16U + rem_groups) {
+     const uint32_t g = tid - 16U;
+     out_ub[2U * rem_max_reads + g] = ((rem_reads & (1U << g)) != 0U) ? 1ULL : 0ULL;
+@@ -640,9 +529,19 @@ extern "C" __global__ __aicore__ void KvafCcuResolveDescriptorsAivV1(
+     return;
+   }
+ 
+-  const uint64_t block_bytes =
+-      static_cast<uint64_t>(a.token_bytes) * static_cast<uint64_t>(a.tokens_per_block);
+-  if (a.address_table == 0U || a.valid_table == 0U || a.indices == 0U ||
++  const bool prepared = (a.tokens_per_block & kCcuPreparedAddresses) != 0U;
++  const uint32_t tokens = a.tokens_per_block & ~kCcuPreparedAddresses;
++  const uint64_t block_bytes = static_cast<uint64_t>(a.token_bytes) * tokens;
++  const bool invalid_prepared = prepared &&
++      (tokens != 128U || a.token_bytes != 656U || a.output_rows > (1U << 25U) ||
++       (a.indices & 7ULL) != 0ULL || (a.output_indices & 3ULL) != 0ULL ||
++       a.indices > UINT64_MAX - uint64_t(a.request_capacity) * sizeof(uint64_t) ||
++       a.offsets != a.indices + uint64_t(a.request_capacity) * sizeof(uint32_t) ||
++       a.output_indices > UINT64_MAX - uint64_t(a.request_capacity) * sizeof(uint32_t) ||
++       a.output_base > UINT64_MAX - a.output_bytes ||
++       a.remote_region_base > UINT64_MAX - a.remote_region_length ||
++       a.registered_remote_base > UINT64_MAX - a.registered_remote_bytes);
++  if (invalid_prepared || a.address_table == 0U || a.valid_table == 0U || a.indices == 0U ||
+       a.offsets == 0U || a.output_indices == 0U || a.output_base == 0U ||
+       a.token_bytes == 0U || block_bytes < a.token_bytes ||
+       block_bytes > a.remote_region_length ||
+@@ -765,11 +664,19 @@ extern "C" __global__ __aicore__ void KvafCcuResolveDescriptorsAivV1(
+ 
+     set_flag(PIPE_S, PIPE_V, static_cast<event_t>(2));
+     wait_flag(PIPE_S, PIPE_V, static_cast<event_t>(2));
+-    AscendC::Simt::VF_CALL<ResolveCcuWaveChunkSimt>(
+-        AscendC::Simt::Dim3{kSimtThreads, 1U, 1U},
+-        params_ub, req_base, w_cnt, w_start, wp.full_waves, gate_wave_idx,
+-        reinterpret_cast<__ubuf__ uint64_t*>(get_imm(ub_off)),
+-        fail_c_ub, fail_r_ub);
++    if (prepared) {
++      AscendC::Simt::VF_CALL<ResolveCcuWaveChunkSimt<true>>(
++          AscendC::Simt::Dim3{kSimtThreads, 1U, 1U},
++          params_ub, req_base, w_cnt, w_start, wp.full_waves, gate_wave_idx,
++          reinterpret_cast<__ubuf__ uint64_t*>(get_imm(ub_off)),
++          fail_c_ub, fail_r_ub);
++    } else {
++      AscendC::Simt::VF_CALL<ResolveCcuWaveChunkSimt<false>>(
++          AscendC::Simt::Dim3{kSimtThreads, 1U, 1U},
++          params_ub, req_base, w_cnt, w_start, wp.full_waves, gate_wave_idx,
++          reinterpret_cast<__ubuf__ uint64_t*>(get_imm(ub_off)),
++          fail_c_ub, fail_r_ub);
++    }
+     set_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(bank));
+     set_flag(PIPE_V, PIPE_S, static_cast<event_t>(2));
+ 
+@@ -823,11 +730,19 @@ extern "C" __global__ __aicore__ void KvafCcuResolveDescriptorsAivV1(
+                         kCcuResolveAlignU64s));
+       set_flag(PIPE_S, PIPE_V, static_cast<event_t>(2));
+       wait_flag(PIPE_S, PIPE_V, static_cast<event_t>(2));
+-      AscendC::Simt::VF_CALL<ResolveCcuSub16Simt>(
+-          AscendC::Simt::Dim3{kTailSimtThreads, 1U, 1U},
+-          params_ub, tail_req_base, tp.sub_waves, padded_u64s,
+-          reinterpret_cast<__ubuf__ uint64_t*>(get_imm(0U)),
+-          fail_c_ub, fail_r_ub);
++      if (prepared) {
++        AscendC::Simt::VF_CALL<ResolveCcuSub16Simt<true>>(
++            AscendC::Simt::Dim3{kTailSimtThreads, 1U, 1U},
++            params_ub, tail_req_base, tp.sub_waves, padded_u64s,
++            reinterpret_cast<__ubuf__ uint64_t*>(get_imm(0U)),
++            fail_c_ub, fail_r_ub);
++      } else {
++        AscendC::Simt::VF_CALL<ResolveCcuSub16Simt<false>>(
++            AscendC::Simt::Dim3{kTailSimtThreads, 1U, 1U},
++            params_ub, tail_req_base, tp.sub_waves, padded_u64s,
++            reinterpret_cast<__ubuf__ uint64_t*>(get_imm(0U)),
++            fail_c_ub, fail_r_ub);
++      }
+       set_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(0));
+       set_flag(PIPE_V, PIPE_S, static_cast<event_t>(2));
+       wait_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(0));
+@@ -846,11 +761,19 @@ extern "C" __global__ __aicore__ void KvafCcuResolveDescriptorsAivV1(
+       const uint32_t rem_req_base = tail_req_base + tp.sub_waves * kCcuResolveSubWaveReads;
+       set_flag(PIPE_S, PIPE_V, static_cast<event_t>(2));
+       wait_flag(PIPE_S, PIPE_V, static_cast<event_t>(2));
+-      AscendC::Simt::VF_CALL<ResolveCcuRemTailSimt>(
+-          AscendC::Simt::Dim3{32U, 1U, 1U},
+-          params_ub, rem_req_base, tp.rem_reads, padded_u64s,
+-          reinterpret_cast<__ubuf__ uint64_t*>(get_imm(0U)),
+-          fail_c_ub, fail_r_ub);
++      if (prepared) {
++        AscendC::Simt::VF_CALL<ResolveCcuRemTailSimt<true>>(
++            AscendC::Simt::Dim3{32U, 1U, 1U},
++            params_ub, rem_req_base, tp.rem_reads, padded_u64s,
++            reinterpret_cast<__ubuf__ uint64_t*>(get_imm(0U)),
++            fail_c_ub, fail_r_ub);
++      } else {
++        AscendC::Simt::VF_CALL<ResolveCcuRemTailSimt<false>>(
++            AscendC::Simt::Dim3{32U, 1U, 1U},
++            params_ub, rem_req_base, tp.rem_reads, padded_u64s,
++            reinterpret_cast<__ubuf__ uint64_t*>(get_imm(0U)),
++            fail_c_ub, fail_r_ub);
++      }
+       set_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(0));
+       set_flag(PIPE_V, PIPE_S, static_cast<event_t>(2));
+       wait_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(0));
+@@ -925,9 +848,11 @@ extern "C" __global__ __aicore__ void KvafCcuResolveDescriptorsAivV1(
+   PipeBarrier<PIPE_ALL>();
+ }
+ 
++#ifndef KVAF_AIV_MODEL
+ static const struct FunLevelKType KvafCcuResolveDescriptorsAivV1_kernel_type_section
+     __attribute__((used, section(".ascend.meta.KvafCcuResolveDescriptorsAivV1"))) = {
+         {F_TYPE_KTYPE, sizeof(unsigned int), K_TYPE_AIV}};
++#endif
+ 
+ // Ultra-lightweight 1-block AIV timestamp kernel launched on acl_stream right
+ // after CCU missions join (only when kernel profiling is enabled). Captures
+@@ -955,6 +880,8 @@ extern "C" __global__ __aicore__ void KvafCcuStampCycleAivV1(
+   PipeBarrier<PIPE_ALL>();
+ }
+ 
++#ifndef KVAF_AIV_MODEL
+ static const struct FunLevelKType KvafCcuStampCycleAivV1_kernel_type_section
+     __attribute__((used, section(".ascend.meta.KvafCcuStampCycleAivV1"))) = {
+         {F_TYPE_KTYPE, sizeof(unsigned int), K_TYPE_AIV}};
++#endif
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_address_resolver.cc b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_address_resolver.cc
+index 2c46012e..c1efb25e 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_address_resolver.cc
++++ b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_address_resolver.cc
+@@ -1,4 +1,5 @@
+ #include "ccu_address_resolver.h"
++#include "ccu_device_resolve_abi.h"
+ 
+ #include <limits>
+ #include <string>
+@@ -70,7 +71,7 @@ Status ValidateBatchGetRequestLayout(const BatchGetRequest& request,
+       request.output.bytes / request.output_block_bytes;
+   if (!FitsU32(request_capacity) || !FitsU32(table_capacity) ||
+       !FitsU32(output_rows) || !FitsU32(request.output_block_bytes) ||
+-      !FitsU32(request.tokens_per_block)) {
++      !FitsU32(request.tokens_per_block) || (request.tokens_per_block & kCcuPreparedAddresses)) {
+     return Status::InvalidArgument(
+         "BatchGet dimensions exceed 32-bit NPU ABI limits");
+   }
+@@ -97,6 +98,20 @@ Status ValidateBatchGetRequestLayout(const BatchGetRequest& request,
+   return Status::OK();
+ }
+ 
++Status ValidatePreparedAddressLayout(const BatchGetRequest& req, const CcuRequestLayout& layout) {
++  const std::uint64_t base = PointerValue(req.indices.data);
++  const std::uint64_t column = std::uint64_t{layout.request_capacity} * sizeof(std::uint32_t);
++  if (!base || !column || base % sizeof(std::uint64_t) ||
++      base > std::numeric_limits<std::uint64_t>::max() - 2U * column ||
++      PointerValue(req.offsets.data) != base + column ||
++      PointerValue(req.output_indices.data) % sizeof(std::uint32_t) ||
++      layout.token_bytes != 656U || layout.tokens_per_block != 128U ||
++      !layout.output_rows || layout.output_rows > (1U << 25U)) {
++    return Status::InvalidArgument("invalid CCU prepared page/slot representation");
++  }
++  return Status::OK();
++}
++
+ Status ResolveBatchGetPlan(const CcuRequestLayout& layout,
+                            const RemoteRegionDesc& remote_region,
+                            std::uint64_t registered_remote_base,
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
+index c61b4511..f0dec802 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
++++ b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
+@@ -1824,6 +1824,13 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+       options.output.device != DeviceKind::kNpu || options.request_capacity == 0U) {
+     return Status::InvalidArgument("graph preparation requires NPU output, capacity, and stream");
+   }
++  if (options.prepared_addresses && !options.resolver_stream) {
++    return Status::InvalidArgument("prepared addresses require CCU lookahead");
++  }
++  if (options.resolver_stream && (options.resolver_stream == options.stream ||
++      !transport_.pipeline_enabled() || transport_.resolver_mode() != CcuResolverMode::kAiv)) {
++    return Status::InvalidArgument("lookahead requires a distinct stream and pipelined CCU AIV resolver");
++  }
+ 
+   aclmdlRICaptureStatus capture = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+   aclmdlRI graph = nullptr;
+@@ -1834,6 +1841,11 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+   if (capture != ACL_MODEL_RI_CAPTURE_STATUS_NONE) {
+     return Status::InvalidState("prepare graph resources before capture");
+   }
++  if (options.resolver_stream &&
++      (aclmdlRICaptureGetInfo(static_cast<aclrtStream>(options.resolver_stream), &capture, &graph) !=
++           ACL_SUCCESS || capture != ACL_MODEL_RI_CAPTURE_STATUS_NONE)) {
++    return Status::InvalidState("prepare the CCU resolver stream before capture");
++  }
+ 
+   Status s = Drain();
+   if (!s.ok()) return s;
+@@ -1884,7 +1896,12 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+   }
+   std::memset(node->host_status, 0, sizeof(CcuResolveStatus));
+ 
+-  const aclError st_rc = aclrtMalloc(&node->status_hbm, sizeof(CcuResolveStatus),
++  // Lookahead may overlap another node's DMA. Give the two resolver stages
++  // independent sequence slots in the lease's own zero-initialized allocation.
++  // This allocation is released on the same completion fence as the status.
++  const std::size_t status_bytes = sizeof(CcuResolveStatus) + (options.resolver_stream
++      ? kCcuResolveTotalSyncSlots * sizeof(CcuResolveSyncSlot) : 0U);
++  const aclError st_rc = aclrtMalloc(&node->status_hbm, status_bytes,
+                                      ACL_MEM_MALLOC_NORMAL_ONLY);
+   if (st_rc != ACL_SUCCESS || node->status_hbm == nullptr) {
+     node->status_hbm = nullptr;
+@@ -1892,8 +1909,7 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+     return Status::OutOfMemory("aclrtMalloc failed for CCU graph status buffer: rc=" +
+                                std::to_string(st_rc));
+   }
+-  const aclError mrc = aclrtMemset(node->status_hbm, sizeof(CcuResolveStatus), 0,
+-                                   sizeof(CcuResolveStatus));
++  const aclError mrc = aclrtMemset(node->status_hbm, status_bytes, 0, status_bytes);
+   if (mrc != ACL_SUCCESS) {
+     ReleaseGraphNodeResources(node);
+     return Status::DeviceError("aclrtMemset(CCU graph status) failed: rc=" + std::to_string(mrc));
+@@ -1992,6 +2008,10 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+   if (layout.request_capacity > node->options.request_capacity) {
+     return Status::InvalidArgument("captured request capacity exceeds prepared CCU graph lease");
+   }
++  if (node->options.prepared_addresses) {
++    s = ValidatePreparedAddressLayout(req, layout);
++    if (!s.ok()) return s;
++  }
+ 
+   const aclrtStream acl_stream = static_cast<aclrtStream>(exec.execution.stream);
+   aclmdlRICaptureStatus capture = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+@@ -2002,6 +2022,16 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+   if (capture != ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE) {
+     return Status::InvalidState("graph lease submissions require active capture");
+   }
++  const bool lookahead = node->options.resolver_stream != nullptr;
++  const aclrtStream resolve_stream = lookahead
++      ? static_cast<aclrtStream>(node->options.resolver_stream) : acl_stream;
++  if (lookahead) {
++    aclmdlRI resolver_graph = nullptr;
++    if (aclmdlRICaptureGetInfo(resolve_stream, &capture, &resolver_graph) != ACL_SUCCESS ||
++        capture != ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE || !graph || resolver_graph != graph) {
++      return Status::InvalidState("fork the CCU resolver and consumer into the same active capture");
++    }
++  }
+ 
+   const std::uint32_t worker_count = transport_.worker_count();
+   const std::uint64_t desc_base_va =
+@@ -2038,14 +2068,16 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+   rargs.desc_hbm_base = desc_base_va;
+   rargs.desc_hbm_bytes = node->desc_hbm_bytes;
+   rargs.status_hbm = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(node->status_hbm));
+-  rargs.sync_hbm = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(sync_hbm_));
++  rargs.sync_hbm = lookahead ? rargs.status_hbm + sizeof(CcuResolveStatus)
++                             : static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(sync_hbm_));
+   rargs.sequence = 0ULL;
+   rargs.request_capacity = layout.request_capacity;
+   rargs.table_capacity = layout.table_capacity;
+   rargs.available_table_entries = avail_entries;
+   rargs.output_rows = layout.output_rows;
+   rargs.token_bytes = layout.token_bytes;
+-  rargs.tokens_per_block = layout.tokens_per_block;
++  rargs.tokens_per_block = layout.tokens_per_block |
++      (node->options.prepared_addresses ? kCcuPreparedAddresses : 0U);
+   const bool pipelined = transport_.pipeline_enabled();
+   rargs.wave_reads = transport_.loop_wave_reads();
+   rargs.worker_count = worker_count;
+@@ -2058,19 +2090,25 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+   const std::uint64_t launch_start_ns =
+       exec.host_timing != nullptr ? BatchGetProfileNowNs() : 0U;
+ 
+-  s = LaunchDeviceResolver(rargs, acl_stream);
++  s = LaunchDeviceResolver(rargs, resolve_stream);
+   if (!s.ok()) return s;
+ 
+   if (pipelined) {
++    // Normally Stage 1 runs on the caller, and Stage 2 and the CCU workers
++    // fork from there. With lookahead both resolver stages run in sequence
++    // on one external stream, while the caller still serializes worker sets.
++    // The Stage 1 signal now hands the lease to the caller. Stage 2 keeps
++    // the original gate protocol and joins after all worker completions.
+     const aclError rec_s2_rc =
+-        aclrtRecordEvent(static_cast<aclrtEvent>(node->stage2_start_event), acl_stream);
++        aclrtRecordEvent(static_cast<aclrtEvent>(node->stage2_start_event), resolve_stream);
+     if (rec_s2_rc != ACL_SUCCESS) {
+       return Status::DeviceError("aclrtRecordEvent(graph_stage2_start) failed: rc=" +
+                                  std::to_string(rec_s2_rc));
+     }
+-    const aclrtStream s2_stream = static_cast<aclrtStream>(stage2_stream_);
++    const aclrtStream s2_stream = lookahead ? resolve_stream : static_cast<aclrtStream>(stage2_stream_);
+     const aclError wait_s2_rc =
+-        aclrtStreamWaitEvent(s2_stream, static_cast<aclrtEvent>(node->stage2_start_event));
++        aclrtStreamWaitEvent(lookahead ? acl_stream : s2_stream,
++                             static_cast<aclrtEvent>(node->stage2_start_event));
+     if (wait_s2_rc != ACL_SUCCESS) {
+       return Status::DeviceError("aclrtStreamWaitEvent(graph_stage2, start) failed: rc=" +
+                                  std::to_string(wait_s2_rc));
+@@ -2298,6 +2336,20 @@ Status CcuBatchGetExecutor::FinishGetGraph(CcuGraphNodeResources* node, void* st
+   if (capture != ACL_MODEL_RI_CAPTURE_STATUS_NONE) {
+     return Status::InvalidState("finish capture before releasing graph");
+   }
++  if (node->options.resolver_stream) {
++    const auto resolver = static_cast<aclrtStream>(node->options.resolver_stream);
++    if (aclmdlRICaptureGetInfo(resolver, &capture, &graph) != ACL_SUCCESS ||
++        capture != ACL_MODEL_RI_CAPTURE_STATUS_NONE) {
++      return Status::InvalidState("finish resolver capture before releasing graph");
++    }
++    // Also cover a capture interrupted between launching the resolver and
++    // enqueuing its join on the consumer.
++    const Status drained = SyncStreamChecked(resolver, "graph_resolver_finish");
++    if (!drained.ok()) {
++      node->needs_recovery = true;
++      return drained;
++    }
++  }
+ 
+   const Status synced = SyncStreamChecked(stream, "graph_finish");
+   if (!synced.ok()) {
+diff --git a/bindings/src/npu_python_runtime.cc b/bindings/src/npu_python_runtime.cc
+index 67684526..f1bee21b 100644
+--- a/bindings/src/npu_python_runtime.cc
++++ b/bindings/src/npu_python_runtime.cc
+@@ -1545,11 +1545,20 @@ class NpuPythonRuntime final {
+     ThrowIfError(status);
+   }
+   std::uint64_t BeginGetGraph(GetExecutionConfig config, const py::object& output,
+-                              std::uint32_t capacity, const py::object& stream) {
++                              std::uint32_t capacity, const py::object& stream,
++                              const py::object& resolver_stream = py::none(),
++                              bool prepared_addresses = false) {
+     const auto view = metadata_.View(output, "output");
+     const auto selected_stream = metadata_.SelectStream(stream);
+     const auto native_stream = acl_python::StreamFromPython(selected_stream);
+-    auto refs = py::make_tuple(TensorStorageOwner(output), selected_stream);
++    aclrtStream native_resolver = nullptr;
++    if (!resolver_stream.is_none()) {
++      if (resolver_stream.attr("device").attr("index").cast<std::uint32_t>() != native_->device_id() ||
++          selected_stream.attr("device").attr("index").cast<std::uint32_t>() != native_->device_id())
++        throw py::value_error("CCU graph streams must belong to the Runtime NPU");
++      native_resolver = acl_python::StreamFromPython(resolver_stream);
++    }
++    auto refs = py::make_tuple(TensorStorageOwner(output), selected_stream, resolver_stream);
+     std::uint64_t id = 0;
+     Status status;
+     std::unique_lock<std::mutex> lock(get_mutex_, std::defer_lock);
+@@ -1573,7 +1582,8 @@ class NpuPythonRuntime final {
+         status = Status::Internal("aclrtSetDevice failed");
+       else
+         status = native_->core().BeginGetGraph(
+-            config, {{view.data, view.bytes, DeviceKind::kNpu}, native_stream, capacity}, &id);
++            config, {{view.data, view.bytes, DeviceKind::kNpu}, native_stream, capacity,
++                     native_resolver, prepared_addresses}, &id);
+     }
+     if (status.ok()) {
+       graph_node.key() = id;
+@@ -2189,7 +2199,10 @@ void BindNpuPythonRuntime(py::module_& module) {
+       .def("end_get_output", &NpuPythonRuntime::EndGetOutput, py::arg("lease"),
+            "Drain pending Get and unregister its reusable output; failure retains the binding.")
+       .def("begin_get_graph", &NpuPythonRuntime::BeginGetGraph, py::arg("execution"),
+-           py::arg("output"), py::arg("request_capacity"), py::arg("stream") = py::none())
++           py::arg("output"), py::arg("request_capacity"), py::arg("stream") = py::none(),
++           py::kw_only(), py::arg("resolver_stream") = py::none(), py::arg("prepared_addresses") = false,
++           "For CCU lookahead, fork resolver_stream into the same graph and order request data there. "
++           "prepared_addresses requires a trusted producer of validated raw page bases and packed slots.")
+       .def("get_graph_urma_resources", &NpuPythonRuntime::GetGraphUrmaResources, py::arg("lease"),
+            "Borrow the URMA launch resources until the prepared graph lease ends.")
+       .def("get_graph_mapped_base", &NpuPythonRuntime::GetGraphMappedBase, py::arg("lease"),
+diff --git a/common/include/requests.h b/common/include/requests.h
+index 5ac416fd..195fc6c8 100644
+--- a/common/include/requests.h
++++ b/common/include/requests.h
+@@ -142,6 +142,14 @@ struct GetGraphOptions {
+   MutableBufferView output;
+   void* stream{nullptr};
+   std::uint32_t request_capacity{0};
++  // Optional CCU AIV lookahead. The caller forks this stream into the same
++  // capture and orders all request inputs on it before submitting the Get.
++  // The regular stream still orders the worker queues and completion.
++  void* resolver_stream{nullptr};
++  // Trusted producer contract: validated 128-token table page bases in
++  // contiguous indices+offsets, (destination << 7) | token in output_indices.
++  // Both streams and all captured storage must survive until EndGetGraph.
++  bool prepared_addresses{false};
+ };
+ // Reusable eager output registration. Keep this allocation (including aliases)
+ // alive and at the same address/size until EndGetOutput or Shutdown succeeds.
+diff --git a/runtime/execution/execution_dispatcher.cc b/runtime/execution/execution_dispatcher.cc
+index 8e0e5ab2..5d521193 100644
+--- a/runtime/execution/execution_dispatcher.cc
++++ b/runtime/execution/execution_dispatcher.cc
+@@ -862,6 +862,9 @@ Status ExecutionDispatcher::BeginGetGraph(GetExecutionConfig c, const GetGraphOp
+   GetExecutionConfig resolved;
+   auto s = ResolveExecution(policy_, c, &resolved);
+   if (!s.ok()) return s;
++  if ((r.resolver_stream || r.prepared_addresses) &&
++      (!IsCcuDirectGet(resolved) || !r.resolver_stream || r.resolver_stream == r.stream))
++    return Status::InvalidArgument("CCU graph lookahead requires a separate ccu_direct resolver stream");
+   auto* instance = FindGetInstanceLocked(resolved);
+   if (instance && (instance->cleanup_only || instance->graph_recovery_required))
+     return Status::Busy("retire this Get instance's failed resources before preparing new nodes");
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index eba8a145..d4928801 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -38,6 +38,13 @@ target_link_libraries(kvaf_ccu_aiv_resolve_kernel_model_test PRIVATE Threads::Th
+ target_compile_features(kvaf_ccu_aiv_resolve_kernel_model_test PRIVATE cxx_std_17)
+ add_test(NAME kvaf_ccu_aiv_resolve_kernel_model_test COMMAND kvaf_ccu_aiv_resolve_kernel_model_test)
+ 
++add_executable(kvaf_ccu_prepared_address_kernel_model_test ccu_prepared_address_kernel_model_test.cc)
++target_include_directories(kvaf_ccu_prepared_address_kernel_model_test PRIVATE
++  aiv_model ${PROJECT_SOURCE_DIR}/access_operator/algorithms/get/direct/urma_ccu/include)
++target_link_libraries(kvaf_ccu_prepared_address_kernel_model_test PRIVATE Threads::Threads)
++target_compile_features(kvaf_ccu_prepared_address_kernel_model_test PRIVATE cxx_std_17)
++add_test(NAME kvaf_ccu_prepared_address_kernel_model_test COMMAND kvaf_ccu_prepared_address_kernel_model_test)
++
+ add_executable(kvaf_ccu_address_resolver_test ccu_address_resolver_test.cc)
+ target_link_libraries(kvaf_ccu_address_resolver_test PRIVATE kvaf_ccu_address_resolver)
+ add_test(NAME kvaf_ccu_address_resolver_test COMMAND kvaf_ccu_address_resolver_test)
+diff --git a/tests/ccu_address_resolver_test.cc b/tests/ccu_address_resolver_test.cc
+index a3d0b3d8..f4224d7b 100644
+--- a/tests/ccu_address_resolver_test.cc
++++ b/tests/ccu_address_resolver_test.cc
+@@ -86,6 +86,38 @@ int main() {
+   const std::uint32_t tokens_per_block = 128U;
+   const std::uint64_t block_bytes = static_cast<std::uint64_t>(token_bytes) * tokens_per_block;
+ 
++  {
++    // In packed graph mode the first two equal int32 views name ONE
++    // contiguous array of uint64 page addresses, not independent columns.
++    std::array<std::uint64_t, 8> pages{};
++    auto req = make_valid_request(656U, 128U);
++    req.indices.data = pages.data();
++    req.offsets.data = pages.data() + 4;
++    CcuRequestLayout packed{};
++    CHECK(ValidateBatchGetRequestLayout(req, 656U, 128U, &packed).ok());
++    CHECK(ValidatePreparedAddressLayout(req, packed).ok());
++    req.offsets.data = pages.data() + 3;
++    CHECK(!ValidatePreparedAddressLayout(req, packed).ok());
++    req.indices.data = reinterpret_cast<char*>(pages.data()) + 4;
++    req.offsets.data = reinterpret_cast<char*>(pages.data() + 4) + 4;
++    CHECK(!ValidatePreparedAddressLayout(req, packed).ok());
++    req.indices.data = pages.data();
++    req.offsets.data = pages.data() + 4;
++    packed.output_rows = 1U << 25U;
++    CHECK(ValidatePreparedAddressLayout(req, packed).ok());
++    ++packed.output_rows;
++    CHECK(!ValidatePreparedAddressLayout(req, packed).ok());
++    packed.output_rows = 16;
++    packed.token_bytes = 4096;
++    CHECK(!ValidatePreparedAddressLayout(req, packed).ok());
++    packed.token_bytes = 656;
++    packed.tokens_per_block = 64;
++    CHECK(!ValidatePreparedAddressLayout(req, packed).ok());
++    // A caller cannot enable the packed ABI by changing the plain request.
++    req.tokens_per_block = (1U << 31U) | 128U;
++    CHECK(!ValidateBatchGetRequestLayout(req, 0, 0, &packed).ok());
++  }
++
+   CcuRequestLayout layout{};
+   layout.request_capacity = 6U;
+   layout.table_capacity = 10U;  // Padded DeviceAccessTable has 10 slots.
+diff --git a/tests/ccu_prepared_address_kernel_model_test.cc b/tests/ccu_prepared_address_kernel_model_test.cc
+new file mode 100644
+index 00000000..80c6a18f
+--- /dev/null
++++ b/tests/ccu_prepared_address_kernel_model_test.cc
+@@ -0,0 +1,196 @@
++// SPDX-License-Identifier: Apache-2.0
++// Exercise the actual AIV resolver. The model checks metadata loads and
++// deferred copies but cannot measure device timings or cache visibility.
++#include "aiv_model/kernel_operator.h"
++#include "../access_operator/algorithms/get/direct/urma_ccu/kernel/resolve_ccu_descriptors_aiv.asc"
++
++#include <algorithm>
++#include <array>
++#include <iostream>
++
++namespace aiv_model {
++void Poll(void*) {}
++void Doorbell(uint32_t, uint32_t*) {}
++}  // namespace aiv_model
++
++#define CHECK(condition) do { if (!(condition)) { \
++    std::cerr << "Failed at line " << __LINE__ << ": " << #condition << "\n"; return 1; \
++  } } while (false)
++
++int main() {
++  using namespace kvaf::ccu;
++  constexpr uint32_t capacity = 14499, pages = 17, stride = 656, block = 128 * stride;
++  constexpr uint64_t remote = 0x1000000000ULL, registered = 0x2400000000ULL;
++  constexpr uint64_t output = 0x3000000000ULL;
++  std::array<uint64_t, pages> table{};
++  std::array<uint8_t, pages> valid{};
++  for (uint32_t i = 0; i < pages; ++i) {
++    table[i] = remote + (pages - 1 - i) * block;
++    valid[i] = 1;
++  }
++  std::vector<int32_t> indices(capacity), offsets(capacity), rows(capacity);
++  std::vector<uint64_t> raw(capacity);
++  std::vector<uint32_t> packed(capacity);
++  for (uint32_t i = 0; i < capacity; ++i) {
++    indices[i] = (i * 5) % pages;
++    const uint32_t token = (127U - i) & 127U;
++    offsets[i] = token * stride;
++    rows[i] = (1U << 25U) - i - 1U;
++    raw[i] = table[indices[i]];
++    packed[i] = (uint32_t(rows[i]) << 7U) | token;
++  }
++  CHECK(packed[0] == UINT32_MAX);  // unsigned slot with the sign bit set
++  int32_t count = 0;
++  std::vector<uint64_t> desc(CcuDescriptorBufferMinU64s(capacity, 6U));
++  alignas(64) CcuResolveStatus status{};
++  alignas(64) std::array<CcuResolveSyncSlot, kCcuResolveTotalSyncSlots> sync{};
++  const auto ptr = [](auto* p) { return reinterpret_cast<uintptr_t>(p); };
++  CcuResolveArgs original{};
++  original.address_table = ptr(table.data());
++  original.valid_table = ptr(valid.data());
++  original.indices = ptr(indices.data());
++  original.offsets = ptr(offsets.data());
++  original.output_indices = ptr(rows.data());
++  original.miss_count = ptr(&count);
++  original.output_base = output;
++  original.output_rows = 1U << 25U;
++  original.output_bytes = uint64_t(original.output_rows) * stride;
++  original.remote_region_base = remote;
++  original.remote_region_length = pages * block;
++  original.registered_remote_base = registered;
++  original.registered_remote_bytes = pages * block + 4096U;
++  original.desc_hbm_base = ptr(desc.data());
++  original.desc_hbm_bytes = desc.size() * sizeof(uint64_t);
++  original.status_hbm = ptr(&status);
++  original.sync_hbm = ptr(sync.data());
++  original.request_capacity = capacity;
++  original.table_capacity = original.available_table_entries = pages;
++  original.token_bytes = stride;
++  original.tokens_per_block = 128U;
++  original.wave_reads = 64U;
++  original.worker_count = 4U;
++  original.resolver_blocks = 2U;
++  original.pipeline_prime_waves = 8U;
++  auto prepare = [&](CcuResolveArgs a) {
++    a.tokens_per_block |= kCcuPreparedAddresses;
++    a.indices = ptr(raw.data());
++    a.offsets = a.indices + capacity * sizeof(uint32_t);
++    a.output_indices = ptr(packed.data());
++    return a;
++  };
++
++  auto launch = [&](CcuResolveArgs a) {
++    auto core = [&](uint32_t id) {
++      aiv_model::core = id;
++      aiv_model::metadata_sources.clear();
++      auto allow = [](uintptr_t start, uint64_t bytes) {
++        aiv_model::metadata_sources.emplace_back(start, start + bytes);
++      };
++      if (a.tokens_per_block & kCcuPreparedAddresses) {
++        // No access to the original table or padding is allowed on this path.
++        allow(ptr(raw.data()), count * sizeof(uint64_t));
++        allow(ptr(packed.data()), count * sizeof(uint32_t));
++      } else {
++        allow(a.address_table, sizeof(table));
++        allow(a.valid_table, sizeof(valid));
++        for (auto p : {a.indices, a.offsets, a.output_indices}) allow(p, count * sizeof(int32_t));
++      }
++      aiv_model::descriptor_begin = a.desc_hbm_base;
++      aiv_model::descriptor_end = a.desc_hbm_base + a.desc_hbm_bytes;
++      KvafCcuResolveDescriptorsAivV1(a);
++      if (!aiv_model::mte3.empty() || !aiv_model::mte2.empty()) std::abort();
++    };
++    std::thread worker(core, 1);
++    core(0);
++    worker.join();
++  };
++  auto run = [&](CcuResolveArgs a) {
++    std::fill(desc.begin(), desc.end(), 0xdeadbeefULL);
++    launch(a);
++    if (a.pipeline_stage == kCcuResolvePipelineStage1) {
++      a.pipeline_stage = kCcuResolvePipelineStage2;
++      a.sync_hbm += kCcuResolveSyncSlots * sizeof(CcuResolveSyncSlot);
++      launch(a);
++    }
++  };
++
++  // Reuse the exact output base, so all worker headers, DMA records, flags,
++  // alignment padding and unused words must compare byte-for-byte.
++  for (uint32_t workers : {4U, 6U}) {
++    for (uint32_t stage : {kCcuResolvePipelineStageFull, kCcuResolvePipelineStage1}) {
++      CcuResolveArgs a = original;
++      a.worker_count = workers;
++      a.pipeline_stage = stage;
++      for (int32_t n : {0, 1, 7, 15, 16, 17, 31, 47, 63, 64, 65, 81, 255, 513, 2048, 2049, 14499, 0}) {
++        count = n;
++        run(a);
++        CHECK(status.result == kCcuResolveOk && status.active_count == uint32_t(n));
++        auto expected = desc;
++        auto workers_used = status.active_workers;
++        run(prepare(a));
++        CHECK(status.result == kCcuResolveOk && status.active_count == uint32_t(n));
++        CHECK(status.active_workers == workers_used && desc == expected);
++        if (n >= 64) {
++          CHECK(desc[kCcuResolveHeaderU64s] == output + uint64_t(rows[0]) * stride);
++          CHECK(desc[kCcuResolveHeaderU64s + 1U] == registered + pages * block - stride);
++        }
++      }
++    }
++  }
++  auto a = prepare(original);
++  a.pipeline_stage = kCcuResolvePipelineStage1;
++  const auto gate = CcuStage2GateOffsetU64(a.worker_count, a.wave_reads);
++  count = 81;
++  for (uint32_t request : {0U, 64U, 80U}) {  // full, sub16, binary remainder
++    const auto saved = raw[request];
++    for (uint64_t bad : std::array<uint64_t, 3>{0, remote - 1, remote + (pages - 1) * block + 1}) {
++      raw[request] = bad;
++      run(a);
++      CHECK(status.result == kCcuResolveInvalidRemoteAddr && status.failed_request == request);
++      CHECK(desc[gate] == kCcuStage2GateAbort && status.active_workers == 0U);
++    }
++    raw[request] = saved;
++  }
++  for (int bad = 0; bad < 8; ++bad) {
++    auto b = a;
++    switch (bad) {
++      case 0: ++b.offsets; break;
++      case 1: b.indices += 4; b.offsets += 4; break;
++      case 2: ++b.token_bytes; break;
++      case 3: ++b.tokens_per_block; break;
++      case 4: ++b.output_rows; break;
++      case 5: b.registered_remote_bytes = b.remote_region_length - 1; break;
++      case 6: b.registered_remote_base = UINT64_MAX - 1; break;
++      case 7: b.output_base = UINT64_MAX - 1; break;
++    }
++    run(b);
++    CHECK(status.result == kCcuResolveInternalError && desc[gate] == kCcuStage2GateAbort);
++  }
++  for (auto bad : {true, false}) {
++    auto b = a;
++    if (bad) --b.output_rows;
++    else --b.output_bytes;
++    run(b);
++    CHECK(status.result == kCcuResolveInvalidOutputRow && status.failed_request == 0U);
++  }
++
++  // Corrupt a non-primed wave. Stage 1 must publish only a pending gate,
++  // stage 2 must abort, and a later replay must recover without stale data.
++  count = capacity;
++  raw[600] = remote - 1U;
++  launch(a);
++  CHECK(status.result == kCcuResolveOk && desc[gate] == kCcuStage2GatePending);
++  auto stage2 = a;
++  stage2.pipeline_stage = kCcuResolvePipelineStage2;
++  stage2.sync_hbm += kCcuResolveSyncSlots * sizeof(CcuResolveSyncSlot);
++  launch(stage2);
++  CHECK(status.result == kCcuResolveInvalidRemoteAddr && status.failed_request == 600U);
++  CHECK(desc[gate] == kCcuStage2GateAbort);
++  raw[600] = table[indices[600]];
++  for (int32_t n : {0, 513, 14499}) {
++    count = n;
++    run(a);
++    CHECK(status.result == kCcuResolveOk && desc[gate] == kCcuStage2GateReady);
++  }
++  std::cout << "ccu_prepared_address_kernel_model_test passed\n";
++}
