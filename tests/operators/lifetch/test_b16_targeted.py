@@ -74,7 +74,6 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                 r["producer_only"] = dict(timing=timing_summary([95+i]*10))
             if arms == POST_CCU_ARMS:
                 r["post_ccu"] = p.post_ccu
-                r["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-die-init"] = "c"*64
                 for sample in r["diagnostic_samples"]:
                     shards = sample["producer_stages"]["score_shards"]
                     for row in range(0, 20, 4):
@@ -96,6 +95,8 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                         for worker in range(1, 4):
                             workers.append(dict(workers[0], worker=worker, reads=0))
                 if p.mix_ccu:
+                    count = 972 if p.rolling_cke else (956 if p.fused_tail else 607)
+                    r["ccu_ready"].update(ordinary_count=600, mix_start=2400, mix_count=count)
                     r["graph_order"].update(mix_leases=10, resolver_blocks=p.fetch_aiv_count)
                     for report in r["diagnostic_samples"]:
                         for node in report["get_nodes"]:
@@ -278,7 +279,7 @@ def test_mix_ccu_requires_five_native_leases_per_capture_and_transport_flags(tmp
     lease = "[KVAF_CCU] GRAPH_MIX resolver_blocks=2 workers=4 wave_reads=64\n"
     ready = ("[KVAF_CCU] READY mode=loop resolver=aiv workers=4 aiv_cores=2 wave_reads=64 "
              "prime_waves=8 pipeline=1 sq_wqe_blocks=512 sq_depth=128 cq_depth=256 "
-             "mix_gate=1 fused_tail=1 rolling_cke=0\n")
+             "mix_gate=1 fused_tail=1 rolling_cke=0 ordinary_count=600 mix_start=2400 mix_count=956\n")
     log.write_text(ready + (order + lease) * 10)
     observed = read_graph_order(log, key, Probe(key))
     assert observed["mix_leases"] == 10 and observed["resolver_blocks"] == 2
@@ -290,6 +291,10 @@ def test_mix_ccu_requires_five_native_leases_per_capture_and_transport_flags(tmp
     assert read_ccu_ready(log, key, uses_ccu=True, **flags)["mix_gate"] == 1
     with pytest.raises(ValueError, match="GRAPH_MIX"):
         read_graph_order(log, "ccu-split-first4", Probe("ccu-split-first4"))
+    for field in ("ordinary_count=600", "mix_start=2400", "mix_count=956"):
+        log.write_text(ready.replace(field, field.split("=")[0] + "=0"))
+        with pytest.raises(ValueError, match="READY." + field.split("=")[0]):
+            read_ccu_ready(log, key, uses_ccu=True, **flags)
     log.write_text(ready + ready.replace("fused_tail=1", "fused_tail=0"))
     with pytest.raises(ValueError, match="READY.fused_tail"):
         read_ccu_ready(log, key, uses_ccu=True, **flags)
@@ -346,12 +351,13 @@ def test_post_ccu_rejects_mislabelled_outputs_and_geometry(monkeypatch):
     def compare():
         return targeted_report(compare_audit(list(records.values()), POST_CCU_ARMS), records, post_ccu=True)
 
-    for record in records.values():
-        del record["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-die-init"]
-    with pytest.raises(ValueError, match="SDK patch digests"):
-        compare()
-    for record in records.values():
-        record["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-die-init"] = "c"*64
+    for name in ("kvaf-ccu-die-init", "kvaf-ccu-split-entry"):
+        for record in records.values():
+            del record["identity"]["targeted_sdk_patches_sha256"][name]
+        with pytest.raises(ValueError, match="SDK patch digests"):
+            compare()
+        for record in records.values():
+            record["identity"]["targeted_sdk_patches_sha256"][name] = "b"*64
 
     key = "ccu-post4-tail-rolling"
     source = records[key]
@@ -364,6 +370,9 @@ def test_post_ccu_rejects_mislabelled_outputs_and_geometry(monkeypatch):
             ("identity", dict(source["identity"], physical_npu="4"), "identity.physical_npu"),
             ("ccu_ready", dict(source["ccu_ready"], physical=4), "READY device"),
             ("ccu_ready", dict(source["ccu_ready"], rolling_cke=0), "READY.rolling_cke"),
+            ("ccu_ready", dict(source["ccu_ready"], mix_count=956), "READY.mix_count"),
+            ("ccu_ready", dict(source["ccu_ready"], ordinary_count=972), "READY.ordinary_count"),
+            ("ccu_ready", dict(source["ccu_ready"], mix_start=0), "READY.mix_start"),
             ("producer_only", dict(source["producer_only"], embedded_descriptors=False), "producer-only capture"),
             ("checked", source["checked"][:-1], "10 checked replays")):
         records[key] = dict(source, **{field: value})
@@ -399,7 +408,8 @@ def test_post_ccu_rejects_mislabelled_outputs_and_geometry(monkeypatch):
 def test_post_ccu_validates_real_zero_resolver_leases_and_same_card(tmp_path):
     log = tmp_path / "post.log"
     ready = ("[KVAF_CCU] READY mode=loop resolver=aiv workers=4 device=0 physical=4 aiv_cores=2 wave_reads=64 "
-             "prime_waves=8 pipeline=1 sq_wqe_blocks=512 sq_depth=128 cq_depth=256 mix_gate=1 fused_tail=1 rolling_cke=0\n")
+             "prime_waves=8 pipeline=1 sq_wqe_blocks=512 sq_depth=128 cq_depth=256 mix_gate=1 fused_tail=1 rolling_cke=0 "
+             "ordinary_count=600 mix_start=2400 mix_count=956\n")
     order = "[KVAF_CCU] GRAPH_ORDER disjoint_worker_lookahead=0 workers=4\n"
     lease = "[KVAF_CCU] GRAPH_MIX resolver_blocks=0 workers=4 wave_reads=64\n"
     log.write_text(ready + (order + lease) * 10)

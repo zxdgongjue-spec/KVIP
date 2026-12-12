@@ -273,6 +273,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             return owners[row] * output_stride + slots
         return target_pages[row, slots // PAGE].long() * PAGE + slots % PAGE
 
+    def setup_step(name):
+        if getattr(probe, "post_suite", False):
+            from b16_memory import mark
+            mark(name)
+
+    setup_step("load_operator")
     bridge = ctypes.CDLL(str(config.library.resolve()))
     persistent = getattr(probe, "persistent", False)
     lookahead = getattr(probe, "resolver_lookahead", False)
@@ -356,8 +362,11 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         )
 
     def upload_pages(runtime):
+        setup_step("peer_link")
         runtime.link_to(config.kvaf_server)
+        setup_step("peer_allocate")
         runtime.initialize((page_count + 2) * block_bytes, block_bytes)
+        setup_step("fixture_upload")
         def source_batch(keys):
             if replay is None:
                 return source, [key * block_bytes for key in keys]
@@ -382,6 +391,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             valid = torch.from_numpy(published).to(device=device, dtype=view.valid.dtype)
         return gather_access_table(view, page_ids, valid=valid)
 
+    setup_step("create_runtime")
     runtime = create_runtime()
     if not export_plan and not callable(getattr(runtime, "get_graph_urma_resources", None)):
         raise RuntimeError("Use the KVAF build with KVIP's URMA graph-resource binding")
@@ -396,6 +406,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             page_ids = torch.arange(pages, device=device).expand(batch, pages)
         else:
             payload = ReplayPayload(torch, replay_pages)
+            setup_step("page_ids_h2d")
             page_ids = torch.from_numpy(replay_pages.page_indices.astype(np.int64)).to(device)
         table = upload_pages(runtime)
         expanded = request_table(runtime, table)
@@ -731,6 +742,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 for index in range(len(mix_ranges)):
                     produce(index, on_stream)
                 for index in range(len(gather_plans)):
+                    setup_step(f"eager_get_{index}")
                     consume(index, on_stream, 0)
                 return
             for index in range(len(gather_plans) if export_plan else 1):
@@ -910,6 +922,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if posted != sum(first_counts):
                 raise AssertionError(f"KVAF SQ cursors account for {posted} of {sum(first_counts)} misses")
         validate_gather(first_counts, fresh=True)
+        setup_step("eager_verified")
         if prepared:
             # The compact ABI is opt-in and graph-only. Prime the SDK using
             # ordinary indices first, then verify the new producer before DMA.
@@ -929,6 +942,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if check_status("prepared descriptor preflight") != first_counts:
                 raise AssertionError("Prepared CCU changed per-row misses before capture")
             validate_gather(first_counts, fresh=True)
+        setup_step("capture")
         capture = torch.npu.Stream(device=device)
         begin_ccu_leases()
         graph = torch.npu.NPUGraph()
@@ -950,6 +964,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             print(f"CAPTURE arm={probe.arm} mix={captured_launches['mix']} ccu_get={captured_launches['ccu_get']} "
                   f"resolver_lookahead={lookahead} prepared_addresses={prepared}")
             captured_launches = None
+        setup_step("graph_warmup")
         for _ in range(config.warmup):
             reset()
             graph.replay()

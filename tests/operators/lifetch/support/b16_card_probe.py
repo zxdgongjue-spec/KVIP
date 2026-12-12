@@ -2,6 +2,7 @@
 """Verify the visible device before build, and query HBM in the active worker."""
 
 import sys
+from pathlib import Path
 
 
 def verify_mapping(acl, logical_device, physical_card):
@@ -32,6 +33,13 @@ if __name__ == "__main__":
     try:
         print("CARD_PROBE step=map", flush=True)
         verify_mapping(acl, 0, card)
+        if len(sys.argv) == 3:
+            print("CARD_PROBE step=soc", flush=True)
+            soc = acl.get_soc_name()
+            if not isinstance(soc, str) or not soc.strip():
+                raise RuntimeError("ACL returned no SoC name for operator prebuild")
+            Path(sys.argv[2]).write_text(soc.strip())
+            print(f"CARD_PROBE soc={soc}", flush=True)
     finally:
         print("CARD_PROBE step=finalize", flush=True)
         rc = acl.finalize()

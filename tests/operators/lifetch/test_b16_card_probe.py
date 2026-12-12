@@ -52,6 +52,9 @@ def call(name):
 
 def init(): return call('init')
 def finalize(): return call('finalize')
+def get_soc_name():
+    call('soc')
+    return '  ' if os.environ['ACL_FAULT'] == 'empty_soc' else ' Ascend950DT '
 
 class Runtime:
     def get_phy_dev_id_by_logic_dev_id(self, device):
@@ -89,6 +92,7 @@ def test_targeted_cli_preflight_lifecycle_and_signals(runner, tmp_path, fault, c
     if expected_rc == 78:
         assert "PHYSICAL_NPU=4 logical_device=0" in output
         assert "REACHED_OPERATOR_SOURCES" in output
+        assert not list(tmp_path.glob("*/soc"))
     else:
         assert f"FAILED stage=card rc={expected_rc}" in output
         assert "PHYSICAL_NPU=" not in output and "REACHED_OPERATOR_SOURCES" not in output
@@ -98,6 +102,29 @@ def test_targeted_cli_preflight_lifecycle_and_signals(runner, tmp_path, fault, c
         assert "device lookup failed" in output and "acl.finalize failed" in output
     elif fault in ("init", "map", "finalize"):
         assert "317" in output
+
+
+@pytest.mark.parametrize(("mode", "fault", "steps", "rc"), [
+    ("--mix-ccu", "", ["init", "map", "finalize"], 78),
+    ("--post-ccu", "", ["init", "map", "soc", "finalize"], 78),
+    ("--post-ccu", "wrong_card", ["init", "map", "finalize"], 1),
+    ("--post-ccu", "empty_soc", ["init", "map", "soc", "finalize"], 1),
+    ("--post-ccu", "kill_soc", ["init", "map", "soc"], 137),
+])
+def test_only_post_preflight_saves_soc_after_mapping(runner, tmp_path, mode, fault, steps, rc):
+    shell, base = runner
+    trace = tmp_path / "acl_calls"
+    run = subprocess.run(["bash", str(shell), mode, "4"], capture_output=True, text=True, timeout=8,
+                         env=dict(base, PEER_G2_WORK=str(tmp_path), ACL_FAULT=fault, ACL_TRACE=str(trace)))
+    output = run.stdout + run.stderr
+    assert run.returncode == rc, output
+    assert trace.read_text().splitlines() == steps
+    assert ("CARD_PROBE step=soc" in output) == ("soc" in steps)
+    assert ("REACHED_OPERATOR_SOURCES" in output) == (rc == 78)
+    if rc != 78:
+        assert f"FAILED stage=card rc={rc}" in output
+    assert [path.read_text() for path in tmp_path.glob("*/soc")] == (
+        ["Ascend950DT"] if mode == "--post-ccu" and not fault else [])
 
 
 @pytest.mark.parametrize("fault", ["", "map", "wrong_card", "memory"])

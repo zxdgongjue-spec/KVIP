@@ -4,7 +4,7 @@ from statistics import median
 
 from b16_cause_report import _checked_timing, _delta
 from b16_stage_diagnostics import compare_producer_stages
-from b16_ccu_probe import FOCUSED_SUITES, MIX_CCU_PATCHES, POST_CCU_PAIRS, Probe, is_digest
+from b16_ccu_probe import FOCUSED_SUITES, MIX_CCU_PATCHES, POST_CCU_PAIRS, Probe, is_digest, mix_entries
 
 
 def _trace_samples(key, record, counts):
@@ -128,7 +128,6 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         expected_patches.update(MIX_CCU_PATCHES)
     if post_ccu:
         flags.append("post_ccu")
-        expected_patches.add("kvaf-ccu-die-init")
     if set(patches) != expected_patches or not all(map(is_digest, patches.values())):
         raise ValueError("Targeted SDK patch digests are missing or invalid")
     counts = records["historical-aiv"]["checked"][0]["counts"]
@@ -151,7 +150,10 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
             ready = record["ccu_ready"]
             if post_ccu and (ready.get("device") != 0 or ready.get("physical") != int(identity["physical_npu"])):
                 raise ValueError(f"{key}: READY device does not match the physical NPU in the audit")
-            for field, required in settings.microcode_flags(split_first, mix_suite).items():
+            microcode = settings.microcode_flags(split_first, mix_suite)
+            if settings.mix_ccu:
+                microcode.update(mix_entries(settings.fused_tail, settings.rolling_cke))
+            for field, required in microcode.items():
                 if type(ready.get(field)) is not int or ready[field] != int(required):
                     raise ValueError(f"{key}: READY.{field} does not match the requested microcode")
             expected_budget = (settings.ccu_workers, settings.wave_reads, settings.sq_wqe_blocks,

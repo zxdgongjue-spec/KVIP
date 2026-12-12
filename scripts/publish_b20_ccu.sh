@@ -13,6 +13,10 @@ if [[ $# -lt 1 || $# -gt 2 || ! $1 =~ ^[0-9a-f]{40}$ || ! $mode =~ ^--(optimized
     exit 2
 fi
 rev=$1
+card=4
+if [[ $mode == --split-first || $mode == --mix-ccu || $mode == --post-ccu ]]; then card=0; fi
+card=${B16_CARD:-$card}
+[[ $card =~ ^[0-7]$ ]] || { echo "B16_CARD must be a physical NPU index from 0 through 7" >&2; exit 2; }
 git status --short --branch
 [[ "$(git rev-parse HEAD)" == "$rev" && "$(git symbolic-ref --short HEAD)" == "$branch" &&
    -z "$(git status --porcelain)" && "$(git remote get-url --push origin)" == "$origin" ]] ||
@@ -27,8 +31,9 @@ git -c http.version=HTTP/1.1 clone -q --depth 1 -b test/b16-get656-v1 "$sdk" "$t
 patches=(kvaf-main-fused-device kvaf-main-fused-resources kvaf-prepared-get-lease kvaf-live-descriptors kvaf-ccu-lookahead)
 if [[ $mode != --optimized ]]; then patches+=(kvaf-ccu-ready-wait kvaf-ccu-worker-lookahead); fi
 if [[ $mode == --split-first || $mode == --mix-ccu || $mode == --post-ccu ]]; then patches+=(kvaf-ccu-rolling-cke); fi
-if [[ $mode == --mix-ccu || $mode == --post-ccu ]]; then patches+=(kvaf-ccu-tail kvaf-ccu-mix-device kvaf-ccu-mix-host); fi
-if [[ $mode == --post-ccu ]]; then patches+=(kvaf-ccu-die-init); fi
+if [[ $mode == --mix-ccu || $mode == --post-ccu ]]; then
+    patches+=(kvaf-ccu-tail kvaf-ccu-mix-device kvaf-ccu-mix-host kvaf-ccu-die-init kvaf-ccu-split-entry)
+fi
 patches+=(kvaf-aiv-put-teardown kvaf-cpu-pull-target-teardown)
 for patch in "${patches[@]}"; do
     git -C "$tmp/KVAF" apply "$tmp/KVIP/scripts/patches/$patch.patch"
@@ -36,7 +41,5 @@ done
 bash -n "$tmp/KVIP/tests/operators/lifetch/b16_ccu.sh"
 bash -n "$tmp/KVIP/tests/operators/lifetch/support/b16_seed_guard.sh"
 echo "VERIFIED KVIP=$rev KVAF=$sdk_rev"
-card=4
-if [[ $mode == --split-first || $mode == --mix-ccu || $mode == --post-ccu ]]; then card=0; fi
 echo "Serving container, physical NPU $card"
 printf 'd=$(mktemp -d) && git -c http.version=HTTP/1.1 clone -q --depth 1 -b %s %s "$d" && test "$(git -C "$d" rev-parse HEAD)" = %s && env -u KVAF_CPU_SERVICE_ADDR bash "$d/tests/operators/lifetch/b16_ccu.sh" %s %s\n' "$branch" "$origin" "$rev" "$mode" "$card"

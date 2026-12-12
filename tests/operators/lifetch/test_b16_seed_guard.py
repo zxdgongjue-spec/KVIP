@@ -270,7 +270,7 @@ source "$guard"
 optimized_arms=(historical-aiv aiv)
 standard_arms=(aiv ccu)
 """ + suites + "\nstage=peer\n" + peer_and_workers
-    env = dict(os.environ, guard=str(GUARD), work=str(tmp_path), src=str(tmp_path / "sdk"),
+    env = dict(os.environ, guard=str(GUARD), support=str(GUARD.parent), work=str(tmp_path), src=str(tmp_path / "sdk"),
                repo=str(runner.parents[3]), run=str(run), py=sys.executable, probe=str(probe),
                snapshot="x", revision="test", card="4", cpu_pull_seed="ON" if isolated else "OFF",
                mode=f"--{scope}" if scope in FOCUSED_SUITES else ("" if scope == "shared_run" else "--optimized"),
@@ -295,6 +295,7 @@ standard_arms=(aiv ccu)
         records = [json.loads((run / f"{name}.json").read_text()) for name in files]
         assert result.stdout.count("ACTIVE_NPU=4 logical_device=0 free_GiB=91.01") == len(files)
         assert result.stdout.count("CCU_INIT_RETRY arm=historical-ccu ") == int(scope == "post-ccu")
+        assert result.stdout.count("HOST_MEMORY scope=cgroup ") == (len(files) if scope == "post-ccu" else 0)
         first = records[0]
         assert len({r["address"] for r in records}) == 1
         pids = {r["pid"] for r in records}

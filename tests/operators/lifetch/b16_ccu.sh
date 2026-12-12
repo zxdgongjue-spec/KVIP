@@ -186,7 +186,11 @@ fi
 export TASK_QUEUE_ENABLE=0
 stage=card
 export ASCEND_RT_VISIBLE_DEVICES="$card"
-"$py" "$support/b16_card_probe.py" "$card"
+if [[ $mode == --post-ccu ]]; then
+    "$py" "$support/b16_card_probe.py" "$card" "$run/soc"
+else
+    "$py" "$support/b16_card_probe.py" "$card"
+fi
 
 audit_operator=0
 if [[ $mode == --audit || $mode == --root-cause || $mode == --persistent || $mode == --optimized || $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
@@ -219,9 +223,8 @@ if [[ $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
     ccu_patches=(kvaf-ccu-ready-wait kvaf-ccu-worker-lookahead)
     if [[ $mode == --split-first || $mode == --*-ccu ]]; then ccu_patches+=(kvaf-ccu-rolling-cke); fi
     if [[ $mode == --*-ccu ]]; then
-        ccu_patches+=(kvaf-ccu-tail kvaf-ccu-mix-device kvaf-ccu-mix-host)
+        ccu_patches+=(kvaf-ccu-tail kvaf-ccu-mix-device kvaf-ccu-mix-host kvaf-ccu-die-init kvaf-ccu-split-entry)
     fi
-    if [[ $mode == --post-ccu ]]; then ccu_patches+=(kvaf-ccu-die-init); fi
     for name in "${ccu_patches[@]}"; do
         patch="$repo/scripts/patches/$name.patch"
         git -C "$src" apply "$patch"
@@ -267,6 +270,23 @@ if ! cmake -S "$src" -B "$build" "-DCMAKE_BUILD_TYPE=Release" "-DPython_EXECUTAB
     tail -40 "$run/build.log" >&2; exit 1
 fi
 export PYTHONPATH="$build/python:$PYTHONPATH"
+
+if [[ $mode == --post-ccu ]]; then
+    # The compiler and donor expansion must finish before a peer or a worker
+    # holding a torch.npu context starts. Neither stage is part of graph timing.
+    b16_prepare_post() {
+        local status=0
+        local memory="$run/$stage.memory.json"
+        "$py" -S "$support/b16_memory.py" before "$memory" || true
+        "$py" "$@" || status=$?
+        "$py" -S "$support/b16_memory.py" after "$memory" || true
+        return "$status"
+    }
+    stage=prebuild_post
+    b16_prepare_post "$probe" prebuild-post "$run/operators" "$build" "$(cat "$run/soc")"
+    stage=prepare_post_inputs
+    b16_prepare_post "$support/b16_post_inputs.py" "$snapshot" "$run/operators/post-inputs"
+fi
 
 stage=peer
 peer=${KVAF_CPU_SERVICE_ADDR:-}
@@ -350,6 +370,9 @@ for key in "${arms[@]}"; do
     if ((audit_operator)); then arm_args+=(--audit-log "$run/$key.log"); fi
     if [[ $key != "$arm" ]]; then arm_args+=(--historical); fi
     records+=("$run/$key.json")
+    if [[ $mode == --post-ccu ]]; then
+        "$py" -S "$support/b16_memory.py" before "$run/$key.memory.json" || true
+    fi
     if [[ $cpu_pull_seed == ON ]]; then
         stage="peer_$key"
         peer_log="$run/$key.peer.log"
@@ -372,6 +395,10 @@ for key in "${arms[@]}"; do
         if [[ $cpu_pull_seed == ON ]]; then runner=(b16_run_seed_worker "$run" "$deadline" "$py"); fi
         "${runner[@]}" "${probe_args[@]}" >"$run/$key.log" 2>&1 || rc=$?
     fi
+    if ((rc != 0)) && [[ $cpu_pull_seed == ON ]]; then b16_stop_owned_peer; fi
+    if [[ $mode == --post-ccu ]]; then
+        "$py" -S "$support/b16_memory.py" after "$run/$key.memory.json" || true
+    fi
     if ((rc == 0)); then
         if [[ $cpu_pull_seed == ON ]]; then
             b16_finish_owned_peer "$key" "$peer_log"
@@ -389,7 +416,6 @@ for key in "${arms[@]}"; do
         if [[ $mode == --persistent || $mode == --optimized || $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then grep '^CAPTURE ' "$run/$key.log"; fi
     else
         if [[ $cpu_pull_seed == ON ]]; then
-            b16_stop_owned_peer
             echo "PEER_LOG arm=$key LOG=$peer_log" >&2
             if [[ -r "$peer_log" ]]; then tail -30 "$peer_log" >&2; fi
         fi

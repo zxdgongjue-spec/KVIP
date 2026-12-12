@@ -49,7 +49,8 @@ SPLIT_FIRST_CANDIDATES = ("ccu-split-first4", "ccu-rolling4", "ccu-split-first4-
 SPLIT_FIRST_ARMS = (*TARGETED_ARMS[:3], *SPLIT_FIRST_CANDIDATES)
 MIX_CCU_CANDIDATES = ("ccu-mix4", "ccu-mix4-tail", "ccu-mix4-tail-rolling")
 MIX_CCU_ARMS = (*SPLIT_FIRST_ARMS[:4], *MIX_CCU_CANDIDATES)
-MIX_CCU_PATCHES = ("kvaf-ccu-tail", "kvaf-ccu-mix-device", "kvaf-ccu-mix-host")
+MIX_CCU_PATCHES = ("kvaf-ccu-tail", "kvaf-ccu-mix-device", "kvaf-ccu-mix-host",
+                   "kvaf-ccu-die-init", "kvaf-ccu-split-entry")
 POST_CCU_PAIRS = {"ccu-post4-tail": "ccu-mix4-tail", "ccu-post4-tail-rolling": "ccu-mix4-tail-rolling"}
 POST_CCU_ARMS = (*TARGETED_ARMS[:3], *POST_CCU_PAIRS.values(), *POST_CCU_PAIRS)
 FOCUSED_SUITES = {"targeted": TARGETED_ARMS, "split-first": SPLIT_FIRST_ARMS,
@@ -367,9 +368,48 @@ def audit_builder(directory, arm, historical):
     return module.build_libraries, directory / "build" / rev, source, index["current"]
 
 
+def prebuild_post(directory, build_dir, soc):
+    """Finish cold builds before any worker imports torch or opens the peer."""
+    from kvip.runtime.build import kvaf_build_paths
+
+    cann, headers = kvaf_build_paths(build_dir)
+    directory = directory.resolve()
+    records = {}
+    for arm, historical in (("aiv", True), ("ccu", True), ("ccu-post4-tail", False)):
+        build, cache, source, _ = audit_builder(directory, arm, historical)
+        revision = source["revision"]
+        print(f"PREBUILD revision={revision} soc={soc} jobs=1 directory={cache}", flush=True)
+        (library,) = build(cache_dir=cache, cann=cann, headers=headers, soc=soc, operator="lifetchv2", jobs=1)
+        digest = hashlib.sha256(library.read_bytes()).hexdigest()
+        records[revision] = dict(source=source, directory=library.parent.name, sha256=digest)
+        print(f"PREBUILT revision={revision} sha256={digest} library={library}", flush=True)
+    atomic_json(directory / "prebuilt.json", records)
+
+
+def post_library(cache, source, cann, headers, soc):
+    """Only consume this run's verified binary. Never start a compiler in an active worker."""
+    record = json.loads((cache.parent.parent / "prebuilt.json").read_text())[source["revision"]]
+    directory = (cache / record["directory"]).resolve()
+    if record["source"] != source or directory.parent != cache.resolve():
+        raise ValueError("Post prebuild revision or directory differs from audit")
+    options = dict(RUN_MODE="npu", ASCEND_CANN_PACKAGE_PATH=str(cann), SOC_VERSION=soc,
+                   KVAF_INCLUDE=str(headers))
+    if json.loads((directory / "complete.json").read_text()) != options:
+        raise ValueError("Post prebuild CANN, SoC or SDK differs from active worker")
+    library = directory / "liblifetchv2_bridge.so"
+    if library.is_symlink() or hashlib.sha256(library.read_bytes()).hexdigest() != record["sha256"]:
+        raise ValueError("Post prebuilt operator checksum differs")
+    return library
+
+
 READY_NUMBERS = ("workers", "aiv_cores", "wave_reads", "prime_waves", "pipeline",
                  "sq_wqe_blocks", "sq_depth", "cq_depth")
 READY_FIELDS = ("mode", "resolver", *READY_NUMBERS)
+
+
+def mix_entries(fused_tail, rolling_cke):
+    # Four ordinary 64-read workers precede the graph-only MIX entries.
+    return dict(ordinary_count=600, mix_start=2400, mix_count=(956 if fused_tail else 607) + 16 * int(rolling_cke))
 
 
 def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None, mix_gate=None, fused_tail=None, physical_device=None):
@@ -401,6 +441,11 @@ def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None, mix_gate=None, fused
                 if fields.get(name) != str(int(expected)):
                     raise ValueError(f"{key}: READY.{name}={fields.get(name)!r}, expected {int(expected)} at {log}:{number}")
                 current[name] = int(expected)
+            if mix_gate:
+                for name, expected in mix_entries(fused_tail, rolling_cke).items():
+                    if fields.get(name) != str(expected):
+                        raise ValueError(f"{key}: READY.{name}={fields.get(name)!r}, expected {expected} at {log}:{number}")
+                    current[name] = expected
             observed = current
     if uses_ccu and observed is None:
         raise ValueError(f"{key}: missing [KVAF_CCU] READY in {log}")
@@ -481,6 +526,10 @@ def validate_audit_ready(record, reference):
 
 
 def run_case(args):
+    from b16_memory import mark
+    post_suite = getattr(args, "post_ccu", False)
+    if post_suite:
+        mark("imports")
     import acl
     import kvaf
     import torch
@@ -499,9 +548,13 @@ def run_case(args):
         if not hasattr(kvaf, "CpuPullHbmSource") or not all(hasattr(kvaf.NpuRuntime, method) for method in
                 ("offload_region", "batch_cpu_pull", "resolve_cpu_pull", "cancel_cpu_pull", "pending_offload")):
             raise RuntimeError("The selected KVAF build is missing CPU Pull fixture support")
+    if post_suite:
+        mark("bind_device")
     torch.npu.set_device(args.device)
     if args.physical_device is not None:
         check_active_card(acl, args.device, args.physical_device)
+    if post_suite:
+        mark("device_resources")
     cann, headers = kvaf_build_paths(sdk / "build-npu")
     cores = query_device_resources(cann, args.device)["effective_aic"]
     if cores != 32:
@@ -511,15 +564,24 @@ def run_case(args):
     if args.audit_root:
         build_libraries, cache, source_revision, harness_revision = audit_builder(
             args.audit_root.resolve(), args.arm, args.historical)
-    (library,) = build_libraries(cache_dir=cache, cann=cann, headers=headers,
-                                 soc=acl.get_soc_name(), operator="lifetchv2")
-    source = read_input(args.snapshot, args.group)
-    replay, donors = expand_bs20(source, args.donor_phase)
-    del source
-    pages = ReplayPagePlan((replay,))
-    operands = [(f.name, getattr(replay, f.name)) for f in fields(replay)
-                if isinstance(getattr(replay, f.name), np.ndarray)]
-    input_hash = digest_arrays([*operands, ("pages", pages.page_indices)])
+    if post_suite:
+        from b16_post_inputs import load_post_inputs
+        mark("verify_prebuilt")
+        library = post_library(cache, source_revision, cann, headers, acl.get_soc_name())
+        mark("map_inputs")
+        replay, donors, pages, input_hash = load_post_inputs(
+            args.audit_root / "post-inputs", args.snapshot, args.group, args.donor_phase)
+        mark("inputs_verified")
+    else:
+        (library,) = build_libraries(cache_dir=cache, cann=cann, headers=headers,
+                                     soc=acl.get_soc_name(), operator="lifetchv2")
+        source = read_input(args.snapshot, args.group)
+        replay, donors = expand_bs20(source, args.donor_phase)
+        del source
+        pages = ReplayPagePlan((replay,))
+        operands = [(f.name, getattr(replay, f.name)) for f in fields(replay)
+                    if isinstance(getattr(replay, f.name), np.ndarray)]
+        input_hash = digest_arrays([*operands, ("pages", pages.page_indices)])
     seeded = max(map(len, captured_residency(replay)))
     resident = (max(replay.geometry["output_stride"], seeded + QUERIES * TOPK) + BLOCK - 1) // BLOCK * BLOCK
     probe = Probe(args.arm)
@@ -604,7 +666,7 @@ def run_case(args):
             if mix_suite:
                 ccu_patches.extend(MIX_CCU_PATCHES)
             if args.post_ccu:
-                ccu_patches.append("kvaf-ccu-die-init")
+                harness_files += ("b16_post_inputs.py", "b16_memory.py")
             identity["targeted_sdk_patches_sha256"] = {
                 name: hashlib.sha256((ROOT / "scripts/patches" / f"{name}.patch").read_bytes()).hexdigest()
                 for name in ccu_patches}
@@ -870,6 +932,10 @@ def main():
     prepare = sub.add_parser("prepare-audit")
     prepare.add_argument("directory", type=Path)
     prepare.add_argument("--targeted", action="store_true")
+    prebuild = sub.add_parser("prebuild-post")
+    prebuild.add_argument("directory", type=Path)
+    prebuild.add_argument("build_dir", type=Path)
+    prebuild.add_argument("soc")
     audit = sub.add_parser("compare-audit")
     audit.add_argument("records", type=Path, nargs=len(AUDIT_ARMS))
     audit.add_argument("--out", type=Path, required=True)
@@ -894,6 +960,9 @@ def main():
         focused.add_argument("records", type=Path, nargs=len(arms))
         focused.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if args.command == "prebuild-post":
+        prebuild_post(args.directory, args.build_dir, args.soc)
+        return
     if args.command == "prepare-audit":
         print(f"AUDIT_SOURCE current={prepare_audit(args.directory, targeted=args.targeted)} directory={args.directory}")
         return
