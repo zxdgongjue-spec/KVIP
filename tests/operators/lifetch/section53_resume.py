@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Resume the validated section 5.3 matrix on its original card and boot."""
+"""Run the section 5.3 matrix with same-card checkpoints and HBM recovery."""
 from collections import deque
 import argparse
 import json
@@ -31,12 +31,18 @@ def rejected_hbm(lines, status, log):
     return total_after == total and 0 <= after < FLOOR_GIB * (1 << 30) <= before <= total
 
 
-def run(repo, root, card, boot):
-    session = json.loads((root / 'section53_session.json').read_text())
-    if (session['boot_id'], session['physical_npu'], session['test_sha'], session['hbm_min_free_gib']) != (
-            boot, card, MEASUREMENT, FLOOR_GIB):
-        raise ValueError(f'Original same-card section 5.3 session does not match: {root}')
-    print(f'RESUME_ROOT={root}', flush=True)
+def run(repo, root, card, boot, *, start_or_resume=False):
+    manifest = root / 'section53_session.json'
+    if manifest.exists():
+        session = json.loads(manifest.read_text())
+        if (session['boot_id'], session['physical_npu'], session['test_sha'], session['hbm_min_free_gib']) != (
+                boot, card, MEASUREMENT, FLOOR_GIB):
+            raise ValueError(f'Original same-card section 5.3 session does not match: {root}')
+        print(f'RESUME_ROOT={root}', flush=True)
+    elif start_or_resume:
+        print(f'START_ROOT={root}', flush=True)
+    else:
+        sys.exit(f'No prior section 5.3 measurement on this card and boot: {root}')
     env = dict(os.environ, PEER_G2_WORK=str(root.parent.parent), RAGGED_MIN_FREE_GIB=str(FLOOR_GIB))
     env.setdefault('RAGGED_HBM_WAIT_S', '21600')
     with tempfile.TemporaryFile() as script:
@@ -77,10 +83,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('repo', type=Path)
     parser.add_argument('card', type=int, choices=range(8))
+    parser.add_argument('--start-or-resume', action='store_true',
+                        help='Start the full matrix if this card has no session on the current boot')
     args = parser.parse_args()
     work = Path(os.environ.get('PEER_G2_WORK', DEFAULT_WORK)).resolve()
     boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     folder = work / 'peer-baseline' / f'section53-q4-ten-{MEASUREMENT}-npu{args.card}-{boot}'
-    if not (folder / 'section53_session.json').is_file():
-        sys.exit(f'No prior section 5.3 measurement on this card and boot: {folder}')
-    sys.exit(run(args.repo.resolve(), folder, args.card, boot))
+    sys.exit(run(args.repo.resolve(), folder, args.card, boot, start_or_resume=args.start_or_resume))

@@ -33,7 +33,13 @@ def test_restart_exact_pinned_entry_and_retain_validated_measurements(tmp_path, 
     launcher.write_text('''set -eu
 test "$PWD" != ""
 test "$2" = "$EXPECTED_REV" && test "$3" = 4 && test "$4" = s53-full
-test "$RAGGED_MIN_FREE_GIB" = 85 && test -s "$CASE_ROOT/verified.json"
+test "$RAGGED_MIN_FREE_GIB" = 85
+if ! test -d "$CASE_ROOT"; then
+    mkdir -p "$CASE_ROOT"
+    echo REPLAY_COMPLETE
+    exit 0
+fi
+test -s "$CASE_ROOT/verified.json"
 if ! test -e "$CASE_ROOT/rejected"; then
     touch "$CASE_ROOT/rejected"
     echo "$INJECTED_ERROR"
@@ -66,3 +72,13 @@ echo REPLAY_COMPLETE
     (root/'rejected').unlink()
     monkeypatch.setenv('INJECTED_ERROR', 'AssertionError: TopK mismatch')
     assert resume.run(repo, root, 4, 'boot') == 1
+
+    fresh = root.with_name('fresh')
+    monkeypatch.setenv('CASE_ROOT', str(fresh))
+    with pytest.raises(SystemExit, match='No prior'):
+        resume.run(repo, fresh, 4, 'boot')
+    assert not fresh.exists()
+    assert resume.run(repo, fresh, 4, 'boot', start_or_resume=True) == 0
+    assert fresh.is_dir()
+    with pytest.raises(ValueError, match='does not match'):
+        resume.run(repo, root, 4, 'other-boot', start_or_resume=True)
