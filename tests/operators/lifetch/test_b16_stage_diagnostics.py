@@ -206,3 +206,34 @@ def test_mix_resolver_profiles_leader_and_requires_ordered_resolution():
     profiles[1] = (2, 4, ccu_profile(194, 203, 229, 4))
     with pytest.raises(ValueError, match="Invalid CCU resolver"):
         diagnostic_report(trace, [1, 8, 4, 0], 2, 1.1, **options)
+
+
+def test_post_finalizers_can_overlap_but_must_publish_before_ordered_joins():
+    profiles = [(0, 2, ccu_profile(146, 201, 222, 9)), (2, 4, ccu_profile(190, 196, 229, 4))]
+    for group, workers in zip(profiles, [2, 1]):
+        group[2][0]["ccu"].update(missions=workers, reads_per_mission=64)
+    options = dict(ccu_profiles=profiles, round_release_ticks=[146, 190], resolver_lookahead=True, post_ccu=True)
+    trace = post_trace()
+    trace[:, :, 6] = 300
+    with pytest.raises(ValueError, match="Post finalization requires MIX"):
+        diagnostic_report(trace, [1, 8, 4, 0], 2, 1.1, **options)
+    options["mix_ccu"] = True
+    with pytest.raises(ValueError, match="Q2 descriptor"):
+        diagnostic_report(trace, [1, 8, 4, 0], 2, 1.1, **options)
+    trace = np.pad(trace, ((0, 0), (0, 0), (0, 7)))
+    trace[:, 2, 13] = trace[:, 2, 3] + 1
+    trace[:, 2, 14] = trace[:, 2, 4] - 1
+    report = diagnostic_report(trace, [1, 8, 4, 0], 2, 1.1, **options)
+    assert "Post finalization" in report["ccu_bound"]
+    first, last = report["get_nodes"]
+    assert first["post_descriptor_ticks"] == [3, 3]
+    assert first["resolver_scope"] == last["resolver_scope"] == "post_finalize"
+    assert last["resolver_stage1_ticks"] == 6
+    assert last["consumer_eligible_tick"] == first["get_done_tick"]
+    profiles[1][2][0]["ccu"]["missions"] = 2
+    with pytest.raises(ValueError, match="nonempty rows"):
+        diagnostic_report(trace, [1, 8, 4, 0], 2, 1.1, **options)
+    for broken in (ccu_profile(189, 196, 229, 4), ccu_profile(190, 196, 221, 4)):
+        profiles[1] = (2, 4, broken)
+        with pytest.raises(ValueError, match="Invalid CCU resolver"):
+            diagnostic_report(trace, [1, 8, 4, 0], 2, 1.1, **options)

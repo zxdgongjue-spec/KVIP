@@ -1,5 +1,5 @@
 diff --git a/access_operator/include/ccu/ccu_v1_isa.h b/access_operator/include/ccu/ccu_v1_isa.h
-index 098bc99b4aff0a35c38caf9c0b69de6bdc1c7b43..d14baec5451cdbf9afdc1b04b3de44f8929c2ce1 100644
+index 098bc99b4aff0a35c38caf9c0b69de6bdc1c7b43..9c59ef823c67af9f969a3e3448714923af066456 100644
 --- a/access_operator/include/ccu/ccu_v1_isa.h
 +++ b/access_operator/include/ccu/ccu_v1_isa.h
 @@ -525,12 +525,14 @@ inline constexpr bool LoopParallelRemTailEnabled(std::uint32_t wave_reads,
@@ -125,8 +125,8 @@ index 098bc99b4aff0a35c38caf9c0b69de6bdc1c7b43..d14baec5451cdbf9afdc1b04b3de44f8
 +  auto emit_fused_tail = [&](std::uint32_t last_bank) {
 +    const std::uint32_t tail_bank = 1U - last_bank;
 +    const auto sub_cke = last_bank ? bank0_cke_base : bank1_cke_base;
-+    // Only the last active worker owns a tail. All its sub records precede the
-+    // remainder and the 320-word allowance in CcuDescriptorBufferMinU64s.
++    // The flat resolver has 320 words of trailing slack. In the per-row
++    // MIX layout each worker has its own 104-word subwave area instead.
 +    // The fixed 99-word load fits in the 129-word Xn slot. Follow has_more
 +    // strictly, so unused words (possibly stale from a prior replay) are inert.
 +    auto prefetch = [&](std::uint16_t present, std::uint16_t dst, std::uint16_t src,
@@ -377,7 +377,7 @@ index 356eca3d25b63518b487ce3fbec0690a0902563b..a898ff3d8a27032111c0240ddf3652f2
    bool witness_check_enabled_{false};
    bool force_device_table_{false};
 diff --git a/tests/ccu_v1_isa_test.cc b/tests/ccu_v1_isa_test.cc
-index fbc165f04970bb977d02b33494750f83c2b49013..88851ea02ceaffb27aab2f29424f42ee52d8ebbd 100644
+index fbc165f04970bb977d02b33494750f83c2b49013..f4a75ea384bc4656f64ad0fda092b6677c4eeb25 100644
 --- a/tests/ccu_v1_isa_test.cc
 +++ b/tests/ccu_v1_isa_test.cc
 @@ -305,11 +305,26 @@ int main() {
@@ -439,27 +439,38 @@ index fbc165f04970bb977d02b33494750f83c2b49013..88851ea02ceaffb27aab2f29424f42ee
            return false;
          }
          inst_cursor += static_cast<std::uint32_t>(p.instructions.size());
-@@ -406,9 +426,19 @@ int main() {
+@@ -394,7 +414,14 @@ int main() {
+         progs.push_back(std::move(p));
+       }
+ 
+-      // Header+Wave0 merged prologue 7-arg SQE launch for ALL M workers.
++      // The graph lease publishes at the trailing cache line. This is
++      // distinct from the Stage-2 gate referenced by each worker header.
++      const auto mix_slot = desc_hbm.size();
++      const auto mix_va = desc_hbm_base_va + mix_slot * sizeof(std::uint64_t);
++      if (gate == MixGate::Wait) {
++        if (mix_va % 64U) return false;
++        desc_hbm.resize(mix_slot + 8U, 0U);
++      }
+       std::vector<std::array<std::uint64_t, kCcuSqeArgsLen>> worker_args(worker_count);
+       for (std::uint32_t m = 0U; m < worker_count; ++m) {
+         auto& a = worker_args[m];
+@@ -406,9 +433,14 @@ int main() {
          a[4] = kSimDescToken;
          a[5] = kSimCcuResToken;
          a[6] = want_witness ? 1ULL : 0ULL;
 +        if (gate == MixGate::Wait) {
 +          a[7] = 1U;
-+          a[8] = gate_va;
++          a[8] = mix_va;
 +        }
        }
  
        std::uint64_t gate_polls = 0ULL;
 +      std::vector<unsigned> mix_polls(worker_count);
-+      if (gate == MixGate::Wait) {
-+        // For these single-stage fixtures the idle Stage-2 line is the MIX
-+        // publication word. No header DMA is legal until publication.
-+        desc_hbm[CcuStage2GateOffsetU64(worker_count, wave_reads)] = 0U;
-+      }
  
        // Shared die-wide register files (tests strict disjointness across workers).
        std::vector<std::uint64_t> xn(static_cast<std::size_t>(worker_count) * xns_per_worker,
-@@ -582,6 +612,14 @@ int main() {
+@@ -582,6 +614,14 @@ int main() {
              if (issued_count[m]++ == 2U * wave_reads)
                inflight_before_third_wave[m] = my_inflight - 1U;
              peak_worker_inflight[m] = std::max(peak_worker_inflight[m], my_inflight);
@@ -474,27 +485,35 @@ index fbc165f04970bb977d02b33494750f83c2b49013..88851ea02ceaffb27aab2f29424f42ee
              for (const auto& d : inflight_dmas) {
                if (d.worker == m) {
                  ++worker_prefetch_overlaps[m];
-@@ -612,6 +650,19 @@ int main() {
+@@ -612,6 +652,19 @@ int main() {
              if (dst_idx + count_u64 > xn.size() || src_idx + count_u64 > desc_hbm.size()) {
                return false;
              }
 +            if (mix_gate) {
-+              if (src_va == gate_va && len == sizeof(std::uint64_t)) {
++              if (src_va == mix_va && len == sizeof(std::uint64_t)) {
 +                if (gate != MixGate::Wait) return false;
 +                ++mix_polls[m];
 +                // Both 0 and 2 must keep the loop waiting. Release after
 +                // multiple round trips, with the four workers in lockstep.
-+                const auto slot = CcuStage2GateOffsetU64(worker_count, wave_reads);
-+                if (mix_polls[m] == 2U) desc_hbm[slot] = 2U;
-+                if (mix_polls[m] == 4U) desc_hbm[slot] = 1U;
-+              } else if (gate == MixGate::Wait && mix_polls[m] < 4U) {
++                if (mix_polls[m] == 2U) desc_hbm[mix_slot] = 2U;
++                if (mix_polls[m] == 4U) desc_hbm[mix_slot] = 1U;
++              } else if (src_idx + count_u64 > mix_slot ||
++                         (gate == MixGate::Wait && mix_polls[m] < 4U)) {
 +                return false;
 +              }
 +            }
              if (src_va == gate_va && len == sizeof(std::uint64_t) && on_gate_poll) {
                ++gate_polls;
                on_gate_poll(gate_polls);
-@@ -638,6 +689,7 @@ int main() {
+@@ -624,6 +677,7 @@ int main() {
+             if (set_id >= cke.size() || (cke[set_id] & set_mask) != 0U) return false;
+             inflight_dmas.push_back(InflightLoopDma{
+                 set_id, set_mask, dst_idx, src_idx, count_u64, m});
++            if (inflight_dmas.size() > kLoopSqWqeBlocks / kWqeBlocksPerSqe) return false;
+           } else {
+             return false;
+           }
+@@ -638,6 +692,7 @@ int main() {
  
        // Verify every worker (active or idle) completed its exact slice in exact order.
        for (std::uint32_t m = 0U; m < worker_count; ++m) {
@@ -502,19 +521,59 @@ index fbc165f04970bb977d02b33494750f83c2b49013..88851ea02ceaffb27aab2f29424f42ee
          const auto& exp_slice = expected_per_worker[m];
          if (worker_completed[m].size() != exp_slice.size()) return false;
          for (std::size_t i = 0U; i < exp_slice.size(); ++i) {
-@@ -683,7 +735,8 @@ int main() {
+@@ -683,7 +738,9 @@ int main() {
      auto simulate_multi_worker = [&](std::uint32_t worker_count, std::uint32_t wave_reads,
                                       std::uint32_t per_worker_gsa, std::uint16_t base_pc,
                                       std::uint32_t total_reads, bool want_witness,
 -                                     bool rolling_cke = false) -> bool {
 +                                     bool rolling_cke = false, bool fused_tail = false,
-+                                     MixGate gate = MixGate::Off) -> bool {
++                                     MixGate gate = MixGate::Off,
++                                     const std::vector<std::uint32_t>& rows = {}) -> bool {
        std::vector<SimRead> expected;
        expected.reserve(total_reads);
        for (std::uint32_t i = 0U; i < total_reads; ++i) {
-@@ -701,7 +754,8 @@ int main() {
+@@ -694,14 +751,43 @@ int main() {
+       }
+ 
+       CcuWorkerPlan plans[kCcuResolveMaxWorkers]{};
+-      std::uint32_t active_workers = 0U;
+       std::uint64_t total_u64s = 0ULL;
+-      CcuComputeAllWorkerPlans(total_reads, wave_reads, worker_count, plans,
+-                               &active_workers, nullptr, &total_u64s);
++      auto capacity = total_reads;
++      if (rows.empty()) {
++        CcuComputeAllWorkerPlans(total_reads, wave_reads, worker_count, plans,
++                                 nullptr, nullptr, &total_u64s);
++      } else {
++        // One Post group writes a private worker list for each actual row.
++        // Four headers are always present, even on a partial final batch.
++        if (worker_count != 4U || wave_reads != 64U || rows.size() > 4U) return false;
++        constexpr unsigned row_capacity = 8192U;
++        constexpr unsigned later_waves = 127U * 136U;
++        constexpr unsigned stride = later_waves + 104U + 40U;
++        capacity = static_cast<unsigned>(rows.size()) * row_capacity;
++        total_u64s = 584U;
++        unsigned cursor = 0U;
++        for (unsigned m = 0U; m < rows.size(); ++m) {
++          auto& row = plans[m];
++          row.read_count = rows[m];
++          if (row.read_count > row_capacity) return false;
++          row.read_offset = cursor;
++          row.full_waves = row.read_count / 64U;
++          row.sub_waves = (row.read_count % 64U) / 16U;
++          row.rem_reads = row.read_count % 16U;
++          row.prologue_offset_u64 = m * 144U;
++          row.wave_offset_u64 = total_u64s;
++          row.sub_offset_u64 = total_u64s + later_waves;
++          row.rem_offset_u64 = row.sub_offset_u64 + 104U;
++          cursor += row.read_count;
++          total_u64s += stride;
++        }
++        if (cursor != total_reads) return false;
++      }
        const std::uint64_t buf_u64s =
-           CcuDescriptorBufferMinU64s(total_reads, worker_count, wave_reads);
+-          CcuDescriptorBufferMinU64s(total_reads, worker_count, wave_reads);
++          CcuDescriptorBufferMinU64s(capacity, worker_count, wave_reads);
        if (total_u64s > buf_u64s) return false;
 -      std::vector<std::uint64_t> desc_hbm(static_cast<std::size_t>(buf_u64s), 0ULL);
 +      std::vector<std::uint64_t> desc_hbm(static_cast<std::size_t>(buf_u64s),
@@ -522,7 +581,7 @@ index fbc165f04970bb977d02b33494750f83c2b49013..88851ea02ceaffb27aab2f29424f42ee
  
        const std::uint32_t wave_stride_u64s = CcuWaveStrideU64s(wave_reads);
        const std::uint32_t prologue_slot_u64s = CcuPrologueSlotU64s(wave_reads);
-@@ -765,7 +819,8 @@ int main() {
+@@ -765,7 +851,8 @@ int main() {
        }
  
        return run_ccu_sim(worker_count, wave_reads, per_worker_gsa, base_pc,
@@ -532,7 +591,7 @@ index fbc165f04970bb977d02b33494750f83c2b49013..88851ea02ceaffb27aab2f29424f42ee
      };
  
      // Single-worker sweep across wave widths (including non-power-of-two W=6) and
-@@ -799,13 +854,31 @@ int main() {
+@@ -799,13 +886,54 @@ int main() {
        CHECK(simulate_multi_worker(4U, 64U, 768U, 16U, n, true, true));
      }
  
@@ -553,6 +612,29 @@ index fbc165f04970bb977d02b33494750f83c2b49013..88851ea02ceaffb27aab2f29424f42ee
 +      }
 +    }
 +
++    // A per-row MIX can give every worker an independent subwave and
++    // remainder, including when another worker is empty in the middle.
++    for (bool rolling : {false, true}) {
++      for (bool fused : {false, true}) {
++        auto simulate_rows = [&](const std::vector<std::uint32_t>& rows) {
++          unsigned total = 0U;
++          for (auto n : rows) total += n;
++          return simulate_multi_worker(4U, 64U, 768U, 16U, total, false,
++                                       rolling, fused, MixGate::Wait, rows);
++        };
++        CHECK(simulate_rows({0U, 0U, 0U, 0U}));
++        CHECK(simulate_rows({2U, 3U, 0U, 1U}));
++        CHECK(simulate_rows({17U, 0U, 63U}));
++        CHECK(simulate_rows({8191U}));
++        CHECK(simulate_rows({8192U, 8191U, 8190U, 8189U}));
++        CHECK(simulate_rows({127U, 127U, 127U, 127U}));
++        for (unsigned tail = 0U; tail < 64U; ++tail) {
++          CHECK(simulate_rows({tail, 64U + (tail + 11U) % 64U, 128U + (tail + 23U) % 64U,
++                               192U + (tail + 37U) % 64U}));
++        }
++      }
++    }
++
      // 9b. Two-stage pipeline gate simulation:
      //     (a) Delayed Stage-2 ready (gate: 0 -> 0 -> 1) across P = 2, 4, 8 and
      //         counts with/without sub16+rem tail; Stage-2 waves remain poisoned
@@ -565,7 +647,7 @@ index fbc165f04970bb977d02b33494750f83c2b49013..88851ea02ceaffb27aab2f29424f42ee
        for (const std::uint32_t prime_waves : {2U, 4U, 8U}) {
          for (const std::uint32_t total_reads : {2085U, 2149U, 4096U, 8192U}) {
            constexpr std::uint32_t kM = 4U;
-@@ -936,7 +1009,7 @@ int main() {
+@@ -936,7 +1064,7 @@ int main() {
                    }
                    desc_ready[gate_offset_u64] = kCcuStage2GateReady;
                  }
@@ -574,7 +656,7 @@ index fbc165f04970bb977d02b33494750f83c2b49013..88851ea02ceaffb27aab2f29424f42ee
            CHECK(!any_s2 || s2_published);
  
            // (b) Stage-2 Abort (release gate=Abort on 6th poll; Stage-2 stays poisoned).
-@@ -964,7 +1037,7 @@ int main() {
+@@ -964,7 +1092,7 @@ int main() {
                    if (polls >= 6ULL) {
                      desc_abort[gate_offset_u64] = kCcuStage2GateAbort;
                    }

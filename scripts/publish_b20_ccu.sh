@@ -8,8 +8,8 @@ origin=https://gitcode.com/CacheOS/KVIP.git
 sdk=https://gitcode.com/CacheOS/KVAF.git
 sdk_rev=612aac3610ab2e957fa9a0b9e2fbd80edd907218
 mode=${2:---optimized}
-if [[ $# -lt 1 || $# -gt 2 || ! $1 =~ ^[0-9a-f]{40}$ || ( $mode != --optimized && $mode != --targeted && $mode != --split-first && $mode != --mix-ccu ) ]]; then
-    echo "Usage: bash scripts/publish_b20_ccu.sh FULL_KVIP_COMMIT [--optimized|--targeted|--split-first|--mix-ccu]" >&2
+if [[ $# -lt 1 || $# -gt 2 || ! $1 =~ ^[0-9a-f]{40}$ || ! $mode =~ ^--(optimized|targeted|split-first|mix-ccu|post-ccu)$ ]]; then
+    echo "Usage: bash scripts/publish_b20_ccu.sh FULL_KVIP_COMMIT [--optimized|--targeted|--split-first|--mix-ccu|--post-ccu]" >&2
     exit 2
 fi
 rev=$1
@@ -26,8 +26,8 @@ git -c http.version=HTTP/1.1 clone -q --depth 1 -b test/b16-get656-v1 "$sdk" "$t
 [[ "$(git -C "$tmp/KVAF" rev-parse HEAD)" == "$sdk_rev" ]] || { echo "KVAF branch has moved" >&2; exit 1; }
 patches=(kvaf-main-fused-device kvaf-main-fused-resources kvaf-prepared-get-lease kvaf-live-descriptors kvaf-ccu-lookahead)
 if [[ $mode != --optimized ]]; then patches+=(kvaf-ccu-ready-wait kvaf-ccu-worker-lookahead); fi
-if [[ $mode == --split-first || $mode == --mix-ccu ]]; then patches+=(kvaf-ccu-rolling-cke); fi
-if [[ $mode == --mix-ccu ]]; then patches+=(kvaf-ccu-tail kvaf-ccu-mix-device kvaf-ccu-mix-host); fi
+if [[ $mode == --split-first || $mode == --mix-ccu || $mode == --post-ccu ]]; then patches+=(kvaf-ccu-rolling-cke); fi
+if [[ $mode == --mix-ccu || $mode == --post-ccu ]]; then patches+=(kvaf-ccu-tail kvaf-ccu-mix-device kvaf-ccu-mix-host); fi
 patches+=(kvaf-aiv-put-teardown kvaf-cpu-pull-target-teardown)
 for patch in "${patches[@]}"; do
     git -C "$tmp/KVAF" apply "$tmp/KVIP/scripts/patches/$patch.patch"
@@ -35,6 +35,6 @@ done
 bash -n "$tmp/KVIP/tests/operators/lifetch/b16_ccu.sh"
 echo "VERIFIED KVIP=$rev KVAF=$sdk_rev"
 card=4
-if [[ $mode == --split-first || $mode == --mix-ccu ]]; then card=0; fi
+if [[ $mode == --split-first || $mode == --mix-ccu || $mode == --post-ccu ]]; then card=0; fi
 echo "Serving container, physical NPU $card"
 printf 'd=$(mktemp -d) && git -c http.version=HTTP/1.1 clone -q --depth 1 -b %s %s "$d" && test "$(git -C "$d" rev-parse HEAD)" = %s && env -u KVAF_CPU_SERVICE_ADDR bash "$d/tests/operators/lifetch/b16_ccu.sh" %s %s\n' "$branch" "$origin" "$rev" "$mode" "$card"

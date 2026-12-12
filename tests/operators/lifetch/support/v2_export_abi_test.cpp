@@ -171,9 +171,12 @@ template<auto vf, class... Args> void VF_CALL(Dim3 launch, Args... args) {
 constexpr uint32_t kPostWords = lifetchv2::kPostLineWords;
 constexpr uint32_t kStateWords = 29 * kPostWords;
 uint64_t V2OutputSlot(int32_t* pages, uint32_t slot, uint32_t base, uint32_t step) {
-    return pages ? (pages[slot / 128] * 128 + slot % 128) * step : base + uint64_t(slot) * step;
+    if (!pages) return base + uint64_t(slot) * step;
+    const int32_t page = asc_ldcg(pages + slot / 128);
+    return page < 0 ? UINT64_MAX : (uint64_t(page) * 128 + slot % 128) * step;
 }
 #include "follower_gather.h"
+#include "post_ccu_test.h"
 
 void CheckUnorderedExport() {
     using namespace lifetchv2;
@@ -530,6 +533,7 @@ void CheckPreResolvedExport() {
 }
 
 int main() {
+    CheckPostCcu();
     CheckUnorderedExport();
     CheckPersistentRounds();
     CheckPreResolvedExport();
@@ -666,9 +670,11 @@ int main() {
         assert(lifetch_v2_reset_mix_ccu(nullptr, mixArgs, readyLines, rounds) == ACL_ERROR_INVALID_PARAM);
     assert(lifetch_v2_reset_mix_ccu(nullptr, nullptr, readyLines, 5) == ACL_ERROR_INVALID_PARAM);
     assert(lifetch_v2_reset_mix_ccu(nullptr, mixArgs, readyLines + 1, 5) == ACL_ERROR_INVALID_PARAM);
-    auto mixed = [&](void* args, unsigned lanes, void* fetch = nullptr) {
+    auto mixed = [&](void* args, unsigned lanes, void* fetch = nullptr,
+                     unsigned rows = 4, unsigned cubes = 32, unsigned post = 16) {
         return lifetch_v2_launch_model_export_mix_ccu(nullptr, &binding, roundBindings, nullptr, nullptr,
-            nullptr, nullptr, nullptr, nullptr, 0, 0, 2, 19, 4, 131072, 32, 16, fetch, lanes, countPointers.data(), args);
+            nullptr, nullptr, nullptr, nullptr, 0, 0, 2, 19, rows, 131072, cubes, post, fetch, lanes,
+            countPointers.data(), args);
     };
     assert(!launchedMix);
     beforeReset = resets;
@@ -678,8 +684,15 @@ int main() {
     assert(mixed(nullptr, 2) == ACL_ERROR_INVALID_PARAM);
     assert(mixed(reinterpret_cast<char*>(mixArgs) + 1, 2) == ACL_ERROR_INVALID_PARAM);
     assert(mixed(mixArgs, 2, &transport) == ACL_ERROR_INVALID_PARAM);
-    for (unsigned lanes : {0U, 1U, 4U}) assert(mixed(mixArgs, lanes) == ACL_ERROR_INVALID_PARAM);
-    assert(resets == beforeReset + 1 && launches == beforeLaunch + 1);
+    assert(!mixed(mixArgs, 0));
+    assert(launchedMix == mixArgs && launchedPerRound && !resetFetch && !reserve && resetRows == 19);
+    assert(mixed(nullptr, 0) == ACL_ERROR_INVALID_PARAM);
+    assert(mixed(mixArgs, 0, nullptr, 8) == ACL_ERROR_INVALID_PARAM);
+    assert(mixed(mixArgs, 0, nullptr, 4, 31) == ACL_ERROR_INVALID_PARAM);
+    assert(mixed(mixArgs, 0, nullptr, 4, 32, 12) == ACL_ERROR_INVALID_PARAM);
+    assert(mixed(mixArgs, 0, &transport) == ACL_ERROR_INVALID_PARAM);
+    for (unsigned lanes : {1U, 4U}) assert(mixed(mixArgs, lanes) == ACL_ERROR_INVALID_PARAM);
+    assert(resets == beforeReset + 2 && launches == beforeLaunch + 2);
 
     // Segment 0 resets all rows/counts once. Segment 1 keeps an already
     // published count, including when its final score round is a short tail.

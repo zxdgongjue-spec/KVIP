@@ -72,6 +72,9 @@ __simt_callee__ inline uint64_t V2OutputSlot(__gm__ int32_t* pages, uint32_t slo
     return page < 0 ? UINT64_MAX : (uint64_t(page) * pageTokens + slot % pageTokens) * step;
 }
 #include "follower_gather.h"
+#if defined(LIFETCH_V2_MIX_CCU)
+#include "post_ccu.h"
+#endif
 
 // Same ABC ring addressing as V1's DirectTailSlot.
 struct TailRange {
@@ -295,7 +298,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const __gm__ lifetchv2::OwnerStateLayout* ownerState,
     const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history, uint32_t tailStride,
     const __gm__ uint32_t* sources, const __gm__ lifetchv2::FetchBindings* fetch,
-    uint32_t firstRound, uint32_t endRound, const __gm__ lifetchv2::RoundExportBinding* roundExports) {
+    uint32_t firstRound, uint32_t endRound, const __gm__ lifetchv2::RoundExportBinding* roundExports,
+    GM_ADDR postCcuArgs) {
     using namespace AscendC;
     using namespace lifetchv2;
     const uint32_t group = lane / kQueries, q = lane % kQueries;
@@ -390,7 +394,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         // list's completion counters alive across all its constituent rounds.
         if (roundExports && first == listEnd) {
             listFirst = first;
-            listEnd = ExportListEndRow(schedule, roundExports, round, endRound);
+            // Each direct Post lease owns exactly one gate. Even a duplicate
+            // binding must fail and release both rounds independently.
+            listEnd = postCcuArgs ? first + n : ExportListEndRow(schedule, roundExports, round, endRound);
             gather = reinterpret_cast<__gm__ const GatherBindings*>(roundExports[round].gather);
             plan = ReadPostGather(gather, exportOnly, q, tokenBytes, leaderEntity);
             roundReady = reinterpret_cast<__gm__ uint64_t*>(roundExports[round].ready);
@@ -593,6 +599,22 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 }
             }
             if (timings) timings->liduDone = GetSystemCycle();
+#if defined(LIFETCH_V2_MIX_CCU)
+            // Q2 works on its own dense row. It never waits for a list prefix,
+            // other rows or CCU. Errors join the existing four-Q validation.
+            const auto ccu = postCcuArgs ?
+                reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(postCcuArgs) + round : nullptr;
+            if (ccu && q == 2 && !status) {
+                if (timings) timings->reserved[0] = GetSystemCycle();
+                if (SplitsExportList(roundExports, round, round + 1, endRound)) {
+                    status = uint32_t(LiduStatus::SplitExportList);
+                } else {
+                    status |= WritePostCcuRow(ccu, gather, tokens, destinations, row - listFirst, listRows,
+                        owner, uint32_t(outputBase), slotStep, pages, unique, control);
+                }
+                if (timings) timings->reserved[1] = GetSystemCycle();
+            }
+#endif
             // Q1 pre-resolves this row while the other Qs complete their own
             // checks. Resolve errors participate in the original validation
             // barrier before any Q installs cache state or publishes a count.
@@ -633,7 +655,14 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     activeGroups == 1 ? &localGatherPrefix : nullptr, exportOnly, control, plan.unorderedRows)) {
                     status |= static_cast<uint32_t>(LiduStatus::GatherCapacity);
                 }
-                FinishExportRound(blockState, finalGroups, roundReady, trace != nullptr, control);
+#if defined(LIFETCH_V2_MIX_CCU)
+                if (ccu) {
+                    FinishPostCcu(ccu, blockState, listRows, roundReady, trace != nullptr, control);
+                } else
+#endif
+                {
+                    FinishExportRound(blockState, finalGroups, roundReady, trace != nullptr, control);
+                }
                 if (trace) {
                     GlobalTensor<uint64_t> phase;
                     phase.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(own));

@@ -280,9 +280,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     early = getattr(probe, "early_resolver_wait", False)
     split_first = getattr(probe, "split_first", False)
     mix_ccu = getattr(probe, "mix_ccu", False)
+    post_ccu = getattr(probe, "post_ccu", False)
+    if post_ccu and (not mix_ccu or size != 4):
+        raise ValueError("Post CCU requires four-row MIX rounds")
     if mix_ccu and (not persistent or not lookahead or early or prepared or split_first
-                    or fetch_cores != 2 or config.aic_count != 32 or lanes != 16):
-        raise ValueError("Embedded CCU requires one 32-AIC MIX with 16 Post and 2 resolver lanes")
+                    or fetch_cores != (0 if post_ccu else 2) or config.aic_count != 32 or lanes != 16):
+        raise ValueError("Invalid score, Post or resolver lane allocation for embedded CCU")
     if split_first and (not persistent or not lookahead or early or prepared or size >= batch):
         raise ValueError("Split-first needs a complete first list and an event-ordered resolver")
     independent_workers = getattr(probe, "worker_lookahead", False)
@@ -744,7 +747,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 pipeline = CcuPipeline(runtime, get, bound_output, lease_stream,
                                        [plan.capacity for plan in gather_plans], serial=probe.serial_chunks,
                                        resolver_stream=resolver, prepared_addresses=prepared,
-                                       ready_words=round_ready.unbind() if early else None, mix_ccu=mix_ccu)
+                                       ready_words=round_ready.unbind() if early else None,
+                                       mix_ccu=mix_ccu, post_ccu=post_ccu)
                 pipeline.prepare()
             elif export_plan:
                 lease_stream = capture
@@ -877,7 +881,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                   f"later_score_aics={config.aic_count - (lanes + fetch_cores) // 2} "
                   f"later_score_aivs={2 * config.aic_count - lanes - fetch_cores} post_aivs={lanes} "
                   f"reserved_idle_aivs={fetch_cores if export_plan and not mix_ccu else 0} "
-                  f"fetch_aivs={0 if export_plan else fetch_cores} ccu_resolver_aivs={2 if export_plan else 0}")
+                  f"fetch_aivs={0 if export_plan else fetch_cores} "
+                  f"ccu_resolver_aivs={2 if export_plan and not post_ccu else 0}")
         else:
             print(f"Running LIFetchV2, library={config.library.resolve()}, sha256={digest}, "
                   f"BS={batch}, first-round score AICs={config.aic_count}, "
@@ -1009,7 +1014,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             graph = None
             if export_plan:
                 # KVAF fixes the profiling mode when a graph lease is prepared.
-                end_ccu_leases(discard_result=True)
+                # In the Post comparison the isolated producer must still write
+                # the same descriptor lists. Keep its clean graph allocations
+                # alive until that control finishes, without scheduling any GET.
+                isolated_mix = mix_ccu and getattr(probe, "post_suite", False) and probe.root_cause
+                if not isolated_mix:
+                    end_ccu_leases(discard_result=True)
                 if probe.root_cause:
                     # Isolate score, Post and descriptor publication using the exact
                     # launch topology. No GET is issued in this separate control.
@@ -1017,10 +1027,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     stream.synchronize()
                     graph = torch.npu.NPUGraph()
                     with torch.npu.graph(graph, stream=capture):
-                        if persistent:
+                        if isolated_mix:
+                            reset_mix_gates(capture)
+                        elif persistent:
                             round_ready.zero_()
                         for index in range(len(mix_ranges)):
-                            produce(index, capture)
+                            produce(index, capture, embedded=isolated_mix)
                     capture.synchronize()
                     for _ in range(config.warmup):
                         reset()
@@ -1028,6 +1040,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                         stream.synchronize()
 
                     def check_producer_step(step):
+                        if isolated_mix:
+                            check_ccu_leases()
                         producer_counts = check_status(f"producer-only replay {step + 1}")
                         if producer_counts != counts:
                             raise AssertionError("Producer-only replay generated different per-row misses")
@@ -1040,8 +1054,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     producer_times = replay_graph_samples(torch, graph, stream, reset, config.iterations,
                                                           validate_step=check_producer_step)
                     probe.producer_only = dict(timing=timing_summary(producer_times))
+                    if getattr(probe, "post_suite", False):
+                        probe.producer_only["embedded_descriptors"] = isolated_mix
                     graph.reset()
                     graph = None
+                    if isolated_mix:
+                        end_ccu_leases(discard_result=True)
                 runtime.start_batch_get_kernel_profile(execution=get)
                 begin_ccu_leases()
             post_trace = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device)
@@ -1104,6 +1122,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                         fields["round_release_ticks"] = round_ready[:, 1].cpu().tolist()
                         fields["resolver_lookahead"] = lookahead
                         fields["mix_ccu"] = mix_ccu
+                        fields["post_ccu"] = post_ccu
                         fields["worker_lookahead"] = independent_workers
                         fields["early_resolver_wait"] = early
                         if early:

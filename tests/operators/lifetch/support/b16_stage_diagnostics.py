@@ -170,7 +170,8 @@ def compare_producer_stages(base_reports, candidate_reports):
 
 def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=(), fetch=None,
                       score_shards=None, gather_stamps=None, round_release_ticks=None, resolver_lookahead=False,
-                      worker_lookahead=False, early_resolver_wait=False, resolver_wait_cycles=None, mix_ccu=False):
+                      worker_lookahead=False, early_resolver_wait=False, resolver_wait_cycles=None,
+                      mix_ccu=False, post_ccu=False):
     if not isinstance(batch_per_round, (int, np.integer)) or batch_per_round <= 0 or not len(counts):
         raise ValueError("Invalid score round geometry")
     if not math.isfinite(graph_us) or graph_us <= 0:
@@ -186,6 +187,8 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
         raise ValueError("Each diagnostic arm must supply either CCU profiles or Fetch receipts")
     if (worker_lookahead or early_resolver_wait) and not resolver_lookahead:
         raise ValueError("Independent worker ordering and early ready waiting require resolver lookahead")
+    if post_ccu and not mix_ccu:
+        raise ValueError("Post finalization requires MIX transport")
     if mix_ccu and (not resolver_lookahead or worker_lookahead or early_resolver_wait):
         raise ValueError("MIX resolution requires ordered CCU workers and a producer release per list")
     if resolver_lookahead and round_release_ticks is None:
@@ -203,6 +206,12 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
     elif resolver_wait_cycles is not None:
         raise ValueError("Unexpected core0 ready-wait timestamps in a control")
     stages = _producer_stages(raw, batch_per_round, score_shards, gather_stamps)
+    if post_ccu:
+        # PostTrace::reserved on Q2 bounds descriptor generation, before
+        # the final Q1 publisher can start the group-wide header commit.
+        if (raw.shape[2] < 15 or np.any(raw[:, 2, 13] < raw[:, 2, 3])
+                or np.any(raw[:, 2, 14] < raw[:, 2, 13]) or np.any(raw[:, 2, 14] > raw[:, 2, 4])):
+            raise ValueError("Invalid Q2 descriptor generation timestamps")
 
     origin = int(score_begin.min())
     def mark(first, last, column, reduction=max):
@@ -272,19 +281,21 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
             last_post_mark = mark(begin, end, 6)
             publish_bound = last_post_mark
             if round_release_ticks is not None:
-                # The last Q1 writer stamps just before setting ready. Other writers can
-                # sample their Gather return or finish installing the row after release.
+                # The last Q1 stamps just before ready, or on entry to Post
+                # finalization when it still needs to publish the CCU headers.
+                # Other lanes can sample their Gather returns after this stamp.
                 writer_starts = (raw[begin:end, 1, 3] if gather_stamps is None
                                  else np.asarray(gather_stamps)[begin:end, 0])
                 publish_bound = int(releases[index]) - origin
                 if publish_bound < int(writer_starts.max()) - origin:
                     raise ValueError(f"Round release precedes descriptor production for rows [{begin}, {end})")
-            # MIX records the leader's start and finish for each full resolution.
-            # Both those intervals and separate resolver launches remain ordered.
-            # Either may overlap the preceding CCU mission.
+            # MIX leaders and separate resolver launches serialize their work.
+            # Different Post lanes can finalize different groups concurrently.
+            # The worker joins still follow graph order in both cases.
             previous_boundary = "resolver_stage1_end_tick" if resolver_lookahead else "get_done_tick"
             if (int(c["reads"]) != reads or int(p["active_requests"]) != reads or start < publish_bound
-                    or (nodes and (start < nodes[-1][previous_boundary] or done < nodes[-1]["get_done_tick"]))
+                    or (nodes and not post_ccu and start < nodes[-1][previous_boundary])
+                    or (nodes and done < nodes[-1]["get_done_tick"])
                     or resolved < start
                     or done <= resolved or done - resolved != int(c["device_ccu_cycles"])):
                 raise ValueError(f"Invalid CCU resolver/consumer evidence for rows [{begin}, {end})")
@@ -298,7 +309,11 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                 node["round_release_tick"] = publish_bound
                 node["round_release_to_resolver_start_ticks"] = start - publish_bound
             if mix_ccu:
-                node["resolver_scope"] = "mix_full_leader"
+                node["resolver_scope"] = "post_finalize" if post_ccu else "mix_full_leader"
+            if post_ccu:
+                if int(raw[begin:end, 2, 14].max()) > start + origin:
+                    raise ValueError("Post finalized before all row descriptors were ready")
+                node["post_descriptor_ticks"] = (raw[begin:end, 2, 14] - raw[begin:end, 2, 13]).tolist()
             if early_resolver_wait:
                 node["ready_observation_bound_tick"] = start
                 node["core0_entry_cycle"], node["core0_acquired_cycle"] = map(int, waits[index])
@@ -310,6 +325,8 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                     node["consumer_eligible_tick"] = max(resolved, nodes[-1]["get_done_tick"] if nodes else 0)
             if "missions" in c and "reads_per_mission" in c:
                 node.update(active_ccu_workers=int(c["missions"]), wave_reads=int(c["reads_per_mission"]))
+            if post_ccu and node.get("active_ccu_workers") != sum(int(n) > 0 for n in counts[begin:end]):
+                raise ValueError(f"Post CCU workers do not match nonempty rows [{begin}, {end})")
             nodes.append(node)
         if expected_begin != len(counts):
             raise ValueError("CCU graph profile row blocks are incomplete")
@@ -356,7 +373,8 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                 get_done_minus_last_post_ticks=last_get - last_post,
                 unit="ticks relative to first LI score start", rounds=rounds, get_nodes=nodes,
                 producer_envelope="first score start through last Post plan/map-write stamp per round",
-                ccu_bound=("MIX leader's ready observation to the AIV stamp after the CCU workers rejoin"
+                ccu_bound=("Post finalization start to the AIV stamp after the CCU workers rejoin"
+                           if post_ccu else "MIX leader's ready observation to the AIV stamp after the CCU workers rejoin"
                            if mix_ccu else "resolver stage 1 start to the AIV stamp after all CCU workers and resolver stage 2 rejoin"),
                 aiv_bound="first observed submit phase start to first Post observation of every Fetch receipt",
                 overlap_bound="intersection of enclosing intervals, including idle time, gives an upper bound on concurrent work",
@@ -374,6 +392,8 @@ def print_diagnostic(arm, report):
             phases = (f"producer_last_stamp={node['producer_last_stamp_tick']} "
                       f"resolver_start={node['get_start_tick']} stage1_end={node['resolver_stage1_end_tick']} "
                       f"post_join_stamp={node['get_done_tick']}")
+            if "resolver_scope" in node:
+                phases += f" resolver_scope={node['resolver_scope']}"
             if "round_release_tick" in node:
                 phases += (f" round_ready_store_lower_bound={node['round_release_tick']} "
                            f"release_stamp_to_resolver={node['round_release_to_resolver_start_ticks']}")

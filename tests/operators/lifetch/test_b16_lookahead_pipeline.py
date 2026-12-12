@@ -15,7 +15,7 @@ class Capture:
     """Record the ACL and graph-lease calls without importing a device runtime."""
 
     def __init__(self, capacities=(4, 12, 8, 12), *, resolver=3, prepared=False, caller=1, early=False,
-                 mix_ccu=False):
+                 mix_ccu=False, post_ccu=False):
         self.caller, self.consumer = _stream(caller), _stream(2)
         self.resolver = None if resolver is None else _stream(resolver)
         self.prepared = prepared
@@ -23,11 +23,12 @@ class Capture:
         self.words = tuple(128 * (i + 1) for i in range(len(capacities)))
         self.bound_words = {}
         self.mix_args = {}
+        self.post_ccu = post_ccu
         self.ready_words = tuple(SimpleNamespace(data_ptr=lambda a=a: a) for a in self.words) if early else None
         self.ops, self.events, self.nodes = [], [], {}
         self.pipeline = CcuPipeline(self, "ccu", self.output, self.consumer, capacities, acl=self,
                                     resolver_stream=self.resolver, prepared_addresses=prepared,
-                                    ready_words=self.ready_words, mix_ccu=mix_ccu)
+                                    ready_words=self.ready_words, mix_ccu=mix_ccu, post_ccu=post_ccu)
 
     def create(self):
         event = len(self.events) + 1
@@ -55,7 +56,8 @@ class Capture:
         self.ops.append(("sync", stream.npu_stream))
 
     def begin_get_graph(self, execution, output, capacity, consumer, *, resolver_stream=None,
-                        prepared_addresses=False, ready_word=None, mix_args=None):
+                        prepared_addresses=False, ready_word=None, mix_args=None, post_ccu=False):
+        assert post_ccu is self.post_ccu
         assert execution == "ccu" and output is self.output and consumer is self.consumer
         assert resolver_stream is self.resolver and prepared_addresses is self.prepared
         lease = 100 + len(self.nodes)
@@ -81,8 +83,9 @@ class Capture:
 
 
 @pytest.mark.parametrize("profiling", [False, True])
-def test_mix_gates_cleared_before_fork_and_lease_args_frozen_in_row_order(profiling):
-    f = Capture(capacities=(32, 32, 32, 32, 16), resolver=None, mix_ccu=True)
+@pytest.mark.parametrize("post_ccu", [False, True])
+def test_mix_gates_cleared_before_fork_and_lease_args_frozen_in_row_order(profiling, post_ccu):
+    f = Capture(capacities=(32768, 32768, 32768, 32768, 8192), resolver=None, mix_ccu=True, post_ccu=post_ccu)
     f.pipeline.prepare()
     try:
         f.capture()
@@ -92,11 +95,13 @@ def test_mix_gates_cleared_before_fork_and_lease_args_frozen_in_row_order(profil
         for i, lease in enumerate(f.pipeline.leases):
             addresses = [0x2000 + 256 * i + j * 64 for j in range(4)]
             columns.append([SimpleNamespace(data_ptr=lambda addr=addr: addr) for addr in addresses])
-            desc = 0x10000 * (i + 1)
-            status = desc + 8192
+            desc = 0x100000 * (i + 1)
+            size = 8 * (584 + (f.nodes[lease] // 8192) * 17416)
+            status = desc + size + 64
             MIX_ARGS.pack_into(f.mix_args[lease], 0, 1, 2, *addresses, f.output.data_ptr(), 65600,
-                               1, 1, 1, 1, desc, 6144, status, status + 128, 0,
-                               f.nodes[lease], 10, 10, 100, 656, 128, 64, 4, 2, int(profiling), 0, 0, 0)
+                               1, 1, 1, 1, desc, size, status, status + 128, 0,
+                               f.nodes[lease], 10, 10, 100, 656, 128, 64, 4, 0 if post_ccu else 2,
+                               int(profiling), 0, 0, 0)
         snapshot = f.pipeline.mix_snapshot(columns, profiling=profiling)
         assert len(snapshot) == 192 * 5
         assert snapshot == b"".join(f.mix_args[lease] for lease in f.pipeline.leases)
@@ -107,6 +112,16 @@ def test_mix_gates_cleared_before_fork_and_lease_args_frozen_in_row_order(profil
         # A stale descriptor MR from another group could release the wrong gate.
         first, second = [f.mix_args[lease] for lease in f.pipeline.leases[:2]]
         addr, size, status = MIX_ARGS.unpack(first)[12:15]
+        before = bytes(second)
+        second[168:172] = (2 if post_ccu else 0).to_bytes(4, "little")
+        with pytest.raises(ValueError, match="producer list 1"):
+            f.pipeline.mix_snapshot(columns, profiling=profiling)
+        second[:] = before
+        if post_ccu:
+            second[104:112] = (size - 64).to_bytes(8, "little")
+            with pytest.raises(ValueError, match="workspace too small"):
+                f.pipeline.mix_snapshot(columns, profiling=profiling)
+            second[:] = before
         for alias in (addr, addr + size, status + 128, (1 << 64) - 64):
             second[96:104] = alias.to_bytes(8, "little")
             with pytest.raises(ValueError, match="producer list 1"):
@@ -118,6 +133,8 @@ def test_mix_gates_cleared_before_fork_and_lease_args_frozen_in_row_order(profil
 def test_mix_rejects_separate_resolver_stream():
     with pytest.raises(ValueError, match="MIX resolution"):
         Capture(mix_ccu=True)
+    with pytest.raises(ValueError, match="complete rows"):
+        Capture(mix_ccu=True, post_ccu=True, resolver=None)
 
 
 def test_first_mix_completion_releases_one_get_and_tail_uses_per_list_waits():

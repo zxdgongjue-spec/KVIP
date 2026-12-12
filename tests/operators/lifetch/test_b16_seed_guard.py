@@ -91,13 +91,15 @@ with socket.socket() as server:
     path.chmod(0o755)
 
 
-@pytest.mark.parametrize("scope", ["per_arm", "shared_run", "external", "targeted", "split-first", "mix-ccu"])
+@pytest.mark.parametrize("scope", ["per_arm", "shared_run", "external", "targeted", "split-first", "mix-ccu", "post-ccu"])
 def test_runner_connects_all_arms_to_same_address_and_correct_process(tmp_path, scope):
     runner = GUARD.parent.parent / "b16_ccu.sh"
     source = runner.read_text()
     peer_and_workers = source.split("\nstage=peer\n", 1)[1]
-    suites = "\n".join(line for line in source.splitlines() if line.startswith(("targeted_arms=(", "split_first_arms=(", "mix_ccu_arms=(")))
-    isolated = scope in ("per_arm", "targeted", "split-first", "mix-ccu")
+    from b16_ccu_probe import FOCUSED_SUITES
+    prefixes = tuple(name.replace("-", "_") + "_arms=(" for name in FOCUSED_SUITES)
+    suites = "\n".join(line for line in source.splitlines() if line.startswith(prefixes))
+    isolated = scope == "per_arm" or scope in FOCUSED_SUITES
     run = tmp_path / "run"
     run.mkdir()
     service = tmp_path / "sdk/build-cpu/runtime/kvaf_cpu_service"
@@ -117,7 +119,8 @@ if sys.argv[1] == "run":
     output = Path(sys.argv[sys.argv.index("--out") + 1])
     output.write_text(json.dumps(dict(address=address, pid=peer_pid, seed="--cpu-pull-seed" in sys.argv,
                                       targeted="--targeted" in sys.argv, split="--split-first" in sys.argv,
-                                      mix="--mix-ccu" in sys.argv, historical="--historical" in sys.argv)))
+                                      mix="--mix-ccu" in sys.argv, post="--post-ccu" in sys.argv,
+                                      historical="--historical" in sys.argv)))
     print("FIXTURE_DDR_READY backend=cpu_pull pages=1 source_closed=1")
     print("OPERATOR arm=aiv")
     print("RESULT arm=aiv")
@@ -133,8 +136,8 @@ standard_arms=(aiv ccu)
     env = dict(os.environ, guard=str(GUARD), work=str(tmp_path), src=str(tmp_path / "sdk"),
                repo=str(runner.parents[3]), run=str(run), py=sys.executable, probe=str(probe),
                snapshot="x", revision="test", card="4", cpu_pull_seed="ON" if isolated else "OFF",
-               mode={"shared_run": "", "targeted": "--targeted", "split-first": "--split-first", "mix-ccu": "--mix-ccu"}.get(scope, "--optimized"),
-               audit_operator="1" if scope in ("targeted", "split-first", "mix-ccu") else "0", KVAF_CPU_SERVICE_ADDR="")
+               mode=f"--{scope}" if scope in FOCUSED_SUITES else ("" if scope == "shared_run" else "--optimized"),
+               audit_operator="1" if scope in FOCUSED_SUITES else "0", KVAF_CPU_SERVICE_ADDR="")
     external = None
     if scope == "external":
         # Keep an independent listener running across the caller's entire shell.
@@ -148,8 +151,7 @@ standard_arms=(aiv ccu)
         result = subprocess.run(["bash", "-c", script], env=env, timeout=12, text=True, capture_output=True)
         assert result.returncode == 0, result.stdout + result.stderr
         files = ("aiv", "ccu") if scope == "shared_run" else ("historical-aiv", "aiv")
-        if scope in ("targeted", "split-first", "mix-ccu"):
-            from b16_ccu_probe import FOCUSED_SUITES
+        if scope in FOCUSED_SUITES:
             files = FOCUSED_SUITES[scope]
             assert (run / scope).is_file() and not (run / "optimized").exists()
         records = [json.loads((run / f"{name}.json").read_text()) for name in files]
@@ -160,6 +162,7 @@ standard_arms=(aiv ccu)
         assert len(pids) == (len(files) if isolated else 1)
         assert all(r["seed"] == isolated and r["targeted"] == (scope == "targeted")
                    and r["split"] == (scope == "split-first") and r["mix"] == (scope == "mix-ccu")
+                   and r["post"] == (scope == "post-ccu")
                    and r["historical"] == name.startswith("historical-") for r, name in zip(records, files))
         assert f"PEER_SETUP scope={'per_arm' if isolated else scope} address={first['address']}" in result.stdout
         if external:

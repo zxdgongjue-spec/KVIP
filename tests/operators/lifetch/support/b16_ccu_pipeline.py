@@ -75,7 +75,7 @@ class CcuPipeline:
     """One ready event and graph lease per chunk, plus a final join event."""
 
     def __init__(self, runtime, execution, output, consumer_stream, capacities, *, serial=False, acl=None,
-                 resolver_stream=None, prepared_addresses=False, ready_words=None, mix_ccu=False):
+                 resolver_stream=None, prepared_addresses=False, ready_words=None, mix_ccu=False, post_ccu=False):
         self.capacities = tuple(capacities)
         if not self.capacities or any(not 0 < size <= 0xffffffff for size in self.capacities):
             raise ValueError("CCU chunk capacities must be positive uint32 values")
@@ -91,6 +91,9 @@ class CcuPipeline:
         self.resolver = resolver_stream
         if mix_ccu and (serial or resolver_stream is not None):
             raise ValueError("MIX resolution requires a separate CCU stream and no external resolver")
+        if post_ccu and (not mix_ccu or any(n % 8192 or n > 4 * 8192 for n in self.capacities)):
+            raise ValueError("Post CCU requires one to four complete rows per MIX lease")
+        self.post_ccu = post_ccu
         self._mix_args = [bytearray(MIX_ARGS.size) for _ in self.capacities] if mix_ccu else None
         self.prepared_addresses = prepared_addresses
         self._serial = serial
@@ -131,6 +134,8 @@ class CcuPipeline:
                     options["ready_word"] = self.ready_words[index]
                 if self._mix_args is not None:
                     options["mix_args"] = self._mix_args[index]
+                    if self.post_ccu:
+                        options["post_ccu"] = True
                 self._leases[index] = self.runtime.begin_get_graph(
                     self.execution, self.output, self.capacities[index], self.consumer, **options)
         except BaseException:
@@ -143,11 +148,15 @@ class CcuPipeline:
         if self._closing or not self._captured or self._mix_args is None or len(columns) != len(self._leases):
             raise ValueError("Missing captured CCU MIX bindings")
         workspaces = []
+        resolver_blocks = 0 if self.post_ccu else 2
         for i, (blob, tensors) in enumerate(zip(self._mix_args, columns)):
             args = MIX_ARGS.unpack(blob)
             desc, size, status, sync, sequence = args[12:17]
+            if self.post_ccu and size < 8 * (584 + (self.capacities[i] // 8192) * 17416):
+                raise ValueError(f"CCU Post workspace too small at producer list {i}")
             if (args[2:6] != tuple(value.data_ptr() for value in tensors) or args[6] != self.output.data_ptr()
-                    or args[17] != self.capacities[i] or args[21:] != (656, 128, 64, 4, 2, int(profiling), 0, 0, 0)
+                    or args[17] != self.capacities[i]
+                    or args[21:] != (656, 128, 64, 4, resolver_blocks, int(profiling), 0, 0, 0)
                     or not desc or not size or not status or (desc | size | status) % 64
                     or sync != status + _STATUS_BYTES or sequence):
                 raise ValueError(f"CCU MIX graph arguments differ from producer list {i}")

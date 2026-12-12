@@ -4,11 +4,12 @@ from statistics import median
 
 from b16_cause_report import _checked_timing, _delta
 from b16_stage_diagnostics import compare_producer_stages
-from b16_ccu_probe import FOCUSED_SUITES, MIX_CCU_PATCHES, Probe, is_digest
+from b16_ccu_probe import FOCUSED_SUITES, MIX_CCU_PATCHES, POST_CCU_PAIRS, Probe, is_digest
 
 
 def _trace_samples(key, record, counts):
     probe = Probe(record["arm"])
+    resolver_scope = "post_finalize" if probe.post_ccu else ("mix_full_leader" if probe.mix_ccu else None)
     ranges = probe.export_ranges(len(counts)) if probe.persistent else [(0, len(counts))]
     gets = [list(part) for part in ranges] if probe.uses_ccu else []
     mixes = [[0, 4], [4, len(counts)]] if probe.split_first else [[0, len(counts)]]
@@ -32,17 +33,30 @@ def _trace_samples(key, record, counts):
             if probe.uses_ccu:
                 release = node["round_release_tick"] if probe.persistent else node["producer_last_stamp_tick"]
                 stage_end = node["resolver_stage1_end_tick"]
+                # Post assigns one worker to each nonempty row. Other paths
+                # distribute waves from the compacted list across workers.
+                expected_workers = (sum(n > 0 for n in counts[begin:end]) if probe.post_ccu
+                                    else min(probe.ccu_workers, (node["reads"] + probe.wave_reads - 1) // probe.wave_reads))
                 if (node["kind"] != "ccu" or not 0 <= release <= start <= stage_end < finish
-                        or node.get("resolver_scope") != ("mix_full_leader" if probe.mix_ccu else None)
+                        or node.get("resolver_scope") != resolver_scope
                         or node.get("resolver_lookahead", False) is not probe.resolver_lookahead
                         or node.get("worker_lookahead", False) is not probe.worker_lookahead
                         or (probe.worker_lookahead and "consumer_eligible_tick" in node)
                         or node["resolver_stage1_ticks"] != stage_end - start
                         or node["stage1_end_to_join_stamp_ticks"] != finish - stage_end
                         or node["wave_reads"] != probe.wave_reads
-                        or node["active_ccu_workers"] != min(probe.ccu_workers, (node["reads"] + probe.wave_reads - 1) // probe.wave_reads)):
+                        or node["active_ccu_workers"] != expected_workers):
                     raise ValueError(f"{key}: publication, stage1 or worker evidence differs at rows [{begin},{end})")
-                item.update(producer_publication_bound_cycle=origin + release,
+                if probe.post_ccu:
+                    pack = node.get("post_descriptor_ticks")
+                    if (not isinstance(pack, list) or len(pack) != end - begin or
+                            any(type(t) is not int or t < 0 for t in pack)):
+                        raise ValueError(f"{key}: invalid Post descriptor times at rows [{begin},{end})")
+                    item["post_descriptor_ticks"] = pack
+                    prior = observed[-1]["done_bound_cycle"] - origin if observed else 0
+                    if finish < prior or node.get("consumer_eligible_tick") != max(prior, stage_end):
+                        raise ValueError(f"{key}: invalid Post consumer/join order at rows [{begin},{end})")
+                item.update(active_ccu_workers=expected_workers, producer_publication_bound_cycle=origin + release,
                             stage1_start_cycle=origin + start, stage1_end_cycle=origin + stage_end)
                 if probe.early_resolver_wait:
                     if node.get("ready_observation_bound_tick") != start:
@@ -72,19 +86,29 @@ def _mix_geometry(record, settings):
         raise ValueError(f"{key}: incorrect Fetch/resolver or Post lane allocation")
     first = 2 * record["producer_aics"]
     later = first - record["post_aiv_count"] - record["fetch_aiv_count"]
+    observed = []
     for sample in record["diagnostic_samples"]:
         shards = sample["producer_stages"]["score_shards"]
         if not shards or any(not 0 <= item["aiv"] < (first if item["row"] < 4 else later) for item in shards):
             raise ValueError(f"{key}: score shard outside the allocated AIV range")
         if not settings.uses_ccu and len(sample["get_nodes"][0]["workers"]) != settings.fetch_aiv_count:
             raise ValueError(f"{key}: incorrect AIV Fetch worker count")
+        # The pinned G7 BS20 case has enough tiles in every round. Count
+        # actual ScoreRange writers, including both lanes returned to scoring.
+        observed.append([len({s["aiv"] for s in shards if s["row"] // 4 == r}) for r in range(5)])
+    if settings.post_ccu and any(counts != [64, 48, 48, 48, 48] for counts in observed):
+        raise ValueError(f"{key}: missing active score lanes in Post CCU trace {observed}")
     return dict(first_score_aivs=first, later_score_aivs=later, post_aivs=record["post_aiv_count"],
                 mix_resolver_aivs=settings.fetch_aiv_count if settings.mix_ccu else 0,
-                fetch_aivs=0 if settings.uses_ccu else settings.fetch_aiv_count)
+                fetch_aivs=0 if settings.uses_ccu else settings.fetch_aiv_count,
+                min_observed_score_aivs_per_round=[min(group) for group in zip(*observed)])
 
 
-def targeted_report(audit, records, *, split_first=False, mix_ccu=False):
-    suite = "mix-ccu" if mix_ccu else ("split-first" if split_first else "targeted")
+def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_ccu=False):
+    suite = "split-first" if split_first else "targeted"
+    if mix_ccu or post_ccu:
+        suite = "post-ccu" if post_ccu else "mix-ccu"
+    mix_suite = mix_ccu or post_ccu
     arms = FOCUSED_SUITES[suite]
     candidates = arms[3:]
     identity = audit["identity"]
@@ -94,14 +118,16 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False):
     patches = identity["targeted_sdk_patches_sha256"]
     expected_patches = {"kvaf-ccu-ready-wait", "kvaf-ccu-worker-lookahead"}
     flags = ["early_resolver_wait", "worker_lookahead"]
-    if split_first or mix_ccu:
+    if split_first or mix_suite:
         expected_patches.add("kvaf-ccu-rolling-cke")
         flags.extend(("split_first", "rolling_cke"))
-    if mix_ccu:
+    if mix_suite:
         if identity.get("device") != 0 or identity.get("physical_npu") not in tuple(map(str, range(8))):
             raise ValueError("Expected logical device 0 and one visible physical NPU")
         flags.extend(("mix_ccu", "fused_tail"))
         expected_patches.update(MIX_CCU_PATCHES)
+    if post_ccu:
+        flags.append("post_ccu")
     if set(patches) != expected_patches or not all(map(is_digest, patches.values())):
         raise ValueError("Targeted SDK patch digests are missing or invalid")
     counts = records["historical-aiv"]["checked"][0]["counts"]
@@ -117,12 +143,14 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False):
         expected = dict(disjoint_worker_lookahead=int(settings.worker_lookahead), workers=settings.ccu_workers,
                         ready_wait=settings.early_resolver_wait) if settings.uses_ccu else None
         if settings.mix_ccu:
-            expected.update(mix_leases=10, resolver_blocks=2)
+            expected.update(mix_leases=10, resolver_blocks=settings.fetch_aiv_count)
         if "graph_order" not in record or record["graph_order"] != expected:
             raise ValueError(f"{key}: incorrect SDK GRAPH_ORDER/GRAPH_READY_WAIT/GRAPH_MIX evidence")
         if settings.uses_ccu:
             ready = record["ccu_ready"]
-            for field, required in settings.microcode_flags(split_first, mix_ccu).items():
+            if post_ccu and (ready.get("device") != 0 or ready.get("physical") != int(identity["physical_npu"])):
+                raise ValueError(f"{key}: READY device does not match the physical NPU in the audit")
+            for field, required in settings.microcode_flags(split_first, mix_suite).items():
                 if type(ready.get(field)) is not int or ready[field] != int(required):
                     raise ValueError(f"{key}: READY.{field} does not match the requested microcode")
             expected_budget = (settings.ccu_workers, settings.wave_reads, settings.sq_wqe_blocks,
@@ -131,14 +159,16 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False):
                 raise ValueError(f"{key}: actual CCU worker, wave or queue settings differ from the control")
         timing[key] = _checked_timing(record["timing"])
         profiles[key] = _trace_samples(key, record, counts)
-        if mix_ccu:
+        if mix_suite:
             geometry[key] = _mix_geometry(record, settings)
 
     stage_comparisons = {}
     for key in candidates:
         stage_comparisons[key] = {}
         producer_refs = ["historical-aiv", "ccu-lookahead4"]
-        if mix_ccu and key.startswith("ccu-mix4"):
+        if post_ccu and key in POST_CCU_PAIRS:
+            producer_refs.append(POST_CCU_PAIRS[key])
+        elif mix_ccu and key.startswith("ccu-mix4"):
             producer_refs.append("ccu-split-first4")
             if key != "ccu-mix4":
                 producer_refs.append("ccu-mix4")
@@ -165,8 +195,19 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False):
                 first_release_to_stage1_ticks=[n["stage1_start_cycle"] - n["producer_publication_bound_cycle"] for n in first],
                 first_stage1_end_ticks=[n["stage1_end_cycle"] - s["origin_cycle"] for n, s in zip(first, samples)],
                 last_completion_bound_ticks=final)
+            if post_ccu:
+                summaries[key]["active_workers_per_group"] = [node["active_ccu_workers"] for node in samples[0]["nodes"]]
             if records[key].get("mix_ccu"):
-                summaries[key]["resolver_scope"] = "mix_full_leader"
+                summaries[key]["resolver_scope"] = records[key]["diagnostic_samples"][0]["get_nodes"][0]["resolver_scope"]
+            if records[key].get("post_ccu"):
+                groups = list(zip(*(sample["nodes"] for sample in samples)))
+                # The four Q2 lanes run in parallel. Summing their times would
+                # double-count overlap and exaggerate descriptor overhead.
+                summaries[key]["median_max_row_pack_ticks_per_group"] = [
+                    median(max(n["post_descriptor_ticks"]) for n in g) for g in groups]
+                summaries[key]["max_worker_reads_per_group"] = [
+                    max(counts[slice(*g[0]["rows"])]) for g in groups]
+                summaries[key]["total_reads_per_group"] = [g[0]["reads"] for g in groups]
             if records[key]["early_resolver_wait"]:
                 summaries[key].update(
                     first_core0_entry_ticks=[n["core0_entry_cycle"] - s["origin_cycle"] for n, s in zip(first, samples)],
@@ -176,8 +217,15 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False):
                                                           for n in first])
     comparisons = {}
     for key in candidates:
-        # In the MIX suite, each arm adds one change to the preceding controls.
-        refs = arms[:arms.index(key)] if mix_ccu else list(arms[:3])
+        # Include the same microcode's two-lane reference when Post resolves in place.
+        refs = list(arms[:3])
+        if mix_ccu:
+            refs = arms[:arms.index(key)]
+        elif post_ccu:
+            if key in POST_CCU_PAIRS:
+                refs.append(POST_CCU_PAIRS[key])
+            if key.endswith("-rolling"):
+                refs.append(key.removesuffix("-rolling"))
         if key == "ccu-early-worker4":
             refs += ["ccu-early4", "ccu-worker4"]
         elif key == "ccu-early-worker4-wide":
@@ -191,21 +239,41 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False):
                 clock="AscendC GetSystemCycle", diagnostic_samples=profiles, timelines=summaries, producer_stages=stage_comparisons,
                 timestamp_scope="Stage1 starts after the ready observation in the early-wait arms. "
                                 "GET completion is a join bound. Individual worker start cycles are unavailable.")
-    if mix_ccu:
+    if mix_suite:
         result["geometry"] = geometry
         result["timestamp_scope"] = ("For MIX, Stage1 covers the leader's ready observation through full resolution. "
                                      "GET completion is an AIV join stamp and may include AIV scheduling delay.")
-    if split_first or mix_ccu:
+    if post_ccu:
+        result["timestamp_scope"] += (" For Post, Stage1 covers only finalization from observing the last "
+                                      "row publication to publishing the CCU header. Per-row descriptor "
+                                      "generation is inside Post and precedes this interval.")
+        pairs = {}
+        for key, reference in POST_CCU_PAIRS.items():
+            delta = comparisons[key][reference]
+            faster = delta["direction"] == "faster"
+            pairs[key] = dict(**delta, beats_two_resolvers=faster, beats_pair_and_controls=faster and key in winners)
+        result["post_pairs"] = pairs
+    if split_first or mix_suite:
         # Contrast independent same-card traces using device deltas within each
         # replay. The clean mean/P50 comparisons above use a separate event graph.
         producer_only = {key: _checked_timing(records[key]["producer_only"]["timing"])
                          for key in arms if key != "historical-aiv"}
         result["isolated_producer_timing"] = producer_only
+        if post_ccu:
+            for key, timing_only in producer_only.items():
+                embedded = records[key]["producer_only"].get("embedded_descriptors")
+                if embedded is not records[key]["mix_ccu"]:
+                    raise ValueError(f"{key}: producer-only capture must preserve embedded descriptor generation")
+                timing_only["embedded_descriptors"] = embedded
+            for key, reference in POST_CCU_PAIRS.items():
+                pairs[key]["producer_delta"] = _delta(producer_only[reference], producer_only[key], reference, key)
         if split_first:
             result["get_only_control"] = _compare_get_only(records, counts)
         gates = {}
         for key in ("ccu-lookahead4", *candidates):
-            if records[key].get("mix_ccu"):
+            if records[key].get("post_ccu"):
+                gates[key] = ["post_finalize_to_ccu"] * 5
+            elif records[key].get("mix_ccu"):
                 gates[key] = ["mix_resolver_to_ccu"] * 5
             else:
                 gates[key] = ["producer_value_wait"] * 5
@@ -271,10 +339,11 @@ def _first_get_contrast(reference, candidate):
 
 
 def print_targeted_report(report):
-    prefix = "MIX_CCU" if "geometry" in report else "SPLIT_FIRST"
+    prefix = "POST_CCU" if "post_pairs" in report else ("MIX_CCU" if "geometry" in report else "SPLIT_FIRST")
     for key, geometry in report.get("geometry", {}).items():
-        fields = " ".join(f"{name}={value}" for name, value in geometry.items())
-        print(f"MIX_CCU_PLAN arm={key} {fields}")
+        fields = " ".join(f"{name}=" + (",".join(map(str, value)) if isinstance(value, list) else str(value))
+                          for name, value in geometry.items())
+        print(f"{prefix}_PLAN arm={key} {fields}")
     for key, timing in report["timing"].items():
         print(f"TARGETED_GRAPH arm={key} samples={timing['samples']} mean_us={timing['mean_us']:.2f} "
               f"p50_us={timing['p50_us']:.2f}")
@@ -307,8 +376,9 @@ def print_targeted_report(report):
               f"candidate_minus_reference_mean_us={delta['delta_mean_us']:+.2f} p50_us={delta['delta_p50_us']:+.2f} "
               f"sample_ranges={delta['sample_ranges']}")
     for key, timing in report.get("isolated_producer_timing", {}).items():
+        embedded = f" embedded_descriptors={int(timing['embedded_descriptors'])}" if "embedded_descriptors" in timing else ""
         print(f"{prefix}_PRODUCER_ONLY arm={key} samples={timing['samples']} mean_us={timing['mean_us']:.2f} "
-              f"p50_us={timing['p50_us']:.2f}")
+              f"p50_us={timing['p50_us']:.2f}{embedded}")
     for key, refs in report.get("first_get_contrasts", {}).items():
         for ref, phases in refs.items():
             deltas = " ".join(f"{name}={data['median_delta_ticks']:+g}" for name, data in phases.items())
@@ -318,5 +388,13 @@ def print_targeted_report(report):
                   f"reference_median_ticks={median(window['reference_ticks']):g} "
                   f"candidate_median_ticks={median(window['candidate_ticks']):g} "
                   f"delta_median_ticks={window['median_delta_ticks']:+g}")
+    for key, pair in report.get("post_pairs", {}).items():
+        producer = pair["producer_delta"]
+        print(f"POST_CCU_PAIR arm={key} reference={pair['reference']} resolver_aivs=0 reference_resolver_aivs=2 "
+              f"candidate_minus_reference_mean_us={pair['delta_mean_us']:+.2f} p50_us={pair['delta_p50_us']:+.2f} "
+              f"producer_only_delta_mean_us={producer['delta_mean_us']:+.2f} "
+              f"producer_only_delta_p50_us={producer['delta_p50_us']:+.2f} "
+              f"beat_same_config={'YES' if pair['beats_two_resolvers'] else 'NO'} "
+              f"beat_pair_and_controls={'YES' if pair['beats_pair_and_controls'] else 'NO'}")
     print("TARGET metric=mean_and_p50 references=historical-aiv,historical-ccu,ccu-lookahead4 beat_all="
           + (",".join(report["beats_three_controls"]) or "NONE") + " reads=14499 logical_output_match=MATCH correctness=PASS")

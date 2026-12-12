@@ -1,5 +1,5 @@
 diff --git a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
-index e28763c9..72e2d9a5 100644
+index e28763c9..0ba1cb7d 100644
 --- a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
 +++ b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
 @@ -28,6 +28,8 @@ namespace kvaf::ccu {
@@ -11,11 +11,15 @@ index e28763c9..72e2d9a5 100644
  constexpr std::uint32_t kSingleSyncRequestThreshold = 65536U;
  constexpr std::uint32_t kDefaultWarmupCapacity = 4096U;
  constexpr std::uint32_t kResolverKernelTimeoutSeconds = 180U;
-@@ -1837,6 +1839,13 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+@@ -1837,6 +1839,17 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
        !transport_.pipeline_enabled() || transport_.resolver_mode() != CcuResolverMode::kAiv)) {
      return Status::InvalidArgument("lookahead requires a distinct stream and pipelined CCU AIV resolver");
    }
 +  const bool mix = options.mix_args != nullptr;
++  constexpr std::uint32_t kPostRowCapacity = 4U * 2048U;
++  if (options.post_ccu && (!mix || !options.request_capacity ||
++      options.request_capacity % kPostRowCapacity || options.request_capacity > 4U * kPostRowCapacity))
++    return Status::InvalidArgument("CCU Post requires 1..4 complete row workspaces and MIX bindings");
 +  if (mix && (options.resolver_stream || options.prepared_addresses || options.ready_word ||
 +              !transport_.mix_gate_enabled() || transport_.resolver_mode() != CcuResolverMode::kAiv ||
 +              transport_.worker_count() != 4U || transport_.aiv_resolver_cores() != 2U ||
@@ -25,7 +29,7 @@ index e28763c9..72e2d9a5 100644
  
    const char* policy = std::getenv("KVAF_CCU_GRAPH_DISJOINT_WORKER_LOOKAHEAD");
    if (policy && std::strcmp(policy, "0") && std::strcmp(policy, "1"))
-@@ -1866,16 +1875,20 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+@@ -1866,16 +1879,20 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
    s = EnsureResolverKernel();
    if (s.ok()) s = EnsureDeviceResolveBuffers();
    if (s.ok() && transport_.worker_count() > 1U) s = EnsureWorkerStreams();
@@ -48,7 +52,7 @@ index e28763c9..72e2d9a5 100644
  
    (void)aclrtSetDevice(transport_.logical_device_id());
    node->has_final_profile = false;
-@@ -1888,7 +1901,7 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+@@ -1888,7 +1905,7 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
      return s;
    }
  
@@ -57,7 +61,7 @@ index e28763c9..72e2d9a5 100644
    if (desc_rc != ACL_SUCCESS || node->desc_hbm == nullptr) {
      node->desc_hbm = nullptr;
      ReleaseGraphNodeResources(node);
-@@ -1896,7 +1909,15 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+@@ -1896,7 +1913,15 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
                                 std::to_string(desc_rc));
    }
    node->desc_hbm_bytes = desc_bytes;
@@ -74,7 +78,7 @@ index e28763c9..72e2d9a5 100644
    if (!s.ok()) {
      ReleaseGraphNodeResources(node);
      return s;
-@@ -1912,7 +1933,7 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+@@ -1912,7 +1937,7 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
    // Lookahead may overlap another node's DMA. Give the two resolver stages
    // independent sequence slots in the lease's own zero-initialized allocation.
    // This allocation is released on the same completion fence as the status.
@@ -83,7 +87,7 @@ index e28763c9..72e2d9a5 100644
        ? kCcuResolveTotalSyncSlots * sizeof(CcuResolveSyncSlot) : 0U);
    const aclError st_rc = aclrtMalloc(&node->status_hbm, status_bytes,
                                       ACL_MEM_MALLOC_NORMAL_ONLY);
-@@ -1955,7 +1976,7 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+@@ -1955,7 +1980,7 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
      }
      node->done_events.push_back(done_ev);
    }
@@ -92,7 +96,7 @@ index e28763c9..72e2d9a5 100644
      aclrtEvent s2_start = nullptr;
      const aclError s2s_rc = aclrtCreateEventExWithFlag(&s2_start, ACL_EVENT_SYNC);
      if (s2s_rc != ACL_SUCCESS || s2_start == nullptr) {
-@@ -1965,7 +1986,7 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+@@ -1965,7 +1990,7 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
      }
      node->stage2_start_event = s2_start;
    }
@@ -101,7 +105,7 @@ index e28763c9..72e2d9a5 100644
      aclrtEvent s2_done = nullptr;
      const aclError s2d_rc = aclrtCreateEventExWithFlag(&s2_done, ACL_EVENT_SYNC);
      if (s2d_rc != ACL_SUCCESS || s2_done == nullptr) {
-@@ -2045,6 +2066,11 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+@@ -2045,6 +2070,11 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
      return Status::InvalidState("graph lease submissions require active capture");
    }
    const bool lookahead = node->options.resolver_stream != nullptr;
@@ -113,7 +117,7 @@ index e28763c9..72e2d9a5 100644
    const aclrtStream resolve_stream = lookahead
        ? static_cast<aclrtStream>(node->options.resolver_stream) : acl_stream;
    if (lookahead) {
-@@ -2091,8 +2117,8 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+@@ -2091,8 +2121,8 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
    rargs.desc_hbm_bytes = node->desc_hbm_bytes;
    rargs.status_hbm = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(node->status_hbm));
    rargs.ready_word = reinterpret_cast<std::uintptr_t>(node->options.ready_word);
@@ -124,7 +128,7 @@ index e28763c9..72e2d9a5 100644
    rargs.sequence = 0ULL;
    rargs.request_capacity = layout.request_capacity;
    rargs.table_capacity = layout.table_capacity;
-@@ -2101,7 +2127,7 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+@@ -2101,10 +2131,10 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
    rargs.token_bytes = layout.token_bytes;
    rargs.tokens_per_block = layout.tokens_per_block |
        (node->options.prepared_addresses ? kCcuPreparedAddresses : 0U);
@@ -132,8 +136,12 @@ index e28763c9..72e2d9a5 100644
 +  const bool pipelined = !mix && transport_.pipeline_enabled();
    rargs.wave_reads = transport_.loop_wave_reads();
    rargs.worker_count = worker_count;
-   rargs.resolver_blocks = resolver_blocks;
-@@ -2116,9 +2142,11 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+-  rargs.resolver_blocks = resolver_blocks;
++  rargs.resolver_blocks = node->options.post_ccu ? 0U : resolver_blocks;
+   rargs.profile_enabled = profiling_enabled_ ? 1U : 0U;
+   rargs.pipeline_stage =
+       pipelined ? kCcuResolvePipelineStage1 : kCcuResolvePipelineStageFull;
+@@ -2116,9 +2146,11 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
    const bool disjoint = node->disjoint_worker_lookahead;
    // A premature return after a partial fork has no caller join. FinishGetGraph
    // must fence every independent worker before releasing its descriptor MR.
@@ -148,7 +156,7 @@ index e28763c9..72e2d9a5 100644
  
    if (pipelined) {
      const aclrtStream s2_stream = lookahead ? resolve_stream : static_cast<aclrtStream>(stage2_stream_);
-@@ -2166,6 +2194,10 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+@@ -2166,6 +2198,10 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
      args[4] = node->desc_hbm_lease.encoded_token;
      args[5] = transport_.ccu_resource_read_token();
      args[6] = 0ULL;  // Witness CKE reset is host MMIO; graph mode validates via status_hbm.
@@ -159,7 +167,7 @@ index e28763c9..72e2d9a5 100644
    };
  
    if (!disjoint) {
-@@ -2205,6 +2237,13 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+@@ -2205,6 +2241,13 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
    if (exec.host_timing != nullptr) {
      exec.host_timing->submit_ns += BatchGetProfileNowNs() - launch_start_ns;
    }
@@ -173,7 +181,7 @@ index e28763c9..72e2d9a5 100644
    node->profile_enabled = profiling_enabled_;
    node->needs_recovery = false;
    node->captured = true;
-@@ -2341,11 +2380,13 @@ Status CcuBatchGetExecutor::FinishGetGraph(CcuGraphNodeResources* node, void* st
+@@ -2341,11 +2384,13 @@ Status CcuBatchGetExecutor::FinishGetGraph(CcuGraphNodeResources* node, void* st
      }
    }
  
@@ -192,7 +200,7 @@ index e28763c9..72e2d9a5 100644
      }
    }
 diff --git a/bindings/src/npu_python_runtime.cc b/bindings/src/npu_python_runtime.cc
-index a8185f07..107029dd 100644
+index a8185f07..7eaac883 100644
 --- a/bindings/src/npu_python_runtime.cc
 +++ b/bindings/src/npu_python_runtime.cc
 @@ -1548,7 +1548,8 @@ class NpuPythonRuntime final {
@@ -201,7 +209,7 @@ index a8185f07..107029dd 100644
                                bool prepared_addresses = false,
 -                              const py::object& ready_word = py::none()) {
 +                              const py::object& ready_word = py::none(),
-+                              const py::object& mix_args = py::none()) {
++                              const py::object& mix_args = py::none(), bool post_ccu = false) {
      const auto view = metadata_.View(output, "output");
      const auto selected_stream = metadata_.SelectStream(stream);
      const auto native_stream = acl_python::StreamFromPython(selected_stream);
@@ -230,25 +238,27 @@ index a8185f07..107029dd 100644
          status = native_->core().BeginGetGraph(
              config, {{view.data, view.bytes, DeviceKind::kNpu}, native_stream, capacity,
 -                     native_resolver, prepared_addresses, publication}, &id);
-+                     native_resolver, prepared_addresses, publication, mix_destination}, &id);
++                     native_resolver, prepared_addresses, publication, mix_destination, post_ccu}, &id);
      }
      if (status.ok()) {
        graph_node.key() = id;
-@@ -2213,7 +2225,8 @@ void BindNpuPythonRuntime(py::module_& module) {
+@@ -2213,7 +2225,10 @@ void BindNpuPythonRuntime(py::module_& module) {
        .def("begin_get_graph", &NpuPythonRuntime::BeginGetGraph, py::arg("execution"),
             py::arg("output"), py::arg("request_capacity"), py::arg("stream") = py::none(),
             py::kw_only(), py::arg("resolver_stream") = py::none(), py::arg("prepared_addresses") = false,
 -           py::arg("ready_word") = py::none(),
 +           py::arg("ready_word") = py::none(), py::arg("mix_args") = py::none(),
++           py::arg("post_ccu") = false,
 +           "mix_args receives one embedded CCU resolver ABI during capture. Upload it before replay. "
++           "post_ccu binds one worker per Post row with no dedicated resolver blocks. "
             "For CCU lookahead, fork resolver_stream into the same graph and order request data there. "
             "prepared_addresses requires a trusted producer of validated raw page bases and packed slots.")
        .def("get_graph_urma_resources", &NpuPythonRuntime::GetGraphUrmaResources, py::arg("lease"),
 diff --git a/common/include/requests.h b/common/include/requests.h
-index ff0fe034..d8520d52 100644
+index ff0fe034..c85964c6 100644
 --- a/common/include/requests.h
 +++ b/common/include/requests.h
-@@ -156,6 +156,11 @@ struct GetGraphOptions {
+@@ -156,6 +156,13 @@ struct GetGraphOptions {
    // writes its core-0 entry and observed-ready clocks at byte offsets 128/136.
    // The producer must leave enough AIVs for the resolver to run concurrently.
    const void* ready_word{nullptr};
@@ -257,17 +267,21 @@ index ff0fe034..d8520d52 100644
 +  // the returned arguments in device memory after capture, before first replay.
 +  static constexpr std::size_t kMixArgsBytes = 192U;
 +  void* mix_args{nullptr};
++  // Post writes one list per worker without reserving resolver lanes.
++  bool post_ccu{false};
  };
  // Reusable eager output registration. Keep this allocation (including aliases)
  // alive and at the same address/size until EndGetOutput or Shutdown succeeds.
 diff --git a/runtime/execution/execution_dispatcher.cc b/runtime/execution/execution_dispatcher.cc
-index a32c3f78..a27b0298 100644
+index a32c3f78..a938f739 100644
 --- a/runtime/execution/execution_dispatcher.cc
 +++ b/runtime/execution/execution_dispatcher.cc
-@@ -865,6 +865,8 @@ Status ExecutionDispatcher::BeginGetGraph(GetExecutionConfig c, const GetGraphOp
+@@ -865,6 +865,10 @@ Status ExecutionDispatcher::BeginGetGraph(GetExecutionConfig c, const GetGraphOp
    if ((r.resolver_stream || r.prepared_addresses || r.ready_word) &&
        (!IsCcuDirectGet(resolved) || !r.resolver_stream || r.resolver_stream == r.stream))
      return Status::InvalidArgument("CCU graph lookahead requires a separate ccu_direct resolver stream");
++  if (r.post_ccu && !r.mix_args)
++    return Status::InvalidArgument("CCU Post requires MIX graph bindings");
 +  if (r.mix_args && (!IsCcuDirectGet(resolved) || r.resolver_stream || r.prepared_addresses || r.ready_word))
 +    return Status::InvalidArgument("MIX resolution requires an exclusive ccu_direct graph binding");
    auto* instance = FindGetInstanceLocked(resolved);

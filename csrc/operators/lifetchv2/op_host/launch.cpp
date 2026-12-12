@@ -128,14 +128,16 @@ extern "C" int lifetch_v2_reset_mix_ccu(void* stream, void* mixArgs, void* ready
 }
 
 // mixArgs contains one device CcuResolveArgs per round, backed by distinct
-// graph leases. The two final AIVs switch from first-round score to resolve.
+// graph leases. Reserve two vectors for the standalone resolver or let the
+// four Post groups produce the four worker lists while processing their rows.
 extern "C" int lifetch_v2_launch_model_export_mix_ccu(
     void* stream, void* bindings, void* roundGathers, void* ownerState, void* query, void* weights,
     void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride,
     uint32_t tailStride, uint32_t batch, uint32_t batchPerRound, uint32_t history,
     uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs, void* rowCountPointers,
     void* mixArgs) {
-    if (!mixArgs || reinterpret_cast<uintptr_t>(mixArgs) % alignof(uint64_t) || fetchAivs != 2)
+    const bool postCcu = !fetchAivs && cubeCores == 32 && postAivs == 16 && batchPerRound == 4;
+    if (!mixArgs || reinterpret_cast<uintptr_t>(mixArgs) % alignof(uint64_t) || (!postCcu && fetchAivs != 2))
         return ACL_ERROR_INVALID_PARAM;
     return LaunchModel(stream, bindings, roundGathers, ownerState, query, weights, scale, pages, rowSources,
         weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs,

@@ -59,12 +59,15 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     using namespace AscendC;
     const bool perRoundGather = (endRound & lifetchv2::kPerRoundGather) != 0;
     endRound &= ~lifetchv2::kPerRoundGather;
+    GM_ADDR postCcuArgs = nullptr;
 #if defined(LIFETCH_V2_MIX_CCU)
     const bool mixCcu = (endRound & lifetchv2::kMixCcu) != 0;
     endRound &= ~lifetchv2::kMixCcu;
     const auto mixArgs = mixCcu ? reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(fetchBindings) : nullptr;
     if (mixCcu) {
-        if (!perRoundGather || !mixArgs || fetchAivs != 2 || firstRound) return;
+        if (!perRoundGather || !mixArgs || firstRound) return;
+        if (!fetchAivs && batchPerRound == 4 && postAivs == 16) postCcuArgs = fetchBindings;
+        else if (fetchAivs != 2) return;
         fetchBindings = nullptr;
     }
 #endif
@@ -168,9 +171,9 @@ extern "C" __global__ __aicore__ void lifetch_v2(
                 reinterpret_cast<__gm__ const lifetchv2::RoundExportBinding*>(gather) : nullptr;
             const uint32_t lane = block - schedule.FirstPostVector();
             if (owners && (owners->tokenStride & lifetchv2::kCompactTokenMap)) {
-                RunPost<int16_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch, firstRound, endRound, roundExports);
+                RunPost<int16_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch, firstRound, endRound, roundExports, postCcuArgs);
             } else {
-                RunPost<uint32_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch, firstRound, endRound, roundExports);
+                RunPost<uint32_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch, firstRound, endRound, roundExports, postCcuArgs);
             }
         }
     }

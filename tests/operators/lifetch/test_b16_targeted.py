@@ -8,7 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from b16_ccu_probe import MIX_CCU_ARMS, MIX_CCU_PATCHES, Probe, SPLIT_FIRST_ARMS, TARGETED_ARMS, read_ccu_ready, read_graph_order
+from b16_ccu_probe import (MIX_CCU_ARMS, MIX_CCU_PATCHES, POST_CCU_ARMS, POST_CCU_PAIRS,
+                           Probe, SPLIT_FIRST_ARMS, TARGETED_ARMS, compare_audit, read_ccu_ready, read_graph_order)
+from b16_targeted_report import targeted_report
 from reporting import timing_summary
 from test_b16_ccu_probe import audit_records
 import test_b16_persistent_report as stages
@@ -34,6 +36,8 @@ def test_sdk_orders_and_ready_wait_require_actual_lease_records(tmp_path):
 
 def targeted_records(monkeypatch, arms=TARGETED_ARMS):
     counts = [2000] * 7 + [499] + [0] * 12
+    if arms == POST_CCU_ARMS:
+        counts[7], counts[8] = counts[8], counts[7]
     monkeypatch.setattr(stages, "COUNTS", counts)
     controls = {r["audit_key"]: r for r in audit_records()}
     template = controls["ccu-overlap4-resolver2"]
@@ -60,7 +64,7 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
         r["diagnostic_samples"] = [stages.stage_sample("ccu-lookahead4" if p.persistent else key,
             50000*j+i*5000, worker_lookahead=p.worker_lookahead, early_resolver_wait=p.early_resolver_wait,
             wide=key.endswith("-wide")) for j in range(5)]
-        if arms in (SPLIT_FIRST_ARMS, MIX_CCU_ARMS):
+        if arms in (SPLIT_FIRST_ARMS, MIX_CCU_ARMS, POST_CCU_ARMS):
             r.update(split_first=p.split_first, rolling_cke=p.rolling_cke)
             r["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-rolling-cke"] = "f"*64
             if p.split_first:
@@ -68,7 +72,17 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
             if p.uses_ccu:
                 r["ccu_ready"]["rolling_cke"] = int(p.rolling_cke)
                 r["producer_only"] = dict(timing=timing_summary([95+i]*10))
-            if arms == MIX_CCU_ARMS:
+            if arms == POST_CCU_ARMS:
+                r["post_ccu"] = p.post_ccu
+                for sample in r["diagnostic_samples"]:
+                    shards = sample["producer_stages"]["score_shards"]
+                    for row in range(0, 20, 4):
+                        available = 2 * p.producer_aics - (16 + p.fetch_aiv_count if row else 0)
+                        shards.extend(dict(shards[row], aiv=i) for i in range(1, available))
+                if p.uses_ccu:
+                    r["ccu_ready"].update(device=0, physical=0)
+                    r["producer_only"]["embedded_descriptors"] = p.mix_ccu
+            if arms in (MIX_CCU_ARMS, POST_CCU_ARMS):
                 r.update(mix_ccu=p.mix_ccu, fused_tail=p.fused_tail,
                          fetch_aiv_count=p.fetch_aiv_count, post_aiv_count=16)
                 r["identity"].update(physical_npu="0", device=0)
@@ -81,10 +95,14 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                         for worker in range(1, 4):
                             workers.append(dict(workers[0], worker=worker, reads=0))
                 if p.mix_ccu:
-                    r["graph_order"].update(mix_leases=10, resolver_blocks=2)
+                    r["graph_order"].update(mix_leases=10, resolver_blocks=p.fetch_aiv_count)
                     for report in r["diagnostic_samples"]:
                         for node in report["get_nodes"]:
-                            node["resolver_scope"] = "mix_full_leader"
+                            node["resolver_scope"] = "post_finalize" if p.post_ccu else "mix_full_leader"
+                            if p.post_ccu:
+                                group = counts[node["row_begin"]:node["row_end"]]
+                                node["active_ccu_workers"] = sum(n > 0 for n in group)
+                                node["post_descriptor_ticks"] = [1, 3, 5, 2]
             elif key in ("ccu-lookahead4", "ccu-rolling4"):
                 chunks = [dict(begin_row=b, end_row=b+4, reads=sum(counts[b:b+4])) for b in range(0, 20, 4)]
                 r["transport_probe"] = dict(ledger_mode="reused" if p.rolling_cke else "captured", same_order=True,
@@ -278,3 +296,148 @@ def test_mix_ccu_requires_five_native_leases_per_capture_and_transport_flags(tmp
         log.write_text(broken)
         with pytest.raises(ValueError, match="GRAPH_MIX"):
             read_graph_order(log, key, Probe(key))
+
+
+def test_post_ccu_archive_and_strict_same_microcode_pair(tmp_path, monkeypatch):
+    runner = Path(__file__).with_name("b16_ccu.sh")
+    (tmp_path / "post-ccu").touch()
+    records = targeted_records(monkeypatch, POST_CCU_ARMS)
+    # This candidate beats all three historical controls but only wins the
+    # median against its same-microcode two-resolver control.
+    records["ccu-post4-tail-rolling"]["timing"] = timing_summary([150] * 9 + [320])
+    for key, record in records.items():
+        (tmp_path / f"{key}.json").write_text(json.dumps(record))
+    for command in ("--compare", "--resume"):
+        proc = subprocess.run(["bash", str(runner), command, str(tmp_path)], capture_output=True, text=True,
+                              env=dict(os.environ, PEER_REPLAY_PYTHON=sys.executable))
+        assert proc.returncode == 0, proc.stderr
+        assert "POST_CCU_PLAN arm=ccu-post4-tail first_score_aivs=64 later_score_aivs=48 post_aivs=16 mix_resolver_aivs=0" in proc.stdout
+        assert "min_observed_score_aivs_per_round=64,48,48,48,48" in proc.stdout
+        assert "POST_CCU_PLAN arm=ccu-mix4-tail first_score_aivs=64 later_score_aivs=46 post_aivs=16 mix_resolver_aivs=2" in proc.stdout
+        assert "POST_CCU_PLAN arm=historical-aiv first_score_aivs=64 later_score_aivs=44 post_aivs=16" in proc.stdout
+        pairs = [line for line in proc.stdout.splitlines() if line.startswith("POST_CCU_PAIR ")]
+        assert len(pairs) == 2
+        assert "beat_same_config=YES beat_pair_and_controls=YES" in pairs[0]
+        assert "beat_same_config=NO beat_pair_and_controls=NO" in pairs[1]
+        assert "reads=14499 logical_output_match=MATCH correctness=PASS" in proc.stdout
+    report = json.loads((tmp_path / "compare.json").read_text())["post_ccu"]
+    for key, reference in POST_CCU_PAIRS.items():
+        assert key in report["beats_three_controls"]
+        assert report["post_pairs"][key]["reference"] == reference
+        assert report["configured_gates"][key] == ["post_finalize_to_ccu"] * 5
+        assert report["timelines"][key]["resolver_scope"] == "post_finalize"
+        assert report["timelines"][key]["active_workers_per_group"] == [4, 3, 1, 0, 0]
+        assert report["timelines"][key]["median_max_row_pack_ticks_per_group"] == [5] * 5
+        assert sum(report["timelines"][key]["total_reads_per_group"]) == 14499
+        assert report["post_pairs"][key]["producer_delta"]["delta_mean_us"] == 2
+        assert report["timelines"][reference]["active_workers_per_group"] == [4, 4, 4, 0, 0]
+        assert report["producer_stages"][key][reference]["status"] == "COMPARED"
+        assert report["isolated_producer_timing"][key]["embedded_descriptors"] is True
+        assert report["isolated_producer_timing"][reference]["embedded_descriptors"] is True
+        assert report["timelines"][reference]["resolver_scope"] == "mix_full_leader"
+    assert report["post_pairs"]["ccu-post4-tail"]["delta_p50_us"] == pytest.approx(-20)
+    assert report["post_pairs"]["ccu-post4-tail-rolling"]["direction"] == "mean_p50_disagree"
+
+
+def test_post_ccu_rejects_mislabelled_outputs_and_geometry(monkeypatch):
+    records = targeted_records(monkeypatch, POST_CCU_ARMS)
+
+    def compare():
+        return targeted_report(compare_audit(list(records.values()), POST_CCU_ARMS), records, post_ccu=True)
+
+    key = "ccu-post4-tail-rolling"
+    source = records[key]
+    for field, value, error in (
+            ("post_ccu", False, "post_ccu"),
+            ("fetch_aiv_count", 2, "lane allocation"),
+            ("post_aiv_count", 14, "lane allocation"),
+            ("producer_aics", 31, "expected producer_aics"),
+            ("graph_order", dict(source["graph_order"], resolver_blocks=2), "GRAPH_MIX"),
+            ("identity", dict(source["identity"], physical_npu="4"), "identity.physical_npu"),
+            ("ccu_ready", dict(source["ccu_ready"], physical=4), "READY device"),
+            ("ccu_ready", dict(source["ccu_ready"], rolling_cke=0), "READY.rolling_cke"),
+            ("producer_only", dict(source["producer_only"], embedded_descriptors=False), "producer-only capture"),
+            ("checked", source["checked"][:-1], "10 checked replays")):
+        records[key] = dict(source, **{field: value})
+        with pytest.raises(ValueError, match=error):
+            compare()
+    records[key] = source
+    sample = source["diagnostic_samples"][0]
+    sample["get_nodes"][1]["active_ccu_workers"] = 4
+    with pytest.raises(ValueError, match="worker evidence"):
+        compare()
+    sample["get_nodes"][1]["active_ccu_workers"] = 3
+    sample["get_nodes"][0]["resolver_scope"] = "mix_full_leader"
+    with pytest.raises(ValueError, match="publication"):
+        compare()
+    sample["get_nodes"][0]["resolver_scope"] = "post_finalize"
+    sample["producer_stages"]["score_shards"][4]["aiv"] = 48
+    with pytest.raises(ValueError, match="score shard outside"):
+        compare()
+    shards = sample["producer_stages"]["score_shards"]
+    shards[4]["aiv"] = 0
+    last = shards.pop()
+    assert last["aiv"] == 47
+    with pytest.raises(ValueError, match="missing active score lanes"):
+        compare()
+    shards.append(last)
+    # Beating a regressed pair alone cannot qualify either.
+    records["ccu-mix4-tail-rolling"]["timing"] = timing_summary([210] * 10)
+    source["timing"] = timing_summary([185] * 10)
+    pair = compare()["post_pairs"][key]
+    assert pair["beats_two_resolvers"] and not pair["beats_pair_and_controls"]
+
+
+def test_post_ccu_validates_real_zero_resolver_leases_and_same_card(tmp_path):
+    log = tmp_path / "post.log"
+    ready = ("[KVAF_CCU] READY mode=loop resolver=aiv workers=4 device=0 physical=4 aiv_cores=2 wave_reads=64 "
+             "prime_waves=8 pipeline=1 sq_wqe_blocks=512 sq_depth=128 cq_depth=256 mix_gate=1 fused_tail=1 rolling_cke=0\n")
+    order = "[KVAF_CCU] GRAPH_ORDER disjoint_worker_lookahead=0 workers=4\n"
+    lease = "[KVAF_CCU] GRAPH_MIX resolver_blocks=0 workers=4 wave_reads=64\n"
+    log.write_text(ready + (order + lease) * 10)
+    key = "ccu-post4-tail"
+    probe = Probe(key)
+    assert probe.post_ccu and probe.mix_ccu and probe.persistent and probe.resolver_lookahead
+    assert probe.fetch_aiv_count == 0 and probe.producer_aics == 32
+    for candidate, reference in POST_CCU_PAIRS.items():
+        assert Probe(candidate).microcode_flags(False, True) == Probe(reference).microcode_flags(False, True)
+    flags = probe.microcode_flags(False, True)
+    assert read_ccu_ready(log, key, uses_ccu=True, physical_device=4, **flags)["physical"] == 4
+    with pytest.raises(ValueError, match="READY device"):
+        read_ccu_ready(log, key, uses_ccu=True, physical_device=0, **flags)
+    assert read_graph_order(log, key, probe)["resolver_blocks"] == 0
+    with pytest.raises(ValueError, match="GRAPH_MIX"):
+        read_graph_order(log, "ccu-mix4-tail", Probe("ccu-mix4-tail"))
+    log.write_text(ready + (order + lease) * 9 + order + lease.replace("blocks=0", "blocks=2"))
+    with pytest.raises(ValueError, match="GRAPH_MIX"):
+        read_graph_order(log, key, probe)
+
+
+def test_post_ccu_cli_keeps_historical_arms_and_requires_masked_device(monkeypatch, capsys):
+    import b16_ccu_probe as probe
+
+    calls = []
+    monkeypatch.setattr(probe, "run_case", calls.append)
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0")
+
+    def invoke(key, mode="--post-ccu"):
+        argv = ["probe", "run", "--arm", key.removeprefix("historical-"), mode, "--group", "7",
+                "--batch", "20", "--snapshot", "snapshot", "--kvaf-root", "sdk", "--peer", "peer",
+                "--out", "run.json", "--persistent-suite", "--audit-root", "operators",
+                "--audit-log", "run.log", "--physical-device", "0"]
+        if key.startswith("historical-"):
+            argv.append("--historical")
+        monkeypatch.setattr(sys, "argv", argv)
+        probe.main()
+
+    for key in POST_CCU_ARMS:
+        invoke(key)
+    assert [("historical-" if a.historical else "") + a.arm for a in calls] == list(POST_CCU_ARMS)
+    assert all(a.post_ccu and not a.mix_ccu for a in calls)
+    with pytest.raises(SystemExit):
+        invoke("ccu-post4-tail", "--mix-ccu")
+    assert "matching arm" in capsys.readouterr().err
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "4")
+    with pytest.raises(SystemExit):
+        invoke("ccu-post4-tail")
+    assert "single visible" in capsys.readouterr().err
