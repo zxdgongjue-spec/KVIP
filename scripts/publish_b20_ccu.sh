@@ -28,11 +28,13 @@ patches=(kvaf-main-fused-device kvaf-main-fused-resources kvaf-prepared-get-leas
 if [[ $mode != --optimized ]]; then patches+=(kvaf-ccu-ready-wait kvaf-ccu-worker-lookahead); fi
 if [[ $mode == --split-first || $mode == --mix-ccu || $mode == --post-ccu ]]; then patches+=(kvaf-ccu-rolling-cke); fi
 if [[ $mode == --mix-ccu || $mode == --post-ccu ]]; then patches+=(kvaf-ccu-tail kvaf-ccu-mix-device kvaf-ccu-mix-host); fi
+if [[ $mode == --post-ccu ]]; then patches+=(kvaf-ccu-die-init); fi
 patches+=(kvaf-aiv-put-teardown kvaf-cpu-pull-target-teardown)
 for patch in "${patches[@]}"; do
     git -C "$tmp/KVAF" apply "$tmp/KVIP/scripts/patches/$patch.patch"
 done
 bash -n "$tmp/KVIP/tests/operators/lifetch/b16_ccu.sh"
+bash -n "$tmp/KVIP/tests/operators/lifetch/support/b16_seed_guard.sh"
 echo "VERIFIED KVIP=$rev KVAF=$sdk_rev"
 card=4
 if [[ $mode == --split-first || $mode == --mix-ccu || $mode == --post-ccu ]]; then card=0; fi

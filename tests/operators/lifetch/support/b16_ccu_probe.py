@@ -603,6 +603,8 @@ def run_case(args):
                 ccu_patches.append("kvaf-ccu-rolling-cke")
             if mix_suite:
                 ccu_patches.extend(MIX_CCU_PATCHES)
+            if args.post_ccu:
+                ccu_patches.append("kvaf-ccu-die-init")
             identity["targeted_sdk_patches_sha256"] = {
                 name: hashlib.sha256((ROOT / "scripts/patches" / f"{name}.patch").read_bytes()).hexdigest()
                 for name in ccu_patches}

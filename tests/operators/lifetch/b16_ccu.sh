@@ -221,6 +221,7 @@ if [[ $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
     if [[ $mode == --*-ccu ]]; then
         ccu_patches+=(kvaf-ccu-tail kvaf-ccu-mix-device kvaf-ccu-mix-host)
     fi
+    if [[ $mode == --post-ccu ]]; then ccu_patches+=(kvaf-ccu-die-init); fi
     for name in "${ccu_patches[@]}"; do
         patch="$repo/scripts/patches/$name.patch"
         git -C "$src" apply "$patch"
@@ -363,14 +364,21 @@ for key in "${arms[@]}"; do
         deadline=900
         if [[ $cpu_pull_seed == OFF ]]; then runner=(timeout --kill-after=10s 15m "$py"); fi
     fi
-    if [[ $cpu_pull_seed == ON ]]; then runner=(b16_run_seed_worker "$run" "$deadline" "$py"); fi
-    if "${runner[@]}" -X faulthandler "$probe" run --arm "$arm" "${arm_args[@]}" --out "$run/$key.json" >"$run/$key.log" 2>&1; then
+    probe_args=(-X faulthandler "$probe" run --arm "$arm" "${arm_args[@]}" --out "$run/$key.json")
+    rc=0
+    if [[ $cpu_pull_seed == ON && $mode == --post-ccu && $arm == ccu* ]]; then
+        b16_run_ccu_worker "$run" "$deadline" "$key" "$service" "$port" "$py" "${probe_args[@]}" || rc=$?
+    else
+        if [[ $cpu_pull_seed == ON ]]; then runner=(b16_run_seed_worker "$run" "$deadline" "$py"); fi
+        "${runner[@]}" "${probe_args[@]}" >"$run/$key.log" 2>&1 || rc=$?
+    fi
+    if ((rc == 0)); then
         if [[ $cpu_pull_seed == ON ]]; then
             b16_finish_owned_peer "$key" "$peer_log"
             grep '^FIXTURE_DDR_READY backend=cpu_pull .*source_closed=1$' "$run/$key.log"
         fi
         grep '^ACTIVE_NPU=' "$run/$key.log"
-        grep -E '^\[KVAF_CCU\] (DRIVER_API|READY) ' "$run/$key.log" || true
+        grep -E '^\[KVAF_CCU\] (DRIVER_API|INIT_CKE|MISSION|READY) ' "$run/$key.log" || true
         if ((audit_operator)); then grep '^OPERATOR ' "$run/$key.log"; fi
         grep '^RESULT ' "$run/$key.log"
         if [[ $mode == --optimize ]]; then grep '^STAGE ' "$run/$key.log" || true; fi
@@ -380,13 +388,13 @@ for key in "${arms[@]}"; do
         fi
         if [[ $mode == --persistent || $mode == --optimized || $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then grep '^CAPTURE ' "$run/$key.log"; fi
     else
-        rc=$?
         if [[ $cpu_pull_seed == ON ]]; then
             b16_stop_owned_peer
-            echo "PEER_FAILED arm=$key LOG=$peer_log" >&2
-            tail -30 "$peer_log" >&2
+            echo "PEER_LOG arm=$key LOG=$peer_log" >&2
+            if [[ -r "$peer_log" ]]; then tail -30 "$peer_log" >&2; fi
         fi
-        tail -45 "$run/$key.log" >&2
+        if [[ -r "$run/$key.log" ]]; then tail -60 "$run/$key.log" >&2; fi
+        if [[ $mode == --post-ccu ]]; then b16_ccu_driver_detail "$run/$key.log" "$run/post-ccu" >&2 || true; fi
         echo "FAILED arm=$key rc=$rc LOG=$run/$key.log RUN_LOG=$run/run.log" >&2
         exit "$rc"
     fi

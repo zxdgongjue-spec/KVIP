@@ -1,0 +1,212 @@
+diff --git a/access_operator/include/ccu/ccu_abi.h b/access_operator/include/ccu/ccu_abi.h
+index 1751df9..cab8855 100644
+--- a/access_operator/include/ccu/ccu_abi.h
++++ b/access_operator/include/ccu/ccu_abi.h
+@@ -120,6 +120,7 @@ enum DriverOp : std::uint32_t {
+   kOpSetTaskKill = 54U,
+   kOpCleanTaskKill = 55U,
+   kOpGetCke = 204U,
++  kOpGetMissionCtx = 208U,
+   kOpSetInstruction = 251U,
+   kOpSetCke = 254U,
+   kOpSetPfe = 255U,
+diff --git a/access_operator/transports/ccu/ccu_driver_api.h b/access_operator/transports/ccu/ccu_driver_api.h
+index 1161f4f..9974ee0 100644
+--- a/access_operator/transports/ccu/ccu_driver_api.h
++++ b/access_operator/transports/ccu/ccu_driver_api.h
+@@ -3,12 +3,39 @@
+ 
+ #include <dlfcn.h>
+ 
++#include <algorithm>
+ #include <string>
+ 
+ #include "ccu/ccu_abi.h"
++#include "status.h"
+ 
+ namespace kvaf::ccu {
+ 
++// Ascend 950 HCOMM 9.2 CcuComponent::CleanDieCkes. A SET_CKE request
++// carries up to eight consecutive 64-bit entries, with a shorter last batch.
++template <typename Send>
++Status ClearCkeRange(std::uint32_t slots, Send send) {
++  constexpr std::uint32_t kBatch = 8;
++  const std::array<std::uint64_t, kBatch> zeros{};
++  static_assert(sizeof(zeros) == sizeof(DriverData::payload));
++  for (std::uint32_t first = 0; first < slots;) {
++    const auto count = std::min(kBatch, slots - first);
++    const auto bytes = static_cast<std::uint32_t>(count * sizeof(zeros[0]));
++    Status s = send(first, bytes, count, zeros.data());
++    if (!s.ok()) return s;
++    first += count;
++  }
++  return Status::OK();
++}
++
++// Extract only status, taskKill and missionVld from A5 CcuMissionContext.
++using MissionWords = std::array<std::uint16_t, 32>;
++inline std::string MissionState(const MissionWords& w) {
++  const auto status = (w[2] >> 3U) | ((w[3] & 7U) << 13U);
++  return std::to_string(status) + "/" + std::to_string(w[2] & 1U) + "/" +
++         std::to_string((w[7] >> 6U) & 1U);
++}
++
+ inline std::string LastDynamicLoaderError(const char* fallback) {
+   const char* error = dlerror();
+   return error != nullptr ? error : fallback;
+diff --git a/access_operator/transports/ccu/ccu_transport.cc b/access_operator/transports/ccu/ccu_transport.cc
+index cc8d750..defec1c 100644
+--- a/access_operator/transports/ccu/ccu_transport.cc
++++ b/access_operator/transports/ccu/ccu_transport.cc
+@@ -734,6 +734,30 @@ Status CcuTransport::SetupLoopbackChannel(const std::vector<DevEidInfo>& eid_lis
+   return Status::OK();
+ }
+ 
++Status CcuTransport::ClearDieCkes() {
++  return ClearCkeRange(caps_.cke_num, [this](auto first, auto bytes, auto count, auto zeros) {
++    return Command(kOpSetCke, first, bytes, count, zeros, bytes, nullptr);
++  });
++}
++
++void CcuTransport::LogMissionStates(const char* phase) {
++  if (!verbose_logging_ || api_.ra_custom_channel != nullptr) return;
++  std::string states;
++  for (std::uint32_t id = 0; id < std::min(caps_.mission_num, 16U); ++id) {
++    MissionWords words{};
++    const Status s = Query(kOpGetMissionCtx, sizeof(words), 1U, id, &words);
++    if (!s.ok()) {
++      std::fprintf(stderr, "[KVAF_CCU] MISSION phase=%s id=%u unavailable=%s\n",
++                   phase, id, s.message().c_str());
++      return;
++    }
++    if (id) states += ",";
++    states += MissionState(words);
++  }
++  std::fprintf(stderr, "[KVAF_CCU] MISSION phase=%s die=%u status/kill/valid=[%s]\n",
++               phase, die_id_, states.c_str());
++}
++
+ Status CcuTransport::Initialize(const RemoteRegionDesc& remote_region) {
+   if (initialized_) {
+     return Status::InvalidState("CcuTransport is already initialized");
+@@ -756,11 +780,13 @@ Status CcuTransport::Initialize(const RemoteRegionDesc& remote_region) {
+   std::fprintf(stderr, "[KVAF_CCU] DRIVER_API command=%s\n",
+                api_.ra_custom_channel ? "RaCustomChannel" : "RaTlvRequest(CCU_DISPATCH_CMD)");
+ 
+-  auto fail = [&](Status err) -> Status {
++  auto fail = [&](Status err, std::uint32_t failed_op = 0U) -> Status {
+     const Status teardown_status = TeardownInternal();
+     if (!teardown_status.ok()) {
+       std::fprintf(stderr, "[KVAF_CCU] rollback warning during Initialize: %s\n",
+                    teardown_status.message().c_str());
++    } else if (failed_op == kOpSetTaskKill) {
++      std::fprintf(stderr, "[KVAF_CCU] INIT_ROLLBACK op=54 teardown=ok\n");
+     }
+     return err;
+   };
+@@ -918,6 +944,18 @@ Status CcuTransport::Initialize(const RemoteRegionDesc& remote_region) {
+         "CCU GET_BASIC_INFO returned invalid resource space or insufficient GSA/Xn/CKE slots"));
+   }
+ 
++  // The A5 TLV session is exclusive and this EID's die has been validated.
++  // Match HCOMM 9.2: clear the die before configuring channels and task
++  // recovery, including CKEs a previous, larger program could have used.
++  if (api_.ra_custom_channel == nullptr) {
++    s = ClearDieCkes();
++    if (!s.ok()) return fail(s);
++    if (verbose_logging_) {
++      std::fprintf(stderr, "[KVAF_CCU] INIT_CKE die=%u cleared=%u phase=before_channels\n",
++                   die_id_, caps_.cke_num);
++    }
++  }
++
+   std::vector<Instruction> all_loop_instructions;
+   std::uint32_t data_wqe_base = 0U;
+   if (exec_mode_ == CcuExecMode::kLoop) {
+@@ -1231,11 +1269,14 @@ Status CcuTransport::Initialize(const RemoteRegionDesc& remote_region) {
+     if (!s.ok()) return fail(s);
+   }
+ 
++  LogMissionStates("before_task_kill");
+   s = Command(kOpSetTaskKill, 0U, 0U, 0U, nullptr, 0U, nullptr);
+-  if (!s.ok()) return fail(s);
++  if (!s.ok()) return fail(s, kOpSetTaskKill);
+   s = Command(kOpCleanTaskKill, 0U, 0U, 0U, nullptr, 0U, nullptr);
+   if (!s.ok()) return fail(s);
++  LogMissionStates("after_task_kill");
+ 
++  // Keep the post-recovery clear for the new program on both driver APIs.
+   const std::uint32_t ckes_to_clear =
+       exec_mode_ == CcuExecMode::kLoop ? total_loop_ckes_ : 2U;
+   for (std::uint32_t cke_id = 0U; cke_id < ckes_to_clear; ++cke_id) {
+@@ -1624,6 +1665,11 @@ Status CcuTransport::TeardownInternal() {
+     if (s.ok()) pfe_configured_ = false;
+   }
+ 
++  // Only after a completed initialization, while we still own this session.
++  if (initialized_ && ccu_tlv_active_ && api_.ra_custom_channel == nullptr && can_dispatch) {
++    record(ClearDieCkes());
++  }
++
+   if (loop_sl_modified_ && loop_ra_ctx_ != nullptr && loop_tp_ != 0U &&
+       api_.ra_set_tp_attr_async != nullptr) {
+     const Status s = SetLoopTpSl(loop_tp_, loop_sl_saved_);
+diff --git a/access_operator/transports/ccu/ccu_transport.h b/access_operator/transports/ccu/ccu_transport.h
+index a898ff3..2bd669d 100644
+--- a/access_operator/transports/ccu/ccu_transport.h
++++ b/access_operator/transports/ccu/ccu_transport.h
+@@ -150,6 +150,8 @@ class CcuTransport {
+                std::uint32_t index, T* out_value);
+   template <typename T>
+   Status Write(DriverOp op, std::uint32_t index, const T& value);
++  Status ClearDieCkes();
++  void LogMissionStates(const char* phase);
+   Status AwaitAsyncReq(void* req, const char* op_name);
+   Status FindSelfRtpTp(void* ctx,
+                        const std::array<std::uint8_t, direct_hccp::kEidBytes>& eid,
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index ca9bd9c..15af61a 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -9,6 +9,7 @@ endforeach()
+ 
+ add_executable(kvaf_ccu_driver_api_test ccu_driver_api_test.cc)
+ target_include_directories(kvaf_ccu_driver_api_test PRIVATE
++  ${PROJECT_SOURCE_DIR}/common/include
+   ${PROJECT_SOURCE_DIR}/access_operator/transports/ccu
+   ${PROJECT_SOURCE_DIR}/access_operator/include)
+ target_link_libraries(kvaf_ccu_driver_api_test PRIVATE ${CMAKE_DL_LIBS})
+diff --git a/tests/ccu_driver_api_test.cc b/tests/ccu_driver_api_test.cc
+index 7739f98..55478b3 100644
+--- a/tests/ccu_driver_api_test.cc
++++ b/tests/ccu_driver_api_test.cc
+@@ -49,6 +49,29 @@ int TlvRequest(void* context, std::uint32_t module, TlvMsg* send, TlvMsg* recv)
+ 
+ int main() {
+   using namespace kvaf::ccu;
++  for (const auto slots : {1U, 7U, 8U, 9U, 60U, 1024U}) {
++    std::uint32_t next = 0;
++    const auto result = ClearCkeRange(slots, [&](auto first, auto bytes, auto count, auto zeros) {
++      Check(first == next && count == std::min(8U, slots - next), "CKE batch extent");
++      Check(bytes == count * 8U, "CKE byte length");
++      for (std::uint32_t i = 0; i < count; ++i) Check(zeros[i] == 0, "zeroed CKE");
++      next += count;
++      return kvaf::Status::OK();
++    });
++    Check(result.ok() && next == slots, "clear all CKEs exactly once");
++  }
++  int calls = 0;
++  const auto error_in_batch = ClearCkeRange(1024U, [&](auto, auto, auto, auto) {
++    return ++calls == 2 ? kvaf::Status::DeviceError("batch") : kvaf::Status::OK();
++  });
++  Check(!error_in_batch.ok() && error_in_batch.message() == "batch" && calls == 2,
++        "stop at first failed CKE write");
++  MissionWords words{};
++  Check(MissionState(words) == "0/0/0", "idle mission encoding");
++  words[2] = 15U;  // status bit 0, both die bits and taskKill
++  words[3] = 0xfffcU;
++  words[7] = 0x40U;
++  Check(MissionState(words) == "32769/1/1", "split mission status, taskKill and valid");
+   const char* symbol = "kvaf_ccu_absent_regression_symbol";
+   using Function = int (*)(const char*);
+   Function fn = nullptr;

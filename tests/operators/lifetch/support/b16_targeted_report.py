@@ -128,6 +128,7 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         expected_patches.update(MIX_CCU_PATCHES)
     if post_ccu:
         flags.append("post_ccu")
+        expected_patches.add("kvaf-ccu-die-init")
     if set(patches) != expected_patches or not all(map(is_digest, patches.values())):
         raise ValueError("Targeted SDK patch digests are missing or invalid")
     counts = records["historical-aiv"]["checked"][0]["counts"]

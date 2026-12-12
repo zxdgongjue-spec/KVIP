@@ -91,6 +91,140 @@ with socket.socket() as server:
     path.chmod(0o755)
 
 
+ROLLBACK = "[KVAF_CCU] INIT_ROLLBACK op=54 teardown=ok"
+TASK_KILL = "RuntimeError: RaTlvRequest(CCU_DISPATCH_CMD) failed: op=54 die=0 rc=128300 op_ret=0"
+
+
+def test_ccu_driver_detail_selects_current_worker_and_numeric_fields(tmp_path):
+    started = tmp_path / "post-ccu"
+    started.touch()
+    os.utime(started, (100, 100))
+    worker = tmp_path / "worker.log"
+    worker.write_text(f"{TASK_KILL}\n[ERROR] 2026-12-12-20:40:05 (PID:648190, Device:0, RankID:-1) ERR99999\n")
+    plog = tmp_path / "debug/plog"
+    plog.mkdir(parents=True)
+    detail = "hdc message process failed ret(-1) phy_id(0)"
+    (plog / "plog-648190_new.log").write_text(f"[request][ra_hdc_tlv]{detail} unrelated\n")
+    (plog / "plog-648191_new.log").write_text(detail)
+    old = plog / "plog-648190_old.log"
+    old.write_text(detail)
+    os.utime(old, (50, 50))
+    result = subprocess.run(["bash", "-c", 'source "$1"; b16_ccu_driver_detail "$2" "$3"',
+                             "b16", str(GUARD), str(worker), str(started)], text=True, capture_output=True,
+                            env=dict(os.environ, ASCEND_PROCESS_LOG_PATH=str(tmp_path)), check=True)
+    assert result.stdout.splitlines() == [f"CCU_DRIVER_DETAIL pid=648190 {detail}"]
+
+
+@pytest.mark.parametrize(("arm", "second_rc"), [("historical-ccu", 0), ("ccu-post4-tail", 1)])
+def test_ccu_init_retry_replaces_worker_and_peer_once(tmp_path, arm, second_rc):
+    service = tmp_path / "service"
+    make_service(service)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    worker = tmp_path / "worker.py"
+    worker.write_text("""
+import json, os, socket, sys
+from pathlib import Path
+
+with socket.create_connection(("127.0.0.1", int(sys.argv[1]))) as conn:
+    peer = int(conn.makefile("rb").read())
+history = Path("calls")
+again = history.exists()
+if again:
+    for pid in json.loads(history.read_text()):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        raise AssertionError("Previous process not reaped")
+with history.open("a") as stream:
+    print(json.dumps([os.getpid(), peer]), file=stream)
+if again and sys.argv[2] == "0":
+    print("RESULT arm=ccu")
+    sys.exit(0)
+print("[KVAF_AIV] DIRECT_CTP_READY role=ccu_direct_get_w0", flush=True)
+print(os.environ["ROLLBACK"], file=sys.stderr)
+print("Traceback (most recent call last):", file=sys.stderr)
+print(os.environ["TASK_KILL"], file=sys.stderr)
+print("[ERROR] 2026-12-12-20:40:05 (PID:648190, Device:0, RankID:-1) ERR99999 UNKNOWN applicaiton exception",
+      file=sys.stderr)
+sys.exit(1)
+""")
+    script = """
+set -Eeuo pipefail
+source "$1"
+mode=--post-ccu
+trap b16_stop_children EXIT
+b16_start_owned_peer ./service "$2" "$3.peer.log" "$3"
+rc=0
+b16_run_ccu_worker . 5 "$3" ./service "$2" "$4" -X faulthandler worker.py "$2" "$5" || rc=$?
+[[ $rc == "$5" && -n $pid && -z $b16_worker_pid ]]
+b16_finish_owned_peer "$3" "$3.peer.log"
+"""
+    failure = TASK_KILL.replace("die=0", f"die={second_rc}")
+    result = subprocess.run(["bash", "-c", script, "b16", str(GUARD), str(port), arm, sys.executable, str(second_rc)],
+                            cwd=tmp_path, env=dict(os.environ, ROLLBACK=ROLLBACK, TASK_KILL=failure),
+                            timeout=12, text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    first, second = [json.loads(line) for line in (tmp_path / "calls").read_text().splitlines()]
+    assert len(set(first + second)) == 4
+    assert result.stdout.count("CCU_INIT_RETRY ") == 1
+    assert result.stdout.index(f"PEER_REAPED arm={arm} pid={first[1]}") < result.stdout.index("CCU_INIT_RETRY ")
+    assert f"PEER_REAPED arm={arm} pid={second[1]}" in result.stdout
+    assert failure in (tmp_path / f"{arm}.attempt1.log").read_text()
+    for suffix in ("attempt1.peer.log", "peer.log"):
+        assert "[KVAF_CPU] LISTEN " in (tmp_path / f"{arm}.{suffix}").read_text()
+    final = (tmp_path / f"{arm}.log").read_text()
+    assert (failure in final) == bool(second_rc)
+    assert ("RESULT arm=ccu" in final) == (second_rc == 0)
+    assert not list(tmp_path.glob("seed-*"))
+
+
+@pytest.mark.parametrize("change", [
+    "aiv", "other_mode", "no_peer", "dead_peer", "json", "success", "signal", "timeout", "protocol",
+    "no_rollback", "duplicate", "other_op", "other_rc", "bad_die", "op_ret", "extra", "other_error", "peer_error",
+    "[KVAF_CCU] READY mode=loop", "RESULT arm=ccu", "CAPTURE arm=ccu", "[KVAF_CCU] GRAPH_MIX resolver_blocks=0",
+])
+def test_ccu_init_retry_rejects_unsafe_or_ambiguous_failures(tmp_path, change):
+    arm = "historical-aiv" if change == "aiv" else "ccu-mix4-tail"
+    rc = {"success": 0, "signal": 137, "timeout": 124, "protocol": 70}.get(change, 1)
+    mode = "--mix-ccu" if change == "other_mode" else "--post-ccu"
+    signature = {
+        "duplicate": TASK_KILL + "\n" + TASK_KILL, "other_op": TASK_KILL.replace("op=54", "op=55"),
+        "other_rc": TASK_KILL.replace("128300", "128301"), "bad_die": TASK_KILL.replace("die=0", "die=2"),
+        "op_ret": TASK_KILL.replace("op_ret=0", "op_ret=7"), "extra": TASK_KILL + " trailing",
+        "other_error": "ValueError: unrelated failure\n" + TASK_KILL,
+    }.get(change, TASK_KILL)
+    log = "\n".join(["" if change == "no_rollback" else ROLLBACK, signature,
+                     change if " " in change else ""])
+    if change == "json":
+        (tmp_path / f"{arm}.json").touch()
+    if change == "peer_error":
+        (tmp_path / f"{arm}.peer.log").write_text("[KVAF_CPU] cleanup failed\n")
+    script = """
+set -eu
+source "$1"
+pid=owned
+if [[ $change == no_peer ]]; then pid=; fi
+b16_run_seed_worker() { echo "$message" >&2; return "$expected"; }
+b16_finish_owned_peer() {
+    case $change in dead_peer) return 1;; peer_error) return 0;; *) exit 22;; esac
+}
+b16_start_owned_peer() { exit 23; }
+rc=0
+b16_run_ccu_worker . 0 "$arm" service 1234 ignored || rc=$?
+[[ $rc == "$expected" ]]
+"""
+    result = subprocess.run(["bash", "-c", script, "b16", str(GUARD)], cwd=tmp_path, timeout=5,
+                            env=dict(os.environ, arm=arm, change=change, expected=str(rc), mode=mode, message=log),
+                            text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "CCU_INIT_RETRY" not in result.stdout
+    assert (tmp_path / f"{arm}.log").read_text() == log + "\n"
+    assert not list(tmp_path.glob("*.attempt1.*"))
+
+
 @pytest.mark.parametrize("scope", ["per_arm", "shared_run", "external", "targeted", "split-first", "mix-ccu", "post-ccu"])
 def test_runner_connects_all_arms_to_same_address_and_correct_process(tmp_path, scope):
     runner = GUARD.parent.parent / "b16_ccu.sh"
@@ -117,6 +251,9 @@ if sys.argv[1] == "run":
     assert sys.argv[sys.argv.index("--physical-device")+1] == "4"
     print("ACTIVE_NPU=4 logical_device=0 free_GiB=91.01")
     output = Path(sys.argv[sys.argv.index("--out") + 1])
+    if "--post-ccu" in sys.argv and output.stem == "historical-ccu" and not output.with_suffix(".attempt1.log").exists():
+        print(os.environ["ROLLBACK"])
+        raise RuntimeError(os.environ["TASK_KILL"].split(": ", 1)[1])
     output.write_text(json.dumps(dict(address=address, pid=peer_pid, seed="--cpu-pull-seed" in sys.argv,
                                       targeted="--targeted" in sys.argv, split="--split-first" in sys.argv,
                                       mix="--mix-ccu" in sys.argv, post="--post-ccu" in sys.argv,
@@ -137,7 +274,8 @@ standard_arms=(aiv ccu)
                repo=str(runner.parents[3]), run=str(run), py=sys.executable, probe=str(probe),
                snapshot="x", revision="test", card="4", cpu_pull_seed="ON" if isolated else "OFF",
                mode=f"--{scope}" if scope in FOCUSED_SUITES else ("" if scope == "shared_run" else "--optimized"),
-               audit_operator="1" if scope in FOCUSED_SUITES else "0", KVAF_CPU_SERVICE_ADDR="")
+               audit_operator="1" if scope in FOCUSED_SUITES else "0", KVAF_CPU_SERVICE_ADDR="",
+               ROLLBACK=ROLLBACK, TASK_KILL=TASK_KILL)
     external = None
     if scope == "external":
         # Keep an independent listener running across the caller's entire shell.
@@ -156,6 +294,7 @@ standard_arms=(aiv ccu)
             assert (run / scope).is_file() and not (run / "optimized").exists()
         records = [json.loads((run / f"{name}.json").read_text()) for name in files]
         assert result.stdout.count("ACTIVE_NPU=4 logical_device=0 free_GiB=91.01") == len(files)
+        assert result.stdout.count("CCU_INIT_RETRY arm=historical-ccu ") == int(scope == "post-ccu")
         first = records[0]
         assert len({r["address"] for r in records}) == 1
         pids = {r["pid"] for r in records}

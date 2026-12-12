@@ -74,6 +74,7 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                 r["producer_only"] = dict(timing=timing_summary([95+i]*10))
             if arms == POST_CCU_ARMS:
                 r["post_ccu"] = p.post_ccu
+                r["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-die-init"] = "c"*64
                 for sample in r["diagnostic_samples"]:
                     shards = sample["producer_stages"]["score_shards"]
                     for row in range(0, 20, 4):
@@ -344,6 +345,13 @@ def test_post_ccu_rejects_mislabelled_outputs_and_geometry(monkeypatch):
 
     def compare():
         return targeted_report(compare_audit(list(records.values()), POST_CCU_ARMS), records, post_ccu=True)
+
+    for record in records.values():
+        del record["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-die-init"]
+    with pytest.raises(ValueError, match="SDK patch digests"):
+        compare()
+    for record in records.values():
+        record["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-die-init"] = "c"*64
 
     key = "ccu-post4-tail-rolling"
     source = records[key]
