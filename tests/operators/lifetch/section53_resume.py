@@ -31,9 +31,11 @@ def rejected_hbm(lines, status, log):
     return total_after == total and 0 <= after < FLOOR_GIB * (1 << 30) <= before <= total
 
 
-def run(repo, root, card, boot, *, start_or_resume=False, after_b16_42=None, after_b20_45=None):
+def run(repo, root, card, boot, *, start_or_resume=False, after_b16_42=None, after_b20_45=None, fast=False):
     if after_b16_42 is not None and after_b20_45 is not None:
         raise ValueError('Select one continuation range')
+    if fast and after_b20_45 is None:
+        raise ValueError('--fast requires --after-b20-45')
     controller, mode, log = MEASUREMENT, 's53-full', root / 'run.log'
     if after_b16_42 is not None or after_b20_45 is not None:
         if after_b20_45 is not None:
@@ -42,7 +44,9 @@ def run(repo, root, card, boot, *, start_or_resume=False, after_b16_42=None, aft
             controller, mode, first = after_b16_42, 's53-remaining', 43
         if card != 4 or not re.fullmatch(r'[0-9a-f]{40}', controller):
             raise ValueError(f'Fixtures {first}–99 require physical NPU4 and a full controller commit SHA')
-        log = root / f's53-{first}-99-run.log'
+        suffix = '-fast' if fast else ''
+        mode += suffix
+        log = root / f's53-{first}-99{suffix}-run.log'
     manifest = root / 'section53_session.json'
     if manifest.exists():
         session = json.loads(manifest.read_text())
@@ -101,9 +105,10 @@ if __name__ == '__main__':
                               help='Run full-matrix inputs 43–99 on NPU4 with the original measurement revision')
     continuation.add_argument('--after-b20-45', metavar='CONTROLLER_SHA',
                               help='Run full-matrix inputs 46–99 on NPU4 with the original measurement revision')
+    parser.add_argument('--fast', action='store_true', help='Measure the reduced policy set for inputs 46–99')
     args = parser.parse_args()
     work = Path(os.environ.get('PEER_G2_WORK', DEFAULT_WORK)).resolve()
     boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     folder = work / 'peer-baseline' / f'section53-q4-ten-{MEASUREMENT}-npu{args.card}-{boot}'
     sys.exit(run(args.repo.resolve(), folder, args.card, boot, start_or_resume=args.start_or_resume,
-                 after_b16_42=args.after_b16_42, after_b20_45=args.after_b20_45))
+                 after_b16_42=args.after_b16_42, after_b20_45=args.after_b20_45, fast=args.fast))

@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 import section53_site_merge as merge
+from section53_matrix import prepare
 from section53_report import ARMS, compact
 from test_section53_report import record
 
@@ -94,22 +95,70 @@ def test_merge_three_sites_keeps_complete_pairs_in_original_order(parts, tmp_pat
 
 
 @pytest.mark.parametrize('parts', ['B24'], indirect=True)
+def test_fast_b24_uses_only_measured_pairs_and_keeps_core_checks(parts, tmp_path, monkeypatch):
+    # One core-only B24 fixture and one fully sampled B24 fixture.
+    assigned = merge.assigned_fixtures
+    extra = [(2, (16, 11, 'long_high')), (3, (16, 11, 'shuffled'))]
+
+    def jobs(site, *, three_sites):
+        return extra if site == 'B24' else assigned(site, three_sites=three_sites)
+
+    monkeypatch.setattr(merge, 'assigned_fixtures', jobs)
+    data = json.loads(gzip.decompress(parts[2].read_bytes()))
+    data.update(plan='fast', planned_fixtures=[], records=[])
+    for i, key in extra:
+        specs = prepare(key)
+        data['planned_fixtures'].append(dict(zip(('bs', 'seed', 'mix'), key)))
+        for b, position, arm, policy, aliases in merge.planned_schedule(specs, i, key, fast=True):
+            spec = specs['serial' if arm == 'serial' else policy]
+            folder = Path(data['source_root']) / merge._case(key) / f'block{b}' / f'{arm}-{policy}'
+            us = 200 if arm == 'serial' else 150
+            gets = sum(spec['row_misses'])
+            row = dict(record(b, arm, policy, us), **spec, position=position, graph_event_us=[10 * us],
+                       source_receipt=str(folder / 'verified.json'), stage_path=str(folder / 'fused_stages.json'),
+                       actual_gets_per_call=gets, actual_miss_pct=100 * gets / spec['union_per_call'])
+            data['records'].append(compact(row))
+            for alias in aliases:
+                data['records'].append(compact(dict(row, alias_of=policy, policy=alias)))
+    _write(parts[2], data)
+    result, report = merge.merge_parts(parts[0], parts[1], tmp_path / 'out', third=parts[2])
+    rows = json.loads(result.read_text())['paired_serial_summary']
+    totals = {r['policy']: r for r in rows if r['sites'] == 'B16+B20+B24'}
+    assert totals['joint']['fixtures'] == 4 and totals['long']['fixtures'] == 3
+    assert totals['long']['mean_graph_gain_pct'] == pytest.approx((50 + 10 + 25) / 3)
+    assert '| long | B24 | 1/2 | 50.00% |' in report.read_text()
+    row = next(r for r in data['records'] if r['policy'] == 'joint')
+    row['position'] += 1
+    _write(parts[2], data)
+    with pytest.raises(ValueError, match='physical arm order'):
+        merge.merge_parts(parts[0], parts[1], tmp_path / 'bad', third=parts[2])
+    data['records'].remove(row)
+    _write(parts[2], data)
+    with pytest.raises(ValueError, match='incomplete local pair'):
+        merge.merge_parts(parts[0], parts[1], tmp_path / 'bad', third=parts[2])
+
+
+@pytest.mark.parametrize('parts', ['B24'], indirect=True)
 @pytest.mark.parametrize(('bad', 'expected'), [
     ('missing_fixture', 'original fixture range'), ('foreign_boot', 'boot mismatch'),
     ('foreign_receipt', 'local paired measurement'), ('duplicate', 'one export each'),
+    ('wrong_plan_site', 'Unexpected measurement plan'),
 ])
 def test_three_sites_rejects_gaps_and_foreign_data(parts, tmp_path, bad, expected):
-    data = json.loads(gzip.decompress(parts[2].read_bytes()))
+    idx = 1 if bad == 'wrong_plan_site' else 2
+    data = json.loads(gzip.decompress(parts[idx].read_bytes()))
     if bad == 'missing_fixture':
         data['planned_fixtures'].clear()
     elif bad == 'foreign_boot':
         data['session']['boot_id'] = merge.B20_BOOT
     elif bad == 'foreign_receipt':
         data['records'][0]['source_receipt'] = json.loads(gzip.decompress(parts[1].read_bytes()))['records'][0]['source_receipt']
+    elif bad == 'wrong_plan_site':
+        data['plan'] = 'fast'
     else:
         parts[2] = parts[1]
     if bad != 'duplicate':
-        _write(parts[2], data)
+        _write(parts[idx], data)
     with pytest.raises(ValueError, match=expected):
         merge.merge_parts(parts[0], parts[1], tmp_path / 'out', third=parts[2])
     assert not (tmp_path / 'out/s53-full_summary.md').exists()

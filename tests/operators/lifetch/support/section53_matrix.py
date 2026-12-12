@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Paired tests of the components of the length and estimated-miss policy."""
 import argparse
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -86,6 +87,13 @@ def reuse_serial(origin, root, session, spec, block, position):
 def execute(args):
     from section53_clocks import collect
     from section53_report import publish
+    first = getattr(args, 'first_fixture', None)
+    fast = getattr(args, 'fast', False)
+    if fast:
+        if first != 46:
+            raise ValueError('--fast requires --first-fixture 46')
+        from section53_plan import planned_schedule
+        publish = partial(publish, fast=True)
     root, sdk = args.root.resolve(), args.kvaf_root.resolve()
     prefix = matrix.replay.cpu_prefix()
     products, native = matrix.load_products(root, sdk)
@@ -103,17 +111,19 @@ def execute(args):
     atomic_json(identity, session)
     assignments = list(enumerate(inputs.fixtures(args.mode)))
     report_root = root
-    first = getattr(args, 'first_fixture', None)
     if first is not None:
         start_key = {43: (12, 47, 'shuffled'), 46: (16, 11, 'long_high')}[first]
         if (args.mode != 's53-full' or args.card != 4 or getattr(args, 'cards', None)
                 or len(assignments) != 99 or assignments[first - 1][1] != start_key):
             raise ValueError('Expected the original 99-fixture section 5.3 matrix on a single NPU4')
         assignments = assignments[first - 1:]
-        report_root = root / f'fixtures-{first}-99'
+        suffix = '-fast' if fast else ''
+        report_root = root / f'fixtures-{first}-99{suffix}'
         report_root.mkdir(exist_ok=True)
         bs, seed, mix = start_key
         print(f'FIXTURE_RANGE={first}..99 of 99 first=bs{bs}-seed{seed}-{mix}', flush=True)
+        if fast:
+            print('FAST_POLICY_PLAN=1 preserve_full_schedule_positions=1', flush=True)
     elif getattr(args, 'cards', None):
         from section53_partition import partition
         cards = tuple(int(c) for c in args.cards.split(','))
@@ -132,7 +142,9 @@ def execute(args):
     try:
         for index, key in assignments:
             specs = prepare(key)
-            for block, position, arm, policy, aliases in matrix.schedule(specs, index, inputs.POLICIES):
+            schedule = (planned_schedule(specs, index, key, fast=True) if fast
+                        else matrix.schedule(specs, index, inputs.POLICIES))
+            for block, position, arm, policy, aliases in schedule:
                 spec = specs['serial' if arm == 'serial' else policy]
                 if arm == 'serial' and old_root:
                     reuse_serial(Path(old_root), root, session, spec, block, position)
@@ -173,6 +185,7 @@ if __name__ == '__main__':
     continuation.add_argument('--after-b16-42', dest='first_fixture', action='store_const', const=43)
     continuation.add_argument('--first-fixture', type=int, choices=(43, 46),
                               help='Continue the matrix with the original forward/reverse arm orders')
+    parser.add_argument('--fast', action='store_true', help='Use the reduced policy plan for inputs 46–99')
     args = parser.parse_args()
 
     def stop(signum, frame):

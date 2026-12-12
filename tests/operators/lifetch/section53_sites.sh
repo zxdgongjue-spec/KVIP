@@ -3,11 +3,11 @@
 set -euo pipefail
 repo=${1:?KVIP checkout}
 rev=${2:?controller commit}
-site=${3:?B16, B20-export, B24, B20 or B12}
+site=${3:?B16, B20-export, B24-fast, B24, B20 or B12}
 case "$site" in
     B16|B20-export) archive_only=1 ;;
-    B24|B20|B12) archive_only=0 ;;
-    *) echo "Expected B16, B20-export, B24, B20 or B12" >&2; exit 2 ;;
+    B24-fast|B24|B20|B12) archive_only=0 ;;
+    *) echo "Expected B16, B20-export, B24-fast, B24, B20 or B12" >&2; exit 2 ;;
 esac
 export PEER_G2_WORK=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
 work=$PEER_G2_WORK
@@ -20,7 +20,7 @@ if (( ! archive_only )); then
         echo "This is the archived B16 boot. Use B16 here to export its first 42 fixtures." >&2
         exit 2
     fi
-    if [[ $site == B24 && $boot == "$b20_boot" ]]; then
+    if [[ ${site%-fast} == B24 && $boot == "$b20_boot" ]]; then
         echo "This is the archived B20 boot. Use B20-export here for fixtures 43–45." >&2
         exit 2
     fi
@@ -52,9 +52,9 @@ done
 [[ -n $py ]] || { echo 'Set PEER_REPLAY_PYTHON to a Python with NumPy' >&2; exit 1; }
 first="$work/B16-NPU4-s53-01-42.json.gz"
 middle="$work/B20-NPU4-s53-43-45.json.gz"
-remaining="$work/B24-NPU4-s53-46-99.json.gz"
 measurement=ed43259d8b1ef4e87ab3099228d81bd3bb486232
 export_args=()
+resume_args=()
 case "$site" in
     B16)
         boot=$b16_boot
@@ -65,10 +65,14 @@ case "$site" in
         bundle=$middle
         export_args=(--three-sites)
         ;;
-    B24)
+    B24|B24-fast)
         resume_option=--after-b20-45
-        bundle=$remaining
         export_args=(--three-sites)
+        if [[ $site == B24-fast ]]; then
+            resume_args=(--fast)
+            export_args+=(--fast)
+        fi
+        bundle="$work/B24-NPU4-s53-46-99${site#B24}.json.gz"
         ;;
     B20|B12)
         resume_option=--after-b16-42
@@ -77,19 +81,19 @@ case "$site" in
 esac
 if (( ! archive_only )); then
     export RAGGED_HBM_WAIT_S=${RAGGED_HBM_WAIT_S:-21600}
-    "$py" -B -u "$job/$entry/section53_resume.py" "$repo" 4 --start-or-resume "$resume_option" "$rev"
+    "$py" -B -u "$job/$entry/section53_resume.py" "$repo" 4 --start-or-resume "$resume_option" "$rev" "${resume_args[@]}"
 fi
 root="$work/peer-baseline/section53-q4-ten-$measurement-npu4-$boot"
-"$py" -B "$job/$entry/support/section53_site_export.py" "$root" "${site%-export}" "$bundle" "${export_args[@]}"
+"$py" -B "$job/$entry/support/section53_site_export.py" "$root" "${site%%-*}" "$bundle" "${export_args[@]}"
 test -s "$bundle"
-if [[ $site == B16 || $site == B20-export || $site == B24 ]]; then
-    if [[ -s $first && -s $middle && -s $remaining ]]; then
-        output="$work/B16-B20-B24-s53-99"
-        flock "$output.merge.lock" "$py" -B "$job/$entry/support/section53_site_merge.py" \
-            "$first" "$middle" "$remaining" "$output"
-        exit 0
-    fi
-fi
+for suffix in -fast ''; do
+    [[ $site == B16 || $site == B20-export || $site == "B24$suffix" ]] || continue
+    remaining="$work/B24-NPU4-s53-46-99$suffix.json.gz"
+    [[ -s $first && -s $middle && -s $remaining ]] || continue
+    output="$work/B16-B20-B24-s53-99$suffix"
+    flock "$output.merge.lock" "$py" -B "$job/$entry/support/section53_site_merge.py" \
+        "$first" "$middle" "$remaining" "$output"
+done
 for peer in B20 B12; do
     [[ $site == B16 || $site == "$peer" ]] || continue
     last="$work/$peer-NPU4-s53-43-99.json.gz"

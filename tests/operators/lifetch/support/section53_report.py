@@ -7,6 +7,7 @@ from statistics import mean
 from microbatch_report import METRICS, _format, _index, _pair, _table, _two_block_mean
 from reporting import atomic_json
 from section53_inputs import POLICIES
+from section53_plan import CORE, kept_policies
 
 SERIAL = ('serial', 'native')
 ARMS = (SERIAL, *(('fused', policy) for policy in POLICIES))
@@ -41,7 +42,7 @@ def compact(r):
     return item
 
 
-def publish(root, records, mode, status, jobs):
+def publish(root, records, mode, status, jobs, *, fast=False):
     if mode not in ('s53-figure', 's53-pilot', 's53-full'):
         raise ValueError(f'Unknown section 5.3 mode {mode}')
     keys = [(bs, mix, seed) for bs, seed, mix in jobs]
@@ -50,18 +51,38 @@ def publish(root, records, mode, status, jobs):
     fixtures = _index(records, ARMS)
     if set(fixtures) - set(keys):
         raise ValueError('Receipt outside the requested fixture set')
+    planned, arms_by_case = [], {}
+    complete = 0
+    for bs, mix, seed in keys:
+        case = (bs, mix, seed)
+        item = dict(bs=bs, mix=mix, seed=seed)
+        arms = ARMS
+        if fast:
+            policies = kept_policies((bs, seed, mix))
+            item.update(policies=list(policies), serial=True)
+            arms = (SERIAL, *(('fused', p) for p in policies))
+        planned.append(item)
+        arms_by_case[case] = arms
+        expected = {(block, arm) for block in (1, 2) for arm in arms}
+        cells = fixtures.get(case, {})
+        if cells.keys() - expected:
+            raise ValueError(f'Unexpected policy outside the section 5.3 plan for {case}')
+        if fast and any(r.get('alias_of') and ('fused', r['alias_of']) not in arms for r in cells.values()):
+            raise ValueError(f'Alias outside the section 5.3 plan for {case}')
+        complete += cells.keys() == expected
     root = Path(root)
     json_path = root / f'{mode}_results.json'
     report = root / f'{mode}_summary.md'
-    complete = sum(len(cells) == 2 * len(ARMS) for cells in fixtures.values())
-    if status == 'complete' and complete != len(jobs):
-        raise ValueError(f'Incomplete section 5.3 matrix: {complete}/{len(jobs)}')
+    if status == 'complete' and complete != len(keys):
+        raise ValueError(f'Incomplete section 5.3 matrix: {complete}/{len(keys)}')
     observed = [compact(r) for r in records]
     absolute, comparison, pairs_json = [], [], []
     outcomes = defaultdict(list)
+    denominators = Counter()
     for bs, mix, seed in keys:
         cells = fixtures.get((bs, mix, seed), {})
-        for arm in ARMS:
+        arms = arms_by_case[bs, mix, seed]
+        for arm in arms:
             items = [cells.get((b, arm)) for b in (1, 2)]
             r = next((item for item in items if item is not None), None)
             if r is None:
@@ -72,6 +93,9 @@ def publish(root, records, mode, status, jobs):
                              _format(phases[0]), _format(phases[1]), _format(_two_block_mean(phases)),
                              ' / '.join(original)])
         for left, right in PAIRS:
+            if left not in arms or right not in arms:
+                continue
+            denominators[left, right] += 1
             deltas, direction = _pair(cells, left, right)
             if not any(d is not None for d in deltas):
                 continue
@@ -91,12 +115,15 @@ def publish(root, records, mode, status, jobs):
                                _format(deltas[1], True), _format(avg, True),
                                '—' if pct is None else f'{pct:+.2f}', _format(active, True), direction])
 
-    summary = []
+    summary, coverage = [], []
     for left, right in PAIRS:
         paired = outcomes[left, right]
         counts = Counter(d for d, _ in paired)
         avg = tuple(map(mean, zip(*(delta for _, delta in paired)))) if paired else None
-        summary.append([label(left), label(right), f'{len(paired)}/{len(keys)}', _format(avg, True),
+        goal = denominators[left, right]
+        coverage.append(dict(reference=list(left), candidate=list(right), paired_inputs=len(paired),
+                             planned_inputs=goal, total_inputs=len(keys)))
+        summary.append([label(left), label(right), f'{len(paired)}/{goal}', _format(avg, True),
                         ' / '.join(str(counts[key]) for key in OUTCOMES)])
     clock_files = []
     for bs, mix, seed in keys:
@@ -104,15 +131,23 @@ def publish(root, records, mode, status, jobs):
         if (root / name).is_file():
             clock_files.append(name)
     physical = sum(r['alias_of'] is None for r in observed)
+    details, note = {}, []
+    if fast:
+        details.update(plan='fast', pair_coverage=coverage)
+        full = sum(arms == ARMS for arms in arms_by_case.values())
+        note = [f'精简方案保留每组的 LI-v2 强串行及 {", ".join(CORE)} 六种融合行序。'
+                f'其中 {full}/{len(keys)} 组测全部十种融合行序。'
+                '表中分母为该对策略共同计划的输入数。未测项不计入均值。'
+                '不同覆盖范围的均值不能直接排名，请在共同输入上比较配对差。', '']
     atomic_json(json_path, dict(mode=mode, status=status, expected_inputs=len(keys), complete_inputs=complete,
                                 independent_graph_measurements=physical, delta_metrics=METRICS,
-                                active_delta_metrics=ACTIVE_TIMES,
-                                planned_fixtures=[dict(bs=bs, mix=mix, seed=seed) for bs, mix, seed in keys],
+                                active_delta_metrics=ACTIVE_TIMES, planned_fixtures=planned, **details,
                                 records=observed, comparisons=pairs_json, fetch_clock_files=clock_files))
     lines = [
         '# Q4 变长请求的微批排序实测', '',
         f'本次选取 {len(keys)} 组输入，已有 {complete} 组完成所有双区块对照。'
         f'共取得 {physical} 张独立计时图，另有 {len(records)-physical} 条策略因行序完全相同而复用回执。', '',
+        *note,
         '整图取一次设备 event 覆盖的十调用图，用总时长除以十。融合 LI 从首次打分到全批分数就绪，'
         '尾部从分数就绪到收尾完成；两者由单独的诊断图测得。串行使用 LI-v2，尾部为 LIDU 与 GET。'
         '时间单位均为 µs/调用。排序在主机捕图前完成。', '',

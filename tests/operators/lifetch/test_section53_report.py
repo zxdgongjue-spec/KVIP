@@ -3,7 +3,8 @@ import json
 
 import pytest
 
-from section53_report import publish
+from section53_inputs import POLICIES, fixtures
+from section53_report import SERIAL, publish
 
 
 def record(block, arm, policy, us, alias=None):
@@ -46,6 +47,8 @@ def test_partial_alias_order_and_per_round_pressure(tmp_path):
     assert '| arrival | joint | 1/2 |' in md.read_text()
     assert data['complete_inputs'] == 0 and data['expected_inputs'] == 2
     assert 'round_gets' not in data['records'][0]
+    assert data['planned_fixtures'][0] == dict(bs=4, seed=11, mix='uniform05')
+    assert '精简方案' not in md.read_text()
 
 
 def test_declaring_unmeasured_fixtures_complete_fails(tmp_path):
@@ -53,3 +56,63 @@ def test_declaring_unmeasured_fixtures_complete_fails(tmp_path):
         publish(tmp_path, [], 's53-pilot', 'complete', JOBS)
     with pytest.raises(ValueError, match='outside'):
         publish(tmp_path, [record(1, 'fused', 'native', 100)], 's53-full', 'in_progress', [])
+
+
+def _rows(key, policies):
+    bs, seed, mix = key
+    arms = [SERIAL, *(('fused', policy) for policy in policies)]
+    for block in (1, 2):
+        for arm, policy in arms:
+            row = record(block, arm, policy, 90 if policy == 'long' else 100)
+            owners = list(range(1, bs + 1))
+            row.update(bs=bs, seed=seed, mix=mix, input_owners=owners, owners=owners,
+                       row_resident=[False] * bs, row_target_rates=[5] * bs, row_lengths=[32000] * bs,
+                       row_estimated_get=[1] * bs, row_misses=[1] * bs, score_tiles=[250] * bs,
+                       actual_gets_per_call=bs, union_per_call=20 * bs)
+            yield row
+
+
+CORE = ('arrival', 'native', 'short', 'miss', 'joint', 'ratio')
+
+
+@pytest.mark.parametrize(('start', 'full'), [(45, 5), (0, 50)])
+def test_fast_restricted_and_merged_report_denominators(tmp_path, start, full):
+    jobs = fixtures('s53-full')[start:]
+    rows = []
+    for i, key in enumerate(jobs, start):
+        keep = POLICIES if i < 45 or key[1:] == (11, 'shuffled') else CORE
+        rows.extend(_rows(key, keep))
+    out, md = publish(tmp_path, rows, 's53-full', 'complete', jobs, fast=True)
+    data = json.loads(out.read_text())
+    assert data['plan'] == 'fast' and data['complete_inputs'] == data['expected_inputs'] == len(jobs)
+    assert sum(len(item['policies']) == 10 for item in data['planned_fixtures']) == full
+    assert data['planned_fixtures'][45 - start]['policies'] == list(CORE)
+    pairs = {(row['reference'][1], row['candidate'][1]): row for row in data['pair_coverage']}
+    assert pairs['arrival', 'long']['paired_inputs'] == pairs['arrival', 'long']['planned_inputs'] == full
+    assert pairs['arrival', 'long']['total_inputs'] == len(jobs)
+    assert pairs['arrival', 'joint']['paired_inputs'] == pairs['arrival', 'joint']['planned_inputs'] == len(jobs)
+    assert sum(row['candidate'] == ['fused', 'long'] and row['reference'] == list(SERIAL)
+               for row in data['comparisons']) == full
+    text = md.read_text()
+    assert f'| arrival | long | {full}/{full} | +10.00 /' in text
+    assert f'| arrival | joint | {len(jobs)}/{len(jobs)} |' in text
+    assert '不能直接排名' in text
+
+
+def test_fast_checks_exact_arms_and_both_blocks(tmp_path):
+    key = fixtures('s53-full')[45]
+    rows = list(_rows(key, CORE))
+    with pytest.raises(ValueError, match='Incomplete section'):
+        publish(tmp_path, rows[:-1], 's53-full', 'complete', [key], fast=True)
+    with pytest.raises(ValueError, match='Incomplete section'):
+        publish(tmp_path, rows[1:], 's53-full', 'complete', [key], fast=True)
+    with pytest.raises(ValueError, match='Unexpected policy'):
+        publish(tmp_path, [*rows[:-1], dict(rows[-1], policy='long')], 's53-full', 'complete', [key], fast=True)
+    with pytest.raises(ValueError, match='Alias outside'):
+        publish(tmp_path, [*rows[:-1], dict(rows[-1], alias_of='long')], 's53-full', 'complete', [key], fast=True)
+    _, md = publish(tmp_path, rows[:-1], 's53-full', 'interrupted', [key], fast=True)
+    assert '| arrival | ratio | 0/1 | — |' in md.read_text()
+    with pytest.raises(ValueError, match='Incomplete section'):
+        publish(tmp_path, rows, 's53-full', 'complete', [key])
+    out, _ = publish(tmp_path, list(_rows(key, POLICIES)), 's53-full', 'complete', [key])
+    assert json.loads(out.read_text())['complete_inputs'] == 1

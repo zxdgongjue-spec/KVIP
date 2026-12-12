@@ -73,6 +73,26 @@ def test_three_sites_skip_partial_b20_fixture_and_retain_global_indices(tmp_path
         export.export_part(root, 'B24', dest, three_sites=True)
 
 
+def test_fast_export_skips_pruned_arms_and_keeps_full_control(tmp_path, monkeypatch):
+    jobs = export.assigned_fixtures('B24', three_sites=True)[:2]
+    monkeypatch.setattr(export, 'assigned_fixtures', lambda site, **kw: jobs)
+    for index, key in jobs:
+        root, _ = _archive(tmp_path, index, 'boot24')
+    dest = tmp_path / 'B24-fast.json.gz'
+    for path in root.glob('bs16-seed11-long_high/block*/fused-long/verified.json'):
+        path.unlink()
+    export.export_part(root, 'B24', dest, three_sites=True, fast=True)
+    doc = json.loads(gzip.decompress(dest.read_bytes()))
+    assert doc['plan'] == 'fast'
+    assert len(doc['records']) == 14 + 22
+    assert all(r['mix'] == 'shuffled' for r in doc['records'] if r['policy'] == 'long')
+    (root / 'bs16-seed11-shuffled/block2/fused-long/verified.json').unlink()
+    with pytest.raises(FileNotFoundError):
+        export.export_part(root, 'B24', dest, three_sites=True, fast=True)
+    with pytest.raises(ValueError, match='only available for B24'):
+        export.export_part(root, 'B20', dest, three_sites=True, fast=True)
+
+
 def test_portable_export_verifies_original_receipts_and_aliases(tmp_path, monkeypatch):
     root, key = _archive(tmp_path, 42)
     monkeypatch.setattr(export, 'assigned_fixtures', lambda site, **kw: [(42, key)])

@@ -10,11 +10,12 @@ from pathlib import Path
 from statistics import mean
 from tempfile import TemporaryDirectory
 
-from microbatch_matrix import GEOMETRY, schedule
+from microbatch_matrix import GEOMETRY
 from reporting import atomic_json
 from section53_clocks import FIXTURES as CLOCK_FIXTURES
-from section53_inputs import POLICIES
-from section53_report import ARMS, publish, SERIAL
+from section53_inputs import POLICIES, order, scheduling_hints
+from section53_plan import kept_policies, planned_schedule
+from section53_report import publish, SERIAL
 
 from section53_site_export import (assigned_fixtures, B16_BOOT, B20_BOOT, MAIN, MEASUREMENT,
                                    REMAINING_SITES, THREE_SITE_RANGES)
@@ -29,7 +30,7 @@ def _case(key):
     return f'bs{bs}-seed{seed}-{mix}'
 
 
-def _validate(part, jobs, ordinal):
+def _validate(part, jobs, ordinal, *, fast=False):
     site = part['site']
     session = part['session']
     source = Path(part['source_root'])
@@ -61,16 +62,25 @@ def _validate(part, jobs, ordinal):
             raise ValueError(f'{site} row lacks a ten-call graph measurement {key} {cell}')
         cases[key][cell] = row
 
-    expected = {(b, arm, policy) for b in (1, 2) for arm, policy in ARMS}
     if set(cases) != set(jobs):
         raise ValueError(f'{site} received fixtures outside or missing from its own range')
     for key, cells in cases.items():
+        policies = kept_policies(key) if fast else POLICIES
+        expected = {(b, 'fused', p) for b in (1, 2) for p in policies}
+        expected.update((b, *SERIAL) for b in (1, 2))
         if set(cells) != expected:
             raise ValueError(f'{site} incomplete local pair for {key}')
-        specs = {p: cells[1, 'fused', p] for p in POLICIES}
-        for block, pos, arm, policy, aliases in schedule(specs, ordinal[key] - 1, POLICIES):
+        if fast:
+            # Rotation precedes filtering. Reconstruct the omitted arms to recover their positions.
+            hints = scheduling_hints(*key)
+            specs = {p: dict(owners=[r['owner'] for r in order(hints, p)]) for p in POLICIES}
+        else:
+            specs = {p: cells[1, 'fused', p] for p in POLICIES}
+        for block, pos, arm, policy, aliases in planned_schedule(specs, ordinal[key] - 1, key, fast=fast):
             for label in [policy, *aliases]:
                 row = cells[block, arm, label]
+                if fast and row['owners'] != specs['arrival' if arm == 'serial' else label]['owners']:
+                    raise ValueError(f'{site} owner order differs for {key} block {block} {label}')
                 if (row['position'] != pos or row['alias_of'] != (policy if label != policy else None)):
                     raise ValueError(f'{site} physical arm order differs for {key} block {block} {label}')
 
@@ -86,20 +96,25 @@ def _validate(part, jobs, ordinal):
             raise ValueError(f'{site} foreign or incomplete diagnostic clocks {name}')
 
 
-def _primary(comparisons, sites):
+def _primary(comparisons, assigned):
     """Every fixture contributes its locally paired percentage with equal weight."""
     cells = defaultdict(list)
-    combined = '+'.join(sites)
+    combined = '+'.join(assigned)
+    counts = {site: len(jobs) for site, jobs in assigned.items()}
+    counts[combined] = sum(counts.values())
     for row in comparisons:
         if tuple(row['reference']) == SERIAL:
             cells[row['candidate'][1], row['site']].append(row)
             cells[row['candidate'][1], combined].append(row)
     summary = []
     for policy in POLICIES:
-        for group in (combined, *sites):
+        for group in (combined, *assigned):
             items = cells[policy, group]
+            if not items:
+                continue
             averages = [mean(values) for values in zip(*(i['mean_delta_us'] for i in items))]
             summary.append(dict(policy=policy, sites=group, fixtures=len(items), mean_delta_us=averages,
+                                total_fixtures=counts[group], coverage_pct=100 * len(items) / counts[group],
                                 mean_graph_gain_pct=mean(i['graph_gain_pct'] for i in items)))
     return summary
 
@@ -124,6 +139,7 @@ def merge_parts(first, second, destination, *, third=None):
         if (parts['B20'][0]['session']['boot_id'] != B20_BOOT
                 or parts['B24'][0]['session']['boot_id'] in (B16_BOOT, B20_BOOT)):
             raise ValueError('B20 or B24 archive boot mismatch')
+    fast = third is not None and parts['B24'][0].get('plan') == 'fast'
     assigned = {site: [key for _, key in assigned_fixtures(site, three_sites=third is not None)]
                 for site in sites}
     jobs = [key for site in sites for key in assigned[site]]
@@ -131,7 +147,10 @@ def merge_parts(first, second, destination, *, third=None):
     site_info, clocks, records, source_map = {}, {}, [], {}
     for site in assigned:
         part, digest = parts[site]
-        _validate(part, assigned[site], ordinal)
+        fast_site = fast and site == 'B24'
+        if part.get('plan', 'full') != ('fast' if fast_site else 'full'):
+            raise ValueError(f'Unexpected measurement plan for {site}')
+        _validate(part, assigned[site], ordinal, fast=fast_site)
         session = part['session']
         site_info[site] = dict(source_root=part['source_root'], session=session, export_sha256=digest)
         for key in assigned[site]:
@@ -146,24 +165,28 @@ def merge_parts(first, second, destination, *, third=None):
         staging = Path(staging)
         for name, doc in clocks.items():
             atomic_json(staging / name, doc)
-        json_path, md_path = publish(staging, records, 's53-full', 'complete', jobs)
+        json_path, md_path = publish(staging, records, 's53-full', 'complete', jobs, fast=fast)
         report = json.loads(json_path.read_bytes())
         for field in ('planned_fixtures', 'records', 'comparisons'):
             for row in report[field]:
                 row.update(source_map[_key(row)])
-        summary = _primary(report['comparisons'], sites)
+        summary = _primary(report['comparisons'], assigned)
         report.update(site_sessions=site_info, paired_serial_summary=summary)
         atomic_json(json_path, report)
         sources = '，'.join(f'第 {ordinal[keys[0]]}～{ordinal[keys[-1]]} 组来自 {site} NPU4'
                            for site, keys in assigned.items())
         lines = ['## 同卡强串行对照', '', sources + '。',
                  '每组的融合与 LI-v2 强串行取自同一台服务器、同一物理卡的两个反序区块。', '',
-                 '先计算每组相对本卡强串行的时延降幅，再对组等权平均。正数表示融合节省时间。', '',
-                 '| 融合行序 | 取数范围 | 组数 | 整图节省 µs | LI 节省 µs | 尾部节省 µs | 整图降幅 % |',
-                 '|---|---|---:|---:|---:|---:|---:|']
+                 '先计算每组相对本卡强串行的时延降幅，再对组等权平均。正数表示融合节省时间。', '']
+        if fast:
+            lines.extend(['B24 在每个 BS 选取 seed=11 的 shuffled 输入测全策略，其余输入测六种核心行序。'
+                          '各行均值只包含该策略完成同卡配对的组。比较覆盖范围不同的策略时，请使用下方共同输入的配对差。', ''])
+        lines.extend(['| 融合行序 | 取数范围 | 配对组数 / 总组数 | 覆盖率 | 整图节省 µs | LI 节省 µs | 尾部节省 µs | 整图降幅 % |',
+                      '|---|---|---:|---:|---:|---:|---:|---:|'])
         for row in summary:
             graph, li, tail = row['mean_delta_us']
-            lines.append(f'| {row["policy"]} | {row["sites"]} | {row["fixtures"]} | {graph:+.2f} | '
+            lines.append(f'| {row["policy"]} | {row["sites"]} | {row["fixtures"]}/{row["total_fixtures"]} | '
+                         f'{row["coverage_pct"]:.2f}% | {graph:+.2f} | '
                          f'{li:+.2f} | {tail:+.2f} | {row["mean_graph_gain_pct"]:+.2f} |')
         intro, details = md_path.read_text().split('\n', 1)
         md_path.write_text('\n'.join([intro, '', *lines, '', details]))

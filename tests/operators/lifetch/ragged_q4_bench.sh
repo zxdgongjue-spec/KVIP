@@ -6,9 +6,11 @@ launcher=${2:?test revision}
 card=${3:?physical NPU 0..7}
 [[ $card =~ ^[0-7]$ ]] || { echo "Invalid physical NPU: $card"; exit 2; }
 mode=${4:-ragged}
+subset_suffix=
 case "$mode" in
     s53-b12-57|s53-remaining) first_fixture=43; mode=s53-remaining ;;
     s53-after-45) first_fixture=46; mode=s53-remaining ;;
+    s53-after-45-fast) first_fixture=46; mode=s53-remaining; subset_suffix=-fast ;;
 esac
 case "$mode" in
     ragged) study=ragged-q4-ten ;;
@@ -58,7 +60,7 @@ else
 fi
 log=$out/run.log
 if [[ $mode == s53-remaining ]]; then
-    log="$out/s53-$first_fixture-99-run.log"
+    log="$out/s53-$first_fixture-99$subset_suffix-run.log"
 elif [[ -n "$cards" ]]; then
     log="$out/$mode-cards-$cards-run.log"
 fi
@@ -452,10 +454,19 @@ elif [[ $mode == s53-* ]]; then
     if [[ $mode == s53-remaining ]]; then
         mode=s53-full
         shard_args=(--first-fixture "$first_fixture")
-        mkdir -p "$out/fixtures-$first_fixture-99/control"
-        driver="$out/fixtures-$first_fixture-99/control/section53_matrix.py"
-        git -C "$repo" show "${controller}:tests/operators/lifetch/support/section53_matrix.py" > "$driver.tmp"
-        mv "$driver.tmp" "$driver"
+        control_dir="$out/fixtures-$first_fixture-99$subset_suffix/control"
+        mkdir -p "$control_dir"
+        modules=(section53_matrix.py)
+        if [[ $subset_suffix == -fast ]]; then
+            shard_args+=(--fast)
+            modules+=(section53_plan.py section53_report.py)
+        fi
+        for module in "${modules[@]}"; do
+            git -C "$repo" show "${controller}:tests/operators/lifetch/support/$module" > "$control_dir/$module.tmp"
+            mv "$control_dir/$module.tmp" "$control_dir/$module"
+        done
+        driver="$control_dir/section53_matrix.py"
+        export PYTHONPATH="$control_dir:$PYTHONPATH"
         printf 'CONTROLLER_SHA=%s MEASUREMENT_SHA=%s\n' "$controller" "$launcher"
     elif [[ -n "$cards" ]]; then
         shard_args=(--cards "$cards" --controller-revision "$launcher")
