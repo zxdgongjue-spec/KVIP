@@ -7,8 +7,9 @@ import section53_site_export as export
 from reporting import atomic_json
 
 
-def test_sites_partition_by_global_ordinal():
-    before, after = export.assigned_fixtures('B16'), export.assigned_fixtures('B12')
+@pytest.mark.parametrize('site', ['B12', 'B20'])
+def test_sites_partition_by_global_ordinal(site):
+    before, after = export.assigned_fixtures('B16'), export.assigned_fixtures(site)
     assert [i for i, _ in before] == list(range(42))
     assert [i for i, _ in after] == list(range(42, 99))
     assert [k for _, k in before + after] == export.inputs.fixtures('s53-full')

@@ -17,13 +17,14 @@ def _write(path, value):
 
 
 @pytest.fixture
-def parts(tmp_path, monkeypatch):
+def parts(tmp_path, monkeypatch, request):
+    peer = getattr(request, 'param', 'B20')
     keys = [(4, 11, 'uniform05'), (4, 29, 'shuffled')]
     monkeypatch.setattr(merge, 'assigned_fixtures', lambda s: [(0, keys[0])] if s == 'B16' else [(1, keys[1])])
     monkeypatch.setattr(merge, 'CLOCK_FIXTURES', {keys[0]})
     output = []
     for i, (bs, seed, mix) in enumerate(keys):
-        site, boot = ('B16', merge.B16_BOOT) if i == 0 else ('B12', 'boot12')
+        site, boot = ('B16', merge.B16_BOOT) if i == 0 else (peer, f'boot-{peer}')
         case = f'bs{bs}-seed{seed}-{mix}'
         root = Path('/server/archive') / f'section53-q4-ten-{merge.MEASUREMENT}-npu4-{boot}'
         diagnostic = 'a' * 64 if i == 0 else 'b' * 64
@@ -55,24 +56,27 @@ def parts(tmp_path, monkeypatch):
     return output
 
 
+@pytest.mark.parametrize('parts', ['B20', 'B12'], indirect=True)
 def test_merge_uses_local_ratios_and_preserves_clocks(parts, tmp_path):
+    peer = parts[1].stem
     result, report = merge.merge_parts(parts[1], parts[0], tmp_path / 'out')
     data = json.loads(result.read_text())
     assert data['complete_inputs'] == 2 and len(data['records']) == 4 * len(ARMS)
-    assert [r['site'] for r in data['planned_fixtures']] == ['B16', 'B12']
+    assert [r['site'] for r in data['planned_fixtures']] == ['B16', peer]
     for row in data['comparisons']:
-        assert row['physical_npu'] == 4 and row['site'] == ['B16', 'B12'][row['fixture_ordinal'] - 1]
+        assert row['physical_npu'] == 4 and row['site'] == ['B16', peer][row['fixture_ordinal'] - 1]
     first = data['paired_serial_summary'][0]
     assert first['mean_graph_gain_pct'] == 30 and first['mean_delta_us'][0] == 27.5
     assert json.loads((report.parent / data['fetch_clock_files'][0]).read_text())['site'] == 'B16'
     assert '同卡强串行对照' in report.read_text()
-    assert set(data['site_sessions']) == {'B12', 'B16'}
+    assert set(data['site_sessions']) == {peer, 'B16'}
+    assert first['sites'] == f'B16+{peer}' and f'来自 {peer} NPU4' in report.read_text()
 
 
 @pytest.mark.parametrize(('bad', 'expected'), [
     ('missing', 'incomplete local pair'), ('mix_sites', 'local paired measurement'),
     ('bad_event', 'ten-call graph'), ('bad_order', 'order differs'), ('missing_clock', 'clock files'),
-    ('foreign_card', 'NPU identity'), ('duplicate', 'one B16 and one B12'),
+    ('foreign_card', 'NPU identity'), ('duplicate', 'one B16 export'),
 ])
 def test_reject_unpaired_or_foreign_exports(parts, tmp_path, bad, expected):
     idx = 0 if bad == 'missing_clock' else 1

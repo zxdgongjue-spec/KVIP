@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# Run in B16's CANN environment. Inputs, test runner and production source are pinned.
+# Run in the target CANN environment. Inputs, test runner and production source are pinned.
 set -eo pipefail
 repo=${1:?KVIP checkout}
 launcher=${2:?test revision}
 card=${3:?physical NPU 0..7}
 [[ $card =~ ^[0-7]$ ]] || { echo "Invalid physical NPU: $card"; exit 2; }
 mode=${4:-ragged}
+if [[ $mode == s53-b12-57 ]]; then mode=s53-remaining; fi
 case "$mode" in
     ragged) study=ragged-q4-ten ;;
     pilot|full) study=microbatch-q4-ten ;;
     direction) study=de-direction-q4-ten ;;
     direction-mixed) study=mixed-direction-q4-ten ;;
-    s53-figure|s53-pilot|s53-full|s53-b12-57) study=section53-q4-ten ;;
+    s53-figure|s53-pilot|s53-full|s53-remaining) study=section53-q4-ten ;;
     *) echo "Unknown replay mode: $mode" >&2; exit 2 ;;
 esac
 # An optional card pair uses the same measurement checkout as a single-card run.
@@ -21,8 +22,8 @@ native=1ad360fc8460334e1f1ffc28825ac84d9060f848
 sdk_rev=cd93420bf68ac229aeee98d908a6f8ceddb6f0f8
 launcher=$(git -C "$repo" rev-parse --verify "$launcher^{commit}")
 controller=$launcher
-if [[ $mode == s53-b12-57 ]]; then
-    [[ $card == 4 ]] || { echo "B12 fixtures 43–99 require physical NPU4" >&2; exit 2; }
+if [[ $mode == s53-remaining ]]; then
+    [[ $card == 4 ]] || { echo "Fixtures 43–99 require physical NPU4" >&2; exit 2; }
     # Keep B16's measurement checkout, native artifacts and receipt identity.
     # Only the controller selecting the remaining global fixture indices changes.
     launcher=ed43259d8b1ef4e87ab3099228d81bd3bb486232
@@ -53,7 +54,7 @@ else
     flock -n 9 || { echo "NPU$card is running another replay; choose another card or resume later." >&2; exit 1; }
 fi
 log=$out/run.log
-if [[ $mode == s53-b12-57 ]]; then
+if [[ $mode == s53-remaining ]]; then
     log="$out/s53-43-99-run.log"
 elif [[ -n "$cards" ]]; then
     log="$out/$mode-cards-$cards-run.log"
@@ -445,7 +446,7 @@ elif [[ $mode == s53-* ]]; then
     export RAGGED_MIN_FREE_GIB=${RAGGED_MIN_FREE_GIB:-85}
     shard_args=()
     driver="$support/section53_matrix.py"
-    if [[ $mode == s53-b12-57 ]]; then
+    if [[ $mode == s53-remaining ]]; then
         mode=s53-full
         shard_args=(--after-b16-42)
         mkdir -p "$out/fixtures-43-99/control"

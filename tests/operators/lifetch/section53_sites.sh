@@ -3,13 +3,13 @@
 set -euo pipefail
 repo=${1:?KVIP checkout}
 rev=${2:?controller commit}
-site=${3:?B12 or B16}
-case "$site" in B12|B16) ;; *) echo "Expected site B12 or B16" >&2; exit 2 ;; esac
+site=${3:?B16, B20 or B12}
+case "$site" in B16|B20|B12) ;; *) echo "Expected site B16, B20 or B12" >&2; exit 2 ;; esac
 export PEER_G2_WORK=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
 work=$PEER_G2_WORK
 entry=tests/operators/lifetch
 b16_boot=0ce693e6-bfac-4220-8fc8-a6673eb79e73
-if [[ $site == B12 && $(</proc/sys/kernel/random/boot_id) == "$b16_boot" ]]; then
+if [[ $site != B16 && $(</proc/sys/kernel/random/boot_id) == "$b16_boot" ]]; then
     echo "This is the archived B16 boot. Use B16 here to export its first 42 fixtures." >&2
     exit 2
 fi
@@ -23,7 +23,7 @@ if (( $# == 3 )); then
         "${worker[@]}"
     else
         nohup "${worker[@]}" </dev/null >"$job/run.log" 2>&1 &
-        printf 'B12 NPU4 PID=%s LOG=%s\ntail -f "%s"\n' "$!" "$job/run.log" "$job/run.log"
+        printf '%s NPU4 PID=%s LOG=%s\ntail -f "%s"\n' "$site" "$!" "$job/run.log" "$job/run.log"
     fi
     exit 0
 fi
@@ -39,13 +39,12 @@ for candidate in "${PEER_REPLAY_PYTHON:-}" "$work/peer-baseline/python-da318bdb/
 done
 [[ -n $py ]] || { echo 'Set PEER_REPLAY_PYTHON to a Python with NumPy' >&2; exit 1; }
 first="$work/B16-NPU4-s53-01-42.json.gz"
-last="$work/B12-NPU4-s53-43-99.json.gz"
 measurement=ed43259d8b1ef4e87ab3099228d81bd3bb486232
-if [[ $site == B12 ]]; then
+if [[ $site != B16 ]]; then
     boot=$(</proc/sys/kernel/random/boot_id)
     export RAGGED_HBM_WAIT_S=${RAGGED_HBM_WAIT_S:-21600}
     "$py" -B -u "$job/$entry/section53_resume.py" "$repo" 4 --start-or-resume --after-b16-42 "$rev"
-    bundle=$last
+    bundle="$work/$site-NPU4-s53-43-99.json.gz"
 else
     # Match the archived B16 run even if the host has rebooted since the measurements.
     boot=$b16_boot
@@ -54,7 +53,11 @@ fi
 root="$work/peer-baseline/section53-q4-ten-$measurement-npu4-$boot"
 "$py" -B "$job/$entry/support/section53_site_export.py" "$root" "$site" "$bundle"
 test -s "$bundle"
-if [[ -s $first && -s $last ]]; then
-    flock "$work/B16-B12-s53-99.merge.lock" "$py" -B "$job/$entry/support/section53_site_merge.py" \
-        "$first" "$last" "$work/B16-B12-s53-99"
-fi
+for peer in B20 B12; do
+    [[ $site == B16 || $site == "$peer" ]] || continue
+    last="$work/$peer-NPU4-s53-43-99.json.gz"
+    [[ -s $first && -s $last ]] || continue
+    output="$work/B16-$peer-s53-99"
+    flock "$output.merge.lock" "$py" -B "$job/$entry/support/section53_site_merge.py" \
+        "$first" "$last" "$output"
+done

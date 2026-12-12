@@ -83,7 +83,7 @@ def test_b12_controller_recovery_uses_subset_log_and_original_measurement_identi
     measurement = git('rev-parse', 'HEAD')
     monkeypatch.setattr(resume, 'MEASUREMENT', measurement)
     launcher.write_text('''set -eu
-[[ "$2" == "$EXPECTED_CONTROLLER" && "$3" == 4 && "$4" == s53-b12-57 ]]
+[[ "$2" == "$EXPECTED_CONTROLLER" && "$3" == 4 && "$4" == s53-remaining ]]
 [[ -s "$CASE_ROOT/section53_session.json" && "$RAGGED_MIN_FREE_GIB" == 85 ]]
 if [[ ! -e "$CASE_ROOT/attempted" ]]; then
     touch "$CASE_ROOT/attempted"

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Merge the B16 and B12 section 5.3 exports offline, pairing within each NPU."""
+"""Merge the B16 prefix and one continuation offline, pairing within each NPU."""
 import argparse
 from collections import defaultdict
 import gzip
@@ -16,7 +16,7 @@ from section53_clocks import FIXTURES as CLOCK_FIXTURES
 from section53_inputs import POLICIES
 from section53_report import ARMS, publish, SERIAL
 
-from section53_site_export import assigned_fixtures, B16_BOOT, MAIN, MEASUREMENT
+from section53_site_export import assigned_fixtures, B16_BOOT, MAIN, MEASUREMENT, REMAINING_SITES
 
 
 def _key(row):
@@ -85,16 +85,17 @@ def _validate(part, jobs, ordinal):
             raise ValueError(f'{site} foreign or incomplete diagnostic clocks {name}')
 
 
-def _primary(comparisons):
+def _primary(comparisons, peer):
     """Every fixture contributes its locally paired percentage with equal weight."""
     cells = defaultdict(list)
+    combined = f'B16+{peer}'
     for row in comparisons:
         if tuple(row['reference']) == SERIAL:
             cells[row['candidate'][1], row['site']].append(row)
-            cells[row['candidate'][1], 'B16+B12'].append(row)
+            cells[row['candidate'][1], combined].append(row)
     summary = []
     for policy in POLICIES:
-        for group in ('B16+B12', 'B16', 'B12'):
+        for group in (combined, 'B16', peer):
             items = cells[policy, group]
             averages = [mean(values) for values in zip(*(i['mean_delta_us'] for i in items))]
             summary.append(dict(policy=policy, sites=group, fixtures=len(items), mean_delta_us=averages,
@@ -104,21 +105,25 @@ def _primary(comparisons):
 
 def merge_parts(first, second, destination):
     """Publish two-site absolute timings, paired comparisons and clock diagnostics."""
-    assigned = {site: [key for _, key in assigned_fixtures(site)] for site in ('B16', 'B12')}
-    jobs = assigned['B16'] + assigned['B12']
-    ordinal = {key: idx for idx, key in enumerate(jobs, 1)}
-    b16_count = len(assigned['B16'])
-    site_info, clocks, records, source_map = {}, {}, [], {}
+    parts = {}
     for filename in (first, second):
         data = Path(filename).read_bytes()
         part = json.loads(gzip.decompress(data))
-        site = part['site']
-        if site not in assigned or site in site_info:
-            raise ValueError(f'Expected one B16 and one B12 export, received {site}')
+        parts[part['site']] = (part, hashlib.sha256(data).hexdigest())
+    peers = set(parts).intersection(REMAINING_SITES)
+    if 'B16' not in parts or len(peers) != 1:
+        raise ValueError('Expected one B16 export and one continuation from B20 or B12')
+    peer, = peers
+    assigned = {site: [key for _, key in assigned_fixtures(site)] for site in ('B16', peer)}
+    jobs = assigned['B16'] + assigned[peer]
+    ordinal = {key: idx for idx, key in enumerate(jobs, 1)}
+    b16_count = len(assigned['B16'])
+    site_info, clocks, records, source_map = {}, {}, [], {}
+    for site in assigned:
+        part, digest = parts[site]
         _validate(part, assigned[site], ordinal)
         session = part['session']
-        site_info[site] = dict(source_root=part['source_root'], session=session,
-                               export_sha256=hashlib.sha256(data).hexdigest())
+        site_info[site] = dict(source_root=part['source_root'], session=session, export_sha256=digest)
         for key in assigned[site]:
             source_map[key] = dict(site=site, physical_npu=4, fixture_ordinal=ordinal[key])
         for name, doc in part['clocks'].items():
@@ -136,11 +141,11 @@ def merge_parts(first, second, destination):
         for field in ('planned_fixtures', 'records', 'comparisons'):
             for row in report[field]:
                 row.update(source_map[_key(row)])
-        summary = _primary(report['comparisons'])
+        summary = _primary(report['comparisons'], peer)
         report.update(site_sessions=site_info, paired_serial_summary=summary)
         atomic_json(json_path, report)
         lines = ['## 同卡强串行对照', '',
-                 f'第 1～{b16_count} 组来自 B16 NPU4，第 {b16_count + 1}～{len(jobs)} 组来自 B12 NPU4。'
+                 f'第 1～{b16_count} 组来自 B16 NPU4，第 {b16_count + 1}～{len(jobs)} 组来自 {peer} NPU4。'
                  '每组的融合与 LI-v2 强串行取自同一台服务器、同一物理卡的两个反序区块。', '',
                  '先计算每组相对本卡强串行的时延降幅，再对组等权平均。正数表示融合节省时间。', '',
                  '| 融合行序 | 取数范围 | 组数 | 整图节省 µs | LI 节省 µs | 尾部节省 µs | 整图降幅 % |',

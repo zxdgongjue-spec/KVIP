@@ -17,6 +17,7 @@ from section53_report import compact
 MEASUREMENT = 'ed43259d8b1ef4e87ab3099228d81bd3bb486232'
 MAIN = '1ad360fc8460334e1f1ffc28825ac84d9060f848'
 B16_BOOT = '0ce693e6-bfac-4220-8fc8-a6673eb79e73'
+REMAINING_SITES = ('B20', 'B12')
 
 
 def _read(path):
@@ -83,8 +84,8 @@ def _clock(root, session, specs, case, key):
 
 def assigned_fixtures(site):
     fixtures = inputs.fixtures('s53-full')
-    if len(fixtures) != 99 or site not in ('B16', 'B12'):
-        raise ValueError(f'Expected 99 fixtures split between B16 and B12, got {len(fixtures)} for {site}')
+    if len(fixtures) != 99 or site not in ('B16', *REMAINING_SITES):
+        raise ValueError(f'Expected a 99-fixture split, got {len(fixtures)} for {site}')
     start, stop = (0, 42) if site == 'B16' else (42, 99)
     return list(enumerate(fixtures[start:stop], start=start))
 
@@ -131,7 +132,7 @@ def export_part(root, site, destination):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
-    parser.add_argument('site', choices=('B16', 'B12', 'b16', 'b12'))
+    parser.add_argument('site', type=str.upper, choices=('B16', *REMAINING_SITES))
     parser.add_argument('destination', type=Path)
     args = parser.parse_args()
     path = export_part(args.root, args.site, args.destination)

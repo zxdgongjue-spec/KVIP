@@ -33,7 +33,7 @@ def rejected_hbm(lines, status, log):
 
 def run(repo, root, card, boot, *, start_or_resume=False, after_b16_42=None):
     if after_b16_42 and (card != 4 or not re.fullmatch(r'[0-9a-f]{40}', after_b16_42)):
-        raise ValueError('B12 fixtures 43–99 require physical NPU4 and a full controller commit SHA')
+        raise ValueError('Fixtures 43–99 require physical NPU4 and a full controller commit SHA')
     manifest = root / 'section53_session.json'
     if manifest.exists():
         session = json.loads(manifest.read_text())
@@ -48,7 +48,7 @@ def run(repo, root, card, boot, *, start_or_resume=False, after_b16_42=None):
     env = dict(os.environ, PEER_G2_WORK=str(root.parent.parent), RAGGED_MIN_FREE_GIB=str(FLOOR_GIB))
     env.setdefault('RAGGED_HBM_WAIT_S', '21600')
     controller = after_b16_42 or MEASUREMENT
-    mode = 's53-b12-57' if after_b16_42 else 's53-full'
+    mode = 's53-remaining' if after_b16_42 else 's53-full'
     log = root / ('s53-43-99-run.log' if after_b16_42 else 'run.log')
     with tempfile.TemporaryFile() as script:
         subprocess.run(['git', '-C', str(repo), 'show', f'{controller}:{LAUNCHER}'], stdout=script, check=True)
@@ -91,7 +91,7 @@ if __name__ == '__main__':
     parser.add_argument('--start-or-resume', action='store_true',
                         help='Start the requested matrix if this card has no session on the current boot')
     parser.add_argument('--after-b16-42', metavar='CONTROLLER_SHA',
-                        help='Run full-matrix inputs 43–99 on B12 NPU4, with the original measurement revision')
+                        help='Run full-matrix inputs 43–99 on NPU4 with the original measurement revision')
     args = parser.parse_args()
     work = Path(os.environ.get('PEER_G2_WORK', DEFAULT_WORK)).resolve()
     boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
