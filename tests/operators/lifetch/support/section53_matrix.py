@@ -103,7 +103,15 @@ def execute(args):
     atomic_json(identity, session)
     assignments = list(enumerate(inputs.fixtures(args.mode)))
     report_root = root
-    if getattr(args, 'cards', None):
+    if getattr(args, 'after_b16_42', False):
+        if (args.mode != 's53-full' or args.card != 4 or getattr(args, 'cards', None)
+                or len(assignments) != 99 or assignments[42][1] != (12, 47, 'shuffled')):
+            raise ValueError('Expected the original 99-fixture section 5.3 matrix on a single NPU4')
+        assignments = assignments[42:]
+        report_root = root / 'fixtures-43-99'
+        report_root.mkdir(exist_ok=True)
+        print('FIXTURE_RANGE=43..99 of 99 first=bs12-seed47-shuffled', flush=True)
+    elif getattr(args, 'cards', None):
         from section53_partition import partition
         cards = tuple(int(c) for c in args.cards.split(','))
         part = cards.index(args.card) + 1
@@ -142,7 +150,7 @@ def execute(args):
         raise
     results, report = publish(report_root, records, args.mode, 'complete', jobs)
     print(f'RETURN_FILE={results}\nREPORT={report}', flush=True)
-    if report_root != root:
+    if getattr(args, 'cards', None):
         from section53_merge import merge_if_ready
         combined = merge_if_ready(root, args.mode, cards, args.controller_revision)
         if combined:
@@ -158,6 +166,8 @@ if __name__ == '__main__':
     parser.add_argument('--kvaf-root', type=Path, required=True)
     parser.add_argument('--cards', help='Pair of physical NPUs sharing the fixture matrix')
     parser.add_argument('--controller-revision', help='Revision of the split orchestration')
+    parser.add_argument('--after-b16-42', action='store_true',
+                        help='Select fixtures 43–99 and retain their original forward/reverse arm orders')
     args = parser.parse_args()
 
     def stop(signum, frame):

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Split the original B16 full matrix at fixture 42 and export portable results.
+set -euo pipefail
+repo=${1:?KVIP checkout}
+rev=${2:?controller commit}
+site=${3:?B12 or B16}
+case "$site" in B12|B16) ;; *) echo "Expected site B12 or B16" >&2; exit 2 ;; esac
+export PEER_G2_WORK=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-threshold}
+work=$PEER_G2_WORK
+entry=tests/operators/lifetch
+b16_boot=0ce693e6-bfac-4220-8fc8-a6673eb79e73
+if [[ $site == B12 && $(</proc/sys/kernel/random/boot_id) == "$b16_boot" ]]; then
+    echo "This is the archived B16 boot. Use B16 here to export its first 42 fixtures." >&2
+    exit 2
+fi
+if (( $# == 3 )); then
+    mkdir -p "$work"
+    job=$(mktemp -d "$work/$site-section53-card4.XXXXXX")
+    git -C "$repo" archive "$rev" "$entry/support" "$entry/section53_resume.py" "$entry/section53_sites.sh" |
+        tar -x -C "$job"
+    worker=(bash "$job/$entry/section53_sites.sh" "$repo" "$rev" "$site" "$job")
+    if [[ $site == B16 ]]; then
+        "${worker[@]}"
+    else
+        nohup "${worker[@]}" </dev/null >"$job/run.log" 2>&1 &
+        printf 'B12 NPU4 PID=%s LOG=%s\ntail -f "%s"\n' "$!" "$job/run.log" "$job/run.log"
+    fi
+    exit 0
+fi
+job=${4:?staging directory}
+py=
+for candidate in "${PEER_REPLAY_PYTHON:-}" "$work/peer-baseline/python-da318bdb/bin/python" "${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}" \
+                 /usr/local/python3.12.13/bin/python3 python3.12 python3; do
+    if [[ -n $candidate ]] && PYTHONPATH="$job/$entry/support${PYTHONPATH:+:$PYTHONPATH}" \
+        "$candidate" -B -c 'import section53_site_export, section53_site_merge' 2>/dev/null; then
+        py=$candidate
+        break
+    fi
+done
+[[ -n $py ]] || { echo 'Set PEER_REPLAY_PYTHON to a Python with NumPy' >&2; exit 1; }
+first="$work/B16-NPU4-s53-01-42.json.gz"
+last="$work/B12-NPU4-s53-43-99.json.gz"
+measurement=ed43259d8b1ef4e87ab3099228d81bd3bb486232
+if [[ $site == B12 ]]; then
+    boot=$(</proc/sys/kernel/random/boot_id)
+    export RAGGED_HBM_WAIT_S=${RAGGED_HBM_WAIT_S:-21600}
+    "$py" -B -u "$job/$entry/section53_resume.py" "$repo" 4 --start-or-resume --after-b16-42 "$rev"
+    bundle=$last
+else
+    # Match the archived B16 run even if the host has rebooted since the measurements.
+    boot=$b16_boot
+    bundle=$first
+fi
+root="$work/peer-baseline/section53-q4-ten-$measurement-npu4-$boot"
+"$py" -B "$job/$entry/support/section53_site_export.py" "$root" "$site" "$bundle"
+test -s "$bundle"
+if [[ -s $first && -s $last ]]; then
+    flock "$work/B16-B12-s53-99.merge.lock" "$py" -B "$job/$entry/support/section53_site_merge.py" \
+        "$first" "$last" "$work/B16-B12-s53-99"
+fi

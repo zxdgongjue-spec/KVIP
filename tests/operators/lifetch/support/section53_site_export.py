@@ -1,0 +1,138 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Read a site's original same-card receipts and export its share of the section 5.3 matrix."""
+import argparse
+import gzip
+import json
+from pathlib import Path
+import tempfile
+
+import microbatch_clocks
+import microbatch_matrix as matrix
+from native_li_v2 import _digest
+import section53_clocks as clocks
+import section53_inputs as inputs
+from section53_matrix import prepare
+from section53_report import compact
+
+MEASUREMENT = 'ed43259d8b1ef4e87ab3099228d81bd3bb486232'
+MAIN = '1ad360fc8460334e1f1ffc28825ac84d9060f848'
+B16_BOOT = '0ce693e6-bfac-4220-8fc8-a6673eb79e73'
+
+
+def _read(path):
+    return json.loads(path.read_text())
+
+
+def _fixture_records(root, base, specs, ordinal_index, case):
+    records = []
+    for block, position, arm, policy, aliases in matrix.schedule(specs, ordinal_index, inputs.POLICIES):
+        source = root / case / f'block{block}' / f'{arm}-{policy}' / 'verified.json'
+        spec = specs['serial' if arm == 'serial' else policy]
+        identity = dict(base, **spec, case=case, rate='per-owner', block=block, position=position,
+                        arm=arm, policy=policy, microbatch_policy=policy, source_receipt=str(source),
+                        alias_of=None)
+        item = _read(source)
+        matrix.check(item, identity)
+        if min(item['hbm_free_before'], item['hbm_free_after']) < base['hbm_min_free_gib'] * 2**30:
+            raise ValueError(f'HBM below the archived admission floor at {source}')
+        if arm == 'fused':
+            stage = source.with_name('fused_stages.json')
+            if item['stage_path'] != str(stage) or item['stage_sha256'] != _digest(stage):
+                raise ValueError(f'Foreign or changed stage trace for {source}')
+        records.append(compact(item))
+        records.extend(compact(dict(item, policy=name, alias_of=policy)) for name in aliases)
+    return records
+
+
+def _clock(root, session, specs, case, key):
+    name = case + '_section53_fetch_clocks.json'
+    report = _read(root / name)
+    if (report['case'] != case or report['fixture_key'] != specs['serial']['fixture_key']
+            or report['physical_npu'] != session['physical_npu'] or report['geometry'] != session['geometry']
+            or report['diagnostic_library_sha256'] != session['product_hashes']['diagnostic_library']
+            or report['origin'] != microbatch_clocks.ORIGIN or report['unit'] != 'us'
+            or set(report['blocks']) != {'1', '2'}):
+        raise ValueError(f'Foreign or incomplete clock report at {root / name}')
+    base = {k: v for k, v in session.items() if k != 'native'}
+    expected = clocks.POLICIES + (clocks.GROUP_POLICIES if key == clocks.GROUP_FIXTURE else ())
+    for block, entries in report['blocks'].items():
+        if set(entries) != set(expected):
+            raise ValueError(f'Missing clock policies for {case} block {block}')
+        receipts = {}
+        for label, row in entries.items():
+            policy = row['source_policy']
+            folder = root / case / 'clocks' / f'block{block}' / policy
+            path, trace = folder / 'verified.json', folder / 'fetch_clocks.json'
+            if (policy not in expected or row['source_receipt'] != str(path) or row['raw_trace'] != str(trace)
+                    or specs[label]['owners'] != specs[policy]['owners']):
+                raise ValueError(f'Foreign or invalid clock alias for {case} block {block} {label}')
+            if policy not in receipts:
+                item = _read(path)
+                ident = dict(base, **specs[policy], case=case, rate='per-owner', block=int(block), arm='clocks',
+                             policy=policy, microbatch_policy=policy, position=row['position'],
+                             source_receipt=str(path), raw_trace=str(trace),
+                             diagnostic_library=session['native']['products']['diagnostic_library'])
+                microbatch_clocks._check(item, ident, trace)
+                receipts[policy] = item
+            item = receipts[policy]
+            fields = ('trace_sha256', 'position', *(m + '_us' for m in microbatch_clocks.METRICS))
+            if any(row[k] != item[k] for k in fields):
+                raise ValueError(f'Original clock values differ at {path} for {label}')
+    return name, report
+
+
+def assigned_fixtures(site):
+    fixtures = inputs.fixtures('s53-full')
+    if len(fixtures) != 99 or site not in ('B16', 'B12'):
+        raise ValueError(f'Expected 99 fixtures split between B16 and B12, got {len(fixtures)} for {site}')
+    start, stop = (0, 42) if site == 'B16' else (42, 99)
+    return list(enumerate(fixtures[start:stop], start=start))
+
+
+def export_part(root, site, destination):
+    """Validate ten-call paired blocks on one physical card, then install a portable gzip atomically."""
+    root, destination = Path(root).resolve(), Path(destination).resolve()
+    site = site.upper()
+    assignments = assigned_fixtures(site)
+    session = _read(root / 'section53_session.json')
+    boot = session['boot_id']
+    if (session['test_sha'] != MEASUREMENT or session['main_sha'] != MAIN or session['experiment'] != 'section53'
+            or session['physical_npu'] != 4 or session['hbm_min_free_gib'] != 85
+            or session['geometry'] != matrix.GEOMETRY or root.name != f'section53-q4-ten-{MEASUREMENT}-npu4-{boot}'
+            or (site == 'B16') != (boot == B16_BOOT)):
+        raise ValueError(f'Archive does not match {site} NPU4 and the measurement session: {root}')
+    base = {k: v for k, v in session.items() if k != 'native'}
+    records, clocks_by_name = [], {}
+    for index, key in assignments:
+        bs, seed, mix = key
+        case = f'bs{bs}-seed{seed}-{mix}'
+        specs = prepare(key)
+        records.extend(_fixture_records(root, base, specs, index, case))
+        if key in clocks.FIXTURES:
+            name, report = _clock(root, session, specs, case, key)
+            clocks_by_name[name] = report
+    document = dict(schema='section53-site-v1', site=site, session=session, source_root=str(root),
+                    planned_fixtures=[dict(bs=bs, seed=seed, mix=mix) for _, (bs, seed, mix) in assignments],
+                    records=records, clocks=clocks_by_name)
+    payload = json.dumps(document, separators=(',', ':'), allow_nan=False).encode()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as tmp:
+        partial = Path(tmp.name)
+        try:
+            with gzip.GzipFile(fileobj=tmp, mode='wb', mtime=0, filename='') as zipped:
+                zipped.write(payload)
+            tmp.close()
+            partial.replace(destination)
+        finally:
+            partial.unlink(missing_ok=True)
+    return destination
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('root', type=Path)
+    parser.add_argument('site', choices=('B16', 'B12', 'b16', 'b12'))
+    parser.add_argument('destination', type=Path)
+    args = parser.parse_args()
+    path = export_part(args.root, args.site, args.destination)
+    print(f'RETURN_FILE={path} bytes={path.stat().st_size}')

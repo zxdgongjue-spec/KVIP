@@ -31,7 +31,9 @@ def rejected_hbm(lines, status, log):
     return total_after == total and 0 <= after < FLOOR_GIB * (1 << 30) <= before <= total
 
 
-def run(repo, root, card, boot, *, start_or_resume=False):
+def run(repo, root, card, boot, *, start_or_resume=False, after_b16_42=None):
+    if after_b16_42 and (card != 4 or not re.fullmatch(r'[0-9a-f]{40}', after_b16_42)):
+        raise ValueError('B12 fixtures 43–99 require physical NPU4 and a full controller commit SHA')
     manifest = root / 'section53_session.json'
     if manifest.exists():
         session = json.loads(manifest.read_text())
@@ -45,14 +47,17 @@ def run(repo, root, card, boot, *, start_or_resume=False):
         sys.exit(f'No prior section 5.3 measurement on this card and boot: {root}')
     env = dict(os.environ, PEER_G2_WORK=str(root.parent.parent), RAGGED_MIN_FREE_GIB=str(FLOOR_GIB))
     env.setdefault('RAGGED_HBM_WAIT_S', '21600')
+    controller = after_b16_42 or MEASUREMENT
+    mode = 's53-b12-57' if after_b16_42 else 's53-full'
+    log = root / ('s53-43-99-run.log' if after_b16_42 else 'run.log')
     with tempfile.TemporaryFile() as script:
-        subprocess.run(['git', '-C', str(repo), 'show', f'{MEASUREMENT}:{LAUNCHER}'], stdout=script, check=True)
+        subprocess.run(['git', '-C', str(repo), 'show', f'{controller}:{LAUNCHER}'], stdout=script, check=True)
         while True:
             script.seek(0)
             trailer = deque(maxlen=2)
             # A separate process group lets a stop request reach this replay's shell and
             # controller only. The pinned controller takes care of its KVAF and worker children.
-            with subprocess.Popen(['bash', '-s', '--', str(repo), MEASUREMENT, str(card), 's53-full'],
+            with subprocess.Popen(['bash', '-s', '--', str(repo), controller, str(card), mode],
                                   stdin=script, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
                                   start_new_session=True, universal_newlines=True) as proc:
                 def stop(signum, frame):
@@ -71,7 +76,7 @@ def run(repo, root, card, boot, *, start_or_resume=False):
                 finally:
                     for s, previous in old_handlers.items():
                         signal.signal(s, previous)
-            if not rejected_hbm(trailer, status, root / 'run.log'):
+            if not rejected_hbm(trailer, status, log):
                 return status if status >= 0 else 128 - status
             print('RETRY_HBM rejected_current_graph=1 reuse_verified=1 '
                   f'physical_NPU={card} required_GiB={FLOOR_GIB}', flush=True)
@@ -84,9 +89,12 @@ if __name__ == '__main__':
     parser.add_argument('repo', type=Path)
     parser.add_argument('card', type=int, choices=range(8))
     parser.add_argument('--start-or-resume', action='store_true',
-                        help='Start the full matrix if this card has no session on the current boot')
+                        help='Start the requested matrix if this card has no session on the current boot')
+    parser.add_argument('--after-b16-42', metavar='CONTROLLER_SHA',
+                        help='Run full-matrix inputs 43–99 on B12 NPU4, with the original measurement revision')
     args = parser.parse_args()
     work = Path(os.environ.get('PEER_G2_WORK', DEFAULT_WORK)).resolve()
     boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     folder = work / 'peer-baseline' / f'section53-q4-ten-{MEASUREMENT}-npu{args.card}-{boot}'
-    sys.exit(run(args.repo.resolve(), folder, args.card, boot, start_or_resume=args.start_or_resume))
+    sys.exit(run(args.repo.resolve(), folder, args.card, boot, start_or_resume=args.start_or_resume,
+                 after_b16_42=args.after_b16_42))

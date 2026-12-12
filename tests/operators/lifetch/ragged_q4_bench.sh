@@ -11,8 +11,8 @@ case "$mode" in
     pilot|full) study=microbatch-q4-ten ;;
     direction) study=de-direction-q4-ten ;;
     direction-mixed) study=mixed-direction-q4-ten ;;
-    s53-figure|s53-pilot|s53-full) study=section53-q4-ten ;;
-    *) echo "Expected mode ragged, pilot, full, direction, direction-mixed, s53-figure, s53-pilot or s53-full, got: $mode" >&2; exit 2 ;;
+    s53-figure|s53-pilot|s53-full|s53-b12-57) study=section53-q4-ten ;;
+    *) echo "Unknown replay mode: $mode" >&2; exit 2 ;;
 esac
 # An optional card pair uses the same measurement checkout as a single-card run.
 cards=${5:-}
@@ -20,6 +20,14 @@ repo=$(cd "$repo" && pwd)
 native=1ad360fc8460334e1f1ffc28825ac84d9060f848
 sdk_rev=cd93420bf68ac229aeee98d908a6f8ceddb6f0f8
 launcher=$(git -C "$repo" rev-parse --verify "$launcher^{commit}")
+controller=$launcher
+if [[ $mode == s53-b12-57 ]]; then
+    [[ $card == 4 ]] || { echo "B12 fixtures 43–99 require physical NPU4" >&2; exit 2; }
+    # Keep B16's measurement checkout, native artifacts and receipt identity.
+    # Only the controller selecting the remaining global fixture indices changes.
+    launcher=ed43259d8b1ef4e87ab3099228d81bd3bb486232
+    git -C "$repo" cat-file -e "$launcher^{commit}"
+fi
 section53_original=afeb4d302a615d6458c46c38dc9b70baf759e142
 if [[ -n "$cards" ]]; then
     [[ $mode == s53-full || $mode == s53-pilot ]] && [[ $cards =~ ^([0-7]),([0-7])$ ]] || {
@@ -45,7 +53,9 @@ else
     flock -n 9 || { echo "NPU$card is running another replay; choose another card or resume later." >&2; exit 1; }
 fi
 log=$out/run.log
-if [[ -n "$cards" ]]; then
+if [[ $mode == s53-b12-57 ]]; then
+    log="$out/s53-43-99-run.log"
+elif [[ -n "$cards" ]]; then
     log="$out/$mode-cards-$cards-run.log"
 fi
 printf 'RESULT_ROOT=%s\nRUN_LOG=%s\n' "$out" "$log"
@@ -434,10 +444,19 @@ elif [[ $mode == direction ]]; then
 elif [[ $mode == s53-* ]]; then
     export RAGGED_MIN_FREE_GIB=${RAGGED_MIN_FREE_GIB:-85}
     shard_args=()
-    if [[ -n "$cards" ]]; then
+    driver="$support/section53_matrix.py"
+    if [[ $mode == s53-b12-57 ]]; then
+        mode=s53-full
+        shard_args=(--after-b16-42)
+        mkdir -p "$out/fixtures-43-99/control"
+        driver="$out/fixtures-43-99/control/section53_matrix.py"
+        git -C "$repo" show "${controller}:tests/operators/lifetch/support/section53_matrix.py" > "$driver.tmp"
+        mv "$driver.tmp" "$driver"
+        printf 'CONTROLLER_SHA=%s MEASUREMENT_SHA=%s\n' "$controller" "$launcher"
+    elif [[ -n "$cards" ]]; then
         shard_args=(--cards "$cards" --controller-revision "$launcher")
     fi
-    "$PYTHON" -B "$support/section53_matrix.py" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk" "${shard_args[@]}"
+    "$PYTHON" -B "$driver" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk" "${shard_args[@]}"
 elif [[ $mode == direction-mixed ]]; then
     "$PYTHON" -B "$support/direction_mixed.py" "$mode" --root "$out" --card "$card" --kvaf-root "$sdk"
 else
