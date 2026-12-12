@@ -23,7 +23,7 @@ def _archive(directory, index, boot=None):
     boot = boot or (export.B16_BOOT if index < 42 else 'b12-boot')
     root = directory / f'section53-q4-ten-{export.MEASUREMENT}-npu4-{boot}'
     base = dict(experiment='section53', test_sha=export.MEASUREMENT, main_sha=export.MAIN, physical_npu=4,
-                host='host', boot_id=boot, geometry=export.matrix.GEOMETRY, hbm_min_free_gib=85,
+                device=0, host='host', boot_id=boot, geometry=export.matrix.GEOMETRY, hbm_min_free_gib=85,
                 cpu_binding=[], products_provider='provider', product_hashes={'li_v2_provider':'hash'})
     session = dict(base, native={'products': {'fused_library': 'production'}})
     atomic_json(root / 'section53_session.json', session)
@@ -71,6 +71,55 @@ def test_three_sites_skip_partial_b20_fixture_and_retain_global_indices(tmp_path
     assert {r['mix'] for r in doc['records']} == {'shuffled', 'uniform', 'short_high'}
     with pytest.raises(ValueError, match='session'):
         export.export_part(root, 'B24', dest, three_sites=True)
+
+
+def test_b20_missing_session_recovers_only_from_all_original_receipts(tmp_path):
+    for index in range(42, 45):
+        root, _ = _archive(tmp_path, index, export.B20_BOOT)
+    manifest = root / 'section53_session.json'
+    original = json.loads(manifest.read_text())
+    original.pop('native')
+    dest = tmp_path / 'B20.json.gz'
+    manifest.unlink()
+    export.export_part(root, 'B20', dest, three_sites=True)
+    payload = dest.read_bytes()
+    doc = json.loads(gzip.decompress(payload))
+    assert doc['session_source'] == 'verified_receipts' and doc['session'] == original
+    assert len(doc['records']) == 66 and len({r['source_receipt'] for r in doc['records']}) == 56
+    assert not manifest.exists()
+    with pytest.raises(FileNotFoundError, match='section53_session.json'):
+        export.export_part(root, 'B20', dest)
+    path = root / 'bs16-seed11-short_high/block2/fused-native/verified.json'
+    item = json.loads(path.read_text())
+    for delta in (dict(device=1), dict(cpu_binding=['taskset']), dict(product_hashes={'li_v2_provider': 'other'}),
+                  dict(hbm_free_before=84*2**30), dict(stage_sha256='tampered')):
+        atomic_json(path, dict(item, **delta))
+        with pytest.raises(ValueError):
+            export.export_part(root, 'B20', dest, three_sites=True)
+    path.unlink()
+    with pytest.raises(FileNotFoundError, match='verified.json'):
+        export.export_part(root, 'B20', dest, three_sites=True)
+    assert dest.read_bytes() == payload and not manifest.exists()
+
+
+def test_b20_never_overrides_bad_manifest_or_missing_identity(tmp_path):
+    root, _ = _archive(tmp_path, 42, export.B20_BOOT)
+    manifest = root / 'section53_session.json'
+    dest = tmp_path / 'B20.json.gz'
+    manifest.write_text('{')
+    with pytest.raises(json.JSONDecodeError):
+        export.export_part(root, 'B20', dest, three_sites=True)
+    manifest.unlink()
+    path = root / 'bs12-seed47-shuffled/block1/serial-native/verified.json'
+    item = json.loads(path.read_text())
+    item.pop('cpu_binding')
+    atomic_json(path, item)
+    with pytest.raises(ValueError, match='Incomplete B20'):
+        export.export_part(root, 'B20', dest, three_sites=True)
+    path.unlink()
+    with pytest.raises(FileNotFoundError, match='B20 NPU4.*verified.json'):
+        export.export_part(root, 'B20', dest, three_sites=True)
+    assert not dest.exists()
 
 
 def test_fast_export_skips_pruned_arms_and_keeps_full_control(tmp_path, monkeypatch):

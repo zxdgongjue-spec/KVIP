@@ -35,6 +35,8 @@ def compact(r):
               'graph_calls', 'graph_event_us', 'correctness', *METRICS)
     item = {k: r[k] for k in fields}
     item['alias_of'] = r.get('alias_of')
+    if r.get('evidence') == 'check_log':
+        item.update(evidence='check_log', log_line=r['log_line'])
     if r['arm'] == 'fused':
         item.update({k: r[k] for k in (*ACTIVE_TIMES, 'stage_path', 'stage_sha256')})
         misses = r['row_misses']
@@ -106,7 +108,8 @@ def publish(root, records, mode, status, jobs, *, fast=False):
                 pct = 100 * avg[0] / ref
                 outcomes[left, right].append((direction, avg))
             active = None
-            if avg is not None and left[0] == right[0] == 'fused':
+            if (avg is not None and left[0] == right[0] == 'fused'
+                    and all(cells[b, arm].get('evidence') != 'check_log' for b in (1, 2) for arm in (left, right))):
                 active = tuple(mean(cells[b, left][k] - cells[b, right][k] for b in (1, 2)) for k in ACTIVE_TIMES)
             pairs_json.append(dict(bs=bs, mix=mix, seed=seed, reference=list(left), candidate=list(right),
                                    block_deltas_us=deltas, mean_delta_us=avg, graph_gain_pct=pct,
@@ -132,13 +135,19 @@ def publish(root, records, mode, status, jobs, *, fast=False):
             clock_files.append(name)
     physical = sum(r['alias_of'] is None for r in observed)
     details, note = {}, []
+    logged = sum(r.get('evidence') == 'check_log' and r['alias_of'] is None for r in observed)
+    if logged:
+        details.update(log_only_graphs=logged)
+        note.extend([f'其中 {logged} 张图使用 B20 物理卡 4 第 43～45 组的 CHECK 日志，精度为 0.001 µs。'
+                     '行序、复用策略和 miss 分母按原输入重建，逐项核对实测 GET 总数。'
+                     '缺失的行级时间以 — 标注，原始事件与阶段哈希留空。', ''])
     if fast:
         details.update(plan='fast', pair_coverage=coverage)
         full = sum(arms == ARMS for arms in arms_by_case.values())
-        note = [f'精简方案保留每组的 LI-v2 强串行及 {", ".join(CORE)} 六种融合行序。'
+        note.extend([f'精简方案保留每组的 LI-v2 强串行及 {", ".join(CORE)} 六种融合行序。'
                 f'其中 {full}/{len(keys)} 组测全部十种融合行序。'
                 '表中分母为该对策略共同计划的输入数。未测项不计入均值。'
-                '不同覆盖范围的均值不能直接排名，请在共同输入上比较配对差。', '']
+                '不同覆盖范围的均值不能直接排名，请在共同输入上比较配对差。', ''])
     atomic_json(json_path, dict(mode=mode, status=status, expected_inputs=len(keys), complete_inputs=complete,
                                 independent_graph_measurements=physical, delta_metrics=METRICS,
                                 active_delta_metrics=ACTIVE_TIMES, planned_fixtures=planned, **details,
@@ -149,7 +158,7 @@ def publish(root, records, mode, status, jobs, *, fast=False):
         f'共取得 {physical} 张独立计时图，另有 {len(records)-physical} 条策略因行序完全相同而复用回执。', '',
         *note,
         '整图取一次设备 event 覆盖的十调用图，用总时长除以十。融合 LI 从首次打分到全批分数就绪，'
-        '尾部从分数就绪到收尾完成；两者由单独的诊断图测得。串行使用 LI-v2，尾部为 LIDU 与 GET。'
+        '尾部从分数就绪到收尾完成。两者由单独的诊断图测得。串行使用 LI-v2，尾部为 LIDU 与 GET。'
         '时间单位均为 µs/调用。排序在主机捕图前完成。', '',
         'arrival 为原始到达顺序。native 将需补取行提前，分区内保持原序。short 按长度升序，'
         'miss 按预计 GET 量优先，joint 在长度相同时优先补取量大的请求。group_reverse 用于检验'
@@ -175,7 +184,7 @@ def publish(root, records, mode, status, jobs, *, fast=False):
                  '均值', '回执来源 1 / 2'], absolute), '',
         '全批实际 miss 率为实测 GET 数除以各行四个 Q 的 TopK 并集之和。JSON 中的 input_owners 保留'
         '原始到达序，owners 给出执行序，row_misses 给出同序各行的实际补取量，round_gets 按连续四行求和。'
-        '每轮 GET 数表示需求量；实际在途量取决于 GET 何时提交和回收。'
+        '每轮 GET 数表示需求量。实际在途量取决于 GET 何时提交和回收。'
         f'回执路径和所有逐组配对见[原始记录]({json_path.name})。', '',
     ]
     if clock_files:

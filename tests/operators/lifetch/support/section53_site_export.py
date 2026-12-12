@@ -27,6 +27,28 @@ def _read(path):
     return json.loads(path.read_text())
 
 
+def _b20_receipt_session(root, first_key):
+    """Seed the identity from one required receipt. _fixture_records verifies every arm against it."""
+    bs, seed, mix = first_key
+    source = root / f'bs{bs}-seed{seed}-{mix}' / 'block1/serial-native/verified.json'
+    try:
+        item = _read(source)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f'B20 NPU4 fixtures 43–45: missing section53_session.json and required receipt {source}. '
+            'Check the original B20 archive mount and PEER_G2_WORK.'
+        ) from exc
+    fields = ('experiment', 'test_sha', 'main_sha', 'physical_npu', 'device', 'host', 'boot_id',
+              'geometry', 'hbm_min_free_gib', 'products_provider', 'product_hashes', 'cpu_binding')
+    if any(item.get(k) is None for k in fields):
+        raise ValueError(f'Incomplete B20 session identity at {source}')
+    # B20's original singleton mapping was ACL index 0 -> physical NPU4.
+    if (item['device'] != 0 or not item['host'] or not item['products_provider']
+            or not item['product_hashes'].get('li_v2_provider') or not isinstance(item['cpu_binding'], list)):
+        raise ValueError(f'Invalid B20 session identity at {source}')
+    return {k: item[k] for k in fields}
+
+
 def _fixture_records(root, base, specs, ordinal_index, case, key, *, fast):
     records = []
     for block, position, arm, policy, aliases in planned_schedule(specs, ordinal_index, key, fast=fast):
@@ -105,7 +127,15 @@ def export_part(root, site, destination, *, three_sites=False, fast=False):
     if fast and (site != 'B24' or not three_sites):
         raise ValueError('The fast plan is only available for B24 fixtures 46–99')
     assignments = assigned_fixtures(site, three_sites=three_sites)
-    session = _read(root / 'section53_session.json')
+    manifest = root / 'section53_session.json'
+    recovered = False
+    try:
+        session = _read(manifest)
+    except FileNotFoundError:
+        if not (three_sites and site == 'B20') or manifest.is_symlink():
+            raise
+        session = _b20_receipt_session(root, assignments[0][1])
+        recovered = True
     boot = session['boot_id']
     if (session['test_sha'] != MEASUREMENT or session['main_sha'] != MAIN or session['experiment'] != 'section53'
             or session['physical_npu'] != 4 or session['hbm_min_free_gib'] != 85
@@ -126,6 +156,8 @@ def export_part(root, site, destination, *, three_sites=False, fast=False):
     document = dict(schema='section53-site-v1', site=site, session=session, source_root=str(root),
                     planned_fixtures=[dict(bs=bs, seed=seed, mix=mix) for _, (bs, seed, mix) in assignments],
                     records=records, clocks=clocks_by_name)
+    if recovered:
+        document['session_source'] = 'verified_receipts'
     if fast:
         document['plan'] = 'fast'
     payload = json.dumps(document, separators=(',', ':'), allow_nan=False).encode()

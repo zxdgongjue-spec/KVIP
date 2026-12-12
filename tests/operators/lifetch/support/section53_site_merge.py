@@ -119,13 +119,19 @@ def _primary(comparisons, assigned):
     return summary
 
 
-def merge_parts(first, second, destination, *, third=None):
+def merge_parts(first, second, destination, *, third=None, b20_check_log=False):
     """Publish same-card pairs, retaining the original global fixture order."""
     parts = {}
     filenames = (first, second) if third is None else (first, second, third)
-    for filename in filenames:
+    if b20_check_log and third is None:
+        raise ValueError('B20 CHECK log recovery requires both B16 and B24 exports')
+    for i, filename in enumerate(filenames):
         data = Path(filename).read_bytes()
-        part = json.loads(gzip.decompress(data))
+        if b20_check_log and i == 1:
+            from section53_b20_log import read_b20_log
+            part = read_b20_log(data)
+        else:
+            part = json.loads(gzip.decompress(data))
         parts[part['site']] = (part, hashlib.sha256(data).hexdigest())
     if third is None:
         peers = set(parts).intersection(REMAINING_SITES)
@@ -150,9 +156,14 @@ def merge_parts(first, second, destination, *, third=None):
         fast_site = fast and site == 'B24'
         if part.get('plan', 'full') != ('fast' if fast_site else 'full'):
             raise ValueError(f'Unexpected measurement plan for {site}')
-        _validate(part, assigned[site], ordinal, fast=fast_site)
+        # read_b20_log has already matched every line to the complete physical
+        # schedule. Ordinary bundles always require original event receipts.
+        if not (b20_check_log and site == 'B20'):
+            _validate(part, assigned[site], ordinal, fast=fast_site)
         session = part['session']
         site_info[site] = dict(source_root=part['source_root'], session=session, export_sha256=digest)
+        if 'session_source' in part:
+            site_info[site]['session_source'] = part['session_source']
         for key in assigned[site]:
             source_map[key] = dict(site=site, physical_npu=4, fixture_ordinal=ordinal[key])
         for name, doc in part['clocks'].items():
@@ -201,6 +212,9 @@ if __name__ == '__main__':
     parser.add_argument('second', type=Path)
     parser.add_argument('third', type=Path, nargs='?')
     parser.add_argument('destination', type=Path)
+    parser.add_argument('--b20-check-log', action='store_true',
+                        help='Read original B20 console output as the second input instead of an archive')
     args = parser.parse_args()
-    result, report = merge_parts(args.first, args.second, args.destination, third=args.third)
+    result, report = merge_parts(args.first, args.second, args.destination, third=args.third,
+                                 b20_check_log=args.b20_check_log)
     print(f'RESULTS={result.resolve()}\nREPORT={report.resolve()}')

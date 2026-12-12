@@ -84,6 +84,24 @@ if (( ! archive_only )); then
     "$py" -B -u "$job/$entry/section53_resume.py" "$repo" 4 --start-or-resume "$resume_option" "$rev" "${resume_args[@]}"
 fi
 root="$work/peer-baseline/section53-q4-ten-$measurement-npu4-$boot"
+if [[ $site == B20-export ]]; then
+    anchor="$root/bs12-seed47-shuffled/block1/serial-native/verified.json"
+    manifest="$root/section53_session.json"
+    if [[ ! -e $manifest && ! -L $manifest && ! -e $anchor && ! -L $anchor ]]; then
+        log="$work/B20-section53-card4.KzrXU8/run.log"
+        current_boot=unknown
+        if [[ -r /proc/sys/kernel/random/boot_id ]]; then
+            current_boot=$(</proc/sys/kernel/random/boot_id)
+        fi
+        printf 'B20_ARCHIVE_NOT_VISIBLE current_boot=%s source_boot=%s\nARCHIVE=%s\n' \
+            "$current_boot" "$boot" "$root" >&2
+        if [[ ! -s $log ]]; then
+            echo "Original B20 log also unavailable at $log. Keep the existing CHECK log on A. No NPU replay." >&2
+            exit 3
+        fi
+        exec "$py" -B "$job/$entry/support/section53_b20_log.py" "$log" "$work/B20-NPU4-s53-43-45-log-only"
+    fi
+fi
 "$py" -B "$job/$entry/support/section53_site_export.py" "$root" "${site%%-*}" "$bundle" "${export_args[@]}"
 test -s "$bundle"
 for suffix in -fast ''; do
