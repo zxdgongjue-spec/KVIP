@@ -169,7 +169,7 @@ def compare_producer_stages(base_reports, candidate_reports):
 
 
 def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=(), fetch=None,
-                      score_shards=None, gather_stamps=None):
+                      score_shards=None, gather_stamps=None, round_release_ticks=None):
     if not isinstance(batch_per_round, (int, np.integer)) or batch_per_round <= 0 or not len(counts):
         raise ValueError("Invalid score round geometry")
     if not math.isfinite(graph_us) or graph_us <= 0:
@@ -183,6 +183,12 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
         raise ValueError("Invalid LI/Post device timestamps")
     if bool(ccu_profiles) == (fetch is not None):
         raise ValueError("Each diagnostic arm must supply either CCU profiles or Fetch receipts")
+    if round_release_ticks is not None:
+        releases = np.asarray(round_release_ticks)
+        if (not ccu_profiles or releases.shape != (len(ccu_profiles),)
+                or not np.issubdtype(releases.dtype, np.integer) or np.any(releases <= 0)):
+            raise ValueError("Expected one positive round release cycle per CCU GET node")
+    stages = _producer_stages(raw, batch_per_round, score_shards, gather_stamps)
 
     origin = int(score_begin.min())
     def mark(first, last, column, reduction=max):
@@ -238,7 +244,7 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
         if np.any(raw[:, :, 5] != 0):
             raise ValueError("CCU export unexpectedly recorded an AIV Fetch completion")
         expected_begin = 0
-        for begin, end, profiles in ccu_profiles:
+        for index, (begin, end, profiles) in enumerate(ccu_profiles):
             if begin != expected_begin or not begin < end <= len(counts) or len(profiles) != 1:
                 raise ValueError("CCU graph profile does not cover its requested row block")
             expected_begin = end
@@ -250,16 +256,31 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
             done = int(p["kernel_finish_cycle"]) - origin
             # commitDone is the last stamp of each Post lane before its mixed kernel returns.
             last_post_mark = mark(begin, end, 6)
-            if (int(c["reads"]) != reads or int(p["active_requests"]) != reads or start < last_post_mark
+            publish_bound = last_post_mark
+            if round_release_ticks is not None:
+                # The last Q1 writer stamps just before setting ready. Other writers can
+                # sample their Gather return or finish installing the row after release.
+                writer_starts = (raw[begin:end, 1, 3] if gather_stamps is None
+                                 else np.asarray(gather_stamps)[begin:end, 0])
+                publish_bound = int(releases[index]) - origin
+                if publish_bound < int(writer_starts.max()) - origin:
+                    raise ValueError(f"Round release precedes descriptor production for rows [{begin}, {end})")
+            if (int(c["reads"]) != reads or int(p["active_requests"]) != reads or start < publish_bound
                     or (nodes and start < nodes[-1]["get_done_tick"]) or resolved < start
                     or done <= resolved or done - resolved != int(c["device_ccu_cycles"])):
                 raise ValueError(f"Invalid CCU resolver/consumer evidence for rows [{begin}, {end})")
-            nodes.append(dict(row_begin=begin, row_end=end, reads=reads, kind="ccu",
-                              producer_last_stamp_tick=last_post_mark,
-                              get_start_tick=start, resolver_stage1_end_tick=resolved,
-                              get_done_tick=done, resolver_stage1_ticks=resolved - start,
-                              stage1_end_to_join_stamp_ticks=done - resolved,
-                              producer_stamp_to_resolver_start_ticks=start - last_post_mark))
+            node = dict(row_begin=begin, row_end=end, reads=reads, kind="ccu",
+                        producer_last_stamp_tick=last_post_mark,
+                        get_start_tick=start, resolver_stage1_end_tick=resolved,
+                        get_done_tick=done, resolver_stage1_ticks=resolved - start,
+                        stage1_end_to_join_stamp_ticks=done - resolved,
+                        producer_stamp_to_resolver_start_ticks=start - publish_bound)
+            if round_release_ticks is not None:
+                node["round_release_tick"] = publish_bound
+                node["round_release_to_resolver_start_ticks"] = start - publish_bound
+            if "missions" in c and "reads_per_mission" in c:
+                node.update(active_ccu_workers=int(c["missions"]), wave_reads=int(c["reads_per_mission"]))
+            nodes.append(node)
         if expected_begin != len(counts):
             raise ValueError("CCU graph profile row blocks are incomplete")
 
@@ -287,7 +308,7 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
         node["producer_overlap"] = intersections
     last_post = max(block["last_post_tick"] for block in rounds)
     last_get = max(node["get_done_tick"] for node in nodes)
-    return dict(producer_stages=_producer_stages(raw, batch_per_round, score_shards, gather_stamps),
+    return dict(producer_stages=stages,
                 stage_meaning=dict(score_envelope_ticks="earliest active ScoreRange start to latest ScoreRange end for the row, shared by Qs",
                                    ready_to_post_ticks="observed score-ready stamp to this Post lane starting selection, including scheduling",
                                    topk_ticks="selection start through selected-ID write and wait",
@@ -319,6 +340,9 @@ def print_diagnostic(arm, report):
             phases = (f"producer_last_stamp={node['producer_last_stamp_tick']} "
                       f"resolver_start={node['get_start_tick']} stage1_end={node['resolver_stage1_end_tick']} "
                       f"post_join_stamp={node['get_done_tick']}")
+            if "round_release_tick" in node:
+                phases += (f" round_ready_store_lower_bound={node['round_release_tick']} "
+                           f"release_stamp_to_resolver={node['round_release_to_resolver_start_ticks']}")
         else:
             phases = (f"first_submit_phase={node['get_start_tick']} "
                       f"last_observed_cq_poll_end={node['last_observed_cq_poll_end_tick']} "

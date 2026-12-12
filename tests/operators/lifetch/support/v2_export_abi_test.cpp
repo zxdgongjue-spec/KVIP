@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <condition_variable>
@@ -17,6 +18,7 @@ unsigned reserve = 0;
 unsigned resetFirst = 0, resetRows = 0;
 unsigned launchedFirst = 0, launchedEnd = 0;
 bool resetIssued = false;
+bool launchedPerRound = false;
 void* resetCountTable = nullptr;
 }
 
@@ -48,6 +50,8 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2(
     assert(lifetchv2::MakeRoundSchedule(batch, round, cubes, post, schedule, reserved));
     assert(schedule.ScoreCores(0) == 32);
     assert(schedule.ScoreCores(1) == (reserved == 4 ? 22 : 24));
+    launchedPerRound = (endRound & lifetchv2::kPerRoundGather) != 0;
+    endRound &= ~lifetchv2::kPerRoundGather;
     assert(firstRound < endRound && endRound <= schedule.RoundCount());
     if (resetCountTable) {
         assert(resetIssued == (firstRound == 0));
@@ -98,6 +102,7 @@ inline void asc_threadfence_block() { asc_threadfence(); }
 inline void asc_syncthreads() { if (barrier) barrier->wait(); }
 template<class T> T asc_ldcg(T* p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
 template<class T> void asc_stcg(T* p, T v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
+template<class T> void asc_stwt(T* p, T v) { asc_stcg(p, v); }
 template<class T> T asc_atomic_add(T* p, T v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
 template<class T> T asc_atomic_or(T* p, T v) { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
 template<class T> T asc_atomic_cas(T* p, T expected, T next) {
@@ -108,6 +113,10 @@ constexpr int PIPE_ALL = 0;
 template<int> void PipeBarrier() {}
 
 namespace AscendC {
+inline uint64_t GetSystemCycle() {
+    static std::atomic<uint64_t> ticks{100};
+    return ticks.fetch_add(1);
+}
 template<class T> struct LocalTensor {
     T* data;
     T* GetPhyAddr() const { return data; }
@@ -166,7 +175,8 @@ void CheckUnorderedExport() {
         total = 0;
     };
     auto plan = [&](unsigned row) { return state + row * kStateWords + kGatherPrefixLine * kPostWords; };
-    auto run = [&](unsigned row, unsigned count, unsigned groups, uint32_t error = 0) {
+    auto run = [&](unsigned row, unsigned count, unsigned groups, uint32_t error = 0,
+                   uint64_t* ready = nullptr, bool traced = false) {
         std::array<uint32_t, 8> tokens, slots, scratch{};
         for (unsigned i = 0; i < tokens.size(); ++i) {
             tokens[i] = 128 * row + i;
@@ -176,6 +186,7 @@ void CheckUnorderedExport() {
         const bool overflow = BuildFollowerRow(gather, state, tokens.data(), slots.data(), row, rows,
             row, row * 100, 1, nullptr, count, error, groups, nullptr, true,
             AscendC::LocalTensor<uint32_t>{scratch.data()}, true);
+        FinishExportRound(state, groups, ready, traced, AscendC::LocalTensor<uint32_t>{scratch.data()});
         runConcurrentLanes = false;
         return overflow;
     };
@@ -234,6 +245,22 @@ void CheckUnorderedExport() {
     for (unsigned row : {2U, 3U, 1U, 0U}) assert(!run(row, 0, rows));
     check({0, 0, 0, 0});
 
+    for (bool traced : {false, true}) {
+        for (bool failed : {false, true}) {
+            reset();
+            uint64_t signal[2]{};
+            assert(!run(1, 0, rows, 0, signal, traced));
+            assert(!run(2, 7, rows, 0, signal, traced));
+            assert(!run(3, 2, rows, failed ? 1 : 0, signal, traced));
+            assert(!signal[0] && !signal[1] && !total);
+            assert(!run(0, 3, rows, 0, signal, traced));
+            assert(signal[0] == 1 && (signal[1] != 0) == traced);
+            assert(total == (failed ? 0 : 12));
+            if (!failed) check(counts);
+            else assert(plan(3)[ExportState] == ExportFailed && plan(0)[ExportState] == ExportFailed);
+        }
+    }
+
     // Both overflow and an upstream error poison the chunk. Prior committed
     // rows stay inside the reserved storage. Later rows issue no writes.
     for (bool upstream : {false, true}) {
@@ -262,8 +289,45 @@ void CheckUnorderedExport() {
     }
 }
 
+void CheckPersistentRounds() {
+    constexpr unsigned rows = 5, capacity = 4 * 2048, rounds = 3;
+    const std::array<unsigned, rows> counts{2048, 2017, 0, 0, 513};
+    std::array<uint32_t, rows * kStateWords> state{};
+    std::array<std::array<uint32_t, capacity>, rounds> indices{}, offsets{}, dst{};
+    std::array<uint64_t, rounds> signal{};
+    std::array<uint32_t, rounds> totals{};
+    std::array<uint32_t, 2048> tokens{}, slots{};
+    for (unsigned i = 0; i < tokens.size(); ++i) tokens[i] = slots[i] = i;
+    for (unsigned r = 0; r < rounds; ++r) {
+        const unsigned first = 2 * r, n = std::min(2U, rows - first);
+        lifetchv2::GatherBindings g{uintptr_t(indices[r].data()), uintptr_t(offsets[r].data()),
+            uintptr_t(dst[r].data()), uintptr_t(&totals[r]), capacity, 1, 0, 16};
+        auto roundState = state.data() + first * kStateWords;
+        uint32_t prefix = 0, total = 0;
+        for (unsigned local = 0; local < n; ++local) {
+            const unsigned row = first + local;
+            uint32_t scratch[8]{};
+            AscendC::LocalTensor<uint32_t> work{scratch};
+            assert(!BuildFollowerRow(g, roundState, tokens.data(), slots.data(), local, n, row,
+                row * 2048, 1, nullptr, counts[row], 0, n, n == 1 ? &prefix : nullptr, true, work));
+            FinishExportRound(roundState, n, &signal[r], false, work);
+            assert(signal[r] == (local + 1 == n));
+            for (unsigned i = 0; i < counts[row]; ++i) {
+                assert(indices[r][total + i] == row * 16 + i / 128);
+                assert(offsets[r][total + i] == (i % 128) * 656);
+                assert(dst[r][total + i] == row * 2048 + i);
+            }
+            total += counts[row];
+        }
+        assert(signal[r] == 1 && totals[r] == total);
+        for (unsigned future = r + 1; future < rounds; ++future)
+            assert(!signal[future] && !totals[future]);
+    }
+}
+
 int main() {
     CheckUnorderedExport();
+    CheckPersistentRounds();
     int binding = 0, descriptor = 0, transport = 0;
     auto invoke = [&](auto launch, void* gather, void* fetch, unsigned lanes) {
         return launch(nullptr, &binding, gather, nullptr, nullptr, nullptr, nullptr, nullptr,
@@ -356,6 +420,29 @@ int main() {
     // The same process can still run an independent middle range afterward.
     assert(!partition(20, 2, 1) && resetFirst == 8 && resetRows == 4 && resetCountTable == nullptr);
 
+    // Five logical rounds (one short tail) get independent count resets and
+    // remain inside one MIX. Legacy range launches keep their kernel ABI.
+    std::array<uint32_t, 5> persistentCounts;
+    persistentCounts.fill(77);
+    std::array<uint64_t, 19> countPointers{};
+    for (unsigned round = 0; round < persistentCounts.size(); ++round)
+        countPointers[round * 4] = reinterpret_cast<uintptr_t>(&persistentCounts[round]);
+    lifetchv2::RoundExportBinding roundBindings[5]{};
+    auto persistent = [&](void* table, void* counts, void* fetch = nullptr) {
+        return lifetch_v2_launch_model_export_persistent(nullptr, &binding, table, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, 0, 0, 2, 19, 4, 131072, 32, 16, fetch, 0, counts);
+    };
+    auto beforeReset = resets, beforeLaunch = launches;
+    assert(!launchedPerRound && !persistent(roundBindings, countPointers.data()));
+    assert(launchedPerRound && launchedFirst == 0 && launchedEnd == 5);
+    assert(resets == beforeReset + 1 && launches == beforeLaunch + 1 && resetRows == 19);
+    for (auto count : persistentCounts) assert(count == 0);
+    assert(persistent(nullptr, countPointers.data()) == ACL_ERROR_INVALID_PARAM);
+    assert(persistent(roundBindings, nullptr) == ACL_ERROR_INVALID_PARAM);
+    assert(persistent(reinterpret_cast<char*>(roundBindings) + 1, countPointers.data()) == ACL_ERROR_INVALID_PARAM);
+    assert(persistent(roundBindings, reinterpret_cast<char*>(countPointers.data()) + 1) == ACL_ERROR_INVALID_PARAM);
+    assert(persistent(roundBindings, countPointers.data(), &transport) == ACL_ERROR_INVALID_PARAM);
+
     using namespace lifetchv2;
     constexpr unsigned batch = 3;
     std::array<uint32_t, batch * kStateWords> state{};
@@ -365,10 +452,12 @@ int main() {
     uint32_t token[] = {129, 255}, slots[] = {1, 2};
     GatherBindings gather{uintptr_t(indices.data()), uintptr_t(offsets.data()), uintptr_t(output.data()),
                           uintptr_t(&total), 3, 2, 1, 4};
-    auto row = [&](unsigned r, unsigned count, unsigned finals, bool single) {
-        return BuildFollowerRow(gather, state.data(), token, slots, r, batch,
+    auto row = [&](unsigned r, unsigned count, unsigned finals, bool single, uint64_t* ready = nullptr) {
+        const auto overflow = BuildFollowerRow(gather, state.data(), token, slots, r, batch,
             r, r * 64, 2, nullptr, count, 0, finals, single ? &localPrefix : nullptr, true,
             AscendC::LocalTensor<uint32_t>{scratch.data()});
+        FinishExportRound(state.data(), finals, ready, ready != nullptr, AscendC::LocalTensor<uint32_t>{scratch.data()});
+        return overflow;
     };
     auto check = [&](unsigned r, unsigned at, unsigned count, ExportRowState ready) {
         auto plan = state.data() + r * kStateWords + kGatherPrefixLine * kPostWords;
@@ -392,6 +481,21 @@ int main() {
         check(r, 0, 0, ExportReady);
     }
     assert(total == 0);
+
+    for (bool single : {true, false}) {
+        for (unsigned count : {0U, 1U, 2U}) {
+            state.fill(0);
+            total = 88;
+            localPrefix = 0;
+            gather.capacity = 3;
+            uint64_t signal[2]{};
+            assert(!row(0, count, single ? 0 : 2, single, signal));
+            assert(!row(1, 0, 0, single, signal));
+            assert(!signal[0] && !signal[1] && total == 88);
+            assert(row(2, count, single ? 1 : 2, single, signal) == (count == 2));
+            assert(signal[0] == 1 && signal[1] && total == (count == 2 ? 0 : 2 * count));
+        }
+    }
     state.fill(0); localPrefix = 0; gather.capacity = 1;
     assert(row(0, 2, 0, false));
     assert(!row(1, 0, 2, false));

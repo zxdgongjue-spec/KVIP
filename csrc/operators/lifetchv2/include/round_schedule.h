@@ -16,6 +16,9 @@ constexpr uint32_t kLifetchTopK = 2048;
 constexpr uint32_t kScoreAlignmentTiles = 1;
 constexpr uint32_t kVectorsPerCube = 2;
 constexpr uint32_t kReadyWords = 16;  // One cache line per scoring AIV.
+// The persistent host entry marks the existing MIX end-round argument. Legal
+// round numbers fit in [1, kMaxBatch]. Older callers pass an ordinary end round.
+constexpr uint32_t kPerRoundGather = uint32_t{1} << 31;
 
 struct RoundSchedule {
     uint32_t batch;

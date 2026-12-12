@@ -183,3 +183,44 @@ __aicore__ inline uint32_t BuildFollowerRow(
     PipeBarrier<PIPE_ALL>();
     return overflow;
 }
+
+// Each participating Q1 group signals once, after returning from its final
+// descriptor call. At the last signal every group, including the count writer,
+// has fenced its stores. Reuse a separate word in this round's control line.
+__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void SignalExportRound(
+    __gm__ uint32_t* arrivals, uint32_t groups, __gm__ uint64_t* ready, __ubuf__ uint32_t* stamp) {
+    if (AscendC::Simt::GetThreadIdx() != 0) return;
+    const bool last = groups == 1 || asc_atomic_add(arrivals, 1U) + 1 == groups;
+    if (stamp) *stamp = last;
+    if (last) {
+        asc_threadfence();
+        if (!stamp) {
+            asc_stwt(ready, uint64_t{1});
+            asc_threadfence();
+        }
+    }
+}
+
+__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void PublishStampedRound(
+    __gm__ uint64_t* ready, uint64_t tick) {
+    if (AscendC::Simt::GetThreadIdx() != 0) return;
+    asc_stwt(ready + 1, tick);
+    asc_threadfence();
+    asc_stwt(ready, uint64_t{1});
+    asc_threadfence();
+}
+
+__aicore__ inline void FinishExportRound(__gm__ uint32_t* state, uint32_t finalGroups,
+    __gm__ uint64_t* ready, bool traceRelease, AscendC::LocalTensor<uint32_t> scratch) {
+    using namespace AscendC;
+    if (ready && finalGroups) {
+        auto stamp = traceRelease ? reinterpret_cast<__ubuf__ uint32_t*>(scratch.GetPhyAddr()) : nullptr;
+        Simt::VF_CALL<SignalExportRound>(Simt::Dim3{32,1,1},
+            state + kGatherControlLine * kPostWords + 2, finalGroups, ready, stamp);
+        PipeBarrier<PIPE_ALL>();
+        if (stamp && scratch.GetValue(0)) {
+            Simt::VF_CALL<PublishStampedRound>(Simt::Dim3{32,1,1}, ready, uint64_t(GetSystemCycle()));
+            PipeBarrier<PIPE_ALL>();
+        }
+    }
+}

@@ -166,3 +166,25 @@ def test_separated_stage_slowdown_names_the_specific_query():
         status='SEPARATED_SLOWDOWN_OBSERVED', candidate_min_above_baseline_max=1,
         slower_p50_without_range_separation=0)
     assert q['worst_by_stage']['topk_ticks']['q'] == 3
+
+
+def test_persistent_round_release_can_precede_gather_return_and_mix_tail():
+    trace = post_trace()
+    trace[:, :, 6] = 300
+    gather = trace[:, 1, [3, 4]].copy()
+    first_release, second_release = map(int, (gather[:2, 0].max(), gather[2:, 0].max()))
+    nodes = [(0, 2, ccu_profile(first_release+1, first_release+5, second_release+8, 9)),
+             (2, 4, ccu_profile(second_release+9, second_release+11, second_release+17, 4))]
+    params = dict(ccu_profiles=nodes, gather_stamps=gather)
+    r = diagnostic_report(trace, [1, 8, 4, 0], 2, 1.1,
+                          round_release_ticks=np.array([first_release, second_release], dtype=np.uint64), **params)
+    assert r['get_nodes'][0]['round_release_to_resolver_start_ticks'] == 1
+    assert r['get_nodes'][0]['get_start_tick'] < r['get_nodes'][0]['producer_last_stamp_tick']
+    assert r['get_nodes'][0]['round_release_tick'] < gather[:2, 1].max() - r['origin_cycle']
+    with pytest.raises(ValueError, match='Invalid CCU'):
+        diagnostic_report(trace, [1, 8, 4, 0], 2, 1.1, **params)
+    for releases, message in [([first_release], 'one positive'), ([0, second_release], 'one positive'),
+                              ([first_release-1, second_release], 'precedes descriptor'),
+                              ([first_release+2, second_release], 'Invalid CCU')]:
+        with pytest.raises(ValueError, match=message):
+            diagnostic_report(trace, [1, 8, 4, 0], 2, 1.1, round_release_ticks=releases, **params)

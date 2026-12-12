@@ -258,28 +258,51 @@ __aicore__ inline void WriteServiceSlots(const __gm__ lifetchv2::OwnerStateLayou
     }
 }
 
+struct PostGatherConfig {
+    lifetchv2::GatherBindings binding{};
+    uint64_t outputCapacity{}, checkedSlots{}, groupLimit{};
+    uint32_t sourcePages{}, layerGroups{}, ownerGroup{};
+    bool unorderedRows{};
+};
+
+__aicore__ inline PostGatherConfig ReadPostGather(const __gm__ lifetchv2::GatherBindings* gather,
+    bool exportOnly, uint32_t query, uint32_t tokenBytes, const __gm__ KvafBatchGetDirectUrmaEntity* entity) {
+    using namespace lifetchv2;
+    PostGatherConfig config{};
+    if (gather && query == 1) {
+        config.binding = {gather->indices, gather->offsets, gather->outputIndices, gather->count,
+            gather->capacity, gather->layerGroups, gather->ownerGroup, gather->qcap};
+    }
+    const auto exported = reinterpret_cast<__gm__ const ExportGatherBindings*>(gather);
+    const uint64_t outputWord = exportOnly ? exported->outputCapacity : 0;
+    config.unorderedRows = (outputWord & kExportUnorderedRows) != 0;
+    config.outputCapacity = exportOnly ? outputWord & ~kExportUnorderedRows :
+        (tokenBytes ? entity->local_hbm_size / tokenBytes : 0);
+    const uint64_t addressableSlots = exportOnly ? uint64_t(INT32_MAX) + 1 :
+        (tokenBytes ? UINT32_MAX / tokenBytes : 0);
+    config.checkedSlots = config.outputCapacity < addressableSlots ? config.outputCapacity : addressableSlots;
+    config.sourcePages = exportOnly ? gather->qcap : UINT32_MAX;
+    config.layerGroups = exportOnly ? gather->layerGroups : 0;
+    config.ownerGroup = exportOnly ? gather->ownerGroup : 0;
+    config.groupLimit = exportOnly && config.sourcePages ? (uint64_t(INT32_MAX) + 1) / config.sourcePages : 0;
+    return config;
+}
+
 template<typename Slot>
 __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const __gm__ lifetchv2::GatherBindings* gather,
     const __gm__ lifetchv2::OwnerStateLayout* ownerState,
     const lifetchv2::RoundSchedule& schedule, uint32_t lane, uint32_t history, uint32_t tailStride,
     const __gm__ uint32_t* sources, const __gm__ lifetchv2::FetchBindings* fetch,
-    uint32_t firstRound, uint32_t endRound) {
+    uint32_t firstRound, uint32_t endRound, const __gm__ lifetchv2::RoundExportBinding* roundExports) {
     using namespace AscendC;
     using namespace lifetchv2;
     const uint32_t group = lane / kQueries, q = lane % kQueries;
     const uint32_t groups = schedule.postAivs / kQueries;
     if (group >= schedule.batch) return;
-    lifetchv2::GatherBindings gatherConfig{};
     uint32_t localGatherPrefix = 0;
     const uint32_t firstRow = schedule.FirstRow(firstRound);
     const uint32_t endRow = schedule.PastLastRow(endRound);
-    const uint32_t rows = endRow - firstRow;
-    const uint32_t activeGroups = Shorter(groups, rows);
-    if (gather && q == 1) {
-        gatherConfig = {gather->indices, gather->offsets, gather->outputIndices, gather->count,
-            gather->capacity, gather->layerGroups, gather->ownerGroup, gather->qcap};
-    }
     const uint32_t mapStride = ownerState ? (ownerState->tokenStride & ~kCompactTokenMap) : history;
     const uint32_t mapLength = ownerState ? ownerState->tokenCapacity : history;
     const uint32_t inverseStride = ownerState ? ownerState->slotStride : args->resident;
@@ -329,22 +352,12 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const bool exportOnly = !fetch;
     const auto leaderEntity = fetch ?
         reinterpret_cast<__gm__ const KvafBatchGetDirectUrmaEntity*>(fetch->entities) : nullptr;
-    const auto exported = reinterpret_cast<__gm__ const ExportGatherBindings*>(gather);
     const uint32_t tokenBytes = args->tokenBytes;
     const uint64_t remoteBase = exportOnly ? 0 : leaderEntity->remote_host_ddr_address;
     const uint64_t remoteSize = exportOnly ? UINT64_MAX : leaderEntity->remote_host_ddr_size;
     const uint64_t maxOffset = remoteSize >= tokenBytes ? remoteSize - tokenBytes : 0;
-    const uint64_t outputWord = exportOnly ? exported->outputCapacity : 0;
-    const bool unorderedRows = (outputWord & kExportUnorderedRows) != 0;
-    const uint64_t outputCapacity = exportOnly ? outputWord & ~kExportUnorderedRows :
-        (tokenBytes ? leaderEntity->local_hbm_size / tokenBytes : 0);
-    const uint64_t addressableSlots = exportOnly ? uint64_t(INT32_MAX) + 1 :
-        (tokenBytes ? UINT32_MAX / tokenBytes : 0);
-    const uint64_t checkedSlots = outputCapacity < addressableSlots ? outputCapacity : addressableSlots;
-    const uint32_t sourcePages = exportOnly ? gather->qcap : UINT32_MAX;
-    const uint32_t layerGroups = exportOnly ? gather->layerGroups : 0;
-    const uint32_t ownerGroup = exportOnly ? gather->ownerGroup : 0;
-    const uint64_t groupLimit = exportOnly && sourcePages ? (uint64_t(INT32_MAX) + 1) / sourcePages : 0;
+    if (roundExports) gather = reinterpret_cast<__gm__ const GatherBindings*>(roundExports[firstRound].gather);
+    auto plan = ReadPostGather(gather, exportOnly, q, tokenBytes, leaderEntity);
     GlobalTensor<uint32_t> statusOut, countOut;
     statusOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->rowStatus));
     countOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->missCounts));
@@ -353,6 +366,19 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
         const uint32_t firstLocal = (group + groups - first % groups) % groups;
         if (firstLocal >= n) continue;
+        __gm__ uint64_t* roundReady = nullptr;
+        if (roundExports) {
+            if (round != firstRound) {
+                gather = reinterpret_cast<__gm__ const GatherBindings*>(roundExports[round].gather);
+                plan = ReadPostGather(gather, exportOnly, q, tokenBytes, leaderEntity);
+            }
+            roundReady = reinterpret_cast<__gm__ uint64_t*>(roundExports[round].ready);
+            localGatherPrefix = 0;
+        }
+        const uint32_t listFirst = roundExports ? first : firstRow;
+        const uint32_t listEnd = roundExports ? first + n : endRow;
+        const uint32_t listRows = listEnd - listFirst;
+        const uint32_t activeGroups = Shorter(groups, listRows);
         const uint32_t scoreCores = schedule.ScoreCores(round);
         const uint32_t bias = ScoreAlignmentBias(round);
         const uint32_t shift = ScoreCoreShift(round, scoreCores);
@@ -463,7 +489,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             uint32_t status = control.GetValue(8);
             const uint64_t outputEnd = outputBase + uint64_t(tail.begin < tail.end ? args->outputStride : args->resident) * slotStep;
             if (!pages && (outputEnd > UINT32_MAX || (tail.begin < tail.end &&
-                    (!tail.capacity || !tokenBytes || outputEnd > outputCapacity)))) {
+                    (!tail.capacity || !tokenBytes || outputEnd > plan.outputCapacity)))) {
                 status |= static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
             }
             const uint32_t misses = status ? 0 : control.GetValue(0);
@@ -500,14 +526,14 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             const uint32_t count = unique * (q + 1) / kQueries - begin;
             if (!status && !q && unique &&
                 (!tokenBytes || args->resident > args->outputStride ||
-                 (!pages && outputEnd > checkedSlots) || remoteSize < tokenBytes)) {
+                 (!pages && outputEnd > plan.checkedSlots) || remoteSize < tokenBytes)) {
                 status = static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
             }
             // The external table groups 128-token pages by owner and layer. All
             // three descriptor columns are signed int32 at the KVAF boundary.
             if (exportOnly && !status && unique) {
-                const uint64_t group = uint64_t(owner) * layerGroups + ownerGroup;
-                if (tokenBytes != 656 || ownerGroup >= layerGroups || group >= groupLimit) {
+                const uint64_t group = uint64_t(owner) * plan.layerGroups + plan.ownerGroup;
+                if (tokenBytes != 656 || plan.ownerGroup >= plan.layerGroups || group >= plan.groupLimit) {
                     status = static_cast<uint32_t>(LiduStatus::InvalidTransportAddress);
                 }
             }
@@ -518,8 +544,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 PipeBarrier<PIPE_ALL>();
                 constexpr auto invalid = static_cast<uint32_t>(lifetchv2::LiduStatus::InvalidTransportAddress);
                 uint32_t addressCount = count;
-                if (exportOnly && count && sourcePages < (length + 127) / 128) {
-                    Simt::VF_CALL<ValidateExportPages>(workers, tokens + begin, count, sourcePages, controlUb + 8, invalid);
+                if (exportOnly && count && plan.sourcePages < (length + 127) / 128) {
+                    Simt::VF_CALL<ValidateExportPages>(workers, tokens + begin, count, plan.sourcePages, controlUb + 8, invalid);
                     PipeBarrier<PIPE_ALL>();
                     if (control.GetValue(8)) addressCount = 0;
                 }
@@ -527,11 +553,11 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     Simt::VF_CALL<EmitV2Slots<true>>(workers, idsUb, valid, pending,
                         addressCount, tokens + begin, addresses, controlUb + 8, remoteBase, maxOffset, invalid,
                         reinterpret_cast<__ubuf__ uint32_t*>(post.GetPhyAddr()), ownerState->sfaWidth, ownerState->sfaLane,
-                        pages, destinations + begin, slotStep, checkedSlots, ddrTokenStride);
+                        pages, destinations + begin, slotStep, plan.checkedSlots, ddrTokenStride);
                 } else {
                     Simt::VF_CALL<EmitV2Slots<false>>(workers, idsUb, valid, pending,
                         addressCount, tokens + begin, addresses, controlUb + 8, remoteBase, maxOffset, invalid,
-                        nullptr, 0U, 0U, pages, destinations + begin, slotStep, checkedSlots, ddrTokenStride);
+                        nullptr, 0U, 0U, pages, destinations + begin, slotStep, plan.checkedSlots, ddrTokenStride);
                 }
                 PipeBarrier<PIPE_ALL>();
                 status = control.GetValue(8);
@@ -559,16 +585,17 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             // the leader's HBM plan writes before installing this lane's map slice.
             if (gather && q == 1) {
                 const auto start = trace ? GetSystemCycle() : 0;
-                const bool finalRow = row + groups >= endRow;
+                const bool finalRow = row + groups >= listEnd;
                 const uint32_t finalGroups = finalRow ? activeGroups : 0U;
                 // Prefixes and completion are local to this independent CCU list.
                 // Advancing the state base keeps each row's public Post record global.
-                auto blockState = allState + firstRow * kStateWords;
-                if (BuildFollowerRow(gatherConfig, blockState, tokens, destinations, row - firstRow, rows,
+                auto blockState = allState + listFirst * kStateWords;
+                if (BuildFollowerRow(plan.binding, blockState, tokens, destinations, row - listFirst, listRows,
                     owner, uint32_t(outputBase), slotStep, pages, unique, status, finalGroups,
-                    activeGroups == 1 ? &localGatherPrefix : nullptr, exportOnly, control, unorderedRows)) {
+                    activeGroups == 1 ? &localGatherPrefix : nullptr, exportOnly, control, plan.unorderedRows)) {
                     status |= static_cast<uint32_t>(LiduStatus::GatherCapacity);
                 }
+                FinishExportRound(blockState, finalGroups, roundReady, trace != nullptr, control);
                 if (trace) {
                     GlobalTensor<uint64_t> phase;
                     phase.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(own));

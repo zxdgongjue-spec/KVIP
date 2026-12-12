@@ -32,6 +32,29 @@ class _SyncEvents:
         self.call("aclrtRecordEvent", event, source.npu_stream)
         self.call("aclrtStreamWaitEvent", destination.npu_stream, event)
 
+    def enable_value_wait(self):
+        handle = ctypes.c_void_p
+        for name, args in (
+            ("aclrtValueWait", [handle, ctypes.c_uint64, ctypes.c_uint32, handle]),
+            ("aclrtStreamWaitEventWithTimeout", [handle, handle, ctypes.c_int32]),
+            ("aclrtSynchronizeStreamWithTimeout", [handle, ctypes.c_int32]),
+        ):
+            try:
+                function = getattr(self.lib, name)
+            except AttributeError as error:
+                raise RuntimeError(f"Persistent CCU overlap requires CANN {name}") from error
+            function.argtypes, function.restype = args, ctypes.c_int
+
+    def wait_ready(self, address, stream):
+        self.call("aclrtValueWait", address, 1, 1, stream.npu_stream)  # ACL_STREAM_WAIT_VALUE_EQ
+
+    def join_with_timeout(self, event, source, destination, timeout_ms):
+        self.call("aclrtRecordEvent", event, source.npu_stream)
+        self.call("aclrtStreamWaitEventWithTimeout", destination.npu_stream, event, timeout_ms)
+
+    def synchronize(self, stream, timeout_ms):
+        self.call("aclrtSynchronizeStreamWithTimeout", stream.npu_stream, timeout_ms)
+
     def destroy(self, event):
         self.call("aclrtDestroyEvent", event)
 
@@ -58,6 +81,7 @@ class CcuPipeline:
         self._callbacks = None
         self._graph = None
         self._captured = False
+        self._persistent = False
         self._closing = False
         self._closed = False
         try:
@@ -116,6 +140,48 @@ class CcuPipeline:
             _unreleased.add(self)
             raise
 
+    def submit_persistent(self, producer_stream, clear_ready, launch_producer, consume, ready_addresses):
+        """Capture one MIX producer and ordered CCU Gets on a separate stream.
+
+        Each ready word is private to one round. The producer publishes 1
+        after its descriptor/count stores (including empty rounds). The
+        fork orders the in-graph clear ahead of every consumer wait on replay.
+        """
+        if self._closing or self._captured or not all(self._leases):
+            raise RuntimeError("Persistent CCU capture requires fresh, prepared graph leases")
+        if self._serial or producer_stream.npu_stream == self.consumer.npu_stream:
+            raise ValueError("Persistent CCU capture requires two distinct streams")
+        addresses = tuple(ready_addresses)
+        if (len(addresses) != len(self._leases) or len(set(addresses)) != len(addresses) or
+                any(type(addr) is not int or not 0 < addr < 1 << 64 or addr % 128 for addr in addresses)):
+            raise ValueError("Each CCU lease requires its own 128-byte-aligned device ready word")
+        self._acl.enable_value_wait()
+        self._persistent = self._captured = True
+        self._producers[producer_stream.npu_stream] = producer_stream
+        self._callbacks = (clear_ready, launch_producer, consume)
+        try:
+            clear_ready()
+            self._acl.record_and_wait(self._events[0], producer_stream, self.consumer)
+            launch_producer(producer_stream)
+            for i, address in enumerate(addresses):
+                self._acl.wait_ready(address, self.consumer)
+                consume(i, self.consumer, self._leases[i])
+            self._acl.join_with_timeout(self._events[-1], self.consumer, producer_stream, self._fence_ms)
+        except BaseException:
+            self._closing = True
+            _unreleased.add(self)
+            raise
+
+    # A 950 ValueWait task has no individual timeout. Bound the join where
+    # supported and fence the replay/cleanup streams before releasing leases.
+    _fence_ms = 10_000
+
+    def synchronize_replay(self, stream):
+        if self._persistent:
+            self._acl.synchronize(stream, self._fence_ms)
+        else:
+            stream.synchronize()
+
     def check(self):
         """Check device status per captured Get, or drain the last eager Get."""
         if self._closing:
@@ -140,9 +206,9 @@ class CcuPipeline:
             self._graph = graph
         if self._producers:
             for stream in self._producers.values():
-                stream.synchronize()
+                self.synchronize_replay(stream)
             if self.consumer.npu_stream not in self._producers:
-                self.consumer.synchronize()
+                self.synchronize_replay(self.consumer)
         if self._graph is not None:
             self._graph.reset()
             self._graph = None

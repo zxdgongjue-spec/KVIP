@@ -244,15 +244,18 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         return target_pages[row, slots // PAGE].long() * PAGE + slots % PAGE
 
     bridge = ctypes.CDLL(str(config.library.resolve()))
+    persistent = getattr(probe, "persistent", False)
     batch_reset = bool(chunk_rows) and not getattr(probe, "legacy_chunk_abi", False)
-    if batch_reset:
+    if persistent:
+        launch = bridge.lifetch_v2_launch_model_export_persistent
+    elif batch_reset:
         launch = bridge.lifetch_v2_launch_model_export_chunk
     elif chunk_rows:
         launch = bridge.lifetch_v2_launch_model_export_rounds
     else:
         launch = bridge.lifetch_v2_launch_model_export if export_plan else bridge.lifetch_v2_launch_model_fetch
     launch.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_uint32] * 8 + [ctypes.c_void_p, ctypes.c_uint32]
-    if chunk_rows:
+    if chunk_rows and not persistent:
         launch.argtypes += [ctypes.c_uint32, ctypes.c_uint32]
     if batch_reset:
         launch.argtypes += [ctypes.c_void_p]
@@ -537,13 +540,15 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                          tail_bounds.data_ptr() if tail_bounds is not None else 0, slot_step])
 
         gather_plans = []
+        round_bindings = None
+        round_ready = None
+        ready_addresses = []
         if export_plan or mixed or slot_case in {"owner_interleaved", "abc_without_ddr"} or getattr(config, "follower_gather", False):
             layer_groups, owner_group = (1, 0) if export_plan else (8, 2)
-            rows_per_plan = chunk_rows or batch
             if chunk_rows and chunk_rows % size:
                 raise ValueError("CCU chunks must contain whole score rounds")
-            for begin in range(0, batch, rows_per_plan):
-                end = min(begin + rows_per_plan, batch)
+            ranges = probe.export_ranges(batch) if export_plan else [(0, batch)]
+            for begin, end in ranges:
                 capacity = (end - begin) * QUERIES * TOPK
                 columns = (scratch((capacity,)), scratch((capacity,)), scratch((capacity,)), scratch((1,)))
                 output_capacity = output.numel() // TOKEN_BYTES
@@ -555,6 +560,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                                     *([output_capacity] if export_plan else [])])
                 gather_plans.append(SimpleNamespace(begin=begin, end=end, capacity=capacity,
                                                     columns=columns, binding=descriptor))
+        if persistent:
+            if chunk_rows != size:
+                raise ValueError("Persistent CCU needs one descriptor list per score round")
+            # Keep each device-ready flag and its optional release timestamp on a private cache line.
+            round_ready = torch.zeros((len(gather_plans), 16), dtype=torch.int64, device=device)
+            ready_addresses = [round_ready[i].data_ptr() for i in range(len(gather_plans))]
+            round_bindings = words([[plan.binding.data_ptr(), address]
+                                    for plan, address in zip(gather_plans, ready_addresses)])
 
         row_count_pointers = None
         if batch_reset:
@@ -567,31 +580,46 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         # and all per-chunk descriptors must outlive their captured graph leases.
         bound_output = output
         initial_output = output.clone() if probe is not None else None
+        captured_launches = None
 
         def produce(index, on_stream):
             model = (model_query.data_ptr(), model_weights.data_ptr(), model_scale.data_ptr(),
                      model_pages.data_ptr(), model_sources.data_ptr(), model_weights.stride(0),
                      model_pages.stride(0)) if owner_state is not None else (None,) * 5 + (32, 0)
             plan = gather_plans[index] if gather_plans else None
-            rounds = (plan.begin // size, (plan.end - plan.begin + size - 1) // size) if chunk_rows else ()
+            rounds = ()
+            if chunk_rows and not persistent:
+                rounds = (plan.begin // size, (plan.end - plan.begin + size - 1) // size)
             if row_count_pointers is not None:
                 rounds += (row_count_pointers.data_ptr(),)
-            code = launch(on_stream.npu_stream, binding.data_ptr(), plan.binding.data_ptr() if plan else None,
+            descriptor = round_bindings if persistent else (plan.binding if plan else None)
+            code = launch(on_stream.npu_stream, binding.data_ptr(), descriptor.data_ptr() if descriptor is not None else None,
                           owner_state.data_ptr() if owner_state is not None else None,
                           *model, 2, batch, size, history, config.aic_count, lanes,
                           fetch_binding.data_ptr() if fetch_binding is not None else None, fetch_cores, *rounds)
             if code:
                 raise RuntimeError(f"LIFetchV2 launch failed ({code}), chunk={index}")
+            if captured_launches is not None:
+                span = [0, batch] if persistent or plan is None else [plan.begin, plan.end]
+                captured_launches["mix"].append(span)
 
         def consume(index, on_stream, graph_lease):
             indices, byte_offsets, output_indices, count = gather_plans[index].columns
             runtime.batch_get(expanded.addresses, expanded.valid, indices, byte_offsets, count,
                               output_indices, bound_output, stream=on_stream, synchronize=not graph_lease,
                               execution=get, graph_lease=graph_lease)
+            if captured_launches is not None:
+                captured_launches["ccu_get"].append([gather_plans[index].begin, gather_plans[index].end])
 
         def submit(on_stream):
             # Prime the runtime and check descriptors before graph capture. Complete
             # each eager GET before reusing transport resources for the next chunk.
+            if persistent:
+                round_ready.zero_()
+                produce(0, on_stream)
+                for index in range(len(gather_plans)):
+                    consume(index, on_stream, 0)
+                return
             for index in range(len(gather_plans) if export_plan else 1):
                 produce(index, on_stream)
                 if export_plan:
@@ -610,7 +638,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 lease = runtime.begin_get_graph(get, bound_output, gather_plans[0].capacity, capture)
 
         def submit_prepared(on_stream):
-            if pipeline is not None:
+            if persistent:
+                pipeline.submit_persistent(on_stream, round_ready.zero_, lambda s: produce(0, s), consume, ready_addresses)
+            elif pipeline is not None:
                 pipeline.submit(on_stream, produce, consume, capture=True, serial=probe.serial_chunks)
             else:
                 produce(0, on_stream)
@@ -668,6 +698,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         def validate_gather(counts, *, fresh=False):
             if not gather_plans:
                 return
+            if persistent and round_ready[:, 0].cpu().tolist() != [1] * len(gather_plans):
+                raise AssertionError("Persistent producer did not publish all round lists")
             unordered = getattr(probe, "unordered_rows", False)
             publication = post_state[:, 26, 1:4].cpu().numpy() if unordered else None
             logical_tokens = tokens.cpu().reshape(batch, -1)
@@ -739,9 +771,19 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         graph = torch.npu.NPUGraph()
         reset()
         stream.synchronize()
+        if getattr(probe, "persistent_suite", False):
+            captured_launches = dict(mix=[], ccu_get=[])
         with torch.npu.graph(graph, stream=capture):
             submit_prepared(capture)
         capture.synchronize()
+        if captured_launches is not None:
+            expected_gets = [[p.begin, p.end] for p in gather_plans] if export_plan else []
+            expected_mix = [[0, batch]] if persistent or not export_plan else expected_gets
+            if captured_launches != dict(mix=expected_mix, ccu_get=expected_gets):
+                raise AssertionError(f"Captured graph topology differs from plan: {captured_launches}")
+            probe.captured_launches = captured_launches
+            print(f"CAPTURE arm={probe.arm} mix={captured_launches['mix']} ccu_get={captured_launches['ccu_get']}")
+            captured_launches = None
         for _ in range(config.warmup):
             reset()
             graph.replay()
@@ -814,7 +856,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     stream.synchronize()
                     graph = torch.npu.NPUGraph()
                     with torch.npu.graph(graph, stream=capture):
-                        for index in range(len(gather_plans)):
+                        if persistent:
+                            round_ready.zero_()
+                        for index in range(1 if persistent else len(gather_plans)):
                             produce(index, capture)
                     capture.synchronize()
                     for _ in range(config.warmup):
@@ -893,6 +937,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     fields["score_shards"] = ready.cpu().numpy()
                     if export_plan:
                         fields["gather_stamps"] = post_state[:, 1, 8:12].cpu().numpy().copy().view(np.int64)
+                    if persistent:
+                        fields["round_release_ticks"] = round_ready[:, 1].cpu().tolist()
                 report = diagnostic_report(post_trace.cpu().numpy(), profiled_counts, size,
                                            graph_us, ccu_profiles=profiles, fetch=fetch_stamps, **fields)
                 if probe.root_cause:

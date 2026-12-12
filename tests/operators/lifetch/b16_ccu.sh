@@ -7,7 +7,7 @@ work=${PEER_G2_WORK:-/home/c00982601/CacheOS/ubmem-validation/recent-index-thres
 probe="$support/b16_ccu_probe.py"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 usage() {
-    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR" >&2
+    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR" >&2
     exit 2
 }
 find_python() {
@@ -27,6 +27,8 @@ audit_arms=(historical-aiv aiv historical-ccu ccu historical-ccu-overlap4 ccu-ov
             ccu-serial4 ccu-overlap8 ccu-overlap4-prime2 ccu-overlap4-resolver2)
 cause_arms=(historical-aiv aiv historical-ccu ccu-fixed ccu historical-ccu-overlap4 ccu-overlap4
             ccu-serial4 ccu-overlap4-local ccu-overlap4-unordered ccu-wave32)
+persistent_arms=(historical-aiv aiv historical-ccu ccu historical-ccu-overlap4 ccu-overlap4
+                 ccu-overlap4-resolver2 ccu-stagger4-8-8 ccu-persistent4 ccu-persistent4-w6)
 mode=
 case ${1:-} in
     --compare|--resume)
@@ -44,7 +46,10 @@ case ${1:-} in
         prior=$(cd "$prior" && pwd)
         archived_arms=("${standard_arms[@]}")
         report=compare
-        if [[ -f "$prior/root-cause" ]]; then
+        if [[ -f "$prior/persistent" ]]; then
+            archived_arms=("${persistent_arms[@]}")
+            report=compare-persistent
+        elif [[ -f "$prior/root-cause" ]]; then
             archived_arms=("${cause_arms[@]}")
             report=compare-root-cause
         elif [[ -e "$prior/historical-aiv.log" || -e "$prior/historical-aiv.json" ]]; then
@@ -86,7 +91,7 @@ case ${1:-} in
         export CCU_LIFETCH_INPUT="$snapshot"
         echo "RESUME previous=$prior physical_NPU=$card snapshot=$snapshot"
         ;;
-    --optimize|--audit|--root-cause) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
+    --optimize|--audit|--root-cause|--persistent) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
     [0-7]) [[ $# == 1 ]] || usage; card=$1 ;;
     *) usage ;;
 esac
@@ -173,7 +178,9 @@ finally:
     acl.finalize()
 PY
 
-if [[ $mode == --audit || $mode == --root-cause ]]; then
+audit_operator=0
+if [[ $mode == --audit || $mode == --root-cause || $mode == --persistent ]]; then
+    audit_operator=1
     stage=operator_sources
     "$py" "$probe" prepare-audit "$run/operators"
 fi
@@ -251,6 +258,10 @@ arms=("${standard_arms[@]}")
 if [[ $mode == --optimize ]]; then
     arms=("${optimization_arms[@]}")
     args+=(--diagnostics)
+elif [[ $mode == --persistent ]]; then
+    touch "$run/persistent"
+    arms=("${persistent_arms[@]}")
+    args+=(--persistent-suite --audit-root "$run/operators")
 elif [[ $mode == --root-cause ]]; then
     touch "$run/root-cause"
     arms=("${cause_arms[@]}")
@@ -263,20 +274,24 @@ records=()
 for key in "${arms[@]}"; do
     arm=${key#historical-}
     extra=()
-    if [[ $mode == --audit || $mode == --root-cause ]]; then extra+=(--audit-log "$run/$key.log"); fi
+    if ((audit_operator)); then extra+=(--audit-log "$run/$key.log"); fi
     if [[ $key != "$arm" ]]; then extra+=(--historical); fi
     records+=("$run/$key.json")
     stage=$key
     echo "RUN arm=$key LOG=$run/$key.log"
-    if "$py" -X faulthandler "$probe" run --arm "$arm" "${args[@]}" "${extra[@]}" --out "$run/$key.json" >"$run/$key.log" 2>&1; then
+    runner=("$py")
+    # A stalled device memory wait has no per-wait timeout on the 950.
+    if [[ $arm == ccu-persistent4* ]]; then runner=(timeout --kill-after=10s 15m "$py"); fi
+    if "${runner[@]}" -X faulthandler "$probe" run --arm "$arm" "${args[@]}" "${extra[@]}" --out "$run/$key.json" >"$run/$key.log" 2>&1; then
         grep -E '^\[KVAF_CCU\] (DRIVER_API|READY) ' "$run/$key.log" || true
-        if [[ $mode == --audit || $mode == --root-cause ]]; then grep '^OPERATOR ' "$run/$key.log"; fi
+        if ((audit_operator)); then grep '^OPERATOR ' "$run/$key.log"; fi
         grep '^RESULT ' "$run/$key.log"
         if [[ $mode == --optimize ]]; then grep '^STAGE ' "$run/$key.log" || true; fi
-        if [[ $mode == --root-cause ]]; then
+        if [[ $mode == --root-cause || $mode == --persistent ]]; then
             grep '^LIFetchV2 library=' "$run/$key.log"
             grep '^TRANSPORT ' "$run/$key.log" || true
         fi
+        if [[ $mode == --persistent ]]; then grep '^CAPTURE ' "$run/$key.log"; fi
     else
         rc=$?
         tail -45 "$run/$key.log" >&2
@@ -285,7 +300,9 @@ for key in "${arms[@]}"; do
     fi
 done
 stage=compare
-if [[ $mode == --root-cause ]]; then
+if [[ $mode == --persistent ]]; then
+    compare_args=(compare-persistent "${records[@]}" --out "$run/compare.json")
+elif [[ $mode == --root-cause ]]; then
     compare_args=(compare-root-cause "${records[@]}" --out "$run/compare.json")
 elif [[ $mode == --audit ]]; then
     compare_args=(compare-audit "${records[@]}" --out "$run/compare.json")

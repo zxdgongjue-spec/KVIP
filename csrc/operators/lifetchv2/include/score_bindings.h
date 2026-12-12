@@ -52,6 +52,15 @@ struct ExportGatherBindings {
     uint64_t outputCapacity;
 };
 static_assert(sizeof(ExportGatherBindings) == 7 * sizeof(uint64_t));
+// One entry per logical round, in schedule order. The counter in each gather
+// is distinct. The consumer waits for uint64 value 1 in its round's ready word.
+// Give each signal a private 128-byte line. Trace writes the release tick
+// in uint64 word 1. Clear the lines before forking the consumer on every replay.
+struct RoundExportBinding {
+    uint64_t gather;  // device address of one ExportGatherBindings
+    uint64_t ready;   // base of the private 128-byte line, kept alive through join
+};
+static_assert(sizeof(RoundExportBinding) == 2 * sizeof(uint64_t));
 // An opted-in export assigns descriptor ranges as rows become ready. The
 // low bits still give the number of bound output slots. Each row reports
 // its actual range through ExportFirst/ExportCount in postState.

@@ -39,9 +39,12 @@ extern "C" __global__ __aicore__ void lifetch_v2(
 #if defined(__CCE_AICORE__)
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     using namespace AscendC;
+    const bool perRoundGather = (endRound & lifetchv2::kPerRoundGather) != 0;
+    endRound &= ~lifetchv2::kPerRoundGather;
     lifetchv2::RoundSchedule schedule;
     if (!lifetchv2::MakeRoundSchedule(batch, batchPerRound, GetBlockNum(), postAivs, schedule, fetchAivs) ||
-        firstRound >= endRound || endRound > schedule.RoundCount()) {
+        firstRound >= endRound || endRound > schedule.RoundCount() ||
+        (perRoundGather && (fetchBindings || !gather || firstRound || endRound != schedule.RoundCount()))) {
         return;
     }
     const uint32_t block = GetBlockIdx();
@@ -125,12 +128,15 @@ extern "C" __global__ __aicore__ void lifetch_v2(
             if (fetch && lane < fetchAivs) RunFetch(args, fetch, fetchAivs, lane);
         } else if (block >= schedule.FirstPostVector()) {
             const auto owners = reinterpret_cast<__gm__ const lifetchv2::OwnerStateLayout*>(ownerState);
-            const auto descriptors = reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather);
+            const auto descriptors = perRoundGather ? nullptr :
+                reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather);
+            const auto roundExports = perRoundGather ?
+                reinterpret_cast<__gm__ const lifetchv2::RoundExportBinding*>(gather) : nullptr;
             const uint32_t lane = block - schedule.FirstPostVector();
             if (owners && (owners->tokenStride & lifetchv2::kCompactTokenMap)) {
-                RunPost<int16_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch, firstRound, endRound);
+                RunPost<int16_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch, firstRound, endRound, roundExports);
             } else {
-                RunPost<uint32_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch, firstRound, endRound);
+                RunPost<uint32_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch, firstRound, endRound, roundExports);
             }
         }
     }

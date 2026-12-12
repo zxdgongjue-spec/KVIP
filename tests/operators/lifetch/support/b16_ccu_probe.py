@@ -17,8 +17,7 @@ from reporting import atomic_json, timing_summary
 from workloads import BLOCK, QUERIES, ROOT, TOKEN_BYTES, TOPK, ReplayPagePlan, ReplayRound, ReplaySequence
 
 ARMS = ("aiv", "ccu-fixed", "ccu")
-# The resolver2 variant gives the two resolver AIVs room to run alongside
-# the producer MIX. Other CCU variants launch the original 32 AIC / 64 AIV.
+# resolver2 and the persistent-suite candidates leave a pair of AIVs for the resolver.
 CHUNK_ROWS = {"ccu-serial4": 4, "ccu-overlap4": 4, "ccu-overlap8": 8,
               "ccu-overlap4-prime2": 4, "ccu-overlap4-resolver2": 4}
 OPTIMIZE_ARMS = ("aiv", "ccu", *CHUNK_ROWS)
@@ -31,6 +30,9 @@ AUDIT_ARMS = (*(f"historical-{arm}" for arm in HISTORICAL), *OPTIMIZE_ARMS)
 CAUSE_ARMS = ("historical-aiv", "aiv", "historical-ccu", "ccu-fixed", "ccu", "historical-ccu-overlap4",
               "ccu-overlap4", "ccu-serial4", "ccu-overlap4-local", "ccu-overlap4-unordered", "ccu-wave32")
 CAUSE_CHUNKS = {"ccu-overlap4-local": 4, "ccu-overlap4-unordered": 4}
+PERSISTENT_CANDIDATES = ("ccu-stagger4-8-8", "ccu-persistent4", "ccu-persistent4-w6")
+PERSISTENT_ARMS = ("historical-aiv", "aiv", "historical-ccu", "ccu", "historical-ccu-overlap4",
+                   "ccu-overlap4", "ccu-overlap4-resolver2", *PERSISTENT_CANDIDATES)
 CALLS = 10
 QUERY_DIGEST_FIELDS = ("selected_sha256", "logical_kv_sha256", "topk_order_sha256", "physical_slots_sha256")
 
@@ -129,13 +131,15 @@ class Probe:
     def __init__(self, arm):
         self.arm = arm
         self.uses_ccu = arm != "aiv"
-        self.chunk_rows = CHUNK_ROWS.get(arm, CAUSE_CHUNKS.get(arm, 0))
+        self.chunk_rows = 4 if arm in PERSISTENT_CANDIDATES else CHUNK_ROWS.get(arm, CAUSE_CHUNKS.get(arm, 0))
+        self.persistent = arm in ("ccu-persistent4", "ccu-persistent4-w6")
         self.unordered_rows = arm == "ccu-overlap4-unordered"
-        self.producer_aics = 31 if arm == "ccu-overlap4-resolver2" else 32
+        self.producer_aics = 31 if arm in ("ccu-overlap4-resolver2", *PERSISTENT_CANDIDATES) else 32
         self.serial_chunks = arm == "ccu-serial4"
         self.prime_waves = 2 if arm == "ccu-overlap4-prime2" else 8
         self.legacy_chunk_abi = False
         self.root_cause = False
+        self.persistent_suite = False
         self.diagnostic_samples = []
         self.producer_only = None
         self.transport_probe = None
@@ -146,6 +150,12 @@ class Probe:
         self.query_evidence = []
         self.cache_evidence = []
         self.retained = False
+
+    def export_ranges(self, batch):
+        if self.arm == "ccu-stagger4-8-8":
+            return [(0, min(4, batch))] + [(i, min(i + 8, batch)) for i in range(4, batch, 8)]
+        width = self.chunk_rows or batch
+        return [(i, min(i + width, batch)) for i in range(0, batch, width)]
 
     @staticmethod
     def ccu_get_resources(kvaf, kernel_path, capacity):
@@ -338,6 +348,8 @@ def validate_audit_ready(record, reference):
     if not isinstance(actual, dict) or not isinstance(reference, dict):
         raise ValueError(f"{key}: missing actual CCU READY settings")
     required = dict(mode="loop", resolver="aiv", pipeline=1, aiv_cores=2, prime_waves=record["prime_waves"])
+    if record["arm"] == "ccu-persistent4-w6":
+        required["workers"] = 6
     if record["arm"] == "ccu-wave32":
         if reference.get("wave_reads") != 64:
             raise ValueError("Expected a 64-read reference wave")
@@ -388,10 +400,11 @@ def run_case(args):
     seeded = max(map(len, captured_residency(replay)))
     resident = (max(replay.geometry["output_stride"], seeded + QUERIES * TOPK) + BLOCK - 1) // BLOCK * BLOCK
     probe = Probe(args.arm)
-    probe.root_cause = args.root_cause
+    probe.persistent_suite = args.persistent_suite
+    probe.root_cause = args.root_cause or args.persistent_suite
     probe.collect_diagnostics = args.diagnostics or probe.root_cause
     probe.legacy_chunk_abi = (args.historical and args.arm == "ccu-overlap4") or args.arm in CAUSE_CHUNKS
-    if probe.root_cause and not args.historical and args.arm in ("ccu", "ccu-wave32"):
+    if args.root_cause and not args.historical and args.arm in ("ccu", "ccu-wave32"):
         probe.frozen_ledger = args.out.parent / "frozen-get.npz"
     config = SimpleNamespace(device=args.device, kvaf_root=sdk, kvaf_server=args.peer, library=library,
                              batch=args.batch, history=replay.geometry["history"], resident=resident,
@@ -407,6 +420,9 @@ def run_case(args):
         if probe.root_cause:
             os.environ["KVAF_CCU_WAVE_READS"] = "32" if args.arm == "ccu-wave32" else "64"
             os.environ["KVAF_CCU_SQ_WQE_BLOCKS"] = "512"
+        if args.persistent_suite:
+            expected["KVAF_CCU_WORKERS"] = "6" if args.arm == "ccu-persistent4-w6" else "4"
+            os.environ["KVAF_CCU_WORKERS"] = expected["KVAF_CCU_WORKERS"]
         for key, value in expected.items():
             if os.environ.setdefault(key, value) != value:
                 raise ValueError(f"{key} must be {value} for this paired probe")
@@ -431,6 +447,8 @@ def run_case(args):
     if probe.root_cause:
         extra.update(diagnostic_samples=probe.diagnostic_samples, producer_only=probe.producer_only,
                      transport_probe=probe.transport_probe)
+    if args.persistent_suite:
+        extra["captured_launches"] = probe.captured_launches
     if source_revision:
         from kvaf import _kvaf
         support = Path(__file__).parent
@@ -439,6 +457,8 @@ def run_case(args):
                          "performance.py")
         if probe.root_cause:
             harness_files += ("b16_stage_diagnostics.py", "b16_transport_probe.py", "b16_cause_report.py")
+        if args.persistent_suite:
+            harness_files += ("b16_persistent_report.py",)
         for name in harness_files:
             harness.update(name.encode() + b"\0" + hashlib.sha256((support / name).read_bytes()).digest())
         identity.update(harness_revision=harness_revision, harness_sha256=harness.hexdigest(),
@@ -452,6 +472,8 @@ def run_case(args):
         print(f"OPERATOR arm={key} revision={source_revision['revision']} tree={source_revision['tree']} "
               f"library_sha256={identity['library_sha256']} library={library}", flush=True)
     reads = sum(probe.checks[0]["counts"])
+    if args.persistent_suite and reads != 14499:
+        raise ValueError(f"Expected the G7 BS20 baseline with 14499 GETs, observed {reads}")
     atomic_json(args.out, dict(**extra, arm=args.arm, identity=identity, correctness="PASS", timing=timing,
                                checked=probe.checks, query_evidence=probe.query_evidence, cache_evidence=probe.cache_evidence,
                                retained_gets=0, reads=reads, payload_bytes=reads * TOKEN_BYTES,
@@ -653,7 +675,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
-    run.add_argument("--arm", choices=(*ARMS, *CHUNK_ROWS, *CAUSE_CHUNKS, "ccu-wave32"), required=True)
+    run.add_argument("--arm", choices=(*ARMS, *CHUNK_ROWS, *CAUSE_CHUNKS, "ccu-wave32", *PERSISTENT_CANDIDATES), required=True)
     run.add_argument("--snapshot", type=Path, required=True)
     run.add_argument("--group", choices=(4, 7), type=int, required=True)
     run.add_argument("--batch", choices=(20,), type=int, required=True)
@@ -664,6 +686,7 @@ def main():
     run.add_argument("--out", type=Path, required=True)
     run.add_argument("--diagnostics", action="store_true")
     run.add_argument("--root-cause", action="store_true")
+    run.add_argument("--persistent-suite", action="store_true")
     run.add_argument("--audit-root", type=Path)
     run.add_argument("--audit-log", type=Path, help="existing log containing this worker's KVAF READY line")
     run.add_argument("--historical", action="store_true")
@@ -682,6 +705,9 @@ def main():
     cause = sub.add_parser("compare-root-cause")
     cause.add_argument("records", type=Path, nargs=len(CAUSE_ARMS))
     cause.add_argument("--out", type=Path, required=True)
+    persist = sub.add_parser("compare-persistent")
+    persist.add_argument("records", type=Path, nargs=len(PERSISTENT_ARMS))
+    persist.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "prepare-audit":
         print(f"AUDIT_SOURCE current={prepare_audit(args.directory)} directory={args.directory}")
@@ -695,7 +721,13 @@ def main():
         return
     try:
         records = [json.loads(path.read_text()) for path in args.records]
-        if args.command == "compare-root-cause":
+        if args.command == "compare-persistent":
+            from b16_persistent_report import persistent_report, print_persistent_report
+            result = compare_audit(records, PERSISTENT_ARMS)
+            report = persistent_report(result, {r["audit_key"]: r for r in records})
+            atomic_json(args.out, dict(audit=result, persistent=report))
+            print_persistent_report(report)
+        elif args.command == "compare-root-cause":
             from b16_cause_report import root_cause_report, print_root_cause
             result = compare_audit(records, CAUSE_ARMS)
             report = root_cause_report(result, {r["audit_key"]: r for r in records})
@@ -711,7 +743,7 @@ def main():
                 print(f"AUDIT_TARGET arm={arm} " + " ".join(
                     f"historical_{baseline}_minus_current_{metric}={value:.2f}"
                     for baseline, values in data.items() for metric, value in values.items()))
-        if args.command in ("compare-audit", "compare-root-cause"):
+        if args.command in ("compare-audit", "compare-root-cause", "compare-persistent"):
             print("TARGET metric=mean_and_p50 references=1ad360fc_aiv,3fbf689b_ccu beat_both="
                   + (",".join(result["beat_both_historical_baselines"]) or "NONE")
                   + " beat_historical_aiv=" + (",".join(result["beat_historical_aiv"]) or "NONE")

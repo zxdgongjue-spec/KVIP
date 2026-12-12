@@ -148,7 +148,10 @@ def _critical_path(reports, backend):
                        eligible_node_round_pairs=len(pairs),
                        post_end_stamped_during_get_pairs=sum(pair['last_post_during_get'] for pair in pairs))
         if backend == 'ccu':
-            metrics['first_chunk_last_post_stamp_to_resolver'] = first['producer_stamp_to_resolver_start_ticks']
+            if 'round_release_tick' in first:
+                metrics['first_chunk_release_stamp_to_resolver'] = first['round_release_to_resolver_start_ticks']
+            else:
+                metrics['first_chunk_last_post_stamp_to_resolver'] = first['producer_stamp_to_resolver_start_ticks']
         samples.append(metrics)
     return dict(samples_ticks=samples, median={key: median(item[key] for item in samples) for key in samples[0]},
                 clock='GetSystemCycle', origin='first_LI_score_start', kind=backend,
@@ -251,6 +254,26 @@ def root_cause_report(audit, by_key):
                                  scope='wave and transfer effects refer to whole graphs; split controls are separately scoped to four-row graph variants'))
 
 
+def print_producer_checks(comparisons):
+    for label, data in comparisons.items():
+        for scope in ('rounds', 'rows', 'queries', 'score_shards', 'gather_rows'):
+            part = data[scope]
+            notes = []
+            for stage, worst in part['worst_by_stage'].items():
+                coord = ','.join(f'{k}={worst[k]}' for k in ('row_begin','row_end','row','q','aiv','tile_begin','tile_end') if k in worst)
+                observation = part['stage_observations'][stage]
+                notes.append(f"{stage}={worst['delta_p50_ticks']:+.1f}({coord},status={observation['status']},"
+                             f"range_slower={observation['candidate_min_above_baseline_max']},"
+                             f"p50_only_slower={observation['slower_p50_without_range_separation']})")
+            prefix = 'PRODUCER_CHECK' if scope in ('score_shards', 'queries') else 'CAUSE_STAGE'
+            print(f"{prefix} control={label} scope={scope} matched={len(part['locations'])} "
+                  f"unmatched_baseline={part['baseline_only']} unmatched_candidate={part['candidate_only']} "
+                  f"worst_delta_median_ticks={' '.join(notes) or 'NO_COMPARABLE_COORDINATES'}")
+    print("PRODUCER_CHECK scope=coverage elapsed_score_ranges=active_AIV_only "
+          "AIC_busy_cycles=unmeasured unmatched_tile_assignments=excluded "
+          "criterion=candidate_min_above_baseline_max finite_profile_samples_per_arm=5")
+
+
 def print_root_cause(report):
     for arm, path in report['critical_paths'].items():
         values = path['median']
@@ -280,23 +303,7 @@ def print_root_cause(report):
         ticks = ' '.join(f"observed_node_sum_{name}={sum(n[name] for n in observed)}" for name in phases) if observed else 'ticks=unavailable'
         print(f"CAUSE_TRANSFER mode={label} effective_payload_GBps={value['mean_effective_GBps']:.3f} "
               f"observed_nodes={len(observed)} unavailable_nodes={profile['unavailable_nodes']} {ticks}")
-    for label, data in report['producer_stages'].items():
-        for scope in ('rounds', 'rows', 'queries', 'score_shards', 'gather_rows'):
-            part = data[scope]
-            notes = []
-            for stage, worst in part['worst_by_stage'].items():
-                coord = ','.join(f'{k}={worst[k]}' for k in ('row_begin','row_end','row','q','aiv','tile_begin','tile_end') if k in worst)
-                observation = part['stage_observations'][stage]
-                notes.append(f"{stage}={worst['delta_p50_ticks']:+.1f}({coord},status={observation['status']},"
-                             f"range_slower={observation['candidate_min_above_baseline_max']},"
-                             f"p50_only_slower={observation['slower_p50_without_range_separation']})")
-            prefix = 'PRODUCER_CHECK' if scope in ('score_shards', 'queries') else 'CAUSE_STAGE'
-            print(f"{prefix} control={label} scope={scope} matched={len(part['locations'])} "
-                  f"unmatched_baseline={part['baseline_only']} unmatched_candidate={part['candidate_only']} "
-                  f"worst_delta_median_ticks={' '.join(notes) or 'NO_COMPARABLE_COORDINATES'}")
-    print("PRODUCER_CHECK scope=coverage elapsed_score_ranges=active_AIV_only "
-          "AIC_busy_cycles=unmeasured unmatched_tile_assignments=excluded "
-          "criterion=candidate_min_above_baseline_max finite_profile_samples_per_arm=5")
+    print_producer_checks(report['producer_stages'])
     print("CAUSE_SCOPE unordered_export=local_reset_both complete_graph_includes_cross_row_GET_order "
           "producer_only_excludes_GET wave32=8_primed_waves_with_changed_reads_per_wave_and_initial_coverage")
     print("CAUSE_SCOPE fixed_topology_vs_historical_aiv=64_first_round_44_later_score_AIVs_16_Post_AIVs "

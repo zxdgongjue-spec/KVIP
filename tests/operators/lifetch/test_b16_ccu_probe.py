@@ -315,3 +315,22 @@ def test_unordered_publication_must_cover_every_descriptor_once():
             Probe.check_row_publication(broken, counts, unordered=True)
     with pytest.raises(AssertionError):
         Probe.check_row_publication(record, counts)
+
+
+def test_persistent_controls_reserve_resolver_room_and_use_actual_worker_count():
+    from b16_ccu_probe import validate_audit_ready
+
+    stagger = Probe("ccu-stagger4-8-8")
+    assert not stagger.persistent and stagger.export_ranges(20) == [(0, 4), (4, 12), (12, 20)]
+    assert stagger.export_ranges(13)[-1] == (12, 13)
+    for name in ("ccu-persistent4", "ccu-persistent4-w6"):
+        cfg = Probe(name)
+        assert cfg.persistent and cfg.producer_aics == stagger.producer_aics == 31
+        assert cfg.export_ranges(20) == [(i, i + 4) for i in range(0, 20, 4)]
+    record = deepcopy(next(r for r in audit_records() if r["audit_key"] == "ccu"))
+    reference = dict(record["ccu_ready"])
+    record.update(arm="ccu-persistent4-w6", audit_key="ccu-persistent4-w6")
+    with pytest.raises(ValueError, match="READY.workers"):
+        validate_audit_ready(record, reference)
+    record["ccu_ready"]["workers"] = 6
+    validate_audit_ready(record, reference)

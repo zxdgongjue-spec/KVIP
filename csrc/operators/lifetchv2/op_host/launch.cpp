@@ -21,7 +21,7 @@ extern "C" uint32_t lifetch_v2_binding_words() {
 static int LaunchModel(
     void* stream, void* bindings, void* gather, void* ownerState, void* query, void* weights,
     void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride, uint32_t tailStride, uint32_t batch,
-    uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs, bool exportOnly, uint32_t firstRound, uint32_t roundCount, void* rowCountPointers = nullptr) {
+    uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs, bool exportOnly, uint32_t firstRound, uint32_t roundCount, void* rowCountPointers = nullptr, bool perRoundGather = false) {
     lifetchv2::RoundSchedule schedule;
     if ((rowSources && (!query || !weights || !scale || !pages || weightStride < 32 || !pageStride)) || tailStride < 2 || !bindings || !history || history % 128 || history > 524288 || cubeCores > 32 ||
         (exportOnly ? (!gather || fetch || fetchAivs > 48) : (!fetch || !fetchAivs || fetchAivs > 48)) ||
@@ -44,7 +44,8 @@ static int LaunchModel(
     }
     return static_cast<int>(aclrtlaunch_lifetch_v2(
         cubeCores, stream, bindings, gather, ownerState, batch, batchPerRound, history, postAivs,
-        query, weights, scale, pages, rowSources, weightStride, pageStride, tailStride, fetch, fetchAivs, firstRound, endRound));
+        query, weights, scale, pages, rowSources, weightStride, pageStride, tailStride, fetch, fetchAivs,
+        firstRound, perRoundGather ? endRound | lifetchv2::kPerRoundGather : endRound));
 }
 
 extern "C" int lifetch_v2_launch_model_fetch(
@@ -93,4 +94,19 @@ extern "C" int lifetch_v2_launch_model_export_chunk(
     return LaunchModel(stream, bindings, gather, ownerState, query, weights, scale, pages, rowSources,
         weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs,
         fetch, fetchAivs, true, firstRound, roundCount, rowCountPointers);
+}
+
+// One full reset and one persistent MIX. Each completed logical round
+// publishes its own compact descriptor list while other rounds keep scoring.
+extern "C" int lifetch_v2_launch_model_export_persistent(
+    void* stream, void* bindings, void* roundGathers, void* ownerState, void* query, void* weights,
+    void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride,
+    uint32_t tailStride, uint32_t batch, uint32_t batchPerRound, uint32_t history,
+    uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs, void* rowCountPointers) {
+    if (!rowCountPointers || reinterpret_cast<uintptr_t>(rowCountPointers) % alignof(uint64_t) ||
+        !roundGathers || reinterpret_cast<uintptr_t>(roundGathers) % alignof(uint64_t))
+        return ACL_ERROR_INVALID_PARAM;
+    return LaunchModel(stream, bindings, roundGathers, ownerState, query, weights, scale, pages, rowSources,
+        weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs,
+        fetch, fetchAivs, true, 0, 0, rowCountPointers, true);
 }

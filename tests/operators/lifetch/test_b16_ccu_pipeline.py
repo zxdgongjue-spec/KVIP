@@ -140,3 +140,144 @@ def test_close_can_retain_results_for_every_lease():
     f.end_get_graph = lambda lease, stream, *, discard_result: flags.append((lease, discard_result))
     f.pipeline.close(discard_result=False)
     assert flags == [(5, False), (9, False)]
+
+
+class PersistentFixture(PipelineFixture):
+    def enable_value_wait(self):
+        self.calls.append(("enable-value-wait",))
+
+    def wait_ready(self, address, stream):
+        self.calls.append(("wait-word", address, stream.npu_stream))
+
+    def join_with_timeout(self, event, source, destination, timeout_ms):
+        self.calls.append(("timed-join", event, source.npu_stream, destination.npu_stream, timeout_ms))
+
+    def synchronize(self, stream, timeout_ms):
+        self.calls.append(("timed-fence", stream.npu_stream, timeout_ms))
+
+    def capture(self, addresses=(128, 256)):
+        self.pipeline.submit_persistent(
+            self.producer, lambda: self.calls.append(("clear",)),
+            lambda stream: self.calls.append(("mix", stream.npu_stream)),
+            lambda i, stream, lease: self.calls.append(("get", i, stream.npu_stream, lease)),
+            addresses)
+
+
+def test_single_mix_captures_per_round_waits_with_fork_and_bounded_join():
+    f = PersistentFixture()
+    f.pipeline.prepare()
+    f.capture()
+    assert f.calls == [
+        ("begin", 8), ("begin", 4), ("enable-value-wait",), ("clear",), ("dependency", 1, 1, 2),
+        ("mix", 1), ("wait-word", 128, 2), ("get", 0, 2, 5), ("wait-word", 256, 2),
+        ("get", 1, 2, 9), ("timed-join", 3, 2, 1, 10000)]
+    with pytest.raises(RuntimeError, match="fresh"):
+        f.capture()
+    f.pipeline.check()
+    f.pipeline.close(SimpleNamespace(reset=lambda: f.calls.append(("reset",))))
+    assert f.calls[-8:] == [("timed-fence", 1, 10000), ("timed-fence", 2, 10000), ("reset",),
+                            ("end", 5), ("end", 9), ("destroy", 3), ("destroy", 2), ("destroy", 1)]
+
+
+@pytest.mark.parametrize("addresses", [(128,), (128, 128), (8, 256), (0, 256), (128, 1 << 64)])
+def test_persistent_rejects_invalid_ready_storage_before_capture(addresses):
+    f = PersistentFixture()
+    f.pipeline.prepare()
+    with pytest.raises(ValueError, match="ready word"):
+        f.capture(addresses)
+    assert f.calls == [("begin", 8), ("begin", 4)]
+    f.pipeline.close()
+
+
+def test_persistent_requires_own_consumer_stream_and_prepared_nodes():
+    f = PersistentFixture()
+    with pytest.raises(RuntimeError, match="prepared"):
+        f.capture()
+    f.pipeline.close()
+    f = PersistentFixture(serial=True)
+    f.pipeline.prepare()
+    with pytest.raises(ValueError, match="distinct streams"):
+        f.capture()
+    f.pipeline.close()
+
+
+def test_persistent_keeps_leases_if_value_wait_enqueue_or_fence_fails():
+    f = PersistentFixture()
+    f.pipeline.prepare()
+    def reject(address, stream):
+        raise RuntimeError("aclrtValueWait failed with ACL error 207000")
+    f.wait_ready = reject
+    with pytest.raises(RuntimeError, match="207000"):
+        f.capture()
+    assert not any(call[0] == "get" for call in f.calls)
+    fence = f.synchronize
+    def timeout(stream, timeout_ms):
+        raise RuntimeError("aclrtSynchronizeStreamWithTimeout failed")
+    f.synchronize = timeout
+    with pytest.raises(RuntimeError, match="WithTimeout"):
+        f.pipeline.close(SimpleNamespace(reset=lambda: f.calls.append(("reset",))))
+    assert f.pipeline.leases == (5, 9) and ("reset",) not in f.calls
+    f.synchronize = fence
+    f.pipeline.close()
+    assert ("reset",) in f.calls
+
+
+def test_consumer_first_schedule_on_replay_sees_fresh_and_empty_publications():
+    f = PersistentFixture()
+    f.pipeline.prepare()
+    f.capture()
+    operations = f.calls[3:]
+    ready, counts = {128: 1, 256: 1}, [99, 99]
+
+    def replay(new_counts, *, missing_round=None):
+        streams = {1: [], 2: []}
+        signals, result, trace = set(), [], []
+        for op, *args in operations:
+            if op == 'clear':
+                streams[1].append(('clear',))
+            elif op in ('dependency', 'timed-join'):
+                event, src, dest = args[:3]
+                streams[src].append(('record', event))
+                streams[dest].append(('wait-event', event))
+            elif op == 'mix':
+                # Model publication at separate points within this single MIX.
+                streams[args[0]].extend([('publish', 0), ('work',), ('publish', 1)])
+            elif op == 'wait-word':
+                streams[args[1]].append(('wait-word', args[0]))
+            elif op == 'get':
+                streams[args[1]].append(('get', args[0]))
+        while any(streams.values()):
+            moved = False
+            # Try the consumer before the producer to expose stale flags.
+            for commands in (streams[2], streams[1]):
+                if not commands:
+                    continue
+                op, *args = commands[0]
+                if op == 'wait-event' and args[0] not in signals:
+                    continue
+                if op == 'wait-word' and ready[args[0]] != 1:
+                    continue
+                if op == 'clear':
+                    ready.update({128: 0, 256: 0})
+                if op == 'record':
+                    signals.add(args[0])
+                if op == 'publish':
+                    index = args[0]
+                    counts[index] = new_counts[index]
+                    if index != missing_round:
+                        ready[(index + 1) * 128] = 1
+                if op == 'get':
+                    result.append(counts[args[0]])
+                trace.append(tuple(commands.pop(0)))
+                moved = True
+            if not moved:
+                assert missing_round is not None and len(result) == missing_round
+                raise TimeoutError('unpublished round stalled the consumer')
+        assert trace.index(('publish', 0)) < trace.index(('get', 0)) <= trace.index(('publish', 1))
+        return result
+
+    assert replay([2, 1]) == [2, 1]
+    assert replay([0, 3]) == [0, 3]
+    with pytest.raises(TimeoutError, match='unpublished'):
+        replay([0, 4], missing_round=1)
+    f.pipeline.close()
