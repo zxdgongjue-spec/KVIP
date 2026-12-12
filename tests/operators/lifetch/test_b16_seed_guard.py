@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+import json
+import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -68,3 +71,115 @@ echo "$rc"
     result = subprocess.run(["bash", "-c", script, "b16", str(GUARD), str(tmp_path)],
                             check=True, timeout=8, text=True, capture_output=True)
     assert result.stdout.strip() == "124"
+
+
+def make_service(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!{sys.executable}\n" + """
+import os, socket, sys
+port = int(sys.argv[sys.argv.index("--port") + 1])
+with socket.socket() as server:
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", port))
+    server.listen()
+    print(f"[KVAF_CPU] LISTEN address=127.0.0.1 port={port}", file=sys.stderr, flush=True)
+    while True:
+        conn, _ = server.accept()
+        with conn:
+            conn.sendall(str(os.getpid()).encode())
+""")
+    path.chmod(0o755)
+
+
+@pytest.mark.parametrize("scope", ["per_arm", "shared_run", "external"])
+def test_runner_connects_both_arms_to_same_address_and_correct_process(tmp_path, scope):
+    runner = GUARD.parent.parent / "b16_ccu.sh"
+    peer_and_workers = runner.read_text().split("\nstage=peer\n", 1)[1]
+    run = tmp_path / "run"
+    run.mkdir()
+    service = tmp_path / "sdk/build-cpu/runtime/kvaf_cpu_service"
+    make_service(service)
+    (tmp_path / "sdk/build.sh").write_text("exit 0\n")
+    probe = tmp_path / "probe.py"
+    probe.write_text("""
+import json, os, socket, sys
+from pathlib import Path
+if sys.argv[1] == "run":
+    address = sys.argv[sys.argv.index("--peer") + 1]
+    host, port = address.split(":")
+    with socket.create_connection((host, int(port))) as s:
+        peer_pid = int(s.makefile("rb").read())
+    output = Path(sys.argv[sys.argv.index("--out") + 1])
+    output.write_text(json.dumps(dict(address=address, pid=peer_pid, seed="--cpu-pull-seed" in sys.argv)))
+    print("FIXTURE_DDR_READY backend=cpu_pull pages=1 source_closed=1")
+    print("OPERATOR arm=aiv")
+    print("RESULT arm=aiv")
+    print("LIFetchV2 library=fixture")
+    print("CAPTURE arm=aiv")
+""")
+    script = """
+set -Eeuo pipefail
+source "$guard"
+optimized_arms=(historical-aiv aiv)
+standard_arms=(aiv ccu)
+stage=peer
+""" + peer_and_workers
+    env = dict(os.environ, guard=str(GUARD), work=str(tmp_path), src=str(tmp_path / "sdk"),
+               repo=str(runner.parents[3]), run=str(run), py=sys.executable, probe=str(probe),
+               snapshot="x", revision="test", card="4", cpu_pull_seed="ON" if scope == "per_arm" else "OFF",
+               mode="" if scope == "shared_run" else "--optimized", audit_operator="0", KVAF_CPU_SERVICE_ADDR="")
+    external = None
+    if scope == "external":
+        # Keep an independent listener running across the caller's entire shell.
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        external = subprocess.Popen([str(service), "--port", str(port)], stderr=subprocess.PIPE, text=True)
+        assert external.stderr.readline().startswith("[KVAF_CPU] LISTEN ")
+        env["KVAF_CPU_SERVICE_ADDR"] = f"127.0.0.1:{port}"
+    try:
+        result = subprocess.run(["bash", "-c", script], env=env, timeout=12, text=True, capture_output=True)
+        assert result.returncode == 0, result.stdout + result.stderr
+        files = ("aiv", "ccu") if scope == "shared_run" else ("historical-aiv", "aiv")
+        first, second = [json.loads((run / f"{name}.json").read_text()) for name in files]
+        assert first["address"] == second["address"]
+        assert (first["pid"] != second["pid"]) == (scope == "per_arm")
+        assert first["seed"] == second["seed"] == (scope == "per_arm")
+        assert f"PEER_SETUP scope={scope} address={first['address']}" in result.stdout
+        if external:
+            assert first["pid"] == external.pid and external.poll() is None
+        else:
+            for pid in {first["pid"], second["pid"]}:
+                with pytest.raises(ProcessLookupError):
+                    os.kill(pid, 0)
+        if scope == "per_arm":
+            for name, record in zip(files, (first, second)):
+                assert f"PEER_REAPED arm={name} pid={record['pid']}" in result.stdout
+                assert "[KVAF_CPU] LISTEN " in (run / f"{name}.peer.log").read_text()
+        else:
+            assert not list(run.glob("*.peer.log"))
+            assert (run / "peer.log").exists() == (scope == "shared_run")
+    finally:
+        if external:
+            external.terminate()
+            external.wait(timeout=2)
+
+
+def test_peer_readiness_rejects_an_unrelated_listener(tmp_path):
+    service = tmp_path / "server"
+    make_service(service)
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        port = other.getsockname()[1]
+        script = """
+set -eu
+source "$1"
+b16_start_owned_peer "$2" "$3" "$4" aiv && exit 1
+[[ -z $pid ]]
+"""
+        result = subprocess.run(["bash", "-c", script, "b16", str(GUARD), str(service), str(port),
+                                 str(tmp_path / "peer.log")], text=True, capture_output=True, timeout=5)
+        assert result.returncode == 0, result.stderr
+        assert "Local peer failed to listen" in result.stderr
+        assert "PEER_READY" not in result.stdout

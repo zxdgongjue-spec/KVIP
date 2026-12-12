@@ -1,0 +1,542 @@
+diff --git a/access_operator/include/direct_hccp/target_channel.h b/access_operator/include/direct_hccp/target_channel.h
+index 6f774f57..bd5e3f24 100644
+--- a/access_operator/include/direct_hccp/target_channel.h
++++ b/access_operator/include/direct_hccp/target_channel.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <utility>
+ 
+ #include "direct_hccp/direct_hccp_remote_transport.h"
+ #include "status.h"
+@@ -89,30 +90,47 @@ class TargetChannel {
+   // output here so destruction also releases partially imported resources.
+   void** peer_jetty_output() { return &peer_jetty_; }
+ 
++  // RaCtx synchronous teardown consumes a valid wrapper even if its provider
++  // returns an error. Latch that first error and retain all dependent resources.
++  Status UnimportPeer() {
++    if (!failure_.ok()) return failure_;
++    if (peer_jetty_) {
++      if (!context_ || !api_.qp_unimport) return Status::InvalidState("RaCtxQpUnimport unavailable");
++      const int rc = api_.qp_unimport(context_, std::exchange(peer_jetty_, nullptr));
++      if (rc) return Fail("RaCtxQpUnimport", rc);
++    }
++    return Status::OK();
++  }
++
+   Status Shutdown() {
++    if (!failure_.ok()) return failure_;
+     if (device_initiator_) {
+       // Its SQ may still refer to the remote mailbox after a control timeout.
+       const auto status = DestroyJetty();
+       if (!status.ok()) return status;
+     }
+-    if (peer_jetty_ != nullptr && api_.qp_unimport != nullptr) {
+-      if (api_.qp_unimport(context_, peer_jetty_)) return Status::Internal("unimport CPU target Jetty failed");
+-      peer_jetty_ = nullptr;
+-    }
+-    const auto status = DestroyJetty();
++    auto status = UnimportPeer();
++    if (!status.ok()) return status;
++    status = DestroyJetty();
+     if (!status.ok()) return status;
+-    if (cq_handle_ != nullptr && api_.cq_destroy != nullptr) {
+-      if (api_.cq_destroy(context_, cq_handle_)) return Status::Internal("destroy NPU target CQ failed");
+-      cq_handle_ = nullptr;
++    if (cq_handle_) {
++      if (!context_ || !api_.cq_destroy) return Status::InvalidState("RaCtxCqDestroy unavailable");
++      const int rc = api_.cq_destroy(context_, std::exchange(cq_handle_, nullptr));
++      if (rc) return Fail("RaCtxCqDestroy", rc);
+     }
+     return Status::OK();
+   }
+ 
+  private:
++  Status Fail(const char* operation, int rc) {
++    failure_ = Status::CompletionUnknown(std::string(operation) + " rc=" + std::to_string(rc));
++    return failure_;
++  }
+   Status DestroyJetty() {
+-    if (jetty_handle_ != nullptr && api_.qp_destroy != nullptr) {
+-      if (api_.qp_destroy(jetty_handle_)) return Status::Internal("destroy NPU target Jetty failed");
+-      jetty_handle_ = nullptr;
++    if (jetty_handle_) {
++      if (!context_ || !api_.qp_destroy) return Status::InvalidState("RaCtxQpDestroy unavailable");
++      const int rc = api_.qp_destroy(std::exchange(jetty_handle_, nullptr));
++      if (rc) return Fail("RaCtxQpDestroy", rc);
+     }
+     return Status::OK();
+   }
+@@ -123,6 +141,7 @@ class TargetChannel {
+   void* jetty_handle_{nullptr};
+   void* peer_jetty_{nullptr};
+   bool device_initiator_{false};
++  Status failure_;
+   direct_hccp::CqInfo cq_info_{};
+   direct_hccp::QpCreateInfo jetty_info_{};
+ };
+diff --git a/runtime/include/remote_pull_protocol.h b/runtime/include/remote_pull_protocol.h
+index 8a2232e5..d65e5e56 100644
+--- a/runtime/include/remote_pull_protocol.h
++++ b/runtime/include/remote_pull_protocol.h
+@@ -8,14 +8,15 @@ constexpr std::uint32_t kMagic = 0x4b565250; // KVRP
+ constexpr std::uint16_t kVersion = 8;
+ constexpr std::uint32_t kMaxSourceMrs = 4096;
+ constexpr std::uint32_t kSubmitProfile = 1;
++constexpr std::uint32_t kAttachOrderedDetach = 1; // Attach response reserved field.
+ constexpr std::uint64_t kTimingMagic = 0x4b56525054494d31ULL;
+ using MemoryDesc = offload::MemoryDesc;
+ using ConnectionDesc = offload::ConnectionDesc;
+ using Span = offload::Span;
+ using Result = offload::Result;
+ constexpr auto kMaxSpans = offload::kMaxSpans;
+-enum class Command : std::uint16_t { Describe = 1, Attach, Bind, Probe, Submit = 6, Query, Cancel = 9, Detach, Checksum, InspectSource, AddMemory, SubmitAndWait };
+-enum class State : std::uint32_t { Connecting, Idle, Running, Done, Failed, InDoubt, Cancelled, Closed, NotSeen };
++enum class Command : std::uint16_t { Describe = 1, Attach, Bind, Probe, Submit = 6, Query, Cancel = 9, Detach, Checksum, InspectSource, AddMemory, SubmitAndWait, PrepareDetach };
++enum class State : std::uint32_t { Connecting, Idle, Running, Done, Failed, InDoubt, Cancelled, Closed, NotSeen, Detaching };
+ // NotSeen is a Query reply within a live registered session, never a stored state.
+ struct RegionInfo {
+   std::uint64_t epoch{}, id{}, base{}, bytes{}, slot_size{};
+diff --git a/runtime/src/cpu_pull_urma.cc b/runtime/src/cpu_pull_urma.cc
+index 170089a0..75bb7649 100644
+--- a/runtime/src/cpu_pull_urma.cc
++++ b/runtime/src/cpu_pull_urma.cc
+@@ -405,6 +405,14 @@ class UrmaBackend final : public Backend {
+         const auto failure = failure_;
+         queues_[index].pending = 0;
+         poisoned_ = false;
++        if (!owns_memory_) {
++          // A remote HBM source still imports these CPU Jettys. A terminal CQE
++          // drained the only probe WR; disable READ and wait for ordered detach.
++          completed_error_ = false;
++          ready_ = false;
++          failure_.clear();
++          return Status::Internal(failure + "; probe completed; awaiting source detach");
++        }
+         status = ReleaseSource();
+         if (!status.ok()) {
+           failure_ = failure + "; probe teardown failed: " + status.message();
+diff --git a/runtime/src/hbm_exporter.h b/runtime/src/hbm_exporter.h
+index 769c672c..4fec9191 100644
+--- a/runtime/src/hbm_exporter.h
++++ b/runtime/src/hbm_exporter.h
+@@ -189,14 +189,24 @@ class Exporter {
+     const auto destroy = aclrtDestroyEvent(event);
+     return wait == ACL_SUCCESS && destroy == ACL_SUCCESS ? Status::OK() : Error("wait producer event");
+   }
++  Status UnimportPeers() {
++    if (!close_failure_.ok()) return close_failure_;
++    for (std::size_t i = 0; i < channels_.size(); ++i) {
++      if (!channels_[i]) continue;
++      const auto status = channels_[i]->UnimportPeer();
++      if (!status.ok()) return ChannelFailure(i, status);
++    }
++    return Status::OK();
++  }
+   Status Close() {
++    if (!close_failure_.ok()) return close_failure_;
+     if (async_) { auto s = PollTp(); if (s.code() == StatusCode::kBusy) return Status::CompletionUnknown("source CTP pending"); }
+ #define RELEASE(handle, operation) \
+-    if (handle) { if (api_.operation(context_, handle)) return Status::CompletionUnknown(#operation); handle = nullptr; }
+-    for (auto& channel : channels_) if (channel) {
+-      const auto status = channel->Shutdown();
+-      if (!status.ok()) return Status::CompletionUnknown(status.message());
+-      channel.reset();
++    if (handle) { const int rc = api_.operation(context_, std::exchange(handle, nullptr)); if (rc) return CloseFailure(#operation, rc); }
++    for (std::size_t i = 0; i < channels_.size(); ++i) if (channels_[i]) {
++      const auto status = channels_[i]->Shutdown();
++      if (!status.ok()) return ChannelFailure(i, status);
++      channels_[i].reset();
+     }
+     for (auto& memory : extra_memory_) {
+       RELEASE(memory.mr, lmem_unregister)
+@@ -206,12 +216,26 @@ class Exporter {
+     RELEASE(mr_, lmem_unregister)
+     RELEASE(token_, token_free)
+ #undef RELEASE
+-    if (context_) { if (api_.ctx_deinit(context_)) return Status::CompletionUnknown("destroy source context"); context_ = nullptr; }
++    if (context_) {
++      const int rc = api_.ctx_deinit(std::exchange(context_, nullptr));
++      if (rc) return CloseFailure("RaCtxDeinit", rc);
++    }
+     if (session_) { h::ReleaseDirectHccpSession(session_); session_ = nullptr; }
+     h::CloseDirectHccp(&api_);
+     return Status::OK();
+   }
+  private:
++  Status ChannelFailure(std::size_t channel, const Status& status) {
++    close_failure_ = Status::CompletionUnknown("HBM export channel=" + std::to_string(channel) +
++                                               " " + status.message());
++    return close_failure_;
++  }
++  Status CloseFailure(const char* operation, int rc) {
++    close_failure_ = Status::CompletionUnknown(std::string("HBM export ") + operation +
++                                               " rc=" + std::to_string(rc));
++    return close_failure_;
++  }
++  Status close_failure_;
+   Status RegisterMemory(const ConstBufferView& input, std::uint32_t physical,
+                         p::MemoryDesc& descriptor, void*& token_handle, void*& mr_handle) {
+     const auto input_base = reinterpret_cast<std::uint64_t>(input.data);
+diff --git a/runtime/src/remote_offload.cc b/runtime/src/remote_offload.cc
+index 2f8be0f8..e7af4d35 100644
+--- a/runtime/src/remote_offload.cc
++++ b/runtime/src/remote_offload.cc
+@@ -28,7 +28,7 @@ struct CpuPullHbmSource::Impl {
+   std::vector<offload::MemoryDesc> memories;
+   std::unique_ptr<detail::Exporter> exporter;
+   std::uint64_t id{}, sequence{}, mr_id{1};
+-  bool attached{}, bound{}, frozen{};
++  bool attached{}, bound{}, frozen{}, peer_import_started{}, detach_fenced{};
+   std::recursive_mutex mutex;
+   Status Device() const {
+     int32_t current = -1;
+@@ -46,17 +46,35 @@ struct CpuPullHbmSource::Impl {
+   }
+   Status Shutdown() {
+     if (frozen) return Status::CompletionUnknown("B batch remains frozen; await the application outcome before shutdown");
++    if (exporter) {
++      auto status = Device();
++      if (!status.ok()) return status;
++    }
++    bound = false; // A lost fence reply may already have stopped the READ worker.
++    if (peer_import_started) {
++      if (!detach_fenced) {
++        rp::Response response{};
++        auto status = Call(rp::Command::PrepareDetach, {}, &response, false);
++        if (!status.ok()) return status;
++        if (response.result != rp::Result::Ok || response.state != rp::State::Detaching)
++          return Status::CompletionUnknown("CPU Pull detach fence not confirmed; result=" +
++              std::to_string(unsigned(response.result)) + " state=" + std::to_string(unsigned(response.state)));
++        detach_fenced = true;
++      }
++      auto status = exporter->UnimportPeers();
++      if (!status.ok()) return status;
++      peer_import_started = false;
++    }
+     if (attached) {
+       rp::Response response{}; auto status = Call(rp::Command::Detach, {}, &response, false);
+       if (!status.ok()) return status;
+       status = Result(response, "Detach");
+       if (!status.ok() || response.state != rp::State::Closed)
+         return Status::CompletionUnknown("CPU detach not confirmed; retain B HBM registration");
+-      attached = false;
++      attached = false; detach_fenced = false;
+     }
+     if (exporter) {
+-      auto status = Device(); if (!status.ok()) return status;
+-      status = exporter->Close(); if (!status.ok()) return status;
++      auto status = exporter->Close(); if (!status.ok()) return status;
+       exporter.reset();
+     }
+     bound = false; selected.clear(); inputs.clear(); memories.clear(); mr_id = 1; return Status::OK();
+@@ -122,7 +140,12 @@ Status CpuPullHbmSource::Register(const OffloadRegionTicket& ticket, const std::
+     rp::Response response{};
+     status = impl_->Call(rp::Command::Attach, {}, &response, false);
+     if (status.ok()) status = Result(response, "Attach");
+-    if (status.ok()) status = impl_->exporter->Bind(response.connection);
++    if (status.ok() && !(response.reserved & rp::kAttachOrderedDetach))
++      status = Error("CPU Pull peer does not support ordered detach; rebuild the CPU service");
++    if (status.ok()) {
++      impl_->peer_import_started = true; // Even a partial import may own a wrapper.
++      status = impl_->exporter->Bind(response.connection);
++    }
+     for (std::size_t i = 1; status.ok() && i < inputs.size(); ++i) {
+       impl_->mr_id = i+1;
+       status = impl_->Call(rp::Command::AddMemory, {}, &response, false);
+diff --git a/runtime/src/remote_pull_service.cc b/runtime/src/remote_pull_service.cc
+index 5c8fd45b..339f36c9 100644
+--- a/runtime/src/remote_pull_service.cc
++++ b/runtime/src/remote_pull_service.cc
+@@ -99,7 +99,9 @@ Service::~Service() {
+   for (auto& item : impl_->sources) {
+     auto& s = *item.second;
+     s.StopWorker();
+-    if (s.state != State::Closed && (Pending(s.state) || !s.backend->Close().ok()))
++    // A fenced source may still own peer imports until its final Detach.
++    if (s.state != State::Closed &&
++        (s.state == State::Detaching || Pending(s.state) || !s.backend->Close().ok()))
+       (void)item.second.release();
+   }
+ }
+@@ -155,7 +157,8 @@ Response Service::DispatchImpl(const Request& r, const std::vector<Span>& spans,
+   // The owner may release DDR immediately after successful source teardown.
+   // Retain the authenticated Detach tombstone so a lost reply remains
+   // recoverable even after Describe can no longer find the allocation.
+-  if (cmd == Command::Detach && found != impl_->sources.end()) {
++  const bool detach = cmd == Command::PrepareDetach || cmd == Command::Detach;
++  if (detach && found != impl_->sources.end()) {
+     auto& s = *found->second;
+     std::lock_guard<std::mutex> lock(s.mutex);
+     if (s.state == State::Closed && r.region == s.region.id &&
+@@ -193,41 +196,55 @@ Response Service::DispatchImpl(const Request& r, const std::vector<Span>& spans,
+     catch (...) { status = Status::InDoubt("exception attaching HBM source"); }
+     s->state = status.ok() ? State::Connecting : status.code() == StatusCode::kInDoubt ? State::InDoubt : State::Failed;
+     out.result = Convert(status); out.state = s->state; out.connection = s->local;
++    out.reserved = kAttachOrderedDetach;
+     std::fprintf(stderr, "[KVAF_CPU] REMOTE_PULL_ATTACH region=%llu source=%llu state=%u detail=%s\n",
+         (unsigned long long)r.region, (unsigned long long)r.source_id, unsigned(s->state), status.message().c_str());
+     impl_->sources.emplace(r.source_id, std::move(s)); return out;
+   }
+   if (found == impl_->sources.end()) {
+     // An Attach that failed before creating a source has no DMA or lease.
+-    if (cmd == Command::Detach) { out.result = Result::Ok; out.state = State::Closed; }
++    if (detach) { out.result = Result::Ok; out.state = State::Closed; }
+     else out.result = Result::NotFound;
+     return out;
+   }
+   auto& s = *found->second; std::unique_lock<std::mutex> lock(s.mutex);
+   out.state = s.state; out.connection = s.local;
+   if (s.region.id != r.region || s.region.epoch != r.epoch) return out;
+-  if (cmd == Command::Attach) {
+-    if (!r.task && r.mr_id == 1 && r.memory_count == s.memory_count &&
+-        !std::memcmp(&s.memories.at(1), &r.source, sizeof(MemoryDesc)) &&
+-        !std::memcmp(&s.peer, &r.connection, sizeof(ConnectionDesc)) && s.state != State::Closed)
+-      out.result = s.state == State::InDoubt ? Result::InDoubt : s.state == State::Failed ? Result::Failed : Result::Ok;
+-    return out;
+-  }
+-  if (cmd == Command::Detach) {
++  if (detach) {
++    if (r.task || r.operation) return out;
+     if (Pending(s.state)) { out.result = Result::Busy; return out; }
+-    if (s.state != State::Closed) {
++    if (s.state != State::Closed && s.state != State::Detaching) {
++      // Fence new READs before releasing the lock to join the idle worker.
++      // Keep the CPU Jettys and imports alive until the source drops its peers.
++      s.state = State::Detaching;
+       s.worker_stopping = true;
+       s.work_available.notify_one();
+-      // The idle worker must reacquire this mutex to observe the stop flag.
+       lock.unlock();
+       if (s.worker.joinable()) s.worker.join();
+       lock.lock();
++      if (cmd == Command::PrepareDetach)
++        std::fprintf(stderr, "[KVAF_CPU] REMOTE_PULL_DETACH_FENCED region=%llu source=%llu\n",
++            (unsigned long long)r.region, (unsigned long long)r.source_id);
++    }
++    if (cmd == Command::Detach && s.state == State::Detaching) {
+       status = s.backend->Close();
+       if (!status.ok()) { s.state = State::InDoubt; out.state = s.state; out.result = Result::InDoubt; return out; }
+       s.backend.reset(); s.state = State::Closed;
++      std::fprintf(stderr, "[KVAF_CPU] REMOTE_PULL_DETACH_CLOSED region=%llu source=%llu\n",
++          (unsigned long long)r.region, (unsigned long long)r.source_id);
+     }
+     out.state = s.state; out.result = Result::Ok; return out;
+   }
++  if (s.state == State::Detaching) { out.result = Result::Busy; return out; }
++  if (cmd == Command::Attach) {
++    if (!r.task && r.mr_id == 1 && r.memory_count == s.memory_count &&
++        !std::memcmp(&s.memories.at(1), &r.source, sizeof(MemoryDesc)) &&
++        !std::memcmp(&s.peer, &r.connection, sizeof(ConnectionDesc)) && s.state != State::Closed) {
++      out.result = s.state == State::InDoubt ? Result::InDoubt : s.state == State::Failed ? Result::Failed : Result::Ok;
++      out.reserved = kAttachOrderedDetach;
++    }
++    return out;
++  }
+   if (cmd == Command::AddMemory) {
+     if (r.task || !r.mr_id || r.mr_id > s.memory_count || !r.source.bytes ||
+         r.source.token != region.token || s.state == State::Closed) return out;
+diff --git a/tests/cpu_pull_urma_test.cc b/tests/cpu_pull_urma_test.cc
+index e29cdb41..72874f0d 100644
+--- a/tests/cpu_pull_urma_test.cc
++++ b/tests/cpu_pull_urma_test.cc
+@@ -377,6 +377,12 @@ void AllJettyScratchTest() {
+           "earlier Jetty checksum failure cannot be masked by the final Jetty");
+   Require(post_calls==calls+2&&local_mrs==1,"checksum failure stops probing and releases scratch");
+   corrupt_queue=-1;required_wave_queues=0;
++  fault=Fault::AckTimeout; ack_timeout_queue=2;
++  const auto terminal=backend->ProbeToScratch(64,64,&checksum);
++  Require(terminal.code()==kvaf::StatusCode::kInternal && queues==12 && peers==4 &&
++          imported_mrs==1 && local_mrs==1,"terminal scratch CQE retains CPU Jettys until source drops imports");
++  Require(!backend->Read({{0,0,64}}).ok(),"failed borrowed probe cannot issue another READ");
++  fault=Fault::None;
+   Require(backend->Close().ok()&&queues==0&&peers==0&&imported_mrs==0&&local_mrs==0,"all-Jetty probe cleanup");
+ }
+ void BorrowedPoolTest() {
+diff --git a/tests/offload_fake_server.h b/tests/offload_fake_server.h
+index 8da895a9..0aa561f8 100644
+--- a/tests/offload_fake_server.h
++++ b/tests/offload_fake_server.h
+@@ -26,6 +26,7 @@ struct SharedBackend final : p::Backend {
+       :pool(v),region_lease(std::move(lease)){++leases;}
+   Status Allocate(std::uint64_t,p::MemoryDesc*) override { throw std::runtime_error("B must not allocate DDR"); }
+   Status Open(const p::ConnectionDesc& peer,const p::MemoryDesc& s,p::ConnectionDesc* cpu) override {
++    ++cpu_jetty_owners;
+     connection=peer; source=s; memories[1]=s; cpu->key_bytes=28;cpu->tp=1;cpu->psn=2;
+     for(unsigned i=0;i<4;++i){cpu->key[i][15]=4;cpu->key[i][20]=10+i;}
+     return Status::OK();
+@@ -61,7 +62,7 @@ struct SharedBackend final : p::Backend {
+     for(auto span:spans)h=p::Hash(pool.data()+span.destination,span.bytes,h);return h;
+   }
+   Status ReleaseSource()override{return Status::OK();}
+-  Status Close()override{if(!closed){--leases;closed=true;region_lease.reset();}return Status::OK();}
++  Status Close()override{if(!closed){--leases;--cpu_jetty_owners;closed=true;region_lease.reset();}return Status::OK();}
+ };
+ class SharedServer {
+  public:
+@@ -108,6 +109,7 @@ class SharedServer {
+     return regions.DescribeCpuPullRegion(id,out);
+   },[this](const rp::RegionInfo& region){return regions.AcquireCpuPullBackend(region);},&control_mutex};
+   std::atomic<std::uint16_t> drop{0};
++  std::atomic<bool> legacy_attach{false};
+   std::atomic<std::uint32_t> drop_execution{0};
+   bool stale_pull_eid{false};
+   std::atomic<int> pull_preparations{0}, describe_calls{0};
+@@ -195,6 +197,7 @@ class SharedServer {
+         if(req.header.command==unsigned(rp::Command::SubmitAndWait)&&lose_before_dispatch.exchange(false))
+           return Status::Internal("lost request before admission");
+         auto response=service.Dispatch(req,spans);auto expected=req.header.command;
++        if(legacy_attach && expected == unsigned(rp::Command::Attach)) response.reserved=0;
+         if(omit_timing&&req.header.command==unsigned(rp::Command::SubmitAndWait))response.memory={};
+         if(drop.compare_exchange_strong(expected,0))return Status::Internal("dropped reply");
+         if(!p::WriteBytes(fd,&response,rp::ResponseBytes(req.header.command)))return Status::Internal("write reply");
+diff --git a/tests/offload_fake_transport.h b/tests/offload_fake_transport.h
+index 3da8d405..15265e36 100644
+--- a/tests/offload_fake_transport.h
++++ b/tests/offload_fake_transport.h
+@@ -31,6 +31,9 @@ std::atomic<std::uint64_t> registered_base{0}, registered_bytes{0};
+ int context_error = 0;
+ int fail_jetty_at = 0, fail_peer_at = 0;
+ int fail_memory_at = 0;
++std::atomic<int> target_unimport_calls{0}, cpu_jetty_owners{0};
++int fail_target_unimport_call = 0;
++bool require_live_cpu_owner = false;
+ bool null_context = false;
+ bool auto_mode = false;
+ bool raw_mode = false;
+@@ -118,7 +121,14 @@ bool LoadDirectHccp(DirectHccpApi* a){
+     return jetties==fail_jetty_at?-51:0;
+   };
+   a->qp_destroy=[](void* p){auto* queue=static_cast<FakeQueue*>(p);--queue->context->queues;--jetties;delete queue;return 0;};
+-  a->qp_unimport=[](void* context,void* p){--static_cast<FakeContext*>(context)->imports;--peer_imports;return Destroy(p);};
++  a->qp_unimport=[](void* context,void* p){
++    --static_cast<FakeContext*>(context)->imports;
++    --peer_imports;
++    Destroy(p); // v9.2 RaCtxQpUnimport consumes the wrapper on driver error too.
++    const int call = ++target_unimport_calls;
++    if (require_live_cpu_owner && !cpu_jetty_owners) return -88;
++    return call == fail_target_unimport_call ? -87 : 0;
++  };
+   a->get_tp_info_async=[](void* context,GetTpCfg* cfg,TpInfo* info,std::uint32_t* count,void** p){
+     auto& ctx=*static_cast<FakeContext*>(context);
+     Require(Route(cfg->local_eid.raw[15])&&cfg->peer_eid.raw[15]==2,"CTP uses route EIDs, not memory EIDs");
+diff --git a/tests/remote_offload_test.cc b/tests/remote_offload_test.cc
+index 2a7bbaf9..2d25c6d8 100644
+--- a/tests/remote_offload_test.cc
++++ b/tests/remote_offload_test.cc
+@@ -31,6 +31,107 @@ kvaf::peer::PeerCandidateInfo FirstEndpoint() {
+ }
+ void Ok(const Status& status) { if (!status.ok()) throw std::runtime_error(status.message()); }
+ void NoResources(){Require(leases==0&&registrations==0&&sessions==0&&contexts==0&&jetties==0&&cqs==0&&peer_imports==0,"all registrations and leases released");}
++// The actual source and TCP service drive RA mocks that return -88 if the
++// CPU owner deleted its Jetty before the corresponding NPU unimport.
++void OrderedDetach(bool inject_failure, bool unknown_dma = false) {
++  auto server_owner = std::make_unique<SharedServer>();
++  auto& server = *server_owner;
++  kvaf::NpuRuntime reader({});
++  Ok(reader.LinkTo({server.address}));
++  Ok(reader.Initialize(1024, 256));
++  kvaf::OffloadRegionTicket ticket;
++  Ok(reader.GetOffloadRegion(&ticket));
++  aclrtSetDevice(7);
++  std::vector<std::uint8_t> hbm(4096, 0x7b);
++  require_live_cpu_owner = true;
++  target_unimport_calls = 0;
++  auto source = std::make_unique<kvaf::CpuPullHbmSource>(7, "00000000000000000000000000000001");
++  const kvaf::ConstBufferView buffer{hbm.data(), hbm.size(), kvaf::DeviceKind::kNpu};
++  server.legacy_attach = true;
++  const auto legacy = source->Register(ticket, buffer, reinterpret_cast<void*>(1));
++  Require(!legacy.ok() && legacy.message().find("ordered detach") != std::string::npos,
++          "old daemon rejected before CPU Jetty import");
++  NoResources();
++  server.legacy_attach = false;
++  Ok(source->Register(ticket, buffer, reinterpret_cast<void*>(1)));
++  kvaf::ReadyToken ready;
++  const auto command = [&](rp::Command cmd) {
++    auto request = rp::MakeRequest(cmd);
++    request.source_id = std::get<kvaf::CpuPullSourceDesc>(ready.source).source_id;
++    request.region = ticket.region_id; request.epoch = ticket.epoch; request.token = ticket.token;
++    return server.service.Dispatch(request, {});
++  };
++  const int workers = active_read_workers;
++  const int rounds = inject_failure || unknown_dma ? 1 : 161;
++  for (int round = 0; round < rounds; ++round) {
++    Ok(source->Ready(&ready));
++    if (round == 0) {
++      hold_read = true; uncertain_read = unknown_dma;
++      const auto pending = reader.BatchCpuPull({1}, ready, std::vector<std::uint64_t>{0}, {64}, 0);
++      Require(pending.code() == kvaf::StatusCode::kInDoubt, "READ still pending");
++      auto response = command(rp::Command::PrepareDetach);
++      Require(response.state == rp::State::Running && response.result == rp::Result::Busy &&
++              peer_imports == 4 && cpu_jetty_owners == 1, "running READ retains both peers");
++      hold_read = false;
++      const auto done = reader.ResolveCpuPull(1000);
++      if (unknown_dma) {
++        response = command(rp::Command::PrepareDetach);
++        Require(!done.ok() && response.result == rp::Result::Busy && response.state == rp::State::InDoubt &&
++                target_unimport_calls == 0 && cpu_jetty_owners == 1, "unknown CQ retains both peers");
++        std::cerr << "ordered detach: Running/InDoubt retained both endpoints\n";
++        _exit(0);
++      }
++      Ok(done);
++    } else {
++      Ok(reader.BatchCpuPull({1}, ready, std::vector<std::uint64_t>{0}, {64}, 1000));
++    }
++    Ok(source->ReleaseBatch(ready));
++    Ok(reader.core().BatchFree({{1}}));
++  }
++  server.drop = unsigned(rp::Command::PrepareDetach);
++  Require(!source->Shutdown().ok() && !source->registered() && !source->Ready(&ready).ok() &&
++          target_unimport_calls == 0 && cpu_jetty_owners == 1 && active_read_workers == workers,
++          "lost fence ACK retains all peer handles and stops new source batches");
++  Require(command(rp::Command::Bind).result == rp::Result::Busy, "detaching service fences new I/O");
++  if (inject_failure) {
++    fail_target_unimport_call = 3;
++    const auto failure = source->Shutdown();
++    Require(failure.code() == kvaf::StatusCode::kInDoubt &&
++            failure.message().find("channel=2 RaCtxQpUnimport rc=-87") != std::string::npos,
++            "first transport fault identifies channel, API and raw return code");
++    Require(source->Shutdown().message() == failure.message(), "repeated close preserves the first fault");
++    source.reset();
++    Require(target_unimport_calls == 3 && peer_imports == 1 && jetties == 4 &&
++            cqs == 4 && registrations == 1 && cpu_jetty_owners == 1,
++            "destructor retains dependencies and does not retry a consumed wrapper");
++    Require(!server.service.Shutdown().ok(), "service refuses shutdown with a fenced source");
++    server_owner.reset();
++    Require(cpu_jetty_owners == 1 && leases == 1, "service destruction retains the fenced CPU backend");
++    std::cerr << "ordered detach: repeat close/GC calls=3 retained_cpu=1 " << failure.message() << '\n';
++    _exit(0);
++  }
++  server.drop = unsigned(rp::Command::Detach);
++  Require(!source->Shutdown().ok() && target_unimport_calls == 4 && peer_imports == 0 &&
++          cpu_jetty_owners == 0 && jetties == 4 && registrations == 1,
++          "all CPU Jettys unimported while live; final ACK required before local destruction");
++  Ok(source->Shutdown()); source.reset();
++  Require(target_unimport_calls == 4, "lost final ACK retries only CPU Detach");
++  Ok(reader.Shutdown()); NoResources();
++  require_live_cpu_owner = false;
++  std::cerr << "ordered detach: batches=161 NPU_unimports=4 while_CPU_alive=4 lost_both_ACKs=PASS\n";
++}
++void OrderedDetachFault(bool unknown_dma) {
++  const pid_t pid = fork();
++  Require(pid >= 0, "fork ordered detach fault test");
++  if (!pid) {
++    try { OrderedDetach(!unknown_dma, unknown_dma); }
++    catch (const std::exception& e) { std::cerr << e.what() << '\n'; }
++    _exit(1);
++  }
++  int status{};
++  Require(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
++          "ordered detach fault test");
++}
+ void Lifecycle(){
+   SharedServer server;
+   kvaf::NpuRuntimeOptions options;options.peer_ub_device="fake-1";
+@@ -852,4 +953,4 @@ void MultipleMemorySource() {
+           "MR switching never registers, rebuilds links, probes or replays DMA");
+   Ok(source.Shutdown());Ok(reader.Shutdown());NoResources();
+ }
+-int main(){try{SourceCardTicket();Lifecycle();SharedMetadata();PreparedSyncRequests();ReadWorkerReuse();RejectedCancelPreservesLastBatch();AdmissionAndReplay();UnifiedBatchCpuPull();DetailedTiming();InitializationRecovery();MultipleMemorySource();ConnectorApi();ConnectorQuarantine(false);ConnectorQuarantine(true);std::cout<<"remote offload lifecycle passed\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
++int main(){try{OrderedDetach(false);OrderedDetachFault(false);OrderedDetachFault(true);SourceCardTicket();Lifecycle();SharedMetadata();PreparedSyncRequests();ReadWorkerReuse();RejectedCancelPreservesLastBatch();AdmissionAndReplay();UnifiedBatchCpuPull();DetailedTiming();InitializationRecovery();MultipleMemorySource();ConnectorApi();ConnectorQuarantine(false);ConnectorQuarantine(true);std::cout<<"remote offload lifecycle passed\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

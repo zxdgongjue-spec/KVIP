@@ -57,6 +57,7 @@ def upload_pages(torch, kvaf, runtime, stream, device, pages, block_bytes, fill)
     staging = torch.empty((capacity, block_bytes), dtype=torch.uint8, device=device)
     source = kvaf.CpuPullHbmSource(device_id=device.index)
     region = runtime.offload_region()
+    committed_pages = 0
     try:
         for first in range(0, pages, capacity):
             keys = list(range(first, min(first + capacity, pages)))
@@ -71,10 +72,13 @@ def upload_pages(torch, kvaf, runtime, stream, device, pages, block_bytes, fill)
                 source.register(region, staging, stream=stream)
             _commit(runtime, source, keys, [i * block_bytes for i in range(len(keys))],
                     [block_bytes] * len(keys))
+            committed_pages += len(keys)
     finally:
         try:
             source.shutdown()
         except Exception:
+            print(f"FIXTURE_DDR_CLOSE_FAILED backend=cpu_pull committed_pages={committed_pages}/{pages}",
+                  file=sys.stderr, flush=True)
             _quarantine("source_shutdown")
     print(f"FIXTURE_DDR_READY backend=cpu_pull pages={pages} bytes={pages * block_bytes} source_closed=1",
           flush=True)

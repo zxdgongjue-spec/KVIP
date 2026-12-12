@@ -179,7 +179,7 @@ finally:
             os.close(fd)
 
 
-def test_failed_source_shutdown_quarantines_before_get_setup(monkeypatch):
+def test_failed_source_shutdown_quarantines_before_get_setup(monkeypatch, capsys):
     calls = []
     source = SimpleNamespace()
     def close():
@@ -201,5 +201,6 @@ def test_failed_source_shutdown_quarantines_before_get_setup(monkeypatch):
                      lambda keys: np.empty((14,), dtype=np.uint8))
         calls.append('get setup')
     assert calls == ['close', 'source_shutdown']
+    assert 'FIXTURE_DDR_CLOSE_FAILED backend=cpu_pull committed_pages=0/1' in capsys.readouterr().err
     assert str(error.value.__context__) == 'source handles not released'
     assert 'Invalid KV payload' in str(error.value.__context__.__context__)

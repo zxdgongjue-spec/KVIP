@@ -23,7 +23,7 @@ git -c http.version=HTTP/1.1 clone -q --depth 1 -b "$branch" "$origin" "$tmp/KVI
 [[ "$(git -C "$tmp/KVIP" rev-parse HEAD)" == "$rev" ]] || { echo "KVIP branch has moved" >&2; exit 1; }
 git -c http.version=HTTP/1.1 clone -q --depth 1 -b test/b16-get656-v1 "$sdk" "$tmp/KVAF"
 [[ "$(git -C "$tmp/KVAF" rev-parse HEAD)" == "$sdk_rev" ]] || { echo "KVAF branch has moved" >&2; exit 1; }
-for patch in kvaf-main-fused-device kvaf-main-fused-resources kvaf-prepared-get-lease kvaf-live-descriptors kvaf-ccu-lookahead kvaf-aiv-put-teardown; do
+for patch in kvaf-main-fused-device kvaf-main-fused-resources kvaf-prepared-get-lease kvaf-live-descriptors kvaf-ccu-lookahead kvaf-aiv-put-teardown kvaf-cpu-pull-target-teardown; do
     git -C "$tmp/KVAF" apply "$tmp/KVIP/scripts/patches/$patch.patch"
 done
 bash -n "$tmp/KVIP/tests/operators/lifetch/b16_ccu.sh"

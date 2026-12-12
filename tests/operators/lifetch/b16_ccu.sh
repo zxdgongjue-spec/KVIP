@@ -213,14 +213,19 @@ if [[ $mode == --optimized ]]; then
     echo "KVAF_BASE=$revision LOOKAHEAD_PATCH_SHA256=$(sha256sum "$patch" | cut -d' ' -f1)"
 fi
 git -C "$src" apply "$repo/scripts/patches/kvaf-aiv-put-teardown.patch"
+cpu_pull_seed=OFF
+if [[ $mode == --optimized && -z ${KVAF_CPU_SERVICE_ADDR:-} ]]; then
+    cpu_pull_seed=ON
+    patch="$repo/scripts/patches/kvaf-cpu-pull-target-teardown.patch"
+    git -C "$src" apply "$patch"
+    echo "CPU_PULL_TEARDOWN_PATCH_SHA256=$(sha256sum "$patch" | cut -d' ' -f1)"
+fi
 
 stage=build
 # Build a single package containing both direct GET backends and the common PUT path.
 build="$src/build-npu"
 echo "BUILD_LOG=$run/build.log"
-cpu_pull_seed=OFF
-if [[ $mode == --optimized && -z ${KVAF_CPU_SERVICE_ADDR:-} ]]; then
-    cpu_pull_seed=ON
+if [[ $cpu_pull_seed == ON ]]; then
     BOOST_INCLUDEDIR=$(PYTHON="$py" bash "$repo/tests/operators/lifetch/pr55_boost_headers.sh" \
         "$work/fused-scan-sources" "$src" "$root" "$repo" "$(git -C "$repo" rev-parse HEAD)") || exit $?
     export BOOST_INCLUDEDIR
@@ -263,17 +268,19 @@ if [[ -z "$peer" ]]; then
     export KVAF_UMDK_ROOT="${KVAF_UMDK_ROOT:-$run/umdk}"
     bash "$src/build.sh" cpu --jobs 4 >>"$run/build.log" 2>&1 || { tail -40 "$run/build.log" >&2; exit 1; }
     port=$("$py" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-    "$src/build-cpu/runtime/kvaf_cpu_service" --listen 127.0.0.1 --port "$port" \
-        --memory-page-mode thp >"$run/peer.log" 2>&1 &
-    pid=$!
-    trap b16_stop_children EXIT
-    for ((i=0; i<100; i++)); do
-        kill -0 "$pid" 2>/dev/null || { cat "$run/peer.log" >&2; exit 1; }
-        if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then break; fi
-        sleep .1
-    done
-    (( i < 100 )) || { cat "$run/peer.log" >&2; exit 1; }
+    service="$src/build-cpu/runtime/kvaf_cpu_service"
     peer="127.0.0.1:$port"
+    pid=
+    b16_worker_pid=
+    trap b16_stop_children EXIT
+    if [[ $cpu_pull_seed == ON ]]; then
+        echo "PEER_SETUP scope=per_arm address=$peer"
+    else
+        echo "PEER_SETUP scope=shared_run address=$peer"
+        b16_start_owned_peer "$service" "$port" "$run/peer.log" shared
+    fi
+else
+    echo "PEER_SETUP scope=external address=$peer"
 fi
 export KVAF_CCU_EXEC_MODE=loop KVAF_CCU_RESOLVER=aiv KVAF_CCU_PIPELINE=1 KVAF_CCU_AIV_CORES=2 KVAF_CCU_WORKERS=0
 export KVAF_CCU_VERBOSE=1
@@ -309,10 +316,15 @@ fi
 records=()
 for key in "${arms[@]}"; do
     arm=${key#historical-}
-    extra=()
-    if ((audit_operator)); then extra+=(--audit-log "$run/$key.log"); fi
-    if [[ $key != "$arm" ]]; then extra+=(--historical); fi
+    arm_args=("${args[@]}")
+    if ((audit_operator)); then arm_args+=(--audit-log "$run/$key.log"); fi
+    if [[ $key != "$arm" ]]; then arm_args+=(--historical); fi
     records+=("$run/$key.json")
+    if [[ $cpu_pull_seed == ON ]]; then
+        stage="peer_$key"
+        peer_log="$run/$key.peer.log"
+        b16_start_owned_peer "$service" "$port" "$peer_log" "$key"
+    fi
     stage=$key
     echo "RUN arm=$key LOG=$run/$key.log"
     runner=("$py")
@@ -323,8 +335,11 @@ for key in "${arms[@]}"; do
         if [[ $cpu_pull_seed == OFF ]]; then runner=(timeout --kill-after=10s 15m "$py"); fi
     fi
     if [[ $cpu_pull_seed == ON ]]; then runner=(b16_run_seed_worker "$run" "$deadline" "$py"); fi
-    if "${runner[@]}" -X faulthandler "$probe" run --arm "$arm" "${args[@]}" "${extra[@]}" --out "$run/$key.json" >"$run/$key.log" 2>&1; then
-        if [[ $cpu_pull_seed == ON ]]; then grep '^FIXTURE_DDR_READY backend=cpu_pull .*source_closed=1$' "$run/$key.log"; fi
+    if "${runner[@]}" -X faulthandler "$probe" run --arm "$arm" "${arm_args[@]}" --out "$run/$key.json" >"$run/$key.log" 2>&1; then
+        if [[ $cpu_pull_seed == ON ]]; then
+            b16_finish_owned_peer "$key" "$peer_log"
+            grep '^FIXTURE_DDR_READY backend=cpu_pull .*source_closed=1$' "$run/$key.log"
+        fi
         grep -E '^\[KVAF_CCU\] (DRIVER_API|READY) ' "$run/$key.log" || true
         if ((audit_operator)); then grep '^OPERATOR ' "$run/$key.log"; fi
         grep '^RESULT ' "$run/$key.log"
@@ -336,6 +351,11 @@ for key in "${arms[@]}"; do
         if [[ $mode == --persistent || $mode == --optimized ]]; then grep '^CAPTURE ' "$run/$key.log"; fi
     else
         rc=$?
+        if [[ $cpu_pull_seed == ON ]]; then
+            b16_stop_owned_peer
+            echo "PEER_FAILED arm=$key LOG=$peer_log" >&2
+            tail -30 "$peer_log" >&2
+        fi
         tail -45 "$run/$key.log" >&2
         echo "FAILED arm=$key rc=$rc LOG=$run/$key.log RUN_LOG=$run/run.log" >&2
         exit "$rc"
