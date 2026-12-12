@@ -31,9 +31,18 @@ def rejected_hbm(lines, status, log):
     return total_after == total and 0 <= after < FLOOR_GIB * (1 << 30) <= before <= total
 
 
-def run(repo, root, card, boot, *, start_or_resume=False, after_b16_42=None):
-    if after_b16_42 and (card != 4 or not re.fullmatch(r'[0-9a-f]{40}', after_b16_42)):
-        raise ValueError('Fixtures 43–99 require physical NPU4 and a full controller commit SHA')
+def run(repo, root, card, boot, *, start_or_resume=False, after_b16_42=None, after_b20_45=None):
+    if after_b16_42 is not None and after_b20_45 is not None:
+        raise ValueError('Select one continuation range')
+    controller, mode, log = MEASUREMENT, 's53-full', root / 'run.log'
+    if after_b16_42 is not None or after_b20_45 is not None:
+        if after_b20_45 is not None:
+            controller, mode, first = after_b20_45, 's53-after-45', 46
+        else:
+            controller, mode, first = after_b16_42, 's53-remaining', 43
+        if card != 4 or not re.fullmatch(r'[0-9a-f]{40}', controller):
+            raise ValueError(f'Fixtures {first}–99 require physical NPU4 and a full controller commit SHA')
+        log = root / f's53-{first}-99-run.log'
     manifest = root / 'section53_session.json'
     if manifest.exists():
         session = json.loads(manifest.read_text())
@@ -47,9 +56,6 @@ def run(repo, root, card, boot, *, start_or_resume=False, after_b16_42=None):
         sys.exit(f'No prior section 5.3 measurement on this card and boot: {root}')
     env = dict(os.environ, PEER_G2_WORK=str(root.parent.parent), RAGGED_MIN_FREE_GIB=str(FLOOR_GIB))
     env.setdefault('RAGGED_HBM_WAIT_S', '21600')
-    controller = after_b16_42 or MEASUREMENT
-    mode = 's53-remaining' if after_b16_42 else 's53-full'
-    log = root / ('s53-43-99-run.log' if after_b16_42 else 'run.log')
     with tempfile.TemporaryFile() as script:
         subprocess.run(['git', '-C', str(repo), 'show', f'{controller}:{LAUNCHER}'], stdout=script, check=True)
         while True:
@@ -90,11 +96,14 @@ if __name__ == '__main__':
     parser.add_argument('card', type=int, choices=range(8))
     parser.add_argument('--start-or-resume', action='store_true',
                         help='Start the requested matrix if this card has no session on the current boot')
-    parser.add_argument('--after-b16-42', metavar='CONTROLLER_SHA',
-                        help='Run full-matrix inputs 43–99 on NPU4 with the original measurement revision')
+    continuation = parser.add_mutually_exclusive_group()
+    continuation.add_argument('--after-b16-42', metavar='CONTROLLER_SHA',
+                              help='Run full-matrix inputs 43–99 on NPU4 with the original measurement revision')
+    continuation.add_argument('--after-b20-45', metavar='CONTROLLER_SHA',
+                              help='Run full-matrix inputs 46–99 on NPU4 with the original measurement revision')
     args = parser.parse_args()
     work = Path(os.environ.get('PEER_G2_WORK', DEFAULT_WORK)).resolve()
     boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     folder = work / 'peer-baseline' / f'section53-q4-ten-{MEASUREMENT}-npu{args.card}-{boot}'
     sys.exit(run(args.repo.resolve(), folder, args.card, boot, start_or_resume=args.start_or_resume,
-                 after_b16_42=args.after_b16_42))
+                 after_b16_42=args.after_b16_42, after_b20_45=args.after_b20_45))

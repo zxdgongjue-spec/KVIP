@@ -20,11 +20,20 @@ def _write(path, value):
 def parts(tmp_path, monkeypatch, request):
     peer = getattr(request, 'param', 'B20')
     keys = [(4, 11, 'uniform05'), (4, 29, 'shuffled')]
-    monkeypatch.setattr(merge, 'assigned_fixtures', lambda s: [(0, keys[0])] if s == 'B16' else [(1, keys[1])])
+    sites = [('B16', merge.B16_BOOT), (peer, f'boot-{peer}')]
+    if peer == 'B24':
+        keys.append((4, 47, 'uniform'))
+        sites.insert(1, ('B20', merge.B20_BOOT))
+
+    def assignments(site, *, three_sites=False):
+        assert three_sites == (peer == 'B24')
+        return [(i, keys[i]) for i, (name, _) in enumerate(sites) if name == site]
+
+    monkeypatch.setattr(merge, 'assigned_fixtures', assignments)
     monkeypatch.setattr(merge, 'CLOCK_FIXTURES', {keys[0]})
     output = []
     for i, (bs, seed, mix) in enumerate(keys):
-        site, boot = ('B16', merge.B16_BOOT) if i == 0 else (peer, f'boot-{peer}')
+        site, boot = sites[i]
         case = f'bs{bs}-seed{seed}-{mix}'
         root = Path('/server/archive') / f'section53-q4-ten-{merge.MEASUREMENT}-npu4-{boot}'
         diagnostic = 'a' * 64 if i == 0 else 'b' * 64
@@ -37,7 +46,7 @@ def parts(tmp_path, monkeypatch, request):
                 # Two physically measured arms. All fusion policies have the same row order.
                 is_serial = arm == 'serial'
                 alias = None if is_serial or policy == 'arrival' else 'arrival'
-                us = (100, 50)[i] if is_serial else (50, 45)[i]
+                us = (100, 50, 200)[i] if is_serial else (50, 45, 150)[i]
                 position = 1 if (is_serial == ((block + i) % 2 == 1)) else 2
                 row = record(block, arm, policy, us, alias)
                 receipt = root / case / f'block{block}' / f'{arm}-{alias or policy}' / 'verified.json'
@@ -71,6 +80,39 @@ def test_merge_uses_local_ratios_and_preserves_clocks(parts, tmp_path):
     assert '同卡强串行对照' in report.read_text()
     assert set(data['site_sessions']) == {peer, 'B16'}
     assert first['sites'] == f'B16+{peer}' and f'来自 {peer} NPU4' in report.read_text()
+
+
+@pytest.mark.parametrize('parts', ['B24'], indirect=True)
+def test_merge_three_sites_keeps_complete_pairs_in_original_order(parts, tmp_path):
+    result, report = merge.merge_parts(parts[2], parts[0], tmp_path / 'out', third=parts[1])
+    data = json.loads(result.read_text())
+    assert [r['site'] for r in data['planned_fixtures']] == ['B16', 'B20', 'B24']
+    assert data['complete_inputs'] == 3
+    assert data['paired_serial_summary'][0]['mean_graph_gain_pct'] == pytest.approx((50 + 10 + 25) / 3)
+    assert [s['sites'] for s in data['paired_serial_summary'][:4]] == ['B16+B20+B24', 'B16', 'B20', 'B24']
+    assert '第 3～3 组来自 B24 NPU4' in report.read_text()
+
+
+@pytest.mark.parametrize('parts', ['B24'], indirect=True)
+@pytest.mark.parametrize(('bad', 'expected'), [
+    ('missing_fixture', 'original fixture range'), ('foreign_boot', 'boot mismatch'),
+    ('foreign_receipt', 'local paired measurement'), ('duplicate', 'one export each'),
+])
+def test_three_sites_rejects_gaps_and_foreign_data(parts, tmp_path, bad, expected):
+    data = json.loads(gzip.decompress(parts[2].read_bytes()))
+    if bad == 'missing_fixture':
+        data['planned_fixtures'].clear()
+    elif bad == 'foreign_boot':
+        data['session']['boot_id'] = merge.B20_BOOT
+    elif bad == 'foreign_receipt':
+        data['records'][0]['source_receipt'] = json.loads(gzip.decompress(parts[1].read_bytes()))['records'][0]['source_receipt']
+    else:
+        parts[2] = parts[1]
+    if bad != 'duplicate':
+        _write(parts[2], data)
+    with pytest.raises(ValueError, match=expected):
+        merge.merge_parts(parts[0], parts[1], tmp_path / 'out', third=parts[2])
+    assert not (tmp_path / 'out/s53-full_summary.md').exists()
 
 
 @pytest.mark.parametrize(('bad', 'expected'), [

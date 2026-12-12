@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Merge the B16 prefix and one continuation offline, pairing within each NPU."""
+"""Merge the B16 prefix and its continuations offline, pairing within each NPU."""
 import argparse
 from collections import defaultdict
 import gzip
@@ -16,7 +16,8 @@ from section53_clocks import FIXTURES as CLOCK_FIXTURES
 from section53_inputs import POLICIES
 from section53_report import ARMS, publish, SERIAL
 
-from section53_site_export import assigned_fixtures, B16_BOOT, MAIN, MEASUREMENT, REMAINING_SITES
+from section53_site_export import (assigned_fixtures, B16_BOOT, B20_BOOT, MAIN, MEASUREMENT,
+                                   REMAINING_SITES, THREE_SITE_RANGES)
 
 
 def _key(row):
@@ -85,17 +86,17 @@ def _validate(part, jobs, ordinal):
             raise ValueError(f'{site} foreign or incomplete diagnostic clocks {name}')
 
 
-def _primary(comparisons, peer):
+def _primary(comparisons, sites):
     """Every fixture contributes its locally paired percentage with equal weight."""
     cells = defaultdict(list)
-    combined = f'B16+{peer}'
+    combined = '+'.join(sites)
     for row in comparisons:
         if tuple(row['reference']) == SERIAL:
             cells[row['candidate'][1], row['site']].append(row)
             cells[row['candidate'][1], combined].append(row)
     summary = []
     for policy in POLICIES:
-        for group in (combined, 'B16', peer):
+        for group in (combined, *sites):
             items = cells[policy, group]
             averages = [mean(values) for values in zip(*(i['mean_delta_us'] for i in items))]
             summary.append(dict(policy=policy, sites=group, fixtures=len(items), mean_delta_us=averages,
@@ -103,21 +104,30 @@ def _primary(comparisons, peer):
     return summary
 
 
-def merge_parts(first, second, destination):
-    """Publish two-site absolute timings, paired comparisons and clock diagnostics."""
+def merge_parts(first, second, destination, *, third=None):
+    """Publish same-card pairs, retaining the original global fixture order."""
     parts = {}
-    for filename in (first, second):
+    filenames = (first, second) if third is None else (first, second, third)
+    for filename in filenames:
         data = Path(filename).read_bytes()
         part = json.loads(gzip.decompress(data))
         parts[part['site']] = (part, hashlib.sha256(data).hexdigest())
-    peers = set(parts).intersection(REMAINING_SITES)
-    if 'B16' not in parts or len(peers) != 1:
-        raise ValueError('Expected one B16 export and one continuation from B20 or B12')
-    peer, = peers
-    assigned = {site: [key for _, key in assigned_fixtures(site)] for site in ('B16', peer)}
-    jobs = assigned['B16'] + assigned[peer]
+    if third is None:
+        peers = set(parts).intersection(REMAINING_SITES)
+        if 'B16' not in parts or len(peers) != 1:
+            raise ValueError('Expected one B16 export and one continuation from B20 or B12')
+        sites = ('B16', *peers)
+    else:
+        sites = tuple(THREE_SITE_RANGES)
+        if set(parts) != set(sites):
+            raise ValueError('Expected exactly one export each from B16, B20 and B24')
+        if (parts['B20'][0]['session']['boot_id'] != B20_BOOT
+                or parts['B24'][0]['session']['boot_id'] in (B16_BOOT, B20_BOOT)):
+            raise ValueError('B20 or B24 archive boot mismatch')
+    assigned = {site: [key for _, key in assigned_fixtures(site, three_sites=third is not None)]
+                for site in sites}
+    jobs = [key for site in sites for key in assigned[site]]
     ordinal = {key: idx for idx, key in enumerate(jobs, 1)}
-    b16_count = len(assigned['B16'])
     site_info, clocks, records, source_map = {}, {}, [], {}
     for site in assigned:
         part, digest = parts[site]
@@ -141,11 +151,12 @@ def merge_parts(first, second, destination):
         for field in ('planned_fixtures', 'records', 'comparisons'):
             for row in report[field]:
                 row.update(source_map[_key(row)])
-        summary = _primary(report['comparisons'], peer)
+        summary = _primary(report['comparisons'], sites)
         report.update(site_sessions=site_info, paired_serial_summary=summary)
         atomic_json(json_path, report)
-        lines = ['## 同卡强串行对照', '',
-                 f'第 1～{b16_count} 组来自 B16 NPU4，第 {b16_count + 1}～{len(jobs)} 组来自 {peer} NPU4。'
+        sources = '，'.join(f'第 {ordinal[keys[0]]}～{ordinal[keys[-1]]} 组来自 {site} NPU4'
+                           for site, keys in assigned.items())
+        lines = ['## 同卡强串行对照', '', sources + '。',
                  '每组的融合与 LI-v2 强串行取自同一台服务器、同一物理卡的两个反序区块。', '',
                  '先计算每组相对本卡强串行的时延降幅，再对组等权平均。正数表示融合节省时间。', '',
                  '| 融合行序 | 取数范围 | 组数 | 整图节省 µs | LI 节省 µs | 尾部节省 µs | 整图降幅 % |',
@@ -165,7 +176,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('first', type=Path)
     parser.add_argument('second', type=Path)
+    parser.add_argument('third', type=Path, nargs='?')
     parser.add_argument('destination', type=Path)
     args = parser.parse_args()
-    result, report = merge_parts(args.first, args.second, args.destination)
+    result, report = merge_parts(args.first, args.second, args.destination, third=args.third)
     print(f'RESULTS={result.resolve()}\nREPORT={report.resolve()}')

@@ -17,7 +17,9 @@ from section53_report import compact
 MEASUREMENT = 'ed43259d8b1ef4e87ab3099228d81bd3bb486232'
 MAIN = '1ad360fc8460334e1f1ffc28825ac84d9060f848'
 B16_BOOT = '0ce693e6-bfac-4220-8fc8-a6673eb79e73'
+B20_BOOT = '1cacc53a-d06d-4da9-a298-4c817bcb29c5'
 REMAINING_SITES = ('B20', 'B12')
+THREE_SITE_RANGES = {'B16': (0, 42), 'B20': (42, 45), 'B24': (45, 99)}
 
 
 def _read(path):
@@ -82,25 +84,31 @@ def _clock(root, session, specs, case, key):
     return name, report
 
 
-def assigned_fixtures(site):
+def assigned_fixtures(site, *, three_sites=False):
     fixtures = inputs.fixtures('s53-full')
-    if len(fixtures) != 99 or site not in ('B16', *REMAINING_SITES):
+    if len(fixtures) != 99:
         raise ValueError(f'Expected a 99-fixture split, got {len(fixtures)} for {site}')
-    start, stop = (0, 42) if site == 'B16' else (42, 99)
+    if three_sites and site in THREE_SITE_RANGES:
+        start, stop = THREE_SITE_RANGES[site]
+    elif not three_sites and site in ('B16', *REMAINING_SITES):
+        start, stop = (0, 42) if site == 'B16' else (42, 99)
+    else:
+        raise ValueError(f'Unexpected site {site} for this split')
     return list(enumerate(fixtures[start:stop], start=start))
 
 
-def export_part(root, site, destination):
+def export_part(root, site, destination, *, three_sites=False):
     """Validate ten-call paired blocks on one physical card, then install a portable gzip atomically."""
     root, destination = Path(root).resolve(), Path(destination).resolve()
     site = site.upper()
-    assignments = assigned_fixtures(site)
+    assignments = assigned_fixtures(site, three_sites=three_sites)
     session = _read(root / 'section53_session.json')
     boot = session['boot_id']
     if (session['test_sha'] != MEASUREMENT or session['main_sha'] != MAIN or session['experiment'] != 'section53'
             or session['physical_npu'] != 4 or session['hbm_min_free_gib'] != 85
             or session['geometry'] != matrix.GEOMETRY or root.name != f'section53-q4-ten-{MEASUREMENT}-npu4-{boot}'
-            or (site == 'B16') != (boot == B16_BOOT)):
+            or (site == 'B16') != (boot == B16_BOOT)
+            or (three_sites and (site == 'B20') != (boot == B20_BOOT))):
         raise ValueError(f'Archive does not match {site} NPU4 and the measurement session: {root}')
     base = {k: v for k, v in session.items() if k != 'native'}
     records, clocks_by_name = [], {}
@@ -132,8 +140,10 @@ def export_part(root, site, destination):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
-    parser.add_argument('site', type=str.upper, choices=('B16', *REMAINING_SITES))
+    parser.add_argument('site', type=str.upper, choices=('B16', *REMAINING_SITES, 'B24'))
     parser.add_argument('destination', type=Path)
+    parser.add_argument('--three-sites', action='store_true',
+                        help='Use B16 1–42, B20 43–45 and B24 46–99')
     args = parser.parse_args()
-    path = export_part(args.root, args.site, args.destination)
+    path = export_part(args.root, args.site, args.destination, three_sites=args.three_sites)
     print(f'RETURN_FILE={path} bytes={path.stat().st_size}')

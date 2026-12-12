@@ -16,11 +16,11 @@ def test_sites_partition_by_global_ordinal(site):
     assert export.clocks.FIXTURES.issubset({k for _, k in before})
 
 
-def _archive(directory, index):
+def _archive(directory, index, boot=None):
     key = export.inputs.fixtures('s53-full')[index]
     bs, seed, mix = key
     case = f'bs{bs}-seed{seed}-{mix}'
-    boot = export.B16_BOOT if index < 42 else 'b12-boot'
+    boot = boot or (export.B16_BOOT if index < 42 else 'b12-boot')
     root = directory / f'section53-q4-ten-{export.MEASUREMENT}-npu4-{boot}'
     base = dict(experiment='section53', test_sha=export.MEASUREMENT, main_sha=export.MAIN, physical_npu=4,
                 host='host', boot_id=boot, geometry=export.matrix.GEOMETRY, hbm_min_free_gib=85,
@@ -54,9 +54,28 @@ def _archive(directory, index):
     return root, key
 
 
+def test_three_sites_skip_partial_b20_fixture_and_retain_global_indices(tmp_path):
+    parts = [export.assigned_fixtures(s, three_sites=True) for s in ('B16', 'B20', 'B24')]
+    assert [len(part) for part in parts] == [42, 3, 54]
+    assert [pair for part in parts for pair in part] == list(enumerate(export.inputs.fixtures('s53-full')))
+    assert parts[-1][0] == (45, (16, 11, 'long_high'))
+    for index, key in parts[1]:
+        root, actual = _archive(tmp_path, index, export.B20_BOOT)
+        assert actual == key
+    # Failed B20 graph in the next fixture cannot enter the portable report.
+    atomic_json(root / 'bs16-seed11-long_high/block1/fused-arrival/verified.json', {})
+    dest = tmp_path / 'B20.json.gz'
+    export.export_part(root, 'B20', dest, three_sites=True)
+    doc = json.loads(gzip.decompress(dest.read_bytes()))
+    assert len(doc['records']) == 3 * 22
+    assert {r['mix'] for r in doc['records']} == {'shuffled', 'uniform', 'short_high'}
+    with pytest.raises(ValueError, match='session'):
+        export.export_part(root, 'B24', dest, three_sites=True)
+
+
 def test_portable_export_verifies_original_receipts_and_aliases(tmp_path, monkeypatch):
     root, key = _archive(tmp_path, 42)
-    monkeypatch.setattr(export, 'assigned_fixtures', lambda site: [(42, key)])
+    monkeypatch.setattr(export, 'assigned_fixtures', lambda site, **kw: [(42, key)])
     dest = tmp_path / 'outside' / 'B12.json.gz'
     assert export.export_part(root, 'b12', dest) == dest
     doc = json.loads(gzip.decompress(dest.read_bytes()))
@@ -83,7 +102,7 @@ def test_portable_export_verifies_original_receipts_and_aliases(tmp_path, monkey
 
 def test_refuse_other_boot_and_changed_trace(tmp_path, monkeypatch):
     root, key = _archive(tmp_path, 41)
-    monkeypatch.setattr(export, 'assigned_fixtures', lambda site: [(41, key)])
+    monkeypatch.setattr(export, 'assigned_fixtures', lambda site, **kw: [(41, key)])
     dest = tmp_path / 'part.gz'
     with pytest.raises(ValueError, match='session'):
         export.export_part(root, 'b12', dest)

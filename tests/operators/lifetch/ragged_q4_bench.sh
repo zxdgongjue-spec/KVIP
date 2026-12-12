@@ -6,7 +6,10 @@ launcher=${2:?test revision}
 card=${3:?physical NPU 0..7}
 [[ $card =~ ^[0-7]$ ]] || { echo "Invalid physical NPU: $card"; exit 2; }
 mode=${4:-ragged}
-if [[ $mode == s53-b12-57 ]]; then mode=s53-remaining; fi
+case "$mode" in
+    s53-b12-57|s53-remaining) first_fixture=43; mode=s53-remaining ;;
+    s53-after-45) first_fixture=46; mode=s53-remaining ;;
+esac
 case "$mode" in
     ragged) study=ragged-q4-ten ;;
     pilot|full) study=microbatch-q4-ten ;;
@@ -23,7 +26,7 @@ sdk_rev=cd93420bf68ac229aeee98d908a6f8ceddb6f0f8
 launcher=$(git -C "$repo" rev-parse --verify "$launcher^{commit}")
 controller=$launcher
 if [[ $mode == s53-remaining ]]; then
-    [[ $card == 4 ]] || { echo "Fixtures 43–99 require physical NPU4" >&2; exit 2; }
+    [[ $card == 4 ]] || { echo "Fixtures $first_fixture–99 require physical NPU4" >&2; exit 2; }
     # Keep B16's measurement checkout, native artifacts and receipt identity.
     # Only the controller selecting the remaining global fixture indices changes.
     launcher=ed43259d8b1ef4e87ab3099228d81bd3bb486232
@@ -55,7 +58,7 @@ else
 fi
 log=$out/run.log
 if [[ $mode == s53-remaining ]]; then
-    log="$out/s53-43-99-run.log"
+    log="$out/s53-$first_fixture-99-run.log"
 elif [[ -n "$cards" ]]; then
     log="$out/$mode-cards-$cards-run.log"
 fi
@@ -448,9 +451,9 @@ elif [[ $mode == s53-* ]]; then
     driver="$support/section53_matrix.py"
     if [[ $mode == s53-remaining ]]; then
         mode=s53-full
-        shard_args=(--after-b16-42)
-        mkdir -p "$out/fixtures-43-99/control"
-        driver="$out/fixtures-43-99/control/section53_matrix.py"
+        shard_args=(--first-fixture "$first_fixture")
+        mkdir -p "$out/fixtures-$first_fixture-99/control"
+        driver="$out/fixtures-$first_fixture-99/control/section53_matrix.py"
         git -C "$repo" show "${controller}:tests/operators/lifetch/support/section53_matrix.py" > "$driver.tmp"
         mv "$driver.tmp" "$driver"
         printf 'CONTROLLER_SHA=%s MEASUREMENT_SHA=%s\n' "$controller" "$launcher"

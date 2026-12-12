@@ -103,14 +103,17 @@ def execute(args):
     atomic_json(identity, session)
     assignments = list(enumerate(inputs.fixtures(args.mode)))
     report_root = root
-    if getattr(args, 'after_b16_42', False):
+    first = getattr(args, 'first_fixture', None)
+    if first is not None:
+        start_key = {43: (12, 47, 'shuffled'), 46: (16, 11, 'long_high')}[first]
         if (args.mode != 's53-full' or args.card != 4 or getattr(args, 'cards', None)
-                or len(assignments) != 99 or assignments[42][1] != (12, 47, 'shuffled')):
+                or len(assignments) != 99 or assignments[first - 1][1] != start_key):
             raise ValueError('Expected the original 99-fixture section 5.3 matrix on a single NPU4')
-        assignments = assignments[42:]
-        report_root = root / 'fixtures-43-99'
+        assignments = assignments[first - 1:]
+        report_root = root / f'fixtures-{first}-99'
         report_root.mkdir(exist_ok=True)
-        print('FIXTURE_RANGE=43..99 of 99 first=bs12-seed47-shuffled', flush=True)
+        bs, seed, mix = start_key
+        print(f'FIXTURE_RANGE={first}..99 of 99 first=bs{bs}-seed{seed}-{mix}', flush=True)
     elif getattr(args, 'cards', None):
         from section53_partition import partition
         cards = tuple(int(c) for c in args.cards.split(','))
@@ -166,8 +169,10 @@ if __name__ == '__main__':
     parser.add_argument('--kvaf-root', type=Path, required=True)
     parser.add_argument('--cards', help='Pair of physical NPUs sharing the fixture matrix')
     parser.add_argument('--controller-revision', help='Revision of the split orchestration')
-    parser.add_argument('--after-b16-42', action='store_true',
-                        help='Select fixtures 43–99 and retain their original forward/reverse arm orders')
+    continuation = parser.add_mutually_exclusive_group()
+    continuation.add_argument('--after-b16-42', dest='first_fixture', action='store_const', const=43)
+    continuation.add_argument('--first-fixture', type=int, choices=(43, 46),
+                              help='Continue the matrix with the original forward/reverse arm orders')
     args = parser.parse_args()
 
     def stop(signum, frame):
