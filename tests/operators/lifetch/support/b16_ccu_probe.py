@@ -432,6 +432,7 @@ def run_case(args):
     import kvaf
     import torch
     import torch_npu  # Register torch.npu when backend autoloading is disabled.
+    from b16_card_probe import check_active_card
     from kvip.runtime.build import build_libraries, kvaf_build_paths
     from kvip.runtime.device import query_device_resources
     from v2_bench import captured_residency, measure_v2_case
@@ -446,6 +447,8 @@ def run_case(args):
                 ("offload_region", "batch_cpu_pull", "resolve_cpu_pull", "cancel_cpu_pull", "pending_offload")):
             raise RuntimeError("The selected KVAF build is missing CPU Pull fixture support")
     torch.npu.set_device(args.device)
+    if args.physical_device is not None:
+        check_active_card(acl, args.device, args.physical_device)
     cann, headers = kvaf_build_paths(sdk / "build-npu")
     cores = query_device_resources(cann, args.device)["effective_aic"]
     if cores != 32:
@@ -774,6 +777,7 @@ def main():
     run.add_argument("--kvaf-root", type=Path, required=True)
     run.add_argument("--peer", required=True)
     run.add_argument("--device", type=int, default=0)
+    run.add_argument("--physical-device", type=int, help="Expected physical NPU behind --device")
     run.add_argument("--donor-phase", choices=range(4), type=int, default=2)
     run.add_argument("--out", type=Path, required=True)
     run.add_argument("--diagnostics", action="store_true")

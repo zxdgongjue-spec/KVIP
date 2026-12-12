@@ -174,24 +174,7 @@ fi
 export TASK_QUEUE_ENABLE=0
 stage=card
 export ASCEND_RT_VISIBLE_DEVICES="$card"
-"$py" - "$card" <<'PY'
-import sys, acl
-card = int(sys.argv[1])
-if acl.init() != 0:
-    raise RuntimeError("acl.init failed")
-try:
-    # Both APIs take the visible user index under this mask, including the older logic-named ABI.
-    mapper = getattr(acl.rt, "get_phy_dev_id_by_user_dev_id", None) or acl.rt.get_phy_dev_id_by_logic_dev_id
-    physical, rc = mapper(0)
-    if rc or physical != card or acl.rt.set_device(0) != 0:
-        raise RuntimeError(f"physical card mismatch: requested {card}, ACL returned {physical} (rc={rc})")
-    free, total, rc = acl.rt.get_mem_info(1)
-    if rc:
-        raise RuntimeError(f"HBM probe failed: {rc}")
-    print(f"PHYSICAL_NPU={card} logical_device=0 free_GiB={free/2**30:.2f}")
-finally:
-    acl.finalize()
-PY
+"$py" "$support/b16_card_probe.py" "$card"
 
 audit_operator=0
 if [[ $mode == --audit || $mode == --root-cause || $mode == --persistent || $mode == --optimized || $mode == --targeted ]]; then
@@ -300,7 +283,7 @@ fi
 export KVAF_CCU_EXEC_MODE=loop KVAF_CCU_RESOLVER=aiv KVAF_CCU_PIPELINE=1 KVAF_CCU_AIV_CORES=2 KVAF_CCU_WORKERS=0
 export KVAF_CCU_VERBOSE=1
 
-args=(--snapshot "$snapshot" --group 7 --batch 20 --donor-phase 2 --kvaf-root "$src" --peer "$peer" --device 0)
+args=(--snapshot "$snapshot" --group 7 --batch 20 --donor-phase 2 --kvaf-root "$src" --peer "$peer" --device 0 --physical-device "$card")
 echo "TEST kvip=$(git -C "$repo" rev-parse HEAD) kvaf=$revision peer=$peer physical_NPU=$card"
 arms=("${standard_arms[@]}")
 if [[ $mode == --optimize ]]; then
@@ -360,6 +343,7 @@ for key in "${arms[@]}"; do
             b16_finish_owned_peer "$key" "$peer_log"
             grep '^FIXTURE_DDR_READY backend=cpu_pull .*source_closed=1$' "$run/$key.log"
         fi
+        grep '^ACTIVE_NPU=' "$run/$key.log"
         grep -E '^\[KVAF_CCU\] (DRIVER_API|READY) ' "$run/$key.log" || true
         if ((audit_operator)); then grep '^OPERATOR ' "$run/$key.log"; fi
         grep '^RESULT ' "$run/$key.log"

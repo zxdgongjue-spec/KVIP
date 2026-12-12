@@ -112,6 +112,8 @@ if sys.argv[1] == "run":
     host, port = address.split(":")
     with socket.create_connection((host, int(port))) as s:
         peer_pid = int(s.makefile("rb").read())
+    assert sys.argv[sys.argv.index("--physical-device")+1] == "4"
+    print("ACTIVE_NPU=4 logical_device=0 free_GiB=91.01")
     output = Path(sys.argv[sys.argv.index("--out") + 1])
     output.write_text(json.dumps(dict(address=address, pid=peer_pid, seed="--cpu-pull-seed" in sys.argv,
                                       targeted="--targeted" in sys.argv, historical="--historical" in sys.argv)))
@@ -150,6 +152,7 @@ standard_arms=(aiv ccu)
             files = TARGETED_ARMS
             assert (run / "targeted").is_file() and not (run / "optimized").exists()
         records = [json.loads((run / f"{name}.json").read_text()) for name in files]
+        assert result.stdout.count("ACTIVE_NPU=4 logical_device=0 free_GiB=91.01") == len(files)
         first = records[0]
         assert len({r["address"] for r in records}) == 1
         pids = {r["pid"] for r in records}
