@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,65 @@ import microbatch_matrix as matrix
 import ragged_hbm
 import section53_clocks
 import section53_matrix as study
+
+
+@pytest.mark.parametrize('fail_after', [False, True])
+def test_bs20_retry_guarded_ten_call_arm_only(tmp_path, monkeypatch, fail_after):
+    spec = study.prepare((20, 29, 'long_high'))['serial']
+    session = dict(physical_npu=4, device=0, hbm_min_free_gib=85,
+                   products_provider='serial-v2', product_hashes={'li_v2_provider': 'hash'})
+    events = []
+    attempts = []
+    probes = iter([None, 91, None if fail_after else 90, 91, 90])
+
+    def probe(args, **kwargs):
+        free = next(probes)
+        events.append(free)
+        assert args[-2:] == ['4', '0']
+        if free is None:
+            raise subprocess.TimeoutExpired(args, 30)
+        return subprocess.CompletedProcess(args, 0, f'RAGGED_HBM_BYTES 4 {free << 30} {92 << 30}', '')
+
+    def worker(sdk, prefix, folder, fields):
+        assert fields['block'] == 2 and fields['position'] == 5 and fields['arm'] == 'serial'
+        assert not (folder / 'verified.json').exists() and not (folder / 'worker.json').exists()
+        events.append('worker')
+        attempts.append(100 + len(attempts))
+        row = dict(correctness='PASS', graph_calls=10, measured_replays=1, checked_calls=10,
+                   checked_rows=200, checked_queries=800, graph_event_us=[10*attempts[-1]],
+                   graph_mean_us=attempts[-1], LI_mean_us=60, tail_mean_us=30,
+                   misses_per_call=[fields['row_misses']]*10, serial_li_version='QuantLightningIndexerV2',
+                   li_v2_launches=10, serial_get_workers=2, li_v2_provider='serial-v2', li_v2_provider_sha256='hash')
+        matrix.atomic_json(folder/'worker.json', row)
+        return 0
+
+    monkeypatch.setenv('RAGGED_HBM_WAIT_S', '21600')
+    monkeypatch.setenv('RAGGED_MIN_FREE_GIB', '85')
+    monkeypatch.setattr(ragged_hbm.time, 'sleep', lambda _: None)
+    monkeypatch.setattr(ragged_hbm.subprocess, 'run', probe)
+    monkeypatch.setattr(matrix.replay, 'run_arm_process', worker)
+    args = (tmp_path, None, [], session, {}, spec, 2, 5, 'serial', 'native')
+    result = study.measure_checked(*args)
+    assert result['graph_mean_us'] == (101 if fail_after else 100)
+    assert study.measure_checked(*args) == result
+    assert events == [None, 91, 'worker'] + ([None, 91, 'worker'] if fail_after else []) + [90]
+
+
+def test_retry_only_probe_timeout_and_bound_postflight_replays(monkeypatch):
+    errors = []
+
+    def measure(*args):
+        errors.append(error)
+        raise error
+
+    monkeypatch.setattr(matrix, 'measure', measure)
+    for error, count in ((ragged_hbm.HBMProbeTimeout('after'), 3),
+                         (subprocess.TimeoutExpired(['worker'], 30), 1),
+                         (RuntimeError('NPU mapping changed'), 1), (ValueError('TopK mismatch'), 1)):
+        errors.clear()
+        with pytest.raises(type(error)):
+            study.measure_checked(None, None, [], {}, {}, {'bs': 20}, 2, 5, 'serial', 'native')
+        assert len(errors) == count
 
 
 def test_same_inputs_worker_and_pilot_resume_into_full(tmp_path, monkeypatch):

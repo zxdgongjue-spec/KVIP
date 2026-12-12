@@ -14,6 +14,10 @@ GIB = 1 << 30
 MIN_FREE_GIB = {6: 8, 16: 12, 32: 16}
 
 
+class HBMProbeTimeout(TimeoutError):
+    """The isolated ACL process did not exit in time, so there is no valid receipt."""
+
+
 def _physical(lib, name, device):
     fn = getattr(lib, name)
     fn.argtypes = [ctypes.c_int32, ctypes.POINTER(ctypes.c_int32)]
@@ -56,8 +60,12 @@ def _read_device(card, device):
 def _probe(card, device):
     # Other stdout/stderr (e.g., device runtime diagnostics) must not be
     # mistaken for a valid memory receipt.
-    cp = subprocess.run([sys.executable, '-B', __file__, str(card), str(device)], text=True,
-                        capture_output=True, timeout=30)
+    try:
+        cp = subprocess.run([sys.executable, '-B', __file__, str(card), str(device)], text=True,
+                            capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired as exc:
+        # Even a printed memory reading is unusable until the probe exits.
+        raise HBMProbeTimeout(f'physical_NPU={card} device={device} timeout_s={exc.timeout}') from exc
     receipts = [line.split() for line in cp.stdout.splitlines() if line.startswith('RAGGED_HBM_BYTES ')]
     if (cp.returncode or len(receipts) != 1 or len(receipts[0]) != 4 or
             receipts[0][1] != str(card)):
@@ -84,7 +92,16 @@ def before_attempt(*, card, device, batch, arm):
         raise ValueError('RAGGED_HBM_WAIT_S must be a nonnegative number of seconds')
     deadline = time.monotonic() + wait
     while True:
-        free, total = _probe(card, device)
+        try:
+            free, total = _probe(card, device)
+        except HBMProbeTimeout as exc:
+            left = deadline - time.monotonic()
+            if left > 0:
+                print(f'RETRY_HBM_PROBE phase=before {exc} BS={batch} arm={arm} remaining_s={left:.0f}', flush=True)
+                time.sleep(min(10, left))
+                if time.monotonic() < deadline:
+                    continue
+            raise RuntimeError(f'HBM probe wait exhausted before worker start: {exc} BS={batch} arm={arm}') from exc
         info = (f'physical_NPU={card} BS={batch} arm={arm} free_GiB={free/GIB:.2f} '
                 f'total_GiB={total/GIB:.2f} required_GiB={required // GIB}')
         if free >= required:

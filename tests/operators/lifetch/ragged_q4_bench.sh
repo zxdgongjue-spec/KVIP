@@ -456,7 +456,9 @@ elif [[ $mode == s53-* ]]; then
         shard_args=(--first-fixture "$first_fixture")
         control_dir="$out/fixtures-$first_fixture-99$subset_suffix/control"
         mkdir -p "$control_dir"
-        modules=(section53_matrix.py)
+        # Keep the original reader and worker. The controller imports the
+        # retry-aware admission probe before the pinned support directory.
+        modules=(section53_matrix.py ragged_hbm.py)
         if [[ $subset_suffix == -fast ]]; then
             shard_args+=(--fast)
             modules+=(section53_plan.py section53_report.py)

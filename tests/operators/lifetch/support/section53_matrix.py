@@ -11,6 +11,7 @@ from statistics import mean
 
 import microbatch_matrix as matrix
 from native_li_v2 import _digest
+from ragged_hbm import HBMProbeTimeout
 from reporting import atomic_json
 import section53_inputs as inputs
 
@@ -84,6 +85,21 @@ def reuse_serial(origin, root, session, spec, block, position):
     print(f'REUSED_SERIAL {key} block={block} file={prior}', flush=True)
 
 
+def measure_checked(root, sdk, prefix, base, products, spec, block, position, arm, policy):
+    # before_attempt handles preflight timeouts within its own deadline.
+    # A missing postflight receipt invalidates the graph. A later memory
+    # snapshot cannot certify it. measure() only publishes verified.json
+    # after both guards, and discards the unverified worker.json on retry.
+    for attempt in range(1, 4):
+        try:
+            return matrix.measure(root, sdk, prefix, base, products, spec, block, position, arm, policy)
+        except HBMProbeTimeout as exc:
+            if attempt == 3:
+                raise
+            print(f'RETRY_HBM_PROBE phase=after {exc} BS={spec["bs"]} block={block} position={position} '
+                  f'arm={arm}/{policy} discarded_graph=1 retry={attempt}/2', flush=True)
+
+
 def execute(args):
     from section53_clocks import collect
     from section53_report import publish
@@ -148,7 +164,7 @@ def execute(args):
                 spec = specs['serial' if arm == 'serial' else policy]
                 if arm == 'serial' and old_root:
                     reuse_serial(Path(old_root), root, session, spec, block, position)
-                item = matrix.measure(root, sdk, prefix, base, products, spec, block, position, arm, policy)
+                item = measure_checked(root, sdk, prefix, base, products, spec, block, position, arm, policy)
                 if arm == 'fused':
                     attach_stage_times(item, products['fused_library'])
                 records.append(item)
