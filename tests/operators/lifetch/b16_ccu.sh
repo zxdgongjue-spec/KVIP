@@ -8,7 +8,7 @@ probe="$support/b16_ccu_probe.py"
 source "$support/b16_seed_guard.sh"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 usage() {
-    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR" >&2
+    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR" >&2
     exit 2
 }
 find_python() {
@@ -32,6 +32,7 @@ persistent_arms=(historical-aiv aiv historical-ccu ccu historical-ccu-overlap4 c
                  ccu-overlap4-resolver2 ccu-stagger4-8-8 ccu-persistent4 ccu-persistent4-w6)
 optimized_arms=("${persistent_arms[@]}" ccu-persistent4-8-8 ccu-persistent4-16 ccu-persistent8-12
                 ccu-lookahead4 ccu-lookahead4-8-8 ccu-prepared4 ccu-prepared4-8-8)
+targeted_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-early4 ccu-worker4 ccu-early-worker4 ccu-early-worker4-wide)
 mode=
 case ${1:-} in
     --compare|--resume)
@@ -49,7 +50,10 @@ case ${1:-} in
         prior=$(cd "$prior" && pwd)
         archived_arms=("${standard_arms[@]}")
         report=compare
-        if [[ -f "$prior/optimized" ]]; then
+        if [[ -f "$prior/targeted" ]]; then
+            archived_arms=("${targeted_arms[@]}")
+            report=compare-targeted
+        elif [[ -f "$prior/optimized" ]]; then
             archived_arms=("${optimized_arms[@]}")
             report=compare-optimized
         elif [[ -f "$prior/persistent" ]]; then
@@ -97,7 +101,7 @@ case ${1:-} in
         export CCU_LIFETCH_INPUT="$snapshot"
         echo "RESUME previous=$prior physical_NPU=$card snapshot=$snapshot"
         ;;
-    --optimize|--audit|--root-cause|--persistent|--optimized) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
+    --optimize|--audit|--root-cause|--persistent|--optimized|--targeted) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
     [0-7]) [[ $# == 1 ]] || usage; card=$1 ;;
     *) usage ;;
 esac
@@ -107,7 +111,7 @@ echo "RUN_LOG=$run/run.log"
 exec > >(tee "$run/run.log") 2>&1
 stage=setup
 trap 'rc=$?; echo "FAILED stage=$stage rc=$rc RUN_LOG=$run/run.log" >&2' ERR
-if [[ $mode == --optimized ]]; then
+if [[ $mode == --optimized || $mode == --targeted ]]; then
     git -C "$repo" status --short --branch
     [[ -z $(git -C "$repo" status --porcelain) ]] || { echo "Require a clean KVIP checkout" >&2; exit 1; }
     echo "KVIP_REVISION=$(git -C "$repo" rev-parse HEAD)"
@@ -190,10 +194,14 @@ finally:
 PY
 
 audit_operator=0
-if [[ $mode == --audit || $mode == --root-cause || $mode == --persistent || $mode == --optimized ]]; then
+if [[ $mode == --audit || $mode == --root-cause || $mode == --persistent || $mode == --optimized || $mode == --targeted ]]; then
     audit_operator=1
     stage=operator_sources
-    "$py" "$probe" prepare-audit "$run/operators"
+    if [[ $mode == --targeted ]]; then
+        "$py" "$probe" prepare-audit "$run/operators" --targeted
+    else
+        "$py" "$probe" prepare-audit "$run/operators"
+    fi
 fi
 
 stage=kvaf_source
@@ -205,16 +213,23 @@ actual=$(git -C "$src" rev-parse HEAD)
 for patch in kvaf-main-fused-device kvaf-main-fused-resources kvaf-prepared-get-lease kvaf-live-descriptors; do
     git -C "$src" apply "$repo/scripts/patches/$patch.patch"
 done
-if [[ $mode == --optimized ]]; then
+if [[ $mode == --optimized || $mode == --targeted ]]; then
     stage=ccu_sdk
     patch="$repo/scripts/patches/kvaf-ccu-lookahead.patch"
     git -C "$src" apply --check "$patch"
     git -C "$src" apply "$patch"
     echo "KVAF_BASE=$revision LOOKAHEAD_PATCH_SHA256=$(sha256sum "$patch" | cut -d' ' -f1)"
 fi
+if [[ $mode == --targeted ]]; then
+    for name in kvaf-ccu-ready-wait kvaf-ccu-worker-lookahead; do
+        patch="$repo/scripts/patches/$name.patch"
+        git -C "$src" apply "$patch"
+        echo "TARGETED_SDK patch=$name sha256=$(sha256sum "$patch" | cut -d' ' -f1)"
+    done
+fi
 git -C "$src" apply "$repo/scripts/patches/kvaf-aiv-put-teardown.patch"
 cpu_pull_seed=OFF
-if [[ $mode == --optimized && -z ${KVAF_CPU_SERVICE_ADDR:-} ]]; then
+if [[ ( $mode == --optimized || $mode == --targeted ) && -z ${KVAF_CPU_SERVICE_ADDR:-} ]]; then
     cpu_pull_seed=ON
     patch="$repo/scripts/patches/kvaf-cpu-pull-target-teardown.patch"
     git -C "$src" apply "$patch"
@@ -291,9 +306,14 @@ arms=("${standard_arms[@]}")
 if [[ $mode == --optimize ]]; then
     arms=("${optimization_arms[@]}")
     args+=(--diagnostics)
-elif [[ $mode == --optimized ]]; then
-    touch "$run/optimized"
-    arms=("${optimized_arms[@]}")
+elif [[ $mode == --optimized || $mode == --targeted ]]; then
+    touch "$run/${mode#--}"
+    if [[ $mode == --targeted ]]; then
+        arms=("${targeted_arms[@]}")
+        args+=(--targeted)
+    else
+        arms=("${optimized_arms[@]}")
+    fi
     args+=(--persistent-suite --audit-root "$run/operators")
     if [[ $cpu_pull_seed == ON ]]; then
         args+=(--cpu-pull-seed)
@@ -330,7 +350,7 @@ for key in "${arms[@]}"; do
     runner=("$py")
     deadline=0
     # A stalled device memory wait has no per-wait timeout on the 950.
-    if [[ $arm == ccu-persistent* || $arm == ccu-lookahead* || $arm == ccu-prepared* ]]; then
+    if [[ $arm == ccu-persistent* || $arm == ccu-lookahead* || $arm == ccu-prepared* || $arm == ccu-early* || $arm == ccu-worker* ]]; then
         deadline=900
         if [[ $cpu_pull_seed == OFF ]]; then runner=(timeout --kill-after=10s 15m "$py"); fi
     fi
@@ -344,11 +364,11 @@ for key in "${arms[@]}"; do
         if ((audit_operator)); then grep '^OPERATOR ' "$run/$key.log"; fi
         grep '^RESULT ' "$run/$key.log"
         if [[ $mode == --optimize ]]; then grep '^STAGE ' "$run/$key.log" || true; fi
-        if [[ $mode == --root-cause || $mode == --persistent || $mode == --optimized ]]; then
+        if [[ $mode == --root-cause || $mode == --persistent || $mode == --optimized || $mode == --targeted ]]; then
             grep '^LIFetchV2 library=' "$run/$key.log"
             grep '^TRANSPORT ' "$run/$key.log" || true
         fi
-        if [[ $mode == --persistent || $mode == --optimized ]]; then grep '^CAPTURE ' "$run/$key.log"; fi
+        if [[ $mode == --persistent || $mode == --optimized || $mode == --targeted ]]; then grep '^CAPTURE ' "$run/$key.log"; fi
     else
         rc=$?
         if [[ $cpu_pull_seed == ON ]]; then
@@ -362,7 +382,9 @@ for key in "${arms[@]}"; do
     fi
 done
 stage=compare
-if [[ $mode == --optimized ]]; then
+if [[ $mode == --targeted ]]; then
+    compare_args=(compare-targeted "${records[@]}" --out "$run/compare.json")
+elif [[ $mode == --optimized ]]; then
     compare_args=(compare-optimized "${records[@]}" --out "$run/compare.json")
 elif [[ $mode == --persistent ]]; then
     compare_args=(compare-persistent "${records[@]}" --out "$run/compare.json")

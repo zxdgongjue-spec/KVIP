@@ -1,0 +1,438 @@
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/include/ccu_batch_get_executor.h b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_batch_get_executor.h
+index 28dcd219..b8cd1077 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/include/ccu_batch_get_executor.h
++++ b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_batch_get_executor.h
+@@ -43,12 +43,13 @@ struct CcuGraphNodeResources {
+   CcuOutputTokenLease desc_hbm_lease{};
+   void* status_hbm{nullptr};
+   CcuResolveStatus* host_status{nullptr};
+-  std::vector<void*> ready_events;  // M - 1 Ex sync events for capture fork
+-  std::vector<void*> done_events;   // M - 1 Ex sync events for capture join
++  std::vector<void*> ready_events;  // One Ex sync event per forked worker
++  std::vector<void*> done_events;   // One Ex sync event per worker join
+   void* stage2_start_event{nullptr};  // Ex sync event: Stage 1 -> Stage 2
+   void* stage2_done_event{nullptr};   // Ex sync event: Stage 2 -> caller stream join
+   bool active{false};
+   bool captured{false};
++  bool disjoint_worker_lookahead{false};
+   bool profile_enabled{false};
+   bool retiring{false};
+   bool needs_recovery{false};
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/include/ccu_graph_worker_schedule.h b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_graph_worker_schedule.h
+new file mode 100644
+index 00000000..485d354f
+--- /dev/null
++++ b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_graph_worker_schedule.h
+@@ -0,0 +1,58 @@
++#pragma once
++
++#include <acl/acl.h>
++#include <cstdint>
++#include <vector>
++#include "status.h"
++
++namespace kvaf::ccu {
++
++inline Status RecordGraphWorkerReady(const std::vector<void*>& events, aclrtStream source) {
++  for (void* event : events) {
++    const auto rc = aclrtRecordEvent(static_cast<aclrtEvent>(event), source);
++    if (rc != ACL_SUCCESS)
++      return Status::DeviceError("aclrtRecordEvent(graph_ready) failed: rc=" + std::to_string(rc));
++  }
++  return Status::OK();
++}
++
++// Worker m always uses the same transport mission, TPN, CKE/Xn slice and stream.
++// With disjoint outputs, Stage 1 releases each lane directly. Its own preceding
++// mission is then the only payload predecessor. The caller still joins every
++// lane before it can observe this lease as complete.
++template <class LaunchMission>
++Status SubmitGraphWorkers(std::uint32_t workers, bool disjoint, aclrtStream caller,
++                          void* worker_zero, const std::vector<void*>& secondary_streams,
++                          const std::vector<void*>& ready, const std::vector<void*>& done,
++                          LaunchMission launch) {
++  const std::uint32_t first = disjoint ? 0U : 1U;
++  if (!workers || secondary_streams.size() < workers - 1U || (disjoint && !worker_zero) ||
++      ready.size() != workers - first || done.size() != ready.size())
++    return Status::InvalidState("incomplete CCU worker graph resources");
++  for (std::uint32_t m = first; m < workers; ++m) {
++    const auto stream = static_cast<aclrtStream>(m ? secondary_streams[m - 1U] : worker_zero);
++    const auto wait = aclrtStreamWaitEvent(stream, static_cast<aclrtEvent>(ready[m - first]));
++    if (wait != ACL_SUCCESS)
++      return Status::DeviceError("aclrtStreamWaitEvent(graph_worker, ready) failed: rc=" +
++                                 std::to_string(wait));
++    auto status = launch(m, stream);
++    if (!status.ok()) return status;
++    const auto recorded = aclrtRecordEvent(static_cast<aclrtEvent>(done[m - first]), stream);
++    if (recorded != ACL_SUCCESS)
++      return Status::DeviceError("aclrtRecordEvent(graph_done) failed: rc=" +
++                                 std::to_string(recorded));
++  }
++  if (!disjoint) {
++    auto status = launch(0U, caller);
++    if (!status.ok()) return status;
++  }
++  for (void* event : done) {
++    const auto join = aclrtStreamWaitEvent(caller, static_cast<aclrtEvent>(event));
++    if (join != ACL_SUCCESS)
++      return Status::DeviceError("aclrtStreamWaitEvent(graph_caller, done) failed: rc=" +
++                                 std::to_string(join));
++  }
++  return Status::OK();
++}
++
++}  // namespace kvaf::ccu
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
+index f0dec802..2c48d001 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
++++ b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
+@@ -1,4 +1,5 @@
+ #include "ccu_batch_get_executor.h"
++#include "ccu_graph_worker_schedule.h"
+ 
+ #include <acl/acl.h>
+ #include <sys/stat.h>
+@@ -1832,6 +1833,13 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+     return Status::InvalidArgument("lookahead requires a distinct stream and pipelined CCU AIV resolver");
+   }
+ 
++  const char* policy = std::getenv("KVAF_CCU_GRAPH_DISJOINT_WORKER_LOOKAHEAD");
++  if (policy && std::strcmp(policy, "0") && std::strcmp(policy, "1"))
++    return Status::InvalidArgument("KVAF_CCU_GRAPH_DISJOINT_WORKER_LOOKAHEAD must be 0 or 1");
++  const bool disjoint = policy && std::strcmp(policy, "1") == 0;
++  if (disjoint && !options.resolver_stream)
++    return Status::InvalidArgument("disjoint worker lookahead requires a distinct CCU resolver stream");
++
+   aclmdlRICaptureStatus capture = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+   aclmdlRI graph = nullptr;
+   if (aclmdlRICaptureGetInfo(static_cast<aclrtStream>(options.stream), &capture, &graph) !=
+@@ -1920,10 +1928,10 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+   // Legacy aclrtCreateEvent() / manual-reset events are rejected by
+   // aclrtRecordEvent during capture with rc=207000 (ACL_ERROR_RT_FEATURE_NOT_SUPPORT)
+   // and require aclrtResetEvent between replays.
+-  const std::size_t secondary = static_cast<std::size_t>(worker_count - 1U);
+-  node->ready_events.reserve(secondary);
+-  node->done_events.reserve(secondary);
+-  for (std::size_t i = 0U; i < secondary; ++i) {
++  const std::size_t forked = disjoint ? worker_count : worker_count - 1U;
++  node->ready_events.reserve(forked);
++  node->done_events.reserve(forked);
++  for (std::size_t i = 0U; i < forked; ++i) {
+     aclrtEvent ready_ev = nullptr;
+     const aclError rrc = aclrtCreateEventExWithFlag(&ready_ev, ACL_EVENT_SYNC);
+     if (rrc != ACL_SUCCESS || ready_ev == nullptr) {
+@@ -1942,7 +1950,7 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+     }
+     node->done_events.push_back(done_ev);
+   }
+-  if (transport_.pipeline_enabled()) {
++  if (transport_.pipeline_enabled() && !disjoint) {
+     aclrtEvent s2_start = nullptr;
+     const aclError s2s_rc = aclrtCreateEventExWithFlag(&s2_start, ACL_EVENT_SYNC);
+     if (s2s_rc != ACL_SUCCESS || s2_start == nullptr) {
+@@ -1951,7 +1959,8 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+                                  std::to_string(s2s_rc));
+     }
+     node->stage2_start_event = s2_start;
+-
++  }
++  if (transport_.pipeline_enabled()) {
+     aclrtEvent s2_done = nullptr;
+     const aclError s2d_rc = aclrtCreateEventExWithFlag(&s2_done, ACL_EVENT_SYNC);
+     if (s2d_rc != ACL_SUCCESS || s2_done == nullptr) {
+@@ -1963,6 +1972,11 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+   }
+ 
+   node->options = options;
++  node->disjoint_worker_lookahead = disjoint;
++  if (policy) {
++    std::fprintf(stderr, "[KVAF_CCU] GRAPH_ORDER disjoint_worker_lookahead=%u workers=%u\n",
++                 unsigned(disjoint), worker_count);
++  }
+   node->active = true;
+   node->captured = false;
+   node->profile_enabled = false;
+@@ -1984,6 +1998,8 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+   if (node == nullptr || !node->active || node->retiring) {
+     return Status::InvalidState("CCU graph node is not active");
+   }
++  if (node->needs_recovery)
++    return Status::CompletionUnknown("drain the interrupted CCU graph capture before reuse");
+   if (node->captured) {
+     return Status::InvalidState("one Get capture is allowed per graph lease");
+   }
+@@ -2090,28 +2106,31 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+   const std::uint64_t launch_start_ns =
+       exec.host_timing != nullptr ? BatchGetProfileNowNs() : 0U;
+ 
++  const bool disjoint = node->disjoint_worker_lookahead;
++  // A premature return after a partial fork has no caller join. FinishGetGraph
++  // must fence every independent worker before releasing its descriptor MR.
++  if (disjoint) node->needs_recovery = true;
+   s = LaunchDeviceResolver(rargs, resolve_stream);
+   if (!s.ok()) return s;
+ 
+   if (pipelined) {
+-    // Normally Stage 1 runs on the caller, and Stage 2 and the CCU workers
+-    // fork from there. With lookahead both resolver stages run in sequence
+-    // on one external stream, while the caller still serializes worker sets.
+-    // The Stage 1 signal now hands the lease to the caller. Stage 2 keeps
+-    // the original gate protocol and joins after all worker completions.
+-    const aclError rec_s2_rc =
+-        aclrtRecordEvent(static_cast<aclrtEvent>(node->stage2_start_event), resolve_stream);
+-    if (rec_s2_rc != ACL_SUCCESS) {
+-      return Status::DeviceError("aclrtRecordEvent(graph_stage2_start) failed: rc=" +
+-                                 std::to_string(rec_s2_rc));
+-    }
+     const aclrtStream s2_stream = lookahead ? resolve_stream : static_cast<aclrtStream>(stage2_stream_);
+-    const aclError wait_s2_rc =
+-        aclrtStreamWaitEvent(lookahead ? acl_stream : s2_stream,
+-                             static_cast<aclrtEvent>(node->stage2_start_event));
+-    if (wait_s2_rc != ACL_SUCCESS) {
+-      return Status::DeviceError("aclrtStreamWaitEvent(graph_stage2, start) failed: rc=" +
+-                                 std::to_string(wait_s2_rc));
++    if (disjoint) {
++      // Stage 2 follows Stage 1 on the resolver. Each independent payload
++      // stream can consume the prime descriptors without a global prior join.
++      s = RecordGraphWorkerReady(node->ready_events, resolve_stream);
++      if (!s.ok()) return s;
++    } else {
++      const aclError recorded = aclrtRecordEvent(
++          static_cast<aclrtEvent>(node->stage2_start_event), resolve_stream);
++      if (recorded != ACL_SUCCESS)
++        return Status::DeviceError("aclrtRecordEvent(graph_stage2_start) failed: rc=" +
++                                   std::to_string(recorded));
++      const aclError wait = aclrtStreamWaitEvent(lookahead ? acl_stream : s2_stream,
++          static_cast<aclrtEvent>(node->stage2_start_event));
++      if (wait != ACL_SUCCESS)
++        return Status::DeviceError("aclrtStreamWaitEvent(graph_stage2, start) failed: rc=" +
++                                   std::to_string(wait));
+     }
+     CcuResolveArgs rargs2 = rargs;
+     rargs2.pipeline_stage = kCcuResolvePipelineStage2;
+@@ -2142,59 +2161,22 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+     args[6] = 0ULL;  // Witness CKE reset is host MMIO; graph mode validates via status_hbm.
+   };
+ 
+-  std::uint64_t args[kCcuSqeArgsLen]{};
+-  if (worker_count == 1U) {
+-    fill_worker_args(0U, args);
+-    s = transport_.LaunchLoopMission(0U, args, acl_stream);
+-    std::memset(args, 0, sizeof(args));
+-    if (!s.ok()) return s;
+-  } else {
+-    // Capture-safe multi-stream fork-join: record per-node Ex sync events on
+-    // acl_stream, wait on worker_streams_ (pulling them into the capture DAG),
+-    // launch missions, and rejoin back onto acl_stream. aclrtCreateEventExWithFlag
+-    // with ACL_EVENT_SYNC is auto-reset and must not call aclrtResetEvent.
+-    for (std::uint32_t m = 1U; m < worker_count; ++m) {
+-      const aclError rec_rc = aclrtRecordEvent(
+-          static_cast<aclrtEvent>(node->ready_events[m - 1U]), acl_stream);
+-      if (rec_rc != ACL_SUCCESS) {
+-        return Status::DeviceError("aclrtRecordEvent(graph_ready) failed: rc=" +
+-                                   std::to_string(rec_rc));
+-      }
+-    }
+-    for (std::uint32_t m = 1U; m < worker_count; ++m) {
+-      const aclrtStream w_stream = static_cast<aclrtStream>(worker_streams_[m - 1U]);
+-      const aclrtEvent ready_ev = static_cast<aclrtEvent>(node->ready_events[m - 1U]);
+-      const aclrtEvent done_ev = static_cast<aclrtEvent>(node->done_events[m - 1U]);
+-      const aclError wait_rc = aclrtStreamWaitEvent(w_stream, ready_ev);
+-      if (wait_rc != ACL_SUCCESS) {
+-        return Status::DeviceError("aclrtStreamWaitEvent(graph_worker, ready) failed: rc=" +
+-                                   std::to_string(wait_rc));
+-      }
+-      fill_worker_args(m, args);
+-      s = transport_.LaunchLoopMission(m, args, w_stream);
+-      std::memset(args, 0, sizeof(args));
+-      if (!s.ok()) return s;
+-      const aclError rec_done_rc = aclrtRecordEvent(done_ev, w_stream);
+-      if (rec_done_rc != ACL_SUCCESS) {
+-        return Status::DeviceError("aclrtRecordEvent(graph_done) failed: rc=" +
+-                                   std::to_string(rec_done_rc));
+-      }
+-    }
+-
+-    fill_worker_args(0U, args);
+-    s = transport_.LaunchLoopMission(0U, args, acl_stream);
+-    std::memset(args, 0, sizeof(args));
++  if (!disjoint) {
++    s = RecordGraphWorkerReady(node->ready_events, acl_stream);
+     if (!s.ok()) return s;
+-
+-    for (std::uint32_t m = 1U; m < worker_count; ++m) {
+-      const aclrtEvent done_ev = static_cast<aclrtEvent>(node->done_events[m - 1U]);
+-      const aclError join_rc = aclrtStreamWaitEvent(acl_stream, done_ev);
+-      if (join_rc != ACL_SUCCESS) {
+-        return Status::DeviceError("aclrtStreamWaitEvent(graph_caller, done) failed: rc=" +
+-                                   std::to_string(join_rc));
+-      }
+-    }
+   }
++  // In resolver-stream mode the executor-owned Stage 2 stream is otherwise
++  // idle. Dedicate it to worker zero; every other worker keeps its usual lane.
++  s = SubmitGraphWorkers(worker_count, disjoint, acl_stream, stage2_stream_, worker_streams_,
++                         node->ready_events, node->done_events,
++                         [&](std::uint32_t worker, aclrtStream stream) {
++    std::uint64_t args[kCcuSqeArgsLen]{};
++    fill_worker_args(worker, args);
++    auto status = transport_.LaunchLoopMission(worker, args, stream);
++    std::memset(args, 0, sizeof(args));
++    return status;
++  });
++  if (!s.ok()) return s;
+ 
+   if (pipelined) {
+     const aclError join_s2_rc =
+@@ -2217,6 +2199,7 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+     exec.host_timing->submit_ns += BatchGetProfileNowNs() - launch_start_ns;
+   }
+   node->profile_enabled = profiling_enabled_;
++  node->needs_recovery = false;
+   node->captured = true;
+   return Status::OK();
+ }
+@@ -2351,6 +2334,14 @@ Status CcuBatchGetExecutor::FinishGetGraph(CcuGraphNodeResources* node, void* st
+     }
+   }
+ 
++  if (node->disjoint_worker_lookahead && node->needs_recovery) {
++    auto status = SyncStreamChecked(stage2_stream_, "graph_worker_zero_recovery");
++    if (!status.ok()) return status;
++    for (void* worker : worker_streams_) {
++      status = SyncStreamChecked(worker, "graph_worker_recovery");
++      if (!status.ok()) return status;
++    }
++  }
+   const Status synced = SyncStreamChecked(stream, "graph_finish");
+   if (!synced.ok()) {
+     node->needs_recovery = true;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index d4928801..ca9bd9c3 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -14,6 +14,14 @@ target_include_directories(kvaf_ccu_driver_api_test PRIVATE
+ target_link_libraries(kvaf_ccu_driver_api_test PRIVATE ${CMAKE_DL_LIBS})
+ add_test(NAME kvaf_ccu_driver_api_test COMMAND kvaf_ccu_driver_api_test)
+ 
++add_executable(kvaf_ccu_graph_worker_schedule_test ccu_graph_worker_schedule_test.cc)
++target_include_directories(kvaf_ccu_graph_worker_schedule_test PRIVATE
++  offload_fake_acl
++  ${PROJECT_SOURCE_DIR}/common/include
++  ${PROJECT_SOURCE_DIR}/access_operator/algorithms/get/direct/urma_ccu/include)
++target_compile_features(kvaf_ccu_graph_worker_schedule_test PRIVATE cxx_std_17)
++add_test(NAME kvaf_ccu_graph_worker_schedule_test COMMAND kvaf_ccu_graph_worker_schedule_test)
++
+ add_executable(kvaf_ccu_v1_isa_test
+   ccu_v1_isa_test.cc
+   ${PROJECT_SOURCE_DIR}/access_operator/algorithms/get/direct/urma_ccu/kernel/resolve_ccu_descriptors_aicpu.cc)
+diff --git a/tests/ccu_graph_worker_schedule_test.cc b/tests/ccu_graph_worker_schedule_test.cc
+new file mode 100644
+index 00000000..ef988bc4
+--- /dev/null
++++ b/tests/ccu_graph_worker_schedule_test.cc
+@@ -0,0 +1,92 @@
++#include "ccu_graph_worker_schedule.h"
++
++#include <algorithm>
++#include <array>
++#include <iostream>
++#include <stdexcept>
++
++namespace {
++struct Stream { unsigned time{}; };
++struct Event { unsigned time{}, recorded{}, waited{}; };
++int calls{}, fail_at{};
++
++void Check(bool ok, const char* message) {
++  if (!ok) throw std::runtime_error(message);
++}
++
++void Schedule(bool disjoint, unsigned workers, unsigned failing_step = 0) {
++  Stream caller{}, resolver{}, worker_zero{};
++  std::vector<Stream> secondary(workers - 1U);
++  std::vector<void*> streams;
++  for (auto& stream : secondary) streams.push_back(&stream);
++  std::vector<unsigned> first_end(workers);
++  bool early = false;
++  calls = 0;
++  fail_at = failing_step;
++  for (unsigned node = 0; node < 2; ++node) {
++    const unsigned forks = disjoint ? workers : workers - 1;
++    std::vector<Event> ready_events(forks), done_events(forks);
++    std::vector<void*> ready, done;
++    for (unsigned i = 0; i < forks; ++i) {
++      ready.push_back(&ready_events[i]);
++      done.push_back(&done_events[i]);
++    }
++    resolver.time += 2; // Each prime stage publishes its own lease descriptors.
++    if (!disjoint) caller.time = std::max(caller.time, resolver.time);
++    auto status = kvaf::ccu::RecordGraphWorkerReady(ready, disjoint ? &resolver : &caller);
++    if (status.ok()) {
++      status = kvaf::ccu::SubmitGraphWorkers(workers, disjoint, &caller, &worker_zero,
++          streams, ready, done, [&](unsigned worker, aclrtStream raw) {
++        if (++calls == fail_at) return kvaf::Status::DeviceError("injected mission failure");
++        auto& stream = *static_cast<Stream*>(raw);
++        Check(stream.time >= resolver.time, "mission must follow its own Stage 1");
++        if (node) {
++          Check(stream.time >= first_end[worker], "same worker mission overlapped across leases");
++          if (stream.time < *std::max_element(first_end.begin(), first_end.end())) early = true;
++        }
++        // Worker 1 has a long first mission. Other workers have light/empty tails.
++        stream.time += !node && worker == 1 ? 100 : 1;
++        if (!node) first_end[worker] = stream.time;
++        return kvaf::Status::OK();
++      });
++    }
++    if (failing_step) {
++      Check(!status.ok() && calls == fail_at, "schedule continued after injected failure");
++      return;
++    }
++    Check(status.ok(), "worker scheduling failed");
++    for (unsigned i = 0; i < forks; ++i) {
++      Check(ready_events[i].recorded == 1 && ready_events[i].waited == 1, "bad ready event lifetime");
++      Check(done_events[i].recorded == 1 && done_events[i].waited == 1, "bad done event lifetime");
++      Check(caller.time >= done_events[i].time, "caller missed a worker completion");
++    }
++  }
++  Check(early == (disjoint && workers > 1), "unexpected dependency on the slowest previous worker");
++}
++}  // namespace
++
++extern "C" aclError aclrtRecordEvent(aclrtEvent raw, aclrtStream stream) {
++  if (++calls == fail_at) return 77;
++  auto& e = *static_cast<Event*>(raw);
++  Check(!e.recorded++, "event recorded twice");
++  e.time = static_cast<Stream*>(stream)->time;
++  return ACL_SUCCESS;
++}
++extern "C" aclError aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent raw) {
++  if (++calls == fail_at) return 77;
++  auto& e = *static_cast<Event*>(raw);
++  Check(e.recorded && !e.waited++, "unmatched event wait");
++  auto& time = static_cast<Stream*>(stream)->time;
++  time = std::max(time, e.time);
++  return ACL_SUCCESS;
++}
++
++int main() {
++  for (auto workers : {1U, 2U, 4U, 6U}) {
++    Schedule(false, workers);
++    Schedule(true, workers);
++    for (unsigned failure = 1; failure <= 5 * workers; ++failure)
++      Schedule(true, workers, failure);
++  }
++  std::cout << "CCU graph lane ordering, completion joins and partial fork faults passed\n";
++}
+diff --git a/tests/offload_fake_acl/acl/acl.h b/tests/offload_fake_acl/acl/acl.h
+index 25705a2e..3c45a60c 100644
+--- a/tests/offload_fake_acl/acl/acl.h
++++ b/tests/offload_fake_acl/acl/acl.h
+@@ -33,6 +33,7 @@ aclError aclrtCreateEvent(aclrtEvent*);
+ aclError aclrtCreateEventWithFlag(aclrtEvent*, std::uint32_t);
+ aclError aclrtEventElapsedTime(float*, aclrtEvent, aclrtEvent);
+ aclError aclrtRecordEvent(aclrtEvent, aclrtStream);
++aclError aclrtStreamWaitEvent(aclrtStream, aclrtEvent);
+ aclError aclrtSynchronizeEvent(aclrtEvent);
+ aclError aclrtDestroyEvent(aclrtEvent);
+ }

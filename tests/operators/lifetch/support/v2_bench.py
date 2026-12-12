@@ -277,6 +277,16 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     persistent = getattr(probe, "persistent", False)
     lookahead = getattr(probe, "resolver_lookahead", False)
     prepared = getattr(probe, "prepared_addresses", False)
+    early = getattr(probe, "early_resolver_wait", False)
+    independent_workers = getattr(probe, "worker_lookahead", False)
+    if early and (not lookahead or config.aic_count > 31 or not persistent):
+        raise ValueError("Early publication wait requires a persistent producer and a free resolver pair")
+    if independent_workers:
+        # Each producer row owns [owner * output_stride, (owner + 1) * output_stride).
+        # round_export_table verifies that rows belong to exactly one GET lease.
+        if (not lookahead or not persistent or target_pages is not None or len(set(owners)) != batch
+                or len(owners) != batch or output_stride < resident or slot_step != 1):
+            raise ValueError("Independent CCU workers require disjoint linear output ranges per producer row")
     if prepared and (not lookahead or not persistent or PAGE != 128 or TOKEN_BYTES != 656):
         raise ValueError("Prepared CCU requires the persistent 128-token, 656-byte lookahead path")
     batch_reset = bool(chunk_rows) and not getattr(probe, "legacy_chunk_abi", False)
@@ -622,7 +632,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if chunk_rows != size:
                 raise ValueError("The atomic producer unit must match the score round")
             # Keep each device-ready flag and its optional release timestamp on a private cache line.
-            round_ready = torch.zeros((len(gather_plans), 16), dtype=torch.int64, device=device)
+            # Early resolvers stamp entry and acquisition on a separate line in diagnostic replays.
+            # Match the clear size across the lookahead control and all targeted candidates.
+            ready_line_words = 32 if getattr(probe, "targeted", False) or early else 16
+            round_ready = torch.zeros((len(gather_plans), ready_line_words), dtype=torch.int64, device=device)
             ready_addresses = [round_ready[i].data_ptr() for i in range(len(gather_plans))]
             round_bindings = words(round_export_table(gather_plans, ready_addresses, batch, size))
 
@@ -690,7 +703,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 resolver = torch.npu.Stream(device=device) if lookahead else None
                 pipeline = CcuPipeline(runtime, get, bound_output, lease_stream,
                                        [plan.capacity for plan in gather_plans], serial=probe.serial_chunks,
-                                       resolver_stream=resolver, prepared_addresses=prepared)
+                                       resolver_stream=resolver, prepared_addresses=prepared,
+                                       ready_words=round_ready.unbind() if early else None)
                 pipeline.prepare()
             elif export_plan:
                 lease_stream = capture
@@ -1030,6 +1044,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     if persistent:
                         fields["round_release_ticks"] = round_ready[:, 1].cpu().tolist()
                         fields["resolver_lookahead"] = lookahead
+                        fields["worker_lookahead"] = independent_workers
+                        fields["early_resolver_wait"] = early
+                        if early:
+                            fields["resolver_wait_cycles"] = round_ready[:, 16:18].cpu().tolist()
                 report = diagnostic_report(post_trace.cpu().numpy(), profiled_counts, size,
                                            graph_us, ccu_profiles=profiles, fetch=fetch_stamps, **fields)
                 if probe.root_cause:

@@ -1,0 +1,297 @@
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/include/ccu_device_resolve_abi.h b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_device_resolve_abi.h
+index 13cfaf69..89f885df 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/include/ccu_device_resolve_abi.h
++++ b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_device_resolve_abi.h
+@@ -60,6 +60,7 @@ enum CcuResolveResult : uint32_t {
+   kCcuResolveInvalidOutputRow = 5U,
+   kCcuResolveInvalidRemoteAddr = 6U,
+   kCcuResolveInternalError = 7U,
++  kCcuResolvePublicationTimeout = 8U,
+ };
+ 
+ // 64-byte per-CCU-worker header stored at the front of each worker's inline
+@@ -148,8 +149,9 @@ struct CcuResolveArgs {
+   uint32_t profile_enabled;
+   uint32_t pipeline_stage;        // 0 = full atomic, 1 = Stage 1 prime+tail, 2 = Stage 2 rest
+   uint32_t pipeline_prime_waves;  // Even P >= 2 waves/worker primed in Stage 1 (default 8)
++  uint64_t ready_word;            // Optional graph Stage 1 producer publication.
+ };
+-static_assert(sizeof(CcuResolveArgs) == 184U, "CcuResolveArgs must be 184 bytes");
++static_assert(sizeof(CcuResolveArgs) == 192U, "CcuResolveArgs must be 192 bytes");
+ 
+ struct CcuWorkerPlan {
+   uint32_t read_offset;
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/kernel/resolve_ccu_descriptors_aiv.asc b/access_operator/algorithms/get/direct/urma_ccu/kernel/resolve_ccu_descriptors_aiv.asc
+index 913c33ab..1a28e9c1 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/kernel/resolve_ccu_descriptors_aiv.asc
++++ b/access_operator/algorithms/get/direct/urma_ccu/kernel/resolve_ccu_descriptors_aiv.asc
+@@ -94,6 +94,20 @@ __aicore__ inline void PublishCoherentU64(uint64_t address, uint64_t value) {
+   FlushCacheRange(address, sizeof(uint64_t));
+ }
+ 
++// Publish the follower result before its sequence. Core 0 uses this same
++// reduction for descriptor failures and a follower that timed out at the gate.
++__aicore__ inline void FinishFollower(uint64_t addr, uint64_t seq, uint32_t code,
++                                     uint32_t request, uint64_t start_cycle) {
++  PipeBarrier<PIPE_ALL>();
++  auto* slot = reinterpret_cast<__gm__ volatile CcuResolveSyncSlot*>(addr);
++  slot->word1 = code;
++  slot->word2 = request;
++  slot->start_cycle = start_cycle;
++  FlushCacheRange(addr, sizeof(CcuResolveSyncSlot));
++  PublishCoherentU64(addr, seq);
++  PipeBarrier<PIPE_ALL>();
++}
++
+ __aicore__ inline uint32_t ComputePow2Shift(uint32_t value) {
+   if (value == 0U || (value & (value - 1U)) != 0U) return 0xFFU;
+   uint32_t shift = 0U;
+@@ -451,7 +465,7 @@ extern "C" __global__ __aicore__ void KvafCcuResolveDescriptorsAivV1(
+ 
+   const uint32_t core = AscendC::GetBlockIdx();
+   const uint32_t stage = a.pipeline_stage;
+-  const uint64_t start_cycle =
++  uint64_t start_cycle =
+       (a.profile_enabled && stage != kCcuResolvePipelineStage2)
+           ? static_cast<uint64_t>(AscendC::GetSystemCycle())
+           : 0ULL;
+@@ -493,6 +507,40 @@ extern "C" __global__ __aicore__ void KvafCcuResolveDescriptorsAivV1(
+   CcuWorkerPlan plans[kCcuResolveMaxWorkers];
+   for (uint32_t m = 0U; m < a.worker_count; ++m) plans[m] = {};
+ 
++  if (stage == kCcuResolvePipelineStage1 && a.ready_word != 0U) {
++    bool published = false;
++    for (uint32_t poll = 0; poll < kMaxSyncPolls; ++poll) {
++      if (LoadCoherentU64(a.ready_word) == 1ULL) {
++        published = true;
++        break;
++      }
++    }
++    if (!published) {
++      if (core == 0U) {
++        PublishCoherentU64(my_slot_addr, core_seq);
++        PublishHeadersGateAndStatus(a, plans, 0U, 0U, kCcuResolvePublicationTimeout, 0U,
++                                    kCcuStage2GateAbort, status_seq, start_cycle);
++        PipeBarrier<PIPE_ALL>();
++      } else {
++        FinishFollower(my_slot_addr, core_seq, kCcuResolvePublicationTimeout, 0U, start_cycle);
++      }
++      return;
++    }
++    // Profile the first legal descriptor access, as on the stream-wait path.
++    if (a.profile_enabled) {
++      const uint64_t observed = static_cast<uint64_t>(AscendC::GetSystemCycle());
++      if (core == 0U) {
++        // Separate from the line written by the producer, and read by the host
++        // only after the profiled graph has joined all missions.
++        const auto trace_addr = a.ready_word + 128U;
++        auto* clocks = reinterpret_cast<__gm__ volatile uint64_t*>(trace_addr);
++        clocks[0] = start_cycle;
++        clocks[1] = observed;
++        FlushCacheRange(trace_addr, 2 * sizeof(uint64_t));
++      }
++      start_cycle = observed;
++    }
++  }
+   const int32_t raw_count = LoadCoherentI32(a.miss_count);
+   if (raw_count < 0 || static_cast<uint32_t>(raw_count) > a.request_capacity) {
+     PublishCoherentU64(my_slot_addr, core_seq);
+@@ -790,15 +838,7 @@ extern "C" __global__ __aicore__ void KvafCcuResolveDescriptorsAivV1(
+   uint64_t min_start_cycle = start_cycle;
+   if (blocks > 1U) {
+     if (core > 0U) {
+-      PipeBarrier<PIPE_ALL>();
+-      auto* slot = reinterpret_cast<__gm__ volatile CcuResolveSyncSlot*>(my_slot_addr);
+-      slot->word1 = best_fail_code;
+-      slot->word2 = best_fail_req;
+-      slot->start_cycle = start_cycle;
+-      FlushCacheRange(my_slot_addr, sizeof(CcuResolveSyncSlot));
+-      // Publish done sequence last so Core 0 observes word1/word2/start_cycle after sequence matches.
+-      PublishCoherentU64(my_slot_addr, core_seq);
+-      PipeBarrier<PIPE_ALL>();
++      FinishFollower(my_slot_addr, core_seq, best_fail_code, best_fail_req, start_cycle);
+       return;
+     }
+ 
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
+index f0dec802..220734c9 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
++++ b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
+@@ -7,6 +7,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstddef>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+@@ -1824,6 +1825,10 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+       options.output.device != DeviceKind::kNpu || options.request_capacity == 0U) {
+     return Status::InvalidArgument("graph preparation requires NPU output, capacity, and stream");
+   }
++  if (options.ready_word && (!options.resolver_stream ||
++      (reinterpret_cast<std::uintptr_t>(options.ready_word) & 127U) != 0U)) {
++    return Status::InvalidArgument("CCU ready word requires a lookahead lease and a private aligned line");
++  }
+   if (options.prepared_addresses && !options.resolver_stream) {
+     return Status::InvalidArgument("prepared addresses require CCU lookahead");
+   }
+@@ -1967,6 +1972,7 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+   node->captured = false;
+   node->profile_enabled = false;
+   node->retiring = false;
++  if (options.ready_word) std::fprintf(stderr, "[KVAF_CCU] GRAPH_READY_WAIT enabled=1\n");
+   return Status::OK();
+ }
+ 
+@@ -2068,6 +2074,7 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+   rargs.desc_hbm_base = desc_base_va;
+   rargs.desc_hbm_bytes = node->desc_hbm_bytes;
+   rargs.status_hbm = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(node->status_hbm));
++  rargs.ready_word = reinterpret_cast<std::uintptr_t>(node->options.ready_word);
+   rargs.sync_hbm = lookahead ? rargs.status_hbm + sizeof(CcuResolveStatus)
+                              : static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(sync_hbm_));
+   rargs.sequence = 0ULL;
+diff --git a/bindings/src/npu_python_runtime.cc b/bindings/src/npu_python_runtime.cc
+index f1bee21b..a8185f07 100644
+--- a/bindings/src/npu_python_runtime.cc
++++ b/bindings/src/npu_python_runtime.cc
+@@ -1547,7 +1547,8 @@ class NpuPythonRuntime final {
+   std::uint64_t BeginGetGraph(GetExecutionConfig config, const py::object& output,
+                               std::uint32_t capacity, const py::object& stream,
+                               const py::object& resolver_stream = py::none(),
+-                              bool prepared_addresses = false) {
++                              bool prepared_addresses = false,
++                              const py::object& ready_word = py::none()) {
+     const auto view = metadata_.View(output, "output");
+     const auto selected_stream = metadata_.SelectStream(stream);
+     const auto native_stream = acl_python::StreamFromPython(selected_stream);
+@@ -1558,7 +1559,18 @@ class NpuPythonRuntime final {
+         throw py::value_error("CCU graph streams must belong to the Runtime NPU");
+       native_resolver = acl_python::StreamFromPython(resolver_stream);
+     }
+-    auto refs = py::make_tuple(TensorStorageOwner(output), selected_stream, resolver_stream);
++    const void* publication = nullptr;
++    py::object ready_owner = py::none();
++    if (!ready_word.is_none()) {
++      const auto word = metadata_.View(ready_word, "ready_word");
++      if (!native_resolver || ready_word.attr("device").attr("index").cast<std::uint32_t>() != native_->device_id() ||
++          py::str(ready_word.attr("dtype")).cast<std::string>() != "torch.int64" ||
++          word.dimensions != 1 || word.bytes < 256U || (reinterpret_cast<std::uintptr_t>(word.data) & 127U))
++        throw py::value_error("ready_word must contain two private aligned int64 cache lines on the resolver device");
++      ready_owner = TensorStorageOwner(ready_word);
++      publication = word.data;
++    }
++    auto refs = py::make_tuple(TensorStorageOwner(output), selected_stream, resolver_stream, ready_owner);
+     std::uint64_t id = 0;
+     Status status;
+     std::unique_lock<std::mutex> lock(get_mutex_, std::defer_lock);
+@@ -1583,7 +1595,7 @@ class NpuPythonRuntime final {
+       else
+         status = native_->core().BeginGetGraph(
+             config, {{view.data, view.bytes, DeviceKind::kNpu}, native_stream, capacity,
+-                     native_resolver, prepared_addresses}, &id);
++                     native_resolver, prepared_addresses, publication}, &id);
+     }
+     if (status.ok()) {
+       graph_node.key() = id;
+@@ -2201,6 +2213,7 @@ void BindNpuPythonRuntime(py::module_& module) {
+       .def("begin_get_graph", &NpuPythonRuntime::BeginGetGraph, py::arg("execution"),
+            py::arg("output"), py::arg("request_capacity"), py::arg("stream") = py::none(),
+            py::kw_only(), py::arg("resolver_stream") = py::none(), py::arg("prepared_addresses") = false,
++           py::arg("ready_word") = py::none(),
+            "For CCU lookahead, fork resolver_stream into the same graph and order request data there. "
+            "prepared_addresses requires a trusted producer of validated raw page bases and packed slots.")
+       .def("get_graph_urma_resources", &NpuPythonRuntime::GetGraphUrmaResources, py::arg("lease"),
+diff --git a/common/include/requests.h b/common/include/requests.h
+index 195fc6c8..ff0fe034 100644
+--- a/common/include/requests.h
++++ b/common/include/requests.h
+@@ -150,6 +150,12 @@ struct GetGraphOptions {
+   // contiguous indices+offsets, (destination << 7) | token in output_indices.
+   // Both streams and all captured storage must survive until EndGetGraph.
+   bool prepared_addresses{false};
++  // Optional per-lease publication word. Clear it before forking the graph
++  // streams; publish 1 after the count and columns are visible to the resolver.
++  // Provide 256 bytes aligned to 128 bytes. When profiling, the resolver
++  // writes its core-0 entry and observed-ready clocks at byte offsets 128/136.
++  // The producer must leave enough AIVs for the resolver to run concurrently.
++  const void* ready_word{nullptr};
+ };
+ // Reusable eager output registration. Keep this allocation (including aliases)
+ // alive and at the same address/size until EndGetOutput or Shutdown succeeds.
+diff --git a/runtime/execution/execution_dispatcher.cc b/runtime/execution/execution_dispatcher.cc
+index 5d521193..a32c3f78 100644
+--- a/runtime/execution/execution_dispatcher.cc
++++ b/runtime/execution/execution_dispatcher.cc
+@@ -862,7 +862,7 @@ Status ExecutionDispatcher::BeginGetGraph(GetExecutionConfig c, const GetGraphOp
+   GetExecutionConfig resolved;
+   auto s = ResolveExecution(policy_, c, &resolved);
+   if (!s.ok()) return s;
+-  if ((r.resolver_stream || r.prepared_addresses) &&
++  if ((r.resolver_stream || r.prepared_addresses || r.ready_word) &&
+       (!IsCcuDirectGet(resolved) || !r.resolver_stream || r.resolver_stream == r.stream))
+     return Status::InvalidArgument("CCU graph lookahead requires a separate ccu_direct resolver stream");
+   auto* instance = FindGetInstanceLocked(resolved);
+diff --git a/tests/ccu_aiv_resolve_kernel_model_test.cc b/tests/ccu_aiv_resolve_kernel_model_test.cc
+index 4a48ab47..fa6d6dfa 100644
+--- a/tests/ccu_aiv_resolve_kernel_model_test.cc
++++ b/tests/ccu_aiv_resolve_kernel_model_test.cc
+@@ -16,7 +16,17 @@
+ #include <vector>
+ 
+ namespace aiv_model {
+-void Poll(void*) {}
++// A producer publishes the current count on the twelfth acquire poll. The
++// two AIV workers exercise the same kernel and reduction used on hardware.
++alignas(128) uint64_t ready_line[32]{};
++std::atomic<unsigned> producer_polls{0};
++int32_t* delayed_count = nullptr;
++void Poll(void* address) {
++  if (address == ready_line && delayed_count && producer_polls.fetch_add(1) == 11) {
++    __atomic_store_n(delayed_count, 299, __ATOMIC_RELEASE);
++    AtomicStoreWord(reinterpret_cast<uintptr_t>(ready_line), 1);
++  }
++}
+ void Doorbell(uint32_t, uint32_t*) {}
+ }  // namespace aiv_model
+ 
+@@ -178,6 +188,38 @@ int main() {
+     }
+   };
+ 
++  {
++    auto a = make_args(4, 64, 2, 0, true);
++    a.pipeline_stage = kCcuResolvePipelineStage1;
++    a.ready_word = reinterpret_cast<uintptr_t>(aiv_model::ready_line);
++    const auto gate = CcuStage2GateOffsetU64(a.worker_count, a.wave_reads);
++    fill_valid_requests(299);
++    miss_count = -1;  // Stale count from the preceding replay.
++    aiv_model::delayed_count = &miss_count;
++    run_aiv_cores(a);
++    aiv_model::delayed_count = nullptr;
++    CHECK(status_aiv.result == kCcuResolveOk && status_aiv.active_count == 299);
++    CHECK(aiv_model::ready_line[16] > 0 && aiv_model::ready_line[17] >= aiv_model::ready_line[16]);
++    aiv_model::AtomicStoreWord(a.ready_word, 0);
++    run_aiv_cores(a);  // Missing publication must invalidate all old missions.
++    CHECK(status_aiv.result == kCcuResolvePublicationTimeout && status_aiv.active_workers == 0);
++    CHECK(desc_aiv[gate] == kCcuStage2GateAbort);
++    for (uint32_t m = 0; m < a.worker_count; ++m) {
++      const auto header = m * CcuPrologueSlotU64s(a.wave_reads);
++      CHECK(desc_aiv[header + 6] == 0);
++    }
++    auto tail = a;
++    tail.pipeline_stage = kCcuResolvePipelineStage2;
++    tail.sync_hbm += kCcuResolveSyncSlots * sizeof(CcuResolveSyncSlot);
++    run_aiv_cores(tail);
++    CHECK(status_aiv.result == kCcuResolvePublicationTimeout && desc_aiv[gate] == kCcuStage2GateAbort);
++    aiv_model::AtomicStoreWord(a.ready_word, 1);
++    miss_count = 0;
++    run_aiv_cores(a);  // A legitimate empty replay following a timeout.
++    CHECK(status_aiv.result == kCcuResolveOk && status_aiv.active_count == 0);
++    sync_aiv = {};
++  }
++
+   // 1. Entry null/undersized guards must return safely without crashing or mutating status.
+   {
+     status_aiv = {};

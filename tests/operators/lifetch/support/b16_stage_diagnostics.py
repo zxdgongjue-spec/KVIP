@@ -169,7 +169,8 @@ def compare_producer_stages(base_reports, candidate_reports):
 
 
 def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=(), fetch=None,
-                      score_shards=None, gather_stamps=None, round_release_ticks=None, resolver_lookahead=False):
+                      score_shards=None, gather_stamps=None, round_release_ticks=None, resolver_lookahead=False,
+                      worker_lookahead=False, early_resolver_wait=False, resolver_wait_cycles=None):
     if not isinstance(batch_per_round, (int, np.integer)) or batch_per_round <= 0 or not len(counts):
         raise ValueError("Invalid score round geometry")
     if not math.isfinite(graph_us) or graph_us <= 0:
@@ -183,6 +184,8 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
         raise ValueError("Invalid LI/Post device timestamps")
     if bool(ccu_profiles) == (fetch is not None):
         raise ValueError("Each diagnostic arm must supply either CCU profiles or Fetch receipts")
+    if (worker_lookahead or early_resolver_wait) and not resolver_lookahead:
+        raise ValueError("Independent worker ordering and early ready waiting require resolver lookahead")
     if resolver_lookahead and round_release_ticks is None:
         raise ValueError("Resolver lookahead requires per-batch publication stamps")
     if round_release_ticks is not None:
@@ -190,6 +193,13 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
         if (not ccu_profiles or releases.shape != (len(ccu_profiles),)
                 or not np.issubdtype(releases.dtype, np.integer) or np.any(releases <= 0)):
             raise ValueError("Expected one positive round release cycle per CCU GET node")
+    if early_resolver_wait:
+        waits = np.asarray(resolver_wait_cycles)
+        if (waits.shape != (len(ccu_profiles), 2) or not np.issubdtype(waits.dtype, np.integer)
+                or np.any(waits <= 0) or np.any(waits[:, 0] > waits[:, 1]) or np.any(releases > waits[:, 1])):
+            raise ValueError("Invalid core0 entry/ready-acquire timestamps")
+    elif resolver_wait_cycles is not None:
+        raise ValueError("Unexpected core0 ready-wait timestamps in a control")
     stages = _producer_stages(raw, batch_per_round, score_shards, gather_stamps)
 
     origin = int(score_begin.min())
@@ -284,9 +294,15 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
             if round_release_ticks is not None:
                 node["round_release_tick"] = publish_bound
                 node["round_release_to_resolver_start_ticks"] = start - publish_bound
+            if early_resolver_wait:
+                node["ready_observation_bound_tick"] = start
+                node["core0_entry_cycle"], node["core0_acquired_cycle"] = map(int, waits[index])
             if resolver_lookahead:
                 node["resolver_lookahead"] = True
-                node["consumer_eligible_tick"] = max(resolved, nodes[-1]["get_done_tick"] if nodes else 0)
+                if worker_lookahead:
+                    node["worker_lookahead"] = True
+                else:
+                    node["consumer_eligible_tick"] = max(resolved, nodes[-1]["get_done_tick"] if nodes else 0)
             if "missions" in c and "reads_per_mission" in c:
                 node.update(active_ccu_workers=int(c["missions"]), wave_reads=int(c["reads_per_mission"]))
             nodes.append(node)
@@ -310,7 +326,7 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                 resolved = node["resolver_stage1_end_tick"]
                 entry.update(stage1_with_post_ticks=_overlap(start, resolved, post_begin, post_end),
                              stage1_end_to_join_with_post_ticks=_overlap(resolved, end, post_begin, post_end))
-                if resolver_lookahead:
+                if resolver_lookahead and not worker_lookahead:
                     entry["eligible_to_join_with_post_ticks"] = _overlap(
                         node["consumer_eligible_tick"], end, post_begin, post_end)
             else:

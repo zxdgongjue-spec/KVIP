@@ -14,15 +14,17 @@ def _stream(handle):
 class Capture:
     """Record the ACL and graph-lease calls without importing a device runtime."""
 
-    def __init__(self, capacities=(4, 12, 8, 12), *, resolver=3, prepared=False, caller=1):
+    def __init__(self, capacities=(4, 12, 8, 12), *, resolver=3, prepared=False, caller=1, early=False):
         self.caller, self.consumer = _stream(caller), _stream(2)
         self.resolver = None if resolver is None else _stream(resolver)
         self.prepared = prepared
         self.output = object()
         self.words = tuple(128 * (i + 1) for i in range(len(capacities)))
+        self.bound_words = {}
+        self.ready_words = tuple(SimpleNamespace(data_ptr=lambda a=a: a) for a in self.words) if early else None
         self.ops, self.events, self.nodes = [], [], {}
         self.pipeline = CcuPipeline(self, "ccu", self.output, self.consumer, capacities, acl=self,
-                                    resolver_stream=self.resolver, prepared_addresses=prepared)
+                                    resolver_stream=self.resolver, prepared_addresses=prepared, ready_words=self.ready_words)
 
     def create(self):
         event = len(self.events) + 1
@@ -50,11 +52,12 @@ class Capture:
         self.ops.append(("sync", stream.npu_stream))
 
     def begin_get_graph(self, execution, output, capacity, consumer, *, resolver_stream=None,
-                        prepared_addresses=False):
+                        prepared_addresses=False, ready_word=None):
         assert execution == "ccu" and output is self.output and consumer is self.consumer
         assert resolver_stream is self.resolver and prepared_addresses is self.prepared
         lease = 100 + len(self.nodes)
         self.nodes[lease] = capacity
+        self.bound_words[lease] = ready_word
         return lease
 
     def end_get_graph(self, lease, stream, *, discard_result):
@@ -71,6 +74,26 @@ class Capture:
         self.pipeline.submit_persistent(
             self.caller, lambda: self.ops.append(("clear",)),
             lambda stream: self.ops.append(("mix", stream.npu_stream)), consume, self.words)
+
+
+def test_early_resolver_uses_the_matching_lease_and_queues_before_mix():
+    f = Capture(early=True)
+    f.pipeline.prepare()
+    assert [f.bound_words[lease].data_ptr() for lease in f.pipeline.leases] == list(f.words)
+    f.capture()
+    ops = [op[0] for op in f.ops]
+    assert ops == ["enable", "clear", "fork", "fork", "get", "get", "get", "get", "mix", "join"]
+    f.pipeline.close()
+
+
+def test_early_resolver_rejects_another_producers_ready_lines_before_fork():
+    f = Capture(early=True)
+    f.pipeline.prepare()
+    f.words = tuple(reversed(f.words))
+    with pytest.raises(ValueError, match="match the prepared leases"):
+        f.capture()
+    assert not f.ops
+    f.pipeline.close()
 
 
 @pytest.mark.parametrize("resolver,prepared", [(None, False), (3, False), (3, True)])

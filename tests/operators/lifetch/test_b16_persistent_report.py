@@ -13,11 +13,13 @@ from reporting import timing_summary
 COUNTS = [112, 111, 113, 112, 0, 1, 0, 0, 70, 20, 0, 0, 2, 0, 3, 0, 0, 0, 0, 0]
 
 
-def stage_sample(arm, offset, *, no_early_get=False, serial_resolver=False, second_stage1=3):
+def stage_sample(arm, offset, *, no_early_get=False, serial_resolver=False, second_stage1=3,
+                 worker_lookahead=False, early_resolver_wait=False, wide=False):
     fused = arm in ('historical-aiv', 'aiv')
     lookahead = arm.startswith(('ccu-lookahead', 'ccu-prepared'))
     single_mix = arm.startswith('ccu-persistent') or lookahead
-    workers = 6 if arm.endswith('w6') else 4
+    workers = 3 if wide else (6 if arm.endswith('w6') else 4)
+    wave = 128 if wide else 64
     raw = np.zeros((20, 4, 9), dtype=np.int64)
     shards = np.zeros((20, 1, 5), dtype=np.int64)
     for row in range(20):
@@ -40,7 +42,7 @@ def stage_sample(arm, offset, *, no_early_get=False, serial_resolver=False, seco
         ranges = [(0, 8), (8, 20)]
     else:
         ranges = [(i, i+4) for i in range(0, 20, 4)]
-    profiles, releases = [], []
+    profiles, releases, core0_cycles = [], [], []
     previous_join = previous_resolved = 0
     for begin, end in ranges:
         release = int(raw[begin:end, 1, 3].max()) + 2
@@ -52,11 +54,14 @@ def stage_sample(arm, offset, *, no_early_get=False, serial_resolver=False, seco
         reads = sum(COUNTS[begin:end])
         profiles.append((begin, end, [dict(kernel_start_cycle=start, kernel_finish_cycle=done, active_requests=reads,
                                           ccu=dict(reads=reads, resolve_cycles=resolve, device_ccu_cycles=done-start-resolve,
-                                                   missions=min((reads + 63)//64, workers), reads_per_mission=64))]))
+                                                   missions=min((reads + wave - 1)//wave, workers), reads_per_mission=wave))]))
         releases.append(release)
+        # Core 0 may enter before any score starts and see ready after the first other resolver lane.
+        core0_cycles.append([max(1, release - 100), start + 2])
         previous_join, previous_resolved = done, start+resolve
     return diagnostic_report(raw, COUNTS, 4, 150, ccu_profiles=profiles, score_shards=shards,
-                             resolver_lookahead=lookahead,
+                             resolver_lookahead=lookahead, worker_lookahead=worker_lookahead, early_resolver_wait=early_resolver_wait,
+                             resolver_wait_cycles=core0_cycles if early_resolver_wait else None,
                              gather_stamps=raw[:, 1, [3, 4]], round_release_ticks=releases if single_mix else None)
 
 

@@ -91,10 +91,13 @@ with socket.socket() as server:
     path.chmod(0o755)
 
 
-@pytest.mark.parametrize("scope", ["per_arm", "shared_run", "external"])
-def test_runner_connects_both_arms_to_same_address_and_correct_process(tmp_path, scope):
+@pytest.mark.parametrize("scope", ["per_arm", "shared_run", "external", "targeted"])
+def test_runner_connects_all_arms_to_same_address_and_correct_process(tmp_path, scope):
     runner = GUARD.parent.parent / "b16_ccu.sh"
-    peer_and_workers = runner.read_text().split("\nstage=peer\n", 1)[1]
+    source = runner.read_text()
+    peer_and_workers = source.split("\nstage=peer\n", 1)[1]
+    targeted_arms = next(line for line in source.splitlines() if line.startswith("targeted_arms=("))
+    isolated = scope in ("per_arm", "targeted")
     run = tmp_path / "run"
     run.mkdir()
     service = tmp_path / "sdk/build-cpu/runtime/kvaf_cpu_service"
@@ -110,7 +113,8 @@ if sys.argv[1] == "run":
     with socket.create_connection((host, int(port))) as s:
         peer_pid = int(s.makefile("rb").read())
     output = Path(sys.argv[sys.argv.index("--out") + 1])
-    output.write_text(json.dumps(dict(address=address, pid=peer_pid, seed="--cpu-pull-seed" in sys.argv)))
+    output.write_text(json.dumps(dict(address=address, pid=peer_pid, seed="--cpu-pull-seed" in sys.argv,
+                                      targeted="--targeted" in sys.argv, historical="--historical" in sys.argv)))
     print("FIXTURE_DDR_READY backend=cpu_pull pages=1 source_closed=1")
     print("OPERATOR arm=aiv")
     print("RESULT arm=aiv")
@@ -122,12 +126,12 @@ set -Eeuo pipefail
 source "$guard"
 optimized_arms=(historical-aiv aiv)
 standard_arms=(aiv ccu)
-stage=peer
-""" + peer_and_workers
+""" + targeted_arms + "\nstage=peer\n" + peer_and_workers
     env = dict(os.environ, guard=str(GUARD), work=str(tmp_path), src=str(tmp_path / "sdk"),
                repo=str(runner.parents[3]), run=str(run), py=sys.executable, probe=str(probe),
-               snapshot="x", revision="test", card="4", cpu_pull_seed="ON" if scope == "per_arm" else "OFF",
-               mode="" if scope == "shared_run" else "--optimized", audit_operator="0", KVAF_CPU_SERVICE_ADDR="")
+               snapshot="x", revision="test", card="4", cpu_pull_seed="ON" if isolated else "OFF",
+               mode={"shared_run": "", "targeted": "--targeted"}.get(scope, "--optimized"),
+               audit_operator="1" if scope == "targeted" else "0", KVAF_CPU_SERVICE_ADDR="")
     external = None
     if scope == "external":
         # Keep an independent listener running across the caller's entire shell.
@@ -141,19 +145,26 @@ stage=peer
         result = subprocess.run(["bash", "-c", script], env=env, timeout=12, text=True, capture_output=True)
         assert result.returncode == 0, result.stdout + result.stderr
         files = ("aiv", "ccu") if scope == "shared_run" else ("historical-aiv", "aiv")
-        first, second = [json.loads((run / f"{name}.json").read_text()) for name in files]
-        assert first["address"] == second["address"]
-        assert (first["pid"] != second["pid"]) == (scope == "per_arm")
-        assert first["seed"] == second["seed"] == (scope == "per_arm")
-        assert f"PEER_SETUP scope={scope} address={first['address']}" in result.stdout
+        if scope == "targeted":
+            from b16_ccu_probe import TARGETED_ARMS
+            files = TARGETED_ARMS
+            assert (run / "targeted").is_file() and not (run / "optimized").exists()
+        records = [json.loads((run / f"{name}.json").read_text()) for name in files]
+        first = records[0]
+        assert len({r["address"] for r in records}) == 1
+        pids = {r["pid"] for r in records}
+        assert len(pids) == (len(files) if isolated else 1)
+        assert all(r["seed"] == isolated and r["targeted"] == (scope == "targeted")
+                   and r["historical"] == name.startswith("historical-") for r, name in zip(records, files))
+        assert f"PEER_SETUP scope={'per_arm' if isolated else scope} address={first['address']}" in result.stdout
         if external:
             assert first["pid"] == external.pid and external.poll() is None
         else:
-            for pid in {first["pid"], second["pid"]}:
+            for pid in pids:
                 with pytest.raises(ProcessLookupError):
                     os.kill(pid, 0)
-        if scope == "per_arm":
-            for name, record in zip(files, (first, second)):
+        if isolated:
+            for name, record in zip(files, records):
                 assert f"PEER_REAPED arm={name} pid={record['pid']}" in result.stdout
                 assert "[KVAF_CPU] LISTEN " in (run / f"{name}.peer.log").read_text()
         else:

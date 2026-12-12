@@ -68,7 +68,7 @@ class CcuPipeline:
     """One ready event and graph lease per chunk, plus a final join event."""
 
     def __init__(self, runtime, execution, output, consumer_stream, capacities, *, serial=False, acl=None,
-                 resolver_stream=None, prepared_addresses=False):
+                 resolver_stream=None, prepared_addresses=False, ready_words=None):
         self.capacities = tuple(capacities)
         if not self.capacities or any(not 0 < size <= 0xffffffff for size in self.capacities):
             raise ValueError("CCU chunk capacities must be positive uint32 values")
@@ -78,6 +78,9 @@ class CcuPipeline:
             raise ValueError("Prepared addresses require an independent resolver stream")
         if resolver_stream is not None and (serial or resolver_stream.npu_stream == consumer_stream.npu_stream):
             raise ValueError("Lookahead requires distinct streams for resolver and consumer")
+        self.ready_words = None if ready_words is None else tuple(ready_words)
+        if self.ready_words is not None and (resolver_stream is None or len(self.ready_words) != len(self.capacities)):
+            raise ValueError("Early CCU requires a resolver stream and one publication line per lease")
         self.resolver = resolver_stream
         self.prepared_addresses = prepared_addresses
         self._serial = serial
@@ -114,6 +117,8 @@ class CcuPipeline:
                                                         prepared_addresses=self.prepared_addresses)
         try:
             for index in order:
+                if self.ready_words is not None:
+                    options["ready_word"] = self.ready_words[index]
                 self._leases[index] = self.runtime.begin_get_graph(
                     self.execution, self.output, self.capacities[index], self.consumer, **options)
         except BaseException:
@@ -168,6 +173,8 @@ class CcuPipeline:
         if (len(addresses) != len(self._leases) or len(set(addresses)) != len(addresses) or
                 any(type(addr) is not int or not 0 < addr < 1 << 64 or addr % 128 for addr in addresses)):
             raise ValueError("Each CCU lease requires its own 128-byte-aligned device ready word")
+        if self.ready_words is not None and addresses != tuple(word.data_ptr() for word in self.ready_words):
+            raise ValueError("Graph publication addresses must match the prepared leases")
         self._acl.enable_value_wait()
         self._persistent = self._captured = True
         self._producers[producer_stream.npu_stream] = producer_stream
@@ -182,10 +189,16 @@ class CcuPipeline:
             if self.resolver is not None:
                 self._acl.record_and_wait(self._events[1], producer_stream, self.resolver)
                 wait_stream = self.resolver
-            launch_producer(producer_stream)
+            if self.ready_words is None:
+                launch_producer(producer_stream)
             for i, address in enumerate(addresses):
-                self._acl.wait_ready(address, wait_stream)
+                if self.ready_words is None:
+                    self._acl.wait_ready(address, wait_stream)
                 consume(i, self.consumer, self._leases[i])
+            if self.ready_words is not None:
+                # Both branches fork after clear. Queue the device wait before
+                # the MIX, keeping the producer independent until the final join.
+                launch_producer(producer_stream)
             self._acl.join_with_timeout(self._events[-1], self.consumer, producer_stream, self._fence_ms)
         except BaseException:
             self._closing = True
