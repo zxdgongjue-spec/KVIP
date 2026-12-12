@@ -151,14 +151,24 @@ class CcuPipeline:
             raise
         return self
 
-    def mix_snapshot(self, columns, *, profiling):
+    def mix_snapshot(self, columns, *, profiling, post_aligned=False):
         """Match the SDK's frozen lease arguments to the actual producer buffers."""
         if self._closing or not self._captured or self._mix_args is None or len(columns) != len(self._leases):
             raise ValueError("Missing captured CCU MIX bindings")
         workspaces = []
         resolver_blocks = 0 if self.post_ccu else 2
+        if post_aligned and (not self.post_stripe or self.ccu_workers != 6 or self.capacities != (32768,) * 5):
+            raise ValueError("Aligned Post requires five full four-row leases")
         for i, (blob, tensors) in enumerate(zip(self._mix_args, columns)):
             args = MIX_ARGS.unpack(blob)
+            if post_aligned:
+                # Already-resolved absolute addresses move across leases. Reject a
+                # different page table, destination, registration or extent.
+                domain = args[:2] + args[6:12] + args[18:21]
+                if i == 0:
+                    first_domain = domain
+                elif domain != first_domain:
+                    raise ValueError(f"Aligned Post address domain changed at producer list {i}")
             desc, size, status, sync, sequence = args[12:17]
             if self.post_ccu:
                 words = 584 + (self.capacities[i] // 8192) * 17416

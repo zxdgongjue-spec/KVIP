@@ -64,7 +64,7 @@ optimized_arms=("${persistent_arms[@]}" ccu-persistent4-8-8 ccu-persistent4-16 c
 targeted_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-early4 ccu-worker4 ccu-early-worker4 ccu-early-worker4-wide)
 split_first_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-split-first4 ccu-rolling4 ccu-split-first4-rolling)
 mix_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-split-first4 ccu-mix4 ccu-mix4-tail ccu-mix4-tail-rolling)
-post_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-mix4-tail ccu-mix4-tail-rolling ccu-post4-tail ccu-post4-tail-rolling ccu-post4-stripe ccu-post4-stream ccu-post6-stream ccu-post6-chain ccu-post6-reset ccu-post6-rotate ccu-post6-publish)
+post_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-mix4-tail ccu-mix4-tail-rolling ccu-post4-tail ccu-post4-tail-rolling ccu-post4-stripe ccu-post4-stream ccu-post6-stream ccu-post6-chain ccu-post6-reset ccu-post6-rotate ccu-post6-publish ccu-post6-fastchain ccu-post6-align)
 mode=
 case ${1:-} in
     --compare|--resume|--archive)
@@ -80,6 +80,11 @@ case ${1:-} in
         fi
         [[ -d "$prior" ]] || { echo "Run directory missing: $prior" >&2; exit 1; }
         prior=$(cd "$prior" && pwd)
+        # Legacy 14-arm runs have an empty marker. Never downgrade a new
+        # comparison to a smaller suite when its last two records are lost.
+        if [[ -f $prior/post-ccu && ! -s $prior/post-ccu && ! -e $prior/ccu-post6-fastchain.json && ! -e $prior/ccu-post6-align.json ]]; then
+            post_ccu_arms=("${post_ccu_arms[@]:0:14}")
+        fi
         if [[ $mode == --archive ]]; then
             [[ ${prior##*/} =~ ^b16-lifetch-ccu-npu[0-7]\.[[:alnum:]]+$ ]] || usage
             b16_archive_post "$prior"
@@ -371,6 +376,7 @@ elif [[ $mode == --optimized || $mode == --targeted || $mode == --split-first ||
     touch "$run/${mode#--}"
     if [[ $mode == --post-ccu ]]; then
         arms=("${post_ccu_arms[@]}")
+        printf '%s\n' "${arms[@]}" >"$run/post-ccu"
         args+=(--post-ccu)
     elif [[ $mode == --mix-ccu ]]; then
         arms=("${mix_ccu_arms[@]}")
@@ -498,7 +504,8 @@ fi
 stage=trace
 if [[ $mode == --post-ccu && -s $run/compare.json ]]; then
     if "$py" -S "$support/b16_trace_export.py" --out "$run/trace.json" \
-        "$run/historical-aiv.json" "$run/ccu-post6-stream.json" "$run/ccu-post6-publish.json"; then
+        "$run/historical-aiv.json" "$run/ccu-post6-stream.json" "$run/ccu-post6-publish.json" \
+        "$run/ccu-post6-fastchain.json" "$run/ccu-post6-align.json"; then
         echo "PROFILE_TRACE=$run/trace.json replay=3 first_score_aligned=1 display_ticks_per_us=1000"
     else
         echo "WARNING trace export failed, device events retained in arm JSON" >&2

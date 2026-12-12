@@ -8,10 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from b16_ccu_probe import (MIX_CCU_ARMS, MIX_CCU_PATCHES, POST_CCU_ARMS, POST_CCU_PAIRS, POST_CCU_STRIPED,
+from b16_ccu_probe import (MIX_CCU_ARMS, MIX_CCU_PATCHES, POST_CCU_ARMS, POST_CCU_LEGACY_ARMS,
+                           POST_CCU_PAIRS, POST_CCU_STRIPED,
                            Probe, SPLIT_FIRST_ARMS, TARGETED_ARMS, compare_audit, read_ccu_ready, read_graph_order,
                            post_partitions)
 from b16_targeted_report import targeted_report
+from b16_stage_diagnostics import striped_worker_reads
 from reporting import timing_summary
 from test_b16_ccu_probe import audit_records
 import test_b16_persistent_report as stages
@@ -77,7 +79,7 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                 r["post_ccu"] = p.post_ccu
                 r["post_stripe"] = p.post_stripe
                 r.update(post_chain=p.post_chain, post_rotate=p.post_rotate, combined_reset=p.combined_reset,
-                         fast_publish=p.fast_publish)
+                         fast_publish=p.fast_publish, post_aligned=p.post_aligned)
                 if p.prefilled or key == "historical-aiv":
                     lengths = post_partitions(counts)
                     r["transport_probe"] = dict(checked=10, gates_open=5, correctness="PASS",
@@ -124,6 +126,12 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                                               mix_count=980 if p.post_rotate else 970)
                         r["graph_order"].update(missions_per_graph=6, joins_per_graph=1,
                                                 chain_captures=4 if p.prefilled else 2)
+                        if p.fast_publish:
+                            lengths = post_partitions(counts)["aligned" if p.post_aligned else "rows"]
+                            r["post_headers"] = [
+                                [dict(sequence=step + 3, reads=n, active_workers=min(6, (n + 63) // 64),
+                                      worker_reads=striped_worker_reads(n, 6))
+                                 for n in (lengths if step < 10 else [0] * 5)] for step in range(11)]
                     if p.post_stripe:
                         r["graph_order"]["post_stripe"] = 1
                     for report in r["diagnostic_samples"]:
@@ -138,7 +146,13 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                                 node["active_ccu_workers"] = sum(n > 0 for n in group)
                                 node["post_descriptor_ticks"] = [1, 3, 5, 2]
                                 if p.post_stripe:
-                                    node["active_ccu_workers"] = min(p.ccu_workers, (sum(group) + 63) // 64)
+                                    if p.post_aligned:
+                                        lengths = post_partitions(counts)["aligned"]
+                                        part = node["row_begin"] // 4
+                                        offset = sum(lengths[:part])
+                                        node.update(reads=lengths[part], gathered_reads=sum(group),
+                                                    request_begin=offset, request_end=offset + lengths[part])
+                                    node["active_ccu_workers"] = min(p.ccu_workers, (node["reads"] + 63) // 64)
                                     node["post_descriptor_q_ticks"] = [[1, 1, 1, 1], [3, 2, 1, 1],
                                                                         [1, 1, 1, 5], [1, 2, 1, 1]]
             elif key in ("ccu-lookahead4", "ccu-rolling4"):
@@ -364,8 +378,11 @@ def test_post_ccu_archive_and_strict_same_microcode_pair(tmp_path, monkeypatch):
         assert "beat_same_config=YES beat_pair_and_controls=YES" in pairs[0]
         assert "beat_same_config=NO beat_pair_and_controls=NO" in pairs[1]
         steps = [line for line in proc.stdout.splitlines() if line.startswith("POST_CCU_STEP ")]
-        assert len(steps) == 7
+        assert len(steps) == 9
         assert "arm=ccu-post6-publish reference=ccu-post6-stream" in steps[6]
+        assert "arm=ccu-post6-fastchain reference=ccu-post6-reset" in steps[7]
+        assert "arm=ccu-post6-align reference=ccu-post6-fastchain" in steps[8]
+        assert "TARGETED_DELTA arm=ccu-post6-align reference=ccu-post6-publish " in proc.stdout
         assert "arm=ccu-post6-whole producer=off gates_open=1 checked=10/10" in proc.stdout
         assert "POST_CCU_WHOLE same_ledger=1 ccu_prefilled_minus_aiv_direct_mean_us=-9.00" in proc.stdout
         assert proc.stdout.count("reference=ccu-post6-whole same_worker_order=1") == 2
@@ -373,6 +390,8 @@ def test_post_ccu_archive_and_strict_same_microcode_pair(tmp_path, monkeypatch):
         assert "arm=ccu-post6-reset reference=ccu-post6-chain" in steps[4]
         assert "arm=ccu-post6-rotate reference=ccu-post6-reset" in steps[5]
         assert "POST_CCU_FLOW same_source=1 same_ledger=1 chain_minus_stream_mean_us=-1.00" in proc.stdout
+        assert proc.stdout.count("POST_CCU_ALIGNMENT reference=") == 2
+        assert "POST_CCU_ALIGNMENT reference=ccu-post6-chain producer=off same_ledger=1" in proc.stdout
         assert "POST_CCU_LANES arm=historical-aiv origin=first_score_start" in proc.stdout
         assert "POST_CCU_LANES arm=ccu-post6-rotate origin=first_score_start" in proc.stdout
         assert "arm=ccu-post4-stripe reference=ccu-post4-tail" in steps[0]
@@ -420,7 +439,7 @@ def test_post_ccu_archive_and_strict_same_microcode_pair(tmp_path, monkeypatch):
         assert list(map(sum, groups)) == timeline["total_reads_per_group"]
     assert report["post_steps"]["ccu-post6-stream"]["aiv_delta"]["direction"] == "mean_p50_disagree"
     assert "ccu-post6-stream" not in report["beats_three_controls"]
-    for key in ("ccu-post6-chain", "ccu-post6-reset", "ccu-post6-rotate"):
+    for key in ("ccu-post6-chain", "ccu-post6-reset", "ccu-post6-rotate", "ccu-post6-fastchain"):
         timeline = report["timelines"][key]
         assert "median_join_bound_ticks" not in timeline and "median_header_minus_prev_join_ticks" not in timeline
         assert (timeline["missions"], timeline["joins"], timeline["join_scope"]) == (6, 1, "chain")
@@ -431,6 +450,89 @@ def test_post_ccu_archive_and_strict_same_microcode_pair(tmp_path, monkeypatch):
         expected = [row[i:] + row[:i] for i, row in enumerate(baseline)] if key.endswith("-rotate") else baseline
         assert timeline["planned_worker_reads_per_group"] == expected
         assert len(timeline["median_header_ticks"]) == 5
+
+    fast, aligned = "ccu-post6-fastchain", "ccu-post6-align"
+    for key, ref in ((fast, "ccu-post6-reset"), (aligned, fast), (aligned, "ccu-post6-publish")):
+        assert report["comparisons"][key][ref]["direction"] == "faster"
+        assert report["producer_stages"][key][ref]["status"] == "COMPARED"
+        assert ref in report["first_get_contrasts"][key]
+    assert report["post_steps"][fast]["producer_delta"]["delta_mean_us"] == 3
+    assert report["post_steps"][aligned]["producer_delta"]["delta_mean_us"] == 1
+    timeline = report["timelines"][aligned]
+    assert (timeline["missions"], timeline["joins"], timeline["join_scope"]) == (6, 1, "chain")
+    assert "median_join_bound_ticks" not in timeline
+    assert timeline["post_aligned"] == 1
+    assert timeline["gathered_reads_per_group"] == [8000, 6000, 499, 0, 0]
+    assert timeline["request_offsets"] == [0, 7680, 13824, 14208, 14208, 14499]
+    assert timeline["total_reads_per_group"] == [7680, 6144, 384, 0, 291]
+    assert timeline["active_workers_per_group"] == [6, 6, 6, 0, 5]
+    assert timeline["planned_worker_reads_per_group"][-1] == [64, 64, 64, 64, 35, 0]
+    assert timeline["planned_reads_per_worker"] == [2432, 2432, 2432, 2432, 2403, 2368]
+    for sample in report["diagnostic_samples"][aligned]:
+        tail = sample["nodes"][-1]
+        assert (tail["gathered_reads"], tail["reads"], tail["request_begin"], tail["request_end"]) == (
+            0, 291, 14208, 14499)
+
+
+def test_post_aligned_checks_every_replay_and_exact_interval(monkeypatch):
+    records = targeted_records(monkeypatch, POST_CCU_ARMS)
+    audit = compare_audit(list(records.values()), POST_CCU_ARMS)
+    candidate = records["ccu-post6-align"]
+    headers = candidate["post_headers"]
+    for step, field, bad in ((0, "reads", 0), (6, "sequence", 8), (9, "active_workers", 0),
+                             (10, "worker_reads", [1, 0, 0, 0, 0, 0])):
+        orig = headers[step][-1][field]
+        headers[step][-1][field] = bad
+        with pytest.raises(ValueError, match="publication"):
+            targeted_report(audit, records, post_ccu=True)
+        headers[step][-1][field] = orig
+    last = headers.pop()
+    with pytest.raises(ValueError, match="retained Post CCU headers"):
+        targeted_report(audit, records, post_ccu=True)
+    headers.append(last)
+    node = candidate["diagnostic_samples"][-1]["get_nodes"][-1]
+    for field in ("gathered_reads", "request_begin", "request_end", "reads"):
+        expected = node.pop(field)
+        for value in (None, expected + 1, float(expected)):
+            if value is not None:
+                node[field] = value
+            with pytest.raises(ValueError, match="GET count" if field == "reads" else field):
+                targeted_report(audit, records, post_ccu=True)
+        node[field] = expected
+    node["active_ccu_workers"] = 0  # No rows gathered here, but 291 reads were carried forward.
+    with pytest.raises(ValueError, match="worker evidence"):
+        targeted_report(audit, records, post_ccu=True)
+    node["active_ccu_workers"] = 5
+    for key, field in (("historical-aiv", "post_aligned"), ("ccu-post6-align", "post_aligned"),
+                       ("ccu-post6-fastchain", "fast_publish"), ("ccu-post6-align", "combined_reset")):
+        expected = records[key].pop(field)
+        with pytest.raises(ValueError, match=field):
+            targeted_report(audit, records, post_ccu=True)
+        records[key][field] = expected
+
+
+def test_post_ccu_accepts_only_complete_archives(monkeypatch):
+    records = targeted_records(monkeypatch, POST_CCU_ARMS)
+    audit = compare_audit(list(records.values()), POST_CCU_ARMS)
+    assert len(POST_CCU_LEGACY_ARMS) == 14
+    assert POST_CCU_ARMS == (*POST_CCU_LEGACY_ARMS, "ccu-post6-fastchain", "ccu-post6-align")
+    for missing in ("ccu-post6-fastchain", "ccu-post6-align", "ccu-post6-publish"):
+        partial = {key: r for key, r in records.items() if key != missing}
+        with pytest.raises(ValueError, match="complete"):
+            targeted_report(audit, partial, post_ccu=True)
+    with pytest.raises(ValueError, match="complete"):
+        targeted_report(audit, dict(records, unexpected={}), post_ccu=True)
+    legacy = {key: records[key] for key in POST_CCU_LEGACY_ARMS}
+    with pytest.raises(ValueError, match="post_aligned"):
+        targeted_report(audit, legacy, post_ccu=True)
+    for record in legacy.values():
+        del record["post_aligned"]
+    audit = compare_audit(list(legacy.values()), POST_CCU_LEGACY_ARMS)
+    report = targeted_report(audit, legacy, post_ccu=True)
+    assert tuple(report["timing"]) == POST_CCU_LEGACY_ARMS
+    assert len(report["post_steps"]) == 7
+    assert report["post_steps"]["ccu-post6-publish"]["reference"] == "ccu-post6-stream"
+    assert "post_aligned" not in json.dumps(report)
 
 
 def test_prefilled_get_requires_paired_byte_evidence(monkeypatch):

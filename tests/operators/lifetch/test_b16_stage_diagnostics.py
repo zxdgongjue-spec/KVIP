@@ -101,20 +101,22 @@ def test_device_events_only_use_recorded_descriptor_lanes(stripe):
         for r, start in enumerate([20, 30, 70, 85]) for q in queries]
 
 
-def test_post_chain_one_shared_join_and_zero_intermediate_stamps():
+@pytest.mark.parametrize("aligned", [False, True])
+def test_post_chain_one_shared_join_and_zero_intermediate_stamps(aligned):
     trace = np.pad(np.tile(post_trace(), (5, 1, 1)), ((0, 0), (0, 0), (0, 7)))
     trace[:, :, 13:15] = trace[:, :, 3:5]
     profiles = []
     for i in range(5):
         start = 210 + i * 10
-        p = ccu_profile(start, start+5, 320 if i == 4 else start+5, 400)
+        issued = [384, 384, 384, 384, 464][i] if aligned else 400
+        p = ccu_profile(start, start+5, 320 if i == 4 else start+5, issued)
         p[0]["ccu"].update(missions=6, reads_per_mission=64)
         profiles.append((4*i, 4*i+4, p))
 
     def check():
         return diagnostic_report(trace, [100]*20, 4, 1.1, ccu_profiles=profiles, round_release_ticks=[200]*5,
                                  resolver_lookahead=True, worker_lookahead=True, mix_ccu=True, post_ccu=True,
-                                 post_stripe=True, post_chain=True, ccu_workers=6)
+                                 post_stripe=True, post_chain=True, ccu_workers=6, post_aligned=aligned)
 
     report = check()
     assert report["all_get_done_bound_tick"] == 220
@@ -125,6 +127,17 @@ def test_post_chain_one_shared_join_and_zero_intermediate_stamps():
     bounds = [e for e in trace_events if e.get("cat") == "bound"]
     assert len(bounds) == 1 and bounds[0]["args"]["end_tick"] == 220
     assert all(e.get("cat") != "device" for e in trace_events)
+    if aligned:
+        headers = [e["args"] for e in trace_events if e.get("name", "").endswith(" finalize")]
+        assert [(h["gathered_reads"], h["reads"]) for h in headers] == [(400, 384)] * 4 + [(400, 464)]
+        assert [(n["gathered_reads"], n["request_begin"], n["request_end"]) for n in report["get_nodes"]] == [
+            (400, 0, 384), (400, 384, 768), (400, 768, 1152), (400, 1152, 1536), (400, 1536, 2000)]
+        for evidence in (profiles[0][2][0], profiles[0][2][0]["ccu"]):
+            field = "reads" if "reads" in evidence else "active_requests"
+            evidence[field] = 400
+            with pytest.raises(ValueError, match="resolver/consumer"):
+                check()
+            evidence[field] = 384
     profiles[0][2][0]["ccu"]["device_ccu_cycles"] = 1
     with pytest.raises(ValueError, match="intermediate completion"):
         check()

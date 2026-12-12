@@ -265,7 +265,7 @@ struct PostGatherConfig {
     lifetchv2::GatherBindings binding{};
     uint64_t outputCapacity{}, checkedSlots{}, groupLimit{};
     uint32_t sourcePages{}, layerGroups{}, ownerGroup{};
-    bool unorderedRows{}, preResolved{}, fastPublish{};
+    bool unorderedRows{}, preResolved{}, fastPublish{}, aligned{};
 };
 
 __aicore__ inline PostGatherConfig ReadPostGather(const __gm__ lifetchv2::GatherBindings* gather,
@@ -281,7 +281,9 @@ __aicore__ inline PostGatherConfig ReadPostGather(const __gm__ lifetchv2::Gather
     config.unorderedRows = (outputWord & kExportUnorderedRows) != 0;
     config.preResolved = (outputWord & kExportPreResolved) != 0;
     config.fastPublish = (outputWord & kExportFastPublish) != 0;
-    config.outputCapacity = exportOnly ? outputWord & ~(kExportUnorderedRows | kExportPreResolved | kExportFastPublish) :
+    config.aligned = (outputWord & kExportAligned) != 0;
+    config.outputCapacity = exportOnly ? outputWord &
+        ~(kExportUnorderedRows | kExportPreResolved | kExportFastPublish | kExportAligned) :
         (tokenBytes ? entity->local_hbm_size / tokenBytes : 0);
     const uint64_t addressableSlots = exportOnly ? uint64_t(INT32_MAX) + 1 :
         (tokenBytes ? UINT32_MAX / tokenBytes : 0);
@@ -418,6 +420,27 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         stripe = ccu && ccu->pipeline_prime_waves == 1;
         const bool fastPublish = stripe && plan.fastPublish && !plan.unorderedRows &&
             !plan.preResolved && ccu->worker_count == 6;
+        uint64_t prevCarry = 0, nextCarry = 0;
+        bool badCarry = false;
+        if (ccu && plan.aligned) {
+            // The ordinary eager launch only exports gather columns. Never
+            // read the extension there or on the seven-word legacy binding.
+            const auto aligned = reinterpret_cast<const __gm__ AlignedGatherBindings*>(gather);
+            prevCarry = aligned->prevCarry;
+            nextCarry = aligned->nextCarry;
+            constexpr uint64_t limit = UINT64_MAX - kExportCarryWords * sizeof(uint64_t);
+            const bool validNext = !(nextCarry & 63) && nextCarry <= limit;
+            badCarry = !fastPublish || !exportOnly || listRows != 4 || groups != 4 ||
+                (prevCarry & 63) || prevCarry > limit || !validNext ||
+                bool(prevCarry) != (round != firstRound) || bool(nextCarry) != (round + 1 < endRound) ||
+                (prevCarry && prevCarry == nextCarry);
+            if (badCarry) {
+                // Do not dereference a failed input. Propagate the error to
+                // the following list when the output line itself is valid.
+                prevCarry = 0;
+                if (!validNext) nextCarry = 0;
+            }
+        }
 #endif
         uint32_t lengths[kMaxBatch];
         ScoreRow ordered[kMaxBatch];
@@ -612,6 +635,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             // The control packs one row on Q2. Striped Post instead shares
             // both the gather and the CCU writes across the existing Q lanes.
             uint32_t stripeFirst = 0;
+            if (badCarry) status |= uint32_t(LiduStatus::InvalidTransportAddress);
             if (ccu && (stripe || q == 2) && !status) {
                 if (timings) timings->reserved[0] = GetSystemCycle();
                 if (SplitsExportList(roundExports, round, round + 1, endRound)) {
@@ -619,7 +643,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 } else if (stripe) {
                     Simt::VF_CALL<post_ccu::GatherAndStripe>(Simt::Dim3{256,1,1}, ccu, gather,
                         allState + listFirst * kStateWords, tokens, destinations, row - listFirst,
-                        listRows, owner, uint32_t(outputBase), slotStep, pages, unique, q, controlUb);
+                        listRows, owner, uint32_t(outputBase), slotStep, pages, unique, q, controlUb,
+                        prevCarry, nextCarry);
                     PipeBarrier<PIPE_ALL>();
                     status |= control.GetValue(8);
                     if (!status) stripeFirst = control.GetValue(9);
@@ -677,7 +702,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
 #if defined(LIFETCH_V2_MIX_CCU)
                 if (ccu) {
                     FinishPostCcu(ccu, blockState, listRows, roundReady, trace != nullptr, control,
-                        stripe, row - listFirst, stripeFirst, unique, status, fastPublish);
+                        stripe, row - listFirst, stripeFirst, unique, status, fastPublish, prevCarry, nextCarry);
                 } else
 #endif
                 {

@@ -138,10 +138,10 @@ def test_mix_rejects_separate_resolver_stream():
         Capture(mix_ccu=True, post_ccu=True, resolver=None)
 
 
-@pytest.mark.parametrize("workers,fork", [(4, None), (4, 3), (6, 3)])
+@pytest.mark.parametrize("workers,fork,tail", [(4, None, 8192), (4, 3, 8192), (6, 3, 8192), (6, 3, 32768)])
 @pytest.mark.parametrize("profile", [0, 1])
-def test_striped_post_forks_from_clear_and_checks_worker_workspace(workers, fork, profile):
-    f = Capture(capacities=(32768, 32768, 32768, 32768, 8192), resolver=fork, mix_ccu=True,
+def test_striped_post_forks_from_clear_and_checks_worker_workspace(workers, fork, tail, profile):
+    f = Capture(capacities=(32768, 32768, 32768, 32768, tail), resolver=fork, mix_ccu=True,
                 post_ccu=True, post_stripe=True, ccu_workers=workers)
     f.pipeline.prepare()
     try:
@@ -167,6 +167,20 @@ def test_striped_post_forks_from_clear_and_checks_worker_workspace(workers, fork
                                1, 1, 1, 1, desc, size, status, status + 128, 0, capacity,
                                10, 10, 100, 656, 128, 64, workers, 0, profile, 0, 1, 0)
         assert len(f.pipeline.mix_snapshot(columns, profiling=profile)) == 192 * 5
+        if tail == 32768:
+            assert len(f.pipeline.mix_snapshot(columns, profiling=profile, post_aligned=True)) == 192 * 5
+            last = f.mix_args[f.pipeline.leases[-1]]
+            valid = MIX_ARGS.unpack(last)
+            for field in (0, 1, 7, 8, 9, 10, 11, 18, 19, 20):
+                changed = list(valid)
+                changed[field] += 1
+                MIX_ARGS.pack_into(last, 0, *changed)
+                with pytest.raises(ValueError, match="address domain changed"):
+                    f.pipeline.mix_snapshot(columns, profiling=profile, post_aligned=True)
+            MIX_ARGS.pack_into(last, 0, *valid)
+        else:
+            with pytest.raises(ValueError, match="five full"):
+                f.pipeline.mix_snapshot(columns, profiling=profile, post_aligned=True)
         blob = f.mix_args[f.pipeline.leases[0]]
         original = MIX_ARGS.unpack(blob)
         for index, wrong in ((13, original[13] - 64), (24, 10 - workers), (25, 2), (28, 0)):

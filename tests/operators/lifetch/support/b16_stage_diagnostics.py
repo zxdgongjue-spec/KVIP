@@ -213,14 +213,22 @@ def post_worker_reads(counts, workers, striped):
         raise ValueError("Invalid Post CCU worker or row geometry")
     if not striped:
         return [int(n) for n in counts] + [0] * (workers - len(counts))
-    cycles, remaining = divmod(sum(map(int, counts)), 64 * workers)
+    return striped_worker_reads(sum(map(int, counts)), workers)
+
+
+def striped_worker_reads(total, workers):
+    """A striped lease may include a prefix carried from another row group."""
+    if (workers not in (4, 6) or not isinstance(total, (int, np.integer)) or not 0 <= total <= 4 * 8192):
+        raise ValueError("Invalid striped Post CCU lease size")
+    cycles, remaining = divmod(int(total), 64 * workers)
     return [64 * cycles + min(64, max(0, remaining - 64 * w)) for w in range(workers)]
 
 
 def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=(), fetch=None,
                       score_shards=None, gather_stamps=None, round_release_ticks=None, resolver_lookahead=False,
                       worker_lookahead=False, early_resolver_wait=False, resolver_wait_cycles=None,
-                      mix_ccu=False, post_ccu=False, post_stripe=False, ccu_workers=4, post_chain=False):
+                      mix_ccu=False, post_ccu=False, post_stripe=False, ccu_workers=4, post_chain=False,
+                      post_aligned=False):
     if not isinstance(batch_per_round, (int, np.integer)) or batch_per_round <= 0 or not len(counts):
         raise ValueError("Invalid score round geometry")
     if not math.isfinite(graph_us) or graph_us <= 0:
@@ -245,6 +253,11 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
     if post_chain and (not post_stripe or ccu_workers != 6 or batch_per_round != 4 or len(counts) != 20
                        or len(ccu_profiles) != 5 or any(len(ps) != 1 for _, _, ps in ccu_profiles)):
         raise ValueError("Post chain requires exactly five striped groups on six CCU workers")
+    if post_aligned:
+        if not post_chain:
+            raise ValueError("Aligned Post needs the six-worker chain")
+        from b16_ccu_probe import post_partitions
+        aligned_lengths = post_partitions(counts)["aligned"]
     if mix_ccu and (not resolver_lookahead or (worker_lookahead and not post_stripe) or early_resolver_wait):
         raise ValueError("Invalid MIX resolution order or producer release")
     if resolver_lookahead and round_release_ticks is None:
@@ -331,7 +344,8 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
             expected_begin = end
             p = profiles[0]
             c = p["ccu"]
-            reads = sum(counts[begin:end])
+            gathered = sum(counts[begin:end])
+            reads = aligned_lengths[index] if post_aligned else gathered
             start = int(p["kernel_start_cycle"]) - origin
             resolved = start + int(c["resolve_cycles"])
             done = int(p["kernel_finish_cycle"]) - origin
@@ -372,6 +386,9 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                         producer_stamp_to_resolver_start_ticks=start - publish_bound)
             if post_chain:
                 node["join_scope"] = "chain"
+            if post_aligned:
+                offset = sum(aligned_lengths[:index])
+                node.update(gathered_reads=gathered, request_begin=offset, request_end=offset + reads)
             if round_release_ticks is not None:
                 node["round_release_tick"] = publish_bound
                 node["round_release_to_resolver_start_ticks"] = start - publish_bound
@@ -396,7 +413,8 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
             if "missions" in c and "reads_per_mission" in c:
                 node.update(active_ccu_workers=int(c["missions"]), wave_reads=int(c["reads_per_mission"]))
             if post_ccu:
-                loads = post_worker_reads(counts[begin:end], ccu_workers, post_stripe)
+                loads = (striped_worker_reads(reads, ccu_workers) if post_aligned else
+                         post_worker_reads(counts[begin:end], ccu_workers, post_stripe))
                 if node.get("active_ccu_workers") != sum(n > 0 for n in loads) or node.get("wave_reads") != 64:
                     scope = "striped waves" if post_stripe else "nonempty rows"
                     raise ValueError(f"Post CCU workers do not match {scope} [{begin}, {end})")

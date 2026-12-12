@@ -13,16 +13,18 @@ import pytest
 GUARD = Path(__file__).parent / "support/b16_seed_guard.sh"
 
 
-def test_archive_existing_post_run_without_device_or_recomparison(tmp_path):
-    from b16_ccu_probe import POST_CCU_ARMS
+@pytest.mark.parametrize("legacy", [True, False])
+def test_archive_existing_post_run_without_device_or_recomparison(tmp_path, legacy):
+    from b16_ccu_probe import POST_CCU_ARMS, POST_CCU_LEGACY_ARMS
 
     runner = GUARD.parent.parent / "b16_ccu.sh"
     run = tmp_path / "b16-lifetch-ccu-npu1.xyz123"
     run.mkdir()
-    files = {"post-ccu", "compare.json", "run.log", "trace.json", *(arm + ".json" for arm in POST_CCU_ARMS)}
+    arms = POST_CCU_LEGACY_ARMS if legacy else POST_CCU_ARMS
+    files = {"post-ccu", "compare.json", "run.log", "trace.json", *(arm + ".json" for arm in arms)}
     for name in files | {"post6-get.npz", "peer.log"}:
         (run / name).write_text("{}")
-    (run / "post-ccu").write_text("")
+    (run / "post-ccu").write_text("" if legacy else "\n".join(arms) + "\n")
     (run / "run.log").write_text("COMPLETE RUN_LOG=original\n8: Bad file descriptor\nFAILED stage=compare rc=1\n")
     env = dict(os.environ, PEER_G2_WORK=str(tmp_path), PEER_REPLAY_PYTHON="/bin/false")
 
@@ -35,6 +37,13 @@ def test_archive_existing_post_run_without_device_or_recomparison(tmp_path):
     assert recover(run).returncode != 0
     assert not path.exists()
     (run / "compare.json").write_text('{"saved":true}')
+    if not legacy:
+        for arm in arms[-2:]:
+            (run / (arm + ".json")).unlink()
+        assert recover(run).returncode != 0
+        assert not path.exists()
+        for arm in arms[-2:]:
+            (run / (arm + ".json")).write_text("{}")
     result = recover(run.name)
     assert result.returncode == 0, result.stderr
     assert f"RESULT_ARCHIVE={path}" in result.stdout
@@ -71,7 +80,7 @@ echo "COMPLETE RUN_LOG=$run/run.log"
     with tarfile.open(path) as bundle:
         assert b"COMPLETE RUN_LOG=" in bundle.extractfile("run.log").read()
         assert "trace.json" not in bundle.getnames()
-        assert len(bundle.getnames()) == 17
+        assert len(bundle.getnames()) == 19
     assert not list(tmp_path.glob(".ccu-export.*"))
 
 

@@ -52,11 +52,13 @@ MIX_CCU_ARMS = (*SPLIT_FIRST_ARMS[:4], *MIX_CCU_CANDIDATES)
 MIX_CCU_PATCHES = ("kvaf-ccu-tail", "kvaf-ccu-mix-device", "kvaf-ccu-mix-host",
                    "kvaf-ccu-die-init", "kvaf-ccu-split-entry", "kvaf-ccu-post-stripe", "kvaf-ccu-post-chain")
 POST_CCU_PAIRS = {"ccu-post4-tail": "ccu-mix4-tail", "ccu-post4-tail-rolling": "ccu-mix4-tail-rolling"}
-POST_CCU_CHAIN = ("ccu-post6-chain", "ccu-post6-reset", "ccu-post6-rotate")
+POST_CCU_FAST_CHAIN = ("ccu-post6-fastchain", "ccu-post6-align")
+POST_CCU_CHAIN = ("ccu-post6-chain", "ccu-post6-reset", "ccu-post6-rotate", *POST_CCU_FAST_CHAIN)
 POST_CCU_PREFILLED = ("ccu-post6-stream", "ccu-post6-chain")
-POST_CCU_SIX = ("ccu-post6-stream", *POST_CCU_CHAIN, "ccu-post6-publish")
+POST_CCU_SIX = ("ccu-post6-stream", *POST_CCU_CHAIN[:3], "ccu-post6-publish", *POST_CCU_FAST_CHAIN)
 POST_CCU_STRIPED = ("ccu-post4-stripe", "ccu-post4-stream", *POST_CCU_SIX)
 POST_CCU_ARMS = (*TARGETED_ARMS[:3], *POST_CCU_PAIRS.values(), *POST_CCU_PAIRS, *POST_CCU_STRIPED)
+POST_CCU_LEGACY_ARMS = POST_CCU_ARMS[:-len(POST_CCU_FAST_CHAIN)]
 FOCUSED_SUITES = {"targeted": TARGETED_ARMS, "split-first": SPLIT_FIRST_ARMS,
                   "mix-ccu": MIX_CCU_ARMS, "post-ccu": POST_CCU_ARMS}
 CALLS = 10
@@ -71,6 +73,21 @@ def post_partitions(counts):
     cuts = [0] + [sum(counts[:i]) // stride * stride for i in range(4, 20, 4)] + [sum(counts)]
     return dict(rows=[sum(counts[i:i+4]) for i in range(0, 20, 4)],
                 aligned=[b - a for a, b in zip(cuts, cuts[1:])], whole=[sum(counts)])
+
+
+def check_post_headers(groups, previous, counts, aligned):
+    """Check header ownership and fresh device sequence on each clean and retained replay."""
+    from b16_stage_diagnostics import striped_worker_reads
+    lengths = post_partitions(counts)["aligned" if aligned else "rows"]
+    if not isinstance(groups, list) or len(groups) != len(lengths):
+        raise ValueError("Missing Post CCU group headers")
+    for i, (group, length) in enumerate(zip(groups, lengths)):
+        seq = group.get("sequence")
+        loads = striped_worker_reads(length, 6)
+        if (type(seq) is not int or seq <= 0 or (previous and seq != previous[i]["sequence"] + 1)
+                or group.get("reads") != length or group.get("worker_reads") != loads
+                or group.get("active_workers") != sum(n > 0 for n in loads)):
+            raise ValueError(f"Incorrect Post CCU publication at group {i + 1}")
 
 
 def digest_arrays(arrays):
@@ -172,10 +189,12 @@ class Probe:
         self.post_stripe = arm in POST_CCU_STRIPED
         self.post_chain = arm in POST_CCU_CHAIN
         self.post_rotate = arm == "ccu-post6-rotate"
-        self.combined_reset = self.post_rotate or arm == "ccu-post6-reset"
+        self.combined_reset = self.post_chain and arm != "ccu-post6-chain"
         self.prefilled = arm in POST_CCU_PREFILLED
         self.prefill_whole = arm == POST_CCU_PREFILLED[0]
-        self.fast_publish = arm == "ccu-post6-publish"
+        self.fast_publish = arm in ("ccu-post6-publish", *POST_CCU_FAST_CHAIN)
+        self.post_aligned = arm == "ccu-post6-align"
+        self.post_headers = []
         self.post_ccu = self.post_stripe or arm in POST_CCU_PAIRS
         self.mix_ccu = self.post_ccu or arm in MIX_CCU_CANDIDATES
         self.fused_tail = self.post_ccu or arm in POST_CCU_PAIRS.values()
@@ -738,7 +757,10 @@ def run_case(args):
                          fetch_aiv_count=config.fetch_aiv_count, post_aiv_count=config.post_aiv_count)
         if args.post_ccu:
             extra.update(post_ccu=probe.post_ccu, post_stripe=probe.post_stripe, fast_publish=probe.fast_publish,
+                         post_aligned=probe.post_aligned,
                          post_chain=probe.post_chain, post_rotate=probe.post_rotate, combined_reset=probe.combined_reset)
+            if probe.post_chain and probe.fast_publish:
+                extra["post_headers"] = probe.post_headers
         ready = read_ccu_ready(args.audit_log, key, uses_ccu=probe.uses_ccu,
                                physical_device=args.physical_device if args.post_ccu else None,
                                **microcode) if args.audit_log else None
@@ -865,7 +887,7 @@ def validate_schedule(record):
             raise ValueError(f"{settings.arm}: expected {key}={value}")
     for name in ("resolver_lookahead", "prepared_addresses", "early_resolver_wait", "worker_lookahead",
                  "split_first", "rolling_cke", "mix_ccu", "fused_tail", "post_ccu", "post_stripe",
-                 "post_chain", "post_rotate", "combined_reset", "fast_publish"):
+                 "post_chain", "post_rotate", "combined_reset", "fast_publish", "post_aligned"):
         if record.get(name, False) is not getattr(settings, name):
             raise ValueError(f"{settings.arm}: unexpected {name} mode")
     if "query_evidence" not in record or "cache_evidence" not in record:
@@ -1010,7 +1032,7 @@ def main():
     optimized.add_argument("--out", type=Path, required=True)
     for name, arms in FOCUSED_SUITES.items():
         focused = sub.add_parser(f"compare-{name}")
-        focused.add_argument("records", type=Path, nargs=len(arms))
+        focused.add_argument("records", type=Path, nargs="+" if name == "post-ccu" else len(arms))
         focused.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "prebuild-post":
@@ -1050,7 +1072,11 @@ def main():
         suite_name = args.command.removeprefix("compare-")
         if suite_name in FOCUSED_SUITES:
             from b16_targeted_report import targeted_report, print_targeted_report
-            result = compare_audit(records, FOCUSED_SUITES[suite_name])
+            arms = FOCUSED_SUITES[suite_name]
+            if (suite_name == "post-ccu" and len(records) == len(POST_CCU_LEGACY_ARMS)
+                    and all("post_aligned" not in r for r in records)):
+                arms = POST_CCU_LEGACY_ARMS
+            result = compare_audit(records, arms)
             report = targeted_report(result, {r["audit_key"]: r for r in records},
                                      split_first=suite_name == "split-first", mix_ccu=suite_name == "mix-ccu",
                                      post_ccu=suite_name == "post-ccu")

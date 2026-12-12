@@ -19,6 +19,46 @@ DIM = 128
 POST_TRACE_WORD = 23
 PREPARED_ADDRESS_FLAG = 1 << 62
 FAST_PUBLISH_FLAG = 1 << 61
+POST_ALIGNED_FLAG = 1 << 60
+POST_STRIDE = 6 * 64
+CARRY_WORDS = 8 + 2 * POST_STRIDE
+
+
+def read_post_headers(copy, leases):
+    """Inspect the published headers after the end event. Retain only counts and sequences."""
+    def words(address, count):
+        buf = (ctypes.c_uint64 * count)()
+        size = ctypes.sizeof(buf)
+        rc = copy(buf, size, address, size, 2)  # ACL_MEMCPY_DEVICE_TO_HOST
+        if rc:
+            raise RuntimeError(f"Unable to read Post CCU publication ({rc})")
+        return buf
+
+    result = []
+    for lease in leases:
+        # CcuResolveStatus and the six W64 prologues in this lease's HBM.
+        magic, sequence, error, _, reads, active = words(lease[14], 6)
+        if magic != 0x4b56414643435552 or error or not sequence:
+            raise AssertionError("Missing or failed Post CCU publication")
+        headers = words(lease[12], 6 * 144)
+        result.append(dict(sequence=sequence, reads=reads, active_workers=active,
+                           worker_reads=headers[6::144]))
+    return result
+
+
+def check_post_carry(carry, groups, page_bases, args):
+    """Rebuild each unsent suffix from the checked, unshifted gather columns."""
+    if carry.shape != (4, CARRY_WORDS) or len(groups) != 5:
+        raise AssertionError("Incomplete Post carry chain")
+    pending = np.empty((0, 2), dtype=np.uint64)
+    for i, (indices, offsets, outputs) in enumerate(groups[:-1]):
+        remote = page_bases[indices] - np.uint64(args[8]) + np.uint64(args[10]) + offsets.astype(np.uint64)
+        local = np.uint64(args[6]) + outputs.astype(np.uint64) * np.uint64(TOKEN_BYTES)
+        pairs = np.concatenate((pending, np.column_stack((remote, local))))
+        pending = pairs[len(pairs) // POST_STRIDE * POST_STRIDE:]
+        actual = carry[i, 8:8 + 2 * len(pending)].reshape(-1, 2)
+        if int(carry[i, 0]) != len(pending) or not np.array_equal(actual, pending):
+            raise AssertionError(f"Incorrect Post carry count or address pairs after group {i + 1}")
 
 
 def round_export_table(plans, ready_addresses, batch, size):
@@ -291,6 +331,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     post_stripe = getattr(probe, "post_stripe", False)
     post_chain = getattr(probe, "post_chain", False)
     fast_publish = getattr(probe, "fast_publish", False)
+    post_aligned = getattr(probe, "post_aligned", False)
     combined_reset = getattr(probe, "combined_reset", False)
     ccu_workers = getattr(probe, "ccu_workers", 4)
     if post_ccu and (not mix_ccu or size != 4):
@@ -301,8 +342,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     if split_first and (not persistent or not lookahead or early or prepared or size >= batch):
         raise ValueError("Split-first needs a complete first list and an event-ordered resolver")
     independent_workers = getattr(probe, "worker_lookahead", False)
-    if fast_publish and (not post_stripe or not independent_workers or post_chain or ccu_workers != 6):
+    if fast_publish and (not post_ccu or not post_stripe or not independent_workers or ccu_workers != 6):
         raise ValueError("Fast publication requires six independent striped Post workers")
+    if post_aligned and (not fast_publish or not post_chain or not combined_reset or probe.post_rotate):
+        raise ValueError("Aligned Post requires the fast non-rotating chain and combined reset")
     if post_chain and (not post_stripe or batch != 20 or not independent_workers or ccu_workers != 6):
         raise ValueError("Post chain requires five striped groups on six independent CCU workers")
     if combined_reset and not post_chain:
@@ -647,6 +690,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         round_ready = None
         ready_addresses = []
         using_prepared = False
+        post_leases = None
         if prepared:
             if (expanded.addresses.element_size() != 8 or expanded.valid.element_size() != 1
                     or not expanded.addresses.is_contiguous() or not expanded.valid.is_contiguous()
@@ -661,7 +705,17 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if chunk_rows and chunk_rows % size:
                 raise ValueError("CCU chunks must contain whole score rounds")
             ranges = probe.export_ranges(batch) if export_plan else [(0, batch)]
-            for begin, end in ranges:
+            if post_aligned:
+                if list(ranges) != [(i, i + 4) for i in range(0, 20, 4)]:
+                    raise ValueError("Aligned Post needs all sixteen Post lanes at each group boundary")
+                # Four separate, cache-line aligned boundaries. Keep the storage
+                # live through capture, replay, the retained-cache check and profiling.
+                carry = torch.zeros((4, CARRY_WORDS), dtype=torch.int64, device=device)
+                if carry.data_ptr() % 64 or not carry.is_contiguous():
+                    raise ValueError("Misaligned Post carry storage")
+                boundaries = [0, *(row.data_ptr() for row in carry.unbind()), 0]
+                carry_bases = expanded.addresses.cpu().numpy().view(np.uint64).reshape(-1)
+            for index, (begin, end) in enumerate(ranges):
                 capacity = (end - begin) * QUERIES * TOPK
                 if prepared:
                     # The ordinary eager warmup sees two int32 columns. The
@@ -674,12 +728,15 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 output_capacity = output.numel() // TOKEN_BYTES
                 if fast_publish:
                     output_capacity |= FAST_PUBLISH_FLAG
+                if post_aligned:
+                    output_capacity |= POST_ALIGNED_FLAG
                 if getattr(probe, "unordered_rows", False):
                     # The opt-in flag occupies bit 63 of the uint64 binding word.
                     output_capacity -= 1 << 63
                 descriptor = words([*(column.data_ptr() for column in columns),
                                     capacity | (layer_groups << 32), owner_group | (pages << 32),
-                                    *([output_capacity] if export_plan else [])])
+                                    *([output_capacity] if export_plan else []),
+                                    *(boundaries[index:index+2] if post_aligned else [])])
                 gather_plans.append(SimpleNamespace(begin=begin, end=end, capacity=capacity,
                                                     columns=columns, binding=descriptor, backing=backing))
         if persistent:
@@ -804,11 +861,15 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 raise RuntimeError(f"LIFetchV2 CCU gate reset launch failed ({code})")
 
         def install_mix_args(*, profiling, plans=None):
+            nonlocal post_leases
             # The SDK fixes descriptor addresses and status slots during capture.
             # Refresh them once for each new graph before any replay can run.
             if plans is None:
                 plans = gather_plans
-            blob = pipeline.mix_snapshot([plan.columns for plan in plans], profiling=profiling)
+            blob = pipeline.mix_snapshot([plan.columns for plan in plans], profiling=profiling,
+                                         post_aligned=post_aligned)
+            if post_chain and fast_publish:
+                post_leases = list(MIX_ARGS.iter_unpack(blob))
             host_args = torch.from_numpy(np.frombuffer(blob, dtype=np.int64))
             mix_args[:len(plans)].copy_(host_args.reshape(len(plans), -1))
             stream.synchronize()
@@ -882,6 +943,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             publication = post_state[:, 26, 1:4].cpu().numpy() if unordered else None
             logical_tokens = tokens.cpu().reshape(batch, -1)
             local_slots = destinations.cpu().reshape(batch, -1)
+            carry_groups = []
             for plan in gather_plans:
                 if using_prepared:
                     raw_bases = plan.backing.cpu().numpy().view(np.uint64)
@@ -918,6 +980,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                              for values, want in zip((indices, offsets, outputs), expected)):
                         raise AssertionError(f"row {row} has incorrect follower Gather descriptors")
                     at += count
+                if post_aligned and post_leases is not None:
+                    carry_groups.append(tuple(col[:length].numpy() for col in (indices, offsets, outputs)))
+            if carry_groups:
+                check_post_carry(carry.cpu().numpy().view(np.uint64), carry_groups, carry_bases, post_leases[0])
 
         with config.library.open("rb") as library:
             digest = hashlib.file_digest(library, "sha256").hexdigest()
@@ -1024,6 +1090,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 previous_queues = current_queues
             if export_plan:
                 validate_gather(counts)
+                if post_leases is not None:
+                    from b16_ccu_probe import check_post_headers
+                    published_headers = read_post_headers(copy, post_leases)
+                    previous = probe.post_headers[-1] if probe.post_headers else None
+                    check_post_headers(published_headers, previous, counts, post_aligned)
+                    probe.post_headers.append(published_headers)
                 published = post_state[:, 26, 1:4].cpu().numpy()
                 for plan in gather_plans:
                     probe.check_row_publication(published[plan.begin:plan.end], counts[plan.begin:plan.end],
@@ -1216,6 +1288,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                         fields["post_ccu"] = post_ccu
                         fields["post_stripe"] = post_stripe
                         fields["post_chain"] = post_chain
+                        fields["post_aligned"] = post_aligned
                         fields["ccu_workers"] = ccu_workers
                         fields["worker_lookahead"] = independent_workers
                         fields["early_resolver_wait"] = early

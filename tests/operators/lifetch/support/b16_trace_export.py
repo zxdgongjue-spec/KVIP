@@ -53,7 +53,10 @@ def export_trace(records, replay, ticks_per_us):
                 span("AIV CQ", "Last observed CQ", cq, cq, "marker")
                 continue
             header = node["resolver_stage1_end_tick"]
-            span("Header", f"G{i} finalize", start, header, "envelope")
+            details = {}
+            if "gathered_reads" in node:
+                details = {name: node[name] for name in ("gathered_reads", "reads", "request_begin", "request_end")}
+            span("Header", f"G{i} finalize", start, header, "envelope", **details)
             if node.get("join_scope") == "chain":
                 if i == 1:
                     span("CCU chain", "First header → shared join", header, end, "bound")

@@ -3,19 +3,31 @@
 from statistics import median
 
 from b16_cause_report import _checked_timing, _delta
-from b16_stage_diagnostics import compare_producer_stages, post_worker_reads
-from b16_ccu_probe import (FOCUSED_SUITES, MIX_CCU_PATCHES, POST_CCU_PAIRS, POST_CCU_STRIPED,
-                           POST_CCU_PREFILLED, Probe, is_digest, mix_entries, post_partitions)
+from b16_stage_diagnostics import compare_producer_stages, post_worker_reads, striped_worker_reads
+from b16_ccu_probe import (CALLS, FOCUSED_SUITES, MIX_CCU_PATCHES, POST_CCU_LEGACY_ARMS, POST_CCU_PAIRS,
+                           POST_CCU_PREFILLED, POST_CCU_STRIPED, Probe, check_post_headers, is_digest,
+                           mix_entries, post_partitions)
 
 
 _POST_PREVIOUS = dict(zip(POST_CCU_STRIPED, ("ccu-post4-tail", *POST_CCU_STRIPED[:-1])))
 _POST_PREVIOUS["ccu-post6-publish"] = "ccu-post6-stream"
+_POST_PREVIOUS["ccu-post6-fastchain"] = "ccu-post6-reset"
+_POST_PREVIOUS["ccu-post6-align"] = "ccu-post6-fastchain"
+
+
+def _post_references(key):
+    if key == "ccu-post6-align":
+        return (_POST_PREVIOUS[key], "ccu-post6-publish")
+    if key in _POST_PREVIOUS:
+        return (_POST_PREVIOUS[key],)
+    return (POST_CCU_PAIRS[key],) if key in POST_CCU_PAIRS else ()
 
 
 def _trace_samples(key, record, counts):
     probe = Probe(record["arm"])
     resolver_scope = "post_finalize" if probe.post_ccu else ("mix_full_leader" if probe.mix_ccu else None)
     ranges = probe.export_ranges(len(counts)) if probe.persistent else [(0, len(counts))]
+    aligned = post_partitions(counts)["aligned"] if probe.post_aligned else None
     gets = [list(part) for part in ranges] if probe.uses_ccu else []
     mixes = [[0, 4], [4, len(counts)]] if probe.split_first else [[0, len(counts)]]
     if record["captured_launches"] != dict(mix=mixes, ccu_get=gets):
@@ -32,9 +44,20 @@ def _trace_samples(key, record, counts):
         observed = []
         for node, (begin, end) in zip(nodes, ranges):
             start, finish = node["get_start_tick"], node["get_done_tick"]
-            if node["reads"] != sum(counts[begin:end]) or not 0 <= start < finish:
+            gathered = sum(counts[begin:end])
+            reads = aligned[begin // 4] if aligned is not None else gathered
+            if type(node.get("reads")) is not int or node["reads"] != reads or not 0 <= start < finish:
                 raise ValueError(f"{key}: invalid GET count or device timestamps at rows [{begin},{end})")
-            item = dict(rows=[begin, end], reads=node["reads"], done_bound_cycle=origin + finish)
+            item = dict(rows=[begin, end], reads=reads, done_bound_cycle=origin + finish)
+            if aligned is not None:
+                # The final partial W64 × 6 cycle is carried into the next
+                # launch. Validate each interval against the original ledger.
+                offset = sum(aligned[:begin // 4])
+                for field, value in (("gathered_reads", gathered), ("request_begin", offset),
+                                     ("request_end", offset + reads)):
+                    if type(node.get(field)) is not int or node[field] != value:
+                        raise ValueError(f"{key}: invalid aligned {field} at rows [{begin},{end})")
+                    item[field] = value
             if probe.uses_ccu:
                 if probe.post_chain:
                     if node.get("join_scope") != "chain" or finish != report["all_get_done_bound_tick"]:
@@ -44,7 +67,8 @@ def _trace_samples(key, record, counts):
                 stage_end = node["resolver_stage1_end_tick"]
                 expected_workers = min(probe.ccu_workers, (node["reads"] + probe.wave_reads - 1) // probe.wave_reads)
                 if probe.post_ccu:
-                    loads = post_worker_reads(counts[begin:end], probe.ccu_workers, probe.post_stripe)
+                    loads = (striped_worker_reads(reads, probe.ccu_workers) if aligned is not None else
+                             post_worker_reads(counts[begin:end], probe.ccu_workers, probe.post_stripe))
                     if probe.post_rotate:
                         # The mission keeps its own channel and Xns. Only the
                         # descriptor header selected by the CCU changes.
@@ -152,6 +176,13 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         suite = "post-ccu" if post_ccu else "mix-ccu"
     mix_suite = mix_ccu or post_ccu
     arms = FOCUSED_SUITES[suite]
+    if post_ccu:
+        if records.keys() == set(POST_CCU_LEGACY_ARMS):
+            if any("post_aligned" in r for r in records.values()):
+                raise ValueError("Legacy Post CCU records must not contain post_aligned evidence")
+            arms = POST_CCU_LEGACY_ARMS
+        elif records.keys() != set(arms):
+            raise ValueError("Expected a complete current or legacy Post CCU suite")
     candidates = arms[3:]
     identity = audit["identity"]
     if (identity["group"] != 7 or identity["batch"] != 20
@@ -170,6 +201,8 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         expected_patches.update(MIX_CCU_PATCHES)
     if post_ccu:
         flags.extend(("post_ccu", "post_stripe", "post_chain", "post_rotate", "combined_reset", "fast_publish"))
+        if arms != POST_CCU_LEGACY_ARMS:
+            flags.append("post_aligned")
     if set(patches) != expected_patches or not all(map(is_digest, patches.values())):
         raise ValueError("Targeted SDK patch digests are missing or invalid")
     counts = records["historical-aiv"]["checked"][0]["counts"]
@@ -191,6 +224,13 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
             expected.update(post_stripe=1)
         if settings.post_chain:
             expected.update(missions_per_graph=6, joins_per_graph=1, chain_captures=2 + 2*int(settings.prefilled))
+            if settings.fast_publish:
+                headers = record.get("post_headers", [])
+                if len(headers) != CALLS + 1:
+                    raise ValueError(f"{key}: missing clean or retained Post CCU headers")
+                for i, groups in enumerate(headers):
+                    check_post_headers(groups, headers[i - 1] if i else None,
+                                       counts if i < CALLS else [0] * len(counts), settings.post_aligned)
         if "graph_order" not in record or record["graph_order"] != expected:
             raise ValueError(f"{key}: incorrect SDK GRAPH_ORDER/GRAPH_READY_WAIT/GRAPH_MIX evidence")
         if settings.uses_ccu:
@@ -217,10 +257,8 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
     for key in candidates:
         stage_comparisons[key] = {}
         producer_refs = ["historical-aiv", "ccu-lookahead4"]
-        if post_ccu and key in POST_CCU_PAIRS:
-            producer_refs.append(POST_CCU_PAIRS[key])
-        elif post_ccu and key in _POST_PREVIOUS:
-            producer_refs.append(_POST_PREVIOUS[key])
+        if post_ccu:
+            producer_refs.extend(_post_references(key))
         elif mix_ccu and key.startswith("ccu-mix4"):
             producer_refs.append("ccu-split-first4")
             if key != "ccu-mix4":
@@ -263,6 +301,12 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
                 summaries[key].update(planned_reads_per_worker=totals, max_planned_worker_reads=max(totals))
                 summaries[key]["max_worker_reads_per_group"] = list(map(max, loads))
                 summaries[key]["total_reads_per_group"] = [g[0]["reads"] for g in groups]
+                if "post_headers" in records[key]:
+                    summaries[key].update(clean_headers_checked=CALLS, retained_headers_checked=1)
+                if records[key].get("post_aligned"):
+                    summaries[key].update(post_aligned=1,
+                                          gathered_reads_per_group=[g[0]["gathered_reads"] for g in groups],
+                                          request_offsets=[0] + [g[0]["request_end"] for g in groups])
                 # Compare stamps within the same replay before taking medians.
                 # A positive gap is time after the previous join stamp when
                 # this group's header still cannot have released its gate.
@@ -295,10 +339,7 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         if mix_ccu:
             refs = arms[:arms.index(key)]
         elif post_ccu:
-            if key in POST_CCU_PAIRS:
-                refs.append(POST_CCU_PAIRS[key])
-            elif key in _POST_PREVIOUS:
-                refs.append(_POST_PREVIOUS[key])
+            refs.extend(_post_references(key))
             if key.endswith("-rolling"):
                 refs.append(key.removesuffix("-rolling"))
         if key == "ccu-early-worker4":
@@ -320,6 +361,13 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
                                      "GET completion is an AIV join stamp and may include AIV scheduling delay.")
     if post_ccu:
         result["prefilled_get"] = _prefilled_get(records, counts)
+        if "ccu-post6-align" in records:
+            # Changing the cuts changes worker assignment. Compare each
+            # transport to itself, using the same ordered global ledger.
+            frozen = result["prefilled_get"]["timing"]
+            result["prefilled_get"]["alignment"] = {
+                key: _delta(frozen[key], frozen[key + "-aligned"], key, key + "-aligned")
+                for key in POST_CCU_PREFILLED}
         result["producer_swimlanes"] = {key: _round_stamps(records[key]) for key in arms
                                         if key == "historical-aiv" or key.startswith("ccu-post6-")}
         result["timestamp_scope"] += (" For Post, Stage1 covers only finalization from observing the last "
@@ -348,6 +396,8 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
                 pairs[key]["producer_delta"] = _delta(producer_only[reference], producer_only[key], reference, key)
             steps = {}
             for key, reference in _POST_PREVIOUS.items():
+                if key not in comparisons:
+                    continue
                 aiv = comparisons[key]["historical-aiv"]
                 steps[key] = dict(**comparisons[key][reference],
                                   producer_delta=_delta(producer_only[reference], producer_only[key], reference, key),
@@ -515,6 +565,10 @@ def print_targeted_report(report):
         print(f"POST_CCU_FLOW same_source=1 same_ledger=1 chain_minus_stream_mean_us={delta['delta_mean_us']:+.2f} "
               f"p50_us={delta['delta_p50_us']:+.2f} sample_ranges={delta['sample_ranges']} "
               f"ledger={control['ledger_sha256']}")
+        for key, delta in control.get("alignment", {}).items():
+            print(f"POST_CCU_ALIGNMENT reference={key} producer=off same_ledger=1 "
+                  f"aligned_minus_rows_mean_us={delta['delta_mean_us']:+.2f} "
+                  f"p50_us={delta['delta_p50_us']:+.2f} sample_ranges={delta['sample_ranges']}")
         for key, delta in control["split"].items():
             print(f"POST_CCU_SPLIT arm={key} reference={delta['reference']} same_worker_order=1 "
                   f"split_minus_whole_mean_us={delta['delta_mean_us']:+.2f} "

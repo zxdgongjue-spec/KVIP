@@ -40,18 +40,7 @@ inline void CheckPublishCase(std::initializer_list<uint32_t> counts, uint32_t co
         status[1] = 21;
         ready.fill(0);
         count = UINT32_MAX;
-        LaneBarrier rendezvous(64);
-        std::array<std::thread, 64> threads;
-        uint32_t inputs[64]{};
-        for (unsigned i = 0; i < threads.size(); ++i) {
-            threads[i] = std::thread([&, i] {
-                AscendC::Simt::lane = i;
-                barrier = &rendezvous;
-                warpInputs = inputs;
-                post_ccu::Publish(&a, state.data(), rows, ready.data(), start, fast);
-            });
-        }
-        for (auto& thread : threads) thread.join();
+        RunPostPublish(&a, state.data(), rows, ready.data(), start, fast);
         if (start) {
             assert(!ready[0] && !desc[gate] && ready[1] == start);
             AscendC::Simt::VF_CALL<post_ccu::StampAndRelease>(
