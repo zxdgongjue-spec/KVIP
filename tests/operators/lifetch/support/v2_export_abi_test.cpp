@@ -19,7 +19,8 @@ unsigned resets = 0, launches = 0;
 void* resetPlan = nullptr;
 unsigned reserve = 0;
 unsigned resetFirst = 0, resetRows = 0;
-unsigned launchedFirst = 0, launchedEnd = 0;
+unsigned launchedFirst = 0, launchedEnd = 0, launchedSize = 0;
+void* launchedGather = nullptr;
 bool resetIssued = false;
 bool launchedPerRound = false;
 void* resetCountTable = nullptr;
@@ -57,8 +58,14 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_mix_all(
     uint32_t blocks, void*, void* bindings, void* counts, void* mixArgs, void* ready,
     uint32_t rows, uint32_t rounds, uint32_t history, uint32_t wordsPerRow, uint32_t parts) {
     assert(bindings && counts && mixArgs && ready);
-    assert(rows == 20 && rounds == 5 && history == 131328 && wordsPerRow == 2048);
-    assert(blocks == 60 && parts == 3 && !resetIssued);
+    assert(rounds == rows / 4 && wordsPerRow == 2048);
+    assert(blocks == rows * parts && !resetIssued);
+    if (rows == 20) {
+        assert(history == 131328 && parts == 3);
+    } else {
+        assert((rows == 16 || rows == 24 || rows == 32) && history == 131072);
+        assert(parts == (rows == 16 ? 3 : 2));
+    }
     resetCountTable = counts;
     resetFirst = 0;
     resetRows = rows;
@@ -89,7 +96,7 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_ready(
 }
 
 extern "C" uint32_t aclrtlaunch_lifetch_v2(
-    uint32_t cubes, void*, void*, void*, void*, uint32_t batch, uint32_t round, uint32_t,
+    uint32_t cubes, void*, void*, void* gather, void*, uint32_t batch, uint32_t round, uint32_t,
     uint32_t post, void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, void* fetch,
     uint32_t reserved, uint32_t firstRound, uint32_t endRound) {
     lifetchv2::RoundSchedule schedule{};
@@ -108,6 +115,8 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2(
         assert(resetRows == schedule.PastLastRow(endRound) - resetFirst);
     }
     resetIssued = false;
+    launchedGather = gather;
+    launchedSize = round;
     launchedFirst = firstRound;
     launchedEnd = endRound;
     reserve = reserved;
@@ -769,6 +778,105 @@ void CheckScoreActiveMask() {
     }
 }
 
+void CheckPairedPost() {
+    using namespace lifetchv2;
+    const unsigned beforeLaunch = launches, beforeClear = combinedResets, beforeReset = resets;
+    ScoreBindings score{};
+    RoundSchedule clipped{};
+    assert(MakeRoundSchedule(2, 4, 32, 16, clipped) && clipped.batchPerRound == 2);
+    assert(!clipped.PostLeases(true).paired && clipped.PostLeases(true).Rows(2) == 2);
+    for (uint32_t batch : {16U, 24U, 32U}) {
+        RoundSchedule schedule{};
+        assert(MakeRoundSchedule(batch, 2, 32, 16, schedule));
+        const auto leases = schedule.PostLeases(true);
+        assert(leases.paired && !schedule.PostLeases(false).paired);
+        const uint32_t rounds = schedule.RoundCount(), lists = leases.Index(rounds);
+        assert(rounds == batch / 2 && lists == batch / 4);
+        assert(schedule.FirstPostVector() == 48 && schedule.FirstFetchVector() == 64);
+        assert(schedule.ReadyWord(batch, 0) == batch * 1024);
+        std::vector<RoundExportBinding> table(lists);
+        std::vector<kvaf::ccu::CcuResolveArgs> mix(lists);
+        std::vector<AlignedGatherBindings> gathers(lists);
+        std::vector<uint32_t> counts(lists);
+        std::vector<uint64_t> pointers(batch);
+        alignas(128) std::array<unsigned char, 8 * 256> ready{};
+        for (unsigned i = 0; i < lists; ++i) {
+            table[i] = {uintptr_t(&gathers[i]), uintptr_t(ready.data() + 256 * i)};
+            pointers[4 * i] = uintptr_t(&counts[i]);
+        }
+        auto invoke = [&](auto launch, void* args, unsigned size, unsigned bs, unsigned post = 16,
+                          unsigned cubes = 32, unsigned fetch = 0, void* transport = nullptr) {
+            return launch(nullptr, &score, table.data(), nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, 0, 0, 2, bs, size, 131072, cubes, post, transport, fetch, pointers.data(), args);
+        };
+        auto paired = lifetch_v2_launch_model_export_mix_ccu_paired_after_reset;
+        auto args = mix.data();
+        assert(invoke(lifetch_v2_launch_model_export_mix_ccu_after_reset, args, 2, batch) == ACL_ERROR_INVALID_PARAM);
+        assert(invoke(paired, nullptr, 2, batch) == ACL_ERROR_INVALID_PARAM);
+        assert(invoke(paired, reinterpret_cast<char*>(args) + 1, 2, batch) == ACL_ERROR_INVALID_PARAM);
+        assert(invoke(paired, args, 4, batch) == ACL_ERROR_INVALID_PARAM);
+        for (auto bad : {0U, 4U, 15U, 18U, 20U, 23U, 30U, 33U})
+            assert(invoke(paired, args, 2, bad) == ACL_ERROR_INVALID_PARAM);
+        assert(invoke(paired, args, 2, batch, 8) == ACL_ERROR_INVALID_PARAM);
+        assert(invoke(paired, args, 2, batch, 16, 31) == ACL_ERROR_INVALID_PARAM);
+        assert(invoke(paired, args, 2, batch, 16, 32, 2) == ACL_ERROR_INVALID_PARAM);
+        assert(invoke(paired, args, 2, batch, 16, 32, 0, &score) == ACL_ERROR_INVALID_PARAM);
+        for (unsigned replay = 0; replay < 2; ++replay) {
+            assert(!lifetch_v2_reset_mix_all(nullptr, &score, pointers.data(), args, ready.data(), batch, 4, 131072, 32));
+            assert(!invoke(paired, args, 2, batch));
+            assert(launchedMix == args && launchedPerRound && launchedGather == table.data() && !reserve);
+            assert(launchedSize == 2 && !launchedFirst && launchedEnd == rounds && resetRows == batch);
+        }
+
+        // The first half must also bind the list for lanes 8..15 before
+        // they skip their first score round. The same lane appears once
+        // per lease, so even the last voter on lease j participates in the
+        // mapping join on j+1 before anyone can consume the carry.
+        std::vector<unsigned> votes(lists), participants(rounds);
+        for (unsigned lane = 0; lane < 16; ++lane) {
+            uint32_t listEnd = 0, listFirst = 0;
+            const RoundExportBinding* current = nullptr;
+            for (unsigned r = 0; r < rounds; ++r) {
+                const auto list = leases.Index(r), first = schedule.FirstRow(r), n = schedule.RowCount(r);
+                if (first == listEnd) {
+                    current = &table.at(list);
+                    listFirst = first;
+                    listEnd = first + leases.Rows(n);
+                }
+                const auto local = (lane / 4 + 4 - first % 4) % 4;
+                if (local >= n) continue;
+                assert(current == &table.at(list) && current->ready == uintptr_t(ready.data() + list * 256));
+                assert(listFirst + lane / 4 == first + local && listEnd == listFirst + 4);
+                assert((list != 0) == (listFirst != 0) && (list + 1 < lists) == (listEnd < batch));
+                assert(!SplitsExportList(table.data(), list, list + 1, lists));
+                assert(!(votes.at(list) & (1U << lane)));
+                votes[list] |= 1U << lane;
+                participants[r] |= 1U << lane;
+                for (unsigned a : {0U, 2048U, 2049U, 131072U}) {
+                    for (unsigned b : {2048U, 2049U, 2177U, 131072U}) {
+                        const unsigned lengths[2] = {a, b};
+                        ScoreRow sorted[2], one;
+                        const auto total = OrderScoreRows(schedule, r, lengths, sorted);
+                        assert(PostRowPrefix<2>(first, local, lengths, one) == total);
+                        const auto ref = sorted[sorted[0].row == first + local ? 0 : 1];
+                        assert(ref.row == one.row && ref.tiles == one.tiles && ref.start == one.start);
+                    }
+                }
+            }
+        }
+        for (auto mask : votes) assert(mask == 0xffffU);
+        for (unsigned r = 0; r < rounds; ++r) {
+            assert(participants[r] == (r % 2 ? 0xff00U : 0xffU));
+            assert(schedule.ScoreCores(r) == (r ? 24 : 32));
+        }
+        table.back().gather = table[lists - 2].gather;
+        table.back().ready = table[lists - 2].ready;
+        assert(SplitsExportList(table.data(), lists - 1, lists, lists));
+        assert(SplitsExportList(table.data(), lists - 2, lists - 1, lists));
+    }
+    assert(launches == beforeLaunch + 6 && combinedResets == beforeClear + 6 && resets == beforeReset);
+}
+
 int main() {
     CheckScoreActiveMask();
     CheckPostCcu();
@@ -1120,4 +1228,5 @@ int main() {
                 assert(globalState[row * kStateWords + word] == sentinel);
         }
     }
+    CheckPairedPost();
 }

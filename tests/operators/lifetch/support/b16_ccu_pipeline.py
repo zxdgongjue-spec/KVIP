@@ -76,16 +76,19 @@ class CcuPipeline:
 
     def __init__(self, runtime, execution, output, consumer_stream, capacities, *, serial=False, acl=None,
                  resolver_stream=None, prepared_addresses=False, ready_words=None, mix_ccu=False, post_ccu=False,
-                 post_stripe=False, ccu_workers=4, direct_join=False):
+                 post_stripe=False, ccu_workers=4, direct_join=False, paired=False):
         self.capacities = tuple(capacities)
         if not self.capacities or any(not 0 < size <= 0xffffffff for size in self.capacities):
             raise ValueError("CCU chunk capacities must be positive uint32 values")
         self.runtime, self.execution, self.output = runtime, execution, output
         self.consumer = consumer_stream
+        if paired and (not direct_join or len(self.capacities) not in (4, 6, 8)):
+            raise ValueError("Paired Post requires direct join and four, six or eight leases")
+        self._post_groups = len(self.capacities) if paired else 5
         if direct_join and (not (mix_ccu and post_ccu and post_stripe) or ccu_workers != 7
-                            or self.capacities != (32768,) * 5 or serial or resolver_stream is None
+                            or self.capacities != (32768,) * self._post_groups or serial or resolver_stream is None
                             or resolver_stream.npu_stream == consumer_stream.npu_stream):
-            raise ValueError("Direct join requires five striped four-row MIX Post leases, seven workers "
+            raise ValueError("Direct join requires striped four-row MIX Post leases, seven workers "
                              "and an independent resolver stream")
         self.direct_join = direct_join
         if prepared_addresses and resolver_stream is None:
@@ -165,8 +168,9 @@ class CcuPipeline:
         workspaces = []
         resolver_blocks = 0 if self.post_ccu else 2
         if post_aligned and (not self.post_stripe or self.ccu_workers not in (6, 7)
-                             or self.capacities != (32768,) * 5):
-            raise ValueError("Aligned Post requires five full four-row leases")
+                             or self.capacities != (32768,) * self._post_groups):
+            raise ValueError("Aligned Post requires five full four-row leases" if self._post_groups == 5
+                             else "Paired Post requires full four-row leases")
         for i, (blob, tensors) in enumerate(zip(self._mix_args, columns)):
             args = MIX_ARGS.unpack(blob)
             if post_aligned:
@@ -269,7 +273,7 @@ class CcuPipeline:
             clear_ready()
             if self.direct_join:
                 # Fork before MIX. KVAF records all seven worker-ready events on
-                # this independent stream when the fifth lease is submitted.
+                # this independent stream when the final lease is submitted.
                 # Even worker zero has a private stream. Only their done waits
                 # follow MIX on the producer, which is also the capture root.
                 self._acl.record_and_wait(self._events[0], producer_stream, self.resolver)

@@ -149,7 +149,9 @@ __simt_callee__ inline StripeInput ReadStripeInput(const __gm__ CcuResolveArgs* 
 
 // PackUniqueLocal sets its four mapping flags only after reserving the
 // row cursor and draining the GM stores. Each of the at most four rows
-// has its own live group of four AIVs, so no wait depends on a later round.
+// has its own live group of four AIVs. In paired mode the second score
+// round runs independently on the 24 remaining cubes and its rows have
+// different Post groups. No wait depends on recycling a busy Post group.
 // The cursor survives until replay reset. Read it once per row, independently
 // of whether any later validation will succeed, including for zero misses.
 template<bool emit, bool packed = false>
@@ -223,7 +225,7 @@ __simt_callee__ inline void StripeBody(
         }
         if (!tid) {
             // All 16 current mapping flags are now visible. With four full
-            // rows, this includes the previous round's elected lane, which
+            // rows, this includes the previous lease's elected lane, which
             // published the carry count before advancing past Posted.
             const uint64_t incoming = prevCarry ? asc_ldcg(reinterpret_cast<__gm__ uint64_t*>(prevCarry)) : 0;
             const uint64_t cursor = prevCarry && order == lifetch_stripe::rotate128 ?

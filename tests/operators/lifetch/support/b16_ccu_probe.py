@@ -130,15 +130,15 @@ def post_alignment_for_order(order):
 
 def post_partitions(counts, alignment=384):
     """Keep the public ledger intact and carry only a short suffix between leases."""
-    if len(counts) != 20 or any(n < 0 for n in counts):
-        raise ValueError("Expected twenty Post row counts")
+    if (len(counts) != 20 and not (alignment == 896 and len(counts) in (16, 24, 32))) or any(n < 0 for n in counts):
+        raise ValueError("Expected twenty Post row counts or an official 896-aligned batch")
     if type(alignment) is not int or alignment not in (64, 128, 384, 448, 896):
         raise ValueError("Invalid Post alignment")
     stride = alignment
-    cuts = [0] + [sum(counts[:i]) // stride * stride for i in range(4, 20, 4)] + [sum(counts)]
+    cuts = [0] + [sum(counts[:i]) // stride * stride for i in range(4, len(counts), 4)] + [sum(counts)]
     if alignment != 384 and any(b - a > 32768 for a, b in zip(cuts, cuts[1:])):
         raise ValueError("Aligned Post exceeds the four-row lease capacity")
-    return dict(rows=[sum(counts[i:i+4]) for i in range(0, 20, 4)],
+    return dict(rows=[sum(counts[i:i+4]) for i in range(0, len(counts), 4)],
                 aligned=[b - a for a, b in zip(cuts, cuts[1:])], whole=[sum(counts)])
 
 
@@ -607,7 +607,8 @@ def mix_entries(fused_tail, rolling_cke, workers=4, post_chain=False, post_rotat
 
 def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None, mix_gate=None, fused_tail=None,
                    post_chain=None, post_rotate=None, post_overlap=None, post_gsa8=None, post_step=None, post_pivot=None,
-                   post_stream=None, post_credit=None, post_ahead=None, physical_device=None, post_prefetch=None):
+                   post_stream=None, post_credit=None, post_ahead=None, physical_device=None, post_prefetch=None,
+                   post_groups=None):
     observed = None
     with log.open(errors="replace") as stream:
         for number, line in enumerate(stream, 1):
@@ -635,7 +636,7 @@ def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None, mix_gate=None, fused
                                    ("post_overlap", post_overlap), ("post_gsa8", post_gsa8), ("post_step", post_step),
                                    ("post_pivot", post_pivot), ("post_stream", post_stream),
                                    ("post_credit", post_credit), ("post_ahead", post_ahead),
-                                   ("post_prefetch", post_prefetch)):
+                                   ("post_prefetch", post_prefetch), ("post_groups", post_groups)):
                 if expected is None:
                     continue
                 if fields.get(name) != str(int(expected)):
@@ -646,6 +647,10 @@ def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None, mix_gate=None, fused
                                       bool(post_rotate), bool(post_overlap), bool(post_gsa8), bool(post_pivot),
                                       bool(post_stream), 16 if post_credit is None else post_credit,
                                       0 if post_ahead is None else post_ahead, bool(post_prefetch))
+                if post_groups is not None:
+                    if not post_prefetch or post_groups not in (4, 6, 8):
+                        raise ValueError(f"{key}: unexpected official group count")
+                    entries["mix_count"] += 11  # Reconstruct contiguous descriptor bases for the wider chain.
                 if post_prefetch is not None:
                     entries["static_instructions"] = entries["mix_start"] + current["workers"] * entries["mix_count"]
                 for name, expected in entries.items():
@@ -662,6 +667,8 @@ def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None, mix_gate=None, fused
 
 
 def read_graph_order(log, key, probe):
+    official = getattr(probe, "official", False)
+    batch = probe.official_batch if official else 20
     observed = set()
     early_observed = False
     mix_leases = 0
@@ -670,7 +677,8 @@ def read_graph_order(log, key, probe):
         for number, line in enumerate(stream, 1):
             if line.startswith("[KVAF_CCU] GRAPH_CHAIN "):
                 fields = dict(token.split("=", 1) for token in line.split() if "=" in token)
-                if (not probe.post_chain or fields.get("leases") != "5" or fields.get("missions") != str(probe.ccu_workers)
+                if (not probe.post_chain or fields.get("leases") != str(batch // 4)
+                        or fields.get("missions") != str(probe.ccu_workers)
                         or fields.get("joins") != "1"):
                     raise ValueError(f"{key}: invalid GRAPH_CHAIN at {log}:{number}")
                 chains.append(fields.get("profile"))
@@ -704,13 +712,15 @@ def read_graph_order(log, key, probe):
                  workers=probe.ccu_workers)
     if probe.mix_ccu:
         captures = 2 + (1 if probe.flow_suite or probe.scale_suite else 2) * int(probe.prefilled)
-        if mix_leases != captures * len(probe.export_ranges(20)) + int(probe.prefill_whole):
+        if official:
+            captures = 1  # No diagnostic graph in the official benchmark.
+        if mix_leases != captures * len(probe.export_ranges(batch)) + int(probe.prefill_whole):
             raise ValueError(f"{key}: incomplete GRAPH_MIX lease evidence in {log}, observed {mix_leases}")
         order.update(mix_leases=mix_leases, resolver_blocks=probe.fetch_aiv_count)
         if probe.post_stripe:
             order["post_stripe"] = 1
         if probe.post_chain:
-            if chains != ["0"] * (captures - 1) + ["1"]:
+            if chains != (["0"] if official else ["0"] * (captures - 1) + ["1"]):
                 raise ValueError(f"{key}: missing or out-of-order GRAPH_CHAIN evidence")
             order.update(missions_per_graph=probe.ccu_workers, joins_per_graph=1, chain_captures=len(chains))
     return order
@@ -745,7 +755,7 @@ def validate_audit_ready(record, reference):
             raise ValueError(f"{key}: READY.{name}={value!r}, expected {expected!r} from {source}")
 
 
-def run_case(args):
+def run_case(args, *, official_worker=None):
     from b16_memory import mark
     post_suite = getattr(args, "post_ccu", False)
     if post_suite:
@@ -788,6 +798,8 @@ def run_case(args):
         from b16_post_inputs import load_post_inputs
         mark("verify_prebuilt")
         library = post_library(cache, source_revision, cann, headers, acl.get_soc_name())
+        if official_worker is not None:
+            return official_worker(args, library, source_revision, harness_revision)
         mark("map_inputs")
         replay, donors, pages, input_hash = load_post_inputs(
             args.audit_root / "post-inputs", args.snapshot, args.group, args.donor_phase)

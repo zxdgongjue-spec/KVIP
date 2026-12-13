@@ -192,6 +192,23 @@ extern "C" int lifetch_v2_launch_model_export_mix_ccu_after_reset(
         weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs,
         fetch, fetchAivs, true, 0, 0, rowCountPointers, true, mixArgs, true);
 }
+
+// Score two real rows at a time. The export and MIX tables have batch/4
+// entries, one per four-row CCU lease. Capture reset_mix_all(..., batch,
+// 4, ...) before the fork. Count pointers remain indexed by absolute row.
+extern "C" int lifetch_v2_launch_model_export_mix_ccu_paired_after_reset(
+    void* stream, void* bindings, void* roundGathers, void* ownerState, void* query, void* weights,
+    void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride,
+    uint32_t tailStride, uint32_t batch, uint32_t batchPerRound, uint32_t history,
+    uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs, void* rowCountPointers,
+    void* mixArgs) {
+    if (!lifetchv2::PairedPostGeometry(batch, batchPerRound, cubeCores, postAivs, fetchAivs) ||
+        !mixArgs || reinterpret_cast<uintptr_t>(mixArgs) % alignof(uint64_t))
+        return ACL_ERROR_INVALID_PARAM;
+    return LaunchModel(stream, bindings, roundGathers, ownerState, query, weights, scale, pages, rowSources,
+        weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs,
+        fetch, fetchAivs, true, 0, 0, rowCountPointers, true, mixArgs, true);
+}
 #endif
 
 // Diagnostic only, for a captured consumer with five prefilled Post leases.

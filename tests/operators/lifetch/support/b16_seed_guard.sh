@@ -124,7 +124,7 @@ b16_run_ccu_worker() {
     shift 5
     local log="$folder/$arm.log" peer_log="$folder/$arm.peer.log" saved="$folder/$arm.attempt1"
     b16_run_seed_worker "$folder" "$seconds" "$@" >"$log" 2>&1 || rc=$?
-    [[ $rc == 1 && ${mode:-} =~ ^--(post|flow|scale|stream|stripe|bank|fast)-ccu$ && -n ${pid:-} &&
+    [[ $rc == 1 && ${mode:-} =~ ^--(post|flow|scale|stream|stripe|bank|fast|official)-ccu$ && -n ${pid:-} &&
        ( $arm == historical-ccu || $arm == ccu || $arm == ccu-* ) &&
        ! -e "$folder/$arm.json" && ! -e "$saved.log" && ! -e "$saved.peer.log" ]] || return "$rc"
     # A traceback can include Python source such as "raise RuntimeError(...)".

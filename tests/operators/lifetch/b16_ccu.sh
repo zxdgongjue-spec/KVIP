@@ -8,7 +8,7 @@ probe="$support/b16_ccu_probe.py"
 source "$support/b16_seed_guard.sh"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 usage() {
-    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --mix-ccu PHYSICAL_NPU | --post-ccu PHYSICAL_NPU | --flow-ccu PHYSICAL_NPU | --scale-ccu PHYSICAL_NPU | --stream-ccu PHYSICAL_NPU | --stripe-ccu PHYSICAL_NPU | --bank-ccu PHYSICAL_NPU | --fast-ccu PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR | --archive RUN_DIR" >&2
+    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --mix-ccu PHYSICAL_NPU | --post-ccu PHYSICAL_NPU | --flow-ccu PHYSICAL_NPU | --scale-ccu PHYSICAL_NPU | --stream-ccu PHYSICAL_NPU | --stripe-ccu PHYSICAL_NPU | --bank-ccu PHYSICAL_NPU | --fast-ccu PHYSICAL_NPU | --official-ccu PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR | --archive RUN_DIR" >&2
     exit 2
 }
 find_python() {
@@ -27,7 +27,17 @@ find_python() {
 b16_archive_post() (
     local folder=$1 parent=${1%/*} archive scratch file
     local files=(run.log compare.json post-ccu "${post_ccu_arms[@]/%/.json}")
-    if [[ -f $folder/stream-ccu || -f $folder/stripe-ccu || -f $folder/bank-ccu || -f $folder/fast-ccu ]]; then
+    if [[ -f $folder/official-ccu ]]; then
+        local batch miss key
+        files=(run.log compare.json results.csv official-ccu)
+        for miss in 5 10 20; do
+            for batch in 16 24 32; do
+                for key in historical-aiv ccu-post7-fast896-c16-a15; do
+                    files+=("miss$miss-bs$batch/$key.json" "miss$miss-bs$batch/$key.log")
+                done
+            done
+        done
+    elif [[ -f $folder/stream-ccu || -f $folder/stripe-ccu || -f $folder/bank-ccu || -f $folder/fast-ccu ]]; then
         local suite=stream-ccu
         local candidates=("${stream_ccu_arms[@]}")
         if [[ -f $folder/fast-ccu ]]; then
@@ -112,6 +122,16 @@ case ${1:-} in
         fi
         [[ -d "$prior" ]] || { echo "Run directory missing: $prior" >&2; exit 1; }
         prior=$(cd "$prior" && pwd)
+        if [[ -f $prior/official-ccu ]]; then
+            case $mode in
+                --archive) b16_archive_post "$prior" ;;
+                --compare)
+                    py=$(find_python 'import numpy') || { echo "Comparison requires Python with NumPy" >&2; exit 1; }
+                    "$py" "$support/b16_official.py" compare "$prior" ;;
+                *) echo "Official synthetic cases do not use snapshot resume" >&2; exit 2 ;;
+            esac
+            exit 0
+        fi
         if [[ -e $prior/fast-ccu && ( ! -s $prior/fast-ccu || -e $prior/bank-ccu || -e $prior/stripe-ccu || -e $prior/stream-ccu || -e $prior/scale-ccu || -e $prior/post-ccu || -e $prior/flow-ccu ) ]]; then
             echo "Missing or ambiguous fast suite marker" >&2
             exit 1
@@ -226,13 +246,13 @@ case ${1:-} in
         export CCU_LIFETCH_INPUT="$snapshot"
         echo "RESUME previous=$prior physical_NPU=$card snapshot=$snapshot"
         ;;
-    --optimize|--audit|--root-cause|--persistent|--optimized|--targeted|--split-first|--mix-ccu|--post-ccu|--flow-ccu|--scale-ccu|--stream-ccu|--stripe-ccu|--bank-ccu|--fast-ccu) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
+    --optimize|--audit|--root-cause|--persistent|--optimized|--targeted|--split-first|--mix-ccu|--post-ccu|--flow-ccu|--scale-ccu|--stream-ccu|--stripe-ccu|--bank-ccu|--fast-ccu|--official-ccu) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
     [0-7]) [[ $# == 1 ]] || usage; card=$1 ;;
     *) usage ;;
 esac
 gated_run=0
 tuning_run=0
-if [[ $mode == --stream-ccu || $mode == --stripe-ccu || $mode == --bank-ccu || $mode == --fast-ccu ]]; then tuning_run=1; fi
+if [[ $mode == --stream-ccu || $mode == --stripe-ccu || $mode == --bank-ccu || $mode == --fast-ccu || $mode == --official-ccu ]]; then tuning_run=1; fi
 post_run=0
 if [[ $mode == --flow-ccu || $mode == --scale-ccu || $tuning_run == 1 ]]; then gated_run=1; fi
 if [[ $mode == --post-ccu || $gated_run == 1 ]]; then post_run=1; fi
@@ -269,6 +289,10 @@ py=$(find_python 'from hashlib import file_digest; import numpy, torch, torch_np
 
 export PYTHONPATH="$repo/python:$support${PYTHONPATH:+:$PYTHONPATH}"
 stage=input
+if [[ $mode == --official-ccu ]]; then
+    [[ -z ${KVAF_CPU_SERVICE_ADDR:-} ]] || { echo "Unset KVAF_CPU_SERVICE_ADDR for local CPU Pull" >&2; exit 1; }
+    snapshot=
+else
 snapshot=${CCU_LIFETCH_INPUT:-}
 if [[ -z "$snapshot" ]]; then
     data=$(dirname "$work")
@@ -308,6 +332,7 @@ if source_id != "e444e32559b4b59e98d41ea2e2ff31965441706c9d9f75ab8e1fab9b357f098
 print(f"INPUT_MANIFEST_SHA256={source_id} captured_rows={len(requests)}")
 PY
 fi
+fi
 export TASK_QUEUE_ENABLE=0
 stage=card
 export ASCEND_RT_VISIBLE_DEVICES="$card"
@@ -321,7 +346,9 @@ audit_operator=0
 if [[ $mode == --audit || $mode == --root-cause || $mode == --persistent || $mode == --optimized || $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
     audit_operator=1
     stage=operator_sources
-    if [[ $mode == --fast-ccu ]]; then
+    if [[ $mode == --official-ccu ]]; then
+        "$py" "$support/b16_official.py" prepare "$run"
+    elif [[ $mode == --fast-ccu ]]; then
         "$py" "$probe" prepare-audit "$run/operators" --targeted --fast-ccu
     elif [[ $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
         "$py" "$probe" prepare-audit "$run/operators" --targeted
@@ -382,7 +409,8 @@ if [[ $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
     if [[ $gated_run == 1 ]]; then ccu_patches+=(kvaf-ccu-post-flow); fi
     if [[ $mode == --scale-ccu || $tuning_run == 1 ]]; then ccu_patches+=(kvaf-ccu-post-scale); fi
     if [[ $tuning_run == 1 ]]; then ccu_patches+=(kvaf-ccu-post-stream kvaf-ccu-post-tune); fi
-    if [[ $mode == --fast-ccu ]]; then ccu_patches+=(kvaf-ccu-post-prefetch); fi
+    if [[ $mode == --fast-ccu || $mode == --official-ccu ]]; then ccu_patches+=(kvaf-ccu-post-prefetch); fi
+    if [[ $mode == --official-ccu ]]; then ccu_patches+=(kvaf-ccu-post-official); fi
     for name in "${ccu_patches[@]}"; do
         patch="$repo/scripts/patches/$name.patch"
         git -C "$src" apply "$patch"
@@ -442,10 +470,12 @@ if [[ $post_run == 1 ]]; then
     }
     stage=prebuild_post
     prebuild_args=(prebuild-post "$run/operators" "$build" "$(cat "$run/soc")")
-    if [[ $mode == --fast-ccu ]]; then prebuild_args+=(--fast-ccu); fi
+    if [[ $mode == --fast-ccu || $mode == --official-ccu ]]; then prebuild_args+=(--fast-ccu); fi
     b16_prepare_post "$probe" "${prebuild_args[@]}"
-    stage=prepare_post_inputs
-    b16_prepare_post "$support/b16_post_inputs.py" "$snapshot" "$run/operators/post-inputs"
+    if [[ $mode != --official-ccu ]]; then
+        stage=prepare_post_inputs
+        b16_prepare_post "$support/b16_post_inputs.py" "$snapshot" "$run/operators/post-inputs"
+    fi
 fi
 
 stage=peer
@@ -484,7 +514,11 @@ export KVAF_CCU_VERBOSE=1
 args=(--snapshot "$snapshot" --group 7 --batch 20 --donor-phase 2 --kvaf-root "$src" --peer "$peer" --device 0 --physical-device "$card")
 echo "TEST kvip=$(git -C "$repo" rev-parse HEAD) kvaf=$revision peer=$peer physical_NPU=$card"
 arms=("${standard_arms[@]}")
-if [[ $mode == --optimize ]]; then
+if [[ $mode == --official-ccu ]]; then
+    probe="$support/b16_official.py"
+    args=(--kvaf-root "$src" --peer "$peer" --physical-device "$card" --audit-root "$run/operators")
+    echo "FIXTURE_SETUP backend=cpu_pull peer=local"
+elif [[ $mode == --optimize ]]; then
     arms=("${optimization_arms[@]}")
     args+=(--diagnostics)
 elif [[ $mode == --optimized || $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
@@ -612,6 +646,19 @@ b16_measure_arm() {
         exit "$rc"
     fi
 }
+
+if [[ $mode == --official-ccu ]]; then
+    while read -r name first second <&6; do
+        mkdir "$run/$name"
+        echo "OFFICIAL_CASE case=$name first=$first second=$second"
+        b16_measure_arm "$run/$name" "$first"
+        b16_measure_arm "$run/$name" "$second"
+        stage=pair
+        "$py" "$probe" pair "$run/$name"
+    done 6<"$run/official-ccu"
+    stage=compare
+    "$py" "$probe" compare "$run"
+else
 records=()
 for key in "${arms[@]}"; do
     records+=("$run/$key.json")
@@ -681,6 +728,7 @@ if [[ $post_run == 1 && -s $run/compare.json ]]; then
             echo "WARNING Post view failed, device events retained in arm JSON" >&2
         fi
     fi
+fi
 fi
 echo "COMPLETE RUN_LOG=$run/run.log"
 if [[ ${archive_run:-0} == 1 && $post_run == 1 ]]; then

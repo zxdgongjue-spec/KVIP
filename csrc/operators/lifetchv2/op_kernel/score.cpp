@@ -67,7 +67,9 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     const auto mixArgs = mixCcu ? reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(fetchBindings) : nullptr;
     if (mixCcu) {
         if (!perRoundGather || !mixArgs || firstRound) return;
-        if (!fetchAivs && batchPerRound == 4 && postAivs == 16) postCcuArgs = fetchBindings;
+        const bool paired = lifetchv2::PairedPostGeometry(batch, batchPerRound,
+            GetBlockNum(), postAivs, fetchAivs) && endRound == batch / 2;
+        if (paired || (!fetchAivs && batchPerRound == 4 && postAivs == 16)) postCcuArgs = fetchBindings;
         else if (fetchAivs != 2) return;
         fetchBindings = nullptr;
     }

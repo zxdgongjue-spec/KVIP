@@ -508,7 +508,7 @@ void CheckPostCcu() {
         const unsigned combined = incoming + prefix.back();
         const unsigned cursor = block == 0x331 && prev && input[9] < 7 ? input[9] : 0;
         const unsigned width = workers == 6 ? 384 : block == 0x331 ? 128 : block == 113 || block == 369 ? 448 :
-            block == 177 || block == 433 ? 896 : 64;
+            block == 177 || block == 433 || block == 0x3b1 ? 896 : 64;
         const unsigned issued = next ? combined - combined % width : combined;
         if (fault == Fault::Overflow) assert(issued > lease.request_capacity);
         if (fault == Fault::Poison) assert(prev && input[8] == UINT64_MAX);
@@ -530,7 +530,7 @@ void CheckPostCcu() {
                 assert(scratch[8] == (rejected ? invalid : 0U));
                 if (!rejected) assert(scratch[9] == prefix[r] && scratch[10] == prefix.back());
                 if (!rejected) assert(scratch[11] == incoming && scratch[12] == issued);
-                if (!rejected && block == 0x331) {
+                if (!rejected && (block == 0x331 || block == 0x3b1)) {
                     assert(scratch[14] == cursor);
                     if (!r && !q) {
                         const auto owners = ExpectedOwners(workers, issued, block, cursor, !next);
@@ -744,6 +744,23 @@ void CheckPostCcu() {
         if (i < 4) assert(carry[i].words[8] == deferred[i]);
     }
     const std::vector<uint32_t> empty(4), full(4, limit);
+    // The paired launch has four, six or eight independent 896-aligned
+    // lists. Reuse all boundary buffers, including a no-miss replay,
+    // so stale deferred requests are visible in the descriptor model.
+    std::array<Boundary, 7> pairedCarry{};
+    for (unsigned lists : {4U, 6U, 8U}) {
+        for (unsigned replay = 0; replay < 3; ++replay) {
+            uint32_t gathered = 0, sent = 0;
+            for (unsigned i = 0; i < lists; ++i) {
+                const auto& rows = replay == 1 || i == 2 ? empty : real[(i + replay) % real.size()];
+                for (auto count : rows) gathered += count;
+                auto next = i + 1 < lists ? &pairedCarry[i] : nullptr;
+                sent += stripe(7, rows, i % 2, Fault::None, i ? &pairedCarry[i - 1] : nullptr, next, 0x3b1);
+                assert(sent == (next ? gathered / 896 * 896 : gathered));
+                if (next) assert(next->words[8] == gathered % 896);
+            }
+        }
+    }
     // The real four boundaries exercise different carry shapes for each
     // width. Reuse the same buffers, including stale pairs from prior modes.
     struct Window {

@@ -38,6 +38,8 @@ def runner(tmp_path_factory):
         shutil.copy(LIFETCH / "support" / name, support)
     (support / "b16_ccu_probe.py").write_text(
         "import sys\nassert sys.argv[1] == 'prepare-audit'\nprint('REACHED_OPERATOR_SOURCES')\nsys.exit(78)\n")
+    (support / "b16_official.py").write_text(
+        "import sys\nassert sys.argv[1] == 'prepare'\nprint('REACHED_OPERATOR_SOURCES')\nsys.exit(78)\n")
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     subprocess.run(["git", "-C", str(repo), "add", "--all"], check=True)
     subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@localhost",
@@ -121,6 +123,7 @@ def test_targeted_cli_preflight_lifecycle_and_signals(runner, tmp_path, fault, c
     ("--stream-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--stripe-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--fast-ccu", "", ["init", "map", "soc", "finalize"], 78),
+    ("--official-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--bank-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--scale-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--flow-ccu", "", ["init", "map", "soc", "finalize"], 78),
@@ -131,6 +134,8 @@ def test_targeted_cli_preflight_lifecycle_and_signals(runner, tmp_path, fault, c
 ])
 def test_only_post_preflight_saves_soc_after_mapping(runner, tmp_path, mode, fault, steps, rc):
     shell, base = runner
+    if mode == "--official-ccu":
+        base = dict(base, CCU_LIFETCH_INPUT="/nonexistent/g7", KVAF_CPU_SERVICE_ADDR="")
     trace = tmp_path / "acl_calls"
     run = subprocess.run(["bash", str(shell), mode, "4"], capture_output=True, text=True, timeout=8,
                          env=dict(base, PEER_G2_WORK=str(tmp_path), ACL_FAULT=fault, ACL_TRACE=str(trace)))

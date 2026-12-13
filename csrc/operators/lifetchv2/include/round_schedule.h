@@ -21,6 +21,27 @@ constexpr uint32_t kReadyWords = 16;  // One cache line per scoring AIV.
 constexpr uint32_t kPerRoundGather = uint32_t{1} << 31;
 constexpr uint32_t kMixCcu = uint32_t{1} << 30;
 
+// In the paired full-batch entry each of the four rows has its own live
+// group of four Post vectors. The two halves can therefore rendezvous
+// without a vector having to finish its first row to start its second.
+LIFETCH_V2_DEVICE inline bool PairedPostGeometry(uint32_t batch, uint32_t batchPerRound,
+    uint32_t cubeCores, uint32_t postAivs, uint32_t fetchAivs) {
+    return (batch == 16 || batch == 24 || batch == 32) && batchPerRound == 2 &&
+        cubeCores == 32 && postAivs == 16 && !fetchAivs;
+}
+
+struct PostLeaseSchedule {
+    bool paired;
+
+    LIFETCH_V2_DEVICE uint32_t Index(uint32_t round) const {
+        return paired ? round / 2 : round;
+    }
+
+    LIFETCH_V2_DEVICE uint32_t Rows(uint32_t rowsInRound) const {
+        return paired ? 4 : rowsInRound;
+    }
+};
+
 struct RoundSchedule {
     uint32_t batch;
     uint32_t batchPerRound;
@@ -60,6 +81,11 @@ struct RoundSchedule {
 
     LIFETCH_V2_DEVICE uint32_t ReadyWord(uint32_t row, uint32_t scoreVector) const {
         return (row * (ScoreCores(0) * kVectorsPerCube) + scoreVector) * kReadyWords;
+    }
+
+    LIFETCH_V2_DEVICE PostLeaseSchedule PostLeases(bool directPost) const {
+        // A legacy four-row launch on BS2 also has two rows after clipping.
+        return {directPost && PairedPostGeometry(batch, batchPerRound, ScoreCores(0), postAivs, fetchAivs)};
     }
 
 };
@@ -114,22 +140,30 @@ LIFETCH_V2_DEVICE inline uint64_t OrderScoreRows(const RoundSchedule& schedule,
     return total;
 }
 
-// One Post group consumes only its own row in a four-row lease. Compute
-// its stable prefix directly. Earlier rows win ties in OrderScoreRows.
-LIFETCH_V2_DEVICE inline uint64_t PostRowPrefix4(uint32_t first, uint32_t local,
+// One Post group consumes only its own row in a four-row lease. Its
+// prefix is scoped to the score round, even if the lease spans two of
+// them. Earlier rows win ties in OrderScoreRows.
+template<uint32_t rows>
+LIFETCH_V2_DEVICE inline uint64_t PostRowPrefix(uint32_t first, uint32_t local,
     const uint32_t* lengths, ScoreRow& target) {
+    static_assert(rows == 2 || rows == 4);
     const auto tiles = [](uint32_t length) -> uint32_t {
         return length <= kLifetchTopK ? 0U :
             length / kScoreTileTokens + (length % kScoreTileTokens != 0);
     };
     target = {first + local, tiles(lengths[local]), 0};
     uint64_t total = 0;
-    for (uint32_t i = 0; i < 4; ++i) {
+    for (uint32_t i = 0; i < rows; ++i) {
         const uint32_t n = tiles(lengths[i]);
         total += n;
         if (n < target.tiles || (n == target.tiles && i < local)) target.start += n;
     }
     return total;
+}
+
+LIFETCH_V2_DEVICE inline uint64_t PostRowPrefix4(uint32_t first, uint32_t local,
+    const uint32_t* lengths, ScoreRow& target) {
+    return PostRowPrefix<4>(first, local, lengths, target);
 }
 
 // Adapted from ScoreBoundary in 5b2c10a6. Align cuts within each row;

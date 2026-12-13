@@ -156,6 +156,39 @@ The first group has no pacing delay. The default gap is zero.
 For V2 synthetic bench, the default sweep is BS16/24/32 at 5/10/20% miss,
 on device 7 with KVAF at 127.0.0.1:29887. LI processes two requests per round by default. Explicit options override these defaults.
 
+### B16 paired AIV and CCU benchmark
+
+Run the nine default V2 synthetic cases on one physical card from a clean
+checkout of `test/b16-ccu-lifetch`.
+
+```bash
+env -u KVAF_CPU_SERVICE_ADDR bash tests/operators/lifetch/b16_ccu.sh --official-ccu 1
+```
+
+This compares the fused AIV operator from main commit
+`1ad360fc8460334e1f1ffc28825ac84d9060f848` with `ccu-post7-fast896-c16-a15`.
+Both use seed 43, Q4, 131072 history tokens, 16384 resident slots, 16 Post AIVs
+and two score rows per round. AIV uses four Fetch AIVs. CCU uses no dedicated
+communication AIVs and combines two consecutive rounds into a four-row GET
+list. Seven workers process 4, 6 or 8 lists per graph with one final join.
+The runner builds both libraries once, starts a local peer for each arm and
+alternates which arm runs first. CPU Pull seeds DDR before timing.
+
+Each arm performs four warmups and 20 timed graph replays. The runner checks
+queue or header progress across the timed window, verifies the last measured
+output and live cache, then checks an additional retained replay for zero
+GETs. Paired results require identical inputs, initial mappings, per-row GET
+counts and logical KV contents. Actual miss is counted per query before
+deduplication. Graph GB/s uses deduplicated GETs times 656 bytes divided by
+mean graph time. Speedup is AIV mean divided by CCU mean. A joint win requires
+lower CCU mean and P50.
+
+`RESULT_ARCHIVE` contains `results.csv`, `compare.json`, the plan and the
+18 records with logs. To rebuild the table offline, run `bash
+tests/operators/lifetch/b16_ccu.sh --compare "$run"` with the extracted
+directory as `$run`. This comparison skips the serial reference, G7 traces
+and the separate correctness-only suites.
+
 Post writes row outputs while Fetch drains CQ. Consume output slots and
 retained mappings only after successful kernel completion and row status.
 Fetch errors fail the device task in normal execution. Diagnostic execution

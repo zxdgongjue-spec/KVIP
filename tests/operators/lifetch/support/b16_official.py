@@ -1,0 +1,270 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Paired fused graphs on the pinned main LIFetchV2 synthetic benchmark matrix."""
+import argparse
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+
+from b16_ccu_probe import (HISTORICAL, Probe, check_post_headers, prepare_audit, read_ccu_ready,
+                           read_graph_order, run_case)
+from reporting import atomic_json, timing_summary
+from workloads import QUERIES, ROOT, TOKEN_BYTES, TOPK, configuration
+
+AIV = "historical-aiv"
+CCU = "ccu-post7-fast896-c16-a15"
+MAIN, MAIN_TREE = HISTORICAL["aiv"]
+KVAF = "612aac3610ab2e957fa9a0b9e2fbd80edd907218"
+WORKLOAD = "tests/operators/lifetch/support/workloads.py"
+SETTINGS = ("input", "operator", "transport", "seed", "queries", "index_heads", "history", "resident",
+            "batch_per_round", "post_aiv_count", "fetch_jettys_per_core", "fetch_pipeline_depth",
+            "fetch_submit_gap_ticks", "fetch_inflight_total", "iterations", "warmup")
+
+
+def defaults():
+    return configuration(["bench", "--operator", "lifetchv2"])
+
+
+def cases():
+    cfg = defaults()
+    return {f"miss{miss:g}-bs{batch}": (batch, miss) for miss in cfg.miss_percent for batch in cfg.batches}
+
+
+def plan():
+    return "".join(f"{case} {AIV} {CCU}\n" if i % 2 == 0 else f"{case} {CCU} {AIV}\n"
+                   for i, case in enumerate(cases()))
+
+
+def prepare(folder):
+    directory = folder / "operators"
+    rev = prepare_audit(directory, targeted=True, fast_ccu=True)
+    repo = directory / "history.git"
+    original = subprocess.check_output(["git", "-C", str(repo if repo.exists() else ROOT), "show", f"{MAIN}:{WORKLOAD}"])
+    # Real-capture loading differs on the development branch. The benchmark
+    # parser, its defaults, validation and synthetic generators must be identical.
+    prefix = b"class ReplayRound:"
+    if prefix not in original or original.split(prefix)[0] != (ROOT / WORKLOAD).read_bytes().split(prefix)[0]:
+        raise ValueError("Synthetic workload definitions differ from main")
+    cfg = defaults()
+    if (tuple(cfg.batches), tuple(cfg.miss_percent), cfg.batch_per_round, cfg.fetch_aiv_count) != (
+            (16, 24, 32), (5, 10, 20), 2, 4):
+        raise ValueError("Unsupported main benchmark geometry")
+    (folder / "official-ccu").write_text(plan())
+    print(f"OFFICIAL main={MAIN} current={rev} cases={len(cases())} input={cfg.input} "
+          f"batches={cfg.batches} miss_pct={cfg.miss_percent} warmup={cfg.warmup} samples={cfg.iterations} "
+          f"rows_per_round={cfg.batch_per_round} seed={cfg.seed} history={cfg.history} resident={cfg.resident}")
+
+
+def configure(arm, batch):
+    probe = Probe(arm).enable_fast_suite()
+    probe.official, probe.official_batch = True, batch
+    probe.seed_cpu_pull = probe.post_suite = probe.targeted = probe.persistent_suite = True
+    flags = probe.microcode_flags(False, True)
+    # Each worker runs in a fresh process. Do not let user settings select a
+    # different chain on either side of the pair.
+    for name in list(os.environ):
+        if name.startswith("KVAF_CCU_POST_"):
+            del os.environ[name]
+    for name, value in flags.items():
+        if name != "post_step":
+            os.environ["KVAF_CCU_" + name.upper()] = str(int(value))
+    if probe.uses_ccu:
+        os.environ.update(KVAF_CCU_GRAPH_DISJOINT_WORKER_LOOKAHEAD="1", KVAF_CCU_OUTPUT_TOKEN_MODE="process",
+                          KVAF_CCU_PIPELINE_PRIME_WAVES=str(probe.prime_waves), KVAF_CCU_WORKERS=str(probe.ccu_workers),
+                          KVAF_CCU_WAVE_READS=str(probe.wave_reads), KVAF_CCU_SQ_WQE_BLOCKS=str(probe.sq_wqe_blocks),
+                          KVAF_CCU_POST_STRIPE="1", KVAF_CCU_POST_GROUPS=str(batch // 4))
+    return probe
+
+
+def read_transport(log, key, batch, card):
+    probe = Probe("aiv" if key == AIV else CCU).enable_fast_suite()
+    probe.official, probe.official_batch = True, batch
+    ready = read_ccu_ready(log, key, uses_ccu=probe.uses_ccu, physical_device=card,
+                           post_groups=batch // 4 if probe.uses_ccu else None, **probe.microcode_flags(False, True))
+    if ready:
+        expected = dict(workers=7, mode="loop", resolver="aiv", pipeline=1, aiv_cores=2, wave_reads=64,
+                        sq_wqe_blocks=512, sq_depth=128, cq_depth=256, prime_waves=8)
+        if any(ready[k] != v for k, v in expected.items()):
+            raise ValueError(f"{key}: unexpected transport configuration {ready}")
+    return dict(ready=ready, graph=read_graph_order(log, key, probe))
+
+
+def run_worker(args, library, source, harness):
+    from v2_bench import measure_v2_case
+
+    case = args.out.parent.name
+    batch, miss = cases()[case]
+    key = AIV if args.historical else CCU
+    if (args.arm != ("aiv" if key == AIV else CCU) or args.out.name != key + ".json"
+            or os.environ["ASCEND_RT_VISIBLE_DEVICES"] != str(args.physical_device)):
+        raise ValueError("Unexpected benchmark arm or physical card")
+    probe = configure(args.arm, batch)
+    cfg = defaults()
+    cfg.batch, cfg.miss_percent = batch, miss
+    cfg.device, cfg.kvaf_root, cfg.kvaf_server = args.device, args.kvaf_root.resolve(), args.peer
+    cfg.library, cfg.aic_count, cfg.ccu_probe = library, 32, probe
+    cfg.fetch_aiv_count = probe.fetch_aiv_count
+    timing = {}
+
+    def publish(values, counts):
+        if timing or counts != probe.official_evidence["counts"]:
+            raise AssertionError("Unexpected timing publication or per-row reads")
+        timing.update(values)
+
+    measure_v2_case(cfg, publish, stateful=True)
+    if probe.uses_ccu and not probe.captured_direct_join:
+        raise AssertionError("Missing direct CCU join")
+    sdk_kernel = cfg.kvaf_root / "build-npu/bin/kvaf_execute_batch_get_kernels.o"
+    platform = dict(host=os.uname().nodename, physical_npu=args.physical_device, device=args.device, peer=args.peer,
+                    harness=harness, kvaf=KVAF, sdk_kernel_sha256=hashlib.sha256(sdk_kernel.read_bytes()).hexdigest())
+    operator = dict(**source, library_sha256=hashlib.sha256(library.read_bytes()).hexdigest())
+    record = dict(case=case, arm=key, platform=platform, operator=operator, fetch_aivs=cfg.fetch_aiv_count,
+                  settings={k: getattr(cfg, k) for k in SETTINGS}, evidence=probe.official_evidence, timing=timing,
+                  transport=read_transport(args.audit_log, key, batch, args.physical_device))
+    validate(record, case, key)
+    atomic_json(args.out, record)
+    print(f"OPERATOR arm={key} revision={source['revision']} tree={source['tree']} library_sha256={operator['library_sha256']}")
+    print(f"RESULT case={case} arm={key} reads={sum(probe.official_evidence['counts'])} "
+          f"graph_mean/P50/P99_us={timing['mean_us']:.2f}/{timing['p50_us']:.2f}/{timing['p99_us']:.2f} "
+          f"samples={timing['samples']} retained_reads=0 correctness=PASS")
+
+
+def validate(record, case, key):
+    cfg = defaults()
+    batch, _ = cases()[case]
+    p, op, proof, timing = (record[k] for k in ("platform", "operator", "evidence", "timing"))
+    if (record["case"] != case or record["arm"] != key or record["fetch_aivs"] != (4 if key == AIV else 0)
+            or record["settings"] != {k: getattr(cfg, k) for k in SETTINGS}
+            or p["physical_npu"] not in range(8) or p["device"] != 0 or p["kvaf"] != KVAF
+            or not p["host"] or not p["peer"] or not re.fullmatch("[0-9a-f]{40}", p["harness"])
+            or not re.fullmatch("[0-9a-f]{40}", op["tree"])
+            or op["revision"] != (MAIN if key == AIV else p["harness"])
+            or (key == AIV and op["tree"] != MAIN_TREE)):
+        raise ValueError(f"{case}/{key}: invalid benchmark identity")
+    for digest in (p["sdk_kernel_sha256"], op["library_sha256"], op["builder_sha256"], op["source_sha256"],
+                   proof["input_sha256"], proof["initial_sha256"], proof["logical_sha256"]):
+        if not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError(f"{case}/{key}: missing digest")
+    if timing["samples"] != cfg.iterations or timing != timing_summary(timing["samples_us"]):
+        raise ValueError(f"{case}/{key}: incomplete or inconsistent timings")
+    counts, cold = proof["counts"], proof["cold_per_query"]
+    if (len(counts) != batch or not sum(counts) or len(cold) != batch
+            or any(len(q) != QUERIES or any(type(x) is not int or not 0 <= x <= TOPK for x in q)
+                   or type(n) is not int or not max(q) <= n <= sum(q) for q, n in zip(cold, counts))
+            or proof["actual_miss_pct"] != sum(map(sum, cold)) * 100 / (batch * QUERIES * TOPK)
+            or proof["checked_replay"] != cfg.iterations or proof["retained_gets"] != 0
+            or proof["retained_unchanged"] is not True):
+        raise ValueError(f"{case}/{key}: invalid cold counts or replay proof")
+    ranges = [[i, i + 4] for i in range(0, batch, 4)] if key == CCU else []
+    if proof["captured_launches"] != dict(mix=[[0, batch]], ccu_get=ranges):
+        raise ValueError(f"{case}/{key}: unexpected graph topology")
+    clean, retained = proof["post_headers"], proof["retained_headers"]
+    if key == AIV:
+        if clean or retained or proof["aiv_posted"] != sum(counts) * cfg.iterations:
+            raise ValueError(f"{case}: invalid AIV completion count")
+    else:
+        if proof["aiv_posted"] != 0:
+            raise ValueError(f"{case}: unexpected AIV fetch")
+        check_post_headers(clean, None, counts, True, 7, 0x3B1)
+        check_post_headers(retained, clean, [0] * batch, True, 7, 0x3B1)
+
+
+def pair(folder):
+    name = folder.name
+    batch, miss = cases()[name]
+    records = {}
+    for key in (AIV, CCU):
+        record = json.loads((folder / f"{key}.json").read_text())
+        validate(record, name, key)
+        observed = read_transport(folder / f"{key}.log", key, batch, record["platform"]["physical_npu"])
+        if observed != record["transport"]:
+            raise ValueError(f"{name}/{key}: transport evidence differs from the worker log")
+        records[key] = record
+    a, c = records[AIV], records[CCU]
+    if a["platform"] != c["platform"] or a["operator"]["builder_sha256"] != c["operator"]["builder_sha256"]:
+        raise ValueError(f"{name}: host, device, service, SDK or build mismatch")
+    data = a["evidence"]
+    for field in ("input_sha256", "initial_sha256", "logical_sha256", "cold_per_query", "counts"):
+        if data[field] != c["evidence"][field]:
+            raise ValueError(f"{name}: AIV and CCU disagree on {field}")
+    reads = sum(data["counts"])
+    row = dict(case=name, batch=batch, target_miss_pct=miss, actual_miss_pct=data["actual_miss_pct"],
+               reads=reads, payload_bytes=reads * TOKEN_BYTES)
+    for metric in ("mean_us", "p50_us", "p90_us", "p99_us"):
+        left, right = a["timing"][metric], c["timing"][metric]
+        row["aiv_" + metric], row["ccu_" + metric] = left, right
+        row["ccu_minus_aiv_" + metric] = right - left
+    row.update(speedup=row["aiv_mean_us"] / row["ccu_mean_us"],
+               ccu_latency_change_pct=100 * row["ccu_minus_aiv_mean_us"] / row["aiv_mean_us"],
+               aiv_graph_GBps=row["payload_bytes"] / row["aiv_mean_us"] / 1000,
+               ccu_graph_GBps=row["payload_bytes"] / row["ccu_mean_us"] / 1000,
+               mean_and_p50_win=row["ccu_minus_aiv_mean_us"] < 0 and row["ccu_minus_aiv_p50_us"] < 0)
+    return row, dict(platform=a["platform"], settings=a["settings"],
+                     operators={key: record["operator"] for key, record in records.items()})
+
+
+def compare(folder):
+    if (folder / "official-ccu").read_text() != plan():
+        raise ValueError("Unexpected case list or benchmark order")
+    rows, identity = [], None
+    for name in cases():
+        row, common = pair(folder / name)
+        if identity is not None and common != identity:
+            raise ValueError(f"{name}: device, run, settings or operator changed between cases")
+        identity = common
+        rows.append(row)
+    wins = sum(r["mean_and_p50_win"] for r in rows)
+    mean_wins = sum(r["ccu_minus_aiv_mean_us"] < 0 for r in rows)
+    p50_wins = sum(r["ccu_minus_aiv_p50_us"] < 0 for r in rows)
+    summary = dict(cases=len(rows), mean_wins=mean_wins, p50_wins=p50_wins, mean_and_p50_wins=wins,
+                   correctness="PASS")
+    csv_path = folder / "results.csv"
+    temporary = folder / "results.csv.tmp"
+    with temporary.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    temporary.replace(csv_path)
+    atomic_json(folder / "compare.json", dict(**identity, summary=summary, cases=rows))
+    print("  BS target actual   GETs    AIV mean/P50/P99 (us)     CCU mean/P50/P99 (us)   CCU-AIV us  AIV/CCU")
+    for r in rows:
+        print(f"{r['batch']:4} {r['target_miss_pct']:5g}% {r['actual_miss_pct']:5.2f}% {r['reads']:6}  "
+              f"{r['aiv_mean_us']:8.2f}/{r['aiv_p50_us']:7.2f}/{r['aiv_p99_us']:7.2f}   "
+              f"{r['ccu_mean_us']:8.2f}/{r['ccu_p50_us']:7.2f}/{r['ccu_p99_us']:7.2f}   "
+              f"{r['ccu_minus_aiv_mean_us']:+10.2f}  {r['speedup']:7.3f}x")
+    print(f"OFFICIAL_COMPARE cases={len(rows)} ccu_mean_wins={mean_wins} ccu_p50_wins={p50_wins} "
+          f"ccu_both_wins={wins} correctness=PASS CSV={csv_path}")
+    return summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    for action in ("prepare", "pair", "compare"):
+        commands.add_parser(action).add_argument("folder", type=Path)
+    worker = commands.add_parser("run")
+    worker.add_argument("--arm", required=True, choices=("aiv", CCU))
+    worker.add_argument("--historical", action="store_true")
+    worker.add_argument("--peer", required=True)
+    worker.add_argument("--physical-device", type=int, required=True, choices=range(8))
+    for arg in ("kvaf-root", "audit-root", "out", "audit-log"):
+        worker.add_argument("--" + arg, type=Path, required=True)
+    worker.set_defaults(post_ccu=True, cpu_pull_seed=True, device=0)
+    args = parser.parse_args()
+    if args.action == "prepare":
+        prepare(args.folder)
+    elif args.action == "run":
+        run_case(args, official_worker=run_worker)
+    elif args.action == "pair":
+        row, _ = pair(args.folder)
+        print(f"PAIR case={row['case']} reads={row['reads']} ccu_minus_aiv_us={row['ccu_minus_aiv_mean_us']:+.2f} "
+              f"speedup={row['speedup']:.3f}x correctness=PASS")
+    else:
+        compare(args.folder)
+
+
+if __name__ == "__main__":
+    main()

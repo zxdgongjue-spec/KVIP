@@ -43,11 +43,13 @@ def read_worker_bounds(copy, lease, workers, origin):
     return [t - origin for t in stamps]
 
 
-def apply_post_order(blob, stripe_block):
+def apply_post_order(blob, stripe_block, *, paired=False):
     """Tag the validated private Post copy. Never mutate the SDK's lease."""
     from b16_ccu_pipeline import MIX_ARGS
     from b16_ccu_probe import post_alignment_for_order
-    if type(stripe_block) is not int or len(blob) != 5 * MIX_ARGS.size:
+    groups, extra = divmod(len(blob), MIX_ARGS.size)
+    if (type(stripe_block) is not int or extra or (not paired and groups != 5)
+            or (paired and (groups not in (4, 6, 8) or stripe_block != 0x3B1))):
         raise ValueError("Invalid Post order or group count")
     post_alignment_for_order(stripe_block)
     for args in MIX_ARGS.iter_unpack(blob):
@@ -55,7 +57,7 @@ def apply_post_order(blob, stripe_block):
                 or args[27:] != (0, 1, 0)):
             raise ValueError("Post order requires a private seven-worker W64 lease")
     if stripe_block:
-        for i in range(5):
+        for i in range(groups):
             struct.pack_into("<Q", blob, i * MIX_ARGS.size + 16 * 8, 0x504F535400000000 | stripe_block)
 
 
@@ -96,11 +98,12 @@ def fast_post_evidence(post_state):
     return dict(post_commit_stamps=votes[:, :8].copy().view(np.int64), post_ub_packed=votes[:, 8:])
 
 
-def check_post_carry(carry, groups, page_bases, args, alignment=POST_STRIDE, *, post_prefetch=False):
+def check_post_carry(carry, groups, page_bases, args, alignment=POST_STRIDE, *, post_prefetch=False, paired=False):
     """Rebuild each unsent suffix from the checked, unshifted gather columns."""
     words = CARRY_WORDS if alignment == POST_STRIDE else POST7_CARRY_WORDS
     if (type(alignment) is not int or alignment not in (64, 128, POST_STRIDE, 448, 896)
-            or carry.shape != (4, words) or len(groups) != 5):
+            or carry.shape != (len(groups) - 1, words) or (not paired and len(groups) != 5)
+            or (paired and (len(groups) not in (4, 6, 8) or alignment != 896 or not post_prefetch))):
         raise AssertionError("Incomplete Post carry chain")
     pending = np.empty((0, 2), dtype=np.uint64)
     cursor = 0
@@ -134,6 +137,53 @@ def post_prefill_layouts(counts, *, gate_experiment, prefill_whole, post_alignme
     if not prefill_whole:
         del layouts["whole"]
     return layouts
+
+
+def _official_aiv_posted(before, after, reads, iterations):
+    """Audit the whole measurement window without host reads between graph samples."""
+    if len(before) != len(after) or not before:
+        raise AssertionError("Incomplete AIV queue evidence")
+    total = 0
+    for old, new in zip(before, after):
+        magic, initialized, sq, cq, batches, error, poisoned = new
+        posted, completed, active = sq - old[2], cq - old[3], batches - old[4]
+        if ((magic, initialized) != (0x4B564151, 1) or error or poisoned
+                or not 0 <= active <= iterations or not active <= completed <= posted
+                or bool(active) != bool(posted)):
+            raise AssertionError(f"Inconsistent measured AIV queue progress: {old} -> {new}")
+        total += posted
+    if total != reads * iterations:
+        raise AssertionError(f"Measured AIV posted {total} requests, expected {reads * iterations}")
+    return total
+
+
+def _official_results(probe, initial_map, selected, counts, iterations, aiv_posted, headers_before):
+    """Combine the final measured graph's logical-token and full live-cache proofs."""
+    batch = len(counts)
+    if (not probe.retained or len(probe.checks) != 1 or probe.checks[0]["counts"] != counts
+            or len(probe.query_evidence[0]) != batch or any(len(row) != QUERIES for row in probe.query_evidence[0])
+            or selected.shape != (batch, QUERIES, TOPK) or np.any(selected < 0)
+            or np.any(selected >= initial_map.shape[1])):
+        raise AssertionError("Incomplete measured or retained synthetic replay")
+    rows = np.arange(batch)[:, None, None]
+    cold = (initial_map[rows, selected] < 0).sum(axis=2)
+    logical = hashlib.sha256()
+    for qrow, cache in zip(probe.query_evidence[0], probe.cache_evidence[0], strict=True):
+        for query in qrow:
+            logical.update(bytes.fromhex(query["selected_sha256"]))
+            logical.update(bytes.fromhex(query["logical_kv_sha256"]))
+        logical.update(bytes.fromhex(cache))
+    clean, retained = [], []
+    if probe.uses_ccu:
+        clean, retained = probe.post_headers
+        if (len(clean) != batch // 4 or len(headers_before) != len(clean)
+                or len(retained) != len(clean)
+                or any(b["sequence"] - a["sequence"] != iterations for a, b in zip(headers_before, clean))):
+            raise AssertionError("Post sequence did not advance once per measured replay")
+    return dict(logical_sha256=logical.hexdigest(), counts=counts, checked_replay=iterations,
+                cold_per_query=cold.tolist(), actual_miss_pct=float(cold.sum()) * 100 / selected.size,
+                retained_gets=0, retained_unchanged=True, aiv_posted=aiv_posted,
+                post_headers=clean, retained_headers=retained, captured_launches=probe.captured_launches)
 
 
 def round_export_table(plans, ready_addresses, batch, size):
@@ -356,6 +406,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     lanes = config.post_aiv_count
     probe = getattr(config, "ccu_probe", None)
     export_plan = probe is not None and probe.uses_ccu
+    official = getattr(probe, "official", False)
+    paired = official and export_plan
+    lease_rows = 4 if paired else size
     chunk_rows = getattr(probe, "chunk_rows", 0)
     fetch_cores = config.fetch_aiv_count
     fetch_jettys = config.fetch_jettys_per_core
@@ -414,7 +467,17 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     post_prefetch = getattr(probe, "post_prefetch", False)
     combined_reset = getattr(probe, "combined_reset", False)
     ccu_workers = getattr(probe, "ccu_workers", 4)
-    if post_ccu and (not mix_ccu or size != 4):
+    if official:
+        if (batch not in (16, 24, 32) or batch != probe.official_batch or size != 2 or lanes != 16
+                or config.aic_count != 32 or not fast_suite or not probe.seed_cpu_pull
+                or not probe.persistent_suite or probe.collect_diagnostics or config.warmup < 1
+                or diagnostic_folder is not None or replay is not None or replay_pages is not None
+                or slot_case or service_output or probe.arm != ("ccu-post7-fast896-c16-a15" if paired else "aiv")
+                or (paired and not (post_chain and post_alignment == 896 and stripe_block == 0x3B1
+                                    and post_prefetch and probe.direct_join and combined_reset))):
+            raise ValueError("Invalid official LIFetchV2 synthetic configuration")
+        stateful = True
+    if post_ccu and (not mix_ccu or lease_rows != 4):
         raise ValueError("Post CCU requires four-row MIX rounds")
     if mix_ccu and (not persistent or not lookahead or early or prepared or split_first
                     or fetch_cores != (0 if post_ccu else 2) or config.aic_count != 32 or lanes != 16):
@@ -436,7 +499,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                          or (ccu_workers == 6 and (post_alignment != POST_STRIDE or probe.post_rotate))
                          or (ccu_workers == 7 and stripe_block is None)):
         raise ValueError("Aligned Post requires the fast chain, matching worker layout and combined reset")
-    if post_chain and (not post_stripe or batch != 20 or not independent_workers or ccu_workers not in (6, 7)):
+    if post_chain and (not post_stripe or (batch != 20 and not paired) or not independent_workers or ccu_workers not in (6, 7)):
         raise ValueError("Post chain requires five striped groups on six or seven independent CCU workers")
     if combined_reset and not post_chain:
         raise ValueError("Combined reset requires the Post chain experiment")
@@ -470,7 +533,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         launch.argtypes += [ctypes.c_uint32, ctypes.c_uint32]
     launch.restype = ctypes.c_int
     if mix_ccu:
-        launch_mix = (bridge.lifetch_v2_launch_model_export_mix_ccu_after_reset if combined_reset
+        launch_mix = (bridge.lifetch_v2_launch_model_export_mix_ccu_paired_after_reset if paired
+                      else bridge.lifetch_v2_launch_model_export_mix_ccu_after_reset if combined_reset
                       else bridge.lifetch_v2_launch_model_export_mix_ccu)
         launch_mix.argtypes = [*launch.argtypes, ctypes.c_void_p]
         launch_mix.restype = ctypes.c_int
@@ -540,10 +604,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
         if getattr(probe, "seed_cpu_pull", False):
             from ragged_seed import upload_pages as upload_replay_pages
-            if replay is None or replay_pages is None:
+            if official:
+                page_data = raw_payload.numpy().reshape(page_count, block_bytes)
+                fill = page_data.__getitem__
+            elif replay is not None and replay_pages is not None:
+                fill = replay_pages.page_payload
+            else:
                 raise ValueError("The B16 CPU Pull seed requires replay pages")
-            upload_replay_pages(torch, kvaf, runtime, stream, device, page_count,
-                                block_bytes, replay_pages.page_payload)
+            upload_replay_pages(torch, kvaf, runtime, stream, device, page_count, block_bytes, fill)
             if getattr(probe, "stream_suite", False):
                 from b16_memory import peer_numa
                 peer_numa()
@@ -569,7 +637,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     try:
         if replay is None:
             raw_payload = torch.randint(0, 256, (history, TOKEN_BYTES), dtype=torch.uint8)
-            source = raw_payload.to(device)
+            source = None if official else raw_payload.to(device)
             payload = raw_payload.unsqueeze(0).expand(batch, -1, -1)
             page_ids = torch.arange(pages, device=device).expand(batch, pages)
         else:
@@ -780,6 +848,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             model_sources = torch.cat((source_rows * QUERIES, source_rows))
 
         inputs = (query, key, weights, qscale, kscale, qlength, klength, page_table, scores, ready, selected)
+        if official:
+            from b16_ccu_probe import digest_arrays
+            # Capture raw bytes for FP8/BF16 as well as the page table, lengths and DDR payload.
+            operands = ("query", "key", "weights", "qscale", "kscale", "qlength", "klength", "page_table", "payload")
+            input_hash = digest_arrays((name, t.contiguous().view(torch.uint8).cpu().numpy())
+                                       for name, t in zip(operands, (*inputs[:8], raw_payload), strict=True))
+            initial_hash = digest_arrays((name, t.cpu().numpy()) for name, t in
+                                         (("forward", initial_map), ("inverse", initial_inverse), ("lru", lru)))
         work = (mapping, lru, pending, tokens, destinations, slots, status, misses, addresses, inverse)
         binding = words([*(tensor.data_ptr() for tensor in inputs), query_ends.data_ptr() if query_ends is not None else 0,
                          *(tensor.data_ptr() for tensor in work),
@@ -814,12 +890,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 raise ValueError("CCU chunks must contain whole score rounds")
             ranges = probe.export_ranges(batch) if export_plan else [(0, batch)]
             if post_aligned:
-                if list(ranges) != [(i, i + 4) for i in range(0, 20, 4)]:
+                if list(ranges) != [(i, i + 4) for i in range(0, batch, 4)]:
                     raise ValueError("Aligned Post needs all sixteen Post lanes at each group boundary")
-                # Four separate, cache-line aligned boundaries. Keep the storage
+                # Separate, cache-line aligned boundaries. Keep the storage
                 # live through capture, replay, the retained-cache check and profiling.
                 carry_words = POST7_CARRY_WORDS if ccu_workers == 7 else CARRY_WORDS
-                carry = torch.zeros((4, carry_words), dtype=torch.int64, device=device)
+                carry = torch.zeros((len(ranges) - 1, carry_words), dtype=torch.int64, device=device)
                 if carry.data_ptr() % 64 or not carry.is_contiguous():
                     raise ValueError("Misaligned Post carry storage")
                 boundaries = [0, *(row.data_ptr() for row in carry.unbind()), 0]
@@ -849,8 +925,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 gather_plans.append(SimpleNamespace(begin=begin, end=end, capacity=capacity,
                                                     columns=columns, binding=descriptor, backing=backing))
         if persistent:
-            if chunk_rows != size:
-                raise ValueError("The atomic producer unit must match the score round")
+            if chunk_rows != lease_rows:
+                raise ValueError("The atomic producer unit must match the export lease")
             # Keep each device-ready flag and its optional release timestamp on a private cache line.
             # Early resolvers stamp entry and acquisition on a separate line in diagnostic replays.
             # Match the clear size across the lookahead control and all targeted candidates.
@@ -858,11 +934,15 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             round_ready = torch.zeros((len(gather_plans), ready_line_words), dtype=torch.int64, device=device)
             ready_addresses = [round_ready[i].data_ptr() for i in range(len(gather_plans))]
             round_bindings = words(round_export_table(gather_plans, ready_addresses, batch, size))
+            if paired:
+                # Eager persistent launch takes a binding per two-row score round.
+                # The paired embedded ABI takes one per four-row lease instead.
+                paired_bindings = words(round_export_table(gather_plans, ready_addresses, batch, lease_rows))
             if mix_ccu:
                 from b16_ccu_pipeline import MIX_ARGS
-                if any(plan.begin != i * size or plan.end != min(batch, (i + 1) * size)
+                if any(plan.begin != i * lease_rows or plan.end != min(batch, (i + 1) * lease_rows)
                        for i, plan in enumerate(gather_plans)):
-                    raise ValueError("Embedded resolution needs one list per score round")
+                    raise ValueError("Embedded resolution needs one list per export lease")
                 mix_args = torch.zeros((len(gather_plans), MIX_ARGS.size // 8), dtype=torch.int64, device=device)
 
         row_count_pointers = None
@@ -875,7 +955,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         # Restore destination contents outside the event pair. The bound HBM buffer
         # and all per-chunk descriptors must outlive their captured graph leases.
         bound_output = output
-        initial_output = output.clone() if probe is not None else None
+        initial_output = output.clone() if probe is not None and not official else None
         captured_launches = None
 
         if split_first:
@@ -903,6 +983,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if embedded:
                 rounds += (mix_args.data_ptr(),)
             descriptor = round_bindings if persistent else (plan.binding if plan else None)
+            if embedded and paired:
+                descriptor = paired_bindings
             submit_model = launch_mix if embedded else launch
             code = submit_model(
                 on_stream.npu_stream, binding.data_ptr(), descriptor.data_ptr() if descriptor is not None else None,
@@ -954,7 +1036,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                                        resolver_stream=resolver, prepared_addresses=prepared,
                                        ready_words=round_ready.unbind() if early else None,
                                        mix_ccu=mix_ccu, post_ccu=post_ccu, post_stripe=post_stripe,
-                                       ccu_workers=ccu_workers, direct_join=direct_join)
+                                       ccu_workers=ccu_workers, direct_join=direct_join, paired=paired)
                 pipeline.prepare()
             elif export_plan:
                 lease_stream = capture
@@ -963,7 +1045,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         def reset_mix_gates(on_stream):
             if combined_reset:
                 code = clear_mix(on_stream.npu_stream, binding.data_ptr(), row_count_pointers.data_ptr(),
-                                 mix_args.data_ptr(), round_ready.data_ptr(), batch, size, history, config.aic_count)
+                                 mix_args.data_ptr(), round_ready.data_ptr(), batch, lease_rows, history, config.aic_count)
             else:
                 code = clear_mix(on_stream.npu_stream, mix_args.data_ptr(), round_ready.data_ptr(), len(gather_plans))
             if code:
@@ -978,7 +1060,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             blob = pipeline.mix_snapshot([plan.columns for plan in plans], profiling=profiling,
                                          post_aligned=post_aligned)
             if stripe_block is not None:
-                apply_post_order(blob, stripe_block)
+                apply_post_order(blob, stripe_block, paired=paired)
             if post_chain and fast_publish:
                 post_leases = list(MIX_ARGS.iter_unpack(blob))
             host_args = torch.from_numpy(np.frombuffer(blob, dtype=np.int64))
@@ -1095,7 +1177,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     carry_groups.append(tuple(col[:length].numpy() for col in (indices, offsets, outputs)))
             if carry_groups:
                 check_post_carry(carry.cpu().numpy().view(np.uint64), carry_groups, carry_bases, post_leases[0],
-                                 post_alignment, post_prefetch=post_prefetch)
+                                 post_alignment, post_prefetch=post_prefetch, paired=paired)
 
         with config.library.open("rb") as library:
             digest = hashlib.file_digest(library, "sha256").hexdigest()
@@ -1201,15 +1283,20 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             return [struct.unpack_from("<IIQQQQQ", buffer, offset) for offset in range(0, length, 64)]
 
         previous_queues = read_fetch_queues() if probe is not None and not export_plan else None
+        headers_before = read_post_headers(copy, post_leases, ccu_workers, stripe_block) if paired else None
+        aiv_posted = 0
 
         def check_probe_step(step, inspector=probe):
-            nonlocal previous_queues
+            nonlocal previous_queues, aiv_posted
             completed = None
             check_ccu_leases()
             counts = check_status("retained replay" if step is None else f"probe replay {step + 1}")
             if previous_queues is not None:
                 current_queues = read_fetch_queues()
-                probe.check_fetch_queues(previous_queues, current_queues, sum(counts))
+                if official and step is not None:
+                    aiv_posted = _official_aiv_posted(previous_queues, current_queues, sum(counts), config.iterations)
+                else:
+                    probe.check_fetch_queues(previous_queues, current_queues, sum(counts))
                 completed = sum(row[3] - old[3] for row, old in zip(current_queues, previous_queues))
                 previous_queues = current_queues
             if export_plan:
@@ -1227,17 +1314,23 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             ordered = output_rows.long() if service_output else None
             picked = logical_out.cpu()[ordered].reshape(batch, QUERIES, TOPK) if service_output else selected.cpu()
             placed = lru_out.cpu()[ordered].reshape(batch, QUERIES, TOPK) if service_output else slots.cpu()
-            replay.validate_topk(picked.numpy())
+            if not official:  # The synthetic score-multiset oracle runs below, after graph timing.
+                replay.validate_topk(picked.numpy())
             inspector.check_replay(step, picked, placed, mapping, inverse, output, counts,
                                    payload, physical_slots, torch, resident)
             return completed
 
         times = replay_graph_samples(torch, graph, stream, reset, config.iterations,
-                                     validate_step=check_probe_step if probe is not None else None,
+                                     validate_step=check_probe_step if probe is not None and not official else None,
                                      replay_fence=replay_fence)
 
         counts = check_status("measured replay")
-        validate_gather(counts)
+        if official:
+            if counts != first_counts:
+                raise AssertionError("Eager and measured synthetic miss counts differ")
+            check_probe_step(0)
+        else:
+            validate_gather(counts)
         if stateful:
             # A stale replay of the previous CCU list would otherwise rewrite the
             # same bytes. GET is the only writer of this buffer. Inverting it on
@@ -1254,9 +1347,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             retained = check_status("retained-cache replay")
             if any(retained):
                 raise AssertionError("V2 fetched tokens again after committing the first replay")
-            validate_gather(retained)
             if probe is not None:
                 check_probe_step(None)
+            else:
+                validate_gather(retained)
         # Keep the primary ten samples and the all-hit replay untouched. Only
         # the extra control varies credits, then restores the original binding.
         if getattr(probe, "stream_suite", False) and not export_plan and not fast_suite:
@@ -1604,6 +1698,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             expected_inverse[assigned] = unique_tokens.to(torch.int32)
             if not torch.equal(final_map[row], expected_map) or not torch.equal(final_inverse[row], expected_inverse):
                 raise AssertionError(f"row {row} committed inconsistent token and slot maps")
+        if official:
+            probe.official_evidence = dict(input_sha256=input_hash, initial_sha256=initial_hash,
+                **_official_results(probe, initial_map.numpy(), selected.numpy(), counts, config.iterations,
+                                    aiv_posted, headers_before))
         fused = timing_summary(times)
         publish_v2(fused, counts)
         if graph is not None:

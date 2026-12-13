@@ -34,7 +34,7 @@ inline void CheckFastCommit() {
     // Reuse the lease without zeroing descriptors or status between replays.
     auto run = [&](std::array<unsigned, 4> counts, unsigned incoming, unsigned cursor,
                    bool last, unsigned errors, bool traced, bool race,
-                   unsigned policy = lifetch_stripe::rotate128) {
+                   unsigned policy = lifetch_stripe::rotate128, bool secondHalfLast = false) {
         a.sequence = lifetch_stripe::orderTag | policy;
         const unsigned width = policy == 0x331 ? 128 : 896;
         const uint64_t seq = status[1];
@@ -64,7 +64,8 @@ inline void CheckFastCommit() {
         constexpr unsigned arrivals[] = {13, 0, 7, 10, 1, 14, 4, 8, 11, 15, 9, 6, 12, 5, 3, 2};
         constexpr uint64_t latest = 0x200000001ULL;
         auto commit = [&](unsigned i) {
-            // Q13 has the latest start, but Q2 wins the ordered election.
+            // Q13 has the latest start. The ordered election can end
+            // with either half of a paired score lease.
             const uint64_t tick = i == 13 ? latest : latest - 32 + i;
             FastCommit(&a, state.data(), ready.data(), i / 4, i % 4, counts[i / 4],
                        errors & (1U << i), queries[i].scratch, traced ? tick : 0, next, i % 2);
@@ -95,14 +96,16 @@ inline void CheckFastCommit() {
             });
         }
         unsigned winner = 16;
-        for (auto i : arrivals) {
+        const unsigned finalVoter = secondHalfLast ? 10 : 2;
+        for (auto arrival : arrivals) {
+            const auto i = secondHalfLast ? arrival ^ 8U : arrival;
             if (!race) queries[i].start.wait();
             while (!queries[i].sync.arrived()) std::this_thread::yield();
             if (queries[i].scratch[0]) {
-                assert(winner == 16 && (race || i == 2));
+                assert(winner == 16 && (race || i == finalVoter));
                 winner = i;
             }
-            if (!race && i != 2) assert(gate == 0 && !ready[0]);
+            if (!race && i != finalVoter) assert(gate == 0 && !ready[0]);
         }
         assert(winner < 16);
         const uint32_t vote = queries[winner].scratch[0];
@@ -191,6 +194,9 @@ inline void CheckFastCommit() {
     run({927,771,1036,537}, 700, 0, false, 0, false, true, 0x3b1);
     run({564,443,421,1036}, 387, 0, true, 0, true, false, 0x3b1);
     run({100,200,0,0}, 768, 0, false, 1U << 15, true, true, 0x3b1);
+    run({0,0,896,895}, 0, 0, false, 0, true, false, 0x3b1, true);
+    run({}, 895, 0, true, 0, false, false, 0x3b1, true);
+    run({0,0,900,901}, 0, 0, false, 1U << 1, true, false, 0x3b1, true);
     run({}, 0, 0, false, 0, false, true);
     run({}, 127, 2, false, 0, true, false);
     run({}, 127, 4, true, 0, false, true);

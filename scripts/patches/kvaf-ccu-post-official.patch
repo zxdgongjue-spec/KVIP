@@ -1,0 +1,717 @@
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
+index 7dbb835..7116c98 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
++++ b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
+@@ -6,6 +6,7 @@
+ #include <unistd.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdio>
+@@ -1860,7 +1861,7 @@ Status CcuBatchGetExecutor::PrepareGetGraph(CcuGraphNodeResources* node,
+   const bool disjoint = policy && std::strcmp(policy, "1") == 0;
+   if (transport_.post_chain_enabled() &&
+       (!stripe || !disjoint || options.request_capacity != 4U * kPostRowCapacity)) {
+-    return Status::InvalidArgument("Post chain requires five disjoint four-row striped leases");
++    return Status::InvalidArgument("Post chain requires disjoint four-row striped leases");
+   }
+   if (disjoint && !options.resolver_stream)
+     return Status::InvalidArgument("disjoint worker lookahead requires a distinct CCU resolver stream");
+@@ -2172,8 +2173,9 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+                  rargs.resolver_blocks, worker_count, rargs.wave_reads, unsigned(stripe));
+   };
+   std::vector<CcuGraphNodeResources*> slots;
++  const auto groups = transport_.post_groups();
+   if (chain) {
+-    // One worker's five gated descriptor slots are separate allocations.
++    // One worker's gated descriptor slots are separate allocations.
+     // The single SQE may only name them with identical process credentials.
+     if (!stripe || !mix || !disjoint || !graph || node->desc_hbm_lease.used_lmem_fallback ||
+         node->output_lease.used_lmem_fallback || node->desc_hbm_lease.transient_mr ||
+@@ -2196,7 +2198,9 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+         return Status::InvalidArgument("mismatched Post chain streams, slots or memory tokens");
+       }
+     }
+-    if (post_chain_nodes_.size() < 4U) {
++    if (post_chain_nodes_.size() >= groups)
++      return Status::InvalidState("too many queued Post leases");
++    if (post_chain_nodes_.size() + 1U < groups) {
+       // No CCU work yet. Leave status unavailable until the entire chain
+       // has been captured, even if a caller aborts after a partial group.
+       bind_mix();
+@@ -2273,12 +2277,21 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+     if (mix) {
+       args[7] = desc_base_va + node->desc_hbm_bytes;
+     }
++    if (chain && WidePostGroups(groups)) {
++      if (slots.size() != groups) return false;
++      std::array<std::uint64_t, kWidePostSlots> gates{};
++      for (std::size_t i = 0; i < slots.size(); ++i)
++        gates[i] = reinterpret_cast<std::uintptr_t>(slots[i]->desc_hbm) + slots[i]->desc_hbm_bytes;
++      return PackWidePostArgs(args, gates, groups, m, node->desc_hbm_bytes);
++    }
+     if (chain) {
++      if (slots.size() != kLoopPostChainGroups) return false;
+       for (std::size_t i = 0; i < slots.size(); ++i)
+         args[7 + i] = reinterpret_cast<std::uintptr_t>(slots[i]->desc_hbm) + slots[i]->desc_hbm_bytes;
+       args[12] = m * prologue_slot_bytes - node->desc_hbm_bytes;
+       args[3] = args[7] + args[12];
+     }
++    return true;
+   };
+ 
+   if (!disjoint) {
+@@ -2291,7 +2304,10 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+                          node->ready_events, node->done_events,
+                          [&](std::uint32_t worker, aclrtStream stream) {
+     std::uint64_t args[kCcuSqeArgsLen]{};
+-    fill_worker_args(worker, args);
++    if (!fill_worker_args(worker, args)) {
++      std::memset(args, 0, sizeof(args));
++      return Status::InvalidArgument("invalid chained Post SQE");
++    }
+     auto status = transport_.LaunchLoopMission(worker, args, stream, mix);
+     std::memset(args, 0, sizeof(args));
+     if (status.ok() && profiling_enabled_ && chain &&
+@@ -2336,8 +2352,8 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+         slot->needs_recovery = false;
+         slot->captured = true;
+       }
+-      std::fprintf(stderr, "[KVAF_CCU] GRAPH_CHAIN leases=5 missions=%u joins=1 profile=%u\n",
+-                   worker_count, unsigned(profiling_enabled_));
++      std::fprintf(stderr, "[KVAF_CCU] GRAPH_CHAIN leases=%u missions=%u joins=1 profile=%u\n",
++                   groups, worker_count, unsigned(profiling_enabled_));
+     }
+   }
+   node->profile_enabled = profiling_enabled_;
+diff --git a/access_operator/include/ccu/ccu_v1_isa.h b/access_operator/include/ccu/ccu_v1_isa.h
+index c5c4f0f..89a10bb 100644
+--- a/access_operator/include/ccu/ccu_v1_isa.h
++++ b/access_operator/include/ccu/ccu_v1_isa.h
+@@ -63,6 +63,11 @@ inline constexpr std::uint32_t kLoopPostChainGroups = 5U;
+ inline constexpr std::uint32_t kLoopPostChainExtraXns = kLoopPostChainGroups + 1U;
+ inline constexpr std::uint32_t kLoopPostRotateExtraXns = kLoopPostChainGroups;
+ static_assert(7U + kLoopPostChainExtraXns == kCcuSqeArgsLen);
++inline constexpr std::uint32_t kWidePostSlots = 8U;
++static_assert(4U + kWidePostSlots + 1U == kCcuSqeArgsLen);
++inline constexpr bool WidePostGroups(std::uint32_t groups) {
++  return groups == 4U || groups == 6U || groups == 8U;
++}
+ inline constexpr std::uint16_t kLoopFixedGsaCount = 7U;
+ inline constexpr std::uint16_t kLoopFixedCkeCount = 7U;
+ inline constexpr std::uint32_t kLoopSubWaveBatchSize = 16U;
+@@ -537,8 +542,14 @@ struct LoopPostTune {
+   std::uint32_t ahead{0U};
+   std::uint32_t credit{16U};
+   bool prefetch{false};
++  std::uint32_t groups{kLoopPostChainGroups};
++
++  constexpr bool Wide() const { return WidePostGroups(groups); }
++  constexpr unsigned Slots() const { return Wide() ? kWidePostSlots : kLoopPostChainGroups; }
++  constexpr unsigned ExtraXns(bool rotate) const { return 1U + Slots() * (1U + unsigned(rotate)); }
+ 
+   constexpr bool ValidFor(bool stream) const {
++    if (groups != kLoopPostChainGroups && !(Wide() && stream)) return false;
+     if (!stream) return ahead == 0U && credit == 16U;
+     return (credit == 8U || credit == 16U || credit == 32U) && ahead <= credit &&
+            (ahead == 0U || ahead == 4U || ahead == 8U || ahead == 15U);
+@@ -564,7 +575,8 @@ inline constexpr std::uint32_t LoopProgramInstructionCount(
+                                  (mix_gate ? 7U : 0U) +
+                                  (tune.prefetch ? 13U + kLoopHeaderU64s : 0U) +
+                                  (post_chain ? kLoopPostChainGroups + 2U : 0U) +
+-                                 (post_rotate ? kLoopPostRotateExtraXns + 1U : 0U);
++                                 (post_rotate ? tune.Slots() + 1U : 0U) +
++                                 (tune.Wide() ? 2U : 0U);  // immutable token length and witness
+   const std::uint32_t priming = 4U;
+   // Rolling mode seeds both banks, drops the active-bank flag and conditional
+   // drain, and clears both banks on the three exit paths (odd, even, abort).
+@@ -575,8 +587,8 @@ inline constexpr std::uint32_t LoopProgramInstructionCount(
+       rem_groups > 0U
+           ? (4U + (parallel_rem_tail ? 5U : 3U) * rem_groups + 3U * rem_max_reads)
+           : 0U;
+-  const std::uint32_t epilogue = 4U + (post_chain ? kLoopPostChainGroups + 2U : 0U) +
+-                                 (post_rotate ? kLoopPostRotateExtraXns - 1U : 0U);
++  const std::uint32_t epilogue = 4U + (post_chain ? tune.Slots() + 2U : 0U) +
++                                 (post_rotate ? tune.Slots() - 1U : 0U);
+   if (fused_tail) {
+     // Two symmetric endings reuse the idle bank while the final bank is live.
+     // Each prefetches two regions, issues <=3 subwaves and <=4 remainder
+@@ -763,6 +775,50 @@ inline constexpr bool ValidLoopPostChainArgs(const std::uint64_t (&args)[kCcuSqe
+   return true;
+ }
+ 
++// Private SQE for the 4/6/8-lease stream only. Four process tokens,
++// eight gates padded with zero, then the gate-to-header displacement.
++// The caller checks the common descriptor size and credentials. Include
++// the entire allocation in the overlap check, even for the last worker.
++template <typename Args>
++inline bool ValidWidePostArgs(const Args& args, unsigned groups, unsigned worker) {
++  static_assert(sizeof(args) == kCcuSqeArgsLen * sizeof(std::uint64_t));
++  if (!WidePostGroups(groups) || worker >= 7U) return false;
++  const auto distance = 0ULL - args[12];
++  constexpr auto stride = LoopPrologueSlotU64s(64U) * 8ULL;
++  if (distance > (1ULL << 63U) || distance % 64U || distance < (7U - worker) * stride) return false;
++  const auto size = distance + worker * stride;
++  for (unsigned i = 0; i < kWidePostSlots; ++i) {
++    const auto gate = args[4U + i];
++    if (i >= groups) {
++      if (gate) return false;
++      continue;
++    }
++    if (gate <= size || gate % 64U || gate > UINT64_MAX - 63U) return false;
++    for (unsigned j = 0; j < i; ++j) {
++      const auto prev = args[4U + j];
++      if ((gate > prev ? gate - prev : prev - gate) <= size) return false;
++    }
++  }
++  return true;
++}
++
++// Convert an ordinary, populated graph SQE only after checking every
++// constant omitted from the wire. Nothing here changes the public MIX ABI.
++template <typename Args>
++inline bool PackWidePostArgs(Args& args, const std::array<std::uint64_t, kWidePostSlots>& gates,
++                             unsigned groups, unsigned worker, std::uint64_t bytes) {
++  static_assert(sizeof(args) == kCcuSqeArgsLen * sizeof(std::uint64_t));
++  if (!WidePostGroups(groups) || worker >= 7U || args[2] != 656U || args[6] ||
++      bytes > gates[groups - 1U]) return false;
++  const auto delta = worker * LoopPrologueSlotU64s(64U) * 8ULL - bytes;
++  if (args[3] != gates[groups - 1U] + delta) return false;
++  args[2] = args[4];
++  args[3] = args[5];
++  for (unsigned i = 0; i < kWidePostSlots; ++i) args[4U + i] = gates[i];
++  args[12] = delta;
++  return ValidWidePostArgs(args, groups, worker);
++}
++
+ // Builds the static Route 2 P2 header-driven double-buffered Xn-prefetch loop
+ // program with batched sub-16 + binary-decomposed remainder tail for one worker.
+ // SQE args layout (7, 8 or 13 slots — fixed per-worker header VA enables zero-D2H
+@@ -777,6 +833,7 @@ inline constexpr bool ValidLoopPostChainArgs(const std::uint64_t (&args)[kCcuSqe
+ //   args[7] = MIX graph only: gate VA in descriptor MR -> GSA[base + 4]
+ //   Chained Post uses args[7..11] for five gates and args[12] for the
+ //   constant unsigned byte delta from a gate to this worker's header.
++//   The separate wide Post entry uses PackWidePostArgs instead.
+ //
+ // 64-byte worker header in HBM (CcuWorkerHeader, pulled into Xn[base + 16..23]):
+ //   [0] wave_desc_hbm_va   -> Xn[base + 16] -> GSA[base + 3]
+@@ -801,8 +858,7 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+   }
+   const std::uint32_t required_xns = LoopRequiredXns(wave_reads);
+   const std::uint32_t required_ckes = LoopRequiredCkes(wave_reads);
+-  const auto extra_xns = (post_chain ? kLoopPostChainExtraXns : 0U) +
+-                         (post_rotate ? kLoopPostRotateExtraXns : 0U);
++  const auto extra_xns = post_chain ? tune.ExtraXns(post_rotate) : 0U;
+   if (!tune.ValidFor(post_stream))
+     throw std::invalid_argument("invalid Post stream credit or lookahead");
+   if (!tune.ValidPrefetch(slice.chain_workers, post_chain, post_rotate, post_overlap,
+@@ -1130,24 +1186,35 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+   // inline Wave 0 (Xn_buf_0) together, saving one full loopback RTT per call.
+   prog.push_back(EncodeLoadSqeArgsToXn(kXnDstToken, 0U));
+   prog.push_back(EncodeLoadSqeArgsToXn(kXnSrcToken, 1U));
+-  prog.push_back(EncodeLoadSqeArgsToXn(kXnTokenBytes, 2U));
+-  prog.push_back(EncodeLoadSqeArgsToGsa(kGsaWavePtr, 3U));  // temporary: worker_prologue_slot_va
+-  prog.push_back(EncodeLoadSqeArgsToXn(kXnDescToken, 4U));
+-  prog.push_back(EncodeLoadSqeArgsToXn(kXnCcuResToken, 5U));
+-  prog.push_back(EncodeLoadSqeArgsToXn(kXnWantWitness, 6U));
+-  // Match the A5 translator: consume the entire SQE in one prefix before
+-  // immediates, jumps or DMA. The host selects a separate ordinary entry.
+   const auto link = [&](unsigned i) { return static_cast<std::uint16_t>(slice.chain_xn_base + i); };
+-  const auto rotation = [&](unsigned i) { return link(kLoopPostChainExtraXns + i); };
++  const auto rotation = [&](unsigned i) { return link(tune.Slots() + 1U + i); };
++  if (tune.Wide()) {
++    // One uninterrupted, ordered LOAD_ARG prefix. The displaced header
++    // is rebuilt from each gate, including the first. Never DMA a zero gate.
++    prog.push_back(EncodeLoadSqeArgsToXn(kXnDescToken, 2U));
++    prog.push_back(EncodeLoadSqeArgsToXn(kXnCcuResToken, 3U));
++    for (unsigned i = 0; i <= kWidePostSlots; ++i)
++      prog.push_back(EncodeLoadSqeArgsToXn(link(i), static_cast<std::uint16_t>(4U + i)));
++    prog.push_back(EncodeLoadImdToXn(kXnTokenBytes, 656U));
++    prog.push_back(EncodeLoadImdToXn(kXnWantWitness, 0U));
++  } else {
++    prog.push_back(EncodeLoadSqeArgsToXn(kXnTokenBytes, 2U));
++    prog.push_back(EncodeLoadSqeArgsToGsa(kGsaWavePtr, 3U));
++    prog.push_back(EncodeLoadSqeArgsToXn(kXnDescToken, 4U));
++    prog.push_back(EncodeLoadSqeArgsToXn(kXnCcuResToken, 5U));
++    prog.push_back(EncodeLoadSqeArgsToXn(kXnWantWitness, 6U));
++    if (post_chain) {
++      for (unsigned i = 0; i < kLoopPostChainExtraXns; ++i)
++        prog.push_back(EncodeLoadSqeArgsToXn(link(i), static_cast<std::uint16_t>(7U + i)));
++    }
++  }
+   if (post_chain) {
+-    for (unsigned i = 0; i < kLoopPostChainExtraXns; ++i)
+-      prog.push_back(EncodeLoadSqeArgsToXn(link(i), static_cast<std::uint16_t>(7U + i)));
+     if (post_rotate) {
+       // The physical channel and register slice are constant. Rotate only
+       // the logical header slot, including backward deltas after wraparound.
+       const std::uint64_t slot_bytes = LoopPrologueSlotU64s(wave_reads) * 8ULL;
+       const std::uint64_t lane = slice.data_channel_id;
+-      for (unsigned i = 0; i < kLoopPostRotateExtraXns; ++i) {
++      for (unsigned i = 0; i < tune.Slots(); ++i) {
+         const auto logical = (lane + i * post_step) % slice.chain_workers;
+         prog.push_back(EncodeLoadImdToXn(rotation(i), (logical - lane) * slot_bytes));
+       }
+@@ -1181,17 +1248,17 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+     }
+   };
+   if (post_stream) {
+-    // These eight values are immutable throughout the five groups.
++    // These eight values are immutable throughout the chain.
+     emit_wave_constants();
+     prog.push_back(EncodeLoadImdToXn(kXnHdrLoadBytes, prologue_load_bytes));
+     prog.push_back(EncodeLoadImdToXn(kXnGateLoadBytes, kCcuXnStrideBytes));
+   }
+   const auto group_pc = current_abs_pc();
+   if (post_chain) {
+-    // Reconstruct both pointers on every iteration. The first header must
+-    // agree with SQE[3], validated before launch. No DMA before gate release.
++    // Reconstruct both pointers on every iteration. No descriptor DMA
++    // before gate release.
+     prog.push_back(EncodeLoadGsaXn(kGsaSubPtr, kGsaZero, link(0)));
+-    prog.push_back(EncodeLoadGsaXn(kGsaWavePtr, kGsaSubPtr, link(kLoopPostChainGroups)));
++    prog.push_back(EncodeLoadGsaXn(kGsaWavePtr, kGsaSubPtr, link(tune.Slots())));
+     if (post_rotate) prog.push_back(EncodeLoadGsaXn(kGsaWavePtr, kGsaWavePtr, rotation(0)));
+   }
+   const auto read_post_gate = [&] {
+@@ -1546,13 +1613,13 @@ inline LoopBatchReadProgram BuildLoopBatchReadProgram(
+   if (post_chain) {
+     // The loopback CKEs are idle. Shift the private gate queue and
+     // re-enter after the LOAD_ARG prefix, preserving the header offset.
+-    for (unsigned i = 0; i + 1U < kLoopPostChainGroups; ++i)
++    for (unsigned i = 0; i + 1U < tune.Slots(); ++i)
+       prog.push_back(EncodeLoadXX(link(i), link(i + 1U), kXnZero));
+-    prog.push_back(EncodeLoadImdToXn(link(kLoopPostChainGroups - 1U), 0U));
++    prog.push_back(EncodeLoadImdToXn(link(tune.Slots() - 1U), 0U));
+     if (post_rotate) {
+       // Only the gate queue controls termination. The final delta is
+       // unreachable after its gate is consumed and reloaded on next SQE.
+-      for (unsigned i = 0; i + 1U < kLoopPostRotateExtraXns; ++i)
++      for (unsigned i = 0; i + 1U < tune.Slots(); ++i)
+         prog.push_back(EncodeLoadXX(rotation(i), rotation(i + 1U), kXnZero));
+     }
+     prog.push_back(EncodeLoadImdToXn(kXnJumpPc, group_pc));
+@@ -1638,7 +1705,7 @@ inline LoopProgramImage BuildLoopProgramImage(
+       slice.gsa_budget = gsa_per_worker;
+       if (graph && post_chain) {
+         slice.chain_workers = static_cast<std::uint16_t>(workers);
+-        const auto stride = kLoopPostChainExtraXns + (post_rotate ? kLoopPostRotateExtraXns : 0U);
++        const auto stride = tune.ExtraXns(post_rotate);
+         slice.chain_xn_base = static_cast<std::uint16_t>(
+             workers * LoopRequiredXns(wave_reads) + m * stride);
+       }
+diff --git a/access_operator/transports/ccu/ccu_transport.cc b/access_operator/transports/ccu/ccu_transport.cc
+index 30beefb..f475ee7 100644
+--- a/access_operator/transports/ccu/ccu_transport.cc
++++ b/access_operator/transports/ccu/ccu_transport.cc
+@@ -330,6 +330,10 @@ Status CcuTransport::ParseEnvironmentKnobs(std::uint32_t* requested_reads_per_mi
+   if (!s.ok()) return s;
+   s = ParseEnvUint32("KVAF_CCU_POST_CREDIT", 16U, &post_tune_.credit);
+   if (!s.ok()) return s;
++  s = ParseEnvUint32("KVAF_CCU_POST_GROUPS", kLoopPostChainGroups, &post_tune_.groups);
++  if (!s.ok()) return s;
++  if (post_tune_.groups != kLoopPostChainGroups && !(post_tune_.Wide() && post_stream_))
++    return Status::InvalidArgument("Post groups must be 5, or 4/6/8 on a seven-worker stream chain");
+   if (!post_tune_.ValidFor(post_stream_))
+     return Status::InvalidArgument("Post stream requires CREDIT=8/16/32, AHEAD=0/4/8/15 <= CREDIT; "
+                                    "other modes require CREDIT=16 and AHEAD=0");
+@@ -355,6 +359,9 @@ Status CcuTransport::ParseEnvironmentKnobs(std::uint32_t* requested_reads_per_mi
+   s = ParseEnvBool("KVAF_CCU_WITNESS_CHECK", false, &witness_check_enabled_);
+   if (!s.ok()) return s;
+ 
++  if (post_tune_.Wide() && witness_check_enabled_)
++    return Status::InvalidArgument("wide Post SQE requires witness off");
++
+   s = ParseEnvBool("KVAF_CCU_FORCE_DEVICE_TABLE", false, &force_device_table_);
+   if (!s.ok()) return s;
+ 
+@@ -1060,8 +1067,7 @@ Status CcuTransport::Initialize(const RemoteRegionDesc& remote_region) {
+       return fail(Status::InvalidArgument("rolling CKE / fused tail requires four workers (or striped Post), 64 READs/wave, "
+                                           "bank-private GSA pairs and at least 128 SQ entries"));
+     }
+-    const auto extra_xns = (post_chain_ ? kLoopPostChainExtraXns : 0U) +
+-                           (post_rotate_ ? kLoopPostRotateExtraXns : 0U);
++    const auto extra_xns = post_chain_ ? post_tune_.ExtraXns(post_rotate_) : 0U;
+     if (post_chain_ && (worker_count_ == 4U ||
+         !post_tune_.ValidPrefetch(worker_count_, true, post_rotate_, post_overlap_,
+                                   post_pivot_, rolling_cke_, post_stream_) ||
+@@ -1394,7 +1400,7 @@ Status CcuTransport::Initialize(const RemoteRegionDesc& remote_region) {
+                    "ordinary_count=%u mix_start=%u mix_count=%u total_xns=%u total_gsas=%u "
+                    "total_ckes=%u loop_ch=%u loop_fe=%u loop_tpn=%u loop_shared_ctx=%d post_chain=%u post_rotate=%u "
+                    "post_overlap=%u post_gsa8=%u post_step=%u post_pivot=%u post_stream=%u "
+-                   "post_ahead=%u post_credit=%u post_prefetch=%u\n",
++                   "post_ahead=%u post_credit=%u post_prefetch=%u post_groups=%u\n",
+                    resolver_name, aiv_resolver_cores_, aicpu_resolver_workers_,
+                    loop_wave_reads_, static_cast<int>(pipeline_enabled_), pipeline_prime_waves_,
+                    selected.gsa_tier, static_cast<int>(selected.parallel_rem_tail),
+@@ -1406,7 +1412,8 @@ Status CcuTransport::Initialize(const RemoteRegionDesc& remote_region) {
+                    static_cast<int>(!owns_loop_ra_ctx_), unsigned(selected.post_chain), unsigned(selected.post_rotate),
+                    unsigned(selected.post_overlap), unsigned(selected.post_gsa8), unsigned(selected.post_step),
+                    unsigned(selected.post_pivot), unsigned(selected.post_stream),
+-                   selected.post_tune.ahead, selected.post_tune.credit, unsigned(selected.post_tune.prefetch));
++                   selected.post_tune.ahead, selected.post_tune.credit, unsigned(selected.post_tune.prefetch),
++                   post_groups());
+     } else {
+       std::fprintf(stderr, " max_reads_per_mission=%u wave_missions=%u\n",
+                    max_reads_per_mission_, wave_missions_);
+@@ -1648,8 +1655,13 @@ Status CcuTransport::LaunchLoopMission(std::uint32_t worker_idx,
+     return Status::InvalidArgument("invalid CCU loop mission launch parameters");
+   }
+ 
+-  if (!ValidLoopMixGate(programs[worker_idx].mix_gate, mix, args[7]) ||
+-      (programs[worker_idx].post_chain ? !ValidLoopPostChainArgs(args) : args[8] != 0U)) {
++  const auto& p = programs[worker_idx];
++  if (p.post_tune.Wide()) {
++    if (!mix || !p.post_chain || !p.mix_gate || witness_check_enabled_ ||
++        !ValidWidePostArgs(args, p.post_tune.groups, worker_idx))
++      return Status::InvalidArgument("invalid wide Post gate list or displacement");
++  } else if (!ValidLoopMixGate(p.mix_gate, mix, args[7]) ||
++             (p.post_chain ? !ValidLoopPostChainArgs(args) : args[8] != 0U)) {
+     return Status::InvalidArgument("invalid or unsupported CCU loop MIX gate");
+   }
+   const ProgramSlot& slot = programs[worker_idx].slot;
+diff --git a/access_operator/transports/ccu/ccu_transport.h b/access_operator/transports/ccu/ccu_transport.h
+index 223b6c1..ee6e4c9 100644
+--- a/access_operator/transports/ccu/ccu_transport.h
++++ b/access_operator/transports/ccu/ccu_transport.h
+@@ -78,6 +78,7 @@ class CcuTransport {
+   bool mix_gate_enabled() const { return mix_gate_; }
+   bool post_stripe_enabled() const { return post_stripe_; }
+   bool post_chain_enabled() const { return post_chain_; }
++  std::uint32_t post_groups() const { return post_chain_ ? post_tune_.groups : 0U; }
+   std::uint32_t pipeline_prime_waves() const { return pipeline_prime_waves_; }
+   bool witness_check_enabled() const { return witness_check_enabled_; }
+   bool force_device_table() const { return force_device_table_; }
+diff --git a/tests/ccu_v1_isa_test.cc b/tests/ccu_v1_isa_test.cc
+index e860051..105dc22 100644
+--- a/tests/ccu_v1_isa_test.cc
++++ b/tests/ccu_v1_isa_test.cc
+@@ -345,6 +345,50 @@ int main() {
+     }
+     links[12] += 64U;
+     CHECK(!ValidLoopPostChainArgs(links));
++    // Validate the compact wire independently from the simulator. Only
++    // complete, aligned and disjoint gate prefixes are safe to launch.
++    for (unsigned n : {4U, 6U, 8U}) {
++      constexpr unsigned worker = 6U;
++      const auto bytes = CcuPostStripeBufferMinU64s(32768U, 7U) * 8ULL;
++      std::array<std::uint64_t, kWidePostSlots> gates{};
++      for (unsigned i = 0; i < n; ++i) gates[i] = (n - i) * (bytes + 64U);
++      std::array<std::uint64_t, kCcuSqeArgsLen> normal{};
++      normal[2] = 656U;
++      normal[3] = gates[n - 1U] - bytes + worker * 1152U;
++      normal[4] = 0xccccU;
++      normal[5] = 0xddddU;
++      auto compact = normal;
++      CHECK(PackWidePostArgs(compact, gates, n, worker, bytes));
++      CHECK(compact[2] == normal[4] && compact[3] == normal[5]);
++      CHECK(std::equal(gates.begin(), gates.end(), compact.begin() + 4));
++      CHECK(compact[12] == worker * 1152ULL - bytes);
++      CHECK(!ValidWidePostArgs(compact, n, 7U));
++      for (unsigned bad : {0U, 1U, 3U, 5U, 7U, 9U}) {
++        CHECK(!ValidWidePostArgs(compact, bad, worker));
++        CHECK(!PackWidePostArgs(normal, gates, bad, worker, bytes));
++      }
++      for (unsigned i : {2U, 3U, 6U}) {
++        auto stale = normal;
++        ++stale[i];  // non-656 token, wrong header or witness
++        CHECK(!PackWidePostArgs(stale, gates, n, worker, bytes));
++      }
++      for (unsigned i = 4; i < 12; ++i) {
++        auto stale = compact;
++        stale[i] = stale[i] ? 0U : gates[0] + bytes + 64U;
++        CHECK(!ValidWidePostArgs(stale, n, worker));
++      }
++      for (unsigned i : {4U, 12U}) {
++        auto stale = compact;
++        ++stale[i];
++        CHECK(!ValidWidePostArgs(stale, n, worker));
++      }
++      compact[4] -= 64U;  // adjacent allocation overlaps the preceding gate
++      CHECK(!ValidWidePostArgs(compact, n, worker));
++      CHECK(ThrowsInvalidArgument([&] {
++        BuildLoopProgramImage(7U, 64U, 384U, 7U, kCcuXnOffsetBytes, false, true, true, 0U,
++                              true, true, true, false, false, false, {0U, 16U, true, n});
++      }));
++    }
+     // The seven-lane configuration requires overlap, even without rotation.
+     for (auto workers : {3U, 5U, 7U, 8U}) {
+       CHECK(ThrowsInvalidArgument([&] {
+@@ -506,7 +550,7 @@ int main() {
+ 
+     enum class MixGate { Off, Bypass, Wait };
+     // Independent of the microcode's stride arithmetic.
+-    constexpr unsigned seven_delta[] = {0U, 3U, 6U, 2U, 5U};
++    constexpr unsigned seven_delta[] = {0U, 3U, 6U, 2U, 5U, 1U, 4U, 0U};
+     struct Chain {
+       bool rotate{};
+       bool overlap{};
+@@ -517,8 +561,8 @@ int main() {
+       bool preopened{};
+       bool reverse{};
+       unsigned failed{};  // Keep populated descriptors even when this group is rejected.
+-      std::array<std::size_t, kLoopPostChainGroups> gate_words{};
+-      std::array<std::vector<std::size_t>, kLoopPostChainGroups> counts;
++      std::array<std::size_t, kWidePostSlots> gate_words{};
++      std::array<std::vector<std::size_t>, kWidePostSlots> counts;
+       std::size_t words{};
+       unsigned groups{};
+       std::vector<std::uint64_t> memory;
+@@ -546,8 +590,7 @@ int main() {
+       if (expected_per_worker.size() != worker_count) return false;
+       const std::uint16_t loop_ch = static_cast<std::uint16_t>(worker_count);
+       const std::uint32_t xns_per_worker = LoopRequiredXns(wave_reads) +
+-                                           (chain ? kLoopPostChainExtraXns : 0U) +
+-                                           (rotate ? kLoopPostRotateExtraXns : 0U);
++                                           (chain ? 1U + (rotate ? 2U : 1U) * (tune.groups == 5U ? 5U : 8U) : 0U);
+       const std::uint32_t ckes_per_worker = LoopRequiredCkes(wave_reads);
+       const std::uint64_t prologue_slot_bytes =
+           static_cast<std::uint64_t>(LoopPrologueSlotU64s(wave_reads)) * sizeof(std::uint64_t);
+@@ -571,7 +614,7 @@ int main() {
+             p.post_step != (rotate ? (worker_count == 7U ? 3U : 1U) : 0U) ||
+             p.post_overlap != overlap || p.post_gsa8 != gsa8 || p.post_pivot != pivot || p.post_stream != stream ||
+             p.post_tune.ahead != tune.ahead || p.post_tune.credit != credit ||
+-            p.post_tune.prefetch != tune.prefetch ||
++            p.post_tune.prefetch != tune.prefetch || p.post_tune.groups != tune.groups ||
+             p.instructions.size() != LoopProgramInstructionCount(
+                 wave_reads, p.parallel_rem_tail, rolling_cke, fused_tail, mix_gate, bool(chain), rotate,
+                 overlap, gsa8, pivot, stream, tune)) return false;
+@@ -602,7 +645,13 @@ int main() {
+         a[4] = kSimDescToken;
+         a[5] = kSimCcuResToken;
+         a[6] = want_witness ? 1ULL : 0ULL;
+-        if (chain) {
++        if (chain && tune.groups != 5U) {
++          std::array<std::uint64_t, kWidePostSlots> gates{};
++          for (unsigned i = 0; i < tune.groups; ++i)
++            gates[i] = desc_hbm_base_va + 8U * chain->gate_words[i];
++          a[3] += 8U * (chain->gate_words[tune.groups - 1U] - chain->words);
++          if (!PackWidePostArgs(a, gates, tune.groups, m, 8U * chain->words)) return false;
++        } else if (chain) {
+           for (unsigned i = 0; i < kLoopPostChainGroups; ++i)
+             a[7 + i] = desc_hbm_base_va + 8U * chain->gate_words[i];
+           a[3] += 8U * (chain->gate_words[0] - chain->words);
+@@ -614,9 +663,9 @@ int main() {
+ 
+       std::uint64_t gate_polls = 0ULL;
+       std::vector<unsigned> mix_polls(worker_count);
+-      std::array<unsigned, kLoopPostChainGroups> polls{};
+-      std::array<unsigned, kLoopPostChainGroups> seen_gate_values{};
+-      std::array<unsigned, kLoopPostChainGroups> speculative{}, commit_polls{};
++      std::array<unsigned, kWidePostSlots> polls{};
++      std::array<unsigned, kWidePostSlots> seen_gate_values{};
++      std::array<unsigned, kWidePostSlots> speculative{}, commit_polls{};
+       std::vector<bool> waiting(worker_count);
+       std::vector<unsigned> observed_gate(worker_count);
+       std::vector<bool> observed_release(worker_count, false);
+@@ -880,7 +929,7 @@ int main() {
+               if (stream && wait_id >= bank_base && issued_count[m] >= group_reads[m] / 64U * 64U) {
+                 if (!clear_type || wait_mask != 0xFFFFU) return false;
+                 if (issued_count[m] == group_reads[m]) {
+-                  if (groups[m] != kLoopPostChainGroups ||
++                  if (groups[m] != tune.groups ||
+                       wait_id != bank_base + stream_drains[m]++) return false;
+                 } else {
+                   const auto full = group_reads[m] / 64U;
+@@ -898,7 +947,7 @@ int main() {
+                     const auto value = desc_hbm[d.src_idx];
+                     const auto i = groups[m] - unsigned(waiting[m]);
+                     if (d.worker != m || value > (tune.prefetch ? 3U : 2U) ||
+-                        i >= kLoopPostChainGroups || d.dst_idx != 282U * m + 13U) return false;
++                        i >= tune.groups || d.dst_idx != 282U * m + 13U) return false;
+                     seen_gate_values[i] |= 1U << value;
+                     observed_gate[m] = static_cast<unsigned>(value);
+                     if (waiting[m]) {
+@@ -1070,7 +1119,7 @@ int main() {
+               // Each worker must observe the gate itself before its header.
+               if (count_u64 == 1U) {
+                 const auto i = groups[m] - unsigned(waiting[m]);
+-                if (i >= kLoopPostChainGroups || src_idx != chain->gate_words[i] ||
++                if (i >= tune.groups || src_idx != chain->gate_words[i] ||
+                     issued_count[m] != (waiting[m] ? 0U : group_reads[m]) ||
+                     !check_carried_bank(m, i)) return false;
+                 for (const auto& d : inflight_dmas) if (d.worker == m) return false;
+@@ -1095,7 +1144,7 @@ int main() {
+               } else {
+                 if (count_u64 == LoopPrologueLoadU64s(wave_reads)) {
+                   const auto i = groups[m]++;
+-                  if (i >= kLoopPostChainGroups) return false;
++                  if (i >= tune.groups) return false;
+                   const auto delta = worker_count == 7U ? seven_delta[i] : i;
+                   const auto logical = rotate ? (m + delta) % worker_count : m;
+                   start_bank1[m] = pivot && carried_bank(m, i) == 0;
+@@ -1154,7 +1203,7 @@ int main() {
+       }
+ 
+       if (!inflight_reads.empty() || !inflight_dmas.empty()) return false;
+-      if (chain) for (unsigned i = 0; i < kLoopPostChainGroups; ++i) {
++      if (chain) for (unsigned i = 0; i < tune.groups; ++i) {
+         const auto final_bit = (chain->failed & (1U << i)) ? 8U : 2U;
+         if (seen_gate_values[i] != (chain->preopened ? final_bit : (5U | final_bit))) return false;
+         if (tune.prefetch && !chain->preopened &&
+@@ -1170,7 +1219,7 @@ int main() {
+       for (std::uint32_t m = 0U; m < worker_count; ++m) {
+         if (chain) {
+           if (stream && (stream_seeds[m] != 8U || stream_drains[m] != 8U)) return false;
+-          if (groups[m] != kLoopPostChainGroups || mix_polls[m] || restore_words[m] || waiting[m] ||
++          if (groups[m] != tune.groups || mix_polls[m] || restore_words[m] || waiting[m] ||
+               issued_count[m] != group_reads[m] || total_issued[m] != expected_per_worker[m].size()) return false;
+         } else if (mix_polls[m] != (gate == MixGate::Wait ? 4U : 0U)) return false;
+         const auto& exp_slice = expected_per_worker[m];
+@@ -1304,14 +1353,16 @@ int main() {
+       if (chain) {
+         if (!chain->groups) {
+           chain->words = buf_u64s;
+-          chain->memory.assign((buf_u64s + 16U) * kLoopPostChainGroups, 0xdeadbeefdeadbeefULL);
++          chain->memory.assign((buf_u64s + 16U) * chain->tune.groups, 0xdeadbeefdeadbeefULL);
+           chain->expected.resize(worker_count);
+         }
+-        if (chain->groups >= kLoopPostChainGroups || chain->words != buf_u64s) return false;
++        if (chain->groups >= chain->tune.groups || chain->words != buf_u64s) return false;
+         // Capture order is unrelated to allocation order. Leave poison
+         // between each gate cache line and the next descriptor lease.
+         constexpr unsigned order[] = {3, 1, 4, 0, 2};
+-        const auto begin = (buf_u64s + 16U) * order[chain->groups];
++        const auto slot = chain->tune.Wide() ? (chain->tune.groups - 1U - chain->groups) ^ 1U :
++                          order[chain->groups];
++        const auto begin = (buf_u64s + 16U) * slot;
+         chain->gate_words[chain->groups] = begin + buf_u64s;
+         base += 8U * begin;
+       }
+@@ -1502,10 +1553,11 @@ int main() {
+           CHECK(p.instructions[7U + i].words[1] == workers * 282U + m * 6U + i);
+         }
+       }
+-      const auto simulate_chain = [&](const std::array<unsigned, 5>& groups, bool rotate = false,
++      const auto simulate_chain = [&](const std::vector<unsigned>& groups, bool rotate = false,
+                                       bool overlap = false, bool gsa8 = false, bool preopened = false,
+                                       bool rolling = false, bool pivot = false, bool stream = false,
+                                       LoopPostTune tune = {}, bool reverse = false, unsigned failed = 0U) {
++        if (groups.size() != tune.groups || !tune.ValidFor(stream)) return false;
+         Chain chain{};
+         chain.rotate = rotate;
+         chain.overlap = overlap;
+@@ -1519,20 +1571,21 @@ int main() {
+           if (!simulate_multi_worker(workers, 64U, gsa, 16U, n, false, rolling, true,
+                                      MixGate::Wait, {}, 32768U, &chain)) return false;
+         }
+-        if (workers == 6U && groups == std::array<unsigned, 5>{2953, 2981, 2830, 3271, 2464}) {
++        if (workers == 6U && groups == std::vector<unsigned>{2953, 2981, 2830, 3271, 2464}) {
+           const auto totals = rotate ? std::array{2389U, 2368U, 2432U, 2469U, 2409U, 2432U}
+                                      : std::array{2560U, 2560U, 2478U, 2375U, 2286U, 2240U};
+           for (unsigned m = 0; m < workers; ++m)
+             if (chain.expected[m].size() != totals[m]) return false;
+         }
+-        if (seven && groups == std::array<unsigned, 5>{2953, 2981, 2830, 3271, 2464}) {
++        if (seven && groups == std::vector<unsigned>{2953, 2981, 2830, 3271, 2464}) {
+           const auto totals = rotate ? std::array{2055U, 2085U, 2112U, 2062U, 2057U, 2080U, 2048U}
+                                      : std::array{2240U, 2240U, 2133U, 2080U, 1966U, 1920U, 1920U};
+           for (unsigned m = 0; m < workers; ++m) {
+             if (chain.expected[m].size() != totals[m]) return false;
+             if (rotate) {
+               unsigned waves = 0, tails = 0;
+-              for (const auto& counts : chain.counts) {
++              for (unsigned i = 0; i < tune.groups; ++i) {
++                const auto& counts = chain.counts[i];
+                 waves += (counts[m] + 63U) / 64U;
+                 tails += counts[m] % 64U != 0U;
+               }
+@@ -1541,7 +1594,7 @@ int main() {
+           }
+         }
+         const auto replay = [&](const Chain& plan) {
+-          for (unsigned i = 0; i < 5U; ++i)
++          for (unsigned i = 0; i < tune.groups; ++i)
+             chain.memory[chain.gate_words[i]] = !preopened ? 0U : (plan.failed & (1U << i)) ? 3U : 1U;
+           return run_ccu_sim(workers, 64U, gsa, 16U, chain.memory, kSimDescHbmBase,
+                              plan.expected, false, nullptr, rolling, true, MixGate::Wait, &plan);
+@@ -1563,7 +1616,7 @@ int main() {
+         rejected.expected.resize(workers);
+         for (unsigned m = 0; m < workers; ++m) {
+           auto it = chain.expected[m].begin();
+-          for (unsigned i = 0; i < 5U; ++i) {
++          for (unsigned i = 0; i < tune.groups; ++i) {
+             const auto n = chain.counts[i][m];
+             const auto valid = (failed & (1U << i)) ? 0U : n;
+             rejected.counts[i].push_back(valid);
+@@ -1606,6 +1659,38 @@ int main() {
+                                 true, false, seven, false, false, false, {0U, 16U, true});
+         }));
+         if (seven) {
++          for (unsigned n : {4U, 6U, 8U}) {
++            const LoopPostTune tune{15U, 16U, true, n};
++            const auto wide = BuildLoopProgramImage(workers, 64U, gsa, workers, kSimXnBase,
++                true, true, true, 0U, true, true, true, false, false, true, tune);
++            CHECK(wide.code.size() == 11186U);
++            CHECK(!std::memcmp(wide.code.data(), image.code.data(), workers * 600U * sizeof(Instruction)));
++            for (unsigned m = 0; m < workers; ++m) {
++              const auto& p = wide.mix[m];
++              CHECK(p.post_tune.groups == n && p.post_stream && p.post_step == 3U);
++              CHECK(p.slot.start_id == 4200U + 998U * m && p.slot.count == 998U);
++              CHECK(p.used_xns == 299U && p.used_gsas == 263U && p.used_ckes == 15U);
++              for (unsigned i = 0; i < 8U; ++i) {
++                const auto& ins = p.instructions[15U + i];
++                CHECK(ins.words[1] == workers * 282U + m * 17U + 9U + i);
++                CHECK(decode_u64(ins, 2U) + m * 1152ULL == (m + seven_delta[i]) % 7U * 1152ULL);
++              }
++            }
++            for (bool reverse : {false, true}) for (bool open : {false, true}) {
++              const auto trial = [&](std::vector<unsigned> sizes, unsigned failed) {
++                sizes.resize(n);
++                return simulate_chain(sizes, true, true, false, open, true, false, true,
++                                      tune, reverse, failed);
++              };
++              // Poisoned padding, an all-hit group, active and inactive
++              // workers, speculative aborts, then the same HBM reused.
++              std::vector<unsigned> aligned(n, 2688U);
++              aligned.back() = 2851U;
++              CHECK(trial(aligned, 1U | (1U << (n - 1U))));
++              CHECK(trial({896, 0, 3584, 65, 1, 63, 64, 32768}, 1U << (n / 2U)));
++              CHECK(trial({}, 0U));
++            }
++          }
+           // Cover the wave control and both W64 stream lookahead distances
+           // under the staged gate, including the last slot of a C16 credit.
+           for (unsigned ahead : {0U, 8U, 15U}) {
+@@ -1623,7 +1708,8 @@ int main() {
+             }
+             for (bool reverse : {false, true}) for (bool open : {false, true}) {
+               const auto trial = [&](const std::array<unsigned, 5>& sizes, unsigned failed) {
+-                return simulate_chain(sizes, true, true, false, open, stream, false, stream,
++                return simulate_chain(std::vector<unsigned>(sizes.begin(), sizes.end()),
++                                      true, true, false, open, stream, false, stream,
+                                       tune, reverse, failed);
+               };
+               CHECK(trial({2953, 2981, 2830, 3271, 2464}, 0x15U));
+@@ -1666,7 +1752,8 @@ int main() {
+                 CHECK(p.used_xns == 293U && p.used_gsas == 263U && p.used_ckes == 15U);
+               }
+               auto check = [&](std::array<unsigned, 5> groups, bool open = false) {
+-                return simulate_chain(groups, true, true, false, open, true, false, true, tune);
++                return simulate_chain(std::vector<unsigned>(groups.begin(), groups.end()),
++                                  true, true, false, open, true, false, true, tune);
+               };
+               CHECK(check({2953, 2981, 2830, 3271, 2464}));
+               CHECK(check({2953, 2981, 2830, 3271, 2464}, true));
+@@ -1699,7 +1786,8 @@ int main() {
+           const bool rotate = mode != 0U, pivot = mode == 2U, rolling = mode >= 3U, stream = mode == 4U;
+           if ((pivot || rolling) && !seven) continue;
+           const auto run = [&](std::array<unsigned, 5> groups, bool ready = false) {
+-            return simulate_chain(groups, rotate, true, false, ready, rolling, pivot, stream);
++            return simulate_chain(std::vector<unsigned>(groups.begin(), groups.end()),
++                                  rotate, true, false, ready, rolling, pivot, stream);
+           };
+           CHECK(run({2953, 2981, 2830, 3271, 2464}));
+           CHECK(run({2953, 2981, 2830, 3271, 2464}, true));
+@@ -1756,7 +1844,8 @@ int main() {
+             }));
+           }
+           const auto run = [&](const std::array<unsigned, 5>& groups, bool ready = false) {
+-            return simulate_chain(groups, false, overlap, gsa8, ready, rolling);
++            return simulate_chain(std::vector<unsigned>(groups.begin(), groups.end()),
++                                  false, overlap, gsa8, ready, rolling);
+           };
+           CHECK(run({0, 0, 0, 0, 0}));
+           CHECK(run({1, 63, 0, 17, 7}));
