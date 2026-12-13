@@ -60,7 +60,7 @@ b16_run_seed_worker() {
     shift 2
     local request="$folder/seed-request" ack="$folder/seed-ack"
     mkfifo "$request" "$ack" || return 1
-    RAGGED_SEED_GUARD_FD=4 B16_SEED_GUARD_WRITE_FD=3 "$@" 3>"$request" 4<"$ack" &
+    B16_OWNED_PEER_PID=${pid:-} RAGGED_SEED_GUARD_FD=4 B16_SEED_GUARD_WRITE_FD=3 "$@" 3>"$request" 4<"$ack" &
     b16_worker_pid=$!
     # Scope both pipe descriptors to the handshake. The caller may already
     # own fd 8 (the Post runner saves its terminal there for archive output).
@@ -124,7 +124,7 @@ b16_run_ccu_worker() {
     shift 5
     local log="$folder/$arm.log" peer_log="$folder/$arm.peer.log" saved="$folder/$arm.attempt1"
     b16_run_seed_worker "$folder" "$seconds" "$@" >"$log" 2>&1 || rc=$?
-    [[ $rc == 1 && ( ${mode:-} == --post-ccu || ${mode:-} == --flow-ccu || ${mode:-} == --scale-ccu ) && -n ${pid:-} &&
+    [[ $rc == 1 && ( ${mode:-} == --post-ccu || ${mode:-} == --flow-ccu || ${mode:-} == --scale-ccu || ${mode:-} == --stream-ccu ) && -n ${pid:-} &&
        ( $arm == historical-ccu || $arm == ccu || $arm == ccu-* ) &&
        ! -e "$folder/$arm.json" && ! -e "$saved.log" && ! -e "$saved.peer.log" ]] || return "$rc"
     # A traceback can include Python source such as "raise RuntimeError(...)".

@@ -10,6 +10,33 @@
 namespace {
 constexpr uint32_t empty = UINT32_MAX;
 
+void CheckPacketOrder() {
+    using namespace lifetch_stripe;
+    constexpr uint32_t width = 7 * 64, capacity = 4 * 8192;
+    constexpr uint64_t tag = 0x504f535400000000ULL;
+    assert(OrderBlock(0, 7, 4) == 0 && OrderBlock(tag, 7, 4) == UINT32_MAX);
+    for (uint32_t block : {1U, 8U}) {
+        assert(OrderBlock(block, 7, 4) == UINT32_MAX);
+        assert(OrderBlock(tag | block, 6, 4) == UINT32_MAX);
+        assert(OrderBlock(tag | block, 7, 3) == UINT32_MAX);
+        assert(OrderBlock(tag | block, 7, 4) == block);
+        // The expected position is the next free slot on this worker.
+        for (uint32_t base = 0; base + width <= capacity; base += width) {
+            uint32_t slot[7]{};
+            for (uint32_t j = 0; j < width; ++j) {
+                const uint32_t w = j / block % 7;
+                assert(PairIndex(base + j, capacity, block) == base + w * 64 + slot[w]++);
+                assert(PairIndex(base + j, capacity, 0) == base + j);
+            }
+            for (auto n : slot) assert(n == 64);
+        }
+        for (uint32_t total = 0; total <= capacity; ++total) {
+            for (uint32_t j = total - total % width; j < total; ++j)
+                assert(PairIndex(j, total, block) == j);
+        }
+    }
+}
+
 void Check(uint32_t workers, const std::vector<uint32_t>& rows) {
     const uint32_t capacity = rows.size() * 8192;
     const auto layout = lifetch_stripe::Make(workers, capacity);
@@ -115,6 +142,7 @@ void Check(uint32_t workers, const std::vector<uint32_t>& rows) {
 }  // namespace
 
 int main() {
+    CheckPacketOrder();
     for (uint32_t workers : {4U, 6U, 7U}) {
         for (uint32_t n = 1; n <= 4; ++n) {
             auto split = [&](uint32_t total) {

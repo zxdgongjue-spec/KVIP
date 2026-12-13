@@ -256,7 +256,7 @@ void CheckPrefillPost(uint32_t workers) {
         dst[i] = cap - 1 - i;
     }
     uint64_t sequence = 0;
-    auto run = [&](uint32_t n, uint64_t bad = UINT64_MAX) {
+    auto run = [&](uint32_t n, uint64_t bad = UINT64_MAX, unsigned block = 0) {
         count = n;
         desc[words] = 0;
         std::fill(status + 6, status + 16, marker);
@@ -270,9 +270,12 @@ void CheckPrefillPost(uint32_t workers) {
         for (unsigned i = 6; i < 16; ++i) assert(!status[i]);
         assert(desc[-1] == marker && desc[words + 1] == marker && status[16] == marker);
         assert(desc[words] == 1 && desc[workers * 144] == (bad == UINT64_MAX ? 1U : 2U));
+        assert(desc[workers * 144 + 1] == (workers == 7 ? block : marker));
+        assert(desc[workers * 144 + 2] == marker);
         std::vector<unsigned> counts(workers);
         for (unsigned i = 0; i < total; ++i) {
-            const unsigned w = i / 64 % workers;
+            const unsigned packet = block && i < total / 448 * 448 ? block : 64;
+            const unsigned w = i / packet % workers;
             const unsigned p = layout.Pair(w, desc[w * 144 + 6], counts[w]++);
             assert(desc[p] == a.output_base + dst[i] * bytes);
             assert(desc[p + 1] == a.registered_remote_base + table[index[i]] - a.remote_region_base + offset[i]);
@@ -288,6 +291,23 @@ void CheckPrefillPost(uint32_t workers) {
         }
     };
     for (uint32_t n : {cap, 14499U, 2953U, 2981U, 2830U, 3271U, 2464U, 0U, 31U}) run(n);
+    for (unsigned block : {1U, 8U}) {
+        a.sequence = 0x504f535400000000ULL | block;
+        if (workers == 7) {
+            for (uint32_t n : {cap, 2953U, 2981U, 2830U, 3271U, 2464U, 0U, 447U, 448U, 449U})
+                run(n, UINT64_MAX, block);
+            a.ready_word = 64;
+            run(448, 0);
+            a.ready_word = 0;
+        } else {
+            run(448, 0);
+        }
+        a.sequence = block;
+        run(448, 0);
+    }
+    a.sequence = 0x504f535400000004ULL;
+    run(448, 0);
+    a.sequence = 0;
     run(cap + 1, 0);
     valid[6] = 0;
     run(14499, 6);

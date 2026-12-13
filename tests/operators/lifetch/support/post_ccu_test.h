@@ -241,9 +241,9 @@ void CheckPostCcu() {
         std::vector<Pair> expected;
         uint64_t address() { return uintptr_t(words.data() + 8); }
     };
-    enum class Fault { None, Binding, Cursor, LastCommit, Poison, Overflow, UnsupportedCarry };
+    enum class Fault { None, Binding, Cursor, LastCommit, Poison, Overflow, UnsupportedCarry, Order };
     auto stripe = [&](unsigned workers, std::vector<uint32_t> counts, bool trace, Fault fault = Fault::None,
-                      Boundary* prev = nullptr, Boundary* next = nullptr) {
+                      Boundary* prev = nullptr, Boundary* next = nullptr, unsigned block = 0) {
         const unsigned rows = counts.size(), stage2 = workers * 144;
         const auto from = prev ? prev->address() : 0ULL;
         const auto to = next ? next->address() : 0ULL;
@@ -259,6 +259,7 @@ void CheckPostCcu() {
         auto binding = gather;
         lease.worker_count = workers;
         lease.pipeline_prime_waves = 1;
+        lease.sequence = block ? 0x504f535400000000ULL | block : 0;
         lease.request_capacity = binding.capacity = rows * limit;
         lease.desc_hbm_bytes = words * 8ULL;
         uint32_t otherCount = 1234;
@@ -363,8 +364,12 @@ void CheckPostCcu() {
             const unsigned header = w * 144, body = stage2 + 8 + w * stride;
             const unsigned sub = body + stride - 144, rem = sub + 104;
             std::vector<uint32_t> list;
-            for (unsigned j = w * 64; j < queue.size(); j += workers * 64)
-                for (unsigned i = 0; i < 64 && j + i < queue.size(); ++i) list.push_back(j + i);
+            for (unsigned base = 0; base < queue.size(); base += workers * 64) {
+                const unsigned packet = block && base + workers * 64 <= queue.size() ? block : 64;
+                for (unsigned j = w * packet; j < workers * 64; j += workers * packet)
+                    for (unsigned i = 0; i < packet && base + j + i < queue.size(); ++i)
+                        list.push_back(base + j + i);
+            }
             std::fill_n(image + header, 8, 0ULL);
             if (list.empty()) continue;
             ++active;
@@ -405,6 +410,7 @@ void CheckPostCcu() {
         for (unsigned i = packed; i < indices.size(); ++i)
             assert(indices[i] == UINT32_MAX && offsets[i] == UINT32_MAX && output[i] == UINT32_MAX);
         image[stage2] = failed ? 2 : 1;
+        if (workers == 7) image[stage2 + 1] = failed ? 0 : block;
         image[words] = 1;
         assert(expected == memory && ready[0] == 1 && ready[1] == status[6]);
         assert(status[0] == kvaf::ccu::kCcuResolveStatusMagic && status[1] == previous + 1);
@@ -442,6 +448,17 @@ void CheckPostCcu() {
         for (unsigned w = 0; w < loads.size(); ++w) loads[w] += desc[144 * w + 6];
     }
     assert((loads == std::array<uint32_t, 7>{2240, 2240, 2133, 2080, 1966, 1920, 1920}));
+    for (unsigned block : {1U, 8U}) {
+        for (unsigned i = 0; i < real.size(); ++i)
+            stripe(7, real[i], i % 2, Fault::None, nullptr, nullptr, block);
+        stripe(7, {limit, limit, limit, limit}, true, Fault::None, nullptr, nullptr, block);
+        stripe(7, {0, 0, 0, 0}, false, Fault::None, nullptr, nullptr, block);
+        stripe(7, {1, 0, 0, 447}, true, Fault::None, nullptr, nullptr, block);
+        stripe(7, real[0], false, Fault::LastCommit, nullptr, nullptr, block);
+        stripe(7, {1, 2, 3}, true, Fault::Order, nullptr, nullptr, block);
+        stripe(6, real[0], false, Fault::Order, nullptr, nullptr, block);
+    }
+    stripe(7, real[0], false, Fault::Order, nullptr, nullptr, 4);
     stripe(7, real[0], false, Fault::UnsupportedCarry, nullptr, &carry[0]);
     const unsigned sent[] = {2688, 3072, 2688, 3456, 2595}, deferred[] = {265, 174, 316, 131};
     for (unsigned i = 0; i < real.size(); ++i) {

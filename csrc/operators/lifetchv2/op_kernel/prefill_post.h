@@ -12,6 +12,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void Build(
     constexpr uint32_t bytes = 656, pageBytes = 128 * bytes;
     const uint32_t tid = AscendC::Simt::GetThreadIdx();
     const uint32_t workers = a->worker_count == 7 ? 7U : 6U;
+    const uint32_t order = lifetch_stripe::OrderBlock(a->sequence, workers, 4);
     const auto layout = lifetch_stripe::Make(workers, kCapacity);
     const uint64_t base = a->desc_hbm_base, size = a->desc_hbm_bytes;
     // SDK and mix_snapshot validate these allocations, including the trailing
@@ -23,7 +24,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void Build(
     const bool validArgs = size >= 8 * layout.Body(workers) && a->wave_reads == 64 &&
         a->worker_count == workers && a->request_capacity == kCapacity &&
         !a->resolver_blocks && !a->profile_enabled && !a->pipeline_stage &&
-        a->pipeline_prime_waves == 1 && !a->ready_word && !a->sequence &&
+        a->pipeline_prime_waves == 1 && !a->ready_word && order != UINT32_MAX &&
         a->token_bytes == bytes && a->tokens_per_block == 128 &&
         a->indices && a->offsets && a->output_indices && a->miss_count &&
         !((a->indices | a->offsets | a->output_indices | a->miss_count) & 3) &&
@@ -52,7 +53,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void Build(
             failed = i;
             break;
         }
-        const uint32_t w = layout.Worker(i), local = layout.Local(i), n = layout.Count(total, w);
+        const uint32_t position = lifetch_stripe::PairIndex(i, total, order);
+        const uint32_t w = layout.Worker(position), local = layout.Local(position), n = layout.Count(total, w);
         const uint32_t word = layout.Pair(w, n, local);
         asc_stwt(desc + word, a->output_base + uint64_t(dst) * bytes);
         asc_stwt(desc + word + 1, a->registered_remote_base + relative + offset);
@@ -92,6 +94,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void Build(
         active += n != 0;
     }
     asc_stwt(desc + stage2, uint64_t(ok ? 1 : 2));
+    if (workers == 7) asc_stwt(desc + stage2 + 1, uint64_t(ok ? order : 0));
     auto status = reinterpret_cast<__gm__ uint64_t*>(a->status_hbm);
     const uint64_t sequence = asc_ldcg(status + 1) + 1;
     asc_stwt(status, uint64_t(kvaf::ccu::kCcuResolveStatusMagic));

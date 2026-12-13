@@ -38,6 +38,43 @@ def test_post_worker_completion_bounds_are_per_stream_and_profile_only(workers):
         read_worker_bounds(copy, args, workers, 1000)
 
 
+@pytest.mark.parametrize("block", [0, 1, 8])
+def test_private_stripe_order_round_trip(block):
+    from b16_ccu_pipeline import MIX_ARGS
+    from v2_bench import apply_post_order, read_post_headers
+
+    status = (ctypes.c_uint64 * 6)(0x4b56414643435552, 11, 0, 0, 448, 7)
+    header = (ctypes.c_uint64 * (7 * 144 + 2))()
+    for i in range(7):
+        header[144 * i + 6] = 64
+    header[-1] = block
+    row = [0] * 12 + [ctypes.addressof(header), ctypes.sizeof(header), ctypes.addressof(status), 0, 0,
+                      32768, 0, 0, 0, 656, 128, 64, 7, 0, 1, 0, 1, 0]
+    blob = bytearray(MIX_ARGS.pack(*row) * 5)
+    apply_post_order(blob, block)
+    leases = list(MIX_ARGS.iter_unpack(blob))
+    row[16] = (0x504F535400000000 | block) if block else 0
+    assert leases == [tuple(row)] * 5
+
+    def copy(dst, capacity, src, size, mode):
+        ctypes.memmove(dst, src, size)
+        return 0
+
+    assert read_post_headers(copy, leases, 7, block) == [
+        dict(sequence=11, reads=448, active_workers=7, worker_reads=[64] * 7, stripe_block=block)] * 5
+    header[-1] = 9
+    with pytest.raises(AssertionError, match="stripe_block"):
+        read_post_headers(copy, leases, 7, block)
+    for index, invalid in ((16, 3), (17, 8192), (24, 6), (25, 2), (29, 1)):
+        bad = row.copy()
+        bad[16] = 0
+        bad[index] = invalid
+        with pytest.raises(ValueError, match="private"):
+            apply_post_order(bytearray(MIX_ARGS.pack(*bad) * 5), block)
+    with pytest.raises(ValueError, match="order"):
+        apply_post_order(blob, 4)
+
+
 @pytest.mark.parametrize("workers", [6, 7])
 def test_read_post_headers_uses_lease_status_and_w64_worker_slots(workers):
     from v2_bench import read_post_headers

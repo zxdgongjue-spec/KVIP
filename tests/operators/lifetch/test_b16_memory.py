@@ -21,6 +21,17 @@ def proc(tmp_path, monkeypatch):
     return root
 
 
+def test_peer_numa_reports_only_largest_anon_mapping(proc, capsys, monkeypatch):
+    monkeypatch.setenv("B16_OWNED_PEER_PID", "123")
+    (proc / "123").mkdir()
+    memory.peer_numa()
+    assert "pages=unknown node_pages=unknown" in capsys.readouterr().out
+    (proc / "123/numa_maps").write_text(
+        "ab10 default anon=17 N0=17\ncd20 default anon=200 N0=55 N1=145\nfe30 default file=other N2=360\n")
+    memory.peer_numa()
+    assert capsys.readouterr().out == "STREAM_PEER_NUMA scope=largest_anon_mapping pages=200 node_pages=N0=55,N1=145\n"
+
+
 def test_worker_mark_only_reads_self_status(proc, capsys):
     (proc / "self/status").write_text("NSpid:\t17\t2\nVmHWM:\t  500 kB\nVmRSS:\t  452 kB\n")
     memory.mark("build")

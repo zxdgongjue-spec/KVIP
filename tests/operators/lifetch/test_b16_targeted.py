@@ -10,7 +10,8 @@ import pytest
 
 from b16_ccu_probe import (FLOW_CCU_ARMS, FLOW_CCU_PREFILLED, MIX_CCU_ARMS, MIX_CCU_PATCHES,
                            POST_CCU_ARMS, POST_CCU_LEGACY_ARMS, POST_CCU_PAIRS, POST_CCU_STRIPED,
-                           SCALE_CCU_ARMS, SCALE_CCU_PREFILLED, Probe, SPLIT_FIRST_ARMS, TARGETED_ARMS,
+                           SCALE_CCU_ARMS, SCALE_CCU_PREFILLED, STREAM_CCU_ARMS, STREAM_CCU_GRID, STREAM_CCU_PREFILLED,
+                           Probe, SPLIT_FIRST_ARMS, TARGETED_ARMS,
                            compare_audit, mix_entries, post_partitions, read_ccu_ready, read_graph_order)
 from b16_targeted_report import targeted_report
 from b16_stage_diagnostics import striped_worker_reads
@@ -43,7 +44,10 @@ def _flow_transport(probe, key):
     result = dict(order=order, delayed_ticks=delayed)
     durations = {"ccu-post6-fastchain": (130, 150), "ccu-post6-flow": (120, 162), "ccu-post6-credit16": (150, 154),
                  "ccu-post6-overlap": (440, 445), "ccu-post6-balance": (416, 442),
-                 "ccu-post7-overlap": (390, 422), "ccu-post7-balance": (377, 399), "ccu-post7-pivot": (365, 374)}[key]
+                 "ccu-post7-overlap": (390, 422), "ccu-post7-balance": (377, 399), "ccu-post7-pivot": (365, 374),
+                 "ccu-post7-stripe1": (355, 382), "ccu-post7-stripe8": (350, 390), "ccu-post7-rolling": (390, 392),
+                 "ccu-post7-stream": (341, 370), "ccu-post7-stream1": (335, 365), "ccu-post7-stream8": (340, 366),
+                 **{k: (325+c+a, 354+c-a) for k, (c, a) in STREAM_CCU_GRID.items()}}[key]
     for letter, mode, duration in zip("AB", ("open", "delayed"), durations):
         starts = [1000000 * (i + 1) for i, item in enumerate(order) if item == letter]
         offsets = delayed if letter == "B" else [0] * 5
@@ -54,7 +58,8 @@ def _flow_transport(probe, key):
 
 
 def targeted_records(monkeypatch, arms=TARGETED_ARMS):
-    scale = arms == SCALE_CCU_ARMS
+    stream = arms == STREAM_CCU_ARMS
+    scale = stream or arms == SCALE_CCU_ARMS
     gated = arms == FLOW_CCU_ARMS or scale
     post = arms == POST_CCU_ARMS or gated
     counts = [2000] * 7 + [499] + [0] * 12
@@ -69,7 +74,9 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
     for i, key in enumerate(arms):
         arm = key.removeprefix("historical-")
         p = Probe(arm)
-        if scale:
+        if stream:
+            p.enable_stream_suite()
+        elif scale:
             p.enable_scale_suite()
         elif gated:
             p.enable_flow_suite()
@@ -109,6 +116,12 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                     if scale:
                         r["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-post-scale"] = "d"*64
                         r["post_pivot"] = p.post_pivot
+                    if stream:
+                        r["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-post-stream"] = "e"*64
+                        r["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-post-tune"] = "9"*64
+                        if p.post_chain:
+                            r.update(post_stream=p.post_stream, stripe_block=p.stripe_block,
+                                     post_credit=p.post_credit, post_ahead=p.post_ahead)
                 r.update(post_chain=p.post_chain, post_rotate=p.post_rotate, combined_reset=p.combined_reset,
                          fast_publish=p.fast_publish, post_aligned=p.post_aligned)
                 if p.prefilled or key == "historical-aiv":
@@ -163,9 +176,13 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                             r["ccu_ready"].update(post_overlap=int(p.post_overlap), post_gsa8=int(p.post_gsa8),
                                                   **mix_entries(True, p.rolling_cke, p.ccu_workers, True,
                                                                 p.post_rotate, p.post_overlap, p.post_gsa8,
-                                                                p.post_pivot))
+                                                                p.post_pivot, p.post_stream,
+                                                                p.post_credit, p.post_ahead))
                             if scale:
                                 r["ccu_ready"].update(post_step=p.post_step, post_pivot=int(p.post_pivot))
+                            if stream:
+                                r["ccu_ready"].update(post_stream=int(p.post_stream), post_credit=p.post_credit,
+                                                      post_ahead=p.post_ahead)
                             if p.prefilled:
                                 r["graph_order"].update(mix_leases=15, chain_captures=3)
                         if p.fast_publish:
@@ -174,6 +191,10 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                                 [dict(sequence=step + 3, reads=n, active_workers=min(p.ccu_workers, (n + 63) // 64),
                                       worker_reads=striped_worker_reads(n, p.ccu_workers))
                                  for n in (lengths if step < 10 else [0] * 5)] for step in range(11)]
+                            if stream:
+                                for replay in r["post_headers"]:
+                                    for header in replay:
+                                        header["stripe_block"] = p.stripe_block
                     if p.post_stripe:
                         r["graph_order"]["post_stripe"] = 1
                     for report in r["diagnostic_samples"]:
@@ -209,6 +230,11 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
         if key.endswith("-wide"):
             r["ccu_ready"].update(workers=3, wave_reads=128, sq_wqe_blocks=1024, sq_depth=256, cq_depth=512)
         records[key] = r
+    if stream:
+        records["historical-aiv"]["aiv_budgets"] = dict(
+            order="ABBA" * 5,
+            A=dict(limit=1280, checked=10, cq_completed=[190]*10, **timing_summary([201]*10)),
+            B=dict(limit=896, checked=10, cq_completed=[264]*10, **timing_summary([216]*10)))
     return records
 
 
@@ -820,6 +846,111 @@ def test_scale_rejects_incomplete_or_mismatched_evidence(monkeypatch):
         obj[field] = original
 
 
+def test_stream_report_holds_striping_or_reclamation_fixed(monkeypatch, tmp_path):
+    records = targeted_records(monkeypatch, STREAM_CCU_ARMS)
+    base, one, eight, rolling, stream, stream1, stream8, *grid = STREAM_CCU_PREFILLED
+    assert set(grid) == set(STREAM_CCU_GRID)
+    assert STREAM_CCU_GRID == {f"ccu-post7-c{credit}-a{ahead}": (credit, ahead)
+                               for credit in (8, 16, 32) for ahead in (0, 4, 8, 15) if ahead <= credit and (credit, ahead) != (16, 0)}
+    # A fast outlier wins on the mean alone. It must not pass either target.
+    records[stream8]["timing"] = timing_summary([1] + [201] * 9)
+    pairs = {(one, base), (eight, base), (rolling, base), (stream, rolling), (stream, base),
+             (stream1, one), (stream1, stream), (stream1, base),
+             (stream8, eight), (stream8, stream), (stream8, base)}
+    for key, (credit, ahead) in STREAM_CCU_GRID.items():
+        pairs.update(((key, stream), (key, base)))
+        if credit != 16 and ahead:
+            pairs.update(((key, f"ccu-post7-c{credit}-a0"), (key, f"ccu-post7-c16-a{ahead}")))
+    assert len(pairs) == 41
+    for key, record in records.items():
+        (tmp_path / f"{key}.json").write_text(json.dumps(record))
+    (tmp_path / "stream-ccu").write_text("\n".join(records) + "\n")
+    runner = Path(__file__).with_name("b16_ccu.sh")
+    for command in ("--compare", "--resume"):
+        proc = subprocess.run(["bash", str(runner), command, str(tmp_path)], capture_output=True, text=True,
+                              env=dict(os.environ, PEER_REPLAY_PYTHON=sys.executable))
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.count("STREAM_CCU_REPLAY arm=") == len(STREAM_CCU_ARMS)
+        assert proc.stdout.count("STREAM_CCU_GATE arm=") == len(STREAM_CCU_PREFILLED)
+        assert "limit896_minus_1280_mean_us=+15.00 p50_us=+15.00" in proc.stdout
+        assert proc.stdout.count("STREAM_CCU_STEP arm=") == len(pairs)
+        assert proc.stdout.count("STREAM_CCU_GET_DELTA ") == 2 * len(pairs)
+        for key, ref in pairs:
+            line = next(line for line in proc.stdout.splitlines()
+                        if line.startswith(f"STREAM_CCU_STEP arm={key} reference={ref} "))
+            assert ("beat_aiv=NO beat_all=NO" if key == stream8 else "beat_aiv=YES beat_all=YES") in line
+            for mode in ("open", "delayed"):
+                assert f"STREAM_CCU_GET_DELTA mode={mode} arm={key} reference={ref} " in proc.stdout
+    report = json.loads((tmp_path / "compare.json").read_text())["stream_ccu"]
+    assert tuple(report["timing"]) == STREAM_CCU_ARMS
+    assert report["beats_three_controls"] == [key for key in STREAM_CCU_PREFILLED if key != stream8]
+    assert "flow_get" not in report and "scale_get" not in report
+    for key in STREAM_CCU_PREFILLED:
+        geom = report["geometry"][key]
+        assert geom["min_observed_score_aivs_per_round"] == [64, 48, 48, 48, 48]
+        assert geom["fetch_aivs"] == geom["mix_resolver_aivs"] == 0
+        for info in (report["timelines"][key], geom):
+            assert info["stripe_block"] == {one: 1, eight: 8, stream1: 1, stream8: 8}.get(key, 0)
+            assert info["post_stream"] == int(key in (stream, stream1, stream8, *grid))
+            assert info["rolling_cke"] == int(key in (rolling, stream, stream1, stream8, *grid))
+            assert (info["post_credit"], info["post_ahead"]) == STREAM_CCU_GRID.get(key, (16, 0))
+            assert info["post_step"] == 3
+            assert info["planned_reads_per_worker"] == [2055, 2085, 2112, 2062, 2057, 2080, 2048]
+    for field in ("producer_stages", "producer_comparisons", "comparisons", "first_get_contrasts"):
+        assert all(ref in report[field][key] for key, ref in pairs)
+    control = report["stream_get"]
+    assert control["same_ledger"] and control["same_source"]
+    for mode in ("open", "delayed"):
+        deltas = {(d["candidate"], d["reference"]): d["delta_mean_us"] for d in control["mode_comparisons"][mode]}
+        assert set(deltas) == pairs
+        assert deltas[stream1, one] == (-20 if mode == "open" else -17)
+        assert deltas[stream1, stream] == (-6 if mode == "open" else -5)
+        assert deltas[stream1, base] == (-42 if mode == "open" else -34)
+        assert deltas["ccu-post7-c8-a4", "ccu-post7-c16-a4"] == -8
+        assert deltas["ccu-post7-c8-a4", "ccu-post7-c8-a0"] == (4 if mode == "open" else -4)
+        assert deltas["ccu-post7-c8-a4", stream] == (-4 if mode == "open" else -12)
+
+
+def test_stream_rejects_incomplete_or_mismatched_evidence(monkeypatch):
+    records = targeted_records(monkeypatch, STREAM_CCU_ARMS)
+    audit = compare_audit(list(records.values()), STREAM_CCU_ARMS)
+    base, one, eight, rolling, stream, stream1, stream8 = STREAM_CCU_PREFILLED[:7]
+    point = records["ccu-post7-c8-a4"]
+    with pytest.raises(ValueError, match="complete"):
+        targeted_report(audit, {k: v for k, v in records.items() if k != rolling}, stream_ccu=True)
+    for obj, field, bad, error in (
+            (audit["identity"]["targeted_sdk_patches_sha256"], "kvaf-ccu-post-stream", None, "patch"),
+            (audit["identity"]["targeted_sdk_patches_sha256"], "kvaf-ccu-post-tune", None, "patch"),
+            (records[base], "post_ahead", False, "post_ahead"),
+            (point, "post_credit", 16, "post_credit"),
+            (point, "post_ahead", 0, "post_ahead"),
+            (point["ccu_ready"], "post_credit", None, "READY.post_credit"),
+            (point["ccu_ready"], "post_ahead", 8, "READY.post_ahead"),
+            (point["ccu_ready"], "mix_count", 966, "READY.mix_count"),
+            (records["historical-aiv"]["aiv_budgets"]["B"], "limit", 1280, "AIV budget"),
+            (records[base], "stripe_block", None, "stripe_block"),
+            (records[one], "stripe_block", True, "stripe_block"),
+            (records[eight], "stripe_block", 1, "stripe_block"),
+            (records[one]["post_headers"][3][4], "stripe_block", True, "stripe_block"),
+            (records[stream8]["post_headers"][10][0], "stripe_block", None, "stripe_block"),
+            (records[rolling], "post_stream", True, "post_stream"),
+            (records[stream1], "post_stream", 1, "post_stream"),
+            (records[stream8], "rolling_cke", False, "rolling_cke"),
+            (records[rolling]["ccu_ready"], "post_stream", None, "READY.post_stream"),
+            (records[stream]["ccu_ready"], "post_stream", 0, "READY.post_stream"),
+            (records[stream]["ccu_ready"], "mix_count", 1015, "READY.mix_count"),
+            (records[stream1]["ccu_ready"], "post_step", 1, "READY.post_step"),
+            (records[stream8]["diagnostic_samples"][2], "worker_finish_bound_ticks", [0]*7, "worker completion"),
+            (records[one]["transport_probe"]["delayed"], "ledger_sha256", "6"*64, "ledger"),
+            (records[rolling]["transport_probe"], "open", None, "prefilled")):
+        original = obj.pop(field)
+        if bad is not None:
+            obj[field] = bad
+        with pytest.raises(ValueError, match=error):
+            targeted_report(audit, records, stream_ccu=True)
+        obj[field] = original
+
+
 def test_prefilled_get_requires_paired_byte_evidence(monkeypatch):
     records = targeted_records(monkeypatch, POST_CCU_ARMS)
     def report():
@@ -1039,6 +1170,14 @@ def test_post_ccu_cli_keeps_historical_arms_and_requires_masked_device(monkeypat
         invoke(key, "--flow-ccu")
     assert [("historical-" if a.historical else "") + a.arm for a in calls] == list(FLOW_CCU_ARMS)
     assert all(a.flow_ccu and a.post_ccu for a in calls)
+    calls.clear()
+    for key in STREAM_CCU_ARMS:
+        invoke(key, "--stream-ccu")
+    assert [("historical-" if a.historical else "") + a.arm for a in calls] == list(STREAM_CCU_ARMS)
+    assert all(a.stream_ccu and a.post_ccu for a in calls)
+    with pytest.raises(SystemExit):
+        invoke("ccu-post7-stream8", "--scale-ccu")
+    assert "matching arm" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         invoke("ccu-post6-flow", "--post-ccu")
     assert "matching arm" in capsys.readouterr().err

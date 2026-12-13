@@ -74,10 +74,12 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void GatherAndStripe(
     constexpr uint32_t bytes = 656, pageBytes = 128 * bytes;
     const uint32_t tid = AscendC::Simt::GetThreadIdx();
     const uint32_t workers = a->worker_count;
+    const uint32_t order = lifetch_stripe::OrderBlock(a->sequence, workers, rows);
     const uint64_t group = uint64_t(owner) * g->layerGroups + g->ownerGroup;
     const uint32_t capacity = rows * kFetchRequestsPerRow;
     if (rows > 4 || row >= rows || (workers != 4 && workers != 6 && workers != 7) ||
         ((prevCarry || nextCarry) && (workers != 6 || rows != 4)) ||
+        order == UINT32_MAX || a->ready_word ||
         a->wave_reads != 64 || a->resolver_blocks || a->pipeline_stage ||
         a->pipeline_prime_waves != 1 || a->request_capacity != capacity || g->capacity != capacity ||
         a->token_bytes != bytes || a->tokens_per_block != 128 || !a->address_table || !a->valid_table ||
@@ -170,7 +172,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void GatherAndStripe(
         asc_stcg(reinterpret_cast<__gm__ uint32_t*>(a->indices) + j, index);
         asc_stcg(reinterpret_cast<__gm__ uint32_t*>(a->offsets) + j, offset);
         asc_stcg(reinterpret_cast<__gm__ uint32_t*>(a->output_indices) + j, uint32_t(dst));
-        WriteStripePair(layout, desc, nextCarry, issued, incoming + j,
+        const uint32_t position = lifetch_stripe::PairIndex(incoming + j, issued, order);
+        WriteStripePair(layout, desc, nextCarry, issued, position,
                         a->registered_remote_base + relative + offset, a->output_base + dst * bytes);
     }
     asc_threadfence();
@@ -307,6 +310,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(64) inline void Publish(
     }
     const bool stripe = a->pipeline_prime_waves == 1;
     const uint32_t configured = a->worker_count;
+    const uint32_t order = lifetch_stripe::OrderBlock(a->sequence, configured, rows);
+    ok = ok && (!order || (order != UINT32_MAX && stripe && fastPublish));
     const uint32_t workers = stripe && (configured == 6 || configured == 7) ? configured : kWorkers;
     const auto layout = lifetch_stripe::Make(workers, stripe ? rows * kFetchRequestsPerRow :
                                                         kWorkers * kFetchRequestsPerRow);
@@ -355,6 +360,9 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(64) inline void Publish(
         auto status = reinterpret_cast<__gm__ uint64_t*>(a->status_hbm);
         const uint64_t sequence = asc_ldcg(status + 1) + 1;
         asc_stwt(desc + workers * kPrologue, uint64_t(ok ? 1 : 2));
+        // CCU polls only the first word. The host verifies the order in the
+        // adjacent padding without touching the profiling timestamps.
+        if (workers == 7) asc_stwt(desc + workers * kPrologue + 1, uint64_t(ok ? order : 0));
         asc_stwt(status, uint64_t(kvaf::ccu::kCcuResolveStatusMagic));
         asc_stwt(status + 1, sequence);
         asc_stwt(status + 2, uint64_t(ok ? kvaf::ccu::kCcuResolveOk : kvaf::ccu::kCcuResolveInternalError));

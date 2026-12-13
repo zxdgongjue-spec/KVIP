@@ -31,6 +31,21 @@ def mark(stage):
           f"peak_kib={_number(status, 'VmHWM')} nspid={','.join(ns[1].split()) if ns else UNKNOWN}", flush=True)
 
 
+def peer_numa():
+    """Report the owned peer's largest anonymous mapping, without addresses."""
+    pid = os.getenv("B16_OWNED_PEER_PID", "")
+    largest, nodes = 0, UNKNOWN
+    if re.fullmatch(r"[1-9][0-9]*", pid):
+        for line in _read(PROC / pid / "numa_maps").splitlines():
+            match = re.search(r"\banon=(\d+)\b", line)
+            if not match or int(match[1]) <= largest:
+                continue
+            largest = int(match[1])
+            nodes = ",".join(re.findall(r"\bN\d+=\d+\b", line)) or UNKNOWN
+    print(f"STREAM_PEER_NUMA scope=largest_anon_mapping pages={largest or UNKNOWN} node_pages={nodes}",
+          flush=True)
+
+
 def _cgroup():
     groups = [s.split(":", 2) for s in _read(PROC / "self/cgroup").splitlines()]
     for line in _read(PROC / "self/mountinfo").splitlines():

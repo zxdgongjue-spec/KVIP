@@ -1,11 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Verify observed SDK program settings and capture evidence for the Flow and Scale controls."""
+"""Verify observed SDK program settings and capture evidence for the gated controls."""
 import pytest
 
 from b16_ccu_probe import Probe, read_ccu_ready, read_graph_order
 
 
 PIVOT_INSTRUCTIONS = 1030
+STREAM_INSTRUCTIONS = 966
+STREAM_GRID = {f"ccu-post7-c{c}-a{a}": (c, a)
+               for c in (8, 16, 32) for a in (0, 4, 8, 15) if a <= c and (c, a) != (16, 0)}
+
+
+def _suite_probe(suite, key):
+    probe = Probe(key)
+    if suite == "stream":
+        return probe.enable_stream_suite()
+    return probe.enable_scale_suite() if suite == "scale" else probe.enable_flow_suite()
 
 
 @pytest.mark.parametrize("suite,key,workers,rotate,overlap,gsa8,rolling,count", [
@@ -19,15 +29,27 @@ PIVOT_INSTRUCTIONS = 1030
     ("scale", "ccu-post7-overlap", 7, 0, 1, 0, 0, 1005),
     ("scale", "ccu-post7-balance", 7, 1, 1, 0, 0, 1015),
     ("scale", "ccu-post7-pivot", 7, 1, 1, 0, 0, PIVOT_INSTRUCTIONS),
+    ("stream", "ccu-post7-balance", 7, 1, 1, 0, 0, 1015),
+    ("stream", "ccu-post7-stripe1", 7, 1, 1, 0, 0, 1015),
+    ("stream", "ccu-post7-stripe8", 7, 1, 1, 0, 0, 1015),
+    ("stream", "ccu-post7-rolling", 7, 1, 1, 0, 1, 1027),
+    ("stream", "ccu-post7-stream", 7, 1, 1, 0, 1, STREAM_INSTRUCTIONS),
+    ("stream", "ccu-post7-stream1", 7, 1, 1, 0, 1, STREAM_INSTRUCTIONS),
+    ("stream", "ccu-post7-stream8", 7, 1, 1, 0, 1, STREAM_INSTRUCTIONS),
+    *(("stream", key, 7, 1, 1, 0, 1, 974 if c == 8 else STREAM_INSTRUCTIONS) for key, (c, _) in STREAM_GRID.items()),
 ])
 def test_flow_ready_requires_all_flags_and_correct_entry(tmp_path, suite, key, workers, rotate, overlap, gsa8,
                                                         rolling, count):
-    probe = Probe(key).enable_scale_suite() if suite == "scale" else Probe(key).enable_flow_suite()
+    probe = _suite_probe(suite, key)
     assert probe.ccu_workers == workers
     flags = probe.microcode_flags(False, True)
     scale = {}
-    if suite == "scale":
+    if suite in ("scale", "stream"):
         scale.update(post_step=rotate * (3 if workers == 7 else 1), post_pivot=key == "ccu-post7-pivot")
+    if suite == "stream":
+        credit, ahead = STREAM_GRID.get(key, (16, 0))
+        scale.update(post_stream=key.startswith("ccu-post7-stream") or key in STREAM_GRID,
+                     post_credit=credit, post_ahead=ahead)
     assert flags == dict(rolling_cke=bool(rolling), mix_gate=True, fused_tail=True, post_chain=True,
                          post_rotate=bool(rotate), post_overlap=bool(overlap), post_gsa8=bool(gsa8), **scale)
     log = tmp_path / "flow.log"
@@ -56,10 +78,15 @@ def test_flow_ready_requires_all_flags_and_correct_entry(tmp_path, suite, key, w
     ("flow", "ccu-post6-overlap", 6, 2), ("flow", "ccu-post6-gsa8", 6, 2),
     ("scale", "ccu-post6-overlap", 6, 3), ("scale", "ccu-post6-balance", 6, 3),
     ("scale", "ccu-post7-overlap", 7, 3), ("scale", "ccu-post7-balance", 7, 3), ("scale", "ccu-post7-pivot", 7, 3),
+    ("stream", "ccu-post7-balance", 7, 3), ("stream", "ccu-post7-stripe1", 7, 3), ("stream", "ccu-post7-stripe8", 7, 3),
+    ("stream", "ccu-post7-rolling", 7, 3), ("stream", "ccu-post7-stream", 7, 3),
+    ("stream", "ccu-post7-stream1", 7, 3), ("stream", "ccu-post7-stream8", 7, 3),
+    *(("stream", key, 7, 3) for key in STREAM_GRID),
 ])
 def test_flow_clean_prefill_profile_capture_sequence(tmp_path, suite, key, workers, captures):
-    probe = Probe(key).enable_scale_suite() if suite == "scale" else Probe(key).enable_flow_suite()
-    assert probe.scale_suite == (suite == "scale") and probe.flow_suite == (suite == "flow")
+    probe = _suite_probe(suite, key)
+    assert probe.scale_suite == (suite in ("scale", "stream")) and probe.flow_suite == (suite == "flow")
+    assert probe.stream_suite == (suite == "stream")
     log = tmp_path / "flow.log"
     order = f"[KVAF_CCU] GRAPH_ORDER disjoint_worker_lookahead=1 workers={workers}\n"
     lease = f"[KVAF_CCU] GRAPH_MIX resolver_blocks=0 workers={workers} wave_reads=64 stripe=1\n"

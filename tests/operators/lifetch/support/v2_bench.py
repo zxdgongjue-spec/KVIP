@@ -42,7 +42,21 @@ def read_worker_bounds(copy, lease, workers, origin):
     return [t - origin for t in stamps]
 
 
-def read_post_headers(copy, leases, workers=6):
+def apply_post_order(blob, stripe_block):
+    """Tag the validated private Post copy. Never mutate the SDK's lease."""
+    from b16_ccu_pipeline import MIX_ARGS
+    if type(stripe_block) is not int or stripe_block not in (0, 1, 8) or len(blob) != 5 * MIX_ARGS.size:
+        raise ValueError("Invalid Post order or group count")
+    for args in MIX_ARGS.iter_unpack(blob):
+        if (args[16] or args[17] != 32768 or args[21:26] != (656, 128, 64, 7, 0)
+                or args[27:] != (0, 1, 0)):
+            raise ValueError("Post order requires a private seven-worker W64 lease")
+    if stripe_block:
+        for i in range(5):
+            struct.pack_into("<Q", blob, i * MIX_ARGS.size + 16 * 8, 0x504F535400000000 | stripe_block)
+
+
+def read_post_headers(copy, leases, workers=6, stripe_block=None):
     """Inspect the published headers after the end event. Retain only counts and sequences."""
     def words(address, count):
         buf = (ctypes.c_uint64 * count)()
@@ -60,9 +74,14 @@ def read_post_headers(copy, leases, workers=6):
         magic, sequence, error, _, reads, active = words(lease[14], 6)
         if magic != 0x4b56414643435552 or error or not sequence:
             raise AssertionError("Missing or failed Post CCU publication")
-        headers = words(lease[12], workers * 144)
+        end = workers * 144
+        headers = words(lease[12], end + (2 if stripe_block is not None else 0))
         result.append(dict(sequence=sequence, reads=reads, active_workers=active,
-                           worker_reads=headers[6::144]))
+                           worker_reads=headers[6:end:144]))
+        if stripe_block is not None:
+            if workers != 7 or headers[end + 1] != stripe_block:
+                raise AssertionError("Device reported the wrong Post stripe_block")
+            result[-1]["stripe_block"] = headers[end + 1]
     return result
 
 
@@ -474,6 +493,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 raise ValueError("The B16 CPU Pull seed requires replay pages")
             upload_replay_pages(torch, kvaf, runtime, stream, device, page_count,
                                 block_bytes, replay_pages.page_payload)
+            if getattr(probe, "stream_suite", False):
+                from b16_memory import peer_numa
+                peer_numa()
         else:
             upload_kv_pages(runtime, stream, page_count, block_bytes, source_batch)
         return runtime.prepare_access_table(list(range(page_count)))
@@ -723,6 +745,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         ready_addresses = []
         using_prepared = False
         post_leases = None
+        stripe_block = probe.stripe_block if post_chain and getattr(probe, "stream_suite", False) else None
         if prepared:
             if (expanded.addresses.element_size() != 8 or expanded.valid.element_size() != 1
                     or not expanded.addresses.is_contiguous() or not expanded.valid.is_contiguous()
@@ -900,6 +923,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 plans = gather_plans
             blob = pipeline.mix_snapshot([plan.columns for plan in plans], profiling=profiling,
                                          post_aligned=post_aligned)
+            if stripe_block is not None:
+                if not fast_publish or post_aligned or ccu_workers != 7:
+                    raise ValueError("Unsupported Post distribution")
+                apply_post_order(blob, stripe_block)
             if post_chain and fast_publish:
                 post_leases = list(MIX_ARGS.iter_unpack(blob))
             host_args = torch.from_numpy(np.frombuffer(blob, dtype=np.int64))
@@ -1112,21 +1139,23 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
         previous_queues = read_fetch_queues() if probe is not None and not export_plan else None
 
-        def check_probe_step(step):
+        def check_probe_step(step, inspector=probe):
             nonlocal previous_queues
+            completed = None
             check_ccu_leases()
             counts = check_status("retained replay" if step is None else f"probe replay {step + 1}")
             if previous_queues is not None:
                 current_queues = read_fetch_queues()
                 probe.check_fetch_queues(previous_queues, current_queues, sum(counts))
+                completed = sum(row[3] - old[3] for row, old in zip(current_queues, previous_queues))
                 previous_queues = current_queues
             if export_plan:
                 validate_gather(counts)
                 if post_leases is not None:
                     from b16_ccu_probe import check_post_headers
-                    published_headers = read_post_headers(copy, post_leases, ccu_workers)
+                    published_headers = read_post_headers(copy, post_leases, ccu_workers, stripe_block)
                     previous = probe.post_headers[-1] if probe.post_headers else None
-                    check_post_headers(published_headers, previous, counts, post_aligned, ccu_workers)
+                    check_post_headers(published_headers, previous, counts, post_aligned, ccu_workers, stripe_block)
                     probe.post_headers.append(published_headers)
                 published = post_state[:, 26, 1:4].cpu().numpy()
                 for plan in gather_plans:
@@ -1136,8 +1165,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             picked = logical_out.cpu()[ordered].reshape(batch, QUERIES, TOPK) if service_output else selected.cpu()
             placed = lru_out.cpu()[ordered].reshape(batch, QUERIES, TOPK) if service_output else slots.cpu()
             replay.validate_topk(picked.numpy())
-            probe.check_replay(step, picked, placed, mapping, inverse, output, counts,
-                               payload, physical_slots, torch, resident)
+            inspector.check_replay(step, picked, placed, mapping, inverse, output, counts,
+                                   payload, physical_slots, torch, resident)
+            return completed
 
         times = replay_graph_samples(torch, graph, stream, reset, config.iterations,
                                      validate_step=check_probe_step if probe is not None else None)
@@ -1160,6 +1190,14 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             validate_gather(retained)
             if probe is not None:
                 check_probe_step(None)
+        # Keep the primary ten samples and the all-hit replay untouched. Only
+        # the extra control varies credits, then restores the original binding.
+        if getattr(probe, "stream_suite", False) and not export_plan:
+            from b16_transport_probe import measure_aiv_budgets
+            limited = fetch.bind(torch, resources, output, 896, config.fetch_pipeline_depth,
+                                 config.fetch_submit_gap_ticks)
+            probe.aiv_budgets = measure_aiv_budgets(
+                torch, graph, stream, reset, fetch_binding, limited, probe, check_probe_step)
         if getattr(probe, "collect_diagnostics", False):
             from b16_stage_diagnostics import diagnostic_report, print_diagnostic
 
@@ -1259,6 +1297,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                                 raise RuntimeError(f"CCU prefill launch failed ({rc}), groups={groups}")
                             stream.synchronize()
                             check_ccu_leases()
+                            if stripe_block is not None:
+                                from b16_ccu_probe import check_post_headers
+                                frozen_headers = read_post_headers(copy, post_leases, ccu_workers, stripe_block)
+                                check_post_headers(frozen_headers, None, counts, False, ccu_workers, stripe_block)
                             control = measure_prefilled_post(
                                 torch, graph, stream, output, lengths, counts, frozen, check_ccu_leases,
                                 config.warmup, config.iterations, gate_control=gate_control)

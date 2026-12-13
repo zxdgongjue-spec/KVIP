@@ -192,6 +192,52 @@ GATE_DELAY_TICKS = (0, 53801, 108004, 157542, 209415)
 GATE_ORDER = "ABBA" * 5
 
 
+def measure_aiv_budgets(torch, graph, stream, reset, binding, limited, probe, check):
+    """Measure sensitivity to the configured Fetch limit on the original AIV graph."""
+    from b16_ccu_probe import CALLS, compare_outputs
+    from reporting import timing_summary
+
+    # FetchBindings packs the jetty count and credit budget in word 11.
+    # Reject a change to any other field, especially a queue pointer or depth.
+    original = binding.clone()
+    full, small = original.cpu().tolist(), limited.cpu().tolist()
+    if (len(full) != 13 or full[11] != ((1280 << 32) | 1) or full[12] >> 32 != 4 or
+            small != full[:11] + [(896 << 32) | 1] + full[12:] or not probe.retained):
+        raise ValueError("AIV budget control requires the checked 1280-credit Fetch graph")
+    observed = {key: type(probe)("aiv") for key in "AB"}
+    checkpoints = []
+
+    def prepare():
+        reset()
+        binding.copy_(original if GATE_ORDER[len(checkpoints)] == "A" else limited)
+
+    def validate(step):
+        inspector = observed[GATE_ORDER[step]]
+        checkpoints.append(check(len(inspector.checks), inspector))
+
+    try:
+        times = replay_graph_samples(torch, graph, stream, prepare, len(GATE_ORDER), validate_step=validate)
+    finally:
+        binding.copy_(original)
+        stream.synchronize()
+    if len(times) != len(GATE_ORDER) or len(checkpoints) != len(times):
+        raise ValueError("Incomplete AIV budget control")
+
+    def evidence(p):
+        return dict(arm="aiv", checked=p.checks, query_evidence=p.query_evidence, cache_evidence=p.cache_evidence)
+
+    result = dict(order=GATE_ORDER)
+    for key, budget in (("A", 1280), ("B", 896)):
+        inspector = observed[key]
+        if len(inspector.checks) != CALLS or any(c["counts"] != probe.checks[0]["counts"] for c in inspector.checks):
+            raise AssertionError("AIV budget changed the GET list counts")
+        compare_outputs(evidence(probe), evidence(inspector))
+        indices = [i for i, mode in enumerate(GATE_ORDER) if mode == key]
+        result[key] = dict(limit=budget, checked=CALLS, cq_completed=[checkpoints[i] for i in indices],
+                           **timing_summary([times[i] for i in indices]))
+    return result
+
+
 def check_gate_stamps(ticks, first_done, delayed):
     """Bound issue times using the completion of the first uncached write."""
     if (not isinstance(ticks, list) or len(ticks) != 5 or type(delayed) is not bool or

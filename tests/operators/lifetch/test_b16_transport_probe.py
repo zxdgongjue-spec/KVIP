@@ -6,10 +6,64 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-torch = pytest.importorskip("torch")
 
 from b16_transport_probe import _capture_samples, _device_requests, _freeze, _profile, run_frozen_transport_probe
 from workloads import BLOCK, TOKEN_BYTES
+
+torch = pytest.importorskip("torch")
+
+
+def test_paired_budget_control_reuses_graph_and_restores_original_binding(monkeypatch):
+    from b16_ccu_probe import Probe
+    from b16_transport_probe import measure_aiv_budgets
+
+    def add_evidence(inspector):
+        inspector.checks.append(dict(counts=[20], result_sha256="a" * 64))
+        inspector.query_evidence.append([[]])
+        inspector.cache_evidence.append(["b" * 64])
+
+    primary = Probe("aiv")
+    primary.retained = True
+    for _ in range(10):
+        add_evidence(primary)
+    binding = torch.tensor([0] * 11 + [(1280 << 32) | 1, (4 << 32) | 4096])
+    full = binding.clone()
+    limited = binding.clone()
+    limited[11] = (896 << 32) | 1
+    queue = SimpleNamespace(synchronize=lambda: None)
+    seen = []
+
+    def replay(_, graph, stream, prepare, n, *, validate_step):
+        assert graph == "original" and n == 20
+        for i in range(n):
+            prepare()
+            seen.append(binding[11].item() >> 32)
+            validate_step(i)
+        return [20 if budget == 1280 else 30 for budget in seen]
+
+    def check(step, inspector):
+        assert inspector is not primary and len(inspector.checks) == step
+        add_evidence(inspector)
+        return 7
+
+    monkeypatch.setattr("b16_transport_probe.replay_graph_samples", replay)
+    args = (torch, "original", queue, lambda: None, binding, limited, primary)
+    result = measure_aiv_budgets(*args, check)
+    assert seen == [1280, 896, 896, 1280] * 5
+    assert result["A"]["mean_us"] == 20 and result["B"]["mean_us"] == 30
+    assert torch.equal(binding, full) and len(primary.checks) == 10
+
+    def fail(step, inspector):
+        if step == 1:
+            raise RuntimeError("stop in B")
+        return check(step, inspector)
+
+    with pytest.raises(RuntimeError, match="stop in B"):
+        measure_aiv_budgets(*args, fail)
+    assert torch.equal(binding, full)
+    limited[0] = 1
+    with pytest.raises(ValueError, match="1280-credit"):
+        measure_aiv_budgets(*args, check)
 
 
 class Graph:

@@ -13,7 +13,7 @@ import pytest
 GUARD = Path(__file__).parent / "support/b16_seed_guard.sh"
 
 
-@pytest.mark.parametrize("legacy,mode", [(True, "post-ccu"), (False, "post-ccu"), (False, "flow-ccu"), (False, "scale-ccu")])
+@pytest.mark.parametrize("legacy,mode", [(True, "post-ccu"), (False, "post-ccu"), (False, "flow-ccu"), (False, "scale-ccu"), (False, "stream-ccu")])
 def test_archive_existing_post_run_without_device_or_recomparison(tmp_path, legacy, mode):
     from b16_ccu_probe import FOCUSED_SUITES, POST_CCU_LEGACY_ARMS
 
@@ -22,8 +22,13 @@ def test_archive_existing_post_run_without_device_or_recomparison(tmp_path, lega
     run.mkdir()
     arms = POST_CCU_LEGACY_ARMS if legacy else FOCUSED_SUITES[mode]
     files = {mode, "compare.json", "run.log", "trace.json", *(arm + ".json" for arm in arms)}
+    if mode == "stream-ccu":
+        (run / "confirm").mkdir()
+        files.update({"confirm/selected", f"confirm/{arms[-1]}.json", "confirm/historical-aiv.json"})
     for name in files | {"post6-get.npz", "peer.log"}:
         (run / name).write_text("{}")
+    if mode == "stream-ccu":
+        (run / "confirm/selected").write_text(arms[-1] + "\n")
     (run / mode).write_text("" if legacy else "\n".join(arms) + "\n")
     (run / "run.log").write_text("COMPLETE RUN_LOG=original\n8: Bad file descriptor\nFAILED stage=compare rc=1\n")
     env = dict(os.environ, PEER_G2_WORK=str(tmp_path), PEER_REPLAY_PYTHON="/bin/false")
@@ -297,7 +302,7 @@ b16_run_ccu_worker . 0 "$arm" service 1234 ignored || rc=$?
     assert not list(tmp_path.glob("*.attempt1.*"))
 
 
-@pytest.mark.parametrize("scope", ["per_arm", "shared_run", "external", "targeted", "split-first", "mix-ccu", "post-ccu", "flow-ccu", "scale-ccu"])
+@pytest.mark.parametrize("scope", ["per_arm", "shared_run", "external", "targeted", "split-first", "mix-ccu", "post-ccu", "flow-ccu", "scale-ccu", "stream-ccu"])
 def test_runner_connects_all_arms_to_same_address_and_correct_process(tmp_path, scope):
     runner = GUARD.parent.parent / "b16_ccu.sh"
     source = runner.read_text()
@@ -323,26 +328,37 @@ if sys.argv[1] == "run":
     assert sys.argv[sys.argv.index("--physical-device")+1] == "4"
     print("ACTIVE_NPU=4 logical_device=0 free_GiB=91.01")
     output = Path(sys.argv[sys.argv.index("--out") + 1])
-    if set(sys.argv).intersection(("--post-ccu", "--flow-ccu", "--scale-ccu")) and output.stem == "historical-ccu" and not output.with_suffix(".attempt1.log").exists():
+    if set(sys.argv).intersection(("--post-ccu", "--flow-ccu", "--scale-ccu", "--stream-ccu")) and output.stem == "historical-ccu" and not output.with_suffix(".attempt1.log").exists():
         print(os.environ["ROLLBACK"])
         raise RuntimeError(os.environ["TASK_KILL"].split(": ", 1)[1])
     output.write_text(json.dumps(dict(address=address, pid=peer_pid, seed="--cpu-pull-seed" in sys.argv,
                                       targeted="--targeted" in sys.argv, split="--split-first" in sys.argv,
                                       mix="--mix-ccu" in sys.argv, post="--post-ccu" in sys.argv, flow="--flow-ccu" in sys.argv,
-                                      scale="--scale-ccu" in sys.argv,
+                                      scale="--scale-ccu" in sys.argv, stream="--stream-ccu" in sys.argv,
                                       historical="--historical" in sys.argv)))
     print("FIXTURE_DDR_READY backend=cpu_pull pages=1 source_closed=1")
     print("OPERATOR arm=aiv")
     print("RESULT arm=aiv")
     print("LIFetchV2 library=fixture")
     print("CAPTURE arm=aiv")
+    if "--stream-ccu" in sys.argv and output.stem == "historical-aiv":
+        (output.parent / "post6-get.npz").write_text("ledger")
+elif sys.argv[1] == "compare-stream-ccu":
+    output = Path(sys.argv[sys.argv.index("--out") + 1])
+    choice = "ccu-post7-c8-a4"
+    dest = output.parent / "confirm"
+    if dest.exists():
+        assert (dest / "selected").read_text().strip() == choice
+        assert (dest / (choice + ".json")).exists() and (dest / "historical-aiv.json").exists()
+        print("STREAM_CCU_CONFIRM arm=" + choice)
+    output.write_text(json.dumps(dict(stream_ccu=dict(tuning=dict(selected=choice)))))
 """)
     script = """
 set -Eeuo pipefail
 source "$guard"
 optimized_arms=(historical-aiv aiv)
 standard_arms=(aiv ccu)
-""" + suites + "\nstage=peer\n" + peer_and_workers
+""" + suites + "\ngated_run=0\n" + source.split("\ngated_run=0\n", 1)[1].split("\nmkdir", 1)[0] + "\nstage=peer\n" + peer_and_workers
     env = dict(os.environ, guard=str(GUARD), support=str(GUARD.parent), work=str(tmp_path), src=str(tmp_path / "sdk"),
                repo=str(runner.parents[3]), run=str(run), py=sys.executable, probe=str(probe),
                snapshot="x", revision="test", card="4", cpu_pull_seed="ON" if isolated else "OFF",
@@ -359,16 +375,22 @@ standard_arms=(aiv ccu)
         assert external.stderr.readline().startswith("[KVAF_CPU] LISTEN ")
         env["KVAF_CPU_SERVICE_ADDR"] = f"127.0.0.1:{port}"
     try:
-        result = subprocess.run(["bash", "-c", script], env=env, timeout=12, text=True, capture_output=True)
+        result = subprocess.run(["bash", "-c", script], env=env, timeout=30, text=True, capture_output=True)
         assert result.returncode == 0, result.stdout + result.stderr
         files = ("aiv", "ccu") if scope == "shared_run" else ("historical-aiv", "aiv")
         if scope in FOCUSED_SUITES:
             files = FOCUSED_SUITES[scope]
             assert (run / scope).is_file() and not (run / "optimized").exists()
         records = [json.loads((run / f"{name}.json").read_text()) for name in files]
-        assert result.stdout.count("ACTIVE_NPU=4 logical_device=0 free_GiB=91.01") == len(files)
-        assert result.stdout.count("CCU_INIT_RETRY arm=historical-ccu ") == int(scope in ("post-ccu", "flow-ccu", "scale-ccu"))
-        assert result.stdout.count("HOST_MEMORY scope=cgroup ") == (len(files) if scope in ("post-ccu", "flow-ccu", "scale-ccu") else 0)
+        runs = len(files) + (2 if scope == "stream-ccu" else 0)
+        if scope == "stream-ccu":
+            assert "STREAM_CCU_CONFIRM arm=ccu-post7-c8-a4" in result.stdout
+            assert (run / "confirm/post6-get.npz").read_text() == "ledger"
+            assert [line.split()[1] for line in result.stdout.splitlines() if line.startswith("RUN arm=")][-2:] == [
+                "arm=ccu-post7-c8-a4", "arm=historical-aiv"]
+        assert result.stdout.count("ACTIVE_NPU=4 logical_device=0 free_GiB=91.01") == runs
+        assert result.stdout.count("CCU_INIT_RETRY arm=historical-ccu ") == int(scope in ("post-ccu", "flow-ccu", "scale-ccu", "stream-ccu"))
+        assert result.stdout.count("HOST_MEMORY scope=cgroup ") == (runs if scope in ("post-ccu", "flow-ccu", "scale-ccu", "stream-ccu") else 0)
         first = records[0]
         assert len({r["address"] for r in records}) == 1
         pids = {r["pid"] for r in records}
@@ -376,7 +398,7 @@ standard_arms=(aiv ccu)
         assert all(r["seed"] == isolated and r["targeted"] == (scope == "targeted")
                    and r["split"] == (scope == "split-first") and r["mix"] == (scope == "mix-ccu")
                    and r["post"] == (scope == "post-ccu") and r["flow"] == (scope == "flow-ccu")
-                   and r["scale"] == (scope == "scale-ccu")
+                   and r["scale"] == (scope == "scale-ccu") and r["stream"] == (scope == "stream-ccu")
                    and r["historical"] == name.startswith("historical-") for r, name in zip(records, files))
         assert f"PEER_SETUP scope={'per_arm' if isolated else scope} address={first['address']}" in result.stdout
         if external:
