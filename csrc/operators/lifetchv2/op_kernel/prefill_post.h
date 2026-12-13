@@ -25,6 +25,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void Build(
         a->worker_count == workers && a->request_capacity == kCapacity &&
         !a->resolver_blocks && !a->profile_enabled && !a->pipeline_stage &&
         a->pipeline_prime_waves == 1 && !a->ready_word && order != UINT32_MAX &&
+        // This control has neither the staged release nor a quota cursor.
+        !lifetch_stripe::StagedOrder(order) &&
         a->token_bytes == bytes && a->tokens_per_block == 128 &&
         a->indices && a->offsets && a->output_indices && a->miss_count &&
         !((a->indices | a->offsets | a->output_indices | a->miss_count) & 3) &&

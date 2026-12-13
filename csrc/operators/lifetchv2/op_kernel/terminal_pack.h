@@ -1,6 +1,9 @@
 #pragma once
 
 using namespace AscendC;
+#if defined(LIFETCH_V2_MIX_CCU)
+#include "post_pack_address.h"
+#endif
 
 // V1 pack ABI. Each request owns the original claim and mapping flag lines.
 constexpr uint32_t kCursorLine = 28;
@@ -12,7 +15,13 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
  __gm__ uint32_t* mapping, __ubuf__ uint32_t* ids, __ubuf__ uint32_t* counter,
  __gm__ uint32_t* cursor, __gm__ uint32_t* lru, uint32_t slotCapacity, uint32_t resident,
  __gm__ uint32_t* changes, __gm__ uint32_t* changeSlots,
- __gm__ uint32_t* flags) {
+ __gm__ uint32_t* flags
+#if defined(LIFETCH_V2_MIX_CCU)
+ , const __gm__ kvaf::ccu::CcuResolveArgs* lease, const __gm__ lifetchv2::GatherBindings* gather,
+ __gm__ uint64_t* addresses, uint32_t owner, uint64_t outputBase, uint32_t step,
+ __ubuf__ uint32_t* localSlots
+#endif
+ ) {
  constexpr uint32_t generation = 1;
  const uint32_t tid=threadIdx.x,lane=tid%32;
  if(tid>=2 && tid<9 && tid!=5)counter[tid]=0;
@@ -83,6 +92,26 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void PackUniqueLocal(
   }
   asc_threadfence();asc_threadfence_block();if(!lane)*reinterpret_cast<__ubuf__ volatile uint32_t*>(counter+2+tid/32)=1;
  }
+#if defined(LIFETCH_V2_MIX_CCU)
+ else if (lease) {
+    // Warp zero has consumed all input tokens before publishing counter[2].
+    // The 13 other warps resolve the packed slice while warps 0..2 install
+    // the mappings. An expanded LRU is resolved again from the final list.
+    uint32_t ready;
+    do {
+        ready = asc_ballot(*reinterpret_cast<__ubuf__ volatile uint32_t*>(counter + 2) == 1);
+    } while (ready != UINT32_MAX);
+    asc_threadfence_block();
+    const uint32_t n = counter[0], first = counter[1];
+    for (uint32_t i = tid - 96; i < n; i += 416) {
+        if (first + i >= slotCapacity) continue;
+        const uint32_t physical = asc_ldcg(lru + first + i);
+        if (physical < resident && !post_pack::Resolve(lease, gather, addresses, owner, outputBase,
+            step, ids[i], physical, reinterpret_cast<__ubuf__ uint64_t*>(input) + 2 * i, localSlots + i))
+            asc_atomic_or(counter + 8, uint32_t(lifetchv2::LiduStatus::InvalidTransportAddress));
+    }
+ }
+#endif
  asc_syncthreads();
  if(tid<32){uint32_t ready;
   do{ready=asc_ballot(lane>=4 || asc_ldcg(flags+kMappingFlags+lane)>=generation);}while(ready!=UINT32_MAX);

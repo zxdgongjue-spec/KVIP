@@ -3,8 +3,8 @@
 from statistics import mean, median
 
 from b16_cause_report import _checked_timing, _delta
-from b16_stage_diagnostics import compare_producer_stages, post_worker_reads, striped_worker_reads
-from b16_ccu_probe import (BANK_CCU_PREFILLED, CALLS, FLOW_CCU_PATCH, FLOW_CCU_PREFILLED, FOCUSED_SUITES, MIX_CCU_PATCHES,
+from b16_stage_diagnostics import compare_producer_stages, fast_worker_reads, post_worker_reads, striped_worker_reads
+from b16_ccu_probe import (BANK_CCU_PREFILLED, CALLS, FAST_CCU_PATCH, FLOW_CCU_PATCH, FLOW_CCU_PREFILLED, FOCUSED_SUITES, MIX_CCU_PATCHES,
                            POST_CCU_LEGACY_ARMS, POST_CCU_PAIRS, POST_CCU_PREFILLED, POST_CCU_STRIPED,
                            SCALE_CCU_PATCH, SCALE_CCU_PREFILLED, STREAM_CCU_GRID, STREAM_CCU_PATCH,
                            STREAM_CCU_PREFILLED, STREAM_CCU_TUNE_PATCH, STRIPE_CCU_PREFILLED,
@@ -145,7 +145,8 @@ def _trace_samples(key, record, counts, probe):
                 stage_end = node["resolver_stage1_end_tick"]
                 expected_workers = min(probe.ccu_workers, (node["reads"] + probe.wave_reads - 1) // probe.wave_reads)
                 if probe.post_ccu:
-                    loads = (striped_worker_reads(reads, probe.ccu_workers) if aligned is not None else
+                    loads = (fast_worker_reads(aligned, begin // 4) if probe.post_alignment == 128 else
+                             striped_worker_reads(reads, probe.ccu_workers) if aligned is not None else
                              post_worker_reads(counts[begin:end], probe.ccu_workers, probe.post_stripe))
                     if probe.post_rotate:
                         # The mission keeps its own channel and Xns. Only the
@@ -178,6 +179,19 @@ def _trace_samples(key, record, counts, probe):
                                 or [max(row) for row in lanes] != pack):
                             raise ValueError(f"{key}: invalid striped Post descriptor times at rows [{begin},{end})")
                         item["post_descriptor_q_ticks"] = lanes
+                    if probe.post_prefetch:
+                        for name in ("post_commit_q_ticks", "post_ub_packed_q"):
+                            matrix = node.get(name)
+                            bound = start if name == "post_commit_q_ticks" else 1
+                            if (not isinstance(matrix, list) or len(matrix) != 4
+                                    or any(not isinstance(row, list) or len(row) != 4
+                                           or any(type(v) is not int or not 0 <= v <= bound for v in row)
+                                           for row in matrix)):
+                                raise ValueError(f"{key}: invalid {name} at rows [{begin},{end})")
+                            item[name] = matrix
+                        if release != start or max(map(max, item["post_commit_q_ticks"])) != start:
+                            raise ValueError(f"{key}: invalid latest Fast Post vote at rows [{begin},{end})")
+                        item["post_ub_hits"] = sum(map(sum, item["post_ub_packed_q"]))
                     prior = observed[-1]["done_bound_cycle"] - origin if observed else 0
                     if finish < prior or (not probe.worker_lookahead
                                           and node.get("consumer_eligible_tick") != max(prior, stage_end)):
@@ -312,16 +326,17 @@ def _join_slot_intervals(replays):
 
 
 def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_ccu=False,
-                    flow_ccu=False, scale_ccu=False, stream_ccu=False, stripe_ccu=False, bank_ccu=False):
+                    flow_ccu=False, scale_ccu=False, stream_ccu=False, stripe_ccu=False, bank_ccu=False,
+                    fast_ccu=False):
     suite = "split-first" if split_first else "targeted"
-    stripe_ccu = stripe_ccu or bank_ccu
+    stripe_ccu = stripe_ccu or bank_ccu or fast_ccu
     stream_ccu = stream_ccu or stripe_ccu
     worker_bounds = scale_ccu or stream_ccu
     gated = flow_ccu or worker_bounds
     if gated:
         suite = "stream-ccu" if stream_ccu else "scale-ccu" if scale_ccu else "flow-ccu"
         if stripe_ccu:
-            suite = "bank-ccu" if bank_ccu else "stripe-ccu"
+            suite = "fast-ccu" if fast_ccu else "bank-ccu" if bank_ccu else "stripe-ccu"
         post_ccu = True
     elif mix_ccu or post_ccu:
         suite = "post-ccu" if post_ccu else "mix-ccu"
@@ -337,8 +352,13 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
             arms = POST_CCU_LEGACY_ARMS
         elif records.keys() != set(arms):
             raise ValueError("Expected a complete current or legacy Post CCU suite")
-    candidates = arms[3:]
-    if gated:
+    controls = arms[:1] if fast_ccu else arms[:3]
+    candidates = arms[len(controls):]
+    if fast_ccu:
+        # The three seven-worker graphs share one historical AIV reference.
+        # Compare both new paths to bank896, then isolate the 128 cursor.
+        post_refs = {key: candidates[:i] for i, key in enumerate(candidates)}
+    elif gated:
         get_key, prefilled, post_refs = _GATED_SUITES[suite]
     else:
         post_refs = {key: _post_references(key) for key in candidates}
@@ -369,6 +389,8 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         flags.append("post_pivot")
     if stream_ccu:
         expected_patches.update((STREAM_CCU_PATCH, STREAM_CCU_TUNE_PATCH))
+    if fast_ccu:
+        expected_patches.add(FAST_CCU_PATCH)
     if set(patches) != expected_patches or not all(map(is_digest, patches.values())):
         raise ValueError("Targeted SDK patch digests are missing or invalid")
     counts = records["historical-aiv"]["checked"][0]["counts"]
@@ -378,7 +400,11 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
     for key in arms:
         record = records[key]
         settings = Probe(record["arm"])
-        if stream_ccu:
+        if fast_ccu:
+            settings.enable_fast_suite()
+            if any(record.get(k) is not None for k in ("aiv_budgets", "producer_only", "transport_probe")):
+                raise ValueError(f"{key}: unexpected separate control in fast CCU measurement")
+        elif stream_ccu:
             settings.enable_stream_suite()
         elif scale_ccu:
             settings.enable_scale_suite()
@@ -425,7 +451,10 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
                 microcode.update(mix_entries(settings.fused_tail, settings.rolling_cke, settings.ccu_workers,
                                             settings.post_chain, settings.post_rotate,
                                             settings.post_overlap, settings.post_gsa8, settings.post_pivot,
-                                            settings.post_stream, settings.post_credit, settings.post_ahead))
+                                            settings.post_stream, settings.post_credit, settings.post_ahead,
+                                            settings.post_prefetch))
+            if fast_ccu:
+                microcode["static_instructions"] = microcode["mix_start"] + settings.ccu_workers * microcode["mix_count"]
             for field, required in microcode.items():
                 if type(ready.get(field)) is not int or ready[field] != int(required):
                     raise ValueError(f"{key}: READY.{field} does not match the requested microcode")
@@ -437,14 +466,14 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         profiles[key] = _trace_samples(key, record, counts, settings)
         if mix_suite:
             geometry[key] = _mix_geometry(record, settings)
-            if bank_ccu and settings.post_chain:
+            if (bank_ccu or fast_ccu) and settings.post_chain:
                 geometry[key].update(post_alignment=settings.post_alignment,
                                      early_post=int(bool(settings.stripe_block & 0x100)))
 
     stage_comparisons = {}
     for key in candidates:
         stage_comparisons[key] = {}
-        producer_refs = ["historical-aiv", "ccu-lookahead4"]
+        producer_refs = ["historical-aiv"] if fast_ccu else ["historical-aiv", "ccu-lookahead4"]
         if post_ccu:
             producer_refs.extend(post_refs[key])
         elif mix_ccu and key.startswith("ccu-mix4"):
@@ -454,7 +483,7 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         for ref in producer_refs:
             try:
                 base, candidate = records[ref]["diagnostic_samples"], records[key]["diagnostic_samples"]
-                shifted = bank_ccu and geometry[key]["early_post"] != geometry[ref].get("early_post", 0)
+                shifted = (bank_ccu or fast_ccu) and geometry[key]["early_post"] != geometry[ref].get("early_post", 0)
                 if shifted:
                     base, candidate = _join_slot_intervals(base), _join_slot_intervals(candidate)
                 stages = compare_producer_stages(base, candidate)
@@ -487,6 +516,11 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
                 summaries[key]["resolver_scope"] = records[key]["diagnostic_samples"][0]["get_nodes"][0]["resolver_scope"]
             if records[key].get("post_ccu"):
                 groups = list(zip(*(sample["nodes"] for sample in samples)))
+                if fast_ccu and ready["post_prefetch"]:
+                    summaries[key]["ub_packed_queries_per_replay"] = [
+                        sum(n["post_ub_hits"] for n in s["nodes"]) for s in samples]
+                    summaries[key]["ub_packed_queries_per_group_over_5_replays"] = [
+                        sum(n["post_ub_hits"] for n in g) for g in groups]
                 # Rows and Q lanes run in parallel. Never add up their times.
                 summaries[key]["median_max_row_pack_ticks_per_group"] = [
                     median(max(n["post_descriptor_ticks"]) for n in g) for g in groups]
@@ -539,7 +573,9 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
                             order = layout["stripe_block"]
                             layout.update(direct_join=int(records[key]["direct_join"]), packet=order & 15,
                                           ragged=int(bool(order & 16)), fused_publish=int(bool(order & 32)))
-                        if bank_ccu:
+                        if fast_ccu:
+                            layout.update(post_prefetch=ready["post_prefetch"])
+                        if bank_ccu or fast_ccu:
                             layout.update(post_alignment=geometry[key]["post_alignment"],
                                           early_post=geometry[key]["early_post"],
                                           **_bank_profile(loads, bounds, ready["wave_reads"]))
@@ -570,7 +606,7 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
     comparisons = {}
     for key in candidates:
         # Include the same microcode's two-lane reference when Post resolves in place.
-        refs = list(arms[:3])
+        refs = list(controls)
         if mix_ccu:
             refs = arms[:arms.index(key)]
         elif post_ccu:
@@ -585,12 +621,14 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
             refs += ["ccu-split-first4", "ccu-rolling4"]
         comparisons[key] = {ref: _delta(timing[ref], timing[key], ref, key) for ref in refs}
     winners = [key for key, refs in comparisons.items()
-               if all(refs[ref]["direction"] == "faster" for ref in arms[:3])]
+               if all(refs[ref]["direction"] == "faster" for ref in controls)]
     result = dict(timing=timing, comparisons=comparisons, beats_three_controls=winners,
                 clock="AscendC GetSystemCycle", diagnostic_samples=profiles, timelines=summaries, producer_stages=stage_comparisons,
                 timestamp_scope="Stage1 starts after the ready observation in the early-wait arms. "
                                 "GET completion is a join bound. Individual worker start cycles are unavailable.")
-    if stream_ccu:
+    if fast_ccu:
+        result["beats_aiv"] = result.pop("beats_three_controls")
+    elif stream_ccu:
         result["aiv_budgets"] = _aiv_budget_report(records["historical-aiv"])
     if worker_bounds:
         # Heavy, untimed validation separates samples 2..10 from the initial
@@ -603,9 +641,9 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         result["timestamp_scope"] = ("For MIX, Stage1 covers the leader's ready observation through full resolution. "
                                      "GET completion is an AIV join stamp and may include AIV scheduling delay.")
     if post_ccu:
-        if gated:
+        if gated and not fast_ccu:
             result[get_key] = _flow_get(records, counts, prefilled, post_refs, bank_ccu=bank_ccu)
-        else:
+        elif not gated:
             result["prefilled_get"] = _prefilled_get(records, counts)
         if "ccu-post6-align" in records:
             # Changing the cuts changes worker assignment. Compare each
@@ -620,7 +658,7 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
                                       "row publication to publishing the CCU header. Per-row descriptor "
                                       "generation is inside Post and precedes this interval. Chained groups "
                                       "share only a final join bound. No intermediate completion is measured.")
-        if bank_ccu:
+        if bank_ccu or fast_ccu:
             result["timestamp_scope"] += (" Early Post descriptor generation includes slot emission, so isolated "
                                           "LIDU times cannot be compared across modes. Odd wave counts include "
                                           "partial waves. Last-finish counts include ties between worker bounds.")
@@ -631,6 +669,14 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
                 faster = delta["direction"] == "faster"
                 pairs[key] = dict(**delta, beats_two_resolvers=faster, beats_pair_and_controls=faster and key in winners)
             result["post_pairs"] = pairs
+    if fast_ccu:
+        result["timestamp_scope"] = (
+            "The bank896 reference uses the original Q1 publication. For fast896 and fast128 any Q lane "
+            "can publish. Stage1 spans the latest of 16 commit entry stamps through the stamp preceding "
+            "the final gate release. Q1 gather is local and slot emission is inside descriptor generation. "
+            "Compare LIDU and plan together across protocols. Only the final join and worker observer bounds "
+            "are measured. Per-group GET completions and worker starts are unavailable.")
+        return result
     if split_first or mix_suite:
         # Contrast independent same-card traces using device deltas within each
         # replay. The clean mean/P50 comparisons above use a separate event graph.
@@ -870,6 +916,11 @@ def _print_flow_get(control, prefix):
 def print_targeted_report(report):
     prefix = "POST_CCU" if "post_pairs" in report else ("MIX_CCU" if "geometry" in report else "SPLIT_FIRST")
     gated_get = None
+    if "beats_aiv" in report:
+        prefix = "FAST_CCU"
+        print("FAST_CCU_SCOPE fast_group_start=latest_commit_entry "
+              "prefetch_header_end=before_final_gate_release prefetch_q1_gather=local_interval "
+              "last_finish=observer_bounds post_comparison=combined_lidu_and_plan")
     for suite, (name, _, _) in _GATED_SUITES.items():
         if name in report:
             prefix = suite.replace("-", "_").upper()
@@ -989,5 +1040,9 @@ def print_targeted_report(report):
                   f"candidate_minus_aiv_p50_us={aiv['delta_p50_us']:+.2f} "
                   f"beat_aiv={'YES' if step['beats_aiv'] else 'NO'} "
                   f"beat_all={'YES' if step['beats_three_controls'] else 'NO'}")
+    if "beats_aiv" in report:
+        print("TARGET metric=mean_and_p50 references=historical-aiv beat_aiv="
+              + (",".join(report["beats_aiv"]) or "NONE") + " reads=14499 logical_output_match=MATCH correctness=PASS")
+        return
     print("TARGET metric=mean_and_p50 references=historical-aiv,historical-ccu,ccu-lookahead4 beat_all="
           + (",".join(report["beats_three_controls"]) or "NONE") + " reads=14499 logical_output_match=MATCH correctness=PASS")

@@ -102,23 +102,28 @@ BANK_ORDERS.update(dict.fromkeys(BANK_GRID, BANK_LAYOUTS["bank896"]))
 BANK_STREAM = {**{k: (16, 8) for k in BANK_ORDERS if k.endswith("-c16-a8")}, **BANK_GRID}
 BANK_CCU_PREFILLED = ("ccu-post7-join-full", "ccu-post7-full-c16-a8", *BANK_ORDERS)
 BANK_CCU_ARMS = (*TARGETED_ARMS[:3], *BANK_CCU_PREFILLED)
-POST_ORDERS = {**STREAM_CCU_BLOCKS, **STRIPE_CCU_ORDERS, **BANK_ORDERS}
-POST_TUNING = {**STREAM_CCU_GRID, **STRIPE_CCU_GRID, **BANK_STREAM}
+FAST_CCU_PATCH = "kvaf-ccu-post-prefetch"
+FAST_ORDERS = {"ccu-post7-fast896-c16-a15": 0x3B1, "ccu-post7-fast128-c16-a15": 0x331}
+FAST_CCU_ARMS = ("historical-aiv", "ccu-post7-bank896-c16-a15", *FAST_ORDERS)
+POST_ORDERS = {**STREAM_CCU_BLOCKS, **STRIPE_CCU_ORDERS, **BANK_ORDERS, **FAST_ORDERS}
+POST_TUNING = {**STREAM_CCU_GRID, **STRIPE_CCU_GRID, **BANK_STREAM, **dict.fromkeys(FAST_ORDERS, (16, 15))}
 POST_OPTIMIZED_CHAINS = (*FLOW_CCU_CANDIDATES, *SCALE_CCU_CANDIDATES, *STREAM_CCU_CANDIDATES,
-                         *STRIPE_CCU_ORDERS, *BANK_ORDERS)
+                         *STRIPE_CCU_ORDERS, *BANK_ORDERS, *FAST_ORDERS)
 FOCUSED_SUITES = {"targeted": TARGETED_ARMS, "split-first": SPLIT_FIRST_ARMS,
                   "mix-ccu": MIX_CCU_ARMS, "post-ccu": POST_CCU_ARMS, "flow-ccu": FLOW_CCU_ARMS,
                   "scale-ccu": SCALE_CCU_ARMS, "stream-ccu": STREAM_CCU_ARMS, "stripe-ccu": STRIPE_CCU_ARMS,
-                  "bank-ccu": BANK_CCU_ARMS}
+                  "bank-ccu": BANK_CCU_ARMS, "fast-ccu": FAST_CCU_ARMS}
 CALLS = 10
 QUERY_DIGEST_FIELDS = ("selected_sha256", "logical_kv_sha256", "topk_order_sha256", "physical_slots_sha256")
 
 
 def post_alignment_for_order(order):
     if type(order) is int:
+        if order == 0x331:
+            return 128
         if order in (0, 1, 8, 17, 33, 49, 0x131):
             return 0
-        if order in (0x71, 0xB1, 0xF1, 0x171, 0x1B1, 0x1F1):
+        if order in (0x71, 0xB1, 0xF1, 0x171, 0x1B1, 0x1F1, 0x3B1):
             return {0x71: 448, 0xB1: 896, 0xF1: 64}[order & 255]
     raise ValueError(f"Invalid Post order {order}")
 
@@ -127,7 +132,7 @@ def post_partitions(counts, alignment=384):
     """Keep the public ledger intact and carry only a short suffix between leases."""
     if len(counts) != 20 or any(n < 0 for n in counts):
         raise ValueError("Expected twenty Post row counts")
-    if type(alignment) is not int or alignment not in (64, 384, 448, 896):
+    if type(alignment) is not int or alignment not in (64, 128, 384, 448, 896):
         raise ValueError("Invalid Post alignment")
     stride = alignment
     cuts = [0] + [sum(counts[:i]) // stride * stride for i in range(4, 20, 4)] + [sum(counts)]
@@ -139,7 +144,7 @@ def post_partitions(counts, alignment=384):
 
 def check_post_headers(groups, previous, counts, aligned, workers=6, stripe_block=None):
     """Check header ownership and fresh device sequence on each clean and retained replay."""
-    from b16_stage_diagnostics import striped_worker_reads
+    from b16_stage_diagnostics import fast_worker_reads, striped_worker_reads
     width = post_alignment_for_order(stripe_block) if stripe_block is not None else 0
     if workers not in (6, 7) or (workers == 7 and bool(width) != aligned):
         raise ValueError("Invalid worker count for Post CCU publication")
@@ -151,7 +156,7 @@ def check_post_headers(groups, previous, counts, aligned, workers=6, stripe_bloc
                                          group["stripe_block"] != stripe_block):
             raise ValueError(f"Unexpected Post stripe_block at group {i + 1}")
         seq = group.get("sequence")
-        loads = striped_worker_reads(length, workers)
+        loads = (fast_worker_reads(lengths, i) if width == 128 else striped_worker_reads(length, workers))
         if (type(seq) is not int or seq <= 0 or (previous and seq != previous[i]["sequence"] + 1)
                 or group.get("reads") != length or group.get("worker_reads") != loads
                 or group.get("active_workers") != sum(n > 0 for n in loads)):
@@ -256,19 +261,21 @@ class Probe:
         self.split_first = arm in ("ccu-split-first4", "ccu-split-first4-rolling")
         self.post_stripe = arm in (*POST_CCU_STRIPED, *POST_OPTIMIZED_CHAINS)
         self.post_chain = arm in (*POST_CCU_CHAIN, *POST_OPTIMIZED_CHAINS)
-        self.post_overlap = arm in (*SCALE_CCU_PREFILLED, *STREAM_CCU_CANDIDATES, *STRIPE_CCU_ORDERS, *BANK_ORDERS,
+        self.post_overlap = arm in (*SCALE_CCU_PREFILLED, *STREAM_CCU_CANDIDATES, *STRIPE_CCU_ORDERS, *BANK_ORDERS, *FAST_ORDERS,
                                     "ccu-post6-flow", "ccu-post6-credit16")
         self.post_gsa8 = arm in ("ccu-post6-gsa8", "ccu-post6-flow", "ccu-post6-credit16")
         self.flow_suite = False
         self.scale_suite = False
         self.stream_suite = False
+        self.fast_suite = False
+        self.post_prefetch = arm in FAST_ORDERS
         self.post_stream = arm in STREAM_CCU_CARRY or arm in POST_TUNING
         self.post_credit, self.post_ahead = POST_TUNING.get(arm, (16, 0))
         self.stripe_block = POST_ORDERS.get(arm, 0)
-        self.direct_join = arm in STRIPE_JOIN_ORDERS or arm in BANK_ORDERS
+        self.direct_join = arm in STRIPE_JOIN_ORDERS or arm in BANK_ORDERS or arm in FAST_ORDERS
         self.post_pivot = arm == "ccu-post7-pivot"
         self.post_rotate = arm in ("ccu-post6-rotate", "ccu-post6-balance", "ccu-post7-pivot",
-                                   *STREAM_CCU_PREFILLED, *STRIPE_CCU_ORDERS, *BANK_ORDERS)
+                                   *STREAM_CCU_PREFILLED, *STRIPE_CCU_ORDERS, *BANK_ORDERS, *FAST_ORDERS)
         self.combined_reset = self.post_chain and arm != "ccu-post6-chain"
         self.prefilled = arm in POST_CCU_PREFILLED
         self.prefill_whole = arm == POST_CCU_PREFILLED[0]
@@ -281,7 +288,7 @@ class Probe:
         self.fused_tail = self.post_ccu or arm in POST_CCU_PAIRS.values()
         self.rolling_cke = arm in ("ccu-rolling4", "ccu-split-first4-rolling", "ccu-mix4-tail-rolling",
                                     "ccu-post4-tail-rolling", "ccu-post6-credit16", "ccu-post7-rolling",
-                                    *STREAM_CCU_CARRY, *STRIPE_CCU_GRID, *BANK_STREAM)
+                                    *STREAM_CCU_CARRY, *POST_TUNING)
         self.persistent = single_mix or arm in SPLIT_FIRST_CANDIDATES or self.mix_ccu
         self.prepared_addresses = arm in OPTIMIZED_GROUPS and arm.startswith("ccu-prepared")
         self.early_resolver_wait = arm in ("ccu-early4", "ccu-early-worker4", "ccu-early-worker4-wide")
@@ -289,7 +296,7 @@ class Probe:
                                         "ccu-post4-stream", *POST_CCU_SIX, *POST_OPTIMIZED_CHAINS)
         wide = arm == "ccu-early-worker4-wide"
         six = arm in ("ccu-persistent4-w6", *POST_CCU_SIX, *FLOW_CCU_CANDIDATES, "ccu-post6-balance")
-        seven = arm in (*SCALE_CCU_SEVEN, *STREAM_CCU_CANDIDATES, *STRIPE_CCU_ORDERS, *BANK_ORDERS)
+        seven = arm in (*SCALE_CCU_SEVEN, *STREAM_CCU_CANDIDATES, *STRIPE_CCU_ORDERS, *BANK_ORDERS, *FAST_ORDERS)
         self.ccu_workers = 7 if seven else (6 if six else (3 if wide else 4))
         self.post_step = (3 if self.ccu_workers == 7 else 1) if self.post_rotate else 0
         self.wave_reads = 128 if wide else (32 if arm == "ccu-wave32" else 64)
@@ -339,6 +346,12 @@ class Probe:
         self.prefilled = self.arm in (*STREAM_CCU_PREFILLED, *STRIPE_CCU_ORDERS, *BANK_ORDERS)
         return self
 
+    def enable_fast_suite(self):
+        self.enable_stream_suite()
+        self.fast_suite = True
+        self.prefilled = False
+        return self
+
     def microcode_flags(self, split_suite, mix_suite):
         flags = {}
         if split_suite or mix_suite:
@@ -353,6 +366,8 @@ class Probe:
                 flags.update(post_step=self.post_step, post_pivot=self.post_pivot)
             if self.stream_suite:
                 flags.update(post_stream=self.post_stream, post_credit=self.post_credit, post_ahead=self.post_ahead)
+            if self.fast_suite:
+                flags.update(post_prefetch=self.post_prefetch)
         return flags
 
     def export_ranges(self, batch):
@@ -461,7 +476,7 @@ def operator_files_digest(checkout):
     return digest.hexdigest()
 
 
-def prepare_audit(directory, repo=ROOT, *, targeted=False):
+def prepare_audit(directory, repo=ROOT, *, targeted=False, fast_ccu=False):
     """Export exact operator trees once, including for a depth-one B16 checkout."""
     directory = Path(directory).resolve()
     directory.mkdir(exist_ok=False, parents=True)
@@ -470,6 +485,8 @@ def prepare_audit(directory, repo=ROOT, *, targeted=False):
 
     current = git(repo, "rev-parse", "HEAD")
     historical = {k: HISTORICAL[k] for k in ("aiv", "ccu")} if targeted else HISTORICAL
+    if fast_ccu:
+        historical = {"aiv": HISTORICAL["aiv"]}
     revisions = dict.fromkeys([current, *(rev for rev, _ in historical.values())])
     missing = [rev for rev in revisions if subprocess.run(
         ["git", "-C", str(repo), "cat-file", "-e", rev + "^{commit}"], stderr=subprocess.DEVNULL).returncode]
@@ -521,7 +538,7 @@ def audit_builder(directory, arm, historical):
     return module.build_libraries, directory / "build" / rev, source, index["current"]
 
 
-def prebuild_post(directory, build_dir, soc):
+def prebuild_post(directory, build_dir, soc, *, fast_ccu=False):
     """Finish cold builds before any worker imports torch or opens the peer."""
     from kvip.runtime.build import kvaf_build_paths
 
@@ -529,6 +546,8 @@ def prebuild_post(directory, build_dir, soc):
     directory = directory.resolve()
     records = {}
     for arm, historical in (("aiv", True), ("ccu", True), ("ccu-post4-tail", False)):
+        if fast_ccu and historical and arm == "ccu":
+            continue
         build, cache, source, _ = audit_builder(directory, arm, historical)
         revision = source["revision"]
         print(f"PREBUILD revision={revision} soc={soc} jobs=1 directory={cache}", flush=True)
@@ -561,7 +580,8 @@ READY_FIELDS = ("mode", "resolver", *READY_NUMBERS)
 
 
 def mix_entries(fused_tail, rolling_cke, workers=4, post_chain=False, post_rotate=False,
-                post_overlap=False, post_gsa8=False, post_pivot=False, post_stream=False, post_credit=16, post_ahead=0):
+                post_overlap=False, post_gsa8=False, post_pivot=False, post_stream=False, post_credit=16, post_ahead=0,
+                post_prefetch=False):
     # Ordinary 64-read workers precede the graph-only MIX entries.
     count = (956 if fused_tail else 607) + 16 * int(rolling_cke) + 14 * int(post_chain)
     # GSA8 reorders existing loads. Credit16 carries the two banks with a single live flag.
@@ -577,12 +597,17 @@ def mix_entries(fused_tail, rolling_cke, workers=4, post_chain=False, post_rotat
             raise ValueError("Unsupported CCU stream entry")
         # One initial seed and one final drain for all five groups.
         count = 974 if post_credit == 8 else 966
+    if post_prefetch:
+        if (workers != 7 or not post_chain or not post_rotate or not post_overlap or post_gsa8 or post_pivot
+                or not fused_tail or rolling_cke != post_stream):
+            raise ValueError("Unsupported Post prefetch program")
+        count += 21
     return dict(ordinary_count=600, mix_start=600 * workers, mix_count=count)
 
 
 def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None, mix_gate=None, fused_tail=None,
                    post_chain=None, post_rotate=None, post_overlap=None, post_gsa8=None, post_step=None, post_pivot=None,
-                   post_stream=None, post_credit=None, post_ahead=None, physical_device=None):
+                   post_stream=None, post_credit=None, post_ahead=None, physical_device=None, post_prefetch=None):
     observed = None
     with log.open(errors="replace") as stream:
         for number, line in enumerate(stream, 1):
@@ -609,7 +634,8 @@ def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None, mix_gate=None, fused
                                    ("post_chain", post_chain), ("post_rotate", post_rotate),
                                    ("post_overlap", post_overlap), ("post_gsa8", post_gsa8), ("post_step", post_step),
                                    ("post_pivot", post_pivot), ("post_stream", post_stream),
-                                   ("post_credit", post_credit), ("post_ahead", post_ahead)):
+                                   ("post_credit", post_credit), ("post_ahead", post_ahead),
+                                   ("post_prefetch", post_prefetch)):
                 if expected is None:
                     continue
                 if fields.get(name) != str(int(expected)):
@@ -619,7 +645,9 @@ def read_ccu_ready(log, key, *, uses_ccu, rolling_cke=None, mix_gate=None, fused
                 entries = mix_entries(fused_tail, rolling_cke, current["workers"], bool(post_chain),
                                       bool(post_rotate), bool(post_overlap), bool(post_gsa8), bool(post_pivot),
                                       bool(post_stream), 16 if post_credit is None else post_credit,
-                                      0 if post_ahead is None else post_ahead)
+                                      0 if post_ahead is None else post_ahead, bool(post_prefetch))
+                if post_prefetch is not None:
+                    entries["static_instructions"] = entries["mix_start"] + current["workers"] * entries["mix_count"]
                 for name, expected in entries.items():
                     if fields.get(name) != str(expected):
                         raise ValueError(f"{key}: READY.{name}={fields.get(name)!r}, expected {expected} at {log}:{number}")
@@ -781,8 +809,12 @@ def run_case(args):
         probe.enable_flow_suite()
     if getattr(args, "scale_ccu", False):
         probe.enable_scale_suite()
-    if getattr(args, "stream_ccu", False):
+    if getattr(args, "fast_ccu", False):
+        probe.enable_fast_suite()
+    elif getattr(args, "stream_ccu", False):
         probe.enable_stream_suite()
+    if probe.fast_suite:
+        os.environ["KVAF_CCU_POST_PREFETCH"] = str(int(probe.post_prefetch))
     os.environ["KVAF_CCU_POST_STREAM"] = str(int(probe.post_stream))
     os.environ["KVAF_CCU_POST_CREDIT"] = str(probe.post_credit)
     os.environ["KVAF_CCU_POST_AHEAD"] = str(probe.post_ahead)
@@ -794,7 +826,7 @@ def run_case(args):
     os.environ["KVAF_CCU_POST_STRIPE"] = str(int(probe.post_stripe))
     os.environ["KVAF_CCU_POST_CHAIN"] = str(int(probe.post_chain))
     os.environ["KVAF_CCU_POST_ROTATE"] = str(int(probe.post_rotate))
-    if probe.prefilled or (args.post_ccu and args.arm == "aiv"):
+    if probe.prefilled or (args.post_ccu and args.arm == "aiv" and not probe.fast_suite):
         probe.post_ledger = args.out.parent / "post6-get.npz"
     if args.arm in (*POST_CCU_SIX, *POST_OPTIMIZED_CHAINS):
         # Compare the same token mode. The chained SQE has a single descriptor token.
@@ -886,6 +918,8 @@ def run_case(args):
             if probe.stream_suite:
                 ccu_patches.extend((STREAM_CCU_PATCH, STREAM_CCU_TUNE_PATCH))
                 harness_files += ("b16_ccu_tuning.py",)
+            if probe.fast_suite:
+                ccu_patches.append(FAST_CCU_PATCH)
             if args.post_ccu:
                 harness_files += ("b16_post_inputs.py", "b16_memory.py")
             identity["targeted_sdk_patches_sha256"] = {
@@ -919,7 +953,7 @@ def run_case(args):
                              post_credit=probe.post_credit, post_ahead=probe.post_ahead)
                 if args.stripe_ccu:
                     extra["direct_join"] = probe.captured_direct_join
-            if probe.stream_suite and args.arm == "aiv":
+            if probe.stream_suite and not probe.fast_suite and args.arm == "aiv":
                 extra["aiv_budgets"] = probe.aiv_budgets
             if probe.post_chain and probe.fast_publish:
                 extra["post_headers"] = probe.post_headers
@@ -1095,10 +1129,18 @@ def compare_audit(records, expected_arms=AUDIT_ARMS):
     if len(records) != len(expected_arms) or set(by_key) != set(expected_arms):
         raise ValueError(f"Expected audit arms {list(expected_arms)}, got {list(by_key)}")
     old_aiv = by_key["historical-aiv"]
+    fast = expected_arms == FAST_CCU_ARMS
+    if fast and tuple(by_key) != FAST_CCU_ARMS:
+        raise ValueError("Expected ordered fast CCU audit arms")
     current = next(by_key[key] for key in expected_arms if not key.startswith("historical-"))
     reference_source = current["operator_source"]
     if reference_source["revision"] != current["identity"]["harness_revision"]:
         raise ValueError("Current operator was not built from the audit harness revision")
+    # Fast comparisons pin the W64 and queue geometry directly, without
+    # building or executing the old CCU operator.
+    reference_ready = (dict(wave_reads=64, sq_wqe_blocks=512, sq_depth=128, cq_depth=256,
+                            workers=7, aiv_cores=2, mode="loop", resolver="aiv", pipeline=1, prime_waves=8)
+                       if fast else by_key["historical-ccu"].get("ccu_ready"))
     timings, outputs, binaries = {}, {}, {}
     for key in expected_arms:
         record = by_key[key]
@@ -1117,7 +1159,7 @@ def compare_audit(records, expected_arms=AUDIT_ARMS):
             if not is_digest(record["identity"][name]):
                 raise ValueError(f"{key}: invalid identity.{name}")
         validate_schedule(record)
-        validate_audit_ready(record, by_key["historical-ccu"].get("ccu_ready"))
+        validate_audit_ready(record, reference_ready)
         timings[key] = validate_record(record, old_aiv, different_operator=True)
         outputs[key] = compare_outputs(old_aiv, record)
         binaries[key] = dict(**source, library_sha256=binary, library_path=record.get("operator_library_path"))
@@ -1129,19 +1171,20 @@ def compare_audit(records, expected_arms=AUDIT_ARMS):
         before_after[arm] = {metric: dict(before=before[metric], after=after[metric],
                                           saved=before[metric] - after[metric]) for metric in ("mean_us", "p50_us")}
     target = {}
+    baselines = ("aiv",) if fast else ("aiv", "ccu")
     for arm in (key for key in expected_arms if not key.startswith("historical-")):
         deltas = {baseline: {metric: timings["historical-" + baseline][metric] - timings[arm][metric]
-                             for metric in ("mean_us", "p50_us")} for baseline in ("aiv", "ccu")}
+                             for metric in ("mean_us", "p50_us")} for baseline in baselines}
         target[arm] = deltas
     wins = {baseline: [arm for arm, vs in target.items() if arm != "aiv"
-                       and all(delta > 0 for delta in vs[baseline].values())] for baseline in ("aiv", "ccu")}
-    beats = [arm for arm in wins["aiv"] if arm in wins["ccu"]]
+                       and all(delta > 0 for delta in vs[baseline].values())] for baseline in baselines}
+    ccu_wins = {} if fast else dict(beat_historical_ccu=wins["ccu"],
+                                    beat_both_historical_baselines=[arm for arm in wins["aiv"] if arm in wins["ccu"]])
     identity = {k: v for k, v in old_aiv["identity"].items() if k != "library_sha256"}
     return dict(correctness="PASS", logical_output_match="MATCH", timing=timings, identity=identity,
                 reads=old_aiv["reads"], operators=binaries, output_checks=outputs, before_after=before_after,
                 ccu_ready={key: by_key[key]["ccu_ready"] for key in expected_arms if by_key[key]["arm"] != "aiv"},
-                target_deltas=target, beat_historical_aiv=wins["aiv"], beat_historical_ccu=wins["ccu"],
-                beat_both_historical_baselines=beats)
+                target_deltas=target, beat_historical_aiv=wins["aiv"], **ccu_wins)
 
 
 def main():
@@ -1174,10 +1217,12 @@ def main():
     prepare = sub.add_parser("prepare-audit")
     prepare.add_argument("directory", type=Path)
     prepare.add_argument("--targeted", action="store_true")
+    prepare.add_argument("--fast-ccu", action="store_true")
     prebuild = sub.add_parser("prebuild-post")
     prebuild.add_argument("directory", type=Path)
     prebuild.add_argument("build_dir", type=Path)
     prebuild.add_argument("soc")
+    prebuild.add_argument("--fast-ccu", action="store_true")
     audit = sub.add_parser("compare-audit")
     audit.add_argument("records", type=Path, nargs=len(AUDIT_ARMS))
     audit.add_argument("--out", type=Path, required=True)
@@ -1203,10 +1248,10 @@ def main():
         focused.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "prebuild-post":
-        prebuild_post(args.directory, args.build_dir, args.soc)
+        prebuild_post(args.directory, args.build_dir, args.soc, fast_ccu=args.fast_ccu)
         return
     if args.command == "prepare-audit":
-        print(f"AUDIT_SOURCE current={prepare_audit(args.directory, targeted=args.targeted)} directory={args.directory}")
+        print(f"AUDIT_SOURCE current={prepare_audit(args.directory, targeted=args.targeted, fast_ccu=args.fast_ccu)} directory={args.directory}")
         return
     if args.command == "run":
         key = ("historical-" if args.historical else "") + args.arm
@@ -1214,9 +1259,11 @@ def main():
             if getattr(args, name.replace("-", "_")) and (key not in arms or not args.persistent_suite
                                                          or not args.audit_root or not args.audit_log):
                 parser.error(f"--{name} requires a matching arm, --persistent-suite, --audit-root and --audit-log")
-        if args.arm in BANK_ORDERS and not args.bank_ccu:
+        if args.arm in BANK_ORDERS and not (args.bank_ccu or args.fast_ccu):
             parser.error("Bank candidates require --bank-ccu")
-        if args.bank_ccu:
+        if args.arm in FAST_ORDERS and not args.fast_ccu:
+            parser.error("Fast candidates require --fast-ccu")
+        if args.bank_ccu or args.fast_ccu:
             args.stripe_ccu = True
         if args.arm in STRIPE_CCU_ORDERS and not args.stripe_ccu:
             parser.error("Stripe candidates require --stripe-ccu")
@@ -1264,13 +1311,14 @@ def main():
                                      split_first=suite_name == "split-first", mix_ccu=suite_name == "mix-ccu",
                                      post_ccu=suite_name == "post-ccu", flow_ccu=suite_name == "flow-ccu",
                                      scale_ccu=suite_name == "scale-ccu", stream_ccu=suite_name == "stream-ccu",
-                                     stripe_ccu=suite_name == "stripe-ccu", bank_ccu=suite_name == "bank-ccu")
-            if suite_name in ("stream-ccu", "stripe-ccu", "bank-ccu"):
+                                     stripe_ccu=suite_name == "stripe-ccu", bank_ccu=suite_name == "bank-ccu",
+                                     fast_ccu=suite_name == "fast-ccu")
+            if suite_name in ("stream-ccu", "stripe-ccu", "bank-ccu", "fast-ccu"):
                 from b16_ccu_tuning import print_tuning, tune
                 report["tuning"] = tune(report, {r["audit_key"]: r for r in records}, args.out.parent / "confirm")
             atomic_json(args.out, {"audit": result, suite_name.replace("-", "_"): report})
             print_targeted_report(report)
-            if suite_name in ("stream-ccu", "stripe-ccu", "bank-ccu"):
+            if suite_name in ("stream-ccu", "stripe-ccu", "bank-ccu", "fast-ccu"):
                 print_tuning(report["tuning"])
             return
         if args.command in ("compare-persistent", "compare-optimized"):

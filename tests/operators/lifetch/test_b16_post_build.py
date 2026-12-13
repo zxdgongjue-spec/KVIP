@@ -77,6 +77,91 @@ def test_post_cli_builds_three_sources_serially_and_reuses_them(setup, monkeypat
     assert setup.builds == REVISIONS
 
 
+def test_fast_prebuild_skips_historical_ccu(setup, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["probe", "prebuild-post", str(setup.root), str(setup.folder), SOC, "--fast-ccu"])
+    setup.fail = REVISIONS[1]
+    probe.main()
+    assert setup.builds == [REVISIONS[0], REVISIONS[2]]
+    assert set(json.loads((setup.root / "prebuilt.json").read_text())) == set(setup.builds)
+
+
+def test_fast_workers_write_comparable_records_without_historical_ccu(setup, monkeypatch):
+    """Drive both CLI paths, replacing device execution with known-good traces."""
+    from test_b16_targeted import targeted_records
+
+    samples = targeted_records(monkeypatch, probe.FAST_CCU_ARMS)
+    manifest = setup.root / "sources.json"
+    sources = json.loads(manifest.read_text())
+    del sources["sources"][REVISIONS[1]]
+    sources["sources"][REVISIONS[0]]["tree"] = probe.HISTORICAL["aiv"][1]
+    manifest.write_text(json.dumps(sources))
+    probe.prebuild_post(setup.root, setup.folder, SOC, fast_ccu=True)
+    (setup.folder / "bin").mkdir()
+    for op in ("get", "put"):
+        (setup.folder / f"bin/kvaf_execute_batch_{op}_kernels.o").touch()
+    replay = SimpleNamespace(geometry={"history": 131328, "output_stride": 16896}, identities=[], scheduler_round=1)
+    runtime = SimpleNamespace(offload_region=True, batch_cpu_pull=True, resolve_cpu_pull=True,
+                              cancel_cpu_pull=True, pending_offload=True)
+    rt = SimpleNamespace(get_phy_dev_id_by_user_dev_id=lambda _: (0, 0),
+                         get_mem_info=lambda _: (90 << 30, 91 << 30, 0))
+    monkeypatch.setattr(probe.os, "environ", dict(ASCEND_RT_VISIBLE_DEVICES="0", RAGGED_SEED_GUARD_FD="4",
+                                                  KVAF_CCU_POST_PREFETCH="1"))
+
+    def measure(config, publish, **kwargs):
+        p = config.ccu_probe
+        assert config.warmup == 2 and config.iterations == 10 and kwargs["stateful"]
+        assert p.fast_suite and p.stream_suite and p.scale_suite and p.seed_cpu_pull
+        assert p.persistent_suite and p.root_cause and p.collect_diagnostics
+        assert not (p.prefilled or getattr(p, "post_ledger", None) or p.frozen_ledger)
+        assert probe.os.environ["KVAF_CCU_POST_PREFETCH"] == str(int(key in probe.FAST_CCU_ARMS[-2:]))
+        p.checks, p.retained = sample["checked"], True
+        for name in ("query_evidence", "cache_evidence", "captured_launches", "diagnostic_samples"):
+            setattr(p, name, sample[name])
+        if p.uses_ccu:
+            assert p.post_stream and p.rolling_cke and (p.post_credit, p.post_ahead) == (16, 15)
+            assert probe.os.environ["KVAF_CCU_POST_AHEAD"] == "15"
+            p.post_headers, p.captured_direct_join = sample["post_headers"], True
+            ready = "[KVAF_CCU] READY " + " ".join(f"{k}={v}" for k, v in sample["ccu_ready"].items()) + "\n"
+            lease = ("[KVAF_CCU] GRAPH_ORDER disjoint_worker_lookahead=1 workers=7\n"
+                     "[KVAF_CCU] GRAPH_MIX resolver_blocks=0 workers=7 wave_reads=64 stripe=1\n")
+            log.write_text(ready + "".join(lease * 5 + f"[KVAF_CCU] GRAPH_CHAIN leases=5 missions=7 joins=1 profile={j}\n"
+                                           for j in (0, 1)))
+        publish(sample["timing"], p.checks[0]["counts"])
+
+    modules = {
+        "acl": SimpleNamespace(get_soc_name=lambda: SOC, rt=rt),
+        "kvaf": SimpleNamespace(__file__=str(setup.folder / "python/kvaf/__init__.py"), NpuRuntime=runtime,
+                                CpuPullHbmSource=True, _kvaf=SimpleNamespace(__file__=__file__)),
+        "torch": SimpleNamespace(npu=SimpleNamespace(set_device=lambda _: None)), "torch_npu": SimpleNamespace(),
+        "kvip.runtime.device": SimpleNamespace(query_device_resources=lambda *args: {"effective_aic": 32}),
+        "b16_post_inputs": SimpleNamespace(load_post_inputs=lambda *args: (replay, list(range(16)) + [2, 6, 10, 14], None, "f" * 64)),
+        "v2_bench": SimpleNamespace(captured_residency=lambda _: [[]], measure_v2_case=measure),
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    paths = []
+    for key, sample in samples.items():
+        log = setup.root / f"{key}.log"
+        log.touch()
+        paths.append(str(setup.root / f"{key}.json"))
+        args = ["probe", "run", "--arm", key.removeprefix("historical-"), "--fast-ccu", "--persistent-suite",
+                "--audit-root", str(setup.root), "--audit-log", str(log), "--physical-device", "0", "--group", "7",
+                "--batch", "20", "--snapshot", str(setup.root), "--kvaf-root", str(setup.folder.parent),
+                "--peer", "127.0.0.1:12345", "--out", paths[-1], "--cpu-pull-seed"]
+        if key == "historical-aiv":
+            args.append("--historical")
+        monkeypatch.setattr(sys, "argv", args)
+        probe.main()
+        record = json.loads(Path(paths[-1]).read_text())
+        assert probe.FAST_CCU_PATCH in record["identity"]["targeted_sdk_patches_sha256"]
+        assert "aiv_budgets" not in record
+    comparison = setup.root / "compare.json"
+    monkeypatch.setattr(sys, "argv", ["probe", "compare-fast-ccu", *paths, "--out", str(comparison)])
+    probe.main()
+    assert json.loads(comparison.read_text())["fast_ccu"]["tuning"]["selected"] == probe.FAST_CCU_ARMS[-1]
+    assert setup.builds == [REVISIONS[0], REVISIONS[2]]
+
+
 def test_failed_prebuild_never_publishes_partial_set(setup):
     setup.fail = REVISIONS[1]
     with pytest.raises(RuntimeError, match="exit=137"):

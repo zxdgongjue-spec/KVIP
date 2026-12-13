@@ -16,11 +16,12 @@ void CheckPacketOrder() {
     constexpr uint64_t tag = 0x504f535400000000ULL;
     assert(OrderBlock(0, 7, 4) == 0 && OrderBlock(tag, 7, 4) == UINT32_MAX);
     for (uint32_t order = 0; order < 1024; ++order) {
-        const bool early = order == 305 || order == 369 || order == 433 || order == 497;
+        const bool early = order == 305 || order == 369 || order == 433 || order == 497 ||
+                           order == 0x331 || order == 0x3b1;
         const bool full = order == 49 || order == 113 || order == 177 || order == 241 || early;
         const bool supported = order == 1 || order == 8 || order == 17 || order == 33 || full;
-        const uint32_t n = order == 113 || order == 369 ? 448 : order == 177 || order == 433 ? 896 :
-            order == 241 || order == 497 ? 64 : 0;
+        const uint32_t n = order == 113 || order == 369 ? 448 : order == 177 || order == 433 || order == 0x3b1 ? 896 :
+            order == 241 || order == 497 ? 64 : order == 0x331 ? 128 : 0;
         assert(OrderBlock(tag | order, 7, 4) == (supported ? order : UINT32_MAX));
         assert(EarlyPostTag(tag | order) == early && FullPostTag(tag | order) == full);
         assert(AlignedPostTag(tag | order) == (n != 0) && CarryWidth(order) == n);
@@ -59,6 +60,48 @@ void CheckPacketOrder() {
                     assert(PairIndex(j++, total, block) == slot);
             assert(j == total);
         }
+    }
+}
+
+void CheckRotation() {
+    using namespace lifetch_stripe;
+    constexpr uint32_t capacity = 4 * 8192;
+    constexpr uint32_t order = 0x331;
+    const auto layout = Make(7, capacity);
+    assert(OrderBlock(orderTag | order, 6, 4) == empty);
+    assert(OrderBlock(orderTag | order, 7, 3) == empty);
+    assert(OrderBlock(orderTag | order | (1ULL << 32), 7, 4) == empty);
+    for (uint32_t cursor = 0; cursor < 7; ++cursor) {
+        auto check = [&](uint32_t total, bool finalGroup) {
+            // Walk physical columns, filling 128-read quotas until the
+            // final group reaches physical worker zero, then 64 at a time.
+            uint32_t i = 0, count[7]{};
+            auto deal = [&](uint32_t n, uint32_t quota, uint32_t start) {
+                for (uint32_t base = 0; base < n; base += 7 * quota)
+                    for (uint32_t col = 0; col < quota; ++col)
+                        for (uint32_t j = 0; j < 7 && base + j * quota + col < n; ++j) {
+                            const auto pos = RotatedPair(i++, total, cursor, finalGroup);
+                            const uint32_t w = (start + j) % 7;
+                            assert(pos.worker == w && pos.local == count[w]++);
+                        }
+            };
+            uint32_t prefix = 0;
+            while (prefix < total && (!finalGroup || (cursor + prefix / 128) % 7 != 5))
+                prefix = std::min(total, prefix + 128);
+            deal(prefix, 128, cursor);
+            deal(total - prefix, 64, 5);
+            assert(i == total);
+            uint32_t active = 0;
+            for (uint32_t w = 0; w < 7; ++w) {
+                assert(count[w] <= 74 * 64);
+                assert(count[w] == WorkerCount(layout, total, w, order, cursor, finalGroup));
+                active += count[w] != 0;
+            }
+            assert(active == ActiveWorkers(total, 7, order, cursor, finalGroup));
+        };
+        for (uint32_t n = 0; n <= capacity; n += 128) check(n, false);
+        for (uint32_t n = 0; n <= 1792; ++n) check(n, true);
+        for (uint32_t n = capacity - 896; n <= capacity; n += 7) check(n, true);
     }
 }
 
@@ -168,6 +211,7 @@ void Check(uint32_t workers, const std::vector<uint32_t>& rows) {
 
 int main() {
     CheckPacketOrder();
+    CheckRotation();
     for (uint32_t workers : {4U, 6U, 7U}) {
         for (uint32_t n = 1; n <= 4; ++n) {
             auto split = [&](uint32_t total) {

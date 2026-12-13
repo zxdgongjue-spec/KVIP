@@ -57,14 +57,37 @@ __simt_callee__ inline void WriteFullStripe1(const lifetch_stripe::Layout& layou
 // its actual wave and tail placement will depend on that lease's row counts.
 __simt_callee__ inline void WriteStripePair(const lifetch_stripe::Layout& layout,
     __gm__ uint64_t* desc, uint64_t nextCarry, uint32_t issued, uint32_t j,
-    uint64_t remote, uint64_t dst) {
+    uint64_t remote, uint64_t dst, uint32_t order, uint32_t cursor) {
     if (j >= issued) {
         auto out = reinterpret_cast<__gm__ uint64_t*>(nextCarry) + 8 + 2 * (j - issued);
         asc_stwt(out, remote);
         asc_stwt(out + 1, dst);
         return;
     }
-    const uint32_t w = layout.Worker(j), local = layout.Local(j), n = layout.Count(issued, w);
+    uint32_t w, local;
+    if (order == lifetch_stripe::rotate128) {
+        const auto pos = lifetch_stripe::RotatedPair(j, issued, cursor, !nextCarry);
+        w = pos.worker;
+        local = pos.local;
+        // Every intermediate worker receives a multiple of two W64s.
+        // Only the first lane of a wave needs to know the worker count.
+        if (nextCarry) {
+            const uint32_t lane = local % kWave;
+            const uint32_t word = layout.FullBase(w, local / kWave) + 2 * lane;
+            asc_stwt(desc + word, dst);
+            asc_stwt(desc + word + 1, remote);
+            if (!lane) {
+                const uint32_t n = lifetch_stripe::WorkerCount(layout, issued, w, order, cursor, false);
+                asc_stwt(desc + word + 128, uint64_t(local + kWave < n));
+            }
+            return;
+        }
+    } else {
+        const uint32_t position = lifetch_stripe::PairIndex(j, issued, order);
+        w = layout.Worker(position);
+        local = layout.Local(position);
+    }
+    const uint32_t n = lifetch_stripe::WorkerCount(layout, issued, w, order, cursor, !nextCarry);
     const uint32_t word = layout.Pair(w, n, local);
     asc_stwt(desc + word, dst);
     asc_stwt(desc + word + 1, remote);
@@ -87,6 +110,32 @@ struct StripeInput {
     uint64_t block;
 };
 
+// A seven-worker header occupies a separate 64 B line before wave zero.
+// These stores are private until the last descriptor writer fences and
+// publishes the prefetch token. Neither the SDK nor a second row writes it.
+__simt_callee__ inline void StageHeader(const __gm__ CcuResolveArgs* a,
+    uint32_t issued, uint32_t cursor, bool finalGroup, uint32_t tid, uint32_t order) {
+    const auto layout = lifetch_stripe::Make(7, 4 * lifetchv2::kFetchRequestsPerRow);
+    const uint32_t worker = tid / 8, field = tid % 8;
+    const uint32_t n = lifetch_stripe::WorkerCount(layout, issued, worker, order, cursor, finalGroup);
+    const uint64_t base = a->desc_hbm_base, row = base + 8 * layout.Body(worker);
+    const bool sub = (n % kWave) >= 16, rem = n % 16 != 0;
+    uint64_t value = 0;
+    if (n) {
+        switch (field) {
+            case 0: value = n >= 2 * kWave ? row : 0; break;
+            case 1: value = n >= kWave; break;
+            case 2: value = sub ? row + 8 * layout.sub : 0; break;
+            case 3: value = sub; break;
+            case 4: value = rem ? row + 8 * layout.rem : 0; break;
+            case 5: value = rem; break;
+            case 6: value = n; break;
+            default: value = base + 8 * 7 * kPrologue;
+        }
+    }
+    asc_stwt(reinterpret_cast<__gm__ uint64_t*>(base) + worker * kPrologue + field, value);
+}
+
 __simt_callee__ inline StripeInput ReadStripeInput(const __gm__ CcuResolveArgs* a, uint32_t pageBase,
     uint32_t pages, __gm__ uint32_t* tokens, __gm__ uint32_t* slots, uint32_t i) {
     const uint32_t token = asc_ldcg(tokens + i);
@@ -103,14 +152,15 @@ __simt_callee__ inline StripeInput ReadStripeInput(const __gm__ CcuResolveArgs* 
 // has its own live group of four AIVs, so no wait depends on a later round.
 // The cursor survives until replay reset. Read it once per row, independently
 // of whether any later validation will succeed, including for zero misses.
-template<bool emit>
+template<bool emit, bool packed = false>
 __simt_callee__ inline void StripeBody(
     const __gm__ CcuResolveArgs* a, const __gm__ lifetchv2::GatherBindings* g,
     __gm__ uint32_t* state, __gm__ uint32_t* tokens, __gm__ uint32_t* slots,
     uint32_t row, uint32_t rows, uint32_t owner, uint32_t slotBase, uint32_t step,
     __gm__ int32_t* pages, uint32_t unique, uint32_t q, __ubuf__ uint32_t* scratch,
     uint64_t prevCarry, uint64_t nextCarry, __ubuf__ uint32_t* ids, uint32_t valid,
-    __gm__ uint32_t* mapping, __gm__ uint64_t* addresses, uint64_t maxOffset) {
+    __gm__ uint32_t* mapping, __gm__ uint64_t* addresses, uint64_t maxOffset,
+    __ubuf__ uint64_t* pairs = nullptr, __ubuf__ uint32_t* local = nullptr) {
     using namespace lifetchv2;
     constexpr uint32_t invalid = uint32_t(LiduStatus::InvalidTransportAddress);
     constexpr uint32_t bytes = 656, pageBytes = 128 * bytes;
@@ -147,8 +197,14 @@ __simt_callee__ inline void StripeBody(
     // prefix barrier. Warp 0 handles positions 224..255 after the join.
     const bool fast = (order & lifetch_stripe::fastPost) != 0;
     const uint32_t pageBase = uint32_t(group * g->qcap);
-    const uint32_t begin = unique * q / 4 + (fast ? ((tid + 224) & 255) : tid);
-    const uint32_t end = unique * (q + 1) / 4;
+    // A valid UB buffer may start at offset zero. Specialize by mode.
+    const uint32_t begin = packed ? tid : unique * q / 4 + (fast ? ((tid + 224) & 255) : tid);
+    const uint32_t end = packed ? scratch[0] : unique * (q + 1) / 4;
+    if (packed && (!lifetch_stripe::StagedOrder(order) || end > kFetchRequestsPerRow / 4 ||
+                  scratch[1] > unique || end > unique - scratch[1])) {
+        if (!tid) scratch[8] = invalid;
+        return;
+    }
     StripeInput early{};
     bool badAddress = false;
     if (tid < 32) {
@@ -167,28 +223,31 @@ __simt_callee__ inline void StripeBody(
         }
         if (!tid) {
             // All 16 current mapping flags are now visible. With four full
-            // rows, this includes the previous round's final Q1, which
+            // rows, this includes the previous round's elected lane, which
             // published the carry count before advancing past Posted.
             const uint64_t incoming = prevCarry ? asc_ldcg(reinterpret_cast<__gm__ uint64_t*>(prevCarry)) : 0;
+            const uint64_t cursor = prevCarry && order == lifetch_stripe::rotate128 ?
+                asc_ldcg(reinterpret_cast<__gm__ uint64_t*>(prevCarry) + 1) : 0;
             const uint32_t width = workers == 7 ? lifetch_stripe::CarryWidth(order) : kExportStripeReads;
             const uint32_t issued = Issued(total + uint32_t(incoming), nextCarry, width);
-            scratch[8] = bad || (prevCarry && incoming >= width) || issued > capacity ? invalid : 0U;
+            scratch[8] = bad || (prevCarry && incoming >= width) || cursor >= 7 || issued > capacity ? invalid : 0U;
             scratch[9] = first;
             scratch[10] = total;
             scratch[11] = uint32_t(incoming);
             scratch[12] = issued;
+            scratch[14] = uint32_t(cursor);
             // Keep the vote immutable after the barrier. Slower warps must
             // not race a faster warp's address error in the atomic result.
             scratch[13] = scratch[8];
         }
-    } else if (tid < 256 && fast && begin < end) {
+    } else if (!packed && tid < 256 && fast && begin < end) {
         early = ReadStripeInput(a, pageBase, g->qcap, tokens, slots, begin);
     }
     if constexpr (emit) {
         // ValidateExportPages and the row's mapping join have completed.
         // Hide the dependent DDR lookup under the cross-row prefix vote.
         // Keep the result private until warp 0 has initialized scratch[8].
-        if (tid >= 256) {
+        if (!packed && tid >= 256) {
             for (uint32_t i = unique * q / 4 + (tid - 256); i < end; i += 256) {
                 const uint64_t addr = asc_ldcg(addresses + asc_ldcg(tokens + i));
                 if (!addr || addr > maxOffset) badAddress = true;
@@ -197,6 +256,9 @@ __simt_callee__ inline void StripeBody(
     }
     asc_syncthreads();
     if (scratch[13]) return;
+    const uint32_t issued = scratch[12], cursor = scratch[14];
+    if (lifetch_stripe::StagedOrder(order) && !row && !q && tid < 56)
+        StageHeader(a, issued, cursor, !nextCarry, tid, order);
     if constexpr (emit) {
         // The upper eight warps share the prefix barrier, but own no pairs.
         // This is the linear export specialization of EmitV2Slots<false>.
@@ -212,8 +274,8 @@ __simt_callee__ inline void StripeBody(
             return;
         }
     }
-    const uint32_t first = scratch[9], incoming = scratch[11], issued = scratch[12];
-    const uint32_t fastEnd = fast ?
+    const uint32_t first = scratch[9], incoming = scratch[11];
+    const uint32_t fastEnd = fast && order != lifetch_stripe::rotate128 ?
         issued / lifetch_stripe::sevenWidth * lifetch_stripe::sevenWidth : 0;
     auto desc = reinterpret_cast<__gm__ uint64_t*>(a->desc_hbm_base);
     if (incoming) {
@@ -231,12 +293,26 @@ __simt_callee__ inline void StripeBody(
             } else if (j < fastEnd) {
                 WriteFullStripe1(layout, desc, issued, j, remote, dst);
             } else {
-                const uint32_t position = lifetch_stripe::PairIndex(j, issued, order);
-                WriteStripePair(layout, desc, nextCarry, issued, position, remote, dst);
+                WriteStripePair(layout, desc, nextCarry, issued, j, remote, dst, order, cursor);
             }
         }
     }
     for (uint32_t i = begin; i < end; i += 256) {
+        if constexpr (packed) {
+            // Pack assigned contiguous ordinals before materializing the
+            // public list. Keep them even when this Q owns an uneven slice.
+            const uint32_t token = local[kFetchRequestsPerRow / 2 + i];
+            const uint32_t j = first + scratch[1] + i;
+            asc_stcg(reinterpret_cast<__gm__ uint32_t*>(a->indices) + j, pageBase + token / 128);
+            asc_stcg(reinterpret_cast<__gm__ uint32_t*>(a->offsets) + j, (token % 128) * bytes);
+            asc_stcg(reinterpret_cast<__gm__ uint32_t*>(a->output_indices) + j, local[i]);
+            if (incoming + j < fastEnd)
+                WriteFullStripe1(layout, desc, issued, incoming + j, pairs[2 * i], pairs[2 * i + 1]);
+            else
+                WriteStripePair(layout, desc, nextCarry, issued, incoming + j,
+                                pairs[2 * i], pairs[2 * i + 1], order, cursor);
+            continue;
+        }
         const StripeInput input = fast && tid >= 32 && i == begin ?
             early : ReadStripeInput(a, pageBase, g->qcap, tokens, slots, i);
         if (!input.block) {
@@ -263,8 +339,7 @@ __simt_callee__ inline void StripeBody(
         if (combined < fastEnd) {
             WriteFullStripe1(layout, desc, issued, combined, remote, target);
         } else {
-            const uint32_t position = lifetch_stripe::PairIndex(combined, issued, order);
-            WriteStripePair(layout, desc, nextCarry, issued, position, remote, target);
+            WriteStripePair(layout, desc, nextCarry, issued, combined, remote, target, order, cursor);
         }
     }
     asc_threadfence();
@@ -289,6 +364,16 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitAndStripe(
     __gm__ uint32_t* mapping, __gm__ uint64_t* addresses, uint64_t maxOffset) {
     StripeBody<true>(a, g, state, tokens, slots, row, rows, owner, slotBase, step, pages, unique, q,
         scratch, prevCarry, nextCarry, ids, valid, mapping, addresses, maxOffset);
+}
+
+__simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitPacked(
+    const __gm__ CcuResolveArgs* a, const __gm__ lifetchv2::GatherBindings* g,
+    __gm__ uint32_t* state, uint32_t row, uint32_t owner, uint32_t unique, uint32_t q,
+    __ubuf__ uint32_t* scratch, uint64_t prevCarry, uint64_t nextCarry,
+    __ubuf__ uint32_t* ids, uint32_t valid, __gm__ uint32_t* mapping,
+    __ubuf__ uint64_t* pairs, __ubuf__ uint32_t* local) {
+    StripeBody<true, true>(a, g, state, nullptr, nullptr, row, 4, owner, 0, 1, nullptr, unique, q,
+        scratch, prevCarry, nextCarry, ids, valid, mapping, nullptr, 0, pairs, local);
 }
 
 // The existing Validated join has collected all four Q statuses and fenced
@@ -441,9 +526,15 @@ __simt_callee__ inline void PublishRows(
     const auto layout = lifetch_stripe::Make(workers, stripe ? rows * kFetchRequestsPerRow :
                                                         kWorkers * kFetchRequestsPerRow);
     const uint32_t gathered = total;
+    uint32_t cursor = 0;
     ok = ok && CarryMode(workers, rows, order, prevCarry || nextCarry);
     if (prevCarry || nextCarry) {
         const uint64_t incoming = ok && prevCarry ? asc_ldcg(reinterpret_cast<__gm__ uint64_t*>(prevCarry)) : 0;
+        if (ok && prevCarry && order == lifetch_stripe::rotate128) {
+            const uint64_t startWorker = asc_ldcg(reinterpret_cast<__gm__ uint64_t*>(prevCarry) + 1);
+            ok = startWorker < 7;
+            if (ok) cursor = uint32_t(startWorker);
+        }
         const uint32_t combined = gathered + uint32_t(incoming);
         const uint32_t width = workers == 7 ? lifetch_stripe::CarryWidth(order) : kExportStripeReads;
         total = Issued(combined, nextCarry, width);
@@ -452,14 +543,18 @@ __simt_callee__ inline void PublishRows(
         if (!tid && nextCarry) {
             // CommitStripe has joined and fenced every writer. Publish even
             // zero and poison so no replay can inherit a previous count.
+            if (order == lifetch_stripe::rotate128) {
+                asc_stwt(reinterpret_cast<__gm__ uint64_t*>(nextCarry) + 1,
+                    ok ? uint64_t(lifetch_stripe::NextCursor(cursor, total)) : uint64_t(UINT64_MAX));
+            }
             asc_stwt(reinterpret_cast<__gm__ uint64_t*>(nextCarry),
                      ok ? uint64_t(combined - total) : uint64_t(UINT64_MAX));
         }
     }
     if (stripe) {
-        active = (total + kWave - 1) / kWave;
-        if (active > workers) active = workers;
-        count = worker < workers ? layout.Count(total, worker) : 0U;
+        active = lifetch_stripe::ActiveWorkers(total, workers, order, cursor, !nextCarry);
+        count = worker < workers ?
+            lifetch_stripe::WorkerCount(layout, total, worker, order, cursor, !nextCarry) : 0U;
         // The trusted rowCountPointers reset already wrote zero. On a binding
         // mismatch the lease's count address may belong to another round.
         if (!tid && ok) asc_stcg(reinterpret_cast<__gm__ uint32_t*>(a->miss_count), gathered);
@@ -540,6 +635,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void StampAndRelease(
     asc_stwt(reinterpret_cast<__gm__ uint64_t*>(a->status_hbm) + 7, finish);
     Release(ready, reinterpret_cast<__gm__ uint64_t*>(a->desc_hbm_base + a->desc_hbm_bytes));
 }
+#include "post_fast_commit.h"
 }  // namespace post_ccu
 
 __aicore__ inline uint32_t WritePostCcuRow(const __gm__ kvaf::ccu::CcuResolveArgs* a,

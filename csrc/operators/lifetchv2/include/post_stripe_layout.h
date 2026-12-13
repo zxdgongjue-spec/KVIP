@@ -22,28 +22,41 @@ constexpr uint32_t sevenWidth = 7 * wave;
 constexpr uint32_t ragged = 0x10, fastPost = 0x20;
 constexpr uint32_t alignMask = 0xc0, earlyPost = 0x100;
 constexpr uint32_t fullPost = 1 | ragged | fastPost;
+constexpr uint32_t rotate128 = 0x331, staged896 = 0x3b1;
+constexpr uint32_t postStep = 3, lastStart = (4 * postStep) % 7;
+
+LIFETCH_STRIPE_SCALAR bool StagedPostTag(uint64_t tag) {
+    return tag == (orderTag | rotate128) || tag == (orderTag | staged896);
+}
+LIFETCH_STRIPE bool StagedOrder(uint32_t order) {
+    return order == rotate128 || order == staged896;
+}
 
 // The alignment and early entry options are valid only for the fast,
 // single-read order with round-robin tails. Reject every other tag bit.
 LIFETCH_STRIPE_SCALAR bool EarlyPostTag(uint64_t tag) {
-    return (tag & ~uint64_t(alignMask)) == (orderTag | fullPost | earlyPost);
+    return StagedPostTag(tag) ||
+        (tag & ~uint64_t(alignMask)) == (orderTag | fullPost | earlyPost);
 }
 LIFETCH_STRIPE_SCALAR bool FullPostTag(uint64_t tag) {
-    return (tag & ~uint64_t(alignMask | earlyPost)) == (orderTag | fullPost);
+    return StagedPostTag(tag) ||
+        (tag & ~uint64_t(alignMask | earlyPost)) == (orderTag | fullPost);
 }
 LIFETCH_STRIPE_SCALAR bool AlignedPostTag(uint64_t tag) {
-    return FullPostTag(tag) && (tag & alignMask);
+    return StagedPostTag(tag) || (FullPostTag(tag) && (tag & alignMask));
 }
 LIFETCH_STRIPE uint32_t OrderBlock(uint64_t tag, uint32_t workers, uint32_t rows) {
     if (!tag) return 0;
     const uint32_t order = uint32_t(tag);
     if (workers == 7 && rows == 4 && tag == (orderTag | order) &&
-        (order == 8 || (order & ~(ragged | fastPost)) == 1 ||
+        (StagedOrder(order) || order == 8 || (order & ~(ragged | fastPost)) == 1 ||
          (order & ~(alignMask | earlyPost)) == fullPost)) return order;
     return UINT32_MAX;
 }
 
 LIFETCH_STRIPE uint32_t CarryWidth(uint32_t order) {
+    if (order == rotate128) return 128;
+    if (order == staged896) return 2 * sevenWidth;
     if ((order & ~(alignMask | earlyPost)) != fullPost) return 0;
     const uint32_t kind = order & alignMask;
     return kind == 0x40 ? sevenWidth : kind == 0x80 ? 2 * sevenWidth : kind == 0xc0 ? wave : 0;
@@ -100,6 +113,63 @@ LIFETCH_STRIPE Layout Make(uint32_t workers, uint32_t capacity) {
     const uint32_t width = workers * wave;
     const uint32_t sub = ((capacity - 1) / width) * stride;
     return {workers, sub, sub + 104, sub + 144};
+}
+
+// The header index of physical worker m in group g is (m + 3*g) % 7.
+// A zero-read group advances the header rotation but not the physical
+// quota. The first four groups issue only pairs of complete W64 waves.
+LIFETCH_STRIPE uint32_t NextCursor(uint32_t cursor, uint32_t issued) {
+    return (cursor + issued / 128 + postStep) % 7;
+}
+
+// In group 5, finish the current physical round before reverting to W64.
+// A short final group may end inside that round, even inside a single pair.
+LIFETCH_STRIPE uint32_t QuotaPrefix(uint32_t total, uint32_t cursor, bool finalGroup) {
+    const uint32_t fill = ((lastStart + 7 - cursor) % 7) * 128;
+    return finalGroup && fill < total ? fill : total;
+}
+
+LIFETCH_STRIPE uint32_t WorkerCount(const Layout& layout, uint32_t total, uint32_t worker,
+                                   uint32_t order, uint32_t cursor, bool finalGroup) {
+    if (order != rotate128) return layout.Count(total, worker);
+    const uint32_t prefix = QuotaPrefix(total, cursor, finalGroup);
+    const uint32_t rank = (worker + 7 - cursor) % 7;
+    const uint32_t extra = prefix % 896;
+    const uint32_t count = prefix / 896 * 128 + (extra / 128 > rank ? 128 :
+        extra / 128 == rank ? extra % 128 : 0U);
+    if (prefix == total) return count;
+    return count + layout.Count(total - prefix, (worker + 7 - lastStart) % 7);
+}
+
+LIFETCH_STRIPE uint32_t ActiveWorkers(uint32_t total, uint32_t workers, uint32_t order,
+                                     uint32_t cursor, bool finalGroup) {
+    const uint32_t prefix = order == rotate128 ? QuotaPrefix(total, cursor, finalGroup) : 0;
+    const uint32_t active = (prefix + 127) / 128 + (total - prefix + wave - 1) / wave;
+    return active < workers ? active : workers;
+}
+
+struct Assignment { uint32_t worker, local; };
+
+// Return the worker and its dense local position directly. A rotated
+// worker's physical descriptor offset need not be below the list length.
+LIFETCH_STRIPE Assignment RotatedPair(uint32_t i, uint32_t total, uint32_t cursor, bool finalGroup) {
+    const uint32_t prefix = QuotaPrefix(total, cursor, finalGroup);
+    if (i >= prefix) {
+        const uint32_t position = PairIndex(i - prefix, total - prefix, fullPost);
+        const uint32_t worker = (lastStart + position / wave) % 7;
+        const uint32_t local = position / sevenWidth * wave + position % wave;
+        const uint32_t fill = (worker + 7 - cursor) % 7 < prefix / 128 ? 128 : 0;
+        return {worker, local + fill};
+    }
+    if (i < prefix / 896 * 896) return {(cursor + i % 7) % 7, i / 7};
+    // Deal the residual quota column by column, skipping the partial
+    // worker once it runs out. For intermediate groups partial is zero.
+    const uint32_t offset = i % 896, full = prefix % 896 / 128, partial = prefix % 128;
+    const uint32_t split = (full + 1) * partial;
+    const uint32_t n = offset < split ? full + 1 : full;
+    const uint32_t j = offset < split ? offset : offset - split;
+    const uint32_t local = prefix / 896 * 128 + (offset < split ? 0 : partial) + j / n;
+    return {(cursor + j % n) % 7, local};
 }
 }  // namespace lifetch_stripe
 #undef LIFETCH_STRIPE

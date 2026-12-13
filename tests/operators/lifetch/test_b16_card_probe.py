@@ -120,6 +120,7 @@ def test_targeted_cli_preflight_lifecycle_and_signals(runner, tmp_path, fault, c
     ("--mix-ccu", "", ["init", "map", "finalize"], 78),
     ("--stream-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--stripe-ccu", "", ["init", "map", "soc", "finalize"], 78),
+    ("--fast-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--bank-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--scale-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--flow-ccu", "", ["init", "map", "soc", "finalize"], 78),

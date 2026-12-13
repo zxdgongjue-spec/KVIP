@@ -8,7 +8,7 @@ probe="$support/b16_ccu_probe.py"
 source "$support/b16_seed_guard.sh"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 usage() {
-    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --mix-ccu PHYSICAL_NPU | --post-ccu PHYSICAL_NPU | --flow-ccu PHYSICAL_NPU | --scale-ccu PHYSICAL_NPU | --stream-ccu PHYSICAL_NPU | --stripe-ccu PHYSICAL_NPU | --bank-ccu PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR | --archive RUN_DIR" >&2
+    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --mix-ccu PHYSICAL_NPU | --post-ccu PHYSICAL_NPU | --flow-ccu PHYSICAL_NPU | --scale-ccu PHYSICAL_NPU | --stream-ccu PHYSICAL_NPU | --stripe-ccu PHYSICAL_NPU | --bank-ccu PHYSICAL_NPU | --fast-ccu PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR | --archive RUN_DIR" >&2
     exit 2
 }
 find_python() {
@@ -27,10 +27,13 @@ find_python() {
 b16_archive_post() (
     local folder=$1 parent=${1%/*} archive scratch file
     local files=(run.log compare.json post-ccu "${post_ccu_arms[@]/%/.json}")
-    if [[ -f $folder/stream-ccu || -f $folder/stripe-ccu || -f $folder/bank-ccu ]]; then
+    if [[ -f $folder/stream-ccu || -f $folder/stripe-ccu || -f $folder/bank-ccu || -f $folder/fast-ccu ]]; then
         local suite=stream-ccu
         local candidates=("${stream_ccu_arms[@]}")
-        if [[ -f $folder/bank-ccu ]]; then
+        if [[ -f $folder/fast-ccu ]]; then
+            suite=fast-ccu
+            candidates=("${fast_ccu_arms[@]}")
+        elif [[ -f $folder/bank-ccu ]]; then
             suite=bank-ccu
             candidates=("${bank_ccu_arms[@]}")
         elif [[ -f $folder/stripe-ccu ]]; then
@@ -50,6 +53,7 @@ b16_archive_post() (
         files=(run.log compare.json flow-ccu "${flow_ccu_arms[@]/%/.json}")
     fi
     if [[ -s "$folder/trace.json" ]]; then files+=(trace.json); fi
+    if [[ -s "$folder/fast-ccu" && -s "$folder/post.html" ]]; then files+=(post.html); fi
     for file in "${files[@]}"; do
         if [[ ! -f $folder/$file || -L $folder/$file || ( $file != post-ccu && ! -s $folder/$file ) ]]; then
             echo "Missing or invalid Post result: $folder/$file" >&2
@@ -86,6 +90,7 @@ optimized_arms=("${persistent_arms[@]}" ccu-persistent4-8-8 ccu-persistent4-16 c
 targeted_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-early4 ccu-worker4 ccu-early-worker4 ccu-early-worker4-wide)
 split_first_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-split-first4 ccu-rolling4 ccu-split-first4-rolling)
 mix_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-split-first4 ccu-mix4 ccu-mix4-tail ccu-mix4-tail-rolling)
+fast_ccu_arms=(historical-aiv ccu-post7-bank896-c16-a15 ccu-post7-fast896-c16-a15 ccu-post7-fast128-c16-a15)
 bank_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-post7-join-full ccu-post7-full-c16-a8 ccu-post7-early ccu-post7-early-c16-a8 ccu-post7-bank64 ccu-post7-bank64-c16-a8 ccu-post7-bank448 ccu-post7-bank448-c16-a8 ccu-post7-bank896 ccu-post7-bank896-c16-a8 ccu-post7-early896 ccu-post7-early896-c16-a8 ccu-post7-bank896-c16-a0 ccu-post7-bank896-c8-a0 ccu-post7-bank896-c8-a8 ccu-post7-bank896-c16-a15)
 stripe_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-post7-stripe1 ccu-post7-ragged ccu-post7-fused ccu-post7-fused-ragged ccu-post7-stream1 ccu-post7-join ccu-post7-join-ragged ccu-post7-join-fused ccu-post7-join-full ccu-post7-full-c16-a0 ccu-post7-full-c8-a0 ccu-post7-full-c32-a0 ccu-post7-full-c32-a4 ccu-post7-full-c16-a8)
 stream_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-post7-balance ccu-post7-stripe1 ccu-post7-stripe8 ccu-post7-rolling ccu-post7-stream ccu-post7-stream1 ccu-post7-stream8 ccu-post7-c8-a0 ccu-post7-c8-a4 ccu-post7-c8-a8 ccu-post7-c16-a4 ccu-post7-c16-a8 ccu-post7-c16-a15 ccu-post7-c32-a0 ccu-post7-c32-a4 ccu-post7-c32-a8 ccu-post7-c32-a15)
@@ -107,6 +112,10 @@ case ${1:-} in
         fi
         [[ -d "$prior" ]] || { echo "Run directory missing: $prior" >&2; exit 1; }
         prior=$(cd "$prior" && pwd)
+        if [[ -e $prior/fast-ccu && ( ! -s $prior/fast-ccu || -e $prior/bank-ccu || -e $prior/stripe-ccu || -e $prior/stream-ccu || -e $prior/scale-ccu || -e $prior/post-ccu || -e $prior/flow-ccu ) ]]; then
+            echo "Missing or ambiguous fast suite marker" >&2
+            exit 1
+        fi
         if [[ -e $prior/bank-ccu && ( ! -s $prior/bank-ccu || -e $prior/stripe-ccu || -e $prior/stream-ccu || -e $prior/scale-ccu || -e $prior/post-ccu || -e $prior/flow-ccu ) ]]; then
             echo "Missing or ambiguous bank suite marker" >&2
             exit 1
@@ -139,7 +148,10 @@ case ${1:-} in
         fi
         archived_arms=("${standard_arms[@]}")
         report=compare
-        if [[ -f "$prior/bank-ccu" ]]; then
+        if [[ -f "$prior/fast-ccu" ]]; then
+            archived_arms=("${fast_ccu_arms[@]}")
+            report=compare-fast-ccu
+        elif [[ -f "$prior/bank-ccu" ]]; then
             archived_arms=("${bank_ccu_arms[@]}")
             report=compare-bank-ccu
         elif [[ -f "$prior/stripe-ccu" ]]; then
@@ -214,13 +226,13 @@ case ${1:-} in
         export CCU_LIFETCH_INPUT="$snapshot"
         echo "RESUME previous=$prior physical_NPU=$card snapshot=$snapshot"
         ;;
-    --optimize|--audit|--root-cause|--persistent|--optimized|--targeted|--split-first|--mix-ccu|--post-ccu|--flow-ccu|--scale-ccu|--stream-ccu|--stripe-ccu|--bank-ccu) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
+    --optimize|--audit|--root-cause|--persistent|--optimized|--targeted|--split-first|--mix-ccu|--post-ccu|--flow-ccu|--scale-ccu|--stream-ccu|--stripe-ccu|--bank-ccu|--fast-ccu) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
     [0-7]) [[ $# == 1 ]] || usage; card=$1 ;;
     *) usage ;;
 esac
 gated_run=0
 tuning_run=0
-if [[ $mode == --stream-ccu || $mode == --stripe-ccu || $mode == --bank-ccu ]]; then tuning_run=1; fi
+if [[ $mode == --stream-ccu || $mode == --stripe-ccu || $mode == --bank-ccu || $mode == --fast-ccu ]]; then tuning_run=1; fi
 post_run=0
 if [[ $mode == --flow-ccu || $mode == --scale-ccu || $tuning_run == 1 ]]; then gated_run=1; fi
 if [[ $mode == --post-ccu || $gated_run == 1 ]]; then post_run=1; fi
@@ -309,7 +321,9 @@ audit_operator=0
 if [[ $mode == --audit || $mode == --root-cause || $mode == --persistent || $mode == --optimized || $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
     audit_operator=1
     stage=operator_sources
-    if [[ $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
+    if [[ $mode == --fast-ccu ]]; then
+        "$py" "$probe" prepare-audit "$run/operators" --targeted --fast-ccu
+    elif [[ $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
         "$py" "$probe" prepare-audit "$run/operators" --targeted
     else
         "$py" "$probe" prepare-audit "$run/operators"
@@ -368,6 +382,7 @@ if [[ $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
     if [[ $gated_run == 1 ]]; then ccu_patches+=(kvaf-ccu-post-flow); fi
     if [[ $mode == --scale-ccu || $tuning_run == 1 ]]; then ccu_patches+=(kvaf-ccu-post-scale); fi
     if [[ $tuning_run == 1 ]]; then ccu_patches+=(kvaf-ccu-post-stream kvaf-ccu-post-tune); fi
+    if [[ $mode == --fast-ccu ]]; then ccu_patches+=(kvaf-ccu-post-prefetch); fi
     for name in "${ccu_patches[@]}"; do
         patch="$repo/scripts/patches/$name.patch"
         git -C "$src" apply "$patch"
@@ -426,7 +441,9 @@ if [[ $post_run == 1 ]]; then
         return "$status"
     }
     stage=prebuild_post
-    b16_prepare_post "$probe" prebuild-post "$run/operators" "$build" "$(cat "$run/soc")"
+    prebuild_args=(prebuild-post "$run/operators" "$build" "$(cat "$run/soc")")
+    if [[ $mode == --fast-ccu ]]; then prebuild_args+=(--fast-ccu); fi
+    b16_prepare_post "$probe" "${prebuild_args[@]}"
     stage=prepare_post_inputs
     b16_prepare_post "$support/b16_post_inputs.py" "$snapshot" "$run/operators/post-inputs"
 fi
@@ -472,7 +489,11 @@ if [[ $mode == --optimize ]]; then
     args+=(--diagnostics)
 elif [[ $mode == --optimized || $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
     touch "$run/${mode#--}"
-    if [[ $mode == --bank-ccu ]]; then
+    if [[ $mode == --fast-ccu ]]; then
+        arms=("${fast_ccu_arms[@]}")
+        printf '%s\n' "${arms[@]}" >"$run/fast-ccu"
+        args+=(--fast-ccu)
+    elif [[ $mode == --bank-ccu ]]; then
         arms=("${bank_ccu_arms[@]}")
         printf '%s\n' "${arms[@]}" >"$run/bank-ccu"
         args+=(--bank-ccu)
@@ -634,7 +655,7 @@ if [[ $tuning_run == 1 ]]; then
     # Fresh processes in reverse order. Keep all original measurements.
     mkdir "$run/confirm"
     printf '%s\n' "$choice" >"$run/confirm/selected"
-    cp "$run/post6-get.npz" "$run/confirm/post6-get.npz"
+    if [[ $mode != --fast-ccu ]]; then cp "$run/post6-get.npz" "$run/confirm/post6-get.npz"; fi
     echo "STREAM_CCU_REPEAT arm=$choice order=ccu,aiv"
     b16_measure_arm "$run/confirm" "$choice"
     b16_measure_arm "$run/confirm" historical-aiv
@@ -651,6 +672,14 @@ if [[ $post_run == 1 && -s $run/compare.json ]]; then
         echo "PROFILE_TRACE=$run/trace.json replay=3 first_score_aligned=1 display_ticks_per_us=1000"
     else
         echo "WARNING trace export failed, device events retained in arm JSON" >&2
+    fi
+    if [[ $mode == --fast-ccu ]]; then
+        if "$py" -S "$support/b16_post_view.py" --out "$run/post.html" "${records[@]}" \
+                "$run/confirm/$choice.json" "$run/confirm/historical-aiv.json"; then
+            echo "PROFILE_HTML=$run/post.html replays=5"
+        else
+            echo "WARNING Post view failed, device events retained in arm JSON" >&2
+        fi
     fi
 fi
 echo "COMPLETE RUN_LOG=$run/run.log"

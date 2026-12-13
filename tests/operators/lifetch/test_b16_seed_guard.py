@@ -15,6 +15,7 @@ TUNING_CHOICES = {
     "stream-ccu": "ccu-post7-c8-a4",
     "stripe-ccu": "ccu-post7-join-full",
     "bank-ccu": "ccu-post7-bank896-c16-a8",
+    "fast-ccu": "ccu-post7-fast896-c16-a15",
 }
 POST_MODES = ("post-ccu", "flow-ccu", "scale-ccu", *TUNING_CHOICES)
 
@@ -28,6 +29,8 @@ def test_archive_existing_post_run_without_device_or_recomparison(tmp_path, lega
     run.mkdir()
     arms = POST_CCU_LEGACY_ARMS if legacy else FOCUSED_SUITES[mode]
     files = {mode, "compare.json", "run.log", "trace.json", *(arm + ".json" for arm in arms)}
+    if mode == "fast-ccu":
+        files.add("post.html")
     if mode in TUNING_CHOICES:
         (run / "confirm").mkdir()
         files.update({"confirm/selected", f"confirm/{arms[-1]}.json", "confirm/historical-aiv.json"})
@@ -48,9 +51,9 @@ def test_archive_existing_post_run_without_device_or_recomparison(tmp_path, lega
     assert recover(run).returncode != 0
     assert not path.exists()
     (run / "compare.json").write_text('{"saved":true}')
-    if mode == "bank-ccu":
+    if mode in ("bank-ccu", "fast-ccu"):
         (run / "stripe-ccu").write_text("mixed")
-        assert "ambiguous bank suite marker" in recover(run).stderr
+        assert f"ambiguous {mode.split('-')[0]} suite marker" in recover(run).stderr
         (run / "stripe-ccu").unlink()
         (run / "confirm/selected").write_text("ccu-post7-stripe1\n")
         assert recover(run).returncode != 0
@@ -113,6 +116,10 @@ def test_bank_publisher_preserves_stripe_sdk_and_prints_bank_command():
 
     patches, line = command("--bank-ccu")
     assert patches == command("--stripe-ccu")[0]
+    fast, test = command("--fast-ccu")
+    assert fast.replace(" kvaf-ccu-post-prefetch", "") == patches
+    assert "kvaf-ccu-post-tune kvaf-ccu-post-prefetch" in fast
+    assert test.endswith('bash "$d/tests/operators/lifetch/b16_ccu.sh" --fast-ccu 1')
     assert "kvaf-ccu-post-stream kvaf-ccu-post-tune" in patches
     assert line.endswith('bash "$d/tests/operators/lifetch/b16_ccu.sh" --bank-ccu 1')
     assert command("--bank-ccu", "0")[1].endswith(" --bank-ccu 0")
@@ -394,14 +401,14 @@ if sys.argv[1] == "run":
     output.write_text(json.dumps(dict(address=address, pid=peer_pid, seed="--cpu-pull-seed" in sys.argv,
                                       targeted="--targeted" in sys.argv, split="--split-first" in sys.argv,
                                       mix="--mix-ccu" in sys.argv, post="--post-ccu" in sys.argv, flow="--flow-ccu" in sys.argv,
-                                      scale="--scale-ccu" in sys.argv, tuning=[arg for arg in sys.argv if arg in ("--stream-ccu", "--stripe-ccu", "--bank-ccu")],
+                                      scale="--scale-ccu" in sys.argv, tuning=[arg for arg in sys.argv if arg in ("--stream-ccu", "--stripe-ccu", "--bank-ccu", "--fast-ccu")],
                                       historical="--historical" in sys.argv)))
     print("FIXTURE_DDR_READY backend=cpu_pull pages=1 source_closed=1")
     print("OPERATOR arm=aiv")
     print("RESULT arm=aiv")
     print("LIFetchV2 library=fixture")
     print("CAPTURE arm=aiv")
-    if choice and output.stem == "historical-aiv":
+    if choice and output.stem == "historical-aiv" and scope != "fast-ccu":
         (output.parent / "post6-get.npz").write_text("ledger")
 elif choice:
     assert sys.argv[1] == "compare-" + scope
@@ -413,7 +420,7 @@ elif choice:
         assert (dest / "selected").read_text().strip() == choice
         assert (dest / (choice + ".json")).exists() and (dest / "historical-aiv.json").exists()
         print("STREAM_CCU_CONFIRM arm=" + choice)
-        if scope in ("stripe-ccu", "bank-ccu"):
+        if scope in ("stripe-ccu", "bank-ccu", "fast-ccu"):
             print("STRIPE_CCU_PHASE round=confirm arm=" + choice)
     output.write_text(json.dumps({suite: dict(tuning=dict(selected=choice))}))
 """)
@@ -452,13 +459,17 @@ standard_arms=(aiv ccu)
             choice = TUNING_CHOICES[scope]
             assert (run / scope).read_text().splitlines() == list(files)
             assert f"STREAM_CCU_CONFIRM arm={choice}" in result.stdout
-            if scope in ("stripe-ccu", "bank-ccu"):
+            if scope in ("stripe-ccu", "bank-ccu", "fast-ccu"):
                 assert f"STRIPE_CCU_PHASE round=confirm arm={choice}" in result.stdout
-            assert (run / "confirm/post6-get.npz").read_text() == "ledger"
+            if scope == "fast-ccu":
+                assert not (run / "confirm/post6-get.npz").exists()
+                assert files == ("historical-aiv", "ccu-post7-bank896-c16-a15", "ccu-post7-fast896-c16-a15", "ccu-post7-fast128-c16-a15")
+            else:
+                assert (run / "confirm/post6-get.npz").read_text() == "ledger"
             assert [line.split()[1] for line in result.stdout.splitlines() if line.startswith("RUN arm=")] == [
                 f"arm={arm}" for arm in (*files, choice, "historical-aiv")]
         assert result.stdout.count("ACTIVE_NPU=4 logical_device=0 free_GiB=91.01") == runs
-        assert result.stdout.count("CCU_INIT_RETRY arm=historical-ccu ") == int(scope in POST_MODES)
+        assert result.stdout.count("CCU_INIT_RETRY arm=historical-ccu ") == int(scope in POST_MODES and scope != "fast-ccu")
         assert result.stdout.count("HOST_MEMORY scope=cgroup ") == (runs if scope in POST_MODES else 0)
         first = records[0]
         assert len({r["address"] for r in records}) == 1

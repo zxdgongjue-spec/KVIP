@@ -224,11 +224,29 @@ def striped_worker_reads(total, workers):
     return [64 * cycles + min(64, max(0, remaining - 64 * w)) for w in range(workers)]
 
 
+def fast_worker_reads(lengths, index):
+    """Logical prologue counts before the SDK rotates its seven channels."""
+    if (len(lengths) != 5 or index not in range(5)
+            or any(not isinstance(n, (int, np.integer)) or not 0 <= n <= 32768 for n in lengths)
+            or any(n % 128 for n in lengths[:-1])):
+        raise ValueError("Invalid fast Post lease cuts")
+    cursor = (int(sum(lengths[:index])) // 128 + 3 * index) % 7
+    count = int(lengths[index])
+    # The last group first closes the partial 7 x 128 cycle. Physical
+    # worker zero (logical 5 on the last group) then starts the W64 tail.
+    fill = min(count, ((5 - cursor) % 7) * 128) if index == 4 else count
+    cycles, extra = divmod(fill, 7 * 128)
+    tail = striped_worker_reads(count - fill, 7)
+    return [128 * cycles + min(128, max(0, extra - 128 * ((w - cursor) % 7))) + tail[(w - 5) % 7]
+            for w in range(7)]
+
+
 def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=(), fetch=None,
                       score_shards=None, gather_stamps=None, round_release_ticks=None, resolver_lookahead=False,
                       worker_lookahead=False, early_resolver_wait=False, resolver_wait_cycles=None,
                       mix_ccu=False, post_ccu=False, post_stripe=False, ccu_workers=4, post_chain=False,
-                      post_aligned=False, post_alignment=0):
+                      post_aligned=False, post_alignment=0, post_prefetch=False,
+                      post_commit_stamps=None, post_ub_packed=None):
     if not isinstance(batch_per_round, (int, np.integer)) or batch_per_round <= 0 or not len(counts):
         raise ValueError("Invalid score round geometry")
     if not math.isfinite(graph_us) or graph_us <= 0:
@@ -253,11 +271,14 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
     if post_chain and (not post_stripe or ccu_workers not in (6, 7) or batch_per_round != 4 or len(counts) != 20
                        or len(ccu_profiles) != 5 or any(len(ps) != 1 for _, _, ps in ccu_profiles)):
         raise ValueError("Post chain requires exactly five striped groups on six or seven CCU workers")
+    if (type(post_prefetch) is not bool or (post_prefetch and post_alignment not in (128, 896))
+            or (post_alignment == 128 and not post_prefetch)):
+        raise ValueError("Fast publication requires 128 or 896 Post alignment")
     if type(post_alignment) is not int or (post_alignment and not post_aligned):
         raise ValueError("Inconsistent Post alignment")
     if post_aligned:
         if (not post_chain or (ccu_workers == 6 and post_alignment not in (0, 384))
-                or (ccu_workers == 7 and post_alignment not in (64, 448, 896))):
+                or (ccu_workers == 7 and post_alignment not in (64, 128, 448, 896))):
             raise ValueError("Aligned Post needs a matching chain and worker alignment")
         from b16_ccu_probe import post_partitions
         aligned_lengths = post_partitions(counts, alignment=post_alignment or 384)["aligned"]
@@ -286,6 +307,16 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                 or np.any(pack[:, :, 14] < pack[:, :, 13]) or np.any(pack[:, :, 14] > pack[:, :, 4])):
             lanes = "striped Q0-Q3" if post_stripe else "Q2"
             raise ValueError(f"Invalid {lanes} descriptor generation timestamps")
+    if post_prefetch:
+        commits, packed = np.asarray(post_commit_stamps), np.asarray(post_ub_packed)
+        if (commits.shape != raw.shape[:2] or not np.issubdtype(commits.dtype, np.integer)
+                or np.any(commits < raw[:, :, 14]) or np.any(commits > raw[:, :, 4])):
+            raise ValueError("Invalid Fast Post commit entry timestamps")
+        if (packed.shape != raw.shape[:2] or not np.issubdtype(packed.dtype, np.integer)
+                or np.any((packed != 0) & (packed != 1))):
+            raise ValueError("Invalid Fast Post UB path markers")
+    elif post_commit_stamps is not None or post_ub_packed is not None:
+        raise ValueError("Unexpected Fast Post markers in a control")
 
     origin = int(score_begin.min())
     def mark(first, last, column, reduction=max):
@@ -369,6 +400,10 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                 writer_starts = (raw[begin:end, 1, 3] if gather_stamps is None
                                  else np.asarray(gather_stamps)[begin:end, 0])
                 publish_bound = int(releases[index]) - origin
+                if post_prefetch:
+                    # The publisher can be any Q lane. Q1's gather stamp
+                    # covers its own work and need not precede election.
+                    writer_starts = pack[begin:end, :, 14]
                 if publish_bound < int(writer_starts.max()) - origin:
                     raise ValueError(f"Round release precedes descriptor production for rows [{begin}, {end})")
             # MIX leaders and separate resolver launches serialize their work.
@@ -404,6 +439,12 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                 node["post_descriptor_ticks"] = times.max(axis=1).tolist()
                 if post_stripe:
                     node["post_descriptor_q_ticks"] = times.tolist()
+                if post_prefetch:
+                    votes = commits[begin:end] - origin
+                    if int(votes.max()) != start or start != publish_bound:
+                        raise ValueError(f"Incorrect latest Fast Post vote for rows [{begin}, {end})")
+                    node["post_commit_q_ticks"] = votes.tolist()
+                    node["post_ub_packed_q"] = packed[begin:end].tolist()
             if early_resolver_wait:
                 node["ready_observation_bound_tick"] = start
                 node["core0_entry_cycle"], node["core0_acquired_cycle"] = map(int, waits[index])
@@ -416,7 +457,8 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
             if "missions" in c and "reads_per_mission" in c:
                 node.update(active_ccu_workers=int(c["missions"]), wave_reads=int(c["reads_per_mission"]))
             if post_ccu:
-                loads = (striped_worker_reads(reads, ccu_workers) if post_aligned else
+                loads = (fast_worker_reads(aligned_lengths, index) if post_alignment == 128 else
+                         striped_worker_reads(reads, ccu_workers) if post_aligned else
                          post_worker_reads(counts[begin:end], ccu_workers, post_stripe))
                 if node.get("active_ccu_workers") != sum(n > 0 for n in loads) or node.get("wave_reads") != 64:
                     scope = "striped waves" if post_stripe else "nonempty rows"
@@ -474,6 +516,13 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                 aiv_bound="first observed submit phase start to first Post observation of every Fetch receipt",
                 overlap_bound="intersection of enclosing intervals, including idle time, gives an upper bound on concurrent work",
                 measurement="one independently profiled replay, excluded from clean graph samples")
+    if post_prefetch:
+        report["stage_meaning"].update(
+            export_ticks="Q1 local interval only, independent of the final publishing lane",
+            post_commit_q_ticks="FastCommit entry per row and Q, relative to the first score start",
+            post_ub_packed_q="EmitPacked used this Q's UB address pairs (1), or fallback emission (0)",
+            lidu_ticks="TopK done through miss packing, address preparation and validation, excluding slot emission",
+            plan_install_ticks="Slot emission, descriptors, validation join and assigned map installation before Posted")
     if score_shards is not None:
         report["device_events"] = _device_events(raw, origin, stages, score_shards, gather_stamps,
                                                  fetch, post_ccu, post_stripe)

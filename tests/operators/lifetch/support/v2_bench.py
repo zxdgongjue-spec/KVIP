@@ -88,18 +88,35 @@ def read_post_headers(copy, leases, workers=6, stripe_block=None):
     return result
 
 
-def check_post_carry(carry, groups, page_bases, args, alignment=POST_STRIDE):
+def fast_post_evidence(post_state):
+    """Read the row publication line once, after the diagnostic replay."""
+    votes = post_state[:, 26, 8:20].cpu().numpy()
+    if votes.shape != (20, 12) or votes.dtype != np.int32:
+        raise AssertionError("Invalid Fast Post evidence layout")
+    return dict(post_commit_stamps=votes[:, :8].copy().view(np.int64), post_ub_packed=votes[:, 8:])
+
+
+def check_post_carry(carry, groups, page_bases, args, alignment=POST_STRIDE, *, post_prefetch=False):
     """Rebuild each unsent suffix from the checked, unshifted gather columns."""
     words = CARRY_WORDS if alignment == POST_STRIDE else POST7_CARRY_WORDS
-    if (type(alignment) is not int or alignment not in (64, POST_STRIDE, 448, 896)
+    if (type(alignment) is not int or alignment not in (64, 128, POST_STRIDE, 448, 896)
             or carry.shape != (4, words) or len(groups) != 5):
         raise AssertionError("Incomplete Post carry chain")
     pending = np.empty((0, 2), dtype=np.uint64)
+    cursor = 0
     for i, (indices, offsets, outputs) in enumerate(groups[:-1]):
         remote = page_bases[indices] - np.uint64(args[8]) + np.uint64(args[10]) + offsets.astype(np.uint64)
         local = np.uint64(args[6]) + outputs.astype(np.uint64) * np.uint64(TOKEN_BYTES)
         pairs = np.concatenate((pending, np.column_stack((remote, local))))
-        pending = pairs[len(pairs) // alignment * alignment:]
+        issued = len(pairs) // alignment * alignment
+        pending = pairs[issued:]
+        if alignment == 128:
+            cursor = (cursor + issued // 128 + 3) % 7
+        if alignment == 128 or post_prefetch:
+            # The fixed 896 layout always restarts at logical slot zero.
+            # Older bank896 runs leave this reserved word unspecified.
+            if int(carry[i, 1]) != cursor:
+                raise AssertionError(f"Incorrect Post carry cursor after group {i + 1}")
         actual = carry[i, 8:8 + 2 * len(pending)].reshape(-1, 2)
         if int(carry[i, 0]) != len(pending) or not np.array_equal(actual, pending):
             raise AssertionError(f"Incorrect Post carry count or address pairs after group {i + 1}")
@@ -108,6 +125,8 @@ def check_post_carry(carry, groups, page_bases, args, alignment=POST_STRIDE):
 def post_prefill_layouts(counts, *, gate_experiment, prefill_whole, post_alignment):
     """A gate control must replay the same five issued lists as the live chain."""
     from b16_ccu_probe import post_partitions
+    if post_alignment == 128:
+        raise ValueError("Fast Post does not use prefilled GET")
     layouts = post_partitions(counts, alignment=post_alignment or POST_STRIDE)
     if gate_experiment:
         name = "aligned" if post_alignment else "rows"
@@ -391,6 +410,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     post_alignment = getattr(probe, "post_alignment", POST_STRIDE if post_aligned else 0)
     stripe_block = probe.stripe_block if post_chain and getattr(probe, "stream_suite", False) else None
     gate_experiment = getattr(probe, "flow_suite", False) or getattr(probe, "scale_suite", False)
+    fast_suite = getattr(probe, "fast_suite", False)
+    post_prefetch = getattr(probe, "post_prefetch", False)
     combined_reset = getattr(probe, "combined_reset", False)
     ccu_workers = getattr(probe, "ccu_workers", 4)
     if post_ccu and (not mix_ccu or size != 4):
@@ -407,6 +428,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         from b16_ccu_probe import post_alignment_for_order
         if ccu_workers != 7 or not fast_publish or post_alignment_for_order(stripe_block) != post_alignment:
             raise ValueError("Post order does not match the seven-worker alignment")
+    if post_prefetch != (stripe_block in (0x331, 0x3B1)) or (post_prefetch and not fast_suite):
+        raise ValueError("Fast Post requires matching private order and prefetch microcode")
     if type(post_alignment) is not int or bool(post_alignment) != post_aligned:
         raise ValueError("Inconsistent Post alignment")
     if post_aligned and (not fast_publish or not post_chain or not combined_reset
@@ -456,7 +479,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                               else [ctypes.c_void_p] * 3 + [ctypes.c_uint32])
         clear_mix.restype = ctypes.c_int
         if getattr(probe, "prefilled", False):
-            if not post_stripe or ccu_workers not in (6, 7) or combined_reset != gate_experiment:
+            if fast_suite or not post_stripe or ccu_workers not in (6, 7) or combined_reset != gate_experiment:
                 raise ValueError("Unexpected prefilled GET topology or reset mode")
             # A prefilled lease only needs the gate reset, even when the real
             # fused graph combines its row reset with the gate reset.
@@ -1072,7 +1095,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     carry_groups.append(tuple(col[:length].numpy() for col in (indices, offsets, outputs)))
             if carry_groups:
                 check_post_carry(carry.cpu().numpy().view(np.uint64), carry_groups, carry_bases, post_leases[0],
-                                 post_alignment)
+                                 post_alignment, post_prefetch=post_prefetch)
 
         with config.library.open("rb") as library:
             digest = hashlib.file_digest(library, "sha256").hexdigest()
@@ -1236,7 +1259,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 check_probe_step(None)
         # Keep the primary ten samples and the all-hit replay untouched. Only
         # the extra control varies credits, then restores the original binding.
-        if getattr(probe, "stream_suite", False) and not export_plan:
+        if getattr(probe, "stream_suite", False) and not export_plan and not fast_suite:
             from b16_transport_probe import measure_aiv_budgets
             limited = fetch.bind(torch, resources, output, 896, config.fetch_pipeline_depth,
                                  config.fetch_submit_gap_ticks)
@@ -1252,10 +1275,11 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 # In the Post comparison the isolated producer must still write
                 # the same descriptor lists. Keep its clean graph allocations
                 # alive until that control finishes, without scheduling any GET.
-                isolated_mix = mix_ccu and getattr(probe, "post_suite", False) and probe.root_cause
+                isolate_producer = probe.root_cause and not fast_suite
+                isolated_mix = mix_ccu and getattr(probe, "post_suite", False) and isolate_producer
                 if not isolated_mix:
                     end_ccu_leases(discard_result=True)
-                if probe.root_cause:
+                if isolate_producer:
                     # Isolate score, Post and descriptor publication using the exact
                     # launch topology. No GET is issued in this separate control.
                     reset()
@@ -1416,6 +1440,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     fields["score_shards"] = ready.cpu().numpy()
                     if export_plan:
                         fields["gather_stamps"] = post_state[:, 1, 8:12].cpu().numpy().copy().view(np.int64)
+                        if post_prefetch:
+                            fields.update(fast_post_evidence(post_state))
                     if persistent:
                         fields["round_release_ticks"] = round_ready[:, 1].cpu().tolist()
                         fields["resolver_lookahead"] = lookahead
@@ -1426,6 +1452,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                         fields["post_aligned"] = post_aligned
                         if post_aligned and ccu_workers == 7:
                             fields["post_alignment"] = post_alignment
+                            fields["post_prefetch"] = post_prefetch
                         fields["ccu_workers"] = ccu_workers
                         fields["worker_lookahead"] = independent_workers
                         fields["early_resolver_wait"] = early
@@ -1642,7 +1669,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         if lease is not None:  # Embedded Fetch owns its AIV lease until all work completes.
             runtime.end_get_graph(lease, lease_stream, discard_result=True)
             lease = None
-        if getattr(probe, "post_suite", False) and not export_plan:
+        if getattr(probe, "post_suite", False) and not export_plan and not fast_suite:
             from b16_transport_probe import measure_aiv_whole
             if slot_step != 1 or owners != list(range(batch)) or fetch_cores != 4:
                 raise ValueError("Expected four AIV Fetch workers with dense row ownership")

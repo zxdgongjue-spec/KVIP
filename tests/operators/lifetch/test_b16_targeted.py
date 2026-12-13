@@ -8,14 +8,14 @@ from pathlib import Path
 
 import pytest
 
-from b16_ccu_probe import (BANK_CCU_ARMS, BANK_CCU_PREFILLED, BANK_ORDERS,
+from b16_ccu_probe import (BANK_CCU_ARMS, BANK_CCU_PREFILLED, BANK_ORDERS, FAST_CCU_ARMS, FAST_CCU_PATCH,
                            FLOW_CCU_ARMS, FLOW_CCU_PREFILLED, MIX_CCU_ARMS, MIX_CCU_PATCHES,
                            POST_CCU_ARMS, POST_CCU_LEGACY_ARMS, POST_CCU_PAIRS, POST_CCU_STRIPED,
                            SCALE_CCU_ARMS, SCALE_CCU_PREFILLED, STREAM_CCU_ARMS, STREAM_CCU_GRID, STREAM_CCU_PREFILLED,
                            Probe, SPLIT_FIRST_ARMS, STRIPE_CCU_ARMS, STRIPE_CCU_ORDERS, TARGETED_ARMS,
                            compare_audit, mix_entries, post_partitions, read_ccu_ready, read_graph_order)
 from b16_targeted_report import targeted_report
-from b16_stage_diagnostics import striped_worker_reads
+from b16_stage_diagnostics import fast_worker_reads, striped_worker_reads
 from reporting import timing_summary
 from test_b16_ccu_probe import audit_records
 import test_b16_persistent_report as stages
@@ -229,8 +229,127 @@ def test_bank_rejects_invalid_cut_rotation_and_prefill(monkeypatch):
         obj[field] = original
 
 
+def test_fast_clean_sweep_and_reverse_confirmation(monkeypatch, tmp_path):
+    from b16_ccu_tuning import tune
+
+    aiv, control, fixed, cursor = FAST_CCU_ARMS
+    records = targeted_records(monkeypatch, FAST_CCU_ARMS)
+    assert tuple(records) == ("historical-aiv", "ccu-post7-bank896-c16-a15",
+                              "ccu-post7-fast896-c16-a15", "ccu-post7-fast128-c16-a15")
+    (tmp_path / "fast-ccu").write_text("\n".join(records) + "\n")
+    for key, record in records.items():
+        (tmp_path / f"{key}.json").write_text(json.dumps(record))
+    runner = Path(__file__).with_name("b16_ccu.sh")
+
+    def compare():
+        proc = subprocess.run(["bash", str(runner), "--compare", str(tmp_path)], capture_output=True, text=True,
+                              env=dict(os.environ, PEER_REPLAY_PYTHON=sys.executable))
+        assert proc.returncode == 0, proc.stderr
+        assert "references=historical-aiv beat_aiv=" in proc.stdout
+        assert proc.stdout.count("STRIPE_CCU_PHASE round=screen ") == 4
+        assert proc.stdout.count("FAST_CCU_LANES arm=") == 4
+        assert f"STREAM_CCU_BEST arm={cursor}" in proc.stdout
+        assert not any(token in proc.stdout for token in ("PRODUCER_ONLY", "_GATE arm=", "AIV_BUDGET", "historical-ccu"))
+        data = json.loads((tmp_path / "compare.json").read_text())
+        assert tuple(data["audit"]["timing"]) == FAST_CCU_ARMS
+        assert all(set(row) == {"aiv"} for row in data["audit"]["target_deltas"].values())
+        return data["fast_ccu"], proc.stdout
+
+    report, _ = compare()
+    assert report["tuning"]["confirmation"] is None
+    assert report["beats_aiv"] == [control, fixed, cursor]
+    assert [r["arm"] for r in report["tuning"]["ranking"]] == [cursor, fixed, control]
+    assert not {"isolated_producer_timing", "prefilled_get", "aiv_budgets", "bank_get", "stripe_get"}.intersection(report)
+    assert set(report["comparisons"][cursor]) == {aiv, control, fixed}
+    for key, tag, prefetch, instructions in ((control, 0xB1, 0, 966), (fixed, 0x3B1, 1, 987), (cursor, 0x331, 1, 987)):
+        settings = Probe(key).enable_fast_suite()
+        assert settings.fast_suite and not settings.prefilled and settings.post_prefetch == bool(prefetch)
+        assert records[key]["ccu_ready"]["mix_count"] == instructions
+        assert records[key]["graph_order"]["chain_captures"] == 2
+        assert records[key]["graph_order"]["mix_leases"] == 10
+        geometry = report["geometry"][key]
+        assert geometry["post_prefetch"] == prefetch
+        assert geometry["stripe_block"] == tag
+        assert geometry["early_post"] == prefetch
+        if prefetch:
+            assert report["timelines"][key]["ub_packed_queries_per_replay"] == [79] * 5
+            assert report["timelines"][key]["ub_packed_queries_per_group_over_5_replays"] == [75, 80, 80, 80, 80]
+        else:
+            assert "ub_packed_queries_per_replay" not in report["timelines"][key]
+        assert geometry["post_stream"] == geometry["rolling_cke"] == 1
+        assert (geometry["post_credit"], geometry["post_ahead"]) == (16, 15)
+        assert geometry["post_step"] == 3
+        assert geometry["odd_waves_first4_per_worker"] == [0] * 7
+        assert geometry["min_observed_score_aivs_per_round"] == [64, 48, 48, 48, 48]
+        assert geometry["fetch_aivs"] == geometry["mix_resolver_aivs"] == 0
+        if key == cursor:
+            assert geometry["post_alignment"] == 128
+            assert geometry["planned_reads_per_worker"] == [2112, 2112, 2083, 2048, 2048, 2048, 2048]
+            assert report["timelines"][key]["total_reads_per_group"] == [2944, 2944, 2816, 3328, 2467]
+        else:
+            assert geometry["post_alignment"] == 896
+            assert geometry["planned_reads_per_worker"] == [2048, 2048, 2112, 2112, 2083, 2048, 2048]
+            assert report["timelines"][key]["total_reads_per_group"] == [2688, 2688, 2688, 3584, 2851]
+    assert (report["timelines"][control]["planned_worker_reads_per_group"]
+            == report["timelines"][fixed]["planned_worker_reads_per_group"])
+    folder = tmp_path / "confirm"
+    folder.mkdir()
+    (folder / "selected").write_text(cursor + "\n")
+    (folder / f"{cursor}.json").write_text(json.dumps(records[cursor]))
+    (folder / f"{aiv}.json").write_text(json.dumps(dict(records[aiv], timing=timing_summary([150] * 10))))
+    checked, log = compare()
+    assert checked["tuning"]["ranking"] == report["tuning"]["ranking"]
+    assert not checked["tuning"]["confirmation"]["beat_aiv_both_rounds"]
+    assert f"STREAM_CCU_CONFIRM arm={cursor} order=ccu,aiv" in log
+    assert log.count("ub_packed_queries_per_replay=79,79,79,79,79 queries_per_replay=80") == 3
+    assert "aiv_first_us=150.00 ccu_first_us=170.00 primary_samples=10" in log
+    assert log.count("STRIPE_CCU_PHASE round=confirm ") == 2
+    fresh = deepcopy(records[cursor])
+    fresh["post_headers"][10][3]["worker_reads"][0] = 1
+    (folder / f"{cursor}.json").write_text(json.dumps(fresh))
+    with pytest.raises(ValueError, match="publication"):
+        tune(report, records, folder)
+
+
+def test_fast_rejects_stale_microcode_and_unrotated_headers(monkeypatch, tmp_path):
+    records = targeted_records(monkeypatch, FAST_CCU_ARMS)
+    audit = compare_audit(list(records.values()), FAST_CCU_ARMS)
+    stream = records["ccu-post7-fast128-c16-a15"]
+    fixed = records["ccu-post7-fast896-c16-a15"]
+    ready = stream["ccu_ready"]
+    probe = Probe(stream["arm"]).enable_fast_suite()
+    path = tmp_path / "ready.log"
+    line = "[KVAF_CCU] READY " + " ".join(f"{k}={v}" for k, v in ready.items())
+    path.write_text(line)
+    flags = probe.microcode_flags(False, True)
+    assert read_ccu_ready(path, stream["arm"], uses_ccu=True, physical_device=0, **flags)["mix_count"] == 987
+    path.write_text(line.replace("post_prefetch=1", "post_prefetch=0"))
+    with pytest.raises(ValueError, match="READY.post_prefetch"):
+        read_ccu_ready(path, stream["arm"], uses_ccu=True, **flags)
+    for obj, field, bad, error in (
+            (stream, "producer_only", {}, "separate control"),
+            (fixed["ccu_ready"], "post_ahead", 8, "READY.post_ahead"),
+            (fixed["diagnostic_samples"][1]["get_nodes"][0], "post_commit_q_ticks", [[0]*4]*4, "latest Fast Post vote"),
+            (stream["diagnostic_samples"][1]["get_nodes"][0], "post_ub_packed_q", [[2]*4]*4, "post_ub_packed_q"),
+            (fixed["ccu_ready"], "post_prefetch", 0, "READY.post_prefetch"),
+            (fixed["post_headers"][0][-1], "stripe_block", 0xB1, "stripe_block"),
+            (fixed["post_headers"][1][-1], "worker_reads", fast_worker_reads([2688]*3+[3584, 2851], 4), "publication"),
+            (ready, "post_prefetch", 0, "READY.post_prefetch"),
+            (ready, "static_instructions", 10962, "READY.static_instructions"),
+            (ready, "mix_count", 966, "READY.mix_count"),
+            (stream["graph_order"], "mix_leases", 15, "GRAPH_MIX"),
+            (stream["post_headers"][9][1], "worker_reads", striped_worker_reads(2944, 7), "publication"),
+            (stream["post_headers"][10][1], "stripe_block", 0x131, "stripe_block")):
+        old = obj.get(field)
+        obj[field] = bad
+        with pytest.raises(ValueError, match=error):
+            targeted_report(audit, records, fast_ccu=True)
+        obj[field] = old
+
+
 def targeted_records(monkeypatch, arms=TARGETED_ARMS):
-    stream = arms in (STREAM_CCU_ARMS, STRIPE_CCU_ARMS, BANK_CCU_ARMS)
+    fast = arms == FAST_CCU_ARMS
+    stream = fast or arms in (STREAM_CCU_ARMS, STRIPE_CCU_ARMS, BANK_CCU_ARMS)
     scale = stream or arms == SCALE_CCU_ARMS
     gated = arms == FLOW_CCU_ARMS or scale
     post = arms == POST_CCU_ARMS or gated
@@ -246,7 +365,9 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
     for i, key in enumerate(arms):
         arm = key.removeprefix("historical-")
         p = Probe(arm)
-        if stream:
+        if fast:
+            p.enable_fast_suite()
+        elif stream:
             p.enable_stream_suite()
         elif scale:
             p.enable_scale_suite()
@@ -292,7 +413,7 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                         r["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-post-stream"] = "e"*64
                         r["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-post-tune"] = "9"*64
                         if p.post_chain:
-                            if arms in (STRIPE_CCU_ARMS, BANK_CCU_ARMS):
+                            if fast or arms in (STRIPE_CCU_ARMS, BANK_CCU_ARMS):
                                 r["direct_join"] = p.direct_join
                             r.update(post_stream=p.post_stream, stripe_block=p.stripe_block,
                                      post_credit=p.post_credit, post_ahead=p.post_ahead)
@@ -300,7 +421,9 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                          fast_publish=p.fast_publish, post_aligned=p.post_aligned)
                 lengths = post_partitions(counts, p.post_alignment or 384)
                 group_reads = lengths["aligned" if p.post_aligned else "rows"]
-                if p.prefilled or key == "historical-aiv":
+                if fast:
+                    r["identity"]["targeted_sdk_patches_sha256"][FAST_CCU_PATCH] = "8" * 64
+                if p.prefilled or (key == "historical-aiv" and not fast):
                     r["transport_probe"] = dict(checked=10, gates_open=5, correctness="PASS",
                         row_counts=counts, reads=sum(counts), payload_bytes=656*sum(counts),
                         group_reads=group_reads, ledger_mode="reused",
@@ -352,7 +475,10 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                                                   **mix_entries(True, p.rolling_cke, p.ccu_workers, True,
                                                                 p.post_rotate, p.post_overlap, p.post_gsa8,
                                                                 p.post_pivot, p.post_stream,
-                                                                p.post_credit, p.post_ahead))
+                                                                p.post_credit, p.post_ahead, p.post_prefetch))
+                            if fast:
+                                r["ccu_ready"].update(post_prefetch=int(p.post_prefetch),
+                                                      static_instructions=4200 + 7 * r["ccu_ready"]["mix_count"])
                             if scale:
                                 r["ccu_ready"].update(post_step=p.post_step, post_pivot=int(p.post_pivot))
                             if stream:
@@ -363,8 +489,9 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                         if p.fast_publish:
                             r["post_headers"] = [
                                 [dict(sequence=step + 3, reads=n, active_workers=min(p.ccu_workers, (n + 63) // 64),
-                                      worker_reads=striped_worker_reads(n, p.ccu_workers))
-                                 for n in (group_reads if step < 10 else [0] * 5)] for step in range(11)]
+                                      worker_reads=(fast_worker_reads(group_reads, j) if p.post_alignment == 128 and step < 10
+                                                    else striped_worker_reads(n, p.ccu_workers)))
+                                 for j, n in enumerate(group_reads if step < 10 else [0] * 5)] for step in range(11)]
                             if stream:
                                 for replay in r["post_headers"]:
                                     for header in replay:
@@ -385,6 +512,13 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                                 group = counts[node["row_begin"]:node["row_end"]]
                                 node["active_ccu_workers"] = sum(n > 0 for n in group)
                                 node["post_descriptor_ticks"] = [1, 3, 5, 2]
+                                if p.post_prefetch:
+                                    start = node["get_start_tick"]
+                                    node["round_release_tick"] = start
+                                    node["post_commit_q_ticks"] = [[start - q for q in range(4)] for _ in range(4)]
+                                    node["post_ub_packed_q"] = [[1, 1, 1, 1] for _ in range(4)]
+                                    if not node["row_begin"]:
+                                        node["post_ub_packed_q"][2][0] = 0
                                 if p.post_stripe:
                                     if p.post_aligned:
                                         part = node["row_begin"] // 4
@@ -402,8 +536,10 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                         correctness="PASS", chunks=chunks, **timing_summary([135-i]*10))})
         if key.endswith("-wide"):
             r["ccu_ready"].update(workers=3, wave_reads=128, sq_wqe_blocks=1024, sq_depth=256, cq_depth=512)
+        if fast:
+            r.update(transport_probe=None, producer_only=None)
         records[key] = r
-    if stream:
+    if stream and not fast:
         records["historical-aiv"]["aiv_budgets"] = dict(
             order="ABBA" * 5,
             A=dict(limit=1280, checked=10, cq_completed=[190]*10, **timing_summary([201]*10)),
@@ -1358,6 +1494,16 @@ def test_post_ccu_cli_keeps_historical_arms_and_requires_masked_device(monkeypat
         invoke(key, "--bank-ccu")
     assert [("historical-" if a.historical else "") + a.arm for a in calls] == list(BANK_CCU_ARMS)
     assert all(a.bank_ccu and a.stripe_ccu and a.stream_ccu and a.post_ccu for a in calls)
+    calls.clear()
+    for key in FAST_CCU_ARMS:
+        invoke(key, "--fast-ccu")
+    assert [("historical-" if a.historical else "") + a.arm for a in calls] == list(FAST_CCU_ARMS)
+    assert all(a.fast_ccu and a.stripe_ccu and a.stream_ccu and a.post_ccu for a in calls)
+    for key, mode in (("ccu-post7-fast896-c16-a15", "--bank-ccu"), ("ccu-post7-bank896", "--fast-ccu"),
+                      ("historical-ccu", "--fast-ccu"), ("ccu-lookahead4", "--fast-ccu")):
+        with pytest.raises(SystemExit):
+            invoke(key, mode)
+        assert "matching arm" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         invoke("ccu-post7-bank896", "--stripe-ccu")
     assert "matching arm" in capsys.readouterr().err

@@ -101,12 +101,35 @@ def test_device_events_only_use_recorded_descriptor_lanes(stripe):
         for r, start in enumerate([20, 30, 70, 85]) for q in queries]
 
 
-@pytest.mark.parametrize("alignment,issued", [
-    (64, [2944, 2944, 2816, 3328, 2467]),
-    (448, [2688, 3136, 2688, 3136, 2851]),
-    (896, [2688, 2688, 2688, 3584, 2851]),
+def test_fast_assignment_advances_physical_quota_until_the_last_complete_cycle():
+    from b16_stage_diagnostics import fast_worker_reads
+
+    for cuts in ([2944, 2944, 2816, 3328, 2467], [0, 128, 0, 128, 63], [128, 0, 0, 0, 769],
+                 [0] * 5, [32768] * 5):
+        for i, count in enumerate(cuts):
+            logical = fast_worker_reads(cuts, i)
+            shift = i * 3 % 7
+            physical = logical[shift:] + logical[:shift]
+            # Independent, request-by-request physical worker oracle.
+            offset = sum(cuts[:i])
+            prefix = count if i < 4 else min(count, (-offset) % 896)
+            expected = [0] * 7
+            for j in range(count):
+                worker = ((j + offset) // 128 if j < prefix else (j - prefix) // 64) % 7
+                expected[worker] += 1
+            assert physical == expected
+    with pytest.raises(ValueError, match="lease cuts"):
+        fast_worker_reads([64, 0, 0, 0, 1], 0)
+
+
+@pytest.mark.parametrize("alignment,prefetch,issued", [
+    (64, False, [2944, 2944, 2816, 3328, 2467]),
+    (128, True, [2944, 2944, 2816, 3328, 2467]),
+    (448, False, [2688, 3136, 2688, 3136, 2851]),
+    (896, False, [2688, 2688, 2688, 3584, 2851]),
+    (896, True, [2688, 2688, 2688, 3584, 2851]),
 ])
-def test_seven_worker_chain_preserves_row_counts_and_reports_issued_intervals(alignment, issued):
+def test_seven_worker_chain_preserves_row_counts_and_reports_issued_intervals(alignment, prefetch, issued):
     trace = np.pad(np.tile(post_trace(), (5, 1, 1)), ((0, 0), (0, 0), (0, 7)))
     trace[:, :, 13:15] = trace[:, :, 3:5]
     gathered = [2953, 2981, 2830, 3271, 2464]
@@ -118,13 +141,49 @@ def test_seven_worker_chain_preserves_row_counts_and_reports_issued_intervals(al
         p[0]["ccu"].update(missions=7, reads_per_mission=64)
         profiles.append((4*i, 4*i+4, p))
 
+    release = [200] * 5
+    gather = trace[:, 1, 3:5].copy()
+    commits = packed = None
+    if prefetch:
+        # Fast publication can elect any lane. Q1 may finish its map
+        # installation later even though every descriptor is already ready.
+        gather[3, 1] = 220
+        trace[3, 1, 4] = 225
+        trace[3, 1, 6] = 230
+        release = [210 + 10*i for i in range(5)]
+        commits = trace[:, :, 14].copy()
+        commits[3::4, 3] = release
+        trace[3::4, 3, 4] = commits[3::4, 3] + 7
+        trace[3::4, 3, 6] = commits[3::4, 3] + 8
+        packed = np.ones_like(commits)
+        packed[0, 2] = 0
+
     def check(width=alignment, aligned=True):
-        return diagnostic_report(trace, counts, 4, 1.1, ccu_profiles=profiles, round_release_ticks=[200]*5,
+        return diagnostic_report(trace, counts, 4, 1.1, ccu_profiles=profiles, round_release_ticks=release,
+                                 gather_stamps=gather,
                                  resolver_lookahead=True, worker_lookahead=True, mix_ccu=True, post_ccu=True,
                                  post_stripe=True, post_chain=True, ccu_workers=7, post_aligned=aligned,
-                                 post_alignment=width)
+                                 post_alignment=width, post_prefetch=prefetch,
+                                 post_commit_stamps=commits, post_ub_packed=packed)
 
-    nodes = check()["get_nodes"]
+    report = check()
+    assert ("Q1 local" in report["stage_meaning"]["export_ticks"]) is prefetch
+    nodes = report["get_nodes"]
+    if prefetch:
+        release[0] = int(trace[3, 3, 14]) - 1
+        with pytest.raises(ValueError, match="precedes descriptor production"):
+            check()
+        release[0] = 210
+        assert nodes[0]["post_commit_q_ticks"][-1][-1] == 110
+        assert nodes[0]["post_ub_packed_q"][0] == [1, 1, 0, 1]
+        packed[0, 2] = 2
+        with pytest.raises(ValueError, match="UB path markers"):
+            check()
+        packed[0, 2] = 0
+        commits[3, 3] -= 1
+        with pytest.raises(ValueError, match="latest Fast Post vote"):
+            check()
+        commits[3, 3] += 1
     assert [n["gathered_reads"] for n in nodes] == gathered
     assert [n["reads"] for n in nodes] == issued
     assert [(n["request_begin"], n["request_end"]) for n in nodes] == [

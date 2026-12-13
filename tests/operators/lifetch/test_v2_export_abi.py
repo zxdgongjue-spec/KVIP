@@ -38,7 +38,7 @@ def test_post_worker_completion_bounds_are_per_stream_and_profile_only(workers):
         read_worker_bounds(copy, args, workers, 1000)
 
 
-@pytest.mark.parametrize("block", [0, 1, 8, 0x11, 0x21, 0x31, 0x71, 0xB1, 0xF1, 0x131, 0x171, 0x1B1, 0x1F1])
+@pytest.mark.parametrize("block", [0, 1, 8, 0x11, 0x21, 0x31, 0x71, 0xB1, 0xF1, 0x131, 0x171, 0x1B1, 0x1F1, 0x331, 0x3B1])
 def test_private_stripe_order_round_trip(block):
     from b16_ccu_pipeline import MIX_ARGS
     from v2_bench import apply_post_order, read_post_headers
@@ -71,7 +71,7 @@ def test_private_stripe_order_round_trip(block):
         bad[index] = invalid
         with pytest.raises(ValueError, match="private"):
             apply_post_order(bytearray(MIX_ARGS.pack(*bad) * 5), block)
-    for invalid in (4, 0x41, 0x101, 0x121, 0x231, True):
+    for invalid in (4, 0x41, 0x101, 0x121, 0x231, 0x2B1, 0x371, 0x3F1, True):
         with pytest.raises(ValueError, match="order"):
             apply_post_order(blob, invalid)
 
@@ -100,7 +100,30 @@ def test_read_post_headers_uses_lease_status_and_w64_worker_slots(workers):
         read_post_headers(lambda *args: 1, [args])
 
 
-@pytest.mark.parametrize("alignment", [384, 448, 896, 64])
+def test_fast_post_vote_readback_preserves_high_words_and_ub_fallback():
+    from v2_bench import fast_post_evidence
+
+    class State(np.ndarray):
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return np.asarray(self)
+
+    state = np.full((20, 29, 32), -1, dtype=np.int32).view(State)
+    votes = np.arange(80, dtype=np.int64).reshape(20, 4) + (1 << 54) + 0xFFFFFFE0
+    flags = np.ones((20, 4), dtype=np.int32)
+    flags[7, 3] = 0
+    state[:, 26, 8:16] = votes.view(np.int32)
+    state[:, 26, 16:20] = flags
+    fields = fast_post_evidence(state)
+    np.testing.assert_array_equal(fields["post_commit_stamps"], votes)
+    np.testing.assert_array_equal(fields["post_ub_packed"], flags)
+    with pytest.raises(AssertionError, match="evidence layout"):
+        fast_post_evidence(state[:19])
+
+
+@pytest.mark.parametrize("alignment", [384, 448, 896, 64, 128])
 @pytest.mark.parametrize("sizes", [(2953, 2981, 2830, 3271, 2464), (895, 0, 2, 766, 1), (0,) * 5])
 def test_aligned_post_carry_matches_raw_ledger(sizes, alignment):
     from v2_bench import CARRY_WORDS, POST7_CARRY_WORDS, check_post_carry
@@ -117,10 +140,23 @@ def test_aligned_post_carry_matches_raw_ledger(sizes, alignment):
     carry = np.full((4, words), 0xdeadbeef, dtype=np.uint64)
     for i, end in enumerate(ends[:-1]):
         carry[i, 0] = end % alignment
+        if alignment == 128:
+            carry[i, 1] = (end // 128 + 3 * (i + 1)) % 7
         for j, pos in enumerate(range(end - end % alignment, end)):
             carry[i, 8 + j * 2] = args[10] + 656 * pos
             carry[i, 9 + j * 2] = args[6] + 656 * (len(positions) - 1 - pos)
     check_post_carry(carry, groups, bases, args, alignment)
+    if alignment == 896:
+        # The original protocol ignores carry[1]. Fast896 pins it to zero.
+        with pytest.raises(AssertionError, match="cursor"):
+            check_post_carry(carry, groups, bases, args, alignment, post_prefetch=True)
+        carry[:, 1] = 0
+        check_post_carry(carry, groups, bases, args, alignment, post_prefetch=True)
+    if alignment == 128:
+        bad = carry.copy()
+        bad[2, 1] += np.uint64(1)
+        with pytest.raises(AssertionError, match="cursor"):
+            check_post_carry(bad, groups, bases, args, alignment)
     for column in (0, 8, 9) if sizes[0] else (0,):
         bad = carry.copy()
         bad[0, column] += np.uint64(1)

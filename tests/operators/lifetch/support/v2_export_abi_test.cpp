@@ -127,6 +127,10 @@ class LaneBarrier {
 public:
     static constexpr unsigned lanes = 8;
     explicit LaneBarrier(unsigned groupSize = lanes) : size_(groupSize) {}
+    unsigned arrived() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return arrived_;
+    }
     void wait() {
         std::unique_lock<std::mutex> lock(mutex_);
         const auto generation = generation_;
@@ -230,6 +234,7 @@ uint64_t V2OutputSlot(int32_t* pages, uint32_t slot, uint32_t base, uint32_t ste
 }
 #include "follower_gather.h"
 #include "post_ccu_test.h"
+#include "post_fast_commit_test.h"
 #include "post_publish_test.h"
 #include "prefill_post.h"
 
@@ -330,6 +335,11 @@ void CheckPrefillPost(uint32_t workers) {
         run(448, 0);
     }
     a.sequence = 0x504f535400000004ULL;
+    run(448, 0);
+    // Prefill has no cursor and cannot distinguish the terminal group.
+    a.sequence = 0x504f535400000331ULL;
+    run(448, 0);
+    a.sequence |= uint64_t(3) << 16;
     run(448, 0);
     a.sequence = 0;
     run(cap + 1, 0);
@@ -713,6 +723,21 @@ void CheckPreResolvedExport() {
 
 void CheckScoreActiveMask() {
     using namespace lifetchv2;
+    RoundSchedule schedule{20, 4, 24, 16, 0};
+    for (uint32_t round : {0U, 3U, 4U}) {
+        for (uint32_t a : {0U, 2048U, 2049U, 2176U, 131072U}) {
+            for (uint32_t b : {1U, 2049U, 2177U, 65536U, 131072U}) {
+                const uint32_t lengths[] = {a, b, a, 2175U};
+                ScoreRow sorted[4], row;
+                const auto total = OrderScoreRows(schedule, round, lengths, sorted);
+                for (const auto& ref : sorted) {
+                    const auto first = schedule.FirstRow(round);
+                    assert(PostRowPrefix4(first, ref.row - first, lengths, row) == total);
+                    assert(row.row == ref.row && row.tiles == ref.tiles && row.start == ref.start);
+                }
+            }
+        }
+    }
     auto check = [](uint64_t total, uint32_t cores, ScoreRow row, uint32_t bias, uint32_t shift) {
         // Follow the scorer's physical-core assignment independently of Post.
         uint64_t expected = 0;
@@ -747,6 +772,7 @@ void CheckScoreActiveMask() {
 int main() {
     CheckScoreActiveMask();
     CheckPostCcu();
+    CheckFastCommit();
     CheckFastPublish();
     CheckPrefillPost(6);
     CheckPrefillPost(7);

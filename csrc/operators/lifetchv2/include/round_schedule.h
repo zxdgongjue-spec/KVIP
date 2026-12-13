@@ -114,6 +114,24 @@ LIFETCH_V2_DEVICE inline uint64_t OrderScoreRows(const RoundSchedule& schedule,
     return total;
 }
 
+// One Post group consumes only its own row in a four-row lease. Compute
+// its stable prefix directly. Earlier rows win ties in OrderScoreRows.
+LIFETCH_V2_DEVICE inline uint64_t PostRowPrefix4(uint32_t first, uint32_t local,
+    const uint32_t* lengths, ScoreRow& target) {
+    const auto tiles = [](uint32_t length) -> uint32_t {
+        return length <= kLifetchTopK ? 0U :
+            length / kScoreTileTokens + (length % kScoreTileTokens != 0);
+    };
+    target = {first + local, tiles(lengths[local]), 0};
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t n = tiles(lengths[i]);
+        total += n;
+        if (n < target.tiles || (n == target.tiles && i < local)) target.start += n;
+    }
+    return total;
+}
+
 // Adapted from ScoreBoundary in 5b2c10a6. Align cuts within each row;
 // adjacent cores share the same cut and the final tile is clipped by scoring.
 // Rotate the rounding of shared cuts so repeated shapes distribute the

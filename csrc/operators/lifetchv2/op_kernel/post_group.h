@@ -399,6 +399,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(postCcuArgs) + round : nullptr;
         stripe = ccu && ccu->pipeline_prime_waves == 1;
         const bool early = stripe && lifetch_stripe::EarlyPostTag(ccu->sequence);
+        const bool staged = early && lifetch_stripe::StagedPostTag(ccu->sequence) &&
+                            ccu->worker_count == 7 && n == 4 && groups == 4 && roundExports;
         // Only BuildFollowerRow consumes Q1's private binding copy. The
         // striped path reads the live binding directly in the SIMT call.
         if (early) planQuery = 0;
@@ -457,7 +459,13 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         uint32_t lengths[kMaxBatch];
         ScoreRow ordered[kMaxBatch];
         for (uint32_t i = 0; i < n; ++i) lengths[i] = Shorter(keyLengths[first + i], history);
-        const uint64_t total = OrderScoreRows(schedule, round, lengths, ordered);
+        // A staged lease assigns a single row per group. Avoid rebuilding
+        // and sorting a full score plan on each of the 16 Post lanes.
+        const uint64_t total =
+#if defined(LIFETCH_V2_MIX_CCU)
+            staged ? PostRowPrefix4(first, firstLocal, lengths, ordered[0]) :
+#endif
+            OrderScoreRows(schedule, round, lengths, ordered);
         for (uint32_t local = firstLocal; local < n; local += groups) {
             const uint32_t row = first + local, index = row * kQueries + q;
             const uint32_t length = lengths[local];
@@ -565,6 +573,16 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             const uint32_t misses = status ? 0 : control.GetValue(0);
             uint32_t unique = 0;
+#if defined(LIFETCH_V2_MIX_CCU)
+            // topk_.Select is complete. The dense token vector occupies
+            // post[4096..6144), disjoint from this lane's slot scratch.
+            static_assert(post_pack::tokenOffset == 2 * kTopK);
+            static_assert((ScoreTopK::kChunk + kTopK) * sizeof(uint16_t) >= 2 * kTopK * sizeof(uint64_t));
+            const bool packAddresses = staged && fastPublish && plan.aligned && !badCarry &&
+                exportOnly && !modelRows && !pages && !ddrTokenStride && !status && tokenBytes == 656 &&
+                plan.sourcePages >= (length + 127) / 128;
+            bool usedPacked = false;
+#endif
             {
                 Duplicate(control, 0U, 16);
                 PipeBarrier<PIPE_ALL>();
@@ -572,7 +590,12 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     reinterpret_cast<__ubuf__ uint32_t*>(workspace.GetPhyAddr()), misses, q, pending,
                     reinterpret_cast<__ubuf__ uint32_t*>(packed.GetPhyAddr()), controlUb,
                     state + kCursorLine * kPostWords, lru, capacity, args->resident, tokens, destinations,
-                    state);
+                    state
+#if defined(LIFETCH_V2_MIX_CCU)
+                    , packAddresses ? ccu : nullptr, gather, addresses, owner, outputBase, slotStep,
+                    reinterpret_cast<__ubuf__ uint32_t*>(post.GetPhyAddr())
+#endif
+                    );
                 PipeBarrier<PIPE_ALL>();
                 unique = control.GetValue(13);
                 status |= control.GetValue(8);
@@ -613,8 +636,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             bool parallelPost = false;
 #if defined(LIFETCH_V2_MIX_CCU)
             uint32_t stripeFirst = 0;
-            if (early && (!fastPublish || badCarry || !exportOnly || modelRows || pages || ddrTokenStride ||
-                          !roundExports || ccu->worker_count != 7))
+            if ((staged && !plan.aligned) ||
+                (early && (!fastPublish || badCarry || !exportOnly || modelRows || pages || ddrTokenStride ||
+                          !roundExports || ccu->worker_count != 7)))
                 status |= uint32_t(LiduStatus::InvalidTransportAddress);
 #endif
             if (!status) {
@@ -643,10 +667,20 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                             timings->liduDone = start;
                             timings->reserved[0] = start;
                         }
-                        Simt::VF_CALL<post_ccu::EmitAndStripe>(Simt::Dim3{512,1,1}, ccu, gather,
-                            allState + listFirst * kStateWords, tokens, destinations, row - listFirst,
-                            listRows, owner, uint32_t(outputBase), slotStep, pages, unique, q, controlUb,
-                            prevCarry, nextCarry, idsUb, valid, pending, addresses, maxOffset);
+                        if (packAddresses && unique <= capacity) {
+                            usedPacked = true;
+                            Simt::VF_CALL<post_ccu::EmitPacked>(workers, ccu, gather,
+                                allState + listFirst * kStateWords, row - listFirst, owner, unique, q,
+                                controlUb, prevCarry, nextCarry, idsUb, valid, pending,
+                                reinterpret_cast<__ubuf__ uint64_t*>(workspace.GetPhyAddr()),
+                                reinterpret_cast<__ubuf__ uint32_t*>(post.GetPhyAddr()));
+                        } else {
+                            // ExtendV2Lru can replace a slot and reuse the merge buffer.
+                            Simt::VF_CALL<post_ccu::EmitAndStripe>(workers, ccu, gather,
+                                allState + listFirst * kStateWords, tokens, destinations, row - listFirst,
+                                listRows, owner, uint32_t(outputBase), slotStep, pages, unique, q, controlUb,
+                                prevCarry, nextCarry, idsUb, valid, pending, addresses, maxOffset);
+                        }
                     }
                 } else
 #endif
@@ -716,12 +750,29 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             // Every lane validates its assigned addresses before the row
             // becomes available to Fetch.
             PublishPost(own, Validated, status, count);
+#if defined(LIFETCH_V2_MIX_CCU)
+            if (staged) {
+                // Vote before polling the row. No designated Q1 and no
+                // second release from the legacy follower below.
+                Simt::VF_CALL<post_ccu::FastCommit>(Simt::Dim3{64,1,1}, ccu,
+                    allState + listFirst * kStateWords, roundReady, row - listFirst, q, unique, status,
+                    controlUb, trace ? uint64_t(GetSystemCycle()) : uint64_t{0}, nextCarry, uint32_t(usedPacked));
+                PipeBarrier<PIPE_ALL>();
+                if (trace && control.GetValue(0)) {
+                    Simt::VF_CALL<post_ccu::FastStamp>(Simt::Dim3{32,1,1}, ccu, roundReady,
+                        uint64_t(GetSystemCycle()), control.GetValue(0));
+                    PipeBarrier<PIPE_ALL>();
+                }
+            }
+#endif
             WaitPost(state, Validated, kQueries, control);
             for (uint32_t i = 0; i < kQueries; ++i) status |= control.GetValue(i);
             // Keep validation and stripe packing four-way. Only the map writes
             // after this join may be redistributed. Posted still joins all Qs.
 #if defined(LIFETCH_V2_MIX_CCU)
-            if (fastPublish) post_ccu::InstallSlice(q, unique, begin, count);
+            // Only the old publication reserves Q1. With a distributed
+            // election, keep the balanced four-way slices computed above.
+            if (fastPublish && !staged) post_ccu::InstallSlice(q, unique, begin, count);
 #endif
             auto inverse = reinterpret_cast<__gm__ uint32_t*>(args->slotToToken) + uint64_t(tableRow) * inverseStride;
             const bool installFollowerSlots = !status && q && count;
@@ -746,7 +797,10 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     status |= static_cast<uint32_t>(LiduStatus::GatherCapacity);
                 }
 #if defined(LIFETCH_V2_MIX_CCU)
-                if (ccu) {
+                if (staged) {
+                    // The row vote and, for the elected lane, publication
+                    // have already completed. Keep Q1's independent trace.
+                } else if (ccu) {
                     FinishPostCcu(ccu, blockState, listRows, roundReady, trace != nullptr, control,
                         stripe, row - listFirst, stripeFirst, unique, status, fastPublish, prevCarry, nextCarry);
                 } else

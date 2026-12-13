@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LIFetch · Post 逐核时间线</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f7fa;font:14px/1.5 system-ui,sans-serif;color:#15334e;font-variant-numeric:tabular-nums}
+header{background:#112d46;color:white;padding:14px 3%;display:flex;align-items:center;flex-wrap:wrap;gap:14px}
+header b{font-size:18px}header span{color:#a8dfeb}main{margin:auto;padding:16px;max-width:1580px}
+nav,section,#legend{display:flex;align-items:center;gap:12px;flex-wrap:wrap}nav{margin-bottom:14px}
+button,select{border:1px solid #bacbdb;border-radius:5px;padding:6px 10px;cursor:pointer;background:white;color:#254961;font:inherit;max-width:100%}
+button.on{background:#125ba6;color:white;border-color:#125ba6}
+section,article{background:white;border:1px solid #ccd9e6;border-radius:7px;overflow-x:auto}
+section{padding:10px 0;margin-bottom:12px;gap:0}section>div{padding:0 16px;flex:1;min-width:166px;border-right:1px solid #e0e9f2}
+section b{display:block;font-size:21px}section small,footer{color:#546b80}section small{font-size:13px}
+#legend{padding:8px 16px;font-size:12px;gap:16px}i{display:inline-block;width:12px;height:10px;border-radius:2px;margin-right:5px}
+svg{display:block;min-width:1050px;width:100%;font:12px system-ui,sans-serif}svg text{pointer-events:none}
+rect.event:hover{stroke:#162e40;stroke-width:2}footer{padding:10px 1px;font-size:13px}footer p{margin:4px 0}
+</style>
+<header><b>LIFetch &nbsp; / &nbsp; Post 逐核时间线</b><span id="info"></span></header>
+<main>
+<nav>
+<select id="arm" aria-label="方案"></select>
+<label>诊断回放 <select id="replay"></select></label>
+<div id="group"></div><button id="zoom">放大发布区间</button>
+</nav>
+<section id="metrics"></section>
+<article>
+<div id="legend"></div>
+<svg id="trace" viewBox="0 0 1360 583" role="img" aria-label="打分、十六个后处理核和整组发布区间"></svg>
+</article>
+<footer>
+<p id="explain"></p>
+<p>每次诊断从本次首次打分起算，单位为设备 ticks。各核的计划与映射含同步等待，紫色区间也可能包含槽位输出。空白表示没有该阶段的时间戳。</p>
+<p>CCU 表头终点在最终放行之前，首包没有独立时间戳。AIV 的起点是首次提交。汇合时间是观测上界。上方的净图均值和 P50 另取十次无打点回放。</p>
+</footer>
+</main>
+<script>
+/*DATA*/
+const el=id=>document.getElementById(id), fmt=n=>n.toLocaleString('en-US');
+const names=['打分范围','TopK','LIDU','计划与映射','描述符','提交阶段','Q 进入提交','下组 TopK'];
+const colors=['#376bc6','#048474','#137e9a','#58748f','#8054bc','#b93e60','#de7908','#48ad9e'];
+data.forEach(d=>el('arm').add(new Option((d.repeat?'反序复验':'主测')+' · '+d.name)));
+for(let i=1;i<=5;i++)el('replay').add(new Option('#'+i));
+el('replay').selectedIndex=2;
+el('arm').selectedIndex=Math.min(1,data.length-1);
+let g=0, zoom=false;
+for(let i=0;i<5;i++){
+ const b=document.createElement('button');b.textContent='G'+(i+1);b.onclick=()=>{g=i;draw()};el('group').append(b);
+}
+el('zoom').onclick=()=>{zoom=!zoom;draw()};
+el('arm').onchange=el('replay').onchange=draw;
+function draw(){
+ const d=data[el('arm').selectedIndex], sample=d.samples[el('replay').selectedIndex];
+ const group=sample.groups[g], lanes=group.lanes, next=sample.groups[g+1], ccu=group.header!==null;
+ const starts=lanes.map(v=>v[0]), postEnd=Math.max(...lanes.map(v=>v[5]));
+ const entered=Math.min(...starts), desc=Math.max(...lanes.map(v=>v[4]));
+ const packed=lanes.filter(v=>v[7]===1).length, staged=lanes[0][6]!==null;
+ const C=group.commit,H=group.header;
+ el('legend').innerHTML=names.map((n,k)=>{
+   if((k===6&&!staged)||(!ccu&&(k===4||k===5))||(!next&&k===7))return '';
+   return '<span><i style="background:'+colors[k]+'"></i>'+n+'</span>';
+ }).join('');
+ el('info').textContent='物理卡 '+d.card+'　·　G7 Q4 BS20　·　'+d.revision;
+ el('zoom').classList.toggle('on',zoom);
+ [...el('group').children].forEach((b,i)=>b.classList.toggle('on',i===g));
+ const metric=(label,v)=>'<div><small>'+label+'</small><b>'+v+'</b></div>';
+ el('metrics').innerHTML=metric('净图均值 / P50 · µs',d.mean.toFixed(2)+' / '+d.p50.toFixed(2))+
+   metric('首次'+(ccu?'表头':'提交')+' → 汇合上界',fmt(sample.done-sample.initial))+
+   metric('G'+(g+1)+' 末打分 → 首 Post',fmt(entered-group.ready))+
+   metric('首 Post → 末 Post',fmt(postEnd-entered))+
+   (ccu?metric('末描述符 → 表头完成',fmt(H-desc)):'')+(staged?metric('UB 预解析',packed+' / 16'):'');
+ const start=zoom?Math.min(...lanes.map(v=>v[2]))-1200:group.start;
+ const end=Math.max(postEnd,H||0,next?Math.max(...next.lanes.map(v=>v[0])):0)+2500;
+ const L=166,R=1344,X=t=>L+(R-L)*(t-start)/(end-start);
+ const label=(x,y,text,col='#26465b',anchor='start')=>'<text x="'+x+'" y="'+y+'" fill="'+col+'" text-anchor="'+anchor+'">'+text+'</text>';
+ const rect=(x,y,w,h,c,extra='')=>'<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" fill="'+c+'" '+extra+'/>';
+ let s=rect(0,0,1360,34,'#eef4fa')+label(14,22,'G'+(g+1)+'  /  设备 ticks');
+ for(let r=0;r<4;r++)s+=rect(0,100+r*120,1360,120,r%2?'#f4f8fb':'#fff');
+ const step=[500,1000,2000,2500,5000,10000,20000,40000,80000,160000].find(v=>(end-start)/v<14)||200000;
+ for(let t=Math.ceil(start/step)*step;t<end;t+=step){
+   s+=rect(X(t),34,1,546,'#dbe5ee');if(X(t)<R-22)s+=label(X(t),22,fmt(t),'#617992','middle');
+ }
+ function bar(k,y,a,b,title){
+   if(a==null||a>=end||b<=start||b<=a)return;
+   const x=X(Math.max(a,start)),w=X(Math.min(b,end))-x;
+   const msg=title+' · '+names[k]+' · '+fmt(a)+' → '+fmt(b)+' · '+fmt(b-a)+' ticks';
+   s+='<g><title>'+msg+'</title>'+rect(x,y,Math.max(w,1),19,colors[k],'rx="2" class="event"')+'</g>';
+   if(w>57&&a>=start&&b<=end)s+=label(x+w/2,y+14,fmt(b-a),'white','middle');
+   else if(k===7&&w>30)s+=label(x+w/2,y+14,'G'+(g+2),'white','middle');
+ }
+ s+=label(14,56,'打分 · G'+(g+1))+label(14,86,ccu?'整组发布':g===0?'首次提交 · G1':'');
+ bar(0,42,group.start,group.ready,'G'+(g+1));
+ if(ccu)bar(5,72,C,H,'G'+(g+1));
+ for(let [i,v] of lanes.entries()){
+   const y=105+i*30, row=4*g+(i>>2), title='行 '+row+'　Q'+(i%4);
+   s+=label(13,y+14,'AIV '+((ccu?48:44)+i))+label(78,y+14,title);
+   bar(1,y,v[0],v[1],title);bar(2,y,v[1],v[2],title);bar(3,y,v[2],v[3],title);
+   bar(4,y,v[3],v[4],title);bar(3,y,v[4],v[5],title);
+   if(staged)s+='<g><title>'+title+' · '+fmt(v[6])+' ticks · '+(v[7]?'UB 地址对':'回退')+'</title>'+rect(X(v[6])-1,y-2,3,23,colors[6])+'</g>';
+   if(next)bar(7,y,next.lanes[i][0],next.lanes[i][1],title);
+ }
+ for(let stamp of ccu?[desc,C,H]:g===0?[sample.initial]:[]){
+   if(stamp>=start&&stamp<=end)s+='<path d="M'+X(stamp)+' 35v545" stroke="#913756" stroke-dasharray="4 4"/>';
+ }
+ s+=rect(L,0,1,580,'#c4d0da');
+ el('trace').innerHTML=s;
+ el('explain').textContent='G'+(g+1)+' 生成 '+fmt(group.reads)+' 条请求。'+
+   (ccu?'本组发出 '+fmt(group.issued)+' 条。末描述符到进入提交 '+fmt(C-desc)+' ticks，提交到表头完成 '+fmt(H-C)+' ticks。':'首次提交在 '+fmt(sample.initial)+' ticks。')+
+   (staged?'橙线表示各 Q 进入提交，最后进入者与最终发布者可能不同。':'');
+}
+draw();
+</script>
+</html>
