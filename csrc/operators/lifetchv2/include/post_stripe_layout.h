@@ -16,21 +16,33 @@ constexpr uint32_t wave = 64, stride = 136, prologue = 144;
 // direct-Post copy only, this otherwise unused input selects the order of the
 // address pairs. The live replay sequence always comes from CcuResolveStatus.
 constexpr uint64_t orderTag = 0x504f535400000000ULL;
+constexpr uint32_t sevenWidth = 7 * wave;
+constexpr uint32_t ragged = 0x10, fastPost = 0x20;
 LIFETCH_STRIPE uint32_t OrderBlock(uint64_t tag, uint32_t workers, uint32_t rows) {
     if (!tag) return 0;
-    if (workers == 7 && rows == 4 && (tag == (orderTag | 1) || tag == (orderTag | 8)))
-        return uint32_t(tag);
+    const uint32_t order = uint32_t(tag);
+    if (workers == 7 && rows == 4 && tag == (orderTag | order) &&
+        (order == 8 || (order & ~(ragged | fastPost)) == 1)) return order;
     return UINT32_MAX;
 }
 
 // Deal each complete 7 x W64 stripe to the workers in one- or eight-read
-// packets. Preserve the final incomplete stripe, including its wave flags,
-// so every worker's read count and all CCU program offsets stay unchanged.
+// packets. For ragged orders only, also deal the short stripe round-robin,
+// skipping workers as their original slots run out. Its first 'partial'
+// rows have an extra worker. The other rows have only full-wave workers.
+// The fastPost bit affects only the writer, never the permutation.
 LIFETCH_STRIPE uint32_t PairIndex(uint32_t i, uint32_t total, uint32_t block) {
     if (!block) return i;
-    constexpr uint32_t width = 7 * wave;
-    const uint32_t offset = i % width, base = i - offset;
-    if (base + width > total) return i;
+    const uint32_t offset = i % sevenWidth, base = i - offset;
+    if (base + sevenWidth > total) {
+        const uint32_t remaining = total - base;
+        if (!(block & ragged) || remaining <= wave) return i;
+        const uint32_t full = remaining / wave, partial = remaining % wave;
+        const uint32_t split = partial * (full + 1);
+        if (offset < split) return base + (offset % (full + 1)) * wave + offset / (full + 1);
+        const uint32_t next = offset - split;
+        return base + (next % full) * wave + partial + next / full;
+    }
     if (block == 8) return base + ((offset / 8) % 7) * wave + (offset / 56) * 8 + offset % 8;
     return base + (offset % 7) * wave + offset / 7;
 }

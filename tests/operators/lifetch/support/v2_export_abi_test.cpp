@@ -146,6 +146,8 @@ private:
 };
 thread_local LaneBarrier* barrier = nullptr;
 thread_local bool runConcurrentLanes = false;
+thread_local bool runHeaderLanes = false;
+thread_local uint32_t* warpInputs = nullptr;
 inline void asc_threadfence() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 inline void asc_threadfence_block() { asc_threadfence(); }
 inline void asc_syncthreads() { if (barrier) barrier->wait(); }
@@ -175,7 +177,27 @@ namespace Simt {
 struct Dim3 { unsigned x, y, z; };
 thread_local unsigned lane;
 inline unsigned GetThreadIdx() { return lane; }
+// Both header warps vote on identical immutable prefixes. Use one 64-lane
+// rendezvous, including the merged VF's election barrier before the vote.
+template<class F> void RunHeader(F body) {
+    LaneBarrier rendezvous(64);
+    std::array<std::thread, 64> threads;
+    uint32_t inputs[64]{};
+    for (unsigned i = 0; i < threads.size(); ++i) {
+        threads[i] = std::thread([&, i] {
+            lane = i;
+            barrier = &rendezvous;
+            warpInputs = inputs;
+            body();
+        });
+    }
+    for (auto& thread : threads) thread.join();
+}
 template<auto vf, class... Args> void VF_CALL(Dim3 launch, Args... args) {
+    if (runHeaderLanes && launch.x == 64) {
+        RunHeader([&]{ vf(args...); });
+        return;
+    }
     if (runConcurrentLanes) {
         // The concurrent cases below have at most eight entries per row. All
         // lanes which write an entry run on their own thread, including lane 0.
@@ -273,9 +295,9 @@ void CheckPrefillPost(uint32_t workers) {
         assert(desc[workers * 144 + 1] == (workers == 7 ? block : marker));
         assert(desc[workers * 144 + 2] == marker);
         std::vector<unsigned> counts(workers);
+        const auto owners = ExpectedOwners(workers, total, block);
         for (unsigned i = 0; i < total; ++i) {
-            const unsigned packet = block && i < total / 448 * 448 ? block : 64;
-            const unsigned w = i / packet % workers;
+            const unsigned w = owners[i];
             const unsigned p = layout.Pair(w, desc[w * 144 + 6], counts[w]++);
             assert(desc[p] == a.output_base + dst[i] * bytes);
             assert(desc[p + 1] == a.registered_remote_base + table[index[i]] - a.remote_region_base + offset[i]);
@@ -291,10 +313,11 @@ void CheckPrefillPost(uint32_t workers) {
         }
     };
     for (uint32_t n : {cap, 14499U, 2953U, 2981U, 2830U, 3271U, 2464U, 0U, 31U}) run(n);
-    for (unsigned block : {1U, 8U}) {
+    for (unsigned block : {1U, 8U, 17U, 33U, 49U}) {
         a.sequence = 0x504f535400000000ULL | block;
         if (workers == 7) {
-            for (uint32_t n : {cap, 2953U, 2981U, 2830U, 3271U, 2464U, 0U, 447U, 448U, 449U})
+            for (uint32_t n : {cap, 2953U, 2981U, 2830U, 3271U, 2464U, 0U, 64U, 65U, 127U,
+                               191U, 192U, 193U, 447U, 448U, 449U, 512U, 513U})
                 run(n, UINT64_MAX, block);
             a.ready_word = 64;
             run(448, 0);

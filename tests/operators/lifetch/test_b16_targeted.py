@@ -11,7 +11,7 @@ import pytest
 from b16_ccu_probe import (FLOW_CCU_ARMS, FLOW_CCU_PREFILLED, MIX_CCU_ARMS, MIX_CCU_PATCHES,
                            POST_CCU_ARMS, POST_CCU_LEGACY_ARMS, POST_CCU_PAIRS, POST_CCU_STRIPED,
                            SCALE_CCU_ARMS, SCALE_CCU_PREFILLED, STREAM_CCU_ARMS, STREAM_CCU_GRID, STREAM_CCU_PREFILLED,
-                           Probe, SPLIT_FIRST_ARMS, TARGETED_ARMS,
+                           Probe, SPLIT_FIRST_ARMS, STRIPE_CCU_ARMS, STRIPE_CCU_ORDERS, TARGETED_ARMS,
                            compare_audit, mix_entries, post_partitions, read_ccu_ready, read_graph_order)
 from b16_targeted_report import targeted_report
 from b16_stage_diagnostics import striped_worker_reads
@@ -47,6 +47,7 @@ def _flow_transport(probe, key):
                  "ccu-post7-overlap": (390, 422), "ccu-post7-balance": (377, 399), "ccu-post7-pivot": (365, 374),
                  "ccu-post7-stripe1": (355, 382), "ccu-post7-stripe8": (350, 390), "ccu-post7-rolling": (390, 392),
                  "ccu-post7-stream": (341, 370), "ccu-post7-stream1": (335, 365), "ccu-post7-stream8": (340, 366),
+                 **dict.fromkeys(STRIPE_CCU_ORDERS, (320, 330)),
                  **{k: (325+c+a, 354+c-a) for k, (c, a) in STREAM_CCU_GRID.items()}}[key]
     for letter, mode, duration in zip("AB", ("open", "delayed"), durations):
         starts = [1000000 * (i + 1) for i, item in enumerate(order) if item == letter]
@@ -57,8 +58,48 @@ def _flow_transport(probe, key):
     return result
 
 
+def test_stripe_suite_preserves_order_and_checks_capture(monkeypatch, tmp_path):
+    records = targeted_records(monkeypatch, STRIPE_CCU_ARMS)
+    assert len(records) == 17
+    winner = "ccu-post7-join-full"
+    records[winner]["timing"] = timing_summary([25] * 10)
+    for key, record in records.items():
+        (tmp_path / f"{key}.json").write_text(json.dumps(record))
+    (tmp_path / "stripe-ccu").write_text("\n".join(records) + "\n")
+    runner = Path(__file__).with_name("b16_ccu.sh")
+    folder = tmp_path / "confirm"
+    folder.mkdir()
+    (folder / "selected").write_text(winner + "\n")
+    for key in (winner, "historical-aiv"):
+        (folder / f"{key}.json").write_text(json.dumps(records[key]))
+    proc = subprocess.run(["bash", str(runner), "--compare", str(tmp_path)], capture_output=True, text=True,
+                          env=dict(os.environ, PEER_REPLAY_PYTHON=sys.executable))
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.count("STRIPE_CCU_GATE arm=") == 14
+    assert proc.stdout.count("STRIPE_CCU_PHASE round=confirm ") == 2
+    assert "beat_aiv_both_rounds=YES" in proc.stdout
+    result = json.loads((tmp_path / "compare.json").read_text())["stripe_ccu"]
+    assert result["tuning"]["selected"] == winner
+    ranked = result["tuning"]["ranking"]
+    assert {row["stripe"] for row in ranked} == {1}
+    assert {(row["ragged"], row["fused_publish"], row["direct_join"]) for row in ranked
+            if row["policy"] == "wave"} == {(r, p, j) for r in (0, 1) for p in (0, 1) for j in (0, 1)}
+    assert {row["arm"] for row in ranked} == set(STRIPE_CCU_ARMS[3:])
+    assert {row["arm"]: (row["credit"], row["ahead"]) for row in ranked if row["policy"] == "stream"} == {
+        "ccu-post7-stream1": (16, 0), "ccu-post7-full-c8-a0": (8, 0), "ccu-post7-full-c16-a0": (16, 0),
+        "ccu-post7-full-c32-a0": (32, 0), "ccu-post7-full-c32-a4": (32, 4), "ccu-post7-full-c16-a8": (16, 8)}
+    audit = compare_audit(list(records.values()), STRIPE_CCU_ARMS)
+    records[winner]["direct_join"] = False
+    with pytest.raises(ValueError, match="direct_join"):
+        targeted_report(audit, records, stripe_ccu=True)
+    records[winner]["direct_join"] = True
+    records[winner]["post_headers"][10][4]["stripe_block"] = 1
+    with pytest.raises(ValueError, match="stripe_block"):
+        targeted_report(audit, records, stripe_ccu=True)
+
+
 def targeted_records(monkeypatch, arms=TARGETED_ARMS):
-    stream = arms == STREAM_CCU_ARMS
+    stream = arms in (STREAM_CCU_ARMS, STRIPE_CCU_ARMS)
     scale = stream or arms == SCALE_CCU_ARMS
     gated = arms == FLOW_CCU_ARMS or scale
     post = arms == POST_CCU_ARMS or gated
@@ -120,6 +161,8 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                         r["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-post-stream"] = "e"*64
                         r["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-post-tune"] = "9"*64
                         if p.post_chain:
+                            if arms == STRIPE_CCU_ARMS:
+                                r["direct_join"] = p.direct_join
                             r.update(post_stream=p.post_stream, stripe_block=p.stripe_block,
                                      post_credit=p.post_credit, post_ahead=p.post_ahead)
                 r.update(post_chain=p.post_chain, post_rotate=p.post_rotate, combined_reset=p.combined_reset,
@@ -1175,6 +1218,14 @@ def test_post_ccu_cli_keeps_historical_arms_and_requires_masked_device(monkeypat
         invoke(key, "--stream-ccu")
     assert [("historical-" if a.historical else "") + a.arm for a in calls] == list(STREAM_CCU_ARMS)
     assert all(a.stream_ccu and a.post_ccu for a in calls)
+    calls.clear()
+    for key in STRIPE_CCU_ARMS:
+        invoke(key, "--stripe-ccu")
+    assert [("historical-" if a.historical else "") + a.arm for a in calls] == list(STRIPE_CCU_ARMS)
+    assert all(a.stripe_ccu and a.stream_ccu and a.post_ccu for a in calls)
+    with pytest.raises(SystemExit):
+        invoke("ccu-post7-join-full", "--stream-ccu")
+    assert "matching arm" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         invoke("ccu-post7-stream8", "--scale-ccu")
     assert "matching arm" in capsys.readouterr().err

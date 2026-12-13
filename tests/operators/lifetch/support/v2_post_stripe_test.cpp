@@ -15,24 +15,40 @@ void CheckPacketOrder() {
     constexpr uint32_t width = 7 * 64, capacity = 4 * 8192;
     constexpr uint64_t tag = 0x504f535400000000ULL;
     assert(OrderBlock(0, 7, 4) == 0 && OrderBlock(tag, 7, 4) == UINT32_MAX);
-    for (uint32_t block : {1U, 8U}) {
+    for (uint32_t order = 0; order < 256; ++order) {
+        const bool supported = order == 1 || order == 8 || order == 17 || order == 33 || order == 49;
+        assert(OrderBlock(tag | order, 7, 4) == (supported ? order : UINT32_MAX));
+    }
+    for (uint32_t block : {1U, 8U, 17U, 33U, 49U}) {
         assert(OrderBlock(block, 7, 4) == UINT32_MAX);
+        assert(OrderBlock(tag | block | (1ULL << 32), 7, 4) == UINT32_MAX);
         assert(OrderBlock(tag | block, 6, 4) == UINT32_MAX);
         assert(OrderBlock(tag | block, 7, 3) == UINT32_MAX);
         assert(OrderBlock(tag | block, 7, 4) == block);
+        const uint32_t packet = block == 8 ? 8 : 1;
         // The expected position is the next free slot on this worker.
         for (uint32_t base = 0; base + width <= capacity; base += width) {
             uint32_t slot[7]{};
             for (uint32_t j = 0; j < width; ++j) {
-                const uint32_t w = j / block % 7;
+                const uint32_t w = j / packet % 7;
                 assert(PairIndex(base + j, capacity, block) == base + w * 64 + slot[w]++);
                 assert(PairIndex(base + j, capacity, 0) == base + j);
             }
             for (auto n : slot) assert(n == 64);
         }
         for (uint32_t total = 0; total <= capacity; ++total) {
-            for (uint32_t j = total - total % width; j < total; ++j)
-                assert(PairIndex(j, total, block) == j);
+            const uint32_t base = total - total % width;
+            if (block != 17 && block != 49) {
+                for (uint32_t j = base; j < total; ++j) assert(PairIndex(j, total, block) == j);
+                continue;
+            }
+            // Enumerate the extant slots one column at a time. This checks
+            // every tail shape, including zero and a single partial worker.
+            uint32_t j = base;
+            for (uint32_t col = 0; col < 64; ++col)
+                for (uint32_t slot = base + col; slot < total; slot += 64)
+                    assert(PairIndex(j++, total, block) == slot);
+            assert(j == total);
         }
     }
 }

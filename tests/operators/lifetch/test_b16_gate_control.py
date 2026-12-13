@@ -23,7 +23,7 @@ def test_gate_stamp_bounds():
             check_gate_stamps(row, 20, delayed)
 
 
-def run_probe(monkeypatch, fault=None):
+def run_probe(monkeypatch, fault=None, *, direct=False):
     torch = pytest.importorskip("torch")
     control = torch.zeros(16, dtype=torch.int64)
     output = torch.zeros((6, TOKEN_BYTES), dtype=torch.uint8)
@@ -75,17 +75,26 @@ def run_probe(monkeypatch, fault=None):
                 control[9] -= 2
 
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=Event), raising=False)
+    fences = []
+    stream = SimpleNamespace(synchronize=lambda: None)
+
+    def fence(actual):
+        assert actual is stream and not timed
+        fences.append(len(modes))
+
     result = measure_prefilled_post(
-        torch, SimpleNamespace(replay=replay), SimpleNamespace(synchronize=lambda: None),
+        torch, SimpleNamespace(replay=replay), stream,
         output, [1] * 5, [1, 0, 0, 0] * 5, frozen, lambda: checks.append(len(modes)),
-        warmup=1, iterations=10, gate_control=control)
+        warmup=1, iterations=10, gate_control=control, replay_fence=fence if direct else None)
     assert "".join(modes) == "AB" + "ABBA" * 5
     assert checks == list(range(1, 23))
+    assert fences == (checks if direct else [])
     return result
 
 
-def test_uses_one_graph_and_splits_abba_samples(monkeypatch):
-    result = run_probe(monkeypatch)
+@pytest.mark.parametrize("direct", [False, True])
+def test_uses_one_graph_and_splits_abba_samples(monkeypatch, direct):
+    result = run_probe(monkeypatch, direct=direct)
     assert result["order"] == "ABBA" * 5
     assert result["delayed_ticks"] == list(GATE_DELAY_TICKS)
     for mode, name, us in [("A", "open", 450), ("B", "delayed", 480)]:

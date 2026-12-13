@@ -38,7 +38,7 @@ def test_post_worker_completion_bounds_are_per_stream_and_profile_only(workers):
         read_worker_bounds(copy, args, workers, 1000)
 
 
-@pytest.mark.parametrize("block", [0, 1, 8])
+@pytest.mark.parametrize("block", [0, 1, 8, 0x11, 0x21, 0x31])
 def test_private_stripe_order_round_trip(block):
     from b16_ccu_pipeline import MIX_ARGS
     from v2_bench import apply_post_order, read_post_headers

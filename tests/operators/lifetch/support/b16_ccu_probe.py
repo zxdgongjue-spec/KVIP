@@ -80,10 +80,22 @@ STREAM_CCU_CARRY = ("ccu-post7-stream", "ccu-post7-stream1", "ccu-post7-stream8"
 STREAM_CCU_CANDIDATES = ("ccu-post7-stripe1", "ccu-post7-stripe8", "ccu-post7-rolling", *STREAM_CCU_CARRY)
 STREAM_CCU_ARMS = (*TARGETED_ARMS[:3], "ccu-post7-balance", *STREAM_CCU_CANDIDATES)
 STREAM_CCU_PREFILLED = STREAM_CCU_ARMS[3:]
-POST_OPTIMIZED_CHAINS = (*FLOW_CCU_CANDIDATES, *SCALE_CCU_CANDIDATES, *STREAM_CCU_CANDIDATES)
+# Hold the winning one-read distribution fixed. Low nibble = packet size,
+# bit 4 stripes the last partial tile, bit 5 fuses the Post publication.
+# Values are private lease tags, read back from the device on every replay.
+STRIPE_CCU_GRID = {f"ccu-post7-full-c{credit}-a{ahead}": (credit, ahead)
+                   for credit, ahead in ((16, 0), (8, 0), (32, 0), (32, 4), (16, 8))}
+STRIPE_POST_ORDERS = {"ccu-post7-ragged": 0x11, "ccu-post7-fused": 0x21, "ccu-post7-fused-ragged": 0x31}
+STRIPE_JOIN_ORDERS = {
+    "ccu-post7-join": 1, "ccu-post7-join-ragged": 0x11, "ccu-post7-join-fused": 0x21,
+    "ccu-post7-join-full": 0x31, **dict.fromkeys(STRIPE_CCU_GRID, 0x31)}
+STRIPE_CCU_ORDERS = {**STRIPE_POST_ORDERS, **STRIPE_JOIN_ORDERS}
+STRIPE_CCU_PREFILLED = ("ccu-post7-stripe1", *STRIPE_POST_ORDERS, "ccu-post7-stream1", *STRIPE_JOIN_ORDERS)
+STRIPE_CCU_ARMS = (*TARGETED_ARMS[:3], *STRIPE_CCU_PREFILLED)
+POST_OPTIMIZED_CHAINS = (*FLOW_CCU_CANDIDATES, *SCALE_CCU_CANDIDATES, *STREAM_CCU_CANDIDATES, *STRIPE_CCU_ORDERS)
 FOCUSED_SUITES = {"targeted": TARGETED_ARMS, "split-first": SPLIT_FIRST_ARMS,
                   "mix-ccu": MIX_CCU_ARMS, "post-ccu": POST_CCU_ARMS, "flow-ccu": FLOW_CCU_ARMS,
-                  "scale-ccu": SCALE_CCU_ARMS, "stream-ccu": STREAM_CCU_ARMS}
+                  "scale-ccu": SCALE_CCU_ARMS, "stream-ccu": STREAM_CCU_ARMS, "stripe-ccu": STRIPE_CCU_ARMS}
 CALLS = 10
 QUERY_DIGEST_FIELDS = ("selected_sha256", "logical_kv_sha256", "topk_order_sha256", "physical_slots_sha256")
 
@@ -216,16 +228,19 @@ class Probe:
         self.split_first = arm in ("ccu-split-first4", "ccu-split-first4-rolling")
         self.post_stripe = arm in (*POST_CCU_STRIPED, *POST_OPTIMIZED_CHAINS)
         self.post_chain = arm in (*POST_CCU_CHAIN, *POST_OPTIMIZED_CHAINS)
-        self.post_overlap = arm in (*SCALE_CCU_PREFILLED, *STREAM_CCU_CANDIDATES, "ccu-post6-flow", "ccu-post6-credit16")
+        self.post_overlap = arm in (*SCALE_CCU_PREFILLED, *STREAM_CCU_CANDIDATES, *STRIPE_CCU_ORDERS,
+                                    "ccu-post6-flow", "ccu-post6-credit16")
         self.post_gsa8 = arm in ("ccu-post6-gsa8", "ccu-post6-flow", "ccu-post6-credit16")
         self.flow_suite = False
         self.scale_suite = False
         self.stream_suite = False
-        self.post_stream = arm in STREAM_CCU_CARRY
-        self.post_credit, self.post_ahead = STREAM_CCU_GRID.get(arm, (16, 0))
-        self.stripe_block = STREAM_CCU_BLOCKS.get(arm, 0)
+        self.post_stream = arm in STREAM_CCU_CARRY or arm in STRIPE_CCU_GRID
+        self.post_credit, self.post_ahead = STRIPE_CCU_GRID.get(arm, STREAM_CCU_GRID.get(arm, (16, 0)))
+        self.stripe_block = STRIPE_CCU_ORDERS.get(arm, STREAM_CCU_BLOCKS.get(arm, 0))
+        self.direct_join = arm in STRIPE_JOIN_ORDERS
         self.post_pivot = arm == "ccu-post7-pivot"
-        self.post_rotate = arm in ("ccu-post6-rotate", "ccu-post6-balance", "ccu-post7-pivot", *STREAM_CCU_PREFILLED)
+        self.post_rotate = arm in ("ccu-post6-rotate", "ccu-post6-balance", "ccu-post7-pivot",
+                                   *STREAM_CCU_PREFILLED, *STRIPE_CCU_ORDERS)
         self.combined_reset = self.post_chain and arm != "ccu-post6-chain"
         self.prefilled = arm in POST_CCU_PREFILLED
         self.prefill_whole = arm == POST_CCU_PREFILLED[0]
@@ -237,7 +252,7 @@ class Probe:
         self.fused_tail = self.post_ccu or arm in POST_CCU_PAIRS.values()
         self.rolling_cke = arm in ("ccu-rolling4", "ccu-split-first4-rolling", "ccu-mix4-tail-rolling",
                                     "ccu-post4-tail-rolling", "ccu-post6-credit16", "ccu-post7-rolling",
-                                    *STREAM_CCU_CARRY)
+                                    *STREAM_CCU_CARRY, *STRIPE_CCU_GRID)
         self.persistent = single_mix or arm in SPLIT_FIRST_CANDIDATES or self.mix_ccu
         self.prepared_addresses = arm in OPTIMIZED_GROUPS and arm.startswith("ccu-prepared")
         self.early_resolver_wait = arm in ("ccu-early4", "ccu-early-worker4", "ccu-early-worker4-wide")
@@ -245,7 +260,7 @@ class Probe:
                                         "ccu-post4-stream", *POST_CCU_SIX, *POST_OPTIMIZED_CHAINS)
         wide = arm == "ccu-early-worker4-wide"
         six = arm in ("ccu-persistent4-w6", *POST_CCU_SIX, *FLOW_CCU_CANDIDATES, "ccu-post6-balance")
-        seven = arm in (*SCALE_CCU_SEVEN, *STREAM_CCU_CANDIDATES)
+        seven = arm in (*SCALE_CCU_SEVEN, *STREAM_CCU_CANDIDATES, *STRIPE_CCU_ORDERS)
         self.ccu_workers = 7 if seven else (6 if six else (3 if wide else 4))
         self.post_step = (3 if self.ccu_workers == 7 else 1) if self.post_rotate else 0
         self.wave_reads = 128 if wide else (32 if arm == "ccu-wave32" else 64)
@@ -292,7 +307,7 @@ class Probe:
     def enable_stream_suite(self):
         self.enable_scale_suite()
         self.stream_suite = True
-        self.prefilled = self.arm in STREAM_CCU_PREFILLED
+        self.prefilled = self.arm in STREAM_CCU_PREFILLED or self.arm in STRIPE_CCU_ORDERS
         return self
 
     def microcode_flags(self, split_suite, mix_suite):
@@ -873,6 +888,8 @@ def run_case(args):
             if probe.stream_suite and probe.post_chain:
                 extra.update(post_stream=probe.post_stream, stripe_block=probe.stripe_block,
                              post_credit=probe.post_credit, post_ahead=probe.post_ahead)
+                if args.stripe_ccu:
+                    extra["direct_join"] = probe.captured_direct_join
             if probe.stream_suite and args.arm == "aiv":
                 extra["aiv_budgets"] = probe.aiv_budgets
             if probe.post_chain and probe.fast_publish:
@@ -1004,7 +1021,7 @@ def validate_schedule(record):
     for name in ("resolver_lookahead", "prepared_addresses", "early_resolver_wait", "worker_lookahead",
                  "split_first", "rolling_cke", "mix_ccu", "fused_tail", "post_ccu", "post_stripe",
                  "post_chain", "post_rotate", "combined_reset", "fast_publish", "post_aligned",
-                 "post_overlap", "post_gsa8", "post_pivot", "post_stream"):
+                 "post_overlap", "post_gsa8", "post_pivot", "post_stream", "direct_join"):
         if record.get(name, False) is not getattr(settings, name):
             raise ValueError(f"{settings.arm}: unexpected {name} mode")
     for name, default in (("stripe_block", 0), ("post_credit", 16), ("post_ahead", 0)):
@@ -1168,6 +1185,10 @@ def main():
             if getattr(args, name.replace("-", "_")) and (key not in arms or not args.persistent_suite
                                                          or not args.audit_root or not args.audit_log):
                 parser.error(f"--{name} requires a matching arm, --persistent-suite, --audit-root and --audit-log")
+        if args.arm in STRIPE_CCU_ORDERS and not args.stripe_ccu:
+            parser.error("Stripe candidates require --stripe-ccu")
+        if args.stripe_ccu:
+            args.stream_ccu = True  # Same SDK and validation controls after checking suite membership.
         if args.arm in STREAM_CCU_CANDIDATES and not args.stream_ccu:
             parser.error("Stream candidates require --stream-ccu")
         if args.arm in SCALE_CCU_CANDIDATES and not (args.scale_ccu or args.stream_ccu):
@@ -1209,13 +1230,14 @@ def main():
             report = targeted_report(result, {r["audit_key"]: r for r in records},
                                      split_first=suite_name == "split-first", mix_ccu=suite_name == "mix-ccu",
                                      post_ccu=suite_name == "post-ccu", flow_ccu=suite_name == "flow-ccu",
-                                     scale_ccu=suite_name == "scale-ccu", stream_ccu=suite_name == "stream-ccu")
-            if suite_name == "stream-ccu":
+                                     scale_ccu=suite_name == "scale-ccu", stream_ccu=suite_name == "stream-ccu",
+                                     stripe_ccu=suite_name == "stripe-ccu")
+            if suite_name in ("stream-ccu", "stripe-ccu"):
                 from b16_ccu_tuning import print_tuning, tune
                 report["tuning"] = tune(report, {r["audit_key"]: r for r in records}, args.out.parent / "confirm")
             atomic_json(args.out, {"audit": result, suite_name.replace("-", "_"): report})
             print_targeted_report(report)
-            if suite_name == "stream-ccu":
+            if suite_name in ("stream-ccu", "stripe-ccu"):
                 print_tuning(report["tuning"])
             return
         if args.command in ("compare-persistent", "compare-optimized"):

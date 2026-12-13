@@ -72,16 +72,22 @@ _unreleased = set()
 
 
 class CcuPipeline:
-    """One ready event and graph lease per chunk, plus a final join event."""
+    """Pin the Get leases and order publication, CCU work and completion."""
 
     def __init__(self, runtime, execution, output, consumer_stream, capacities, *, serial=False, acl=None,
                  resolver_stream=None, prepared_addresses=False, ready_words=None, mix_ccu=False, post_ccu=False,
-                 post_stripe=False, ccu_workers=4):
+                 post_stripe=False, ccu_workers=4, direct_join=False):
         self.capacities = tuple(capacities)
         if not self.capacities or any(not 0 < size <= 0xffffffff for size in self.capacities):
             raise ValueError("CCU chunk capacities must be positive uint32 values")
         self.runtime, self.execution, self.output = runtime, execution, output
         self.consumer = consumer_stream
+        if direct_join and (not (mix_ccu and post_ccu and post_stripe) or ccu_workers != 7
+                            or self.capacities != (32768,) * 5 or serial or resolver_stream is None
+                            or resolver_stream.npu_stream == consumer_stream.npu_stream):
+            raise ValueError("Direct join requires five striped four-row MIX Post leases, seven workers "
+                             "and an independent resolver stream")
+        self.direct_join = direct_join
         if prepared_addresses and resolver_stream is None:
             raise ValueError("Prepared addresses require an independent resolver stream")
         if resolver_stream is not None and (serial or resolver_stream.npu_stream == consumer_stream.npu_stream):
@@ -117,7 +123,8 @@ class CcuPipeline:
         self._closed = False
         try:
             if not serial:
-                for _ in range(max(len(self.capacities), 2 if self.resolver is not None else 1) + 1):
+                count = 1 if direct_join else max(len(self.capacities), 2 if self.resolver is not None else 1) + 1
+                for _ in range(count):
                     self._events.append(self._acl.create())
         except BaseException:
             self.close()
@@ -225,7 +232,7 @@ class CcuPipeline:
 
     def submit_persistent(self, producer_stream, clear_ready, launch_producer, consume, ready_addresses,
                           *, launch_tail=None):
-        """Capture a persistent producer and ordered CCU Gets on a separate stream.
+        """Capture a persistent producer and ordered CCU Gets.
 
         With embedded resolution, the initial clear covers the CCU gates as
         well as the producer ready lines. The CCU prologue waits in hardware.
@@ -238,7 +245,10 @@ class CcuPipeline:
         """
         if self._closing or self._captured or not all(self._leases):
             raise RuntimeError("Persistent CCU capture requires fresh, prepared graph leases")
-        if self._serial or producer_stream.npu_stream == self.consumer.npu_stream:
+        same_stream = producer_stream.npu_stream == self.consumer.npu_stream
+        if self.direct_join and (not same_stream or launch_tail is not None):
+            raise ValueError("Direct join requires one producer on the prepared consumer stream")
+        if self._serial or (same_stream and not self.direct_join):
             raise ValueError("Persistent CCU capture requires two distinct streams")
         if self.resolver is not None and self.resolver.npu_stream == producer_stream.npu_stream:
             raise ValueError("Producer, resolver and consumer must use distinct streams")
@@ -256,6 +266,16 @@ class CcuPipeline:
         self._callbacks = (clear_ready, launch_producer, consume, launch_tail)
         try:
             clear_ready()
+            if self.direct_join:
+                # Fork before MIX. KVAF records all seven worker-ready events on
+                # this independent stream when the fifth lease is submitted.
+                # Even worker zero has a private stream. Only their done waits
+                # follow MIX on the producer, which is also the capture root.
+                self._acl.record_and_wait(self._events[0], producer_stream, self.resolver)
+                launch_producer(producer_stream)
+                for index, lease in enumerate(self._leases):
+                    consume(index, self.consumer, lease)
+                return
             self._acl.record_and_wait(self._events[0], producer_stream, self.consumer)
             # Keep the waits for later batches off the stream executing CCU
             # missions. KVAF joins both resolver stages on the consumer for
@@ -295,8 +315,19 @@ class CcuPipeline:
     _fence_ms = 10_000
 
     def synchronize_replay(self, stream):
+        """Fence the actual replay stream, including any direct worker joins."""
         if self._persistent:
-            self._acl.synchronize(stream, self._fence_ms)
+            try:
+                self._acl.synchronize(stream, self._fence_ms)
+            except BaseException:
+                if self.direct_join and not self._closing:
+                    # Replay can run outside the capture root. On timeout its
+                    # stream must also drain before resetting the graph.
+                    if stream.npu_stream != self.resolver.npu_stream:
+                        self._producers.setdefault(stream.npu_stream, stream)
+                    self._closing = True
+                    _unreleased.add(self)
+                raise
         else:
             stream.synchronize()
 

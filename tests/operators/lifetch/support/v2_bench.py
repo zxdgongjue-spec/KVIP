@@ -45,7 +45,7 @@ def read_worker_bounds(copy, lease, workers, origin):
 def apply_post_order(blob, stripe_block):
     """Tag the validated private Post copy. Never mutate the SDK's lease."""
     from b16_ccu_pipeline import MIX_ARGS
-    if type(stripe_block) is not int or stripe_block not in (0, 1, 8) or len(blob) != 5 * MIX_ARGS.size:
+    if type(stripe_block) is not int or stripe_block not in (0, 1, 8, 0x11, 0x21, 0x31) or len(blob) != 5 * MIX_ARGS.size:
         raise ValueError("Invalid Post order or group count")
     for args in MIX_ARGS.iter_unpack(blob):
         if (args[16] or args[17] != 32768 or args[21:26] != (656, 128, 64, 7, 0)
@@ -746,6 +746,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         using_prepared = False
         post_leases = None
         stripe_block = probe.stripe_block if post_chain and getattr(probe, "stream_suite", False) else None
+        direct_join = getattr(probe, "direct_join", False)
+        if direct_join and (stripe_block is None or not gate_experiment or not independent_workers):
+            raise ValueError("Direct join requires a seven-worker gated Post chain")
         if prepared:
             if (expanded.addresses.element_size() != 8 or expanded.valid.element_size() != 1
                     or not expanded.addresses.is_contiguous() or not expanded.valid.is_contiguous()
@@ -890,7 +893,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 plans = gather_plans
             if chunk_rows:
                 from b16_ccu_pipeline import CcuPipeline
-                lease_stream = capture if probe.serial_chunks else torch.npu.Stream(device=device)
+                lease_stream = capture if probe.serial_chunks or direct_join else torch.npu.Stream(device=device)
                 # Striped workers use this stream only to fork from the gate reset.
                 # The actual address resolution remains inside the 16 Post lanes.
                 fork = lookahead and (not mix_ccu or (post_stripe and independent_workers))
@@ -900,7 +903,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                                        resolver_stream=resolver, prepared_addresses=prepared,
                                        ready_words=round_ready.unbind() if early else None,
                                        mix_ccu=mix_ccu, post_ccu=post_ccu, post_stripe=post_stripe,
-                                       ccu_workers=ccu_workers)
+                                       ccu_workers=ccu_workers, direct_join=direct_join)
                 pipeline.prepare()
             elif export_plan:
                 lease_stream = capture
@@ -1120,14 +1123,24 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if captured_launches != dict(mix=expected_mix, ccu_get=expected_gets):
                 raise AssertionError(f"Captured graph topology differs from plan: {captured_launches}")
             probe.captured_launches = captured_launches
+            if stripe_block is not None:
+                probe.captured_direct_join = pipeline.consumer.npu_stream == capture.npu_stream
+                if probe.captured_direct_join != direct_join:
+                    raise AssertionError("Post chain captured on an unexpected join stream")
             print(f"CAPTURE arm={probe.arm} mix={captured_launches['mix']} ccu_get={captured_launches['ccu_get']} "
                   f"resolver_lookahead={lookahead} prepared_addresses={prepared}")
             captured_launches = None
         setup_step("graph_warmup")
+        # The direct path removes the outer join event. Bound the actual
+        # replay stream after submission, outside both timing events.
+        replay_fence = pipeline.synchronize_replay if direct_join else None
         for _ in range(config.warmup):
             reset()
             graph.replay()
-            stream.synchronize()
+            if replay_fence:
+                replay_fence(stream)
+            else:
+                stream.synchronize()
         def read_fetch_queues():
             # The timed Fetch path publishes transport cursors without enabling Post tracing.
             length = fetch_cores * fetch_jettys * 64
@@ -1170,7 +1183,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             return completed
 
         times = replay_graph_samples(torch, graph, stream, reset, config.iterations,
-                                     validate_step=check_probe_step if probe is not None else None)
+                                     validate_step=check_probe_step if probe is not None else None,
+                                     replay_fence=replay_fence)
 
         counts = check_status("measured replay")
         validate_gather(counts)
@@ -1181,7 +1195,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if probe is not None:
                 output.bitwise_not_()
             graph.replay()
-            stream.synchronize()
+            if replay_fence:
+                replay_fence(stream)
+            else:
+                stream.synchronize()
             if probe is not None:
                 output.bitwise_not_()
             retained = check_status("retained-cache replay")
@@ -1303,7 +1320,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                                 check_post_headers(frozen_headers, None, counts, False, ccu_workers, stripe_block)
                             control = measure_prefilled_post(
                                 torch, graph, stream, output, lengths, counts, frozen, check_ccu_leases,
-                                config.warmup, config.iterations, gate_control=gate_control)
+                                config.warmup, config.iterations, gate_control=gate_control,
+                                replay_fence=pipeline.synchronize_replay if direct_join else None)
                             if layout == "rows":
                                 probe.transport_probe = control
                             else:
@@ -1331,7 +1349,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 start.record(stream)
                 graph.replay()
                 finish.record(stream)
-                finish.synchronize()
+                if direct_join:
+                    pipeline.synchronize_replay(stream)
+                else:
+                    finish.synchronize()
                 graph_us = start.elapsed_time(finish) * 1000
                 profiled_counts = check_status("profiled graph", diagnostic=not export_plan)
                 if profiled_counts != counts:

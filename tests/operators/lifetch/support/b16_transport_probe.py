@@ -252,7 +252,7 @@ def check_gate_stamps(ticks, first_done, delayed):
             raise ValueError(f"Post gate {i} issued at {ticks[i] - first_done} ticks, target {target}")
 
 
-def _measure_post_gates(torch, graph, stream, control, restore, check, warmup):
+def _measure_post_gates(torch, graph, stream, control, restore, check, warmup, replay_fence=None):
     warm = "AB" * warmup
     schedule = warm + GATE_ORDER
     # Refresh the mode and poison the report outside every event pair. The
@@ -283,16 +283,20 @@ def _measure_post_gates(torch, graph, stream, control, restore, check, warmup):
         prepare()
         stream.synchronize()
         graph.replay()
-        stream.synchronize()
+        if replay_fence:
+            replay_fence(stream)
+        else:
+            stream.synchronize()
         validate(i)
-    times = replay_graph_samples(torch, graph, stream, prepare, len(GATE_ORDER), validate_step=validate)
+    times = replay_graph_samples(torch, graph, stream, prepare, len(GATE_ORDER), validate_step=validate,
+                                 replay_fence=replay_fence)
     if len(times) != len(GATE_ORDER) or len(reports) != len(schedule):
         raise ValueError("Incomplete Post gate experiment")
     return times, reports[len(warm):]
 
 
 def measure_prefilled_post(torch, graph, stream, output, lengths, counts, frozen,
-                           check_leases, warmup, iterations, *, gate_control=None):
+                           check_leases, warmup, iterations, *, gate_control=None, replay_fence=None):
     """Replay the same prefilled consumers, optionally with controlled launch gates."""
     restore, verify = _post_payload_check(torch, output, frozen)
 
@@ -305,7 +309,7 @@ def measure_prefilled_post(torch, graph, stream, output, lengths, counts, frozen
                 gate_control.dtype != torch.int64 or gate_control.device != output.device or
                 not gate_control.is_contiguous() or gate_control.data_ptr() % 64):
             raise ValueError("Expected five Post leases, ten samples per arm and aligned int64[16] control")
-        times, reports = _measure_post_gates(torch, graph, stream, gate_control, restore, check, warmup)
+        times, reports = _measure_post_gates(torch, graph, stream, gate_control, restore, check, warmup, replay_fence)
         result = dict(order=GATE_ORDER, delayed_ticks=list(GATE_DELAY_TICKS))
         for mode, key in (("A", "open"), ("B", "delayed")):
             selected = [i for i, arm in enumerate(GATE_ORDER) if arm == mode]

@@ -8,7 +8,7 @@ probe="$support/b16_ccu_probe.py"
 source "$support/b16_seed_guard.sh"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 usage() {
-    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --mix-ccu PHYSICAL_NPU | --post-ccu PHYSICAL_NPU | --flow-ccu PHYSICAL_NPU | --scale-ccu PHYSICAL_NPU | --stream-ccu PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR | --archive RUN_DIR" >&2
+    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --mix-ccu PHYSICAL_NPU | --post-ccu PHYSICAL_NPU | --flow-ccu PHYSICAL_NPU | --scale-ccu PHYSICAL_NPU | --stream-ccu PHYSICAL_NPU | --stripe-ccu PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR | --archive RUN_DIR" >&2
     exit 2
 }
 find_python() {
@@ -27,12 +27,18 @@ find_python() {
 b16_archive_post() (
     local folder=$1 parent=${1%/*} archive scratch file
     local files=(run.log compare.json post-ccu "${post_ccu_arms[@]/%/.json}")
-    if [[ -f $folder/stream-ccu ]]; then
-        files=(run.log compare.json stream-ccu "${stream_ccu_arms[@]/%/.json}")
+    if [[ -f $folder/stream-ccu || -f $folder/stripe-ccu ]]; then
+        local suite=stream-ccu
+        local candidates=("${stream_ccu_arms[@]}")
+        if [[ -f $folder/stripe-ccu ]]; then
+            suite=stripe-ccu
+            candidates=("${stripe_ccu_arms[@]}")
+        fi
+        files=(run.log compare.json "$suite" "${candidates[@]/%/.json}")
         if [[ -d $folder/confirm ]]; then
             local choice
             choice=$(cat "$folder/confirm/selected") || return 1
-            [[ $choice == ccu-post7-* && " ${stream_ccu_arms[*]} " == *" $choice "* ]] || return 1
+            [[ $choice == ccu-post7-* && " ${candidates[*]} " == *" $choice "* ]] || return 1
             files+=(confirm/selected "confirm/$choice.json" confirm/historical-aiv.json)
         fi
     elif [[ -f $folder/scale-ccu ]]; then
@@ -77,6 +83,7 @@ optimized_arms=("${persistent_arms[@]}" ccu-persistent4-8-8 ccu-persistent4-16 c
 targeted_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-early4 ccu-worker4 ccu-early-worker4 ccu-early-worker4-wide)
 split_first_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-split-first4 ccu-rolling4 ccu-split-first4-rolling)
 mix_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-split-first4 ccu-mix4 ccu-mix4-tail ccu-mix4-tail-rolling)
+stripe_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-post7-stripe1 ccu-post7-ragged ccu-post7-fused ccu-post7-fused-ragged ccu-post7-stream1 ccu-post7-join ccu-post7-join-ragged ccu-post7-join-fused ccu-post7-join-full ccu-post7-full-c16-a0 ccu-post7-full-c8-a0 ccu-post7-full-c32-a0 ccu-post7-full-c32-a4 ccu-post7-full-c16-a8)
 stream_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-post7-balance ccu-post7-stripe1 ccu-post7-stripe8 ccu-post7-rolling ccu-post7-stream ccu-post7-stream1 ccu-post7-stream8 ccu-post7-c8-a0 ccu-post7-c8-a4 ccu-post7-c8-a8 ccu-post7-c16-a4 ccu-post7-c16-a8 ccu-post7-c16-a15 ccu-post7-c32-a0 ccu-post7-c32-a4 ccu-post7-c32-a8 ccu-post7-c32-a15)
 scale_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-post6-overlap ccu-post6-balance ccu-post7-overlap ccu-post7-balance ccu-post7-pivot)
 flow_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-post6-publish ccu-post6-fastchain ccu-post6-overlap ccu-post6-gsa8 ccu-post6-flow ccu-post6-credit16)
@@ -96,6 +103,10 @@ case ${1:-} in
         fi
         [[ -d "$prior" ]] || { echo "Run directory missing: $prior" >&2; exit 1; }
         prior=$(cd "$prior" && pwd)
+        if [[ -e $prior/stripe-ccu && ( ! -s $prior/stripe-ccu || -e $prior/stream-ccu || -e $prior/scale-ccu || -e $prior/post-ccu || -e $prior/flow-ccu ) ]]; then
+            echo "Missing or ambiguous stripe suite marker" >&2
+            exit 1
+        fi
         if [[ -e $prior/stream-ccu && ( ! -s $prior/stream-ccu || -e $prior/scale-ccu || -e $prior/post-ccu || -e $prior/flow-ccu ) ]]; then
             echo "Missing or ambiguous stream suite marker" >&2
             exit 1
@@ -120,7 +131,10 @@ case ${1:-} in
         fi
         archived_arms=("${standard_arms[@]}")
         report=compare
-        if [[ -f "$prior/stream-ccu" ]]; then
+        if [[ -f "$prior/stripe-ccu" ]]; then
+            archived_arms=("${stripe_ccu_arms[@]}")
+            report=compare-stripe-ccu
+        elif [[ -f "$prior/stream-ccu" ]]; then
             archived_arms=("${stream_ccu_arms[@]}")
             report=compare-stream-ccu
         elif [[ -f "$prior/scale-ccu" ]]; then
@@ -189,13 +203,15 @@ case ${1:-} in
         export CCU_LIFETCH_INPUT="$snapshot"
         echo "RESUME previous=$prior physical_NPU=$card snapshot=$snapshot"
         ;;
-    --optimize|--audit|--root-cause|--persistent|--optimized|--targeted|--split-first|--mix-ccu|--post-ccu|--flow-ccu|--scale-ccu|--stream-ccu) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
+    --optimize|--audit|--root-cause|--persistent|--optimized|--targeted|--split-first|--mix-ccu|--post-ccu|--flow-ccu|--scale-ccu|--stream-ccu|--stripe-ccu) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
     [0-7]) [[ $# == 1 ]] || usage; card=$1 ;;
     *) usage ;;
 esac
 gated_run=0
+tuning_run=0
+if [[ $mode == --stream-ccu || $mode == --stripe-ccu ]]; then tuning_run=1; fi
 post_run=0
-if [[ $mode == --flow-ccu || $mode == --scale-ccu || $mode == --stream-ccu ]]; then gated_run=1; fi
+if [[ $mode == --flow-ccu || $mode == --scale-ccu || $tuning_run == 1 ]]; then gated_run=1; fi
 if [[ $mode == --post-ccu || $gated_run == 1 ]]; then post_run=1; fi
 mkdir -p "$work"
 run=$(mktemp -d "$work/b16-lifetch-ccu-npu$card.XXXXXX")
@@ -295,7 +311,7 @@ src="$run/KVAF"
 git -c http.version=HTTP/1.1 clone --quiet --depth 1 -b test/b16-get656-v1 https://gitcode.com/CacheOS/KVAF.git "$src"
 actual=$(git -C "$src" rev-parse HEAD)
 [[ "$actual" == "$revision" ]] || { echo "KVAF expected $revision, got $actual" >&2; exit 1; }
-if [[ $mode == --stream-ccu ]]; then
+if [[ $tuning_run == 1 ]]; then
     stage=stream_preflight
     git -C "$src" status --short --branch
     [[ -z $(git -C "$src" status --porcelain=v1 --untracked-files=all) ]] ||
@@ -337,8 +353,8 @@ if [[ $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
         ccu_patches+=(kvaf-ccu-tail kvaf-ccu-mix-device kvaf-ccu-mix-host kvaf-ccu-die-init kvaf-ccu-split-entry kvaf-ccu-post-stripe kvaf-ccu-post-chain)
     fi
     if [[ $gated_run == 1 ]]; then ccu_patches+=(kvaf-ccu-post-flow); fi
-    if [[ $mode == --scale-ccu || $mode == --stream-ccu ]]; then ccu_patches+=(kvaf-ccu-post-scale); fi
-    if [[ $mode == --stream-ccu ]]; then ccu_patches+=(kvaf-ccu-post-stream kvaf-ccu-post-tune); fi
+    if [[ $mode == --scale-ccu || $tuning_run == 1 ]]; then ccu_patches+=(kvaf-ccu-post-scale); fi
+    if [[ $tuning_run == 1 ]]; then ccu_patches+=(kvaf-ccu-post-stream kvaf-ccu-post-tune); fi
     for name in "${ccu_patches[@]}"; do
         patch="$repo/scripts/patches/$name.patch"
         git -C "$src" apply "$patch"
@@ -443,7 +459,11 @@ if [[ $mode == --optimize ]]; then
     args+=(--diagnostics)
 elif [[ $mode == --optimized || $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
     touch "$run/${mode#--}"
-    if [[ $mode == --stream-ccu ]]; then
+    if [[ $mode == --stripe-ccu ]]; then
+        arms=("${stripe_ccu_arms[@]}")
+        printf '%s\n' "${arms[@]}" >"$run/stripe-ccu"
+        args+=(--stripe-ccu)
+    elif [[ $tuning_run == 1 ]]; then
         arms=("${stream_ccu_arms[@]}")
         printf '%s\n' "${arms[@]}" >"$run/stream-ccu"
         args+=(--stream-ccu)
@@ -531,7 +551,7 @@ b16_measure_arm() {
             grep '^FIXTURE_DDR_READY backend=cpu_pull .*source_closed=1$' "$run/$key.log"
         fi
         grep '^ACTIVE_NPU=' "$run/$key.log"
-        if [[ $mode == --stream-ccu ]]; then
+        if [[ $tuning_run == 1 ]]; then
             grep -E '^\[KVAF\] (PEER_LINK_EID_SELECTED|GET_FE_SELECTION) |^STREAM_PEER_NUMA ' "$run/$key.log" || true
         fi
         grep -E '^\[KVAF_CCU\] (DRIVER_API|INIT_CKE|MISSION|READY) ' "$run/$key.log" || true
@@ -589,9 +609,10 @@ PYTHON
     compare_args+=(--require-logical-match)
 fi
 "$py" "$probe" "${compare_args[@]}"
-if [[ $mode == --stream-ccu ]]; then
+if [[ $tuning_run == 1 ]]; then
     stage=select
-    choice=$("$py" -S -c 'import json,sys; print(json.load(open(sys.argv[1]))["stream_ccu"]["tuning"]["selected"])' "$run/compare.json")
+    suite=${mode#--}
+    choice=$("$py" -S -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["tuning"]["selected"])' "$run/compare.json" "${suite//-/_}")
     [[ $choice == ccu-post7-* && " ${arms[*]} " == *" $choice "* ]] || { echo "Invalid tuning selection" >&2; exit 1; }
     # Fresh processes in reverse order. Keep all original measurements.
     mkdir "$run/confirm"
@@ -602,7 +623,7 @@ if [[ $mode == --stream-ccu ]]; then
     b16_measure_arm "$run/confirm" historical-aiv
     stage=confirm
     "$py" "$probe" "${compare_args[@]}" >"$run/confirm/compare.log"
-    grep '^STREAM_CCU_CONFIRM ' "$run/confirm/compare.log"
+    grep -E '^(STREAM_CCU_CONFIRM |STRIPE_CCU_PHASE round=confirm )' "$run/confirm/compare.log"
 fi
 stage=trace
 if [[ $post_run == 1 && -s $run/compare.json ]]; then

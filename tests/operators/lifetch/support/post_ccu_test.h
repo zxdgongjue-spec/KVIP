@@ -28,7 +28,6 @@ static_assert(sizeof(kvaf::ccu::CcuResolveArgs) == 192);
 
 constexpr uint32_t kMappingFlags = 24 * kPostWords;
 constexpr uint32_t kCursorLine = 28;
-thread_local uint32_t* warpInputs = nullptr;
 uint32_t asc_ballot(bool yes) {
     warpInputs[AscendC::Simt::GetThreadIdx()] = yes;
     barrier->wait();
@@ -46,8 +45,8 @@ uint32_t asc_shfl(uint32_t x, unsigned src) {
 }
 #include "post_ccu.h"
 
-// Only warp 0 votes and exchanges counts. The remaining lanes do independent
-// work after the prefix barrier, so they can run serially once warp 0 retires.
+// Only warp 0 votes and exchanges counts. The remaining lanes may read
+// immutable row inputs early, but writes still follow the prefix barrier.
 template<class... Args> void RunGatherAndStripe(Args... args) {
     LaneBarrier rendezvous(32);
     uint32_t inputs[32]{};
@@ -67,21 +66,25 @@ template<class... Args> void RunGatherAndStripe(Args... args) {
     }
 }
 
-// Both warps read the same immutable prefixes and vote on identical inputs.
-// Share the shim's first-warp broadcasts across a 64-lane rendezvous.
 template<class... Args> void RunPostPublish(Args... args) {
-    LaneBarrier rendezvous(64);
-    std::array<std::thread, 64> threads;
-    uint32_t inputs[64]{};
-    for (unsigned i = 0; i < threads.size(); ++i) {
-        threads[i] = std::thread([&, i] {
-            AscendC::Simt::lane = i;
-            barrier = &rendezvous;
-            warpInputs = inputs;
-            post_ccu::Publish(args...);
-        });
+    AscendC::Simt::RunHeader([&]{ post_ccu::Publish(args...); });
+}
+
+// Independent reference: walk each worker's physical slots in packet
+// rounds, skipping absent slots. Do not use the production permutation.
+std::vector<unsigned> ExpectedOwners(unsigned workers, unsigned total, unsigned order) {
+    std::vector<unsigned> owners;
+    const unsigned width = 64 * workers;
+    for (unsigned base = 0; base < total; base += width) {
+        const bool striped = order && (base + width <= total || order == 17 || order == 49);
+        const unsigned packet = striped ? (order == 8 ? 8 : 1) : 64;
+        for (unsigned j = 0; j < 64; j += packet)
+            for (unsigned w = 0; w < workers; ++w)
+                for (unsigned i = 0; i < packet && base + w * 64 + j + i < total; ++i)
+                    owners.push_back(w);
     }
-    for (auto& thread : threads) thread.join();
+    assert(owners.size() == total);
+    return owners;
 }
 
 void CheckPostCcu() {
@@ -241,7 +244,7 @@ void CheckPostCcu() {
         std::vector<Pair> expected;
         uint64_t address() { return uintptr_t(words.data() + 8); }
     };
-    enum class Fault { None, Binding, Cursor, LastCommit, Poison, Overflow, UnsupportedCarry, Order };
+    enum class Fault { None, Binding, Cursor, LastCommit, Poison, Overflow, UnsupportedCarry, Order, Table };
     auto stripe = [&](unsigned workers, std::vector<uint32_t> counts, bool trace, Fault fault = Fault::None,
                       Boundary* prev = nullptr, Boundary* next = nullptr, unsigned block = 0) {
         const unsigned rows = counts.size(), stage2 = workers * 144;
@@ -264,6 +267,7 @@ void CheckPostCcu() {
         lease.desc_hbm_bytes = words * 8ULL;
         uint32_t otherCount = 1234;
         if (fault == Fault::Binding) lease.miss_count = uintptr_t(&otherCount);
+        if (fault == Fault::Table) lease.available_table_entries = 0;
         total = 0;
         desc[words] = 0;
         const auto previous = status[1];
@@ -304,23 +308,12 @@ void CheckPostCcu() {
             assert(!ready[0] && !desc[words] && !total && status[1] == previous);
             // A late validation error must cancel even already-populated workers.
             if (fault == Fault::LastCommit && !r) error = invalid;
-            if (prev || next || workers == 7) {
-                AscendC::Simt::VF_CALL<post_ccu::CommitStripe>(
-                    {32,1,1}, state.data(), r, rows, first, counts[r], error, scratch.data());
-                assert(scratch[0] == (r == 0));
-                if (next) assert(next->words[8] == outgoing[8]);
-                if (!r) {
-                    const uint64_t start = trace ? AscendC::GetSystemCycle() : 0;
-                    RunPostPublish(&lease, state.data(), rows, ready.data(), start, true, from, to);
-                    if (trace) {
-                        assert(!ready[0] && !desc[words]);
-                        AscendC::Simt::VF_CALL<post_ccu::StampAndRelease>(
-                            {32,1,1}, &lease, ready.data(), AscendC::GetSystemCycle());
-                    }
-                }
-            } else {
-                FinishPostCcu(&lease, state.data(), rows, ready.data(), trace, local, true, r, first, counts[r], error);
-            }
+            runHeaderLanes = prev || next || workers == 7;
+            FinishPostCcu(&lease, state.data(), rows, ready.data(), trace, local, true, r, first, counts[r],
+                          error, runHeaderLanes, from, to);
+            runHeaderLanes = false;
+            assert(scratch[0] == (r == 0));
+            if (next && r) assert(next->words[8] == outgoing[8]);
             const auto row = state.data() + r * kStateWords + kGatherPrefixLine * kPostWords;
             assert(row[ExportFirst] == (error ? 0U : prefix[r]) && row[ExportCount] == (error ? 0U : counts[r]));
             assert(row[ExportState] == (error ? ExportFailed : ExportReady));
@@ -358,18 +351,15 @@ void CheckPostCcu() {
             assert(next->words == outgoing);  // Include padding and guards.
         }
         unsigned active = 0;
+        const auto owners = ExpectedOwners(workers, queue.size(), block);
         // Reconstruct each worker's expected reads from logical row order,
         // including partial waves crossing row and query boundaries.
         for (unsigned w = 0; w < workers; ++w) {
             const unsigned header = w * 144, body = stage2 + 8 + w * stride;
             const unsigned sub = body + stride - 144, rem = sub + 104;
             std::vector<uint32_t> list;
-            for (unsigned base = 0; base < queue.size(); base += workers * 64) {
-                const unsigned packet = block && base + workers * 64 <= queue.size() ? block : 64;
-                for (unsigned j = w * packet; j < workers * 64; j += workers * packet)
-                    for (unsigned i = 0; i < packet && base + j + i < queue.size(); ++i)
-                        list.push_back(base + j + i);
-            }
+            for (unsigned i = 0; i < owners.size(); ++i)
+                if (owners[i] == w) list.push_back(i);
             std::fill_n(image + header, 8, 0ULL);
             if (list.empty()) continue;
             ++active;
@@ -448,18 +438,66 @@ void CheckPostCcu() {
         for (unsigned w = 0; w < loads.size(); ++w) loads[w] += desc[144 * w + 6];
     }
     assert((loads == std::array<uint32_t, 7>{2240, 2240, 2133, 2080, 1966, 1920, 1920}));
-    for (unsigned block : {1U, 8U}) {
-        for (unsigned i = 0; i < real.size(); ++i)
+    for (unsigned block : {1U, 8U, 17U, 33U, 49U}) {
+        std::array<uint32_t, 7> striped{};
+        for (unsigned i = 0; i < real.size(); ++i) {
             stripe(7, real[i], i % 2, Fault::None, nullptr, nullptr, block);
+            for (unsigned w = 0; w < striped.size(); ++w) striped[w] += desc[144 * w + 6];
+        }
+        assert(striped == loads);
         stripe(7, {limit, limit, limit, limit}, true, Fault::None, nullptr, nullptr, block);
         stripe(7, {0, 0, 0, 0}, false, Fault::None, nullptr, nullptr, block);
         stripe(7, {1, 0, 0, 447}, true, Fault::None, nullptr, nullptr, block);
+        stripe(7, {1, 64, 0, 0}, false, Fault::None, nullptr, nullptr, block);
+        stripe(7, {384, 1, 63, 191}, true, Fault::None, nullptr, nullptr, block);
         stripe(7, real[0], false, Fault::LastCommit, nullptr, nullptr, block);
+        stripe(7, real[1], true, Fault::Binding, nullptr, nullptr, block);
+        stripe(7, real[2], false, Fault::Cursor, nullptr, nullptr, block);
+        stripe(7, real[1], true, Fault::Table, nullptr, nullptr, block);
+        // On the fast path, each Q crosses a different lookup boundary.
+        stripe(7, {896, 900, 1024, 1028}, false, Fault::None, nullptr, nullptr, block);
         stripe(7, {1, 2, 3}, true, Fault::Order, nullptr, nullptr, block);
         stripe(6, real[0], false, Fault::Order, nullptr, nullptr, block);
     }
     stripe(7, real[0], false, Fault::Order, nullptr, nullptr, 4);
     stripe(7, real[0], false, Fault::UnsupportedCarry, nullptr, &carry[0]);
+    // The atomic winner can have entered its VF before another row.
+    // Use distinct high and low words and always elect the earliest stamp.
+    for (bool badPrefix : {false, true}) {
+        auto lease = a;
+        lease.worker_count = 7;
+        lease.pipeline_prime_waves = 1;
+        lease.sequence = 0x504f535400000021ULL;
+        lease.desc_hbm_bytes = maxWords * sizeof(uint64_t);
+        const uint64_t stamps[] = {0x100000002ULL, 0x300000001ULL, 0x2ffffffffULL, 0x100000001ULL};
+        const auto previous = status[1];
+        ready.fill(0);
+        state.fill(0);
+        desc[maxWords] = 0;
+        total = UINT32_MAX;
+        for (unsigned row = 0; row < 4; ++row) {
+            AscendC::Simt::RunHeader([&] {
+                post_ccu::CommitAndPublish(&lease, state.data(), ready.data(), row,
+                    badPrefix && row == 1, 0, 0, scratch.data(), stamps[row]);
+            });
+            assert(scratch[0] == (row == 3) && !ready[0] && !desc[maxWords]);
+            assert(status[1] == previous + (row == 3));
+        }
+        assert(ready[1] == stamps[1] && status[6] == stamps[1] && !status[7]);
+        assert(status[2] == (badPrefix ? kvaf::ccu::kCcuResolveInternalError : kvaf::ccu::kCcuResolveOk));
+        assert(total == (badPrefix ? UINT32_MAX : 0U) && desc[7 * 144 + 1] == (badPrefix ? 0 : 33));
+        AscendC::Simt::VF_CALL<post_ccu::StampAndRelease>(
+            {32,1,1}, &lease, ready.data(), stamps[1] + 9);
+        assert(ready[0] == 1 && desc[maxWords] == 1 && status[7] == stamps[1] + 9);
+        if (!badPrefix) {
+            // A stale split publisher must never report a merged order.
+            ready.fill(0);
+            desc[maxWords] = 0;
+            RunPostPublish(&lease, state.data(), 4U, ready.data(), uint64_t{0}, true);
+            assert(ready[0] && desc[maxWords] && !desc[7 * 144 + 1]);
+            assert(status[2] == kvaf::ccu::kCcuResolveInternalError);
+        }
+    }
     const unsigned sent[] = {2688, 3072, 2688, 3456, 2595}, deferred[] = {265, 174, 316, 131};
     for (unsigned i = 0; i < real.size(); ++i) {
         const auto n = stripe(6, real[i], i % 2, Fault::None,

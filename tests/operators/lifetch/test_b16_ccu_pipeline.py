@@ -163,6 +163,129 @@ class PersistentFixture(PipelineFixture):
             addresses)
 
 
+class DirectJoinFixture(PersistentFixture):
+    words = tuple(128 * i for i in range(1, 6))
+
+    def __init__(self, **changes):
+        self.calls, self.created, self.fail_create = [], 0, None
+        self.producer = self.consumer = self.stream(2)
+        self.resolver = self.stream(3)
+        self.result, self.bindings = object(), []
+        options = dict(capacities=(32768,) * 5, resolver_stream=self.resolver, mix_ccu=True,
+                       post_ccu=True, post_stripe=True, ccu_workers=7, direct_join=True)
+        options.update(changes)
+        self.pipeline = CcuPipeline(self, "ccu", self.result, self.consumer, acl=self, **options)
+
+    def begin_get_graph(self, execution, output, capacity, stream, *, resolver_stream, prepared_addresses,
+                        mix_args, post_ccu):
+        assert execution == "ccu" and output is self.result and stream is self.consumer
+        assert resolver_stream is self.resolver and not prepared_addresses
+        assert capacity == 32768 and post_ccu and all(b is not mix_args for b in self.bindings)
+        self.bindings.append(mix_args)
+        return 100 + len(self.bindings)
+
+
+def test_direct_join_forks_once_before_mix_and_joins_workers_on_capture_root():
+    f = DirectJoinFixture()
+    f.pipeline.prepare()
+    assert f.created == 1
+    f.capture(f.words)
+    assert f.calls == [
+        ("enable-value-wait",), ("clear",), ("dependency", 1, 2, 3), ("mix", 2),
+        *(("get", i, 2, 101 + i) for i in range(5)),
+    ]
+    with pytest.raises(RuntimeError, match="fresh"):
+        f.capture(f.words)
+    f.calls.clear()
+    # A graph can be replayed on a different stream from the capture root.
+    f.pipeline.synchronize_replay(f.stream(4))
+    f.pipeline.check()
+    f.pipeline.close(SimpleNamespace(reset=lambda: f.calls.append(("reset",))))
+    assert f.calls == [
+        ("timed-fence", 4, 10000),
+        *(("check", {"graph_lease": i}) for i in range(101, 106)),
+        ("timed-fence", 2, 10000), ("timed-fence", 3, 10000), ("reset",),
+        *(("end", i) for i in range(101, 106)), ("destroy", 1),
+    ]
+
+
+@pytest.mark.parametrize("invalid", [
+    dict(mix_ccu=False), dict(post_ccu=False), dict(post_stripe=False), dict(ccu_workers=6),
+    dict(capacities=(32768,) * 4), dict(capacities=(32768,) * 4 + (8192,)), dict(serial=True),
+    dict(resolver_stream=None), dict(resolver_stream=SimpleNamespace(npu_stream=2)),
+])
+def test_direct_join_requires_the_independent_seven_worker_chain(invalid):
+    with pytest.raises(ValueError, match="Direct join"):
+        DirectJoinFixture(**invalid)
+
+
+def test_direct_join_rejects_different_producer_or_split_launch_before_clearing():
+    f = DirectJoinFixture()
+    f.pipeline.prepare()
+    for producer, tail in ((f.stream(1), None), (f.consumer, lambda _: None)):
+        with pytest.raises(ValueError, match="Direct join"):
+            f.pipeline.submit_persistent(producer, lambda: f.calls.append(("clear",)),
+                                         None, None, f.words, launch_tail=tail)
+    assert not f.calls
+    f.pipeline.close()
+
+
+@pytest.mark.parametrize("timeout_stream", (2, 3))
+def test_direct_join_interrupted_worker_fork_keeps_leases_until_both_fences_succeed(timeout_stream):
+    f = DirectJoinFixture()
+    f.pipeline.prepare()
+
+    def consume(index, stream, lease):
+        assert stream is f.consumer and lease == 101 + index
+        if index == 4:
+            raise RuntimeError("partial CCU worker launch")
+
+    with pytest.raises(RuntimeError, match="partial CCU worker"):
+        f.pipeline.submit_persistent(f.producer, lambda: None, lambda _: None, consume, f.words)
+    fence = f.synchronize
+
+    def fail(stream, timeout_ms):
+        if stream.npu_stream == timeout_stream:
+            raise TimeoutError("device fence")
+        fence(stream, timeout_ms)
+
+    f.synchronize = fail
+    with pytest.raises(TimeoutError, match="device fence"):
+        f.pipeline.close(SimpleNamespace(reset=lambda: f.calls.append(("reset",))))
+    assert f.pipeline.leases == tuple(range(101, 106))
+    assert not any(op[0] in ("reset", "end", "destroy") for op in f.calls)
+    f.synchronize = fence
+    f.pipeline.close()
+    assert f.pipeline.leases == (None,) * 5
+    assert f.calls[-7:] == [("reset",), *(("end", i) for i in range(101, 106)), ("destroy", 1)]
+
+
+def test_direct_join_retries_failed_replay_stream_fence_before_releasing_graph():
+    f = DirectJoinFixture()
+    f.pipeline.prepare()
+    f.capture(f.words)
+    replay = f.stream(4)
+    fence = f.synchronize
+
+    def timeout(stream, timeout_ms):
+        if stream is replay:
+            raise TimeoutError("replay fence")
+        fence(stream, timeout_ms)
+
+    f.synchronize = timeout
+    with pytest.raises(TimeoutError, match="replay fence"):
+        f.pipeline.synchronize_replay(replay)
+    with pytest.raises(TimeoutError, match="replay fence"):
+        f.pipeline.close(SimpleNamespace(reset=lambda: f.calls.append(("reset",))))
+    assert not any(op[0] in ("reset", "end", "destroy") for op in f.calls)
+    f.synchronize = fence
+    f.calls.clear()
+    f.pipeline.close()
+    assert f.calls[:4] == [
+        ("timed-fence", 2, 10000), ("timed-fence", 4, 10000), ("timed-fence", 3, 10000), ("reset",),
+    ]
+
+
 def test_single_mix_captures_per_round_waits_with_fork_and_bounded_join():
     f = PersistentFixture()
     f.pipeline.prepare()

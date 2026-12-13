@@ -146,7 +146,7 @@ def split_graph_invocations(accounting, calls, *, serial=False):
                 outside_invocations_us=event-sum(sample['us'] for sample in samples))
 
 
-def replay_graph_samples(torch, graph, stream, reset, steps, *, validate_step=None):
+def replay_graph_samples(torch, graph, stream, reset, steps, *, validate_step=None, replay_fence=None):
     """Time graph replay with restoration outside the event pair."""
     events, samples = [], []
     for step in range(steps):
@@ -157,12 +157,16 @@ def replay_graph_samples(torch, graph, stream, reset, steps, *, validate_step=No
         start.record(stream)
         graph.replay()
         end.record(stream)
-        if validate_step is None:
+        if validate_step is None and replay_fence is None:
             events.append((start, end))
         else:
-            end.synchronize()
+            if replay_fence is None:
+                end.synchronize()
+            else:
+                replay_fence(stream)
             samples.append(start.elapsed_time(end) * 1000)
-            validate_step(step)
+            if validate_step is not None:
+                validate_step(step)
     if events:
         stream.synchronize()
         samples = [start.elapsed_time(end) * 1000 for start, end in events]

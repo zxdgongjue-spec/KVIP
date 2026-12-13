@@ -7,7 +7,7 @@ from b16_stage_diagnostics import compare_producer_stages, post_worker_reads, st
 from b16_ccu_probe import (CALLS, FLOW_CCU_PATCH, FLOW_CCU_PREFILLED, FOCUSED_SUITES, MIX_CCU_PATCHES,
                            POST_CCU_LEGACY_ARMS, POST_CCU_PAIRS, POST_CCU_PREFILLED, POST_CCU_STRIPED,
                            SCALE_CCU_PATCH, SCALE_CCU_PREFILLED, STREAM_CCU_GRID, STREAM_CCU_PATCH,
-                           STREAM_CCU_PREFILLED, STREAM_CCU_TUNE_PATCH,
+                           STREAM_CCU_PREFILLED, STREAM_CCU_TUNE_PATCH, STRIPE_CCU_PREFILLED,
                            Probe, check_post_headers, is_digest, mix_entries, post_partitions)
 
 
@@ -46,10 +46,29 @@ _STREAM_REFS = {
              *(ref for ref, pair in STREAM_CCU_GRID.items() if ref != key and pair in ((credit, 0), (16, ahead))))
        for key, (credit, ahead) in STREAM_CCU_GRID.items()},
 }
+# Each edge of the three-factor wave experiment changes only one setting.
+_STRIPE_REFS = {
+    "ccu-post7-stripe1": (),
+    "ccu-post7-ragged": ("ccu-post7-stripe1",),
+    "ccu-post7-fused": ("ccu-post7-stripe1",),
+    "ccu-post7-fused-ragged": ("ccu-post7-fused", "ccu-post7-ragged"),
+    "ccu-post7-stream1": ("ccu-post7-stripe1",),
+    "ccu-post7-join": ("ccu-post7-stripe1",),
+    "ccu-post7-join-ragged": ("ccu-post7-join", "ccu-post7-ragged"),
+    "ccu-post7-join-fused": ("ccu-post7-join", "ccu-post7-fused"),
+    "ccu-post7-join-full": ("ccu-post7-join-fused", "ccu-post7-join-ragged",
+                            "ccu-post7-fused-ragged", "ccu-post7-stripe1"),
+    "ccu-post7-full-c16-a0": ("ccu-post7-join-full", "ccu-post7-stream1"),
+    "ccu-post7-full-c8-a0": ("ccu-post7-full-c16-a0", "ccu-post7-join-full"),
+    "ccu-post7-full-c32-a0": ("ccu-post7-full-c16-a0", "ccu-post7-join-full"),
+    "ccu-post7-full-c32-a4": ("ccu-post7-full-c32-a0", "ccu-post7-join-full"),
+    "ccu-post7-full-c16-a8": ("ccu-post7-full-c16-a0", "ccu-post7-join-full"),
+}
 _GATED_SUITES = {
     "flow-ccu": ("flow_get", FLOW_CCU_PREFILLED, _FLOW_REFS),
     "scale-ccu": ("scale_get", SCALE_CCU_PREFILLED, _SCALE_REFS),
     "stream-ccu": ("stream_get", STREAM_CCU_PREFILLED, _STREAM_REFS),
+    "stripe-ccu": ("stripe_get", STRIPE_CCU_PREFILLED, _STRIPE_REFS),
 }
 
 
@@ -236,12 +255,15 @@ def _print_aiv_budget(result):
 
 
 def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_ccu=False,
-                    flow_ccu=False, scale_ccu=False, stream_ccu=False):
+                    flow_ccu=False, scale_ccu=False, stream_ccu=False, stripe_ccu=False):
     suite = "split-first" if split_first else "targeted"
+    stream_ccu = stream_ccu or stripe_ccu
     worker_bounds = scale_ccu or stream_ccu
     gated = flow_ccu or worker_bounds
     if gated:
         suite = "stream-ccu" if stream_ccu else "scale-ccu" if scale_ccu else "flow-ccu"
+        if stripe_ccu:
+            suite = "stripe-ccu"
         post_ccu = True
     elif mix_ccu or post_ccu:
         suite = "post-ccu" if post_ccu else "mix-ccu"
@@ -316,6 +338,8 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         if settings.post_stripe:
             expected.update(post_stripe=1)
         if settings.post_chain:
+            if stripe_ccu and record.get("direct_join") is not settings.direct_join:
+                raise ValueError(f"{key}: incorrect direct_join capture evidence")
             if stream_ccu:
                 if record.get("post_stream") is not settings.post_stream:
                     raise ValueError(f"{key}: missing or incorrect post_stream evidence")
@@ -443,6 +467,10 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
                     if stream_ccu:
                         layout = dict(post_stream=ready["post_stream"], stripe_block=records[key]["stripe_block"],
                                       post_credit=ready["post_credit"], post_ahead=ready["post_ahead"])
+                        if stripe_ccu:
+                            order = layout["stripe_block"]
+                            layout.update(direct_join=int(records[key]["direct_join"]), packet=order & 15,
+                                          ragged=int(bool(order & 16)), fused_publish=int(bool(order & 32)))
                         summaries[key].update(layout)
                         geometry[key].update(layout, rolling_cke=ready["rolling_cke"])
                     if gated:
@@ -856,7 +884,7 @@ def print_targeted_report(report):
               f"beat_pair_and_controls={'YES' if pair['beats_pair_and_controls'] else 'NO'}")
     for key, step in report.get("post_steps", {}).items():
         aiv = step["aiv_delta"]
-        refs = (report["producer_comparisons"][key] if "scale_get" in report or "stream_get" in report else
+        refs = (report["producer_comparisons"][key] if "replay_split" in report else
                 {step["reference"]: step["producer_delta"]})
         for ref, producer in refs.items():
             delta = report["comparisons"][key][ref]
