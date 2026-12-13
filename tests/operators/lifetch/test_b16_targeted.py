@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from b16_ccu_probe import (FLOW_CCU_ARMS, FLOW_CCU_PREFILLED, MIX_CCU_ARMS, MIX_CCU_PATCHES,
+from b16_ccu_probe import (BANK_CCU_ARMS, BANK_CCU_PREFILLED, BANK_ORDERS,
+                           FLOW_CCU_ARMS, FLOW_CCU_PREFILLED, MIX_CCU_ARMS, MIX_CCU_PATCHES,
                            POST_CCU_ARMS, POST_CCU_LEGACY_ARMS, POST_CCU_PAIRS, POST_CCU_STRIPED,
                            SCALE_CCU_ARMS, SCALE_CCU_PREFILLED, STREAM_CCU_ARMS, STREAM_CCU_GRID, STREAM_CCU_PREFILLED,
                            Probe, SPLIT_FIRST_ARMS, STRIPE_CCU_ARMS, STRIPE_CCU_ORDERS, TARGETED_ARMS,
@@ -48,6 +49,7 @@ def _flow_transport(probe, key):
                  "ccu-post7-stripe1": (355, 382), "ccu-post7-stripe8": (350, 390), "ccu-post7-rolling": (390, 392),
                  "ccu-post7-stream": (341, 370), "ccu-post7-stream1": (335, 365), "ccu-post7-stream8": (340, 366),
                  **dict.fromkeys(STRIPE_CCU_ORDERS, (320, 330)),
+                 **dict.fromkeys(BANK_ORDERS, (310, 325)),
                  **{k: (325+c+a, 354+c-a) for k, (c, a) in STREAM_CCU_GRID.items()}}[key]
     for letter, mode, duration in zip("AB", ("open", "delayed"), durations):
         starts = [1000000 * (i + 1) for i, item in enumerate(order) if item == letter]
@@ -98,8 +100,137 @@ def test_stripe_suite_preserves_order_and_checks_capture(monkeypatch, tmp_path):
         targeted_report(audit, records, stripe_ccu=True)
 
 
+def test_bank_suite_uses_each_programs_five_cuts_and_frozen_confirmation(monkeypatch, tmp_path):
+    from b16_ccu_tuning import rank, tune
+
+    records = targeted_records(monkeypatch, BANK_CCU_ARMS)
+    winner = "ccu-post7-early896-c16-a8"
+    records[winner]["timing"] = timing_summary([15] * 10)
+    records["ccu-lookahead4"]["timing"] = timing_summary([10] * 10)
+    # Vary the last observed worker and include a tie. Subtracting the
+    # separate lane medians would understate the lag of lanes 2 through 6.
+    for sample, pair in zip(records[winner]["diagnostic_samples"], ((0, 0), (0, 2), (2, 0), (3, 1), (1, 3))):
+        sample["worker_finish_bound_ticks"] = [250 - n for n in (*pair, 4, 5, 6, 7, 8)]
+    for key, record in records.items():
+        (tmp_path / f"{key}.json").write_text(json.dumps(record))
+    (tmp_path / "bank-ccu").write_text("\n".join(records) + "\n")
+    folder = tmp_path / "confirm"
+    folder.mkdir()
+    (folder / "selected").write_text(winner + "\n")
+    (folder / "historical-aiv.json").write_text(json.dumps(records["historical-aiv"]))
+    # A faster repeat mean alone cannot confirm a win when the repeat median is slower.
+    fresh = deepcopy(records[winner])
+    fresh["timing"] = timing_summary([1] + [201] * 9)
+    (folder / f"{winner}.json").write_text(json.dumps(fresh))
+    runner = Path(__file__).with_name("b16_ccu.sh")
+    proc = subprocess.run(["bash", str(runner), "--compare", str(tmp_path)], capture_output=True, text=True,
+                          env=dict(os.environ, PEER_REPLAY_PYTHON=sys.executable))
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.count("STRIPE_CCU_PHASE round=screen ") == 17
+    assert proc.stdout.count("STRIPE_CCU_PHASE round=confirm ") == 2
+    assert proc.stdout.count("STREAM_CCU_RANK rank=") == 16
+    assert proc.stdout.count("BANK_CCU_GATE arm=") == 16
+    assert proc.stdout.count("BANK_CCU_LANES arm=") == 17
+    frozen = [line for line in proc.stdout.splitlines() if line.startswith(f"BANK_CCU_GET arm={winner} ")]
+    assert len(frozen) == 2 and all("group_reads=2688,2688,2688,3584,2851" in line for line in frozen)
+    assert f"STREAM_CCU_CONFIRM arm={winner} order=ccu,aiv" in proc.stdout
+    assert "beat_aiv_both_rounds=NO" in proc.stdout
+    report = json.loads((tmp_path / "compare.json").read_text())["bank_ccu"]
+    assert tuple(report["timing"]) == BANK_CCU_ARMS
+    tuning = report["tuning"]
+    assert tuning["selected"] == winner
+    assert tuning["ranking"][0]["beat_aiv"] and not tuning["confirmation"]["beat_aiv_both_rounds"]
+    assert set(tuning["phases"]["confirm"]) == {"historical-aiv", winner}
+    with pytest.raises(ValueError, match="Incomplete"):
+        rank({key: value for key, value in report["timing"].items() if key != winner})
+    ranked = {row["arm"]: row for row in tuning["ranking"]}
+    assert set(ranked) == set(BANK_CCU_PREFILLED)
+    # Independently derived from cumulative row counts, then striped in W64
+    # and rotated by three physical workers after each of the five groups.
+    cuts = {0: [2953, 2981, 2830, 3271, 2464], 64: [2944, 2944, 2816, 3328, 2467],
+            448: [2688, 3136, 2688, 3136, 2851], 896: [2688, 2688, 2688, 3584, 2851]}
+    loads = {0: [2055, 2085, 2112, 2062, 2057, 2080, 2048], 64: [2112, 2048, 2112, 2048, 2048, 2083, 2048],
+             448: [2048, 2048, 2112, 2112, 2083, 2048, 2048], 896: [2048, 2048, 2112, 2112, 2083, 2048, 2048]}
+    odds = {0: [2, 4, 3, 3, 3, 1, 1], 64: [2, 3, 3, 2, 2, 1, 1], 448: [2] * 7, 896: [0] * 7}
+    control = report["bank_get"]
+    assert control["same_ledger"] and control["same_source"] and control["group_reads"] == cuts[0]
+    assert set(control["group_reads_by_arm"]) == set(ranked)
+    # Early Post moves a stamp across slot emission. Only per-Q intervals
+    # can be added without double counting work on different lanes.
+    stage_pairs = report["producer_stages"][winner]
+    shifted = stage_pairs["ccu-post7-bank896-c16-a8"]["stages"]
+    for scope in ("queries", "rows", "rounds"):
+        metrics = shifted[scope]["locations"][0]["durations"]
+        assert not {"lidu_ticks", "plan_install_ticks"}.intersection(metrics)
+        assert ("lidu_and_plan_ticks" in metrics) == (scope == "queries")
+    assert shifted["queries"]["locations"][0]["durations"]["lidu_and_plan_ticks"]["candidate_p50_ticks"] == 8
+    unchanged = stage_pairs["ccu-post7-early-c16-a8"]["stages"]["queries"]["locations"][0]["durations"]
+    assert {"lidu_ticks", "plan_install_ticks"}.issubset(unchanged)
+    for key, row in ranked.items():
+        width = next((size for size in (64, 448, 896) if str(size) in key), 0)
+        early = int("early" in key)
+        assert row["stripe"] == row["direct_join"] == row["ragged"] == row["fused_publish"] == 1
+        assert (row["post_alignment"], row["early_post"]) == (width, early)
+        if "-c" in key:
+            credit, ahead = map(int, key.split("-c")[-1].split("-a"))
+            assert (row["policy"], row["credit"], row["ahead"]) == ("stream", credit, ahead)
+        else:
+            assert (row["policy"], row["credit"], row["ahead"]) == ("wave", 64, 0)
+        assert control["group_reads_by_arm"][key] == cuts[width]
+        timeline = report["timelines"][key]
+        assert timeline["total_reads_per_group"] == cuts[width]
+        if width:
+            assert timeline["gathered_reads_per_group"] == cuts[0]
+            assert timeline["request_offsets"] == [sum(cuts[width][:i]) for i in range(6)]
+        geometry = report["geometry"][key]
+        assert geometry["min_observed_score_aivs_per_round"] == [64, 48, 48, 48, 48]
+        assert geometry["fetch_aivs"] == geometry["mix_resolver_aivs"] == 0
+        for info in (timeline, geometry):
+            assert (info["post_alignment"], info["early_post"]) == (width, early)
+            assert info["post_step"] == 3 and info["planned_reads_per_worker"] == loads[width]
+            assert info["odd_waves_first4_per_worker"] == odds[width]
+            assert info["last_finish_count_per_worker"] == ([3, 3] + [0] * 5 if key == winner else [5] + [0] * 6)
+            expected = [0, 0, 4, 5, 6, 7, 8] if key == winner else list(range(7))
+            assert info["median_to_last_finish_bound_ticks"] == expected
+    # A valid screening replay cannot mask a changed retained layout on repeat.
+    fresh["post_headers"][10][-1]["stripe_block"] = 0xB1
+    (folder / f"{winner}.json").write_text(json.dumps(fresh))
+    with pytest.raises(ValueError, match="stripe_block"):
+        tune(report, records, folder)
+
+
+def test_bank_rejects_invalid_cut_rotation_and_prefill(monkeypatch):
+    records = targeted_records(monkeypatch, BANK_CCU_ARMS)
+    audit = compare_audit(list(records.values()), BANK_CCU_ARMS)
+    arm = records["ccu-post7-bank896-c8-a8"]
+    node = arm["diagnostic_samples"][4]["get_nodes"][1]
+    header = arm["post_headers"][9][1]
+    # A W448 partition has the same ledger and the same aggregate lane
+    # totals as W896. Only the individual group boundaries distinguish them.
+    other = records["ccu-post7-bank448"]["transport_probe"]["open"]["group_reads"]
+    for obj, field, bad, error in (
+            (arm, "post_aligned", False, "post_aligned"),
+            (arm, "post_rotate", False, "post_rotate"),
+            (arm, "direct_join", False, "direct_join"),
+            (arm["ccu_ready"], "post_step", 1, "READY.post_step"),
+            (arm["ccu_ready"], "post_credit", 16, "READY.post_credit"),
+            (header, "worker_reads", [448] * 7, "publication"),
+            (header, "stripe_block", 0x71, "stripe_block"),
+            (node, "request_begin", 2689, "request_begin"),
+            (node, "request_end", 5824, "request_end"),
+            (node, "gathered_reads", 2688, "gathered_reads"),
+            (arm["transport_probe"]["open"], "group_reads", other, "prefilled"),
+            (arm["transport_probe"]["delayed"], "group_reads", other, "prefilled"),
+            (arm["transport_probe"]["delayed"], "ledger_sha256", "0" * 64, "ledger")):
+        original = obj[field]
+        obj[field] = bad
+        with pytest.raises(ValueError, match=error):
+            targeted_report(audit, records, bank_ccu=True)
+        obj[field] = original
+
+
 def targeted_records(monkeypatch, arms=TARGETED_ARMS):
-    stream = arms in (STREAM_CCU_ARMS, STRIPE_CCU_ARMS)
+    stream = arms in (STREAM_CCU_ARMS, STRIPE_CCU_ARMS, BANK_CCU_ARMS)
     scale = stream or arms == SCALE_CCU_ARMS
     gated = arms == FLOW_CCU_ARMS or scale
     post = arms == POST_CCU_ARMS or gated
@@ -161,17 +292,18 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                         r["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-post-stream"] = "e"*64
                         r["identity"]["targeted_sdk_patches_sha256"]["kvaf-ccu-post-tune"] = "9"*64
                         if p.post_chain:
-                            if arms == STRIPE_CCU_ARMS:
+                            if arms in (STRIPE_CCU_ARMS, BANK_CCU_ARMS):
                                 r["direct_join"] = p.direct_join
                             r.update(post_stream=p.post_stream, stripe_block=p.stripe_block,
                                      post_credit=p.post_credit, post_ahead=p.post_ahead)
                 r.update(post_chain=p.post_chain, post_rotate=p.post_rotate, combined_reset=p.combined_reset,
                          fast_publish=p.fast_publish, post_aligned=p.post_aligned)
+                lengths = post_partitions(counts, p.post_alignment or 384)
+                group_reads = lengths["aligned" if p.post_aligned else "rows"]
                 if p.prefilled or key == "historical-aiv":
-                    lengths = post_partitions(counts)
                     r["transport_probe"] = dict(checked=10, gates_open=5, correctness="PASS",
                         row_counts=counts, reads=sum(counts), payload_bytes=656*sum(counts),
-                        group_reads=lengths["rows"], ledger_mode="reused",
+                        group_reads=group_reads, ledger_mode="reused",
                         ledger_sha256="3"*64, source_sha256="4"*64, oracle_sha256="5"*64,
                         timing=timing_summary([150-i]*10))
                     probe = r["transport_probe"]
@@ -229,11 +361,10 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                             if p.prefilled:
                                 r["graph_order"].update(mix_leases=15, chain_captures=3)
                         if p.fast_publish:
-                            lengths = post_partitions(counts)["aligned" if p.post_aligned else "rows"]
                             r["post_headers"] = [
                                 [dict(sequence=step + 3, reads=n, active_workers=min(p.ccu_workers, (n + 63) // 64),
                                       worker_reads=striped_worker_reads(n, p.ccu_workers))
-                                 for n in (lengths if step < 10 else [0] * 5)] for step in range(11)]
+                                 for n in (group_reads if step < 10 else [0] * 5)] for step in range(11)]
                             if stream:
                                 for replay in r["post_headers"]:
                                     for header in replay:
@@ -256,11 +387,10 @@ def targeted_records(monkeypatch, arms=TARGETED_ARMS):
                                 node["post_descriptor_ticks"] = [1, 3, 5, 2]
                                 if p.post_stripe:
                                     if p.post_aligned:
-                                        lengths = post_partitions(counts)["aligned"]
                                         part = node["row_begin"] // 4
-                                        offset = sum(lengths[:part])
-                                        node.update(reads=lengths[part], gathered_reads=sum(group),
-                                                    request_begin=offset, request_end=offset + lengths[part])
+                                        offset = sum(group_reads[:part])
+                                        node.update(reads=group_reads[part], gathered_reads=sum(group),
+                                                    request_begin=offset, request_end=offset + group_reads[part])
                                     node["active_ccu_workers"] = min(p.ccu_workers, (node["reads"] + 63) // 64)
                                     node["post_descriptor_q_ticks"] = [[1, 1, 1, 1], [3, 2, 1, 1],
                                                                         [1, 1, 1, 5], [1, 2, 1, 1]]
@@ -1223,6 +1353,17 @@ def test_post_ccu_cli_keeps_historical_arms_and_requires_masked_device(monkeypat
         invoke(key, "--stripe-ccu")
     assert [("historical-" if a.historical else "") + a.arm for a in calls] == list(STRIPE_CCU_ARMS)
     assert all(a.stripe_ccu and a.stream_ccu and a.post_ccu for a in calls)
+    calls.clear()
+    for key in BANK_CCU_ARMS:
+        invoke(key, "--bank-ccu")
+    assert [("historical-" if a.historical else "") + a.arm for a in calls] == list(BANK_CCU_ARMS)
+    assert all(a.bank_ccu and a.stripe_ccu and a.stream_ccu and a.post_ccu for a in calls)
+    with pytest.raises(SystemExit):
+        invoke("ccu-post7-bank896", "--stripe-ccu")
+    assert "matching arm" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        invoke("ccu-post7-stripe1", "--bank-ccu")
+    assert "matching arm" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         invoke("ccu-post7-join-full", "--stream-ccu")
     assert "matching arm" in capsys.readouterr().err

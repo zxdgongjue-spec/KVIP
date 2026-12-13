@@ -38,7 +38,7 @@ def test_post_worker_completion_bounds_are_per_stream_and_profile_only(workers):
         read_worker_bounds(copy, args, workers, 1000)
 
 
-@pytest.mark.parametrize("block", [0, 1, 8, 0x11, 0x21, 0x31])
+@pytest.mark.parametrize("block", [0, 1, 8, 0x11, 0x21, 0x31, 0x71, 0xB1, 0xF1, 0x131, 0x171, 0x1B1, 0x1F1])
 def test_private_stripe_order_round_trip(block):
     from b16_ccu_pipeline import MIX_ARGS
     from v2_bench import apply_post_order, read_post_headers
@@ -71,8 +71,9 @@ def test_private_stripe_order_round_trip(block):
         bad[index] = invalid
         with pytest.raises(ValueError, match="private"):
             apply_post_order(bytearray(MIX_ARGS.pack(*bad) * 5), block)
-    with pytest.raises(ValueError, match="order"):
-        apply_post_order(blob, 4)
+    for invalid in (4, 0x41, 0x101, 0x121, 0x231, True):
+        with pytest.raises(ValueError, match="order"):
+            apply_post_order(blob, invalid)
 
 
 @pytest.mark.parametrize("workers", [6, 7])
@@ -99,9 +100,10 @@ def test_read_post_headers_uses_lease_status_and_w64_worker_slots(workers):
         read_post_headers(lambda *args: 1, [args])
 
 
-@pytest.mark.parametrize("sizes", [(2953, 2981, 2830, 3271, 2464), (383, 0, 2, 766, 1), (0,) * 5])
-def test_aligned_post_carry_matches_raw_ledger(sizes):
-    from v2_bench import CARRY_WORDS, check_post_carry
+@pytest.mark.parametrize("alignment", [384, 448, 896, 64])
+@pytest.mark.parametrize("sizes", [(2953, 2981, 2830, 3271, 2464), (895, 0, 2, 766, 1), (0,) * 5])
+def test_aligned_post_carry_matches_raw_ledger(sizes, alignment):
+    from v2_bench import CARRY_WORDS, POST7_CARRY_WORDS, check_post_carry
 
     args = [0] * 12
     args[6], args[8], args[10] = 1 << 40, 1 << 42, 1 << 63
@@ -110,18 +112,40 @@ def test_aligned_post_carry_matches_raw_ledger(sizes):
     raw = (positions // 128, positions % 128 * 656, positions[::-1])
     ends = np.cumsum(sizes).tolist()
     groups = [tuple(col[a:b] for col in raw) for a, b in zip([0] + ends, ends)]
-    carry = np.full((4, CARRY_WORDS), 0xdeadbeef, dtype=np.uint64)
+    words = CARRY_WORDS if alignment == 384 else POST7_CARRY_WORDS
+    assert words == 8 + 2 * (384 if alignment == 384 else 896)
+    carry = np.full((4, words), 0xdeadbeef, dtype=np.uint64)
     for i, end in enumerate(ends[:-1]):
-        carry[i, 0] = end % 384
-        for j, pos in enumerate(range(end - end % 384, end)):
+        carry[i, 0] = end % alignment
+        for j, pos in enumerate(range(end - end % alignment, end)):
             carry[i, 8 + j * 2] = args[10] + 656 * pos
             carry[i, 9 + j * 2] = args[6] + 656 * (len(positions) - 1 - pos)
-    check_post_carry(carry, groups, bases, args)
+    check_post_carry(carry, groups, bases, args, alignment)
     for column in (0, 8, 9) if sizes[0] else (0,):
         bad = carry.copy()
         bad[0, column] += np.uint64(1)
         with pytest.raises(AssertionError, match="Incorrect Post carry"):
-            check_post_carry(bad, groups, bases, args)
+            check_post_carry(bad, groups, bases, args, alignment)
+    with pytest.raises(AssertionError, match="Incomplete"):
+        check_post_carry(carry[:, :-8], groups, bases, args, alignment)
+
+
+@pytest.mark.parametrize("alignment,expected", [
+    (0, [2953, 2981, 2830, 3271, 2464]),
+    (64, [2944, 2944, 2816, 3328, 2467]),
+    (448, [2688, 3136, 2688, 3136, 2851]),
+    (896, [2688, 2688, 2688, 3584, 2851]),
+])
+def test_gate_control_prefills_only_the_five_issued_lists(alignment, expected):
+    from v2_bench import post_prefill_layouts
+
+    counts = [n for length in (2953, 2981, 2830, 3271, 2464) for n in (length, 0, 0, 0)]
+    result = post_prefill_layouts(counts, gate_experiment=True, prefill_whole=False, post_alignment=alignment)
+    assert result == {("aligned" if alignment else "rows"): expected}
+    for whole in (False, True):
+        controls = post_prefill_layouts(counts, gate_experiment=False, prefill_whole=whole, post_alignment=0)
+        assert list(controls) == (["rows", "aligned", "whole"] if whole else ["rows", "aligned"])
+        assert controls["aligned"] == [2688, 3072, 2688, 3456, 2595]
 
 
 def test_launch_and_descriptor_publication(tmp_path):

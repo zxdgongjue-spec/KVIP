@@ -313,11 +313,12 @@ void CheckPrefillPost(uint32_t workers) {
         }
     };
     for (uint32_t n : {cap, 14499U, 2953U, 2981U, 2830U, 3271U, 2464U, 0U, 31U}) run(n);
-    for (unsigned block : {1U, 8U, 17U, 33U, 49U}) {
+    for (unsigned block : {1U, 8U, 17U, 33U, 49U, 113U, 177U, 241U, 305U, 369U, 433U, 497U}) {
         a.sequence = 0x504f535400000000ULL | block;
         if (workers == 7) {
             for (uint32_t n : {cap, 2953U, 2981U, 2830U, 3271U, 2464U, 0U, 64U, 65U, 127U,
-                               191U, 192U, 193U, 447U, 448U, 449U, 512U, 513U})
+                               191U, 192U, 193U, 447U, 448U, 449U, 512U, 513U, 895U, 896U, 897U,
+                               2688U, 3136U, 3584U, 2851U, 2944U, 2816U, 3328U, 2467U})
                 run(n, UINT64_MAX, block);
             a.ready_word = 64;
             run(448, 0);

@@ -8,14 +8,16 @@ origin=https://gitcode.com/CacheOS/KVIP.git
 sdk=https://gitcode.com/CacheOS/KVAF.git
 sdk_rev=612aac3610ab2e957fa9a0b9e2fbd80edd907218
 mode=${2:---optimized}
-if [[ $# -lt 1 || $# -gt 2 || ! $1 =~ ^[0-9a-f]{40}$ || ! $mode =~ ^--(optimized|targeted|split-first|mix-ccu|post-ccu|flow-ccu|scale-ccu|stream-ccu|stripe-ccu)$ ]]; then
-    echo "Usage: bash scripts/publish_b20_ccu.sh FULL_KVIP_COMMIT [--optimized|--targeted|--split-first|--mix-ccu|--post-ccu|--flow-ccu|--scale-ccu|--stream-ccu|--stripe-ccu]" >&2
+if [[ $# -lt 1 || $# -gt 2 || ! $1 =~ ^[0-9a-f]{40}$ || ! $mode =~ ^--(optimized|targeted|split-first|mix-ccu|post-ccu|flow-ccu|scale-ccu|stream-ccu|stripe-ccu|bank-ccu)$ ]]; then
+    echo "Usage: bash scripts/publish_b20_ccu.sh FULL_KVIP_COMMIT [--optimized|--targeted|--split-first|--mix-ccu|--post-ccu|--flow-ccu|--scale-ccu|--stream-ccu|--stripe-ccu|--bank-ccu]" >&2
     exit 2
 fi
 rev=$1
+tuning_run=0
+if [[ $mode == --stream-ccu || $mode == --stripe-ccu || $mode == --bank-ccu ]]; then tuning_run=1; fi
 card=4
 if [[ $mode == --split-first || $mode == --mix-ccu || $mode == --post-ccu ]]; then card=0; fi
-if [[ $mode == --flow-ccu || $mode == --scale-ccu || $mode == --stream-ccu || $mode == --stripe-ccu ]]; then card=1; fi
+if [[ $mode == --flow-ccu || $mode == --scale-ccu || $tuning_run == 1 ]]; then card=1; fi
 card=${B16_CARD:-$card}
 [[ $card =~ ^[0-7]$ ]] || { echo "B16_CARD must be a physical NPU index from 0 through 7" >&2; exit 2; }
 git status --short --branch
@@ -31,13 +33,13 @@ git -c http.version=HTTP/1.1 clone -q --depth 1 -b test/b16-get656-v1 "$sdk" "$t
 [[ "$(git -C "$tmp/KVAF" rev-parse HEAD)" == "$sdk_rev" ]] || { echo "KVAF branch has moved" >&2; exit 1; }
 patches=(kvaf-main-fused-device kvaf-main-fused-resources kvaf-prepared-get-lease kvaf-live-descriptors kvaf-ccu-lookahead)
 if [[ $mode != --optimized ]]; then patches+=(kvaf-ccu-ready-wait kvaf-ccu-worker-lookahead); fi
-if [[ $mode == --split-first || $mode == --mix-ccu || $mode == --post-ccu || $mode == --flow-ccu || $mode == --scale-ccu || $mode == --stream-ccu || $mode == --stripe-ccu ]]; then patches+=(kvaf-ccu-rolling-cke); fi
-if [[ $mode == --mix-ccu || $mode == --post-ccu || $mode == --flow-ccu || $mode == --scale-ccu || $mode == --stream-ccu || $mode == --stripe-ccu ]]; then
+if [[ $mode == --split-first || $mode == --*-ccu ]]; then patches+=(kvaf-ccu-rolling-cke); fi
+if [[ $mode == --*-ccu ]]; then
     patches+=(kvaf-ccu-tail kvaf-ccu-mix-device kvaf-ccu-mix-host kvaf-ccu-die-init kvaf-ccu-split-entry kvaf-ccu-post-stripe kvaf-ccu-post-chain)
 fi
-if [[ $mode == --flow-ccu || $mode == --scale-ccu || $mode == --stream-ccu || $mode == --stripe-ccu ]]; then patches+=(kvaf-ccu-post-flow); fi
-if [[ $mode == --scale-ccu || $mode == --stream-ccu || $mode == --stripe-ccu ]]; then patches+=(kvaf-ccu-post-scale); fi
-if [[ $mode == --stream-ccu || $mode == --stripe-ccu ]]; then patches+=(kvaf-ccu-post-stream kvaf-ccu-post-tune); fi
+if [[ $mode == --flow-ccu || $mode == --scale-ccu || $tuning_run == 1 ]]; then patches+=(kvaf-ccu-post-flow); fi
+if [[ $mode == --scale-ccu || $tuning_run == 1 ]]; then patches+=(kvaf-ccu-post-scale); fi
+if [[ $tuning_run == 1 ]]; then patches+=(kvaf-ccu-post-stream kvaf-ccu-post-tune); fi
 patches+=(kvaf-aiv-put-teardown kvaf-cpu-pull-target-teardown)
 for patch in "${patches[@]}"; do
     git -C "$tmp/KVAF" apply "$tmp/KVIP/scripts/patches/$patch.patch"

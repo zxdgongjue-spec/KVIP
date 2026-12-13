@@ -164,7 +164,8 @@ class CcuPipeline:
             raise ValueError("Missing captured CCU MIX bindings")
         workspaces = []
         resolver_blocks = 0 if self.post_ccu else 2
-        if post_aligned and (not self.post_stripe or self.ccu_workers != 6 or self.capacities != (32768,) * 5):
+        if post_aligned and (not self.post_stripe or self.ccu_workers not in (6, 7)
+                             or self.capacities != (32768,) * 5):
             raise ValueError("Aligned Post requires five full four-row leases")
         for i, (blob, tensors) in enumerate(zip(self._mix_args, columns)):
             args = MIX_ARGS.unpack(blob)

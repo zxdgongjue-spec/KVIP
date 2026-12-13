@@ -228,7 +228,7 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
                       score_shards=None, gather_stamps=None, round_release_ticks=None, resolver_lookahead=False,
                       worker_lookahead=False, early_resolver_wait=False, resolver_wait_cycles=None,
                       mix_ccu=False, post_ccu=False, post_stripe=False, ccu_workers=4, post_chain=False,
-                      post_aligned=False):
+                      post_aligned=False, post_alignment=0):
     if not isinstance(batch_per_round, (int, np.integer)) or batch_per_round <= 0 or not len(counts):
         raise ValueError("Invalid score round geometry")
     if not math.isfinite(graph_us) or graph_us <= 0:
@@ -253,11 +253,14 @@ def diagnostic_report(trace, counts, batch_per_round, graph_us, *, ccu_profiles=
     if post_chain and (not post_stripe or ccu_workers not in (6, 7) or batch_per_round != 4 or len(counts) != 20
                        or len(ccu_profiles) != 5 or any(len(ps) != 1 for _, _, ps in ccu_profiles)):
         raise ValueError("Post chain requires exactly five striped groups on six or seven CCU workers")
+    if type(post_alignment) is not int or (post_alignment and not post_aligned):
+        raise ValueError("Inconsistent Post alignment")
     if post_aligned:
-        if not post_chain or ccu_workers != 6:
-            raise ValueError("Aligned Post needs the six-worker chain")
+        if (not post_chain or (ccu_workers == 6 and post_alignment not in (0, 384))
+                or (ccu_workers == 7 and post_alignment not in (64, 448, 896))):
+            raise ValueError("Aligned Post needs a matching chain and worker alignment")
         from b16_ccu_probe import post_partitions
-        aligned_lengths = post_partitions(counts)["aligned"]
+        aligned_lengths = post_partitions(counts, alignment=post_alignment or 384)["aligned"]
     if mix_ccu and (not resolver_lookahead or (worker_lookahead and not post_stripe) or early_resolver_wait):
         raise ValueError("Invalid MIX resolution order or producer release")
     if resolver_lookahead and round_release_ticks is None:

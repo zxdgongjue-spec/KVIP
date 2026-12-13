@@ -167,7 +167,7 @@ def test_striped_post_forks_from_clear_and_checks_worker_workspace(workers, fork
                                1, 1, 1, 1, desc, size, status, status + 128, 0, capacity,
                                10, 10, 100, 656, 128, 64, workers, 0, profile, 0, 1, 0)
         assert len(f.pipeline.mix_snapshot(columns, profiling=profile)) == 192 * 5
-        if tail == 32768 and workers == 6:
+        if tail == 32768 and workers in (6, 7):
             assert len(f.pipeline.mix_snapshot(columns, profiling=profile, post_aligned=True)) == 192 * 5
             last = f.mix_args[f.pipeline.leases[-1]]
             valid = MIX_ARGS.unpack(last)

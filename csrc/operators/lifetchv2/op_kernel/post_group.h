@@ -392,6 +392,17 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
 
     for (uint32_t round = firstRound; round < endRound; ++round) {
         const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
+        bool stripe = false;
+        uint32_t planQuery = q;
+#if defined(LIFETCH_V2_MIX_CCU)
+        const auto ccu = postCcuArgs ?
+            reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(postCcuArgs) + round : nullptr;
+        stripe = ccu && ccu->pipeline_prime_waves == 1;
+        const bool early = stripe && lifetch_stripe::EarlyPostTag(ccu->sequence);
+        // Only BuildFollowerRow consumes Q1's private binding copy. The
+        // striped path reads the live binding directly in the SIMT call.
+        if (early) planQuery = 0;
+#endif
         // Advance even on rounds skipped by this Post group. Its first assigned
         // row may be in a later round of the same list. Keep the prefix and the
         // list's completion counters alive across all its constituent rounds.
@@ -401,7 +412,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             // binding must fail and release both rounds independently.
             listEnd = postCcuArgs ? first + n : ExportListEndRow(schedule, roundExports, round, endRound);
             gather = reinterpret_cast<__gm__ const GatherBindings*>(roundExports[round].gather);
-            plan = ReadPostGather(gather, exportOnly, q, tokenBytes, leaderEntity);
+            plan = ReadPostGather(gather, exportOnly, planQuery, tokenBytes, leaderEntity);
             roundReady = reinterpret_cast<__gm__ uint64_t*>(roundExports[round].ready);
             localGatherPrefix = 0;
         }
@@ -413,11 +424,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         const uint32_t bias = ScoreAlignmentBias(round);
         const uint32_t shift = ScoreCoreShift(round, scoreCores);
         const uint32_t producers = scoreCores * lifetchv2::kVectorsPerCube;
-        bool stripe = false;
 #if defined(LIFETCH_V2_MIX_CCU)
-        const auto ccu = postCcuArgs ?
-            reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(postCcuArgs) + round : nullptr;
-        stripe = ccu && ccu->pipeline_prime_waves == 1;
         const bool fastPublish = stripe && plan.fastPublish && !plan.unorderedRows &&
             !plan.preResolved && (ccu->worker_count == 6 || ccu->worker_count == 7);
         uint64_t prevCarry = 0, nextCarry = 0;
@@ -428,12 +435,17 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             const auto aligned = reinterpret_cast<const __gm__ AlignedGatherBindings*>(gather);
             prevCarry = aligned->prevCarry;
             nextCarry = aligned->nextCarry;
-            constexpr uint64_t limit = UINT64_MAX - kExportCarryWords * sizeof(uint64_t);
+            const bool seven = ccu->worker_count == 7;
+            const uint64_t bytes = (seven ? kExportCarryWords7 : kExportCarryWords) * sizeof(uint64_t);
+            const uint64_t limit = UINT64_MAX - bytes;
             const bool validNext = !(nextCarry & 63) && nextCarry <= limit;
-            badCarry = !fastPublish || ccu->worker_count != 6 || !exportOnly || listRows != 4 || groups != 4 ||
+            const bool overlap = prevCarry && nextCarry &&
+                (prevCarry < nextCarry ? nextCarry - prevCarry : prevCarry - nextCarry) < bytes;
+            badCarry = !fastPublish || (seven ? !lifetch_stripe::AlignedPostTag(ccu->sequence) :
+                ccu->worker_count != 6) || !exportOnly || listRows != 4 || groups != 4 ||
                 (prevCarry & 63) || prevCarry > limit || !validNext ||
                 bool(prevCarry) != (round != firstRound) || bool(nextCarry) != (round + 1 < endRound) ||
-                (prevCarry && prevCarry == nextCarry);
+                overlap;
             if (badCarry) {
                 // Do not dereference a failed input. Propagate the error to
                 // the following list when the output line itself is valid.
@@ -598,6 +610,13 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             // PackUniqueLocal already joins mapping publication across the Q lanes.
             // Output slots are scratch until all lanes validate and submit.
+            bool parallelPost = false;
+#if defined(LIFETCH_V2_MIX_CCU)
+            uint32_t stripeFirst = 0;
+            if (early && (!fastPublish || badCarry || !exportOnly || modelRows || pages || ddrTokenStride ||
+                          !roundExports || ccu->worker_count != 7))
+                status |= uint32_t(LiduStatus::InvalidTransportAddress);
+#endif
             if (!status) {
                 Duplicate(control[8], 0U, 8);
                 PipeBarrier<PIPE_ALL>();
@@ -608,6 +627,29 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     PipeBarrier<PIPE_ALL>();
                     if (control.GetValue(8)) addressCount = 0;
                 }
+#if defined(LIFETCH_V2_MIX_CCU)
+                if (early) {
+                    static_assert(kTopK * 4 == kFetchRequestsPerRow && kMissTokenTag == (1U << 31));
+                    if (addressCount != count) {
+                        status = invalid;
+                    } else if (SplitsExportList(roundExports, round, round + 1, endRound)) {
+                        status = uint32_t(LiduStatus::SplitExportList);
+                    } else {
+                        // Slot emission moves into the descriptor interval in
+                        // this arm. All 16 Post lanes still join Validated.
+                        parallelPost = true;
+                        if (timings) {
+                            const uint64_t start = GetSystemCycle();
+                            timings->liduDone = start;
+                            timings->reserved[0] = start;
+                        }
+                        Simt::VF_CALL<post_ccu::EmitAndStripe>(Simt::Dim3{512,1,1}, ccu, gather,
+                            allState + listFirst * kStateWords, tokens, destinations, row - listFirst,
+                            listRows, owner, uint32_t(outputBase), slotStep, pages, unique, q, controlUb,
+                            prevCarry, nextCarry, idsUb, valid, pending, addresses, maxOffset);
+                    }
+                } else
+#endif
                 if (modelRows && ownerState->sfaOutput) {
                     Simt::VF_CALL<EmitV2Slots<true>>(workers, idsUb, valid, pending,
                         addressCount, tokens + begin, addresses, controlUb + 8, remoteBase, maxOffset, invalid,
@@ -619,8 +661,13 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                         nullptr, 0U, 0U, pages, destinations + begin, slotStep, plan.checkedSlots, ddrTokenStride);
                 }
                 PipeBarrier<PIPE_ALL>();
-                status = control.GetValue(8);
-                if (modelRows) {
+                status |= control.GetValue(8);
+                if (parallelPost) {
+#if defined(LIFETCH_V2_MIX_CCU)
+                    if (timings) timings->reserved[1] = GetSystemCycle();
+                    if (!status) stripeFirst = control.GetValue(9);
+#endif
+                } else if (modelRows) {
                     // WaitPost drains these stores before this lane reuses UB.
                     WriteServiceSlots(ownerState, selectedBaseOffset, ids, post);
                 } else {
@@ -630,13 +677,12 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     PipeBarrier<PIPE_ALL>();
                 }
             }
-            if (timings) timings->liduDone = GetSystemCycle();
+            if (timings && !parallelPost) timings->liduDone = GetSystemCycle();
 #if defined(LIFETCH_V2_MIX_CCU)
             // The control packs one row on Q2. Striped Post instead shares
             // both the gather and the CCU writes across the existing Q lanes.
-            uint32_t stripeFirst = 0;
             if (badCarry) status |= uint32_t(LiduStatus::InvalidTransportAddress);
-            if (ccu && (stripe || q == 2) && !status) {
+            if (!parallelPost && ccu && (stripe || q == 2) && !status) {
                 if (timings) timings->reserved[0] = GetSystemCycle();
                 if (SplitsExportList(roundExports, round, round + 1, endRound)) {
                     status = uint32_t(LiduStatus::SplitExportList);
@@ -714,6 +760,15 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                     phase.SetValue(4, start);
                     phase.SetValue(5, GetSystemCycle());
                 }
+            }
+            // The CCU reads descriptor pairs, never the scratch outputSlots.
+            // Q1 can release the header before copying these 8 KiB. Drain the
+            // copy before Posted, before reusing the TopK buffer on any lane.
+            if (parallelPost && !status) {
+                GlobalTensor<uint32_t> slots;
+                slots.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->outputSlots));
+                DataCopy(slots[qBase], ids, kTopK);
+                PipeBarrier<PIPE_ALL>();
             }
             if (installFollowerSlots) {
                 const auto threads = Simt::Dim3{kLiduThreads,1,1};

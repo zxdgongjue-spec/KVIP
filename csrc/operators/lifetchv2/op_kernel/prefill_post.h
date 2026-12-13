@@ -53,6 +53,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void Build(
             failed = i;
             break;
         }
+        // An aligned control receives this lease's already-cut ledger,
+        // including all incoming pairs. Never trim it or forward a suffix.
         const uint32_t position = lifetch_stripe::PairIndex(i, total, order);
         const uint32_t w = layout.Worker(position), local = layout.Local(position), n = layout.Count(total, w);
         const uint32_t word = layout.Pair(w, n, local);

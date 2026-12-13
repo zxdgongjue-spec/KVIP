@@ -23,9 +23,15 @@ __aicore__ inline void InstallSlice(uint32_t q, uint32_t unique, uint32_t& begin
     count = q == 1 ? 0 : unique * (rank + 1) / 3 - begin;
 }
 
-__simt_callee__ inline uint32_t Issued(uint32_t combined, uint64_t nextCarry) {
-    constexpr uint32_t stripe = lifetchv2::kExportStripeReads;
-    return nextCarry ? combined / stripe * stripe : combined;
+__simt_callee__ inline bool CarryMode(uint32_t workers, uint32_t rows, uint32_t order, bool carry) {
+    if (workers == 7) return carry == (lifetch_stripe::CarryWidth(order) != 0);
+    return !carry || (workers == 6 && rows == 4);
+}
+
+__simt_callee__ inline uint32_t Issued(uint32_t combined, uint64_t nextCarry, uint32_t width) {
+    // Never discard a partial wave on the last lease. Invalid alignments
+    // fail the mode check and cannot cause a division by zero.
+    return nextCarry && width ? combined / width * width : combined;
 }
 
 // Full stripes in the two fast seven-worker orders have a closed form.
@@ -97,12 +103,14 @@ __simt_callee__ inline StripeInput ReadStripeInput(const __gm__ CcuResolveArgs* 
 // has its own live group of four AIVs, so no wait depends on a later round.
 // The cursor survives until replay reset. Read it once per row, independently
 // of whether any later validation will succeed, including for zero misses.
-__simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void GatherAndStripe(
+template<bool emit>
+__simt_callee__ inline void StripeBody(
     const __gm__ CcuResolveArgs* a, const __gm__ lifetchv2::GatherBindings* g,
     __gm__ uint32_t* state, __gm__ uint32_t* tokens, __gm__ uint32_t* slots,
     uint32_t row, uint32_t rows, uint32_t owner, uint32_t slotBase, uint32_t step,
     __gm__ int32_t* pages, uint32_t unique, uint32_t q, __ubuf__ uint32_t* scratch,
-    uint64_t prevCarry = 0, uint64_t nextCarry = 0) {
+    uint64_t prevCarry, uint64_t nextCarry, __ubuf__ uint32_t* ids, uint32_t valid,
+    __gm__ uint32_t* mapping, __gm__ uint64_t* addresses, uint64_t maxOffset) {
     using namespace lifetchv2;
     constexpr uint32_t invalid = uint32_t(LiduStatus::InvalidTransportAddress);
     constexpr uint32_t bytes = 656, pageBytes = 128 * bytes;
@@ -113,7 +121,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void GatherAndStripe(
     const uint32_t capacity = rows * kFetchRequestsPerRow;
     if (rows > 4 || row >= rows || q >= 4 || unique > kFetchRequestsPerRow ||
         (workers != 4 && workers != 6 && workers != 7) ||
-        ((prevCarry || nextCarry) && (workers != 6 || rows != 4)) ||
+        !CarryMode(workers, rows, order, prevCarry || nextCarry) ||
         order == UINT32_MAX || a->ready_word ||
         a->wave_reads != 64 || a->resolver_blocks || a->pipeline_stage ||
         a->pipeline_prime_waves != 1 || a->request_capacity != capacity || g->capacity != capacity ||
@@ -142,6 +150,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void GatherAndStripe(
     const uint32_t begin = unique * q / 4 + (fast ? ((tid + 224) & 255) : tid);
     const uint32_t end = unique * (q + 1) / 4;
     StripeInput early{};
+    bool badAddress = false;
     if (tid < 32) {
         uint32_t done;
         do {
@@ -161,25 +170,55 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void GatherAndStripe(
             // rows, this includes the previous round's final Q1, which
             // published the carry count before advancing past Posted.
             const uint64_t incoming = prevCarry ? asc_ldcg(reinterpret_cast<__gm__ uint64_t*>(prevCarry)) : 0;
-            const uint32_t issued = Issued(total + uint32_t(incoming), nextCarry);
-            scratch[8] = bad || incoming >= kExportStripeReads || issued > capacity ? invalid : 0U;
+            const uint32_t width = workers == 7 ? lifetch_stripe::CarryWidth(order) : kExportStripeReads;
+            const uint32_t issued = Issued(total + uint32_t(incoming), nextCarry, width);
+            scratch[8] = bad || (prevCarry && incoming >= width) || issued > capacity ? invalid : 0U;
             scratch[9] = first;
             scratch[10] = total;
             scratch[11] = uint32_t(incoming);
             scratch[12] = issued;
+            // Keep the vote immutable after the barrier. Slower warps must
+            // not race a faster warp's address error in the atomic result.
+            scratch[13] = scratch[8];
         }
-    } else if (fast && begin < end) {
+    } else if (tid < 256 && fast && begin < end) {
         early = ReadStripeInput(a, pageBase, g->qcap, tokens, slots, begin);
     }
+    if constexpr (emit) {
+        // ValidateExportPages and the row's mapping join have completed.
+        // Hide the dependent DDR lookup under the cross-row prefix vote.
+        // Keep the result private until warp 0 has initialized scratch[8].
+        if (tid >= 256) {
+            for (uint32_t i = unique * q / 4 + (tid - 256); i < end; i += 256) {
+                const uint64_t addr = asc_ldcg(addresses + asc_ldcg(tokens + i));
+                if (!addr || addr > maxOffset) badAddress = true;
+            }
+        }
+    }
     asc_syncthreads();
-    if (scratch[8]) return;
+    if (scratch[13]) return;
+    if constexpr (emit) {
+        // The upper eight warps share the prefix barrier, but own no pairs.
+        // This is the linear export specialization of EmitV2Slots<false>.
+        if (tid >= 256) {
+            constexpr uint32_t miss = 1U << 31;
+            if (badAddress) asc_atomic_or(scratch + 8, invalid);
+            for (uint32_t i = tid - 256; i < kFetchRequestsPerRow / 4; i += 256) {
+                uint32_t entry = i < valid ? ids[i] : UINT32_MAX;
+                if (entry != UINT32_MAX && (entry & miss)) entry = asc_ldcg(mapping + (entry & ~miss));
+                ids[i] = entry;
+            }
+            asc_threadfence();
+            return;
+        }
+    }
     const uint32_t first = scratch[9], incoming = scratch[11], issued = scratch[12];
     const uint32_t fastEnd = fast ?
         issued / lifetch_stripe::sevenWidth * lifetch_stripe::sevenWidth : 0;
     auto desc = reinterpret_cast<__gm__ uint64_t*>(a->desc_hbm_base);
     if (incoming) {
-        // One warp per Q covers the entire incoming prefix, including an
-        // empty local round that forwards all of it to the following one.
+        // At most 56 entries per Q, including an empty local round that
+        // forwards the whole prefix. Never read or write another Q's slots.
         const uint32_t lane = 4 * row + q;
         const uint32_t j = incoming * lane / 16 + tid;
         if (j < incoming * (lane + 1) / 16) {
@@ -189,8 +228,11 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void GatherAndStripe(
                 remote - a->registered_remote_base > a->remote_region_length - bytes ||
                 dst - a->output_base > a->output_bytes - bytes) {
                 asc_atomic_or(scratch + 8, invalid);
+            } else if (j < fastEnd) {
+                WriteFullStripe1(layout, desc, issued, j, remote, dst);
             } else {
-                WriteStripePair(layout, desc, nextCarry, issued, j, remote, dst);
+                const uint32_t position = lifetch_stripe::PairIndex(j, issued, order);
+                WriteStripePair(layout, desc, nextCarry, issued, position, remote, dst);
             }
         }
     }
@@ -217,15 +259,36 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void GatherAndStripe(
         asc_stcg(reinterpret_cast<__gm__ uint32_t*>(a->output_indices) + j, uint32_t(dst));
         const uint64_t remote = a->registered_remote_base + relative + offset;
         const uint64_t target = a->output_base + dst * bytes;
-        if (j < fastEnd) {
-            // A tagged seven-worker lease cannot have a carry prefix.
-            WriteFullStripe1(layout, desc, issued, j, remote, target);
+        const uint32_t combined = incoming + j;
+        if (combined < fastEnd) {
+            WriteFullStripe1(layout, desc, issued, combined, remote, target);
         } else {
-            const uint32_t position = lifetch_stripe::PairIndex(incoming + j, issued, order);
+            const uint32_t position = lifetch_stripe::PairIndex(combined, issued, order);
             WriteStripePair(layout, desc, nextCarry, issued, position, remote, target);
         }
     }
     asc_threadfence();
+}
+
+__simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void GatherAndStripe(
+    const __gm__ CcuResolveArgs* a, const __gm__ lifetchv2::GatherBindings* g,
+    __gm__ uint32_t* state, __gm__ uint32_t* tokens, __gm__ uint32_t* slots,
+    uint32_t row, uint32_t rows, uint32_t owner, uint32_t slotBase, uint32_t step,
+    __gm__ int32_t* pages, uint32_t unique, uint32_t q, __ubuf__ uint32_t* scratch,
+    uint64_t prevCarry = 0, uint64_t nextCarry = 0) {
+    StripeBody<false>(a, g, state, tokens, slots, row, rows, owner, slotBase, step, pages, unique, q,
+        scratch, prevCarry, nextCarry, nullptr, 0, nullptr, nullptr, 0);
+}
+
+__simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void EmitAndStripe(
+    const __gm__ CcuResolveArgs* a, const __gm__ lifetchv2::GatherBindings* g,
+    __gm__ uint32_t* state, __gm__ uint32_t* tokens, __gm__ uint32_t* slots,
+    uint32_t row, uint32_t rows, uint32_t owner, uint32_t slotBase, uint32_t step,
+    __gm__ int32_t* pages, uint32_t unique, uint32_t q, __ubuf__ uint32_t* scratch,
+    uint64_t prevCarry, uint64_t nextCarry, __ubuf__ uint32_t* ids, uint32_t valid,
+    __gm__ uint32_t* mapping, __gm__ uint64_t* addresses, uint64_t maxOffset) {
+    StripeBody<true>(a, g, state, tokens, slots, row, rows, owner, slotBase, step, pages, unique, q,
+        scratch, prevCarry, nextCarry, ids, valid, mapping, addresses, maxOffset);
 }
 
 // The existing Validated join has collected all four Q statuses and fenced
@@ -378,12 +441,14 @@ __simt_callee__ inline void PublishRows(
     const auto layout = lifetch_stripe::Make(workers, stripe ? rows * kFetchRequestsPerRow :
                                                         kWorkers * kFetchRequestsPerRow);
     const uint32_t gathered = total;
+    ok = ok && CarryMode(workers, rows, order, prevCarry || nextCarry);
     if (prevCarry || nextCarry) {
         const uint64_t incoming = ok && prevCarry ? asc_ldcg(reinterpret_cast<__gm__ uint64_t*>(prevCarry)) : 0;
         const uint32_t combined = gathered + uint32_t(incoming);
-        total = Issued(combined, nextCarry);
-        ok = ok && fastPublish && stripe && rows == 4 && workers == 6 &&
-             incoming < kExportStripeReads && total <= a->request_capacity;
+        const uint32_t width = workers == 7 ? lifetch_stripe::CarryWidth(order) : kExportStripeReads;
+        total = Issued(combined, nextCarry, width);
+        ok = ok && fastPublish && stripe && rows == 4 &&
+             incoming < width && total <= a->request_capacity;
         if (!tid && nextCarry) {
             // CommitStripe has joined and fenced every writer. Publish even
             // zero and poison so no replay can inherit a previous count.
@@ -463,10 +528,10 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(64) inline void Publish(
 __simt_vf__ __aicore__ LAUNCH_BOUND(64) inline void CommitAndPublish(
     const __gm__ CcuResolveArgs* a, __gm__ uint32_t* state, __gm__ uint64_t* ready,
     uint32_t row, uint32_t first, uint32_t count, uint32_t error,
-    __ubuf__ uint32_t* last, uint64_t start) {
+    __ubuf__ uint32_t* last, uint64_t start, uint64_t prevCarry = 0, uint64_t nextCarry = 0) {
     CommitRow(state, row, 4, first, count, error, last, start);
     asc_syncthreads();
-    if (*last) PublishRows(a, state, 4, ready, start, true, 0, 0, true);
+    if (*last) PublishRows(a, state, 4, ready, start, true, prevCarry, nextCarry, true);
 }
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void StampAndRelease(
@@ -516,10 +581,11 @@ __aicore__ inline void FinishPostCcu(const __gm__ kvaf::ccu::CcuResolveArgs* a, 
     using namespace AscendC;
     auto last = reinterpret_cast<__ubuf__ uint32_t*>(scratch.GetPhyAddr());
     constexpr uint64_t fast = lifetch_stripe::orderTag | lifetch_stripe::fastPost | 1;
-    if (stripe && fastPublish && rows == 4 && !prevCarry && !nextCarry && a->worker_count == 7 &&
-        (a->sequence & ~uint64_t(lifetch_stripe::ragged)) == fast) {
+    if (stripe && fastPublish && rows == 4 && a->worker_count == 7 &&
+        (a->sequence == fast || lifetch_stripe::FullPostTag(a->sequence))) {
         Simt::VF_CALL<post_ccu::CommitAndPublish>(Simt::Dim3{64,1,1}, a, state, ready,
-            row, first, count, error, last, trace ? uint64_t(GetSystemCycle()) : uint64_t{0});
+            row, first, count, error, last, trace ? uint64_t(GetSystemCycle()) : uint64_t{0},
+            prevCarry, nextCarry);
         PipeBarrier<PIPE_ALL>();
         if (!trace || !scratch.GetValue(0)) return;
     } else {

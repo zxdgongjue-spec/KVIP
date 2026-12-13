@@ -11,9 +11,15 @@ import pytest
 
 
 GUARD = Path(__file__).parent / "support/b16_seed_guard.sh"
+TUNING_CHOICES = {
+    "stream-ccu": "ccu-post7-c8-a4",
+    "stripe-ccu": "ccu-post7-join-full",
+    "bank-ccu": "ccu-post7-bank896-c16-a8",
+}
+POST_MODES = ("post-ccu", "flow-ccu", "scale-ccu", *TUNING_CHOICES)
 
 
-@pytest.mark.parametrize("legacy,mode", [(True, "post-ccu"), (False, "post-ccu"), (False, "flow-ccu"), (False, "scale-ccu"), (False, "stream-ccu"), (False, "stripe-ccu")])
+@pytest.mark.parametrize("legacy,mode", [(True, "post-ccu"), *((False, mode) for mode in POST_MODES)])
 def test_archive_existing_post_run_without_device_or_recomparison(tmp_path, legacy, mode):
     from b16_ccu_probe import FOCUSED_SUITES, POST_CCU_LEGACY_ARMS
 
@@ -22,12 +28,12 @@ def test_archive_existing_post_run_without_device_or_recomparison(tmp_path, lega
     run.mkdir()
     arms = POST_CCU_LEGACY_ARMS if legacy else FOCUSED_SUITES[mode]
     files = {mode, "compare.json", "run.log", "trace.json", *(arm + ".json" for arm in arms)}
-    if mode in ("stream-ccu", "stripe-ccu"):
+    if mode in TUNING_CHOICES:
         (run / "confirm").mkdir()
         files.update({"confirm/selected", f"confirm/{arms[-1]}.json", "confirm/historical-aiv.json"})
     for name in files | {"post6-get.npz", "peer.log"}:
         (run / name).write_text("{}")
-    if mode in ("stream-ccu", "stripe-ccu"):
+    if mode in TUNING_CHOICES:
         (run / "confirm/selected").write_text(arms[-1] + "\n")
     (run / mode).write_text("" if legacy else "\n".join(arms) + "\n")
     (run / "run.log").write_text("COMPLETE RUN_LOG=original\n8: Bad file descriptor\nFAILED stage=compare rc=1\n")
@@ -42,6 +48,14 @@ def test_archive_existing_post_run_without_device_or_recomparison(tmp_path, lega
     assert recover(run).returncode != 0
     assert not path.exists()
     (run / "compare.json").write_text('{"saved":true}')
+    if mode == "bank-ccu":
+        (run / "stripe-ccu").write_text("mixed")
+        assert "ambiguous bank suite marker" in recover(run).stderr
+        (run / "stripe-ccu").unlink()
+        (run / "confirm/selected").write_text("ccu-post7-stripe1\n")
+        assert recover(run).returncode != 0
+        assert not path.exists()
+        (run / "confirm/selected").write_text(arms[-1] + "\n")
     if not legacy:
         for arm in arms[-2:]:
             (run / (arm + ".json")).unlink()
@@ -60,6 +74,48 @@ def test_archive_existing_post_run_without_device_or_recomparison(tmp_path, lega
     assert recover(run).returncode != 0
     assert path.read_bytes() == prior
     assert not list(tmp_path.glob(".ccu-export.*"))
+
+
+def test_bank_recomparison_uses_all_records_in_suite_order(tmp_path):
+    from b16_ccu_probe import FOCUSED_SUITES
+
+    runner = GUARD.parent.parent / "b16_ccu.sh"
+    arms = FOCUSED_SUITES["bank-ccu"]
+    run = tmp_path / "b16-lifetch-ccu-npu1.xyz123"
+    run.mkdir()
+    (run / "bank-ccu").write_text("\n".join(arms) + "\n")
+    for arm in arms:
+        (run / f"{arm}.json").write_text("{}")
+    python = tmp_path / "fake-python"
+    python.write_text('#!/bin/sh\nif [ "$1" != "-c" ]; then printf "%s\\n" "$@"; fi\n')
+    python.chmod(0o755)
+    for action in ("--compare", "--resume"):
+        result = subprocess.run(["bash", str(runner), action, run.name], check=True, text=True, capture_output=True,
+                                env=dict(os.environ, PEER_REPLAY_PYTHON=str(python), PEER_G2_WORK=str(tmp_path)),
+                                timeout=8)
+        assert result.stdout.splitlines()[1:] == [
+            "compare-bank-ccu", *(str(run / f"{arm}.json") for arm in arms),
+            "--out", str(run / "compare.json"), f"COMPARE_JSON={run}/compare.json"]
+
+
+def test_bank_publisher_preserves_stripe_sdk_and_prints_bank_command():
+    # Exercise argument parsing, SDK selection and rendering with no repository operations.
+    publisher = GUARD.parents[4] / "scripts/publish_b20_ccu.sh"
+    source = publisher.read_text()
+    script = (source.split("\ngit status --short --branch", 1)[0] + "\npatches=(" +
+              source.split("\npatches=(", 1)[1].split("\nfor patch in ", 1)[0] +
+              '\necho "${patches[*]}"\n' + source.splitlines()[-1])
+
+    def command(mode, card=""):
+        return subprocess.run(["bash", "-c", script, str(publisher), "a" * 40, mode],
+                              check=True, text=True, capture_output=True, env=dict(os.environ, B16_CARD=card),
+                              timeout=8).stdout.splitlines()
+
+    patches, line = command("--bank-ccu")
+    assert patches == command("--stripe-ccu")[0]
+    assert "kvaf-ccu-post-stream kvaf-ccu-post-tune" in patches
+    assert line.endswith('bash "$d/tests/operators/lifetch/b16_ccu.sh" --bank-ccu 1')
+    assert command("--bank-ccu", "0")[1].endswith(" --bank-ccu 0")
 
 
 def test_post_archive_after_seed_handshakes_restores_saved_terminal(tmp_path):
@@ -302,7 +358,7 @@ b16_run_ccu_worker . 0 "$arm" service 1234 ignored || rc=$?
     assert not list(tmp_path.glob("*.attempt1.*"))
 
 
-@pytest.mark.parametrize("scope", ["per_arm", "shared_run", "external", "targeted", "split-first", "mix-ccu", "post-ccu", "flow-ccu", "scale-ccu", "stream-ccu", "stripe-ccu"])
+@pytest.mark.parametrize("scope", ["per_arm", "shared_run", "external", "targeted", "split-first", "mix-ccu", *POST_MODES])
 def test_runner_connects_all_arms_to_same_address_and_correct_process(tmp_path, scope):
     runner = GUARD.parent.parent / "b16_ccu.sh"
     source = runner.read_text()
@@ -320,6 +376,8 @@ def test_runner_connects_all_arms_to_same_address_and_correct_process(tmp_path, 
     probe.write_text("""
 import json, os, socket, sys
 from pathlib import Path
+scope = os.environ["TEST_SCOPE"]
+choice = os.environ["TEST_SELECTION"]
 if sys.argv[1] == "run":
     address = sys.argv[sys.argv.index("--peer") + 1]
     host, port = address.split(":")
@@ -328,30 +386,35 @@ if sys.argv[1] == "run":
     assert sys.argv[sys.argv.index("--physical-device")+1] == "4"
     print("ACTIVE_NPU=4 logical_device=0 free_GiB=91.01")
     output = Path(sys.argv[sys.argv.index("--out") + 1])
-    if set(sys.argv).intersection(("--post-ccu", "--flow-ccu", "--scale-ccu", "--stream-ccu", "--stripe-ccu")) and output.stem == "historical-ccu" and not output.with_suffix(".attempt1.log").exists():
+    if choice:
+        assert "--" + scope in sys.argv
+    if (choice or set(sys.argv).intersection(("--post-ccu", "--flow-ccu", "--scale-ccu"))) and output.stem == "historical-ccu" and not output.with_suffix(".attempt1.log").exists():
         print(os.environ["ROLLBACK"])
         raise RuntimeError(os.environ["TASK_KILL"].split(": ", 1)[1])
     output.write_text(json.dumps(dict(address=address, pid=peer_pid, seed="--cpu-pull-seed" in sys.argv,
                                       targeted="--targeted" in sys.argv, split="--split-first" in sys.argv,
                                       mix="--mix-ccu" in sys.argv, post="--post-ccu" in sys.argv, flow="--flow-ccu" in sys.argv,
-                                      scale="--scale-ccu" in sys.argv, stream=bool(set(sys.argv).intersection(("--stream-ccu", "--stripe-ccu"))),
+                                      scale="--scale-ccu" in sys.argv, tuning=[arg for arg in sys.argv if arg in ("--stream-ccu", "--stripe-ccu", "--bank-ccu")],
                                       historical="--historical" in sys.argv)))
     print("FIXTURE_DDR_READY backend=cpu_pull pages=1 source_closed=1")
     print("OPERATOR arm=aiv")
     print("RESULT arm=aiv")
     print("LIFetchV2 library=fixture")
     print("CAPTURE arm=aiv")
-    if bool(set(sys.argv).intersection(("--stream-ccu", "--stripe-ccu"))) and output.stem == "historical-aiv":
+    if choice and output.stem == "historical-aiv":
         (output.parent / "post6-get.npz").write_text("ledger")
-elif sys.argv[1] in ("compare-stream-ccu", "compare-stripe-ccu"):
+elif choice:
+    assert sys.argv[1] == "compare-" + scope
     output = Path(sys.argv[sys.argv.index("--out") + 1])
     suite = sys.argv[1][8:].replace("-", "_")
-    choice = "ccu-post7-c8-a4" if suite == "stream_ccu" else "ccu-post7-join-full"
+    assert [Path(arg).stem for arg in sys.argv[2:-2]] == (output.parent / scope).read_text().splitlines()
     dest = output.parent / "confirm"
     if dest.exists():
         assert (dest / "selected").read_text().strip() == choice
         assert (dest / (choice + ".json")).exists() and (dest / "historical-aiv.json").exists()
         print("STREAM_CCU_CONFIRM arm=" + choice)
+        if scope in ("stripe-ccu", "bank-ccu"):
+            print("STRIPE_CCU_PHASE round=confirm arm=" + choice)
     output.write_text(json.dumps({suite: dict(tuning=dict(selected=choice))}))
 """)
     script = """
@@ -365,6 +428,7 @@ standard_arms=(aiv ccu)
                snapshot="x", revision="test", card="4", cpu_pull_seed="ON" if isolated else "OFF",
                mode=f"--{scope}" if scope in FOCUSED_SUITES else ("" if scope == "shared_run" else "--optimized"),
                audit_operator="1" if scope in FOCUSED_SUITES else "0", KVAF_CPU_SERVICE_ADDR="",
+               TEST_SCOPE=scope, TEST_SELECTION=TUNING_CHOICES.get(scope, ""),
                ROLLBACK=ROLLBACK, TASK_KILL=TASK_KILL)
     external = None
     if scope == "external":
@@ -383,16 +447,19 @@ standard_arms=(aiv ccu)
             files = FOCUSED_SUITES[scope]
             assert (run / scope).is_file() and not (run / "optimized").exists()
         records = [json.loads((run / f"{name}.json").read_text()) for name in files]
-        runs = len(files) + (2 if scope in ("stream-ccu", "stripe-ccu") else 0)
-        if scope in ("stream-ccu", "stripe-ccu"):
-            choice = "ccu-post7-c8-a4" if scope == "stream-ccu" else "ccu-post7-join-full"
+        runs = len(files) + (2 if scope in TUNING_CHOICES else 0)
+        if scope in TUNING_CHOICES:
+            choice = TUNING_CHOICES[scope]
+            assert (run / scope).read_text().splitlines() == list(files)
             assert f"STREAM_CCU_CONFIRM arm={choice}" in result.stdout
+            if scope in ("stripe-ccu", "bank-ccu"):
+                assert f"STRIPE_CCU_PHASE round=confirm arm={choice}" in result.stdout
             assert (run / "confirm/post6-get.npz").read_text() == "ledger"
-            assert [line.split()[1] for line in result.stdout.splitlines() if line.startswith("RUN arm=")][-2:] == [
-                f"arm={choice}", "arm=historical-aiv"]
+            assert [line.split()[1] for line in result.stdout.splitlines() if line.startswith("RUN arm=")] == [
+                f"arm={arm}" for arm in (*files, choice, "historical-aiv")]
         assert result.stdout.count("ACTIVE_NPU=4 logical_device=0 free_GiB=91.01") == runs
-        assert result.stdout.count("CCU_INIT_RETRY arm=historical-ccu ") == int(scope in ("post-ccu", "flow-ccu", "scale-ccu", "stream-ccu", "stripe-ccu"))
-        assert result.stdout.count("HOST_MEMORY scope=cgroup ") == (runs if scope in ("post-ccu", "flow-ccu", "scale-ccu", "stream-ccu", "stripe-ccu") else 0)
+        assert result.stdout.count("CCU_INIT_RETRY arm=historical-ccu ") == int(scope in POST_MODES)
+        assert result.stdout.count("HOST_MEMORY scope=cgroup ") == (runs if scope in POST_MODES else 0)
         first = records[0]
         assert len({r["address"] for r in records}) == 1
         pids = {r["pid"] for r in records}
@@ -400,7 +467,7 @@ standard_arms=(aiv ccu)
         assert all(r["seed"] == isolated and r["targeted"] == (scope == "targeted")
                    and r["split"] == (scope == "split-first") and r["mix"] == (scope == "mix-ccu")
                    and r["post"] == (scope == "post-ccu") and r["flow"] == (scope == "flow-ccu")
-                   and r["scale"] == (scope == "scale-ccu") and r["stream"] == (scope in ("stream-ccu", "stripe-ccu"))
+                   and r["scale"] == (scope == "scale-ccu") and r["tuning"] == ([f"--{scope}"] if scope in TUNING_CHOICES else [])
                    and r["historical"] == name.startswith("historical-") for r, name in zip(records, files))
         assert f"PEER_SETUP scope={'per_arm' if isolated else scope} address={first['address']}" in result.stdout
         if external:

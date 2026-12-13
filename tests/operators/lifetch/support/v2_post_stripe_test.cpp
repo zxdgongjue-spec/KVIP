@@ -15,11 +15,18 @@ void CheckPacketOrder() {
     constexpr uint32_t width = 7 * 64, capacity = 4 * 8192;
     constexpr uint64_t tag = 0x504f535400000000ULL;
     assert(OrderBlock(0, 7, 4) == 0 && OrderBlock(tag, 7, 4) == UINT32_MAX);
-    for (uint32_t order = 0; order < 256; ++order) {
-        const bool supported = order == 1 || order == 8 || order == 17 || order == 33 || order == 49;
+    for (uint32_t order = 0; order < 1024; ++order) {
+        const bool early = order == 305 || order == 369 || order == 433 || order == 497;
+        const bool full = order == 49 || order == 113 || order == 177 || order == 241 || early;
+        const bool supported = order == 1 || order == 8 || order == 17 || order == 33 || full;
+        const uint32_t n = order == 113 || order == 369 ? 448 : order == 177 || order == 433 ? 896 :
+            order == 241 || order == 497 ? 64 : 0;
         assert(OrderBlock(tag | order, 7, 4) == (supported ? order : UINT32_MAX));
+        assert(EarlyPostTag(tag | order) == early && FullPostTag(tag | order) == full);
+        assert(AlignedPostTag(tag | order) == (n != 0) && CarryWidth(order) == n);
+        assert(!EarlyPostTag(order) && !AlignedPostTag(order));
     }
-    for (uint32_t block : {1U, 8U, 17U, 33U, 49U}) {
+    for (uint32_t block : {1U, 8U, 17U, 33U, 49U, 113U, 177U, 241U, 305U, 369U, 433U, 497U}) {
         assert(OrderBlock(block, 7, 4) == UINT32_MAX);
         assert(OrderBlock(tag | block | (1ULL << 32), 7, 4) == UINT32_MAX);
         assert(OrderBlock(tag | block, 6, 4) == UINT32_MAX);
@@ -38,7 +45,9 @@ void CheckPacketOrder() {
         }
         for (uint32_t total = 0; total <= capacity; ++total) {
             const uint32_t base = total - total % width;
-            if (block != 17 && block != 49) {
+            assert(PairIndex(total, total, block) == total);
+            assert(PairIndex(total + 895, total, block) == total + 895);
+            if (block != 17 && block < 49) {
                 for (uint32_t j = base; j < total; ++j) assert(PairIndex(j, total, block) == j);
                 continue;
             }

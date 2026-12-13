@@ -4,11 +4,11 @@ from statistics import mean, median
 
 from b16_cause_report import _checked_timing, _delta
 from b16_stage_diagnostics import compare_producer_stages, post_worker_reads, striped_worker_reads
-from b16_ccu_probe import (CALLS, FLOW_CCU_PATCH, FLOW_CCU_PREFILLED, FOCUSED_SUITES, MIX_CCU_PATCHES,
+from b16_ccu_probe import (BANK_CCU_PREFILLED, CALLS, FLOW_CCU_PATCH, FLOW_CCU_PREFILLED, FOCUSED_SUITES, MIX_CCU_PATCHES,
                            POST_CCU_LEGACY_ARMS, POST_CCU_PAIRS, POST_CCU_PREFILLED, POST_CCU_STRIPED,
                            SCALE_CCU_PATCH, SCALE_CCU_PREFILLED, STREAM_CCU_GRID, STREAM_CCU_PATCH,
                            STREAM_CCU_PREFILLED, STREAM_CCU_TUNE_PATCH, STRIPE_CCU_PREFILLED,
-                           Probe, check_post_headers, is_digest, mix_entries, post_partitions)
+                           Probe, check_post_headers, is_digest, mix_entries, post_alignment_for_order, post_partitions)
 
 
 _POST_PREVIOUS = dict(zip(POST_CCU_STRIPED, ("ccu-post4-tail", *POST_CCU_STRIPED[:-1])))
@@ -64,11 +64,33 @@ _STRIPE_REFS = {
     "ccu-post7-full-c32-a4": ("ccu-post7-full-c32-a0", "ccu-post7-join-full"),
     "ccu-post7-full-c16-a8": ("ccu-post7-full-c16-a0", "ccu-post7-join-full"),
 }
+# Hold the CCU program fixed while comparing the cuts. The two early896
+# controls isolate early publication and two-bank alignment separately.
+_BANK_REFS = {
+    "ccu-post7-join-full": (),
+    "ccu-post7-full-c16-a8": ("ccu-post7-join-full",),
+    "ccu-post7-early": ("ccu-post7-join-full",),
+    "ccu-post7-early-c16-a8": ("ccu-post7-full-c16-a8", "ccu-post7-early"),
+    "ccu-post7-bank64": ("ccu-post7-join-full",),
+    "ccu-post7-bank64-c16-a8": ("ccu-post7-full-c16-a8", "ccu-post7-bank64"),
+    "ccu-post7-bank448": ("ccu-post7-join-full", "ccu-post7-bank64"),
+    "ccu-post7-bank448-c16-a8": ("ccu-post7-full-c16-a8", "ccu-post7-bank64-c16-a8", "ccu-post7-bank448"),
+    "ccu-post7-bank896": ("ccu-post7-join-full", "ccu-post7-bank448"),
+    "ccu-post7-bank896-c16-a8": ("ccu-post7-full-c16-a8", "ccu-post7-bank448-c16-a8", "ccu-post7-bank896"),
+    "ccu-post7-early896": ("ccu-post7-early", "ccu-post7-bank896", "ccu-post7-join-full"),
+    "ccu-post7-early896-c16-a8": ("ccu-post7-early-c16-a8", "ccu-post7-bank896-c16-a8",
+                                 "ccu-post7-full-c16-a8", "ccu-post7-early896"),
+    "ccu-post7-bank896-c16-a0": ("ccu-post7-bank896-c16-a8", "ccu-post7-bank896"),
+    "ccu-post7-bank896-c8-a0": ("ccu-post7-bank896-c16-a8", "ccu-post7-bank896-c16-a0"),
+    "ccu-post7-bank896-c8-a8": ("ccu-post7-bank896-c16-a8", "ccu-post7-bank896-c8-a0"),
+    "ccu-post7-bank896-c16-a15": ("ccu-post7-bank896-c16-a8", "ccu-post7-bank896-c16-a0"),
+}
 _GATED_SUITES = {
     "flow-ccu": ("flow_get", FLOW_CCU_PREFILLED, _FLOW_REFS),
     "scale-ccu": ("scale_get", SCALE_CCU_PREFILLED, _SCALE_REFS),
     "stream-ccu": ("stream_get", STREAM_CCU_PREFILLED, _STREAM_REFS),
     "stripe-ccu": ("stripe_get", STRIPE_CCU_PREFILLED, _STRIPE_REFS),
+    "bank-ccu": ("bank_get", BANK_CCU_PREFILLED, _BANK_REFS),
 }
 
 
@@ -83,7 +105,7 @@ def _post_references(key):
 def _trace_samples(key, record, counts, probe):
     resolver_scope = "post_finalize" if probe.post_ccu else ("mix_full_leader" if probe.mix_ccu else None)
     ranges = probe.export_ranges(len(counts)) if probe.persistent else [(0, len(counts))]
-    aligned = post_partitions(counts)["aligned"] if probe.post_aligned else None
+    aligned = post_partitions(counts, probe.post_alignment)["aligned"] if probe.post_aligned else None
     gets = [list(part) for part in ranges] if probe.uses_ccu else []
     mixes = [[0, 4], [4, len(counts)]] if probe.split_first else [[0, len(counts)]]
     if record["captured_launches"] != dict(mix=mixes, ccu_get=gets):
@@ -106,8 +128,8 @@ def _trace_samples(key, record, counts, probe):
                 raise ValueError(f"{key}: invalid GET count or device timestamps at rows [{begin},{end})")
             item = dict(rows=[begin, end], reads=reads, done_bound_cycle=origin + finish)
             if aligned is not None:
-                # The final partial W64 × 6 cycle is carried into the next
-                # launch. Validate each interval against the original ledger.
+                # A suffix moves to the next launch. Check the issued
+                # interval and the original row ledger independently.
                 offset = sum(aligned[:begin // 4])
                 for field, value in (("gathered_reads", gathered), ("request_begin", offset),
                                      ("request_end", offset + reads)):
@@ -254,16 +276,52 @@ def _print_aiv_budget(result):
           f"abba_block_delta_mean_us={','.join(f'{d:+.2f}' for d in result['block_deltas_us'])}")
 
 
+def _bank_profile(loads, bounds, wave):
+    """Use physical lanes after rotation. Only the first four lists have a successor."""
+    # A partial wave also uses a bank. This counts odd list lengths in
+    # waves, not observed stalls. The stamps bound completion and may tie.
+    latest = list(map(max, bounds))
+    return dict(
+        odd_waves_first4_per_worker=[sum(((n + wave - 1) // wave) % 2 for n in lane)
+                                     for lane in zip(*loads[:-1])],
+        last_finish_count_per_worker=[sum(t == last for t, last in zip(lane, latest)) for lane in zip(*bounds)],
+        median_to_last_finish_bound_ticks=[median(last - t for t, last in zip(lane, latest))
+                                           for lane in zip(*bounds)])
+
+
+def _join_slot_intervals(replays):
+    """Compare through plan installation when slot emission moves across the LIDU stamp."""
+    joined = []
+    for replay in replays:
+        stages = replay["producer_stages"].copy()
+        for scope in ("queries", "rows", "rounds"):
+            entries = []
+            for raw in stages[scope]:
+                item = raw.copy()
+                lidu, plan = item.pop("lidu_ticks"), item.pop("plan_install_ticks")
+                if any(type(t) is not int or t < 0 for t in (lidu, plan)):
+                    raise ValueError("Invalid LIDU or plan duration")
+                # Only an individual query has two contiguous intervals.
+                # Row and round envelopes overlap across their Q lanes.
+                if scope == "queries":
+                    item["lidu_and_plan_ticks"] = lidu + plan
+                entries.append(item)
+            stages[scope] = entries
+        joined.append(dict(replay, producer_stages=stages))
+    return joined
+
+
 def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_ccu=False,
-                    flow_ccu=False, scale_ccu=False, stream_ccu=False, stripe_ccu=False):
+                    flow_ccu=False, scale_ccu=False, stream_ccu=False, stripe_ccu=False, bank_ccu=False):
     suite = "split-first" if split_first else "targeted"
+    stripe_ccu = stripe_ccu or bank_ccu
     stream_ccu = stream_ccu or stripe_ccu
     worker_bounds = scale_ccu or stream_ccu
     gated = flow_ccu or worker_bounds
     if gated:
         suite = "stream-ccu" if stream_ccu else "scale-ccu" if scale_ccu else "flow-ccu"
         if stripe_ccu:
-            suite = "stripe-ccu"
+            suite = "bank-ccu" if bank_ccu else "stripe-ccu"
         post_ccu = True
     elif mix_ccu or post_ccu:
         suite = "post-ccu" if post_ccu else "mix-ccu"
@@ -379,6 +437,9 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
         profiles[key] = _trace_samples(key, record, counts, settings)
         if mix_suite:
             geometry[key] = _mix_geometry(record, settings)
+            if bank_ccu and settings.post_chain:
+                geometry[key].update(post_alignment=settings.post_alignment,
+                                     early_post=int(bool(settings.stripe_block & 0x100)))
 
     stage_comparisons = {}
     for key in candidates:
@@ -392,7 +453,14 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
                 producer_refs.append("ccu-mix4")
         for ref in producer_refs:
             try:
-                stages = compare_producer_stages(records[ref]["diagnostic_samples"], records[key]["diagnostic_samples"])
+                base, candidate = records[ref]["diagnostic_samples"], records[key]["diagnostic_samples"]
+                shifted = bank_ccu and geometry[key]["early_post"] != geometry[ref].get("early_post", 0)
+                if shifted:
+                    base, candidate = _join_slot_intervals(base), _join_slot_intervals(candidate)
+                stages = compare_producer_stages(base, candidate)
+                if shifted:
+                    stages["scope"] += (" Early Post includes slot emission in descriptor generation. "
+                                        "Compare LIDU through plan installation per query only.")
             except (KeyError, ValueError) as error:
                 stage_comparisons[key][ref] = dict(status="NOT_COMPARED", reason=str(error))
             else:
@@ -471,6 +539,10 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
                             order = layout["stripe_block"]
                             layout.update(direct_join=int(records[key]["direct_join"]), packet=order & 15,
                                           ragged=int(bool(order & 16)), fused_publish=int(bool(order & 32)))
+                        if bank_ccu:
+                            layout.update(post_alignment=geometry[key]["post_alignment"],
+                                          early_post=geometry[key]["early_post"],
+                                          **_bank_profile(loads, bounds, ready["wave_reads"]))
                         summaries[key].update(layout)
                         geometry[key].update(layout, rolling_cke=ready["rolling_cke"])
                     if gated:
@@ -532,7 +604,7 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
                                      "GET completion is an AIV join stamp and may include AIV scheduling delay.")
     if post_ccu:
         if gated:
-            result[get_key] = _flow_get(records, counts, prefilled, post_refs)
+            result[get_key] = _flow_get(records, counts, prefilled, post_refs, bank_ccu=bank_ccu)
         else:
             result["prefilled_get"] = _prefilled_get(records, counts)
         if "ccu-post6-align" in records:
@@ -548,6 +620,10 @@ def targeted_report(audit, records, *, split_first=False, mix_ccu=False, post_cc
                                       "row publication to publishing the CCU header. Per-row descriptor "
                                       "generation is inside Post and precedes this interval. Chained groups "
                                       "share only a final join bound. No intermediate completion is measured.")
+        if bank_ccu:
+            result["timestamp_scope"] += (" Early Post descriptor generation includes slot emission, so isolated "
+                                          "LIDU times cannot be compared across modes. Odd wave counts include "
+                                          "partial waves. Last-finish counts include ties between worker bounds.")
         if not gated:
             pairs = {}
             for key, reference in POST_CCU_PAIRS.items():
@@ -622,7 +698,7 @@ def _checked_post_get(key, probe, reference, counts, lengths, gates, *, captured
     return _checked_timing(probe["timing"])
 
 
-def _flow_get(records, counts, prefilled=FLOW_CCU_PREFILLED, references=_FLOW_REFS):
+def _flow_get(records, counts, prefilled=FLOW_CCU_PREFILLED, references=_FLOW_REFS, *, bank_ccu=False):
     """Compare release schedules within each program and programs under the same schedule."""
     from b16_transport_probe import GATE_DELAY_TICKS, GATE_ORDER, check_gate_stamps
 
@@ -630,8 +706,15 @@ def _flow_get(records, counts, prefilled=FLOW_CCU_PREFILLED, references=_FLOW_RE
     lengths = post_partitions(counts)["rows"]
     direct = _checked_post_get("aiv-direct-whole", reference, reference, counts, [sum(counts)], 0, captured=True)
     timing, stamps, gate_effect = {}, {}, {}
+    group_reads_by_arm = {}
     modes = ("open", "delayed")
     for key in prefilled:
+        issued = lengths
+        if bank_ccu:
+            width = post_alignment_for_order(records[key]["stripe_block"])
+            if width:
+                issued = post_partitions(counts, width)["aligned"]
+            group_reads_by_arm[key] = issued
         probe = records[key].get("transport_probe")
         if (not isinstance(probe, dict) or probe.get("order") != GATE_ORDER
                 or probe.get("delayed_ticks") != list(GATE_DELAY_TICKS)
@@ -640,7 +723,7 @@ def _flow_get(records, counts, prefilled=FLOW_CCU_PREFILLED, references=_FLOW_RE
         timing[key], stamps[key] = {}, {}
         for mode in modes:
             trial = probe.get(mode)
-            timing[key][mode] = _checked_post_get(f"{key}/{mode}", trial, reference, counts, lengths, 0)
+            timing[key][mode] = _checked_post_get(f"{key}/{mode}", trial, reference, counts, issued, 0)
             raw, anchors = trial.get("release_ticks"), trial.get("first_done_ticks")
             if any(not isinstance(values, list) or len(values) != CALLS for values in (raw, anchors)):
                 raise ValueError(f"{key}/{mode}: missing gate release samples")
@@ -670,12 +753,15 @@ def _flow_get(records, counts, prefilled=FLOW_CCU_PREFILLED, references=_FLOW_RE
         mode: [_delta(timing[ref][mode], timing[key][mode], ref, key)
                for key in prefilled for ref in references[key] if ref in timing]
         for mode in modes}
-    return dict(order=GATE_ORDER, delayed_ticks=list(GATE_DELAY_TICKS), group_reads=lengths, gates_open=0,
-                origin="first gate DMA completion", clock="AscendC GetSystemCycle", stamps=stamps,
-                same_source=True, same_ledger=True, ledger_sha256=reference["ledger_sha256"],
-                source_sha256=reference["source_sha256"], oracle_sha256=reference["oracle_sha256"],
-                payload_bytes=reference["payload_bytes"], aiv_direct_whole=direct, timing=timing,
-                gate_effect=gate_effect, mode_comparisons=comparison)
+    result = dict(order=GATE_ORDER, delayed_ticks=list(GATE_DELAY_TICKS), group_reads=lengths, gates_open=0,
+                  origin="first gate DMA completion", clock="AscendC GetSystemCycle", stamps=stamps,
+                  same_source=True, same_ledger=True, ledger_sha256=reference["ledger_sha256"],
+                  source_sha256=reference["source_sha256"], oracle_sha256=reference["oracle_sha256"],
+                  payload_bytes=reference["payload_bytes"], aiv_direct_whole=direct, timing=timing,
+                  gate_effect=gate_effect, mode_comparisons=comparison)
+    if bank_ccu:
+        result["group_reads_by_arm"] = group_reads_by_arm
+    return result
 
 
 def _prefilled_get(records, counts):
@@ -760,12 +846,15 @@ def _print_flow_get(control, prefix):
     print(f"{prefix}_GET arm=aiv-direct-whole producer=off checked=10/10 "
           f"mean_us={direct['mean_us']:.2f} p50_us={direct['p50_us']:.2f}")
     for key, modes in control["timing"].items():
+        cuts = ""
+        if "group_reads_by_arm" in control:
+            cuts = " group_reads=" + ",".join(map(str, control["group_reads_by_arm"][key]))
         for mode, timing in modes.items():
             offsets = control["stamps"][key][mode]["median_relative_ticks"]
             print(f"{prefix}_GET arm={key} producer=off mode={mode} gates_open=0 checked=10/10 "
                   f"mean_us={timing['mean_us']:.2f} p50_us={timing['p50_us']:.2f} "
                   f"effective_GBps={control['payload_bytes']/timing['mean_us']/1000:.3f} "
-                  f"origin=first_gate_dma_done median_release_ticks={','.join(map(str, offsets))}")
+                  f"origin=first_gate_dma_done median_release_ticks={','.join(map(str, offsets))}{cuts}")
         delta = control["gate_effect"][key]
         blocks = ",".join(f"{value:+.2f}" for value in delta["abba_block_delta_mean_us"])
         print(f"{prefix}_GATE arm={key} delayed_minus_open_mean_us={delta['delta_mean_us']:+.2f} "
@@ -788,6 +877,10 @@ def print_targeted_report(report):
             break
     if "aiv_budgets" in report:
         _print_aiv_budget(report["aiv_budgets"])
+    if "bank_get" in report:
+        print("BANK_CCU_SCOPE odd_waves=first_four_groups_including_partial "
+              "last_finish=observer_bounds_including_ties gap=paired_median_ticks "
+              "early_post_descriptor_includes_slot_emit=1 lidu_alone_comparable_across_modes=0")
     for key, geometry in report.get("geometry", {}).items():
         fields = " ".join(f"{name}=" + (",".join(map(str, value)) if isinstance(value, list) else str(value))
                           for name, value in geometry.items())

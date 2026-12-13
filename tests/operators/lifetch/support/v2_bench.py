@@ -22,6 +22,7 @@ FAST_PUBLISH_FLAG = 1 << 61
 POST_ALIGNED_FLAG = 1 << 60
 POST_STRIDE = 6 * 64
 CARRY_WORDS = 8 + 2 * POST_STRIDE
+POST7_CARRY_WORDS = 8 + 2 * (7 * 128)
 
 
 def read_worker_bounds(copy, lease, workers, origin):
@@ -45,8 +46,10 @@ def read_worker_bounds(copy, lease, workers, origin):
 def apply_post_order(blob, stripe_block):
     """Tag the validated private Post copy. Never mutate the SDK's lease."""
     from b16_ccu_pipeline import MIX_ARGS
-    if type(stripe_block) is not int or stripe_block not in (0, 1, 8, 0x11, 0x21, 0x31) or len(blob) != 5 * MIX_ARGS.size:
+    from b16_ccu_probe import post_alignment_for_order
+    if type(stripe_block) is not int or len(blob) != 5 * MIX_ARGS.size:
         raise ValueError("Invalid Post order or group count")
+    post_alignment_for_order(stripe_block)
     for args in MIX_ARGS.iter_unpack(blob):
         if (args[16] or args[17] != 32768 or args[21:26] != (656, 128, 64, 7, 0)
                 or args[27:] != (0, 1, 0)):
@@ -85,19 +88,33 @@ def read_post_headers(copy, leases, workers=6, stripe_block=None):
     return result
 
 
-def check_post_carry(carry, groups, page_bases, args):
+def check_post_carry(carry, groups, page_bases, args, alignment=POST_STRIDE):
     """Rebuild each unsent suffix from the checked, unshifted gather columns."""
-    if carry.shape != (4, CARRY_WORDS) or len(groups) != 5:
+    words = CARRY_WORDS if alignment == POST_STRIDE else POST7_CARRY_WORDS
+    if (type(alignment) is not int or alignment not in (64, POST_STRIDE, 448, 896)
+            or carry.shape != (4, words) or len(groups) != 5):
         raise AssertionError("Incomplete Post carry chain")
     pending = np.empty((0, 2), dtype=np.uint64)
     for i, (indices, offsets, outputs) in enumerate(groups[:-1]):
         remote = page_bases[indices] - np.uint64(args[8]) + np.uint64(args[10]) + offsets.astype(np.uint64)
         local = np.uint64(args[6]) + outputs.astype(np.uint64) * np.uint64(TOKEN_BYTES)
         pairs = np.concatenate((pending, np.column_stack((remote, local))))
-        pending = pairs[len(pairs) // POST_STRIDE * POST_STRIDE:]
+        pending = pairs[len(pairs) // alignment * alignment:]
         actual = carry[i, 8:8 + 2 * len(pending)].reshape(-1, 2)
         if int(carry[i, 0]) != len(pending) or not np.array_equal(actual, pending):
             raise AssertionError(f"Incorrect Post carry count or address pairs after group {i + 1}")
+
+
+def post_prefill_layouts(counts, *, gate_experiment, prefill_whole, post_alignment):
+    """A gate control must replay the same five issued lists as the live chain."""
+    from b16_ccu_probe import post_partitions
+    layouts = post_partitions(counts, alignment=post_alignment or POST_STRIDE)
+    if gate_experiment:
+        name = "aligned" if post_alignment else "rows"
+        return {name: layouts[name]}
+    if not prefill_whole:
+        del layouts["whole"]
+    return layouts
 
 
 def round_export_table(plans, ready_addresses, batch, size):
@@ -371,6 +388,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     post_chain = getattr(probe, "post_chain", False)
     fast_publish = getattr(probe, "fast_publish", False)
     post_aligned = getattr(probe, "post_aligned", False)
+    post_alignment = getattr(probe, "post_alignment", POST_STRIDE if post_aligned else 0)
+    stripe_block = probe.stripe_block if post_chain and getattr(probe, "stream_suite", False) else None
+    gate_experiment = getattr(probe, "flow_suite", False) or getattr(probe, "scale_suite", False)
     combined_reset = getattr(probe, "combined_reset", False)
     ccu_workers = getattr(probe, "ccu_workers", 4)
     if post_ccu and (not mix_ccu or size != 4):
@@ -383,8 +403,16 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     independent_workers = getattr(probe, "worker_lookahead", False)
     if fast_publish and (not post_ccu or not post_stripe or not independent_workers or ccu_workers not in (6, 7)):
         raise ValueError("Fast publication requires six or seven independent striped Post workers")
-    if post_aligned and (ccu_workers != 6 or not fast_publish or not post_chain or not combined_reset or probe.post_rotate):
-        raise ValueError("Aligned Post requires the fast non-rotating chain and combined reset")
+    if stripe_block is not None:
+        from b16_ccu_probe import post_alignment_for_order
+        if ccu_workers != 7 or not fast_publish or post_alignment_for_order(stripe_block) != post_alignment:
+            raise ValueError("Post order does not match the seven-worker alignment")
+    if type(post_alignment) is not int or bool(post_alignment) != post_aligned:
+        raise ValueError("Inconsistent Post alignment")
+    if post_aligned and (not fast_publish or not post_chain or not combined_reset
+                         or (ccu_workers == 6 and (post_alignment != POST_STRIDE or probe.post_rotate))
+                         or (ccu_workers == 7 and stripe_block is None)):
+        raise ValueError("Aligned Post requires the fast chain, matching worker layout and combined reset")
     if post_chain and (not post_stripe or batch != 20 or not independent_workers or ccu_workers not in (6, 7)):
         raise ValueError("Post chain requires five striped groups on six or seven independent CCU workers")
     if combined_reset and not post_chain:
@@ -428,7 +456,6 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                               else [ctypes.c_void_p] * 3 + [ctypes.c_uint32])
         clear_mix.restype = ctypes.c_int
         if getattr(probe, "prefilled", False):
-            gate_experiment = getattr(probe, "flow_suite", False) or getattr(probe, "scale_suite", False)
             if not post_stripe or ccu_workers not in (6, 7) or combined_reset != gate_experiment:
                 raise ValueError("Unexpected prefilled GET topology or reset mode")
             # A prefilled lease only needs the gate reset, even when the real
@@ -437,8 +464,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             prefill_clear.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint32]
             prefill_clear.restype = ctypes.c_int
             if gate_experiment:
-                if not post_chain or not fast_publish or post_aligned or (probe.post_rotate and not probe.scale_suite):
-                    raise ValueError("Gate control requires five natural fastchain leases")
+                if (not post_chain or not fast_publish or (post_aligned and ccu_workers != 7)
+                        or (probe.post_rotate and not probe.scale_suite)):
+                    raise ValueError("Gate control requires five fastchain leases")
                 release_gates = bridge.lifetch_v2_release_mix_ccu
                 release_gates.argtypes = [ctypes.c_void_p] * 3
                 release_gates.restype = ctypes.c_int
@@ -745,7 +773,6 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         ready_addresses = []
         using_prepared = False
         post_leases = None
-        stripe_block = probe.stripe_block if post_chain and getattr(probe, "stream_suite", False) else None
         direct_join = getattr(probe, "direct_join", False)
         if direct_join and (stripe_block is None or not gate_experiment or not independent_workers):
             raise ValueError("Direct join requires a seven-worker gated Post chain")
@@ -768,7 +795,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     raise ValueError("Aligned Post needs all sixteen Post lanes at each group boundary")
                 # Four separate, cache-line aligned boundaries. Keep the storage
                 # live through capture, replay, the retained-cache check and profiling.
-                carry = torch.zeros((4, CARRY_WORDS), dtype=torch.int64, device=device)
+                carry_words = POST7_CARRY_WORDS if ccu_workers == 7 else CARRY_WORDS
+                carry = torch.zeros((4, carry_words), dtype=torch.int64, device=device)
                 if carry.data_ptr() % 64 or not carry.is_contiguous():
                     raise ValueError("Misaligned Post carry storage")
                 boundaries = [0, *(row.data_ptr() for row in carry.unbind()), 0]
@@ -927,8 +955,6 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             blob = pipeline.mix_snapshot([plan.columns for plan in plans], profiling=profiling,
                                          post_aligned=post_aligned)
             if stripe_block is not None:
-                if not fast_publish or post_aligned or ccu_workers != 7:
-                    raise ValueError("Unsupported Post distribution")
                 apply_post_order(blob, stripe_block)
             if post_chain and fast_publish:
                 post_leases = list(MIX_ARGS.iter_unpack(blob))
@@ -1045,7 +1071,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 if post_aligned and post_leases is not None:
                     carry_groups.append(tuple(col[:length].numpy() for col in (indices, offsets, outputs)))
             if carry_groups:
-                check_post_carry(carry.cpu().numpy().view(np.uint64), carry_groups, carry_bases, post_leases[0])
+                check_post_carry(carry.cpu().numpy().view(np.uint64), carry_groups, carry_bases, post_leases[0],
+                                 post_alignment)
 
         with config.library.open("rb") as library:
             digest = hashlib.file_digest(library, "sha256").hexdigest()
@@ -1275,7 +1302,6 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     if getattr(probe, "prefilled", False):
                         # Only the independent-worker graph can use one lease.
                         # Keep its full SDK capacity, including unused entries.
-                        from b16_ccu_probe import post_partitions
                         gate_control = (torch.zeros(16, dtype=torch.int64, device=device)
                                         if gate_experiment else None)
 
@@ -1289,11 +1315,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                                                                  gate_control.data_ptr()):
                                 raise RuntimeError("CCU gate control release launch failed")
 
-                        for layout, lengths in post_partitions(counts).items():
-                            if gate_experiment and layout != "rows":
-                                continue
-                            if layout == "whole" and not probe.prefill_whole:
-                                continue
+                        layouts = post_prefill_layouts(counts, gate_experiment=gate_experiment,
+                                                       prefill_whole=probe.prefill_whole,
+                                                       post_alignment=post_alignment)
+                        for layout, lengths in layouts.items():
                             groups = len(lengths)
                             plans = gather_plans[:groups]
                             begin_ccu_leases(plans)
@@ -1317,12 +1342,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                             if stripe_block is not None:
                                 from b16_ccu_probe import check_post_headers
                                 frozen_headers = read_post_headers(copy, post_leases, ccu_workers, stripe_block)
-                                check_post_headers(frozen_headers, None, counts, False, ccu_workers, stripe_block)
+                                check_post_headers(frozen_headers, None, counts, post_aligned, ccu_workers, stripe_block)
                             control = measure_prefilled_post(
                                 torch, graph, stream, output, lengths, counts, frozen, check_ccu_leases,
                                 config.warmup, config.iterations, gate_control=gate_control,
                                 replay_fence=pipeline.synchronize_replay if direct_join else None)
-                            if layout == "rows":
+                            if gate_experiment or layout == "rows":
                                 probe.transport_probe = control
                             else:
                                 probe.transport_probe[layout] = control
@@ -1399,6 +1424,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                         fields["post_stripe"] = post_stripe
                         fields["post_chain"] = post_chain
                         fields["post_aligned"] = post_aligned
+                        if post_aligned and ccu_workers == 7:
+                            fields["post_alignment"] = post_alignment
                         fields["ccu_workers"] = ccu_workers
                         fields["worker_lookahead"] = independent_workers
                         fields["early_resolver_wait"] = early

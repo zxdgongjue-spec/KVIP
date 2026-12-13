@@ -101,6 +101,42 @@ def test_device_events_only_use_recorded_descriptor_lanes(stripe):
         for r, start in enumerate([20, 30, 70, 85]) for q in queries]
 
 
+@pytest.mark.parametrize("alignment,issued", [
+    (64, [2944, 2944, 2816, 3328, 2467]),
+    (448, [2688, 3136, 2688, 3136, 2851]),
+    (896, [2688, 2688, 2688, 3584, 2851]),
+])
+def test_seven_worker_chain_preserves_row_counts_and_reports_issued_intervals(alignment, issued):
+    trace = np.pad(np.tile(post_trace(), (5, 1, 1)), ((0, 0), (0, 0), (0, 7)))
+    trace[:, :, 13:15] = trace[:, :, 3:5]
+    gathered = [2953, 2981, 2830, 3271, 2464]
+    counts = [n for total in gathered for n in (total, 0, 0, 0)]
+    profiles = []
+    for i, reads in enumerate(issued):
+        start = 210 + i * 10
+        p = ccu_profile(start, start+5, 320 if i == 4 else start+5, reads)
+        p[0]["ccu"].update(missions=7, reads_per_mission=64)
+        profiles.append((4*i, 4*i+4, p))
+
+    def check(width=alignment, aligned=True):
+        return diagnostic_report(trace, counts, 4, 1.1, ccu_profiles=profiles, round_release_ticks=[200]*5,
+                                 resolver_lookahead=True, worker_lookahead=True, mix_ccu=True, post_ccu=True,
+                                 post_stripe=True, post_chain=True, ccu_workers=7, post_aligned=aligned,
+                                 post_alignment=width)
+
+    nodes = check()["get_nodes"]
+    assert [n["gathered_reads"] for n in nodes] == gathered
+    assert [n["reads"] for n in nodes] == issued
+    assert [(n["request_begin"], n["request_end"]) for n in nodes] == [
+        (sum(issued[:i]), sum(issued[:i+1])) for i in range(5)]
+    for width, flag in ((0, True), (384, True), (alignment, False), (True, True)):
+        with pytest.raises(ValueError, match="alignment"):
+            check(width, flag)
+    profiles[0][2][0]["ccu"]["reads"] = gathered[0]
+    with pytest.raises(ValueError, match="resolver/consumer"):
+        check()
+
+
 @pytest.mark.parametrize("aligned,workers", [(False, 6), (True, 6), (False, 7)])
 def test_post_chain_one_shared_join_and_zero_intermediate_stamps(aligned, workers):
     trace = np.pad(np.tile(post_trace(), (5, 1, 1)), ((0, 0), (0, 0), (0, 7)))

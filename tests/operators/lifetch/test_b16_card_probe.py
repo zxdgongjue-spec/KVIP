@@ -12,6 +12,18 @@ import pytest
 LIFETCH = Path(__file__).resolve().parent
 
 
+def test_stream_build_in_minimal_serving_image(tmp_path):
+    # The original command substitution printed FAILED with rc=127 but
+    # the outer echo still succeeded. Exercise the line with no external tools.
+    source = (LIFETCH / "b16_ccu.sh").read_text()
+    line, = (line for line in source.splitlines() if 'echo "STREAM_BUILD ' in line)
+    (tmp_path / "soc").write_text("Ascend950DT_9582\n")
+    result = subprocess.run(["bash", "-c", 'set -eu; PATH=; run=$1; root=$1; actual=abc; HOSTNAME=node16; ' + line,
+                             "preflight", str(tmp_path)], capture_output=True, text=True, check=True)
+    assert result.stderr == ""
+    assert result.stdout.strip() == f"STREAM_BUILD host=node16 soc=Ascend950DT_9582 cann={tmp_path.resolve()} kvaf=abc"
+
+
 @pytest.fixture(scope="module")
 def runner(tmp_path_factory):
     # The real targeted CLI requires a clean Git checkout. Stop at the next
@@ -108,6 +120,7 @@ def test_targeted_cli_preflight_lifecycle_and_signals(runner, tmp_path, fault, c
     ("--mix-ccu", "", ["init", "map", "finalize"], 78),
     ("--stream-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--stripe-ccu", "", ["init", "map", "soc", "finalize"], 78),
+    ("--bank-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--scale-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--flow-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--post-ccu", "", ["init", "map", "soc", "finalize"], 78),
@@ -128,7 +141,7 @@ def test_only_post_preflight_saves_soc_after_mapping(runner, tmp_path, mode, fau
     if rc != 78:
         assert f"FAILED stage=card rc={rc}" in output
     assert [path.read_text() for path in tmp_path.glob("*/soc")] == (
-        ["Ascend950DT"] if mode in ("--post-ccu", "--flow-ccu", "--scale-ccu", "--stream-ccu", "--stripe-ccu") and not fault else [])
+        ["Ascend950DT"] if "soc" in steps and not fault else [])
 
 
 @pytest.mark.parametrize("fault", ["", "map", "wrong_card", "memory"])

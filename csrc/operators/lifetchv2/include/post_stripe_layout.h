@@ -4,8 +4,10 @@
 
 #if defined(__CCE_AICORE__)
 #define LIFETCH_STRIPE __simt_callee__ inline
+#define LIFETCH_STRIPE_SCALAR __aicore__ inline
 #else
 #define LIFETCH_STRIPE inline
+#define LIFETCH_STRIPE_SCALAR inline
 #endif
 
 namespace lifetch_stripe {
@@ -18,21 +20,43 @@ constexpr uint32_t wave = 64, stride = 136, prologue = 144;
 constexpr uint64_t orderTag = 0x504f535400000000ULL;
 constexpr uint32_t sevenWidth = 7 * wave;
 constexpr uint32_t ragged = 0x10, fastPost = 0x20;
+constexpr uint32_t alignMask = 0xc0, earlyPost = 0x100;
+constexpr uint32_t fullPost = 1 | ragged | fastPost;
+
+// The alignment and early entry options are valid only for the fast,
+// single-read order with round-robin tails. Reject every other tag bit.
+LIFETCH_STRIPE_SCALAR bool EarlyPostTag(uint64_t tag) {
+    return (tag & ~uint64_t(alignMask)) == (orderTag | fullPost | earlyPost);
+}
+LIFETCH_STRIPE_SCALAR bool FullPostTag(uint64_t tag) {
+    return (tag & ~uint64_t(alignMask | earlyPost)) == (orderTag | fullPost);
+}
+LIFETCH_STRIPE_SCALAR bool AlignedPostTag(uint64_t tag) {
+    return FullPostTag(tag) && (tag & alignMask);
+}
 LIFETCH_STRIPE uint32_t OrderBlock(uint64_t tag, uint32_t workers, uint32_t rows) {
     if (!tag) return 0;
     const uint32_t order = uint32_t(tag);
     if (workers == 7 && rows == 4 && tag == (orderTag | order) &&
-        (order == 8 || (order & ~(ragged | fastPost)) == 1)) return order;
+        (order == 8 || (order & ~(ragged | fastPost)) == 1 ||
+         (order & ~(alignMask | earlyPost)) == fullPost)) return order;
     return UINT32_MAX;
+}
+
+LIFETCH_STRIPE uint32_t CarryWidth(uint32_t order) {
+    if ((order & ~(alignMask | earlyPost)) != fullPost) return 0;
+    const uint32_t kind = order & alignMask;
+    return kind == 0x40 ? sevenWidth : kind == 0x80 ? 2 * sevenWidth : kind == 0xc0 ? wave : 0;
 }
 
 // Deal each complete 7 x W64 stripe to the workers in one- or eight-read
 // packets. For ragged orders only, also deal the short stripe round-robin,
 // skipping workers as their original slots run out. Its first 'partial'
 // rows have an extra worker. The other rows have only full-wave workers.
-// The fastPost bit affects only the writer, never the permutation.
+// Alignment changes the list length before this permutation. Unissued
+// pairs keep their original order in the carry buffer.
 LIFETCH_STRIPE uint32_t PairIndex(uint32_t i, uint32_t total, uint32_t block) {
-    if (!block) return i;
+    if (!block || i >= total) return i;
     const uint32_t offset = i % sevenWidth, base = i - offset;
     if (base + sevenWidth > total) {
         const uint32_t remaining = total - base;
@@ -79,3 +103,4 @@ LIFETCH_STRIPE Layout Make(uint32_t workers, uint32_t capacity) {
 }
 }  // namespace lifetch_stripe
 #undef LIFETCH_STRIPE
+#undef LIFETCH_STRIPE_SCALAR

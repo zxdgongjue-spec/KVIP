@@ -74,12 +74,14 @@ constexpr uint64_t kExportPreResolved = uint64_t{1} << 62;
 // Only the embedded, ordered six- or seven-worker striped Post can delegate Q1's map
 // slice to the other three Qs. Eager exports still see the same capacity.
 constexpr uint64_t kExportFastPublish = uint64_t{1} << 61;
-// Only a full four-row, six-worker striped Post uses the extended binding.
-// A boundary is one 64-byte count line followed by 384 (remote, destination)
-// pairs. UINT64_MAX in the count poisons subsequent lists in the same replay.
+// Extended bindings require full four-row striped Post groups. A boundary
+// is a 64-byte count line and (remote, destination) pairs. Six workers use
+// 384 slots. All seven-worker modes allocate room for two complete stripes.
+// UINT64_MAX in the count poisons subsequent lists in the same replay.
 constexpr uint64_t kExportAligned = uint64_t{1} << 60;
 constexpr uint32_t kExportStripeReads = 6 * 64;
 constexpr uint32_t kExportCarryWords = 8 + 2 * kExportStripeReads;
+constexpr uint32_t kExportCarryWords7 = 8 + 2 * (2 * 7 * 64);
 struct AlignedGatherBindings {
     ExportGatherBindings output;
     uint64_t prevCarry, nextCarry;
