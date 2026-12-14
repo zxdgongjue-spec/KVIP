@@ -153,7 +153,7 @@ def post_prefill_layouts(counts, *, gate_experiment, prefill_whole, post_alignme
     return layouts
 
 
-def _official_aiv_posted(before, after, reads, iterations):
+def _official_aiv_posted(before, after, reads, iterations, *, ccu_posted=0):
     """Audit the whole measurement window without host reads between graph samples."""
     if len(before) != len(after) or not before:
         raise AssertionError("Incomplete AIV queue evidence")
@@ -166,8 +166,8 @@ def _official_aiv_posted(before, after, reads, iterations):
                 or bool(active) != bool(posted)):
             raise AssertionError(f"Inconsistent measured AIV queue progress: {old} -> {new}")
         total += posted
-    if total != reads * iterations:
-        raise AssertionError(f"Measured AIV posted {total} requests, expected {reads * iterations}")
+    if total + ccu_posted != reads * iterations:
+        raise AssertionError(f"Measured AIV posted {total} requests plus {ccu_posted} CCU, expected {reads * iterations}")
     return total
 
 
@@ -424,6 +424,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     official_profile = getattr(probe, "official_profile", False)
     if type(official_profile) is not bool or (official_profile and not official):
         raise ValueError("Official profiling requires the synthetic comparison")
+    hybrid = getattr(probe, "hybrid_tickets", 0)
+    if hybrid and (not official or not export_plan or official_profile or hybrid not in (1, 2, 3)):
+        raise ValueError("Hybrid Fetch requires a clean official comparison")
     paired = official and export_plan
     lease_rows = 4 if paired else size
     chunk_rows = getattr(probe, "chunk_rows", 0)
@@ -499,7 +502,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     if post_ccu and (not mix_ccu or lease_rows != 4):
         raise ValueError("Post CCU requires four-row MIX rounds")
     if mix_ccu and (not persistent or not lookahead or early or prepared or split_first
-                    or fetch_cores != (0 if post_ccu else 2) or config.aic_count != 32 or lanes != 16):
+                    or fetch_cores != (4 if hybrid else 0 if post_ccu else 2) or config.aic_count != 32 or lanes != 16):
         raise ValueError("Invalid score, Post or resolver lane allocation for embedded CCU")
     if split_first and (not persistent or not lookahead or early or prepared or size >= batch):
         raise ValueError("Split-first needs a complete first list and an event-ordered resolver")
@@ -552,12 +555,18 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         launch.argtypes += [ctypes.c_uint32, ctypes.c_uint32]
     launch.restype = ctypes.c_int
     if mix_ccu:
-        launch_mix = (bridge.lifetch_v2_launch_model_export_mix_ccu_paired_after_reset if paired
-                      else bridge.lifetch_v2_launch_model_export_mix_ccu_after_reset if combined_reset
-                      else bridge.lifetch_v2_launch_model_export_mix_ccu)
-        launch_mix.argtypes = [*launch.argtypes, ctypes.c_void_p]
+        if hybrid:
+            launch_mix = bridge.lifetch_v2_launch_model_hybrid_after_reset
+            # Replace the persistent count-table parameter with a ticket quota.
+            launch_mix.argtypes = [*launch.argtypes[:-1], ctypes.c_uint32]
+            clear_mix = bridge.lifetch_v2_reset_hybrid
+        else:
+            launch_mix = (bridge.lifetch_v2_launch_model_export_mix_ccu_paired_after_reset if paired
+                          else bridge.lifetch_v2_launch_model_export_mix_ccu_after_reset if combined_reset
+                          else bridge.lifetch_v2_launch_model_export_mix_ccu)
+            launch_mix.argtypes = [*launch.argtypes, ctypes.c_void_p]
+            clear_mix = bridge.lifetch_v2_reset_mix_all if combined_reset else bridge.lifetch_v2_reset_mix_ccu
         launch_mix.restype = ctypes.c_int
-        clear_mix = bridge.lifetch_v2_reset_mix_all if combined_reset else bridge.lifetch_v2_reset_mix_ccu
         clear_mix.argtypes = ([ctypes.c_void_p] * 5 + [ctypes.c_uint32] * 4 if combined_reset
                               else [ctypes.c_void_p] * 3 + [ctypes.c_uint32])
         clear_mix.restype = ctypes.c_int
@@ -596,7 +605,10 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                                                  jettys=fetch_jettys if fused else (2 if mixed else 1),
                                                  kernel_path=str(get_kernel))
         get_resources = [(get, get_budget)]
-        if getattr(probe, "frozen_ledger", None) is not None:
+        if hybrid:
+            from b16_hybrid_resources import hybrid_get_resources
+            get_resources = hybrid_get_resources(kvaf, get_kernel, get, get_budget)
+        elif getattr(probe, "frozen_ledger", None) is not None:
             direct_aiv = kvaf.GetExecutionConfig("urma", "aiv", "direct")
             direct_budget = kvaf.ExecutionResources(cores=4, jettys=1, max_inflight_total=1280,
                                                     request_capacity=65536, kernel_path=str(get_kernel))
@@ -648,9 +660,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
     setup_step("create_runtime")
     runtime = create_runtime()
-    if not export_plan and not callable(getattr(runtime, "get_graph_urma_resources", None)):
+    if (hybrid or not export_plan) and not callable(getattr(runtime, "get_graph_urma_resources", None)):
         raise RuntimeError("Use the KVAF build with KVIP's URMA graph-resource binding")
-    lease = table = graph = pipeline = None
+    lease = table = graph = pipeline = hybrid_fetch = None
     lease_stream = stream
     cleanup_safe = True
     try:
@@ -1004,6 +1016,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             descriptor = round_bindings if persistent else (plan.binding if plan else None)
             if embedded and paired:
                 descriptor = paired_bindings
+            if embedded and hybrid:
+                descriptor, rounds = hybrid_binding, (hybrid,)
             submit_model = launch_mix if embedded else launch
             code = submit_model(
                 on_stream.npu_stream, binding.data_ptr(), descriptor.data_ptr() if descriptor is not None else None,
@@ -1063,7 +1077,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
         def reset_mix_gates(on_stream):
             if combined_reset:
-                code = clear_mix(on_stream.npu_stream, binding.data_ptr(), row_count_pointers.data_ptr(),
+                reset_table = fetch_binding if hybrid else row_count_pointers
+                code = clear_mix(on_stream.npu_stream, binding.data_ptr(), reset_table.data_ptr(),
                                  mix_args.data_ptr(), round_ready.data_ptr(), batch, lease_rows, history, config.aic_count)
             else:
                 code = clear_mix(on_stream.npu_stream, mix_args.data_ptr(), round_ready.data_ptr(), len(gather_plans))
@@ -1082,6 +1097,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 apply_post_order(blob, stripe_block, paired=paired)
             if post_chain and fast_publish:
                 post_leases = list(MIX_ARGS.iter_unpack(blob))
+                if hybrid:
+                    hybrid_fetch.check_mix(post_leases, expanded)
             host_args = torch.from_numpy(np.frombuffer(blob, dtype=np.int64))
             mix_args[:len(plans)].copy_(host_args.reshape(len(plans), -1))
             stream.synchronize()
@@ -1206,7 +1223,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                   f"later_score_aics={config.aic_count - (lanes + fetch_cores) // 2} "
                   f"later_score_aivs={2 * config.aic_count - lanes - fetch_cores} post_aivs={lanes} "
                   f"reserved_idle_aivs={fetch_cores if export_plan and not mix_ccu else 0} "
-                  f"fetch_aivs={0 if export_plan else fetch_cores} "
+                  f"fetch_aivs={0 if export_plan and not hybrid else fetch_cores} "
                   f"ccu_resolver_aivs={2 if export_plan and not post_ccu else 0}")
         else:
             print(f"Running LIFetchV2, library={config.library.resolve()}, sha256={digest}, "
@@ -1255,6 +1272,16 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if check_status("prepared descriptor preflight") != first_counts:
                 raise AssertionError("Prepared CCU changed per-row misses before capture")
             validate_gather(first_counts, fresh=True)
+        if hybrid:
+            # Keep the eager SDK priming above an ordinary, independently
+            # checked export. Only the captured graph uses the split FIFO.
+            from b16_hybrid_resources import HybridFetchLease
+            hybrid_fetch = HybridFetchLease(kvaf, runtime, output, stream)
+            resources = hybrid_fetch.open(copy)
+            fetch = FetchWorkspace(torch, batch, fetch_cores, device)
+            fetch_binding = fetch.bind(torch, resources, output, config.fetch_inflight_total,
+                                       config.fetch_pipeline_depth, config.fetch_submit_gap_ticks)
+            hybrid_binding = words([mix_args.data_ptr(), round_ready.data_ptr()])
         setup_step("capture")
         capture = torch.npu.Stream(device=device)
         begin_ccu_leases()
@@ -1301,24 +1328,48 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 raise RuntimeError(f"Unable to read the AIV transport queues ({rc})")
             return [struct.unpack_from("<IIQQQQQ", buffer, offset) for offset in range(0, length, 64)]
 
-        previous_queues = read_fetch_queues() if probe is not None and not export_plan else None
+        previous_queues = read_fetch_queues() if probe is not None and (hybrid or not export_plan) else None
+        if hybrid:
+            before_issues = round_ready[:, 16].cpu().tolist()
+            hybrid_proof = {}
         headers_before = read_post_headers(copy, post_leases, ccu_workers, stripe_block) if paired else None
         aiv_posted = 0
 
         def check_probe_step(step, inspector=probe):
-            nonlocal previous_queues, aiv_posted
+            nonlocal previous_queues, aiv_posted, before_issues
             completed = None
             check_ccu_leases()
             counts = check_status("retained replay" if step is None else f"probe replay {step + 1}")
+            ccu_posted = 0
+            if hybrid:
+                from b16_hybrid_audit import inspect_split
+                stamps = round_ready.cpu().tolist()
+                split = inspect_split(counts, hybrid, fetch.fifo[:, 0].cpu().tolist(), stamps, before_issues,
+                                      [int(plan.columns[3].item()) for plan in gather_plans],
+                                      config.iterations if step is not None else 1)
+                before_issues = [stamp[16] for stamp in stamps]
+                ccu_posted = split["ccu_posted"]
+                if step is not None:
+                    hybrid_proof.update(split)
+                elif ccu_posted:
+                    raise AssertionError("CCU posted reads during all-hit replay")
             if previous_queues is not None:
                 current_queues = read_fetch_queues()
                 if official and step is not None:
-                    aiv_posted = _official_aiv_posted(previous_queues, current_queues, sum(counts), config.iterations)
+                    aiv_posted = _official_aiv_posted(previous_queues, current_queues, sum(counts), config.iterations,
+                                                       ccu_posted=ccu_posted)
                 else:
                     probe.check_fetch_queues(previous_queues, current_queues, sum(counts))
                 completed = sum(row[3] - old[3] for row, old in zip(current_queues, previous_queues))
                 previous_queues = current_queues
-            if export_plan:
+            if hybrid:
+                from b16_ccu_probe import check_post_headers
+                headers = read_post_headers(copy, post_leases, ccu_workers, stripe_block)
+                selected_counts = [n if i % 4 < hybrid else 0 for i, n in enumerate(split["ticket_counts"])]
+                previous = probe.post_headers[-1] if probe.post_headers else None
+                check_post_headers(headers, previous, selected_counts, False, ccu_workers, stripe_block)
+                probe.post_headers.append(headers)
+            elif export_plan:
                 validate_gather(counts)
                 if post_leases is not None:
                     from b16_ccu_probe import check_post_headers
@@ -1339,7 +1390,18 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                                    payload, physical_slots, torch, resident)
             return completed
 
-        times = replay_graph_samples(torch, graph, stream, reset, config.iterations,
+        step_index = 0
+
+        def restore_for_sample():
+            nonlocal step_index
+            step_index += 1
+            reset()
+            if getattr(probe, "hybrid_suite", False) and step_index == config.iterations:
+                # Both arms clear the free suffix outside the final event pair.
+                # Otherwise missing GETs can inherit correct bytes from warmup.
+                output.view(batch, output_stride, TOKEN_BYTES)[:, max_seeded_slots:].zero_()
+
+        times = replay_graph_samples(torch, graph, stream, restore_for_sample, config.iterations,
                                      validate_step=check_probe_step if probe is not None and not official else None,
                                      replay_fence=replay_fence)
 
@@ -1737,8 +1799,30 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             probe.official_evidence = dict(input_sha256=input_hash, initial_sha256=initial_hash,
                 **_official_results(probe, initial_map.numpy(), selected.numpy(), counts, config.iterations,
                                     aiv_posted, headers_before))
+            if hybrid:
+                probe.official_evidence.update(hybrid_proof)
         fused = timing_summary(times)
         publish_v2(fused, counts)
+        if getattr(probe, "hybrid_confirm", False):
+            # The graph reads the trace pointer from ScoreBindings on each
+            # replay. Do not recapture, change the SDK lease or time this pass.
+            from b16_hybrid_audit import confirm_trace
+            debug = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device)
+            binding[POST_TRACE_WORD] = debug.data_ptr()
+            reset()
+            stream.synchronize()
+            graph.replay()
+            if replay_fence:
+                replay_fence(stream)
+            else:
+                stream.synchronize()
+            check_ccu_leases()
+            if check_status("hybrid confirmation trace") != counts:
+                raise AssertionError("Confirmation trace changed the miss counts")
+            cc = round_ready[:, 4].cpu().tolist() if hybrid else []
+            probe.confirm_trace = confirm_trace(debug.cpu().numpy(), ready.cpu().numpy(), fetch.trace.cpu().numpy(),
+                                                fetch.completion.cpu().numpy(), sum(counts), cc)
+            binding[POST_TRACE_WORD] = 0
         if graph is not None:
             graph.reset()
             graph = None
@@ -1837,6 +1921,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 ]
             atomic_json(diagnostic_folder / "v2_timeline.json", detail)
         end_ccu_leases()
+        if hybrid_fetch is not None:
+            hybrid_fetch.close()
         if lease is not None:  # Embedded Fetch owns its AIV lease until all work completes.
             runtime.end_get_graph(lease, lease_stream, discard_result=True)
             lease = None
@@ -1885,6 +1971,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     graph.reset()
                 if lease is not None:
                     runtime.end_get_graph(lease, lease_stream, discard_result=True)
+                if hybrid_fetch is not None:
+                    hybrid_fetch.close()
                 if table is not None:
                     runtime.release_access_table(table)
                 if runtime is not None:

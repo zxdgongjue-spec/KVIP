@@ -50,8 +50,8 @@ def test_peer_affinity_unavailable_keeps_original_launch(tmp_path, monkeypatch, 
     assert "action=inherit" in affinity.apply_affinity(card, policy, tmp_path)
 
 
-@pytest.mark.parametrize("mode", ["--pipeline-ccu", "--official-ccu"])
-def test_guard_preserves_service_pid_and_logs_only_in_pipeline(tmp_path, mode):
+@pytest.mark.parametrize("mode", ["--pipeline-ccu", "--hybrid-ccu", "--official-ccu"])
+def test_guard_preserves_service_pid_and_logs_affinity(tmp_path, mode):
     service = tmp_path / "peer service"
     service.write_text("""#!/usr/bin/env bash
 set -eu
@@ -77,7 +77,7 @@ b16_finish_owned_peer test test.peer.log
     pid = next(line.split("=")[1] for line in log.splitlines() if line.startswith("service="))
     assert f"PEER_REAPED arm=test pid={pid} " in result.stdout
     for text in (log, result.stdout):
-        if mode == "--pipeline-ccu":
+        if mode in ("--pipeline-ccu", "--hybrid-ccu"):
             assert f"PEER_AFFINITY arm=test pid={pid} card=1 action=inherit reason=off memory_policy=inherited" in text
         else:
             assert "PEER_AFFINITY" not in text

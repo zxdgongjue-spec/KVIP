@@ -106,7 +106,8 @@ FAST_CCU_PATCH = "kvaf-ccu-post-prefetch"
 FAST_ORDERS = {"ccu-post7-fast896-c16-a15": 0x3B1, "ccu-post7-fast128-c16-a15": 0x331}
 FAST_CCU_ARMS = ("historical-aiv", "ccu-post7-bank896-c16-a15", *FAST_ORDERS)
 PIPELINE_ORDERS = {"ccu-post7-local-c16-a15": 0x731, "ccu-post7-fast448-c16-a15": 0x371}
-STAGED_ORDERS = {**FAST_ORDERS, **PIPELINE_ORDERS}
+HYBRID_ORDERS = {f"ccu-hybrid-t{tickets}": tickets for tickets in (1, 2, 3)}
+STAGED_ORDERS = {**FAST_ORDERS, **PIPELINE_ORDERS, **dict.fromkeys(HYBRID_ORDERS, 0x731)}
 POST_ORDERS = {**STREAM_CCU_BLOCKS, **STRIPE_CCU_ORDERS, **BANK_ORDERS, **STAGED_ORDERS}
 POST_TUNING = {**STREAM_CCU_GRID, **STRIPE_CCU_GRID, **BANK_STREAM, **dict.fromkeys(STAGED_ORDERS, (16, 15))}
 POST_OPTIMIZED_CHAINS = (*FLOW_CCU_CANDIDATES, *SCALE_CCU_CANDIDATES, *STREAM_CCU_CANDIDATES,
@@ -258,6 +259,7 @@ def expand_bs20(source, phase):
 class Probe:
     def __init__(self, arm):
         self.arm = arm
+        self.hybrid_tickets = HYBRID_ORDERS.get(arm, 0)
         self.uses_ccu = arm != "aiv"
         single_mix = arm in OPTIMIZED_GROUPS or arm in (*TARGETED_CANDIDATES, "ccu-persistent4", "ccu-persistent4-w6")
         self.split_first = arm in ("ccu-split-first4", "ccu-split-first4-rolling")
@@ -310,7 +312,7 @@ class Probe:
         self.unordered_rows = arm == "ccu-overlap4-unordered"
         # The two-lane MIX resolver is absent when Post writes the descriptors directly.
         self.producer_aics = 31 if four_row_rounds and not self.mix_ccu else 32
-        self.fetch_aiv_count = 2 if arm in MIX_CCU_CANDIDATES else (4 if arm in ("aiv", "ccu-fixed") else 0)
+        self.fetch_aiv_count = 2 if arm in MIX_CCU_CANDIDATES else (4 if self.hybrid_tickets or arm in ("aiv", "ccu-fixed") else 0)
         self.serial_chunks = arm == "ccu-serial4"
         self.prime_waves = 2 if arm == "ccu-overlap4-prime2" else 8
         self.legacy_chunk_abi = False
@@ -686,7 +688,7 @@ def read_graph_order(log, key, probe):
                 chains.append(fields.get("profile"))
             if line.startswith("[KVAF_CCU] GRAPH_MIX "):
                 fields = dict(token.split("=", 1) for token in line.split() if "=" in token)
-                if (not probe.mix_ccu or fields.get("resolver_blocks") != str(probe.fetch_aiv_count)
+                if (not probe.mix_ccu or fields.get("resolver_blocks") != str(0 if probe.post_ccu else probe.fetch_aiv_count)
                         or fields.get("workers") != str(probe.ccu_workers)
                         or fields.get("wave_reads") != str(probe.wave_reads)
                         or fields.get("stripe", "0") != str(int(probe.post_stripe))):
@@ -718,7 +720,7 @@ def read_graph_order(log, key, probe):
             captures = 1 + int(getattr(probe, "official_profile", False))
         if mix_leases != captures * len(probe.export_ranges(batch)) + int(probe.prefill_whole):
             raise ValueError(f"{key}: incomplete GRAPH_MIX lease evidence in {log}, observed {mix_leases}")
-        order.update(mix_leases=mix_leases, resolver_blocks=probe.fetch_aiv_count)
+        order.update(mix_leases=mix_leases, resolver_blocks=0 if probe.post_ccu else probe.fetch_aiv_count)
         if probe.post_stripe:
             order["post_stripe"] = 1
         if probe.post_chain:

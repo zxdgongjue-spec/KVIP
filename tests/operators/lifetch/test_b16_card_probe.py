@@ -124,6 +124,7 @@ def test_targeted_cli_preflight_lifecycle_and_signals(runner, tmp_path, fault, c
     ("--stripe-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--fast-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--official-ccu", "", ["init", "map", "soc", "finalize"], 78),
+    ("--hybrid-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--bank-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--scale-ccu", "", ["init", "map", "soc", "finalize"], 78),
     ("--flow-ccu", "", ["init", "map", "soc", "finalize"], 78),
@@ -134,7 +135,7 @@ def test_targeted_cli_preflight_lifecycle_and_signals(runner, tmp_path, fault, c
 ])
 def test_only_post_preflight_saves_soc_after_mapping(runner, tmp_path, mode, fault, steps, rc):
     shell, base = runner
-    if mode == "--official-ccu":
+    if mode in ("--official-ccu", "--hybrid-ccu"):
         base = dict(base, CCU_LIFETCH_INPUT="/nonexistent/g7", KVAF_CPU_SERVICE_ADDR="")
     trace = tmp_path / "acl_calls"
     run = subprocess.run(["bash", str(shell), mode, "4"], capture_output=True, text=True, timeout=8,

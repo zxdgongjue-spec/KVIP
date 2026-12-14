@@ -263,3 +263,48 @@ and CQ/commit tail in device ticks. Level 3 also splits TopK using a separate
 invocation. A warmed serial profiling replay reports LI, LIDU and Fetch in
 microseconds when available. See `diagnostic_summary.log` and the raw
 `v2_timeline.json` in each case.
+
+### Concurrent AIV and CCU Fetch on server 16
+
+Run the following in a clean checkout on physical card 1.
+
+```bash
+env -u KVAF_CPU_SERVICE_ADDR bash tests/operators/lifetch/b16_ccu.sh --hybrid-ccu 1
+```
+
+The first LI round uses 64 AIVs. Later rounds use 44 for scoring, 16 for
+Post and 4 for Fetch. The four Fetch lanes consume the original Post FIFO
+in reservation order. Each ticket is a whole row's set of unique misses.
+Within each set of four tickets, t1, t2 and t3 send the first one, two or
+three tickets through seven CCU workers. The other tickets use four direct
+AIV queues. The measured request fractions depend on the actual row sizes.
+
+One Fetch lane per group (group index modulo four) prepares the CCU list
+from all four descriptor columns and releases the gate as soon as the
+prefix is visible. The other lanes may continue posting their AIV work.
+An AIV lane can release a new CCU list with outstanding SQ and CQ work.
+It advances past that list only after issuing its own previous range.
+Each lane owns one AIV SQ and CQ, and each CCU list has private descriptors,
+status and gate storage. The fused task drains the AIV queues and the graph
+joins all CCU missions before the output can be consumed or replayed.
+
+The benchmark screens the three policies against historical AIV on the
+nine synthetic cases. It minimizes the worse of the mean and P50 latency
+ratios to that case's AIV baseline. The selected policy and baseline run
+again in reverse order in fresh processes. Only this confirmation counts
+towards wins. Each process uses four warmups, twenty measured samples,
+a final output and live-cache check, and an all-hit replay. Both arms
+clear unused slots before the final measured graph outside its event pair.
+For the hybrid arm the runner reconciles AIV SQ advances and cumulative
+CCU published reads with the total expected requests, checks each final
+FIFO prefix against its lease and validates the retained replay issues zero
+reads. Correctness and matching both latency goals are reported separately.
+
+The output bundle printed as `RESULT_ARCHIVE` includes `screening.csv`,
+`selection.json`, `results.csv`, raw per-process records and logs, and
+`trace.json` for Perfetto. Each confirmation process adds one untimed
+diagnostic replay after the correctness checks. The Fetch tracks identify
+FIFO waits, direct AIV submission, AIV CQ polling and CCU packing through
+publication. The CCU pack intervals do not measure payload DMA duration.
+Use the full-graph bytes per second for effective throughput. The winning
+policy is specific to the tested batch, input and device.

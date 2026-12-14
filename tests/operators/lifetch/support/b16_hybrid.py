@@ -1,0 +1,209 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Choose a FIFO split per synthetic case and confirm on two fresh processes."""
+import json
+import re
+import uuid
+
+from b16_ccu_probe import HYBRID_ORDERS, check_post_headers
+from b16_official import AIV, cases, load_case, pair
+from b16_pipeline import save_csv
+from reporting import atomic_json
+
+
+def screen_plan():
+    arms = (AIV, *HYBRID_ORDERS)
+    lines = []
+    for index, case in enumerate(cases()):
+        shift = index % len(arms)
+        lines.append(f"{case} {' '.join(arms[shift:] + arms[:shift])}\n")
+    return "".join(lines)
+
+
+def _confirmation_plan(selected):
+    lines = []
+    for line in screen_plan().splitlines():
+        case, *keys = line.split()
+        winner = selected[case]
+        if winner not in HYBRID_ORDERS:
+            raise ValueError(f"{case}: invalid split selection")
+        # Reverse their order from the screening pass.
+        arms = [key for key in reversed(keys) if key in (AIV, winner)]
+        lines.append(f"{case} {' '.join(arms)}\n")
+    return "".join(lines)
+
+
+def _check_plan(folder, plan):
+    if (folder / "hybrid-ccu").read_text() != plan:
+        raise ValueError(f"Unexpected hybrid case order in {folder}")
+    return {case: keys for case, *keys in (line.split() for line in plan.splitlines())}
+
+
+def _sample_line(case, key, phase, uid):
+    return f"HYBRID_TRIAL phase={phase} case={case} arm={key} id={uid}"
+
+
+def trial(folder, case, key):
+    phase = "confirm" if folder.name == "confirm" else "screen"
+    plan = screen_plan()
+    if phase == "confirm":
+        plan = _confirmation_plan(json.loads((folder.parent / "selection.json").read_text())["selected"])
+    if key not in _check_plan(folder, plan)[case]:
+        raise ValueError(f"{case}: {key} is not a scheduled hybrid arm")
+    uid = uuid.uuid4().hex
+    print(_sample_line(case, key, phase, uid), flush=True)
+    return dict(phase=phase, id=uid)
+
+
+def read_hybrid_transport(log):
+    text = log.read_text(errors="replace")
+    matched = re.findall(r"^HYBRID_AIV ready=1 workers=4 jettys=([0-9,]+) tpns=([0-9,]+)$", text, re.M)
+    missions = re.findall(r"^\[KVAF_CCU\] READY .*?\btpns=\[([0-9,]+)\]", text, re.M)
+    if len(matched) != 1 or len(missions) != 1:
+        raise ValueError(f"{log}: missing hybrid transport bindings")
+    jettys, aiv, ccu = (list(map(int, items.split(","))) for items in (*matched[0], missions[0]))
+    # Multiple connections may use the same CTP path. The four independent
+    # AIV queues must stay outside the seven fixed CCU Jettys.
+    if (len(jettys) != 4 or len(set(jettys)) != 4 or any(1024 <= jetty < 1031 for jetty in jettys)
+            or len(aiv) != 4 or len(ccu) != 7):
+        raise ValueError(f"{log}: unexpected hybrid transport geometry")
+    return dict(aiv_jettys=jettys, aiv_tpns=aiv, ccu_tpns=ccu, shared_tpns=len(set(aiv) & set(ccu)))
+
+
+def check_split(proof, key, iterations):
+    counts, tickets = proof["counts"], proof["ticket_counts"]
+    if (not isinstance(tickets, list) or any(type(n) is not int for n in tickets)
+            or sorted(tickets) != sorted(counts)):
+        raise ValueError(f"{key}: invalid FIFO ticket counts")
+    width = HYBRID_ORDERS[key]
+    if type(proof.get("hybrid_tickets")) is not int or proof["hybrid_tickets"] != width:
+        raise ValueError(f"{key}: wrong hybrid ticket split")
+    selected = [n if i % 4 < width else 0 for i, n in enumerate(tickets)]
+    clean, retained = proof["post_headers"], proof["retained_headers"]
+    check_post_headers(clean, None, selected, False, 7, 0x731)
+    check_post_headers(retained, clean, [0] * len(counts), False, 7, 0x731)
+
+    # Ticket order can change each replay. Reconcile the final observed
+    # headers with whole-window counters without extrapolating the split.
+    aiv, ccu = proof["aiv_posted"], proof["ccu_posted"]
+    total = sum(counts)
+    # In any other replay the CCU can own any subset of exactly these
+    # many rows. Bound the total by the smallest/largest possible subsets.
+    n = len(counts) // 4 * width
+    ordered = sorted(counts)
+    minimum = sum(selected) + sum(ordered[:n]) * (iterations - 1)
+    maximum = sum(selected) + sum(ordered[-n:]) * (iterations - 1)
+    if (type(aiv) is not int or type(ccu) is not int or min(aiv, ccu) <= 0
+            or aiv + ccu != total * iterations or not minimum <= ccu <= maximum):
+        raise ValueError(f"{key}: measured AIV and CCU request totals disagree")
+
+
+def _trial_ids(path, records, phase, seen):
+    for key, record in records.items():
+        mark = record["trial"]
+        uid = mark["id"]
+        log = (path / f"{key}.log").read_text(errors="replace")
+        if (mark["phase"] != phase or not re.fullmatch("[0-9a-f]{32}", uid) or uid in seen
+                or _sample_line(path.name, key, phase, uid) not in log.splitlines()):
+            raise ValueError(f"{path.name}/{key}: missing or reused hybrid trial")
+        seen.add(uid)
+
+
+def _row(path, key, records):
+    row, _ = pair(path, key, records)
+    # The candidate uses both engines. Preserve the official baseline
+    # metrics and label the entire candidate graph as hybrid.
+    row = {name.replace("ccu_", "hybrid_"): value for name, value in row.items()}
+    proof = records[key]["evidence"]
+    ccu, aiv = proof["ccu_posted"], proof["aiv_posted"]
+    row.update(arm=key, ccu_tickets_per_four=HYBRID_ORDERS[key],
+               aiv_posted=aiv, ccu_posted=ccu, ccu_request_pct=100 * ccu / (aiv + ccu))
+    return row
+
+
+def _rank(row):
+    worst = max(row["hybrid_mean_us"] / row["aiv_mean_us"], row["hybrid_p50_us"] / row["aiv_p50_us"])
+    return worst, row["hybrid_mean_us"], row["hybrid_p50_us"], row["ccu_tickets_per_four"]
+
+
+def _screen(folder):
+    rows, selected, inputs, ids = [], {}, {}, set()
+    identity = None
+    for case, keys in _check_plan(folder, screen_plan()).items():
+        path = folder / case
+        records = load_case(path, hybrid_keys=keys)
+        _trial_ids(path, records, "screen", ids)
+        candidates = [_row(path, key, records) for key in HYBRID_ORDERS]
+        winner = min(candidates, key=_rank)
+        selected[case] = winner["arm"]
+        for row in candidates:
+            row.update(selected=row is winner, worst_latency_ratio=_rank(row)[0])
+        rows.extend(candidates)
+        base = records[AIV]
+        inputs[case] = base["evidence"]
+        common = dict(platform=base["platform"], settings=base["settings"], baseline=base["operator"],
+                      candidate=records[winner["arm"]]["operator"])
+        if ((identity is not None and common != identity)
+                or any(records[key]["operator"] != common["candidate"] for key in HYBRID_ORDERS)):
+            raise ValueError(f"{case}: platform, settings or library changed in screening")
+        identity = common
+    selection = dict(rule="minimum worst mean/P50 latency ratio to same-case AIV, ties by mean, P50, ticket count",
+                     selected=selected, screening=rows, screen_ids=sorted(ids), identity=identity)
+    return selection, inputs
+
+
+def select(folder):
+    selection, _ = _screen(folder)
+    confirm = folder / "confirm"
+    confirm.mkdir()
+    atomic_json(folder / "selection.json", selection)
+    save_csv(folder / "screening.csv", selection["screening"])
+    (confirm / "hybrid-ccu").write_text(_confirmation_plan(selection["selected"]))
+    for row in selection["screening"]:
+        print(f"HYBRID_SCREEN case={row['case']} arm={row['arm']} ccu_pct={row['ccu_request_pct']:.2f} "
+              f"mean/P50_us={row['hybrid_mean_us']:.2f}/{row['hybrid_p50_us']:.2f} "
+              f"worst_ratio={row['worst_latency_ratio']:.5f} selected={int(row['selected'])}")
+
+
+def compare_hybrid(folder):
+    selection, inputs = _screen(folder)
+    if selection != json.loads((folder / "selection.json").read_text()):
+        raise ValueError("Screening records changed after hybrid selection")
+    identity = selection["identity"]
+    confirm = folder / "confirm"
+    rows, seen = [], set(selection["screen_ids"])
+    profiles = []
+    for case, keys in _check_plan(confirm, _confirmation_plan(selection["selected"])).items():
+        path = confirm / case
+        key = selection["selected"][case]
+        records = load_case(path, hybrid_keys=keys)
+        _trial_ids(path, records, "confirm", seen)
+        row = _row(path, key, records)
+        base = records[AIV]
+        if (base["platform"] != identity["platform"] or base["settings"] != identity["settings"]
+                or base["operator"] != identity["baseline"] or records[key]["operator"] != identity["candidate"]
+                or base["evidence"] != inputs[case]):
+            raise ValueError(f"{case}: hybrid confirmation does not match screening inputs or binaries")
+        rows.append(row)
+        for arm in (AIV, key):
+            if "confirm_trace" in records[arm]:
+                profiles.append((case, arm, records[arm]["confirm_trace"]))
+    if profiles:
+        from b16_pipeline_trace import write_hybrid_trace
+        if len(profiles) != len(rows) * 2:
+            raise ValueError("Incomplete hybrid confirmation traces")
+        write_hybrid_trace(folder, profiles)
+    summary = dict(cases=len(rows), mean_wins=sum(r["hybrid_minus_aiv_mean_us"] < 0 for r in rows),
+                   p50_wins=sum(r["hybrid_minus_aiv_p50_us"] < 0 for r in rows),
+                   mean_and_p50_wins=sum(r["mean_and_p50_win"] for r in rows), correctness="PASS")
+    save_csv(folder / "screening.csv", selection["screening"])
+    save_csv(folder / "results.csv", rows)
+    atomic_json(folder / "compare.json", dict(summary=summary, rows=rows, selection=selection, phase="confirm"))
+    for r in rows:
+        print(f"HYBRID_CONFIRM case={r['case']} arm={r['arm']} ccu_pct={r['ccu_request_pct']:.2f} "
+              f"aiv_mean/P50_us={r['aiv_mean_us']:.2f}/{r['aiv_p50_us']:.2f} "
+              f"hybrid_mean/P50_us={r['hybrid_mean_us']:.2f}/{r['hybrid_p50_us']:.2f} "
+              f"delta_mean/P50_us={r['hybrid_minus_aiv_mean_us']:+.2f}/{r['hybrid_minus_aiv_p50_us']:+.2f} "
+              f"aiv/hybrid_GBps={r['aiv_graph_GBps']:.3f}/{r['hybrid_graph_GBps']:.3f} "
+              f"both_win={int(r['mean_and_p50_win'])}")
+    print("HYBRID_COMPARE phase=confirm " + " ".join(f"{key}={v}" for key, v in summary.items()))
+    return summary

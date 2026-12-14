@@ -77,8 +77,10 @@ struct FetchSchedule {
     }
 };
 
+template <bool Hybrid>
 __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
-    const __gm__ lifetchv2::FetchBindings* fetch, uint32_t workers, uint32_t core) {
+    const __gm__ lifetchv2::FetchBindings* fetch, uint32_t workers, uint32_t core,
+    const __gm__ lifetchv2::HybridBindings* hybrid = nullptr, uint32_t tickets = 0, uint32_t batch = 0) {
     using namespace AscendC;
     using namespace lifetchv2;
     using namespace kvaf_device;
@@ -137,9 +139,11 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
     FetchSchedule flow{{}, depth, budget, jettys};
     uint32_t ticket = 0, completedJettys = 0, cqPolls = 0;
     uint64_t usedJettys = 0, unused = 0, lastWqe = 0;
+    HybridFifo split{};
     bool eof = false;
     while (!error && (!eof || flow.cursor < flow.end || flow.pending)) {
-        if (!eof && flow.pending < flow.depth) {
+        const bool poll = Hybrid ? split.Advance(flow.cursor, flow.end, core) : flow.pending < flow.depth;
+        if (!eof && poll) {
             if (!flow.pending && (!submitGap || flow.cursor == flow.end)) timeline.Enter(FifoWait);
             GlobalTensor<uint32_t> entry;
             entry.SetGlobalBuffer(fifo + ticket * kPostWords);
@@ -147,9 +151,36 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
             const uint32_t value = entry.GetValue(0);
             if (value) {
                 eof = (value >> 31) != 0;
-                const uint32_t total = (value & ~(1U << 31)) - 1;
-                flow.end = total / workers + (core < total % workers);
-                ++ticket;
+#if defined(LIFETCH_V2_MIX_CCU)
+                if constexpr (Hybrid) {
+                    const auto action = split.Accept(ticket, tickets, batch, fetch->laneStride * 4,
+                        value, core, flow.end);
+                    if (action == HybridFifo::Invalid) {
+                        error = kInvalidEntity;
+                        break;
+                    }
+                    const uint32_t group = ticket++ / 4;
+                    if (action == HybridFifo::Release && group % 4 == core) {
+                        // The owner reads all four FIFO lanes. Its peers need
+                        // neither a barrier nor a completion signal from it.
+                        auto a = reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(hybrid->mixArgs);
+                        auto ready = reinterpret_cast<__gm__ uint64_t*>(hybrid->ready);
+                        timeline.Enter(PackCcu);
+                        Simt::VF_CALL<HybridPack>(Simt::Dim3{256,1,1}, a + group, ready + group * 32,
+                                                  fetch, split.first, split.total - split.first);
+                        if (trace) {
+                            PipeBarrier<PIPE_ALL>();
+                            timeline.Enter(0);
+                        }
+                    }
+                    if (action != HybridFifo::Direct) continue;
+                } else
+#endif
+                {
+                    const uint32_t total = (value & ~(1U << 31)) - 1;
+                    flow.end = total / workers + (core < total % workers);
+                    ++ticket;
+                }
                 // Coalesce already-published tickets before launching a group.
                 if (!eof && flow.end - flow.cursor < kvaf_batch_get::kWqesPerPost) continue;
             }
@@ -187,6 +218,20 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
             }
         }
     }
+#if defined(LIFETCH_V2_MIX_CCU)
+    if constexpr (Hybrid) {
+        if (error) {
+            // Never strand already-forked CCU missions on an AIV failure.
+            auto a = reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(hybrid->mixArgs);
+            auto ready = reinterpret_cast<__gm__ uint64_t*>(hybrid->ready);
+            for (uint32_t i = split.published; i < batch / 4; ++i) {
+                if (i % 4 == core)
+                    Simt::VF_CALL<HybridPack>(Simt::Dim3{256,1,1}, a + i, ready + i * 32, fetch, 0U, UINT32_MAX);
+            }
+        }
+        PipeBarrier<PIPE_ALL>();
+    }
+#endif
     timeline.Enter(0);
     if (trace && timeline.count) CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(trace), timeline.count * 32);
     for (uint32_t j = 0; j < jettys; ++j) {
@@ -197,7 +242,7 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
     CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(queues), queueBytes);
     if (trace) {
         auto completion = reinterpret_cast<__gm__ uint32_t*>(fetch->completion) + core * kPostWords;
-        PublishPost(completion, Completed, error, flow.cursor, timeline.count);
+        PublishPost(completion, Completed, error, flow.cursor - split.skipped, timeline.count);
     } else if (error) {
         // Failing the device task prevents downstream kernels from using the outputs.
         trap();

@@ -112,7 +112,7 @@ def _device_events(raw, origin, stages, score_shards, gather_stamps, fetch, post
     if fetch is not None:
         # Only the recorded receipt prefix is valid. The shared Fetch queues
         # have no measured per-row ownership or per-CCU-worker timestamps.
-        names = {1: "fifo_wait", 2: "submit", 3: "cq_poll", 4: "pacing"}
+        names = {1: "fifo_wait", 2: "submit", 3: "cq_poll", 4: "pacing", 5: "ccu_pack"}
         for worker, (lane, receipt) in enumerate(zip(*fetch)):
             for ordinal, (phase, start, end, _) in enumerate(lane[:int(receipt[3])]):
                 emit(names[int(phase)], start, end, worker=worker, ordinal=ordinal)

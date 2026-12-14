@@ -3,6 +3,7 @@
 #if defined(__CCE_AICORE__)
 #include "round_schedule.h"
 #include "score_bindings.h"
+#include "hybrid_fifo.h"
 #include "simt_api/device_functions.h"
 #define KVIP_KVAF_LIVE_DESCRIPTORS
 #include "kvaf_batch_get_device.h"
@@ -33,6 +34,9 @@ __aicore__ inline uint32_t Shorter(uint32_t a, uint32_t b) {
 }
 
 #include "post_group.h"
+#if defined(LIFETCH_V2_MIX_CCU)
+#include "hybrid_pack.h"
+#endif
 #include "fetch_group.h"
 #if defined(LIFETCH_V2_MIX_CCU)
 __aicore__ inline void ResolveRounds(const __gm__ lifetchv2::RoundExportBinding* table,
@@ -62,6 +66,14 @@ extern "C" __global__ __aicore__ void lifetch_v2(
     endRound &= ~lifetchv2::kPerRoundGather;
     GM_ADDR postCcuArgs = nullptr;
 #if defined(LIFETCH_V2_MIX_CCU)
+    const uint32_t hybridTickets = (endRound & lifetchv2::kHybridMask) >> lifetchv2::kHybridShift;
+    endRound &= ~lifetchv2::kHybridMask;
+    const auto hybrid = reinterpret_cast<const __gm__ lifetchv2::HybridBindings*>(gather);
+    if (hybridTickets) {
+        if (!lifetchv2::HybridGeometry(batch, batchPerRound, GetBlockNum(), postAivs, fetchAivs, hybridTickets) ||
+            !hybrid || !fetchBindings || firstRound || endRound != batch / 2 || perRoundGather) return;
+        gather = nullptr;  // Keep Post on the stock FIFO path, with no CCU side work.
+    }
     const bool mixCcu = (endRound & lifetchv2::kMixCcu) != 0;
     endRound &= ~lifetchv2::kMixCcu;
     const auto mixArgs = mixCcu ? reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(fetchBindings) : nullptr;
@@ -159,13 +171,17 @@ extern "C" __global__ __aicore__ void lifetch_v2(
         if (block >= schedule.FirstFetchVector()) {
             const uint32_t lane = block - schedule.FirstFetchVector();
 #if defined(LIFETCH_V2_MIX_CCU)
+            if (hybridTickets) {
+                RunFetch<true>(args, fetch, fetchAivs, lane, hybrid, hybridTickets, batch);
+                return;
+            }
             if (mixArgs) {
                 ResolveRounds(reinterpret_cast<const __gm__ lifetchv2::RoundExportBinding*>(gather),
                     mixArgs, endRound, lane);
                 return;
             }
 #endif
-            if (fetch && lane < fetchAivs) RunFetch(args, fetch, fetchAivs, lane);
+            if (fetch && lane < fetchAivs) RunFetch<false>(args, fetch, fetchAivs, lane);
         } else if (block >= schedule.FirstPostVector()) {
             const auto owners = reinterpret_cast<__gm__ const lifetchv2::OwnerStateLayout*>(ownerState);
             const auto descriptors = perRoundGather ? nullptr :

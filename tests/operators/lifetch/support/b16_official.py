@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from b16_ccu_probe import (HISTORICAL, PIPELINE_ORDERS, Probe, check_post_headers, prepare_audit, read_ccu_ready,
+from b16_ccu_probe import (HISTORICAL, HYBRID_ORDERS, PIPELINE_ORDERS, Probe, check_post_headers, prepare_audit, read_ccu_ready,
                            read_graph_order, run_case)
 from reporting import atomic_json, timing_summary
 from workloads import QUERIES, ROOT, TOKEN_BYTES, TOPK, configuration
@@ -42,7 +42,7 @@ def plan(pipeline=False):
                    for i, case in enumerate(cases()))
 
 
-def prepare(folder, pipeline=False):
+def prepare(folder, pipeline=False, *, hybrid=False):
     directory = folder / "operators"
     rev = prepare_audit(directory, targeted=True, fast_ccu=True)
     repo = directory / "history.git"
@@ -56,7 +56,11 @@ def prepare(folder, pipeline=False):
     if (tuple(cfg.batches), tuple(cfg.miss_percent), cfg.batch_per_round, cfg.fetch_aiv_count) != (
             (16, 24, 32), (5, 10, 20), 2, 4):
         raise ValueError("Unsupported main benchmark geometry")
-    (folder / ("pipeline-ccu" if pipeline else "official-ccu")).write_text(plan(pipeline))
+    if hybrid:
+        from b16_hybrid import screen_plan
+        (folder / "hybrid-ccu").write_text(screen_plan())
+    else:
+        (folder / ("pipeline-ccu" if pipeline else "official-ccu")).write_text(plan(pipeline))
     print(f"OFFICIAL main={MAIN} current={rev} cases={len(cases())} input={cfg.input} "
           f"batches={cfg.batches} miss_pct={cfg.miss_percent} warmup={cfg.warmup} samples={cfg.iterations} "
           f"rows_per_round={cfg.batch_per_round} seed={cfg.seed} history={cfg.history} resident={cfg.resident}")
@@ -94,7 +98,11 @@ def read_transport(log, key, batch, card, profile=False):
                         sq_wqe_blocks=512, sq_depth=128, cq_depth=256, prime_waves=8)
         if any(ready[k] != v for k, v in expected.items()):
             raise ValueError(f"{key}: unexpected transport configuration {ready}")
-    return dict(ready=ready, graph=read_graph_order(log, key, probe))
+    transport = dict(ready=ready, graph=read_graph_order(log, key, probe))
+    if key in HYBRID_ORDERS:
+        from b16_hybrid import read_hybrid_transport
+        transport["hybrid"] = read_hybrid_transport(log)
+    return transport
 
 
 def run_worker(args, library, source, harness):
@@ -102,14 +110,22 @@ def run_worker(args, library, source, harness):
 
     case = args.out.parent.name
     batch, miss = cases()[case]
-    pipeline = (args.out.parent.parent / "pipeline-ccu").is_file()
+    root = args.out.parent.parent
+    pipeline = (root / "pipeline-ccu").is_file()
+    hybrid = (root / "hybrid-ccu").is_file()
     key = AIV if args.historical else args.arm
-    if (key not in ((AIV, *PIPELINE_ORDERS) if pipeline else (AIV, CCU))
+    candidates = HYBRID_ORDERS if hybrid else PIPELINE_ORDERS if pipeline else (CCU,)
+    if ((hybrid and pipeline) or key not in (AIV, *candidates)
             or args.arm != ("aiv" if key == AIV else key) or args.out.name != key + ".json"
             or os.environ["ASCEND_RT_VISIBLE_DEVICES"] != str(args.physical_device)):
         raise ValueError("Unexpected benchmark arm or physical card")
+    if hybrid:
+        from b16_hybrid import trial
+        marker = trial(root, case, key)
     probe = configure(args.arm, batch)
     probe.official_profile = pipeline
+    probe.hybrid_suite = hybrid
+    probe.hybrid_confirm = hybrid and marker["phase"] == "confirm"
     cfg = defaults()
     cfg.batch, cfg.miss_percent = batch, miss
     cfg.device, cfg.kvaf_root, cfg.kvaf_server = args.device, args.kvaf_root.resolve(), args.peer
@@ -134,6 +150,10 @@ def run_worker(args, library, source, harness):
     record = dict(case=case, arm=key, platform=platform, operator=operator, fetch_aivs=cfg.fetch_aiv_count,
                   settings={k: getattr(cfg, k) for k in SETTINGS}, evidence=probe.official_evidence, timing=timing,
                   transport=read_transport(args.audit_log, key, batch, args.physical_device, pipeline))
+    if hybrid:
+        record["trial"] = marker
+        if getattr(probe, "confirm_trace", None):
+            record["confirm_trace"] = probe.confirm_trace
     if pipeline:
         record["diagnostic_samples"] = probe.diagnostic_samples
         if probe.uses_ccu:
@@ -152,7 +172,8 @@ def validate(record, case, key):
     cfg = defaults()
     batch, _ = cases()[case]
     p, op, proof, timing = (record[k] for k in ("platform", "operator", "evidence", "timing"))
-    if (record["case"] != case or record["arm"] != key or record["fetch_aivs"] != (4 if key == AIV else 0)
+    fetch_aivs = 4 if key == AIV or key in HYBRID_ORDERS else 0
+    if (record["case"] != case or record["arm"] != key or record["fetch_aivs"] != fetch_aivs
             or record["settings"] != {k: getattr(cfg, k) for k in SETTINGS}
             or p["physical_npu"] not in range(8) or p["device"] != 0 or p["kvaf"] != KVAF
             or not p["host"] or not p["peer"] or not re.fullmatch("[0-9a-f]{40}", p["harness"])
@@ -181,6 +202,9 @@ def validate(record, case, key):
     if key == AIV:
         if clean or retained or proof["aiv_posted"] != sum(counts) * cfg.iterations:
             raise ValueError(f"{case}: invalid AIV completion count")
+    elif key in HYBRID_ORDERS:
+        from b16_hybrid import check_split
+        check_split(proof, key, cfg.iterations)
     else:
         if proof["aiv_posted"] != 0:
             raise ValueError(f"{case}: unexpected AIV fetch")
@@ -189,11 +213,11 @@ def validate(record, case, key):
         check_post_headers(retained, clean, [0] * batch, order != 0x731, 7, order)
 
 
-def load_case(folder, pipeline=False):
+def load_case(folder, pipeline=False, *, hybrid_keys=None):
     name = folder.name
     batch, _ = cases()[name]
     records = {}
-    for key in ((AIV, *PIPELINE_ORDERS) if pipeline else (AIV, CCU)):
+    for key in (hybrid_keys or ((AIV, *PIPELINE_ORDERS) if pipeline else (AIV, CCU))):
         record = json.loads((folder / f"{key}.json").read_text())
         validate(record, name, key)
         observed = read_transport(folder / f"{key}.log", key, batch, record["platform"]["physical_npu"], pipeline)
@@ -250,6 +274,9 @@ def pair(folder, candidate=CCU, records=None):
 
 
 def compare(folder):
+    if (folder / "hybrid-ccu").exists():
+        from b16_hybrid import compare_hybrid
+        return compare_hybrid(folder)
     if (folder / "pipeline-ccu").exists():
         from b16_pipeline import compare_pipeline
         return compare_pipeline(folder, cases(), plan(True), load_case, pair)
@@ -289,13 +316,15 @@ def compare(folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for action in ("prepare", "pair", "compare"):
+    for action in ("prepare", "pair", "compare", "select"):
         sub = commands.add_parser(action)
         sub.add_argument("folder", type=Path)
         if action == "prepare":
-            sub.add_argument("--pipeline", action="store_true")
+            modes = sub.add_mutually_exclusive_group()
+            modes.add_argument("--pipeline", action="store_true")
+            modes.add_argument("--hybrid", action="store_true")
     worker = commands.add_parser("run")
-    worker.add_argument("--arm", required=True, choices=("aiv", CCU, *PIPELINE_ORDERS))
+    worker.add_argument("--arm", required=True, choices=("aiv", CCU, *PIPELINE_ORDERS, *HYBRID_ORDERS))
     worker.add_argument("--historical", action="store_true")
     worker.add_argument("--peer", required=True)
     worker.add_argument("--physical-device", type=int, required=True, choices=range(8))
@@ -304,7 +333,10 @@ def main():
     worker.set_defaults(post_ccu=True, cpu_pull_seed=True, device=0)
     args = parser.parse_args()
     if args.action == "prepare":
-        prepare(args.folder, args.pipeline)
+        prepare(args.folder, args.pipeline, hybrid=args.hybrid)
+    elif args.action == "select":
+        from b16_hybrid import select
+        select(args.folder)
     elif args.action == "run":
         run_case(args, official_worker=run_worker)
     elif args.action == "pair":

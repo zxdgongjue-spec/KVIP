@@ -3,6 +3,7 @@
 #if defined(__CCE_AICORE__)
 #include "kvaf_ccu_mix_device.h"
 #include "score_bindings.h"
+#include "round_schedule.h"
 #include "simt_api/asc_simt.h"
 #include "prefill_post.h"
 
@@ -110,6 +111,8 @@ extern "C" __global__ __aicore__ void lifetch_v2_reset_mix_all(
         using namespace AscendC;
         const uint32_t block = GetBlockIdx();
         const uint32_t row = block % rows, part = block / rows;
+        const bool hybrid = (parts & lifetchv2::kHybridReset) != 0;
+        parts &= ~lifetchv2::kHybridReset;
         if (part >= parts) return;
         const auto args = reinterpret_cast<const __gm__ lifetchv2::ScoreBindings*>(bindings);
         constexpr uint32_t stateWords = 29 * lifetchv2::kPostLineWords;
@@ -134,9 +137,23 @@ extern "C" __global__ __aicore__ void lifetch_v2_reset_mix_all(
             DataCopy(output[row * wordsPerRow], data, wordsPerRow);
             output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->postState));
             DataCopy(output[row * stateWords], data, stateWords);
-            // Use the trusted row table even if a lease has a stale count pointer.
-            const auto count = reinterpret_cast<const __gm__ uint64_t*>(rowCountPointers)[row];
-            if (count) Simt::VF_CALL<ClearMixCount>(Simt::Dim3{32,1,1}, reinterpret_cast<__gm__ uint32_t*>(count));
+            if (hybrid) {
+                // HybridPack overwrites every lease count, including empty
+                // leases. The baseline Post instead needs the FIFO cleared.
+                const auto f = reinterpret_cast<const __gm__ lifetchv2::FetchBindings*>(rowCountPointers);
+                constexpr uint32_t line = lifetchv2::kPostLineWords;
+                output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(f->fifo));
+                DataCopy(output[row * line], data, line);
+                if (!row) {
+                    output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(f->tail));
+                    DataCopy(output, data, line);
+                    output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(f->completion));
+                    DataCopy(output, data, 4 * line);
+                }
+            } else {
+                const auto count = reinterpret_cast<const __gm__ uint64_t*>(rowCountPointers)[row];
+                if (count) Simt::VF_CALL<ClearMixCount>(Simt::Dim3{32,1,1}, reinterpret_cast<__gm__ uint32_t*>(count));
+            }
             PipeBarrier<PIPE_ALL>();
         }
         Duplicate(data, UINT32_MAX, tile);

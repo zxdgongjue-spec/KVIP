@@ -89,6 +89,10 @@ def _lanes(report):
     if last < join:
         yield "Compare", "Completion", "Last Post to final observation", last, join, "bound", {}
 
+    yield from _device_lanes(report)
+
+
+def _device_lanes(report):
     for event in report["device_events"]:
         stage = event["stage"]
         if "aiv" in event:
@@ -128,6 +132,28 @@ def write_trace(folder, records):
             args = dict(start_tick=start, end_tick=end, ticks=end-start, replay=replay, arm=key, **fields)
             tracks.setdefault(lane, []).append((name, category, args))
 
+    return _save_tracks(folder, processes, samples, offset)
+
+
+def write_hybrid_trace(folder, profiles):
+    """Place the two independent confirmation replays on the same relative scale."""
+    processes, samples, offset = {}, [], 0
+    for case, key, report in profiles:
+        samples.append(dict(case=case, arm=key, origin_cycle=report["origin_cycle"],
+                            aiv_reads=report["aiv_reads"], ccu_reads=report["ccu_reads"]))
+        for group, lane, name, start, end, category, fields in _device_lanes(report):
+            offset = max(offset, -start)
+            if group == "Fetch":
+                process, lane = (case, "Compare"), f"{key} · {lane}"
+            else:
+                process = (case, f"{key} · {group}")
+            args = dict(start_tick=start, end_tick=end, ticks=end-start, arm=key, **fields)
+            tracks = processes.setdefault(process, {})
+            tracks.setdefault(lane, []).append((name, category, args))
+    return _save_tracks(folder, processes, samples, offset, hybrid=True)
+
+
+def _save_tracks(folder, processes, samples, offset, *, hybrid=False):
     events = []
     tid = 0
     # List comparisons first, then independently collapsible device groups.
@@ -161,6 +187,9 @@ def write_trace(folder, records):
                     origin="Each arm starts at its own first score. Display scale is uncalibrated.",
                     bounds="CCU FastStamp precedes gate release. No per-group GET timestamps. "
                            "Worker markers and join bound the whole chain. AIV Fetch phases are device observations.")
+    if hybrid:
+        metadata.update(selection="Separate untimed replay of each confirmation arm",
+                        bounds="ccu_pack includes packing and release, not CCU DMA. CQ polling is AIV-only.")
     path = Path(folder) / "trace.json"
     atomic_json(path, dict(traceEvents=events, displayTimeUnit="ns", metadata=metadata))
     return path

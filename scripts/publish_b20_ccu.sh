@@ -8,13 +8,13 @@ origin=https://gitcode.com/CacheOS/KVIP.git
 sdk=https://gitcode.com/CacheOS/KVAF.git
 sdk_rev=612aac3610ab2e957fa9a0b9e2fbd80edd907218
 mode=${2:---optimized}
-if [[ $# -lt 1 || $# -gt 2 || ! $1 =~ ^[0-9a-f]{40}$ || ! $mode =~ ^--(optimized|targeted|split-first|mix-ccu|post-ccu|flow-ccu|scale-ccu|stream-ccu|stripe-ccu|bank-ccu|fast-ccu|official-ccu|pipeline-ccu)$ ]]; then
-    echo "Usage: bash scripts/publish_b20_ccu.sh FULL_KVIP_COMMIT [--optimized|--targeted|--split-first|--mix-ccu|--post-ccu|--flow-ccu|--scale-ccu|--stream-ccu|--stripe-ccu|--bank-ccu|--fast-ccu|--official-ccu|--pipeline-ccu]" >&2
+if [[ $# -lt 1 || $# -gt 2 || ! $1 =~ ^[0-9a-f]{40}$ || ! $mode =~ ^--(optimized|targeted|split-first|mix-ccu|post-ccu|flow-ccu|scale-ccu|stream-ccu|stripe-ccu|bank-ccu|fast-ccu|official-ccu|pipeline-ccu|hybrid-ccu)$ ]]; then
+    echo "Usage: bash scripts/publish_b20_ccu.sh FULL_KVIP_COMMIT [--optimized|--targeted|--split-first|--mix-ccu|--post-ccu|--flow-ccu|--scale-ccu|--stream-ccu|--stripe-ccu|--bank-ccu|--fast-ccu|--official-ccu|--pipeline-ccu|--hybrid-ccu]" >&2
     exit 2
 fi
 rev=$1
 tuning_run=0
-if [[ $mode == --stream-ccu || $mode == --stripe-ccu || $mode == --bank-ccu || $mode == --fast-ccu || $mode == --official-ccu || $mode == --pipeline-ccu ]]; then tuning_run=1; fi
+if [[ $mode == --stream-ccu || $mode == --stripe-ccu || $mode == --bank-ccu || $mode == --fast-ccu || $mode == --official-ccu || $mode == --pipeline-ccu || $mode == --hybrid-ccu ]]; then tuning_run=1; fi
 card=4
 if [[ $mode == --split-first || $mode == --mix-ccu || $mode == --post-ccu ]]; then card=0; fi
 if [[ $mode == --flow-ccu || $mode == --scale-ccu || $tuning_run == 1 ]]; then card=1; fi
@@ -40,8 +40,8 @@ fi
 if [[ $mode == --flow-ccu || $mode == --scale-ccu || $tuning_run == 1 ]]; then patches+=(kvaf-ccu-post-flow); fi
 if [[ $mode == --scale-ccu || $tuning_run == 1 ]]; then patches+=(kvaf-ccu-post-scale); fi
 if [[ $tuning_run == 1 ]]; then patches+=(kvaf-ccu-post-stream kvaf-ccu-post-tune); fi
-if [[ $mode == --fast-ccu || $mode == --official-ccu || $mode == --pipeline-ccu ]]; then patches+=(kvaf-ccu-post-prefetch); fi
-if [[ $mode == --official-ccu || $mode == --pipeline-ccu ]]; then patches+=(kvaf-ccu-post-official); fi
+if [[ $mode == --fast-ccu || $mode == --official-ccu || $mode == --pipeline-ccu || $mode == --hybrid-ccu ]]; then patches+=(kvaf-ccu-post-prefetch); fi
+if [[ $mode == --official-ccu || $mode == --pipeline-ccu || $mode == --hybrid-ccu ]]; then patches+=(kvaf-ccu-post-official); fi
 patches+=(kvaf-aiv-put-teardown kvaf-cpu-pull-target-teardown)
 for patch in "${patches[@]}"; do
     git -C "$tmp/KVAF" apply "$tmp/KVIP/scripts/patches/$patch.patch"

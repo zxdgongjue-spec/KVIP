@@ -22,7 +22,7 @@ constexpr uint32_t kFetchRequestsPerRow = 4 * 2048;
 constexpr uint32_t kFetchOffsetBits = 19;
 constexpr uint32_t kFetchOffsetMask = (1U << kFetchOffsetBits) - 1;
 constexpr uint32_t kFetchTraceCapacity = 4096;
-enum FetchPhase : uint64_t { FifoWait = 1, SubmitReads, WaitCq, SubmitGap };
+enum FetchPhase : uint64_t { FifoWait = 1, SubmitReads, WaitCq, SubmitGap, PackCcu };
 
 struct FetchBindings {
     uint64_t remote, slots, indices, offsets;

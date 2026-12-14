@@ -85,6 +85,38 @@ def test_fast_prebuild_skips_historical_ccu(setup, monkeypatch):
     assert set(json.loads((setup.root / "prebuilt.json").read_text())) == set(setup.builds)
 
 
+def test_hybrid_prebuild_rejects_stale_historical_header_and_separates_cache(setup):
+    historical, current = REVISIONS[0], REVISIONS[-1]
+    checkout = setup.root / historical
+    header = checkout / "csrc/operators/lifetchv2/include/round_schedule.h"
+    header.parent.mkdir()
+    manifest = setup.root / "sources.json"
+    index = json.loads(manifest.read_text())
+
+    def snapshot():
+        index["sources"][historical]["source_sha256"] = probe.operator_files_digest(checkout)
+        manifest.write_text(json.dumps(index))
+
+    header.write_text("#define FIRST_POST 44\n")
+    snapshot()
+    probe.prebuild_post(setup.root, setup.folder, SOC, fast_ccu=True)
+    _, cache, source, _ = probe.audit_builder(setup.root, "aiv", True)
+    old = probe.post_library(cache, source, setup.cann, setup.headers, SOC)
+    header.write_text("#define FIRST_POST 48\n")
+    with pytest.raises(ValueError, match="source changed"):
+        probe.audit_builder(setup.root, "aiv", True)
+
+    # Simulate a fresh source manifest but the same local build directory.
+    # Even a same-length change must invalidate just this revision's binary.
+    snapshot()
+    _, cache, source, _ = probe.audit_builder(setup.root, "aiv", True)
+    with pytest.raises(ValueError, match="revision or directory"):
+        probe.post_library(cache, source, setup.cann, setup.headers, SOC)
+    probe.prebuild_post(setup.root, setup.folder, SOC, fast_ccu=True)
+    assert probe.post_library(cache, source, setup.cann, setup.headers, SOC) != old
+    assert setup.builds == [historical, current, historical]
+
+
 def test_fast_workers_write_comparable_records_without_historical_ccu(setup, monkeypatch):
     """Drive both CLI paths, replacing device execution with known-good traces."""
     from test_b16_targeted import targeted_records

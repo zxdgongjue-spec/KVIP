@@ -127,6 +127,10 @@ def test_bank_publisher_preserves_stripe_sdk_and_prints_bank_command():
     pipeline, test = command("--pipeline-ccu")
     assert pipeline == official
     assert test.endswith('bash "$d/tests/operators/lifetch/b16_ccu.sh" --pipeline-ccu 1')
+    hybrid, test = command("--hybrid-ccu")
+    assert hybrid == official
+    assert test.endswith('bash "$d/tests/operators/lifetch/b16_ccu.sh" --hybrid-ccu 1')
+    assert command("--hybrid-ccu", "4")[1].endswith(" --hybrid-ccu 4")
     assert "kvaf-ccu-post-stream kvaf-ccu-post-tune" in patches
     assert line.endswith('bash "$d/tests/operators/lifetch/b16_ccu.sh" --bank-ccu 1')
     assert command("--bank-ccu", "0")[1].endswith(" --bank-ccu 0")

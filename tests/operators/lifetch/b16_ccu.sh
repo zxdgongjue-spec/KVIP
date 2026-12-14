@@ -8,7 +8,7 @@ probe="$support/b16_ccu_probe.py"
 source "$support/b16_seed_guard.sh"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 usage() {
-    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --mix-ccu PHYSICAL_NPU | --post-ccu PHYSICAL_NPU | --flow-ccu PHYSICAL_NPU | --scale-ccu PHYSICAL_NPU | --stream-ccu PHYSICAL_NPU | --stripe-ccu PHYSICAL_NPU | --bank-ccu PHYSICAL_NPU | --fast-ccu PHYSICAL_NPU | --official-ccu PHYSICAL_NPU | --pipeline-ccu PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR | --archive RUN_DIR" >&2
+    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --mix-ccu PHYSICAL_NPU | --post-ccu PHYSICAL_NPU | --flow-ccu PHYSICAL_NPU | --scale-ccu PHYSICAL_NPU | --stream-ccu PHYSICAL_NPU | --stripe-ccu PHYSICAL_NPU | --bank-ccu PHYSICAL_NPU | --fast-ccu PHYSICAL_NPU | --official-ccu PHYSICAL_NPU | --pipeline-ccu PHYSICAL_NPU | --hybrid-ccu PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR | --archive RUN_DIR" >&2
     exit 2
 }
 find_python() {
@@ -27,7 +27,26 @@ find_python() {
 b16_archive_post() (
     local folder=$1 parent=${1%/*} archive scratch file
     local files=(run.log compare.json post-ccu "${post_ccu_arms[@]/%/.json}")
-    if [[ -f $folder/official-ccu || -f $folder/pipeline-ccu ]]; then
+    if [[ -f $folder/hybrid-ccu ]]; then
+        local prefix name key count
+        local -a row
+        files=(run.log compare.json results.csv screening.csv selection.json)
+        for prefix in "" "confirm/"; do
+            files+=("${prefix}hybrid-ccu")
+            count=0
+            while read -r -a row; do
+                name=${row[0]}
+                [[ $name =~ ^miss(5|10|20)-bs(16|24|32)$ &&
+                   ( ( -z $prefix && ${#row[@]} == 5 ) || ( -n $prefix && ${#row[@]} == 3 ) ) ]] || return 1
+                for key in "${row[@]:1}"; do
+                    [[ $key == historical-aiv || $key =~ ^ccu-hybrid-t[123]$ ]] || return 1
+                    files+=("$prefix$name/$key.json" "$prefix$name/$key.log")
+                done
+                count=$((count + 1))
+            done <"$folder/${prefix}hybrid-ccu" || return 1
+            [[ $count == 9 ]] || return 1
+        done
+    elif [[ -f $folder/official-ccu || -f $folder/pipeline-ccu ]]; then
         local batch miss key
         local variants=(historical-aiv ccu-post7-fast896-c16-a15)
         files=(run.log compare.json results.csv official-ccu)
@@ -128,8 +147,9 @@ case ${1:-} in
         fi
         [[ -d "$prior" ]] || { echo "Run directory missing: $prior" >&2; exit 1; }
         prior=$(cd "$prior" && pwd)
-        if [[ -f $prior/official-ccu || -f $prior/pipeline-ccu ]]; then
-            if [[ -e $prior/official-ccu && -e $prior/pipeline-ccu ]]; then
+        if [[ -f $prior/official-ccu || -f $prior/pipeline-ccu || -f $prior/hybrid-ccu ]]; then
+            if [[ ( -e $prior/official-ccu && -e $prior/pipeline-ccu ) ||
+                  ( -e $prior/hybrid-ccu && ( -e $prior/official-ccu || -e $prior/pipeline-ccu ) ) ]]; then
                 echo "Ambiguous official suite markers" >&2; exit 1
             fi
             case $mode in
@@ -255,13 +275,13 @@ case ${1:-} in
         export CCU_LIFETCH_INPUT="$snapshot"
         echo "RESUME previous=$prior physical_NPU=$card snapshot=$snapshot"
         ;;
-    --optimize|--audit|--root-cause|--persistent|--optimized|--targeted|--split-first|--mix-ccu|--post-ccu|--flow-ccu|--scale-ccu|--stream-ccu|--stripe-ccu|--bank-ccu|--fast-ccu|--official-ccu|--pipeline-ccu) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
+    --optimize|--audit|--root-cause|--persistent|--optimized|--targeted|--split-first|--mix-ccu|--post-ccu|--flow-ccu|--scale-ccu|--stream-ccu|--stripe-ccu|--bank-ccu|--fast-ccu|--official-ccu|--pipeline-ccu|--hybrid-ccu) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=$1; card=$2 ;;
     [0-7]) [[ $# == 1 ]] || usage; card=$1 ;;
     *) usage ;;
 esac
 gated_run=0
 official_run=0
-if [[ $mode == --official-ccu || $mode == --pipeline-ccu ]]; then official_run=1; fi
+if [[ $mode == --official-ccu || $mode == --pipeline-ccu || $mode == --hybrid-ccu ]]; then official_run=1; fi
 tuning_run=0
 if [[ $mode == --stream-ccu || $mode == --stripe-ccu || $mode == --bank-ccu || $mode == --fast-ccu || $official_run == 1 ]]; then tuning_run=1; fi
 post_run=0
@@ -358,7 +378,9 @@ if [[ $mode == --audit || $mode == --root-cause || $mode == --persistent || $mod
     audit_operator=1
     stage=operator_sources
     if [[ $official_run == 1 ]]; then
-        if [[ $mode == --pipeline-ccu ]]; then
+        if [[ $mode == --hybrid-ccu ]]; then
+            "$py" "$support/b16_official.py" prepare "$run" --hybrid
+        elif [[ $mode == --pipeline-ccu ]]; then
             "$py" "$support/b16_official.py" prepare "$run" --pipeline
         else
             "$py" "$support/b16_official.py" prepare "$run"
@@ -662,7 +684,27 @@ b16_measure_arm() {
     fi
 }
 
-if [[ $official_run == 1 ]]; then
+b16_hybrid_pass() {
+    local folder=$1 phase=$2 name key
+    local -a row
+    while read -r -a row <&6; do
+        name=${row[0]}
+        mkdir "$folder/$name"
+        echo "HYBRID_CASE phase=$phase case=$name arms=${row[*]:1}"
+        for key in "${row[@]:1}"; do
+            b16_measure_arm "$folder/$name" "$key"
+        done
+    done 6<"$folder/hybrid-ccu"
+}
+
+if [[ $mode == --hybrid-ccu ]]; then
+    b16_hybrid_pass "$run" screen
+    stage=select
+    "$py" "$probe" select "$run"
+    b16_hybrid_pass "$run/confirm" confirm
+    stage=compare
+    "$py" "$probe" compare "$run"
+elif [[ $official_run == 1 ]]; then
     while read -r name first second third <&6; do
         mkdir "$run/$name"
         echo "OFFICIAL_CASE case=$name first=$first second=$second"

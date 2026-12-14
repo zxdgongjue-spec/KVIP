@@ -20,6 +20,22 @@ constexpr uint32_t kReadyWords = 16;  // One cache line per scoring AIV.
 // round numbers fit in [1, kMaxBatch]. Older callers pass an ordinary end round.
 constexpr uint32_t kPerRoundGather = uint32_t{1} << 31;
 constexpr uint32_t kMixCcu = uint32_t{1} << 30;
+// The hybrid launch reuses the existing MIX kernel signature, but keeps
+// fetchBindings as a real AIV binding. Zero preserves all existing launches.
+constexpr uint32_t kHybridShift = 28;
+constexpr uint32_t kHybridMask = 3U << kHybridShift;
+constexpr uint32_t kHybridReset = uint32_t{1} << 31;
+
+LIFETCH_V2_DEVICE inline bool HybridGeometry(uint32_t batch, uint32_t rows,
+    uint32_t cubes, uint32_t post, uint32_t fetch, uint32_t tickets) {
+    return (batch == 16 || batch == 24 || batch == 32) && rows == 2 &&
+        cubes == 32 && post == 16 && fetch == 4 && tickets >= 1 && tickets <= 3;
+}
+
+struct HybridBindings {
+    uint64_t mixArgs;  // CcuResolveArgs[batch/4]
+    uint64_t ready;    // uint64_t[batch/4][32]
+};
 
 // In the paired full-batch entry each of the four rows has its own live
 // group of four Post vectors. The two halves can therefore rendezvous

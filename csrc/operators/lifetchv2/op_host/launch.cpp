@@ -23,7 +23,7 @@ static int LaunchModel(
     void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride, uint32_t tailStride, uint32_t batch,
     uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs,
     bool exportOnly, uint32_t firstRound, uint32_t roundCount, void* rowCountPointers = nullptr,
-    bool perRoundGather = false, void* mixArgs = nullptr, bool resetBeforeFork = false) {
+    bool perRoundGather = false, void* mixArgs = nullptr, bool resetBeforeFork = false, uint32_t hybridTickets = 0) {
     lifetchv2::RoundSchedule schedule;
     if ((rowSources && (!query || !weights || !scale || !pages || weightStride < 32 || !pageStride)) || tailStride < 2 || !bindings || !history || history % 128 || history > 524288 || cubeCores > 32 ||
         (exportOnly ? (!gather || fetch || fetchAivs > 48) : (!fetch || !fetchAivs || fetchAivs > 48)) ||
@@ -51,7 +51,8 @@ static int LaunchModel(
         cubeCores, stream, bindings, gather, ownerState, batch, batchPerRound, history, postAivs,
         query, weights, scale, pages, rowSources, weightStride, pageStride, tailStride,
         mixArgs ? mixArgs : fetch, fetchAivs, firstRound, endRound |
-        (perRoundGather ? lifetchv2::kPerRoundGather : 0U) | (mixArgs ? lifetchv2::kMixCcu : 0U)));
+        (perRoundGather ? lifetchv2::kPerRoundGather : 0U) | (mixArgs ? lifetchv2::kMixCcu : 0U) |
+        (hybridTickets << lifetchv2::kHybridShift)));
 }
 
 extern "C" int lifetch_v2_launch_model_fetch(
@@ -143,8 +144,8 @@ extern "C" int lifetch_v2_reset_mix_ccu(void* stream, void* mixArgs, void* ready
 
 // This full-batch reset and the matching after_reset producer must be captured
 // on the same stream, with both CCU forks between them. Each round owns a gate.
-extern "C" int lifetch_v2_reset_mix_all(void* stream, void* bindings, void* rowCountPointers,
-    void* mixArgs, void* ready, uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t cubeCores) {
+static int ResetMix(void* stream, void* bindings, void* rowCountPointers, void* mixArgs, void* ready,
+    uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t cubeCores, bool hybrid) {
     if (!bindings || !rowCountPointers || !mixArgs || !ready ||
         reinterpret_cast<uintptr_t>(bindings) % alignof(uint64_t) ||
         reinterpret_cast<uintptr_t>(rowCountPointers) % alignof(uint64_t) ||
@@ -156,7 +157,34 @@ extern "C" int lifetch_v2_reset_mix_all(void* stream, void* bindings, void* rowC
     const uint32_t words = vectors * lifetchv2::kReadyWords * (sizeof(uint64_t) / sizeof(uint32_t));
     const uint32_t parts = vectors >= 3 * batch ? 3 : vectors >= 2 * batch ? 2 : 1;
     return static_cast<int>(aclrtlaunch_lifetch_v2_reset_mix_all(batch * parts, stream, bindings,
-        rowCountPointers, mixArgs, ready, batch, rounds, history, words, parts));
+        rowCountPointers, mixArgs, ready, batch, rounds, history, words,
+        parts | (hybrid ? lifetchv2::kHybridReset : 0U)));
+}
+
+extern "C" int lifetch_v2_reset_mix_all(void* stream, void* bindings, void* rowCountPointers,
+    void* mixArgs, void* ready, uint32_t batch, uint32_t batchPerRound, uint32_t history, uint32_t cubeCores) {
+    return ResetMix(stream, bindings, rowCountPointers, mixArgs, ready, batch, batchPerRound, history, cubeCores, false);
+}
+
+// Reset FIFO and gates in one pre-fork task, without resetting live SQ/CQ
+// cursors or the second cache line of per-lease cumulative counters.
+extern "C" int lifetch_v2_reset_hybrid(void* stream, void* bindings, void* fetch,
+    void* mixArgs, void* ready, uint32_t batch, uint32_t leaseRows, uint32_t history, uint32_t cubeCores) {
+    if (leaseRows != 4 || !lifetchv2::HybridGeometry(batch, 2, cubeCores, 16, 4, 1)) return ACL_ERROR_INVALID_PARAM;
+    return ResetMix(stream, bindings, fetch, mixArgs, ready, batch, leaseRows, history, cubeCores, true);
+}
+
+extern "C" int lifetch_v2_launch_model_hybrid_after_reset(
+    void* stream, void* bindings, void* hybrid, void* ownerState, void* query, void* weights,
+    void* scale, void* pages, void* rowSources, uint32_t weightStride, uint32_t pageStride,
+    uint32_t tailStride, uint32_t batch, uint32_t batchPerRound, uint32_t history,
+    uint32_t cubeCores, uint32_t postAivs, void* fetch, uint32_t fetchAivs, uint32_t tickets) {
+    if (!lifetchv2::HybridGeometry(batch, batchPerRound, cubeCores, postAivs, fetchAivs, tickets) ||
+        !hybrid || (reinterpret_cast<uintptr_t>(hybrid) | reinterpret_cast<uintptr_t>(fetch)) % alignof(uint64_t))
+        return ACL_ERROR_INVALID_PARAM;
+    return LaunchModel(stream, bindings, hybrid, ownerState, query, weights, scale, pages, rowSources,
+        weightStride, pageStride, tailStride, batch, batchPerRound, history, cubeCores, postAivs,
+        fetch, fetchAivs, false, 0, 0, nullptr, false, nullptr, true, tickets);
 }
 
 static bool ValidMix(void* args, uint32_t fetchAivs, uint32_t cubeCores, uint32_t postAivs, uint32_t batchPerRound) {

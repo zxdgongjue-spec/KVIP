@@ -13,6 +13,7 @@
 #include "launch.cpp"
 #include "lidu_plan.h"
 #include "score_bindings.h"
+#include "hybrid_fifo.h"
 
 namespace {
 unsigned resets = 0, launches = 0;
@@ -30,6 +31,8 @@ void* clearArgs = nullptr;
 void* clearReady = nullptr;
 unsigned clearedRounds = 0;
 unsigned combinedResets = 0;
+bool hybridReset = false;
+unsigned launchedTickets = 0;
 unsigned prefillGroups = 0;
 void* prefillArgs = nullptr;
 }
@@ -59,6 +62,8 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2_reset_mix_all(
     uint32_t rows, uint32_t rounds, uint32_t history, uint32_t wordsPerRow, uint32_t parts) {
     assert(bindings && counts && mixArgs && ready);
     assert(rounds == rows / 4 && wordsPerRow == 2048);
+    hybridReset = parts & lifetchv2::kHybridReset;
+    parts &= ~lifetchv2::kHybridReset;
     assert(blocks == rows * parts && !resetIssued);
     if (rows == 20) {
         assert(history == 131328 && parts == 3);
@@ -103,6 +108,12 @@ extern "C" uint32_t aclrtlaunch_lifetch_v2(
     assert(lifetchv2::MakeRoundSchedule(batch, round, cubes, post, schedule, reserved));
     assert(schedule.ScoreCores(0) == cubes);
     assert(schedule.ScoreCores(1) == cubes - post / 2 - (reserved + 1) / 2);
+    launchedTickets = (endRound & lifetchv2::kHybridMask) >> lifetchv2::kHybridShift;
+    endRound &= ~lifetchv2::kHybridMask;
+    if (launchedTickets) {
+        assert(hybridReset && fetch == resetCountTable && gather && round == 2);
+        assert(schedule.ScoreCores(1) == 22 && reserved == 4 && post == 16);
+    }
     launchedPerRound = (endRound & lifetchv2::kPerRoundGather) != 0;
     launchedMix = (endRound & lifetchv2::kMixCcu) ? fetch : nullptr;
     endRound &= ~(lifetchv2::kPerRoundGather | lifetchv2::kMixCcu);
@@ -244,6 +255,7 @@ uint64_t V2OutputSlot(int32_t* pages, uint32_t slot, uint32_t base, uint32_t ste
 #include "follower_gather.h"
 #include "post_ccu_test.h"
 #include "post_fast_commit_test.h"
+#include "hybrid_pack_test.h"
 #include "post_publish_test.h"
 #include "prefill_post.h"
 
@@ -877,10 +889,35 @@ void CheckPairedPost() {
     assert(launches == beforeLaunch + 6 && combinedResets == beforeClear + 6 && resets == beforeReset);
 }
 
+static void CheckHybridLaunch() {
+    uint64_t binding = 0, fetch = 0, args = 0;
+    alignas(128) uint64_t ready[32]{};
+    lifetchv2::HybridBindings hybrid{uint64_t(&args), uint64_t(ready)};
+    for (uint32_t n : {16U, 24U, 32U}) {
+        const auto launch = [&](uint32_t k, uint32_t lanes, void* f, void* h) {
+            return lifetch_v2_launch_model_hybrid_after_reset(nullptr, &binding, h, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, 32, 0, 2, n, 2, 131072, 32, 16, f, lanes, k);
+        };
+        assert(lifetch_v2_reset_hybrid(nullptr, &binding, &fetch, &args, ready, n, 2, 131072, 32));
+        assert(launch(0, 4, &fetch, &hybrid) && launch(4, 4, &fetch, &hybrid));
+        assert(launch(1, 2, &fetch, &hybrid) && launch(2, 4, nullptr, &hybrid) && launch(2, 4, &fetch, nullptr));
+        for (uint32_t k = 1; k <= 3; ++k) {
+            assert(!lifetch_v2_reset_hybrid(nullptr, &binding, &fetch, &args, ready, n, 4, 131072, 32));
+            assert(!launch(k, 4, &fetch, &hybrid));
+            assert(launchedTickets == k && !launchedPerRound && !launchedMix && launchedEnd == n / 2);
+        }
+    }
+    resetCountTable = nullptr;
+    hybridReset = false;
+    combinedResets = resets = launches = 0;
+}
+
 int main() {
+    CheckHybridLaunch();
     CheckScoreActiveMask();
     CheckPostCcu();
     CheckFastCommit();
+    CheckHybridPack();
     CheckFastPublish();
     CheckPrefillPost(6);
     CheckPrefillPost(7);
