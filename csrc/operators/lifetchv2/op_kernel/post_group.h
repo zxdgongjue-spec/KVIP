@@ -64,6 +64,7 @@ __aicore__ inline void PublishPost(__gm__ uint32_t* state, uint32_t stage,
 }
 
 #include "terminal_pack.h"
+#include "post_fifo_plan.h"
 __simt_callee__ inline uint64_t V2OutputSlot(__gm__ int32_t* pages, uint32_t slot,
     uint32_t base, uint32_t step) {
     constexpr uint32_t pageTokens = 128;
@@ -656,6 +657,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
             // PackUniqueLocal already joins mapping publication across the Q lanes.
             // Output slots are scratch until all lanes validate and submit.
+            const bool directFifo = FifoOnly && post_fifo::Direct(bitmap != nullptr, unique, capacity);
+            bool deferredSlots = false;
             bool parallelPost = false;
 #if defined(LIFETCH_V2_MIX_CCU)
             uint32_t stripeFirst = 0;
@@ -729,6 +732,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 } else if (modelRows) {
                     // WaitPost drains these stores before this lane reuses UB.
                     WriteServiceSlots(ownerState, selectedBaseOffset, ids, post);
+                } else if (directFifo) {
+                    deferredSlots = true;
                 } else {
                     GlobalTensor<uint32_t> slots;
                     slots.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->outputSlots));
@@ -775,6 +780,14 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             // Every lane validates its assigned addresses before the row
             // becomes available to Fetch.
             PublishPost(own, Validated, status, count);
+            if (deferredSlots) {
+                // The FIFO reads tokens and destinations, never outputSlots.
+                // Expose this vote before the independent 8 KiB copy. The
+                // first PIPE_ALL in WaitPost drains MTE3 before reusing ids.
+                GlobalTensor<uint32_t> slots;
+                slots.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->outputSlots));
+                DataCopy(slots[qBase], ids, kTopK);
+            }
 #if defined(LIFETCH_V2_MIX_CCU)
             if (staged) {
                 // Vote before polling the row. No designated Q1 and no
@@ -793,7 +806,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             WaitPost(state, Validated, kQueries, control);
             for (uint32_t i = 0; i < kQueries; ++i) status |= control.GetValue(i);
             // Keep validation and stripe packing four-way. Only the map writes
-            // after this join may be redistributed. Posted still joins all Qs.
+            // after this join may be redistributed.
+            if (directFifo) post_fifo::InstallSlice(q, unique, begin, count);
 #if defined(LIFETCH_V2_MIX_CCU)
             // Only the old publication reserves Q1. With a distributed
             // election, keep the balanced four-way slices computed above.
@@ -874,10 +888,15 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             if (timings) {
                 timings->postDone = GetSystemCycle();
             }
-            PublishPost(own, Posted, status, !q && !status ? unique : 0);
-            WaitPost(state, Posted, kQueries, control);
-            status = control.GetValue(0) | control.GetValue(1) |
-                control.GetValue(2) | control.GetValue(3);
+            // In the plain FIFO path Validated contains every possible
+            // error. The next row owns separate maps and scratch. The MIX
+            // join covers all map writers before the result can be consumed.
+            if (!directFifo) {
+                PublishPost(own, Posted, status, !q && !status ? unique : 0);
+                WaitPost(state, Posted, kQueries, control);
+                status = control.GetValue(0) | control.GetValue(1) |
+                    control.GetValue(2) | control.GetValue(3);
+            }
             if (modelRows && status) {
                 Duplicate(post, UINT32_MAX, kTopK);
                 PipeBarrier<PIPE_ALL>();
@@ -892,7 +911,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
                 }
                 statusOut.SetValue(row * 32, status);
                 DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(statusOut[row * 32]);
-                countOut.SetValue(row * 32, status ? 0 : control.GetValue(4));
+                countOut.SetValue(row * 32, status ? 0 : (directFifo ? unique : control.GetValue(4)));
                 DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(countOut[row * 32]);
             }
         }

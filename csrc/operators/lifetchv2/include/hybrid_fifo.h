@@ -49,6 +49,23 @@ struct HybridFifo {
         return stripe >= 256 && budget >= depth + stripe / 4 ? budget - stripe / 4 : budget;
     }
 
+    // Once only direct tickets remain, no new stripe can consume credits.
+    // A single Jetty needs one CQE per group, even across multiple 128-WQE
+    // doorbells. Never borrow a live request's slot from an earlier group.
+    template <typename Group>
+    HYBRID_INLINE static uint32_t TailCount(uint32_t ready, uint32_t capacity, uint32_t budget,
+        const Group* groups, uint32_t depth, uint32_t oldest, uint32_t pending) {
+        if (budget) {
+            for (uint32_t i = 0; i < pending; ++i) {
+                const uint32_t live = groups[(oldest + i) % depth].count;
+                if (live >= budget) return 0;
+                budget -= live;
+            }
+            if (capacity > budget) capacity = budget;
+        }
+        return ready < capacity ? ready : capacity;
+    }
+
     // Under AIV backpressure the unique owner may publish an independent
     // future gate using just the two boundary tickets. No cursor mutation.
     HYBRID_INLINE static bool Lookahead(uint32_t policy, uint32_t prev, uint32_t value,

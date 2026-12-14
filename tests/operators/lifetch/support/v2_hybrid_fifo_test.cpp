@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "hybrid_fifo.h"
+#include "round_schedule.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -72,8 +73,32 @@ static void Simulate(const std::vector<unsigned>& counts, unsigned quota, std::m
     }
 }
 
+static void CheckPair(unsigned a, unsigned b) {
+    using namespace lifetchv2;
+    RoundSchedule schedule{};
+    assert(MakeRoundSchedule(32, 2, 32, 16, schedule, 4));
+    for (unsigned r : {0U, 1U, 15U}) {
+        const unsigned cores = schedule.ScoreCores(r), lengths[2] = {a, b};
+        ScoreRow sorted[2], rows[2];
+        const auto total = OrderScoreRows(schedule, r, lengths, sorted);
+        for (unsigned cut = 0; cut < cores; ++cut) {
+            ScorePair pair{};
+            pair.Plan(schedule.FirstRow(r), a, b, cores, cut, rows);
+            for (unsigned i : {0U, 1U}) {
+                assert(sorted[i].row == rows[i].row && sorted[i].tiles == rows[i].tiles &&
+                       sorted[i].start == rows[i].start);
+                assert(pair.Boundary(pair.lo, rows[i]) == ScoreBoundary(total, cores, cut, sorted[i], 0));
+                assert(pair.Boundary(pair.hi, rows[i]) == ScoreBoundary(total, cores, cut+1, sorted[i], 0));
+            }
+        }
+    }
+}
+
 int main() {
     std::mt19937 rng(43);
+    const unsigned lengths[] = {0,1,2048,2049,2176,2177,131072,UINT32_MAX};
+    for (unsigned a : lengths) for (unsigned b : lengths) CheckPair(a, b);
+    for (unsigned i = 0; i < 4096; ++i) CheckPair(rng(), rng());
     for (unsigned batch : {16U,24U,32U}) {
         for (unsigned n = 1; n <= 5; ++n) {
             for (unsigned fixed : {0U,1U,3U,4U,63U,64U,65U,95U,96U,128U,133U,267U,448U,532U,8192U})
@@ -99,6 +124,21 @@ int main() {
     }
     assert(HybridFifo::Target(320,4,256) == 256 && HybridFifo::Target(320,4,448) == 208);
     assert(HybridFifo::Target(320,4,64) == 320 && HybridFifo::Target(0,4,448) == 0);
+    struct Group { unsigned count; };
+    Group groups[8] = {};
+    assert(HybridFifo::TailCount(266, 8192, 320, groups, 4, 0, 0) == 266);
+    for (unsigned depth = 1; depth <= 8; ++depth) {
+        for (unsigned round = 0; round < 4096; ++round) {
+            unsigned pending = rng() % depth, head = rng() % depth;
+            unsigned ready = rng() % 4097, cap = 1 + rng() % 2048;
+            unsigned credit = (round & 1) ? 320 : (rng() % 1025), live = 0;
+            for (auto& g : groups) g.count = 1 + rng() % 180;
+            for (unsigned i = 0; i < pending; ++i) live += groups[(head+i)%depth].count;
+            unsigned expected = std::min(ready, cap);
+            if (credit) expected = std::min(expected, credit > live ? credit-live : 0U);
+            assert(HybridFifo::TailCount(ready, cap, credit, groups, depth, head, pending) == expected);
+        }
+    }
     HybridFifo f;
     unsigned end = 0;
     for (unsigned bad : {0U,0x80000001U,8194U})

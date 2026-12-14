@@ -35,7 +35,9 @@ LIFETCH_V2_DEVICE inline bool HybridGeometry(uint32_t batch, uint32_t rows,
 struct HybridBindings {
     uint64_t mixArgs;  // CcuResolveArgs[batch/4]
     uint64_t ready;    // uint64_t[batch/4][32]
-    uint64_t witness;  // policies 4/5 only, optional uint64_t[batch/4][8][48]
+    // Optional uint64_t[batch/4][8][48] for policies 4/5. Bit zero of
+    // the aligned address enables a second plane for the next direct ticket.
+    uint64_t witness;
 };
 
 // In the paired full-batch entry each of the four rows has its own live
@@ -129,6 +131,29 @@ struct ScoreRow {
     uint32_t row;
     uint32_t tiles;
     uint64_t start;
+};
+
+// HybridGeometry guarantees two rows and at most 32 cubes. With 128
+// tokens per tile, even two UINT32_MAX lengths give total * cut <= 2^31.
+// Compute each global cut once and intersect with both sorted rows.
+struct ScorePair {
+    uint32_t lo, hi;
+    LIFETCH_V2_DEVICE void Plan(uint32_t first, uint32_t a, uint32_t b,
+        uint32_t cores, uint32_t cut, ScoreRow* rows) {
+        static_assert(kScoreAlignmentTiles == 1 && kScoreTileTokens == 128);
+        const uint32_t x = a <= kLifetchTopK ? 0 : 1 + (a - 1) / kScoreTileTokens;
+        const uint32_t y = b <= kLifetchTopK ? 0 : 1 + (b - 1) / kScoreTileTokens;
+        const bool swap = x > y;
+        rows[0] = {first + swap, swap ? y : x, 0};
+        rows[1] = {first + !swap, swap ? x : y, rows[0].tiles};
+        lo = (x + y) * cut / cores;
+        hi = (x + y) * (cut + 1) / cores;
+    }
+
+    LIFETCH_V2_DEVICE static uint32_t Boundary(uint32_t target, const ScoreRow& row) {
+        const uint32_t start = static_cast<uint32_t>(row.start);
+        return target <= start ? 0 : (target - start < row.tiles ? target - start : row.tiles);
+    }
 };
 
 // Stable shortest-first ordering from the balanced LIFetch score launch.

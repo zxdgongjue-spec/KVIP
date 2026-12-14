@@ -8,7 +8,7 @@ probe="$support/b16_ccu_probe.py"
 source "$support/b16_seed_guard.sh"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 usage() {
-    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --mix-ccu PHYSICAL_NPU | --post-ccu PHYSICAL_NPU | --flow-ccu PHYSICAL_NPU | --scale-ccu PHYSICAL_NPU | --stream-ccu PHYSICAL_NPU | --stripe-ccu PHYSICAL_NPU | --bank-ccu PHYSICAL_NPU | --fast-ccu PHYSICAL_NPU | --official-ccu PHYSICAL_NPU | --pipeline-ccu PHYSICAL_NPU | --hybrid-ccu PHYSICAL_NPU | --unified-ccu PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR | --archive RUN_DIR" >&2
+    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --mix-ccu PHYSICAL_NPU | --post-ccu PHYSICAL_NPU | --flow-ccu PHYSICAL_NPU | --scale-ccu PHYSICAL_NPU | --stream-ccu PHYSICAL_NPU | --stripe-ccu PHYSICAL_NPU | --bank-ccu PHYSICAL_NPU | --fast-ccu PHYSICAL_NPU | --official-ccu PHYSICAL_NPU | --pipeline-ccu PHYSICAL_NPU | --hybrid-ccu PHYSICAL_NPU | --unified-ccu PHYSICAL_NPU | --tail-ccu PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR | --archive RUN_DIR" >&2
     exit 2
 }
 find_python() {
@@ -29,7 +29,7 @@ b16_archive_post() (
     local files=(run.log compare.json post-ccu "${post_ccu_arms[@]/%/.json}")
     if [[ -f $folder/hybrid-ccu ]]; then
         local prefix name key count columns=5
-        if grep -q 'ccu-hybrid-dual' "$folder/hybrid-ccu"; then columns=4; fi
+        if grep -Eq 'ccu-hybrid-(dual|flat)' "$folder/hybrid-ccu"; then columns=4; fi
         local -a row
         files=(run.log compare.json results.csv screening.csv selection.json)
         for prefix in "" "confirm/"; do
@@ -40,7 +40,7 @@ b16_archive_post() (
                 [[ $name =~ ^miss(5|10|20)-bs(16|24|32)$ &&
                    ( ( -z $prefix && ${#row[@]} == "$columns" ) || ( -n $prefix && ${#row[@]} == 3 ) ) ]] || return 1
                 for key in "${row[@]:1}"; do
-                    [[ $key == historical-aiv || $key =~ ^ccu-hybrid-(t[123]|dual|lead)$ ]] || return 1
+                    [[ $key == historical-aiv || $key =~ ^ccu-hybrid-(t[123]|dual|lead|flat|fanin)$ ]] || return 1
                     files+=("$prefix$name/$key.json" "$prefix$name/$key.log")
                 done
                 count=$((count + 1))
@@ -137,6 +137,7 @@ mode=
 hybrid_plan=--hybrid
 case ${1:-} in
     --unified-ccu) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=--hybrid-ccu; hybrid_plan=--unified; card=$2 ;;
+    --tail-ccu) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=--hybrid-ccu; hybrid_plan=--tail; card=$2 ;;
     --compare|--resume|--archive)
         [[ $# == 2 ]] || usage
         mode=$1
@@ -451,6 +452,7 @@ if [[ $mode == --targeted || $mode == --split-first || $mode == --*-ccu ]]; then
     if [[ $tuning_run == 1 ]]; then ccu_patches+=(kvaf-ccu-post-stream kvaf-ccu-post-tune); fi
     if [[ $mode == --fast-ccu || $official_run == 1 ]]; then ccu_patches+=(kvaf-ccu-post-prefetch); fi
     if [[ $official_run == 1 ]]; then ccu_patches+=(kvaf-ccu-post-official); fi
+    if [[ $hybrid_plan == --tail ]]; then ccu_patches+=(kvaf-ccu-worker-fanin); fi
     for name in "${ccu_patches[@]}"; do
         patch="$repo/scripts/patches/$name.patch"
         git -C "$src" apply "$patch"

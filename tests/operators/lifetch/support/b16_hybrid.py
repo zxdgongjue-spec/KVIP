@@ -4,15 +4,15 @@ import json
 import re
 import uuid
 
-from b16_ccu_probe import ALL_HYBRID, HYBRID_ORDERS, UNIFIED_ORDERS, check_post_headers
-from b16_hybrid_audit import ccu_counts, wave_suffix
-from b16_official import AIV, cases, load_case, pair
+from b16_ccu_probe import ALL_HYBRID, HYBRID_ORDERS, TAIL_ORDERS, UNIFIED_ORDERS, check_post_headers
+from b16_hybrid_audit import ccu_counts, delivery_ranges, wave_suffix
+from b16_official import AIV, cases, load_case, pair, tail_policy
 from b16_pipeline import save_csv
 from reporting import atomic_json
 
 
-def screen_plan(unified=False):
-    arms = (AIV, *(UNIFIED_ORDERS if unified else HYBRID_ORDERS))
+def screen_plan(unified=False, tail=False):
+    arms = (AIV, *(TAIL_ORDERS if tail else UNIFIED_ORDERS if unified else HYBRID_ORDERS))
     lines = []
     for index, case in enumerate(cases()):
         shift = index % len(arms)
@@ -23,7 +23,8 @@ def screen_plan(unified=False):
 def _confirmation_plan(selected):
     lines = []
     unified = any(v in UNIFIED_ORDERS for v in selected.values())
-    for line in screen_plan(unified).splitlines():
+    tail = any(v in TAIL_ORDERS for v in selected.values())
+    for line in screen_plan(unified, tail).splitlines():
         case, *keys = line.split()
         winner = selected[case]
         if winner not in keys or winner == AIV:
@@ -36,7 +37,7 @@ def _confirmation_plan(selected):
 
 def _schedule(folder):
     observed = (folder / "hybrid-ccu").read_text()
-    return screen_plan(observed == screen_plan(True))
+    return screen_plan(observed == screen_plan(True), observed == screen_plan(tail=True))
 
 
 def _check_plan(folder, plan):
@@ -76,12 +77,12 @@ def read_hybrid_transport(log):
     return dict(aiv_jettys=jettys, aiv_tpns=aiv, ccu_tpns=ccu, shared_tpns=len(set(aiv) & set(ccu)))
 
 
-def check_split(proof, key, iterations):
+def check_split(proof, key, iterations, *, case=None):
     counts, tickets = proof["counts"], proof["ticket_counts"]
     if (not isinstance(tickets, list) or any(type(n) is not int for n in tickets)
             or sorted(tickets) != sorted(counts)):
         raise ValueError(f"{key}: invalid FIFO ticket counts")
-    width = ALL_HYBRID[key]
+    width = tail_policy(*cases()[case]) if key in TAIL_ORDERS else ALL_HYBRID[key]
     if type(proof.get("hybrid_tickets")) is not int or proof["hybrid_tickets"] != width:
         raise ValueError(f"{key}: wrong hybrid ticket split")
     selected = ccu_counts(tickets, width)
@@ -127,7 +128,10 @@ def _row(path, key, records):
     row = {name.replace("ccu_", "hybrid_"): value for name, value in row.items()}
     proof = records[key]["evidence"]
     ccu, aiv = proof["ccu_posted"], proof["aiv_posted"]
-    if key in UNIFIED_ORDERS:
+    if key in TAIL_ORDERS:
+        row.update(ccu_policy="dual" if proof["hybrid_tickets"] == 4 else "lead", waves=ccu // 64,
+                   root_worker_waits=records[key]["transport"]["root_worker_waits"])
+    elif key in UNIFIED_ORDERS:
         row.update(ccu_policy=key.rsplit("-", 1)[-1], waves=ccu // 64)
     else:
         row["ccu_tickets_per_four"] = HYBRID_ORDERS[key]
@@ -137,6 +141,8 @@ def _row(path, key, records):
 
 def _rank(row):
     worst = max(row["hybrid_mean_us"] / row["aiv_mean_us"], row["hybrid_p50_us"] / row["aiv_p50_us"])
+    if row["arm"] in TAIL_ORDERS:
+        return worst, row["hybrid_mean_us"], row["hybrid_p50_us"]
     if row["arm"] in UNIFIED_ORDERS:
         return row["hybrid_p50_us"] / row["aiv_p50_us"], row["hybrid_mean_us"], row["ccu_request_pct"]
     return worst, row["hybrid_mean_us"], row["hybrid_p50_us"], row["ccu_tickets_per_four"]
@@ -147,7 +153,8 @@ def _screen(folder):
     identity = None
     plan = _schedule(folder)
     unified = plan == screen_plan(True)
-    policies = UNIFIED_ORDERS if unified else HYBRID_ORDERS
+    tail = plan == screen_plan(tail=True)
+    policies = TAIL_ORDERS if tail else UNIFIED_ORDERS if unified else HYBRID_ORDERS
     for case, keys in _check_plan(folder, plan).items():
         path = folder / case
         records = load_case(path, hybrid_keys=keys)
@@ -171,6 +178,8 @@ def _screen(folder):
                      selected=selected, screening=rows, screen_ids=sorted(ids), identity=identity)
     if unified:
         selection["rule"] = "minimum P50 ratio to AIV, ties by mean then CCU request percentage"
+    if tail:
+        selection["rule"] = "minimum worst mean/P50 ratio to same-case AIV, ties by mean, P50 then flat"
     return selection, inputs
 
 
@@ -185,6 +194,27 @@ def select(folder):
         print(f"HYBRID_SCREEN case={row['case']} arm={row['arm']} ccu_pct={row['ccu_request_pct']:.2f} "
               f"mean/P50_us={row['hybrid_mean_us']:.2f}/{row['hybrid_p50_us']:.2f} "
               f"worst_ratio={row['worst_latency_ratio']:.5f} selected={int(row['selected'])}")
+
+
+def _following(case, evidence, row):
+    follow = evidence.get("following")
+    fields = ("policy", "ticket_counts", "clock", "unit", "origin_cycle", "total_groups")
+    if not follow or any(follow[k] != evidence[k] for k in fields):
+        raise ValueError(f"{case}: missing or mismatched following delivery replay")
+    ranges = delivery_ranges(evidence["ticket_counts"], evidence["policy"])
+    for plane, index in ((evidence, 0), (follow, 2)):
+        if len(plane["groups"]) != len(ranges):
+            raise ValueError(f"{case}: missing delivery ranges")
+        for i, group in enumerate(plane["groups"]):
+            if (group["group"] != i or group["aiv_range"] != ranges[i][index]
+                    or group["ccu_range"] != ranges[i][1]):
+                raise ValueError(f"{case}: wrong sampled FIFO ranges")
+    # These two bounds share a clock and may overlap. Never sum them.
+    for field in ("covered_groups", "overlap_groups", "untrusted_groups", "overlap_lower_bound_ticks"):
+        row["following_" + field] = follow[field]
+    print(f"HYBRID_FOLLOWING case={case} observed_groups={follow['covered_groups']}/{follow['total_groups']} "
+          f"overlap_groups={follow['overlap_groups']} untrusted_groups={follow['untrusted_groups']} "
+          f"overlap_lower_bound_ticks={follow['overlap_lower_bound_ticks']} scope=next_direct_ticket")
 
 
 def compare_hybrid(folder):
@@ -206,12 +236,12 @@ def compare_hybrid(folder):
                 or base["operator"] != identity["baseline"] or records[key]["operator"] != identity["candidate"]
                 or base["evidence"] != inputs[case]):
             raise ValueError(f"{case}: hybrid confirmation does not match screening inputs or binaries")
-        if key in UNIFIED_ORDERS:
+        if key in UNIFIED_ORDERS or key in TAIL_ORDERS:
             if not all("confirm_trace" in records[arm] for arm in (AIV, key)) or "delivery_probe" not in records[key]:
                 raise ValueError(f"{case}: missing independent diagnostics")
             report = records[key]["confirm_trace"]
             evidence = records[key]["delivery_probe"]
-            if (evidence["policy"] != UNIFIED_ORDERS[key] or evidence["total_groups"] != row["batch"]//4
+            if (evidence["policy"] != records[key]["evidence"]["hybrid_tickets"] or evidence["total_groups"] != row["batch"]//4
                     or sorted(evidence["ticket_counts"]) != sorted(base["evidence"]["counts"])):
                 raise ValueError(f"{case}: delivery observation does not match the run")
             row.update(delivery_groups=evidence["total_groups"], covered_groups=evidence["covered_groups"],
@@ -225,6 +255,14 @@ def compare_hybrid(folder):
             print(f"HYBRID_BOUNDS case={case} arm={key} aiv_receipt_tick={row['aiv_receipt_tick']} "
                   f"worker_last_bound_tick={row['worker_last_bound_tick']} join_tick={row['join_tick']} "
                   "scope=separate_profile")
+            if key in TAIL_ORDERS:
+                _following(case, evidence, row)
+                flat, fanin = [item for item in selection["screening"] if item["case"] == case]
+                row.update(fanin_minus_flat_mean_us=fanin["hybrid_mean_us"] - flat["hybrid_mean_us"],
+                           fanin_minus_flat_p50_us=fanin["hybrid_p50_us"] - flat["hybrid_p50_us"])
+                print(f"HYBRID_JOIN case={case} policy={row['ccu_policy']} root_waits={row['root_worker_waits']} "
+                      f"screen_fanin_minus_flat_mean/P50_us={row['fanin_minus_flat_mean_us']:+.2f}/"
+                      f"{row['fanin_minus_flat_p50_us']:+.2f}")
         rows.append(row)
         for arm in (AIV, key):
             if "confirm_trace" in records[arm]:

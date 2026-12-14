@@ -80,3 +80,63 @@ def test_reject_bad_sample_abi_or_out_of_range_words():
     samples[0, 0, 47] = 2
     with pytest.raises(ValueError):
         parse_delivery(4, TICKETS, samples, ORIGIN)
+
+
+@pytest.mark.parametrize("policy,cut,end,next_end", [(4, 64, 128, 320), (5, 128, 320, 409)])
+@pytest.mark.parametrize("batch", [16, 24, 32])
+def test_following_ticket_is_separate_from_prefix_and_next_group(policy, cut, end, next_end, batch):
+    tickets = TICKETS[:4] * (batch // 4)
+    samples = np.zeros((2, batch // 4, 8, 48), dtype=np.int64)
+    for i, (prefix, following) in enumerate(zip(*samples)):
+        # Independent lanes can probe the same CCU suffix concurrently.
+        t = i*100
+        for k in range(8):
+            _observe(prefix[k], t+2*k, t+2*k+1, 0xffff, 1)
+            _observe(following[k], t+2*k+1, t+2*k+2, 3, 1)
+    report = parse_delivery(policy, tickets, samples, ORIGIN)
+    assert report == json.loads(json.dumps(report))
+    following = report.pop("following")
+    assert report == parse_delivery(policy, tickets, samples[0], ORIGIN)
+    assert report["overlap_groups"] == 0
+    assert following["overlap_groups"] == batch//4
+    assert following["overlap_lower_bound_ticks"] == (batch//4)*13
+    for i, (prior, after) in enumerate(zip(report["groups"], following["groups"])):
+        start = i * 444
+        assert prior["aiv_range"] == [start, start+cut]
+        assert prior["ccu_range"] == after["ccu_range"] == [start+cut, start+end]
+        assert after["aiv_range"] == [start+end, start+next_end]
+        assert after["witness_slots"] == [0, 7]
+        assert after["observations"][0]["begin_tick"] == i*100 + 1
+        assert after["observations"][0]["aiv_mask"] == 3
+        assert after["observations"][0]["ccu_mask"] == 1
+
+
+def test_following_empty_short_missing_and_invalid_samples():
+    tickets = [0, 128, 1, 99, 1, 128, 0, 314, 1, 31, 83, 13, 20, 64, 64, 13]
+    samples = np.zeros((2, 4, 8, 48), dtype=np.int64)
+    _observe(samples[1, 0, 0], 1, 2)
+    _observe(samples[1, 0, 1], 4, 6)
+    _observe(samples[1, 3, 0], 8, 9)
+    report = parse_delivery(5, tickets, samples, ORIGIN)
+    assert report["groups"][0]["status"] == "ineligible"
+    after = report["following"]["groups"]
+    assert after[0]["aiv_range"] == [128, 129] and after[0]["ccu_range"] == [0, 128]
+    assert [g["status"] for g in after] == ["untrusted", "ineligible", "ineligible", "missing"]
+    assert after[1]["aiv_range"] == [357, 357]  # Never skip an empty ticket into a later one.
+    samples[1, 3, 7, 47] = 2
+    with pytest.raises(ValueError):
+        parse_delivery(5, tickets, samples, ORIGIN)
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_lost_ccu_word_between_lanes_invalidates_both_witnesses(first):
+    samples = np.zeros((2, 4, 8, 48), dtype=np.int64)
+    _observe(samples[first, 0, 0], 1, 2, ccu=3)
+    _observe(samples[first, 0, 1], 5, 6, ccu=7)
+    _observe(samples[1-first, 0, 0], 7, 8, ccu=6)
+    _observe(samples[1-first, 0, 1], 11, 12, ccu=15)
+    report = parse_delivery(4, TICKETS, samples, ORIGIN)
+    for plane in (report, report["following"]):
+        assert plane["untrusted_groups"] == 1
+        assert plane["groups"][0]["witness_slots"] == []
+        assert plane["overlap_groups"] == plane["overlap_lower_bound_ticks"] == 0

@@ -4,7 +4,7 @@ from numbers import Integral
 
 import numpy as np
 
-from b16_hybrid_audit import ccu_counts
+from b16_hybrid_audit import delivery_ranges
 
 
 def _mask(bits):
@@ -15,13 +15,13 @@ def _mask(bits):
 def _lost(previous, current, count):
     if count >= 16:
         return bool(previous & ~current)
-    # ObserveDelivery repeats some positions for a short prefix. Once a
+    # ObserveDelivery repeats some positions for a short range. Once a
     # word was visible, every subsequent probe of that word must see it.
     seen = {j*(count-1)//15 for j in range(16) if previous & (1 << j)}
     return any(j*(count-1)//15 in seen and not current & (1 << j) for j in range(16))
 
 
-def _observe(group, rows, origin, first, split, end):
+def _observe(group, rows, origin, aiv, ccu):
     observations = []
     errors = []
     for slot, row in enumerate(rows):
@@ -35,16 +35,17 @@ def _observe(group, rows, origin, first, split, end):
         observations.append(dict(slot=slot, begin_tick=begin-origin, end_tick=finish-origin,
                                  aiv_mask=_mask(row[16:32]), ccu_mask=_mask(row[32:])))
 
-    result = dict(group=group, aiv_range=[first, split], ccu_range=[split, end], observations=observations,
-                  eligible=first < split < end, status="missing", errors=errors, witness_slots=[],
+    aiv_count, ccu_count = aiv[1] - aiv[0], ccu[1] - ccu[0]
+    result = dict(group=group, aiv_range=aiv, ccu_range=ccu, observations=observations,
+                  eligible=aiv_count > 0 and ccu_count > 0, status="missing", errors=errors, witness_slots=[],
                   overlap_start_tick=None, overlap_end_tick=None, overlap_lower_bound_ticks=0)
     # One Fetch lane owns each group's snapshots in slot order. A previously
     # visible word must stay visible even if more words arrived in between.
     for previous, current in zip(observations, observations[1:]):
         if previous["end_tick"] > current["begin_tick"]:
             errors.append(f"invalid clock order at slot {current['slot']}")
-        if result["eligible"] and (_lost(previous["aiv_mask"], current["aiv_mask"], split-first)
-                                   or _lost(previous["ccu_mask"], current["ccu_mask"], end-split)):
+        if result["eligible"] and (_lost(previous["aiv_mask"], current["aiv_mask"], aiv_count)
+                                   or _lost(previous["ccu_mask"], current["ccu_mask"], ccu_count)):
             errors.append(f"nonmonotone visibility at slot {current['slot']}")
 
     # The earliest observation of both paths and the last incomplete
@@ -68,9 +69,9 @@ def parse_delivery(policy, tickets, samples, origin):
     """Bound overlap of sampled delivery spans, never concurrent DMA cycles.
 
     The caller checks zero initialization and final nonzero payload words.
-    Ranges are half-open FIFO ordinals, restricted to the sampled prefix and
-    suffix. The common interval starts after both first sightings and ends
-    before both last missing words arrive. Ticks belong to this replay only.
+    Legacy probes sample only the prefix and CCU suffix. Two-plane probes
+    independently compare the next AIV ticket to that same CCU suffix.
+    The planes may overlap in time and their lower bounds cannot be added.
     """
     def integer(value):
         return isinstance(value, Integral) and not isinstance(value, bool)
@@ -79,21 +80,35 @@ def parse_delivery(policy, tickets, samples, origin):
             or not len(tickets) or len(tickets) % 4
             or any(not integer(n) or not 0 <= n <= 8192 for n in tickets)):
         raise ValueError("Invalid hybrid delivery policy, FIFO counts or clock origin")
+    shape = (len(tickets)//4, 8, 48)
     if (not isinstance(samples, np.ndarray) or samples.dtype != np.int64
-            or samples.shape != (len(tickets)//4, 8, 48)
-            or np.any((samples[:, :, 16:] != 0) & (samples[:, :, 16:] != 1))):
+            or samples.shape not in (shape, (2, *shape))
+            or np.any((samples[..., 16:] != 0) & (samples[..., 16:] != 1))):
         raise ValueError("Expected eight pairs of sixteen binary delivery observations per group")
     policy, tickets, origin = int(policy), list(map(int, tickets)), int(origin)
-    cc = ccu_counts(tickets, policy)
-    groups = []
-    first = 0
-    for group, rows in enumerate(samples):
-        base = group*4
-        ticket = base + policy - 4
-        end = first + sum(tickets[base:ticket+1])
-        groups.append(_observe(group, rows, origin, first, end-cc[ticket], end))
-        first += sum(tickets[base:base+4])
+    ranges = delivery_ranges(tickets, policy)
+    prefix = samples if samples.ndim == 3 else samples[0]
+    groups = [_observe(i, prefix[i], origin, aiv, ccu) for i, (aiv, ccu, _) in enumerate(ranges)]
+    if samples.ndim == 3:
+        return _report(policy, tickets, origin, groups)
+    following = [_observe(i, samples[1, i], origin, aiv, ccu) for i, (_, ccu, aiv) in enumerate(ranges)]
+    for a, b in zip(groups, following):
+        # Both lanes sample the exact same CCU positions. A visible word
+        # cannot disappear across disjoint snapshots on opposite lanes.
+        if a["eligible"] and b["eligible"] and any(
+                x["end_tick"] < y["begin_tick"] and x["ccu_mask"] & ~y["ccu_mask"]
+                for earlier, later in ((a, b), (b, a))
+                for x in earlier["observations"] for y in later["observations"]):
+            for group in (a, b):
+                group["errors"].append("nonmonotone CCU visibility across lanes")
+                group.update(status="untrusted", witness_slots=[], overlap_start_tick=None,
+                             overlap_end_tick=None, overlap_lower_bound_ticks=0)
+    result = _report(policy, tickets, origin, groups)
+    result["following"] = _report(policy, tickets, origin, following)
+    return result
 
+
+def _report(policy, tickets, origin, groups):
     # The groups can progress concurrently. Count shared evidence only once.
     spans = sorted((g["overlap_start_tick"], g["overlap_end_tick"]) for g in groups if g["status"] == "overlap")
     total = previous = 0

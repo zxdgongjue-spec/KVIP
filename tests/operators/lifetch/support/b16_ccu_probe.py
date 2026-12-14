@@ -108,7 +108,10 @@ FAST_CCU_ARMS = ("historical-aiv", "ccu-post7-bank896-c16-a15", *FAST_ORDERS)
 PIPELINE_ORDERS = {"ccu-post7-local-c16-a15": 0x731, "ccu-post7-fast448-c16-a15": 0x371}
 HYBRID_ORDERS = {f"ccu-hybrid-t{tickets}": tickets for tickets in (1, 2, 3)}
 UNIFIED_ORDERS = {"ccu-hybrid-dual": 4, "ccu-hybrid-lead": 5}
-ALL_HYBRID = {**HYBRID_ORDERS, **UNIFIED_ORDERS}
+# Both graph layouts start with the same geometry. The official worker
+# resolves the per-case ticket policy before it builds the graph.
+TAIL_ORDERS = {"ccu-hybrid-flat": 4, "ccu-hybrid-fanin": 4}
+ALL_HYBRID = {**HYBRID_ORDERS, **UNIFIED_ORDERS, **TAIL_ORDERS}
 STAGED_ORDERS = {**FAST_ORDERS, **PIPELINE_ORDERS, **dict.fromkeys(ALL_HYBRID, 0x731)}
 POST_ORDERS = {**STREAM_CCU_BLOCKS, **STRIPE_CCU_ORDERS, **BANK_ORDERS, **STAGED_ORDERS}
 POST_TUNING = {**STREAM_CCU_GRID, **STRIPE_CCU_GRID, **BANK_STREAM, **dict.fromkeys(STAGED_ORDERS, (16, 15))}

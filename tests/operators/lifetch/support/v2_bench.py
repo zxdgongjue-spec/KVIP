@@ -1852,13 +1852,15 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                 # only on a second replay, after clearing the free slots.
                 from b16_delivery import parse_delivery
                 from b16_hybrid_audit import inspect_split, verify_delivery_targets
-                samples = torch.zeros((batch // 4, 8, 48), dtype=torch.int64, device=device)
+                samples = torch.zeros((2, batch // 4, 8, 48), dtype=torch.int64, device=device)
                 prior = round_ready[:, 16].cpu().tolist()
                 prior_aiv = read_fetch_queues()
                 debug.zero_()
                 reset()
                 bound_output.view(batch, output_stride, TOKEN_BYTES)[:, max_seeded_slots:].zero_()
-                hybrid_binding[2] = samples.data_ptr()
+                # Bit zero opts in to the following-ticket plane. The
+                # original aligned witness ABI only writes the prefix.
+                hybrid_binding[2] = samples.data_ptr() | 1
                 stream.synchronize()
                 graph.replay()
                 pipeline.synchronize_replay(stream)

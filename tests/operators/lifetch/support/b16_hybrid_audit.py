@@ -17,6 +17,21 @@ def ccu_counts(tickets, policy):
     return [wave_suffix(policy, n) if i % 4 == policy-4 else 0 for i, n in enumerate(tickets)]
 
 
+def delivery_ranges(tickets, policy):
+    """Return the AIV prefix, CCU suffix and immediately following AIV ticket in FIFO ordinals."""
+    if policy not in (4, 5) or not len(tickets) or len(tickets) % 4:
+        raise ValueError("Invalid hybrid delivery geometry")
+    result = []
+    first = 0
+    for base in range(0, len(tickets), 4):
+        ticket = base + policy - 4
+        end = first + sum(tickets[base:ticket+1])
+        cut = end - wave_suffix(policy, tickets[ticket])
+        result.append(([first, cut], [cut, end], [end, end + tickets[ticket+1]]))
+        first += sum(tickets[base:base+4])
+    return result
+
+
 def inspect_split(counts, quota, fifo, stamps, before, issued, iterations):
     batch = len(counts)
     if (batch not in (16, 24, 32) or quota not in (1, 2, 3, 4, 5) or iterations < 1

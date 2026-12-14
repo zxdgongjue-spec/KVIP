@@ -264,6 +264,51 @@ invocation. A warmed serial profiling replay reports LI, LIDU and Fetch in
 microseconds when available. See `diagnostic_summary.log` and the raw
 `v2_timeline.json` in each case.
 
+### Tail latency and worker completion on server 16
+
+In the serving container with physical NPU 1 free, run
+
+```bash
+env -u KVAF_CPU_SERVICE_ADDR bash tests/operators/lifetch/b16_ccu.sh --tail-ccu 1
+```
+
+Keep the nine official shapes, the historical AIV library and the
+64 then 44 + 16 + 4 split. Freeze the FIFO policy selected by the earlier
+KW9Jug screen. Use dual for 5% and for 20% BS24, lead for the other cases.
+Both candidates issue exactly the same wave policy. Each observes its
+own FIFO ticket order and records the actual split.
+
+* **flat** waits on all seven worker events on the MIX caller.
+* **fanin** moves six waits to worker zero after its last mission and
+  optional observation stamp. It records its completion only after these
+  waits. The caller waits once and still depends on all seven workers.
+  The SDK logs `GRAPH_FANIN` once per capture. The total wait count stays
+  the same.
+
+Rotate the three arms, then confirm only the selected topology and AIV in
+reverse relative order in fresh processes. Select by the smaller worst
+mean/P50 latency ratio to AIV. Break ties by mean, P50, then flat.
+`HYBRID_JOIN` gives the screening difference for fanin minus flat.
+`HYBRID_CONFIRM` gives the independent comparison against AIV.
+Only a lower mean and P50 together count as a win.
+
+The following changes apply to both partial-ticket policies, including
+`--unified-ccu`. The two-row score scheduler computes the original tile
+boundaries once per cut. For plain, in-capacity Post, Q0 publishes the
+FIFO while Q1–Q3 install map slices. All four still validate addresses.
+The slot copy moves past the validation vote, so compare complete Post
+durations across revisions. The LIDU end marker now precedes that copy.
+For the last direct pair, a single Jetty may coalesce already-ready work
+up to the remaining per-lane budget and queue capacity. CQ completion
+still covers every WQE in a submitted group.
+
+During the separate delivery replay, one lane samples the direct prefix
+and a second samples the next direct ticket against the same CCU suffix.
+Each records up to eight observations per group during CQ polling.
+`HYBRID_DELIVERY` and `HYBRID_FOLLOWING` report these intervals separately
+in the tail comparison. Their overlap bounds can intersect. Do not add
+them or subtract their timestamps from the independent device trace.
+
 ### Unified AIV and CCU scheduling on server 16
 
 In the serving container, with physical NPU 1 free, run

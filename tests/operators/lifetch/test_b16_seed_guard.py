@@ -130,6 +130,9 @@ def test_bank_publisher_preserves_stripe_sdk_and_prints_bank_command():
     hybrid, test = command("--hybrid-ccu")
     assert hybrid == official
     assert test.endswith('bash "$d/tests/operators/lifetch/b16_ccu.sh" --hybrid-ccu 1')
+    tail, test = command("--tail-ccu")
+    assert tail.replace(" kvaf-ccu-worker-fanin", "") == official
+    assert test.endswith('bash "$d/tests/operators/lifetch/b16_ccu.sh" --tail-ccu 1')
     assert command("--hybrid-ccu", "4")[1].endswith(" --hybrid-ccu 4")
     assert "kvaf-ccu-post-stream kvaf-ccu-post-tune" in patches
     assert line.endswith('bash "$d/tests/operators/lifetch/b16_ccu.sh" --bank-ccu 1')

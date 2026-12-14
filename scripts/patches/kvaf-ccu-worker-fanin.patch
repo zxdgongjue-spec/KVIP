@@ -1,0 +1,142 @@
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/include/ccu_graph_worker_schedule.h b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_graph_worker_schedule.h
+index e416c84..ae95aea 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/include/ccu_graph_worker_schedule.h
++++ b/access_operator/algorithms/get/direct/urma_ccu/include/ccu_graph_worker_schedule.h
+@@ -1,67 +1,102 @@
+ #pragma once
+ 
+ #include <acl/acl.h>
+ #include <cstdint>
+ #include <vector>
+ #include "status.h"
+ 
+ namespace kvaf::ccu {
+ 
+ // In MIX the CCU itself waits on the lease gate. Only striped Post with
+ // independent worker queues may have a separate (fork-only) resolver stream.
+ inline bool ValidMixWorkerSchedule(std::uint32_t workers, bool stripe,
+                                    bool disjoint, bool has_fork_stream) {
+   if (!stripe) return workers == 4U && !disjoint && !has_fork_stream;
+   // Transport initialization also restricts seven lanes to the overlap chain.
+   return disjoint == has_fork_stream && (workers == 4U || ((workers == 6U || workers == 7U) && disjoint));
+ }
+ 
+ inline Status RecordGraphWorkerReady(const std::vector<void*>& events, aclrtStream source) {
+   for (void* event : events) {
+     const auto rc = aclrtRecordEvent(static_cast<aclrtEvent>(event), source);
+     if (rc != ACL_SUCCESS)
+       return Status::DeviceError("aclrtRecordEvent(graph_ready) failed: rc=" + std::to_string(rc));
+   }
+   return Status::OK();
+ }
+ 
+ // Worker m always uses the same transport mission, TPN, CKE/Xn slice and stream.
+ // With disjoint outputs, Stage 1 releases each lane directly. Its own preceding
+ // mission is then the only payload predecessor. The caller still joins every
+ // lane before it can observe this lease as complete.
+ template <class LaunchMission>
+ Status SubmitGraphWorkers(std::uint32_t workers, bool disjoint, aclrtStream caller,
+                           void* worker_zero, const std::vector<void*>& secondary_streams,
+                           const std::vector<void*>& ready, const std::vector<void*>& done,
+-                          LaunchMission launch) {
++                          LaunchMission launch, bool fan_in = false) {
+   const std::uint32_t first = disjoint ? 0U : 1U;
+   if (!workers || secondary_streams.size() < workers - 1U || (disjoint && !worker_zero) ||
+       ready.size() != workers - first || done.size() != ready.size())
+     return Status::InvalidState("incomplete CCU worker graph resources");
++  if (fan_in) {
++    // Reject aliasing before we submit anything. In particular the root
++    // and worker zero must not refer to the same stream.
++    if (!disjoint || workers != 7U || !caller || worker_zero == caller)
++      return Status::InvalidState("Post fan-in requires seven independent worker streams");
++    for (std::uint32_t i = 0; i < workers; ++i) {
++      void* stream = i ? secondary_streams[i - 1U] : worker_zero;
++      if (!stream || stream == caller || !ready[i] || !done[i] || ready[i] == done[i])
++        return Status::InvalidState("incomplete Post fan-in stream or event");
++      for (std::uint32_t j = 0; j < i; ++j) {
++        if (stream == (j ? secondary_streams[j - 1U] : worker_zero) ||
++            ready[i] == ready[j] || ready[i] == done[j] ||
++            done[i] == ready[j] || done[i] == done[j])
++          return Status::InvalidState("aliased Post fan-in stream or event");
++      }
++    }
++  }
+   for (std::uint32_t m = first; m < workers; ++m) {
+     const auto stream = static_cast<aclrtStream>(m ? secondary_streams[m - 1U] : worker_zero);
+     const auto wait = aclrtStreamWaitEvent(stream, static_cast<aclrtEvent>(ready[m - first]));
+     if (wait != ACL_SUCCESS)
+       return Status::DeviceError("aclrtStreamWaitEvent(graph_worker, ready) failed: rc=" +
+                                  std::to_string(wait));
+     auto status = launch(m, stream);
+     if (!status.ok()) return status;
++    // launch() includes the optional per-worker completion stamp. Defer
++    // only the signal, so the stamp still observes worker zero alone.
++    if (fan_in && m == 0U) continue;
+     const auto recorded = aclrtRecordEvent(static_cast<aclrtEvent>(done[m - first]), stream);
+     if (recorded != ACL_SUCCESS)
+       return Status::DeviceError("aclrtRecordEvent(graph_done) failed: rc=" +
+                                  std::to_string(recorded));
+   }
+   if (!disjoint) {
+     auto status = launch(0U, caller);
+     if (!status.ok()) return status;
+   }
++  if (fan_in) {
++    // Each secondary records before zero waits. No worker ever waits on
++    // the root here. After MIX the root consumes just the transitive fence.
++    const auto zero = static_cast<aclrtStream>(worker_zero);
++    for (std::uint32_t i = 1; i < workers; ++i) {
++      const auto rc = aclrtStreamWaitEvent(zero, static_cast<aclrtEvent>(done[i]));
++      if (rc != ACL_SUCCESS)
++        return Status::DeviceError("aclrtStreamWaitEvent(graph_fanin, done) failed: rc=" +
++                                   std::to_string(rc));
++    }
++    const auto rc = aclrtRecordEvent(static_cast<aclrtEvent>(done[0]), zero);
++    if (rc != ACL_SUCCESS)
++      return Status::DeviceError("aclrtRecordEvent(graph_fanin) failed: rc=" + std::to_string(rc));
++  }
+   for (void* event : done) {
+     const auto join = aclrtStreamWaitEvent(caller, static_cast<aclrtEvent>(event));
+     if (join != ACL_SUCCESS)
+       return Status::DeviceError("aclrtStreamWaitEvent(graph_caller, done) failed: rc=" +
+                                  std::to_string(join));
++    if (fan_in) break;
+   }
+   return Status::OK();
+ }
+ 
+ }  // namespace kvaf::ccu
+diff --git a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
+index 7116c98..f99c797 100644
+--- a/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
++++ b/access_operator/algorithms/get/direct/urma_ccu/src/ccu_batch_get_executor.cc
+@@ -2165,6 +2165,11 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+ 
+   const bool disjoint = node->disjoint_worker_lookahead;
+   const bool chain = transport_.post_chain_enabled();
++  const char* fan_in_env = std::getenv("KVAF_CCU_POST_FANIN");
++  if (fan_in_env && std::strcmp(fan_in_env, "0") && std::strcmp(fan_in_env, "1"))
++    return Status::InvalidArgument("KVAF_CCU_POST_FANIN must be 0 or 1");
++  const bool fan_in = chain && disjoint && worker_count == 7U && fan_in_env &&
++                      std::strcmp(fan_in_env, "1") == 0;
+   const auto bind_mix = [&]() {
+     // The caller installs each immutable binding once and clears all gates
+     // before the replay fork. No per-replay host transfer is required.
+@@ -2321,7 +2326,7 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+       return LaunchAivCycleStamp(rargs.sync_hbm + slot * sizeof(CcuResolveSyncSlot), stream);
+     }
+     return status;
+-  });
++  }, fan_in);
+   if (!s.ok()) return s;
+ 
+   if (pipelined) {
+@@ -2354,6 +2359,8 @@ Status CcuBatchGetExecutor::ExecuteGraph(CcuGraphNodeResources* node,
+       }
+       std::fprintf(stderr, "[KVAF_CCU] GRAPH_CHAIN leases=%u missions=%u joins=1 profile=%u\n",
+                    groups, worker_count, unsigned(profiling_enabled_));
++      if (fan_in)
++        std::fprintf(stderr, "[KVAF_CCU] GRAPH_FANIN workers=7 root_waits=1\n");
+     }
+   }
+   node->profile_enabled = profiling_enabled_;

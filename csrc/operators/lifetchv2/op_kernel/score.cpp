@@ -130,17 +130,31 @@ extern "C" __global__ __aicore__ void lifetch_v2(
             const uint32_t bias = lifetchv2::ScoreAlignmentBias(round);
             if (core >= scoreCores) break;
             const uint32_t cut = (core + lifetchv2::ScoreCoreShift(round, scoreCores)) % scoreCores;
-            uint32_t lengths[lifetchv2::kMaxBatch];
             lifetchv2::ScoreRow rows[lifetchv2::kMaxBatch];
             const uint32_t count = schedule.RowCount(round);
             const uint32_t first = schedule.FirstRow(round);
-            for (uint32_t i = 0; i < count; ++i) {
-                lengths[i] = Shorter(keyLengths[first + i], history);
+#if defined(LIFETCH_V2_MIX_CCU)
+            const bool pairedScore = hybridTickets >= 4;
+#else
+            constexpr bool pairedScore = false;
+#endif
+            lifetchv2::ScorePair pair{};
+            uint64_t total = 0;
+            if (pairedScore) {
+                pair.Plan(first, Shorter(keyLengths[first], history), Shorter(keyLengths[first + 1], history),
+                          scoreCores, cut, rows);
+            } else {
+                uint32_t lengths[lifetchv2::kMaxBatch];
+                for (uint32_t i = 0; i < count; ++i) {
+                    lengths[i] = Shorter(keyLengths[first + i], history);
+                }
+                total = lifetchv2::OrderScoreRows(schedule, round, lengths, rows);
             }
-            const uint64_t total = lifetchv2::OrderScoreRows(schedule, round, lengths, rows);
             for (uint32_t i = 0; i < count; ++i) {
-                const uint32_t begin = lifetchv2::ScoreBoundary(total, scoreCores, cut, rows[i], bias);
-                const uint32_t end = lifetchv2::ScoreBoundary(total, scoreCores, cut + 1, rows[i], bias);
+                const uint32_t begin = pairedScore ? pair.Boundary(pair.lo, rows[i]) :
+                    lifetchv2::ScoreBoundary(total, scoreCores, cut, rows[i], bias);
+                const uint32_t end = pairedScore ? pair.Boundary(pair.hi, rows[i]) :
+                    lifetchv2::ScoreBoundary(total, scoreCores, cut + 1, rows[i], bias);
                 if (begin == end) continue;
                 uint64_t scoreBegin = 0;
                 if ASCEND_IS_AIV {

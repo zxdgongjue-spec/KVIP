@@ -9,8 +9,8 @@ from pathlib import Path
 import re
 import subprocess
 
-from b16_ccu_probe import (HISTORICAL, ALL_HYBRID, PIPELINE_ORDERS, Probe, check_post_headers, prepare_audit, read_ccu_ready,
-                           read_graph_order, run_case)
+from b16_ccu_probe import (HISTORICAL, ALL_HYBRID, PIPELINE_ORDERS, TAIL_ORDERS, Probe, check_post_headers, prepare_audit,
+                           read_ccu_ready, read_graph_order, run_case)
 from reporting import atomic_json, timing_summary
 from workloads import QUERIES, ROOT, TOKEN_BYTES, TOPK, configuration
 
@@ -42,7 +42,7 @@ def plan(pipeline=False):
                    for i, case in enumerate(cases()))
 
 
-def prepare(folder, pipeline=False, *, hybrid=False, unified=False):
+def prepare(folder, pipeline=False, *, hybrid=False, unified=False, tail=False):
     directory = folder / "operators"
     rev = prepare_audit(directory, targeted=True, fast_ccu=True)
     repo = directory / "history.git"
@@ -56,14 +56,20 @@ def prepare(folder, pipeline=False, *, hybrid=False, unified=False):
     if (tuple(cfg.batches), tuple(cfg.miss_percent), cfg.batch_per_round, cfg.fetch_aiv_count) != (
             (16, 24, 32), (5, 10, 20), 2, 4):
         raise ValueError("Unsupported main benchmark geometry")
-    if hybrid or unified:
+    if hybrid or unified or tail:
         from b16_hybrid import screen_plan
-        (folder / "hybrid-ccu").write_text(screen_plan(unified))
+        (folder / "hybrid-ccu").write_text(screen_plan(unified, tail))
     else:
         (folder / ("pipeline-ccu" if pipeline else "official-ccu")).write_text(plan(pipeline))
     print(f"OFFICIAL main={MAIN} current={rev} cases={len(cases())} input={cfg.input} "
           f"batches={cfg.batches} miss_pct={cfg.miss_percent} warmup={cfg.warmup} samples={cfg.iterations} "
           f"rows_per_round={cfg.batch_per_round} seed={cfg.seed} history={cfg.history} resident={cfg.resident}")
+
+
+def tail_policy(batch, miss):
+    # Frozen before this sweep from KW9Jug screening. Compare only the
+    # join topology on each shape, with identical W64 ownership.
+    return 4 if miss == 5 or (miss == 20 and batch == 24) else 5
 
 
 def configure(arm, batch):
@@ -84,6 +90,8 @@ def configure(arm, batch):
                           KVAF_CCU_PIPELINE_PRIME_WAVES=str(probe.prime_waves), KVAF_CCU_WORKERS=str(probe.ccu_workers),
                           KVAF_CCU_WAVE_READS=str(probe.wave_reads), KVAF_CCU_SQ_WQE_BLOCKS=str(probe.sq_wqe_blocks),
                           KVAF_CCU_POST_STRIPE="1", KVAF_CCU_POST_GROUPS=str(batch // 4))
+    if arm == "ccu-hybrid-fanin":
+        os.environ["KVAF_CCU_POST_FANIN"] = "1"
     return probe
 
 
@@ -104,6 +112,13 @@ def read_transport(log, key, batch, card, profile=False, *, hybrid_confirm=False
     if key in ALL_HYBRID:
         from b16_hybrid import read_hybrid_transport
         transport["hybrid"] = read_hybrid_transport(log)
+    if key in TAIL_ORDERS:
+        fences = [line for line in log.read_text(errors="replace").splitlines()
+                  if line.startswith("[KVAF_CCU] GRAPH_FANIN")]
+        expected = (1 + int(hybrid_confirm)) if key == "ccu-hybrid-fanin" else 0
+        if fences != ["[KVAF_CCU] GRAPH_FANIN workers=7 root_waits=1"] * expected:
+            raise ValueError(f"{key}: unexpected graph fan-in evidence")
+        transport["root_worker_waits"] = 1 if expected else 7
     return transport
 
 
@@ -125,6 +140,8 @@ def run_worker(args, library, source, harness):
         from b16_hybrid import trial
         marker = trial(root, case, key)
     probe = configure(args.arm, batch)
+    if key in TAIL_ORDERS:
+        probe.hybrid_tickets = tail_policy(batch, miss)
     probe.official_profile = pipeline
     probe.hybrid_suite = hybrid
     probe.hybrid_confirm = hybrid and marker["phase"] == "confirm"
@@ -209,7 +226,7 @@ def validate(record, case, key):
             raise ValueError(f"{case}: invalid AIV completion count")
     elif key in ALL_HYBRID:
         from b16_hybrid import check_split
-        check_split(proof, key, cfg.iterations)
+        check_split(proof, key, cfg.iterations, case=case)
     else:
         if proof["aiv_posted"] != 0:
             raise ValueError(f"{case}: unexpected AIV fetch")
@@ -330,6 +347,7 @@ def main():
             modes.add_argument("--pipeline", action="store_true")
             modes.add_argument("--hybrid", action="store_true")
             modes.add_argument("--unified", action="store_true")
+            modes.add_argument("--tail", action="store_true")
     worker = commands.add_parser("run")
     worker.add_argument("--arm", required=True, choices=("aiv", CCU, *PIPELINE_ORDERS, *ALL_HYBRID))
     worker.add_argument("--historical", action="store_true")
@@ -340,7 +358,7 @@ def main():
     worker.set_defaults(post_ccu=True, cpu_pull_seed=True, device=0)
     args = parser.parse_args()
     if args.action == "prepare":
-        prepare(args.folder, args.pipeline, hybrid=args.hybrid, unified=args.unified)
+        prepare(args.folder, args.pipeline, hybrid=args.hybrid, unified=args.unified, tail=args.tail)
     elif args.action == "select":
         from b16_hybrid import select
         select(args.folder)
