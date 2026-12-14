@@ -242,6 +242,58 @@ def test_post_chain_one_shared_join_and_zero_intermediate_stamps(aligned, worker
         check()
 
 
+@pytest.mark.parametrize("batch", (16, 24, 32))
+@pytest.mark.parametrize("alignment", (0, 448, 896))
+def test_paired_score_rounds_use_real_header_stamps_and_one_chain_join(batch, alignment):
+    groups = batch // 4
+    trace = np.pad(np.tile(post_trace(), (groups, 1, 1)), ((0, 0), (0, 0), (0, 7)))
+    trace[:, :, 13:15] = trace[:, :, 3:5]
+    counts = [125] * batch
+    releases = [201 + 10 * i for i in range(groups)]
+    commits = trace[:, :, 14].copy()
+    commits[3::4, 2] = releases
+    trace[3::4, 2, 4] = commits[3::4, 2] + 1
+    trace[3::4, 2, 6] = commits[3::4, 2] + 2
+    profiles = []
+    # Official local mode issues all 500 reads. The aligned modes carry
+    # short tails, and can even publish zero reads for individual groups.
+    width = alignment or 1
+    cuts = [500*i // width * width for i in range(groups)] + [sum(counts)]
+    for i, start in enumerate(releases):
+        issued = cuts[i+1] - cuts[i]
+        p = ccu_profile(start, start + 5, 400 if i == groups-1 else start + 5, issued)
+        p[0]["ccu"].update(missions=min((issued+63)//64, 7), reads_per_mission=64)
+        profiles.append((4*i, 4*i+4, p))
+
+    def decode(size=2):
+        return diagnostic_report(trace, counts, size, 0.8, ccu_profiles=profiles, round_release_ticks=releases,
+                                 resolver_lookahead=True, worker_lookahead=True, mix_ccu=True, post_ccu=True,
+                                 post_stripe=True, post_chain=True, ccu_workers=7, post_aligned=bool(alignment),
+                                 post_alignment=alignment, post_prefetch=True, post_commit_stamps=commits,
+                                 post_ub_packed=np.ones_like(commits), score_shards=_shards(trace),
+                                 gather_stamps=trace[:, 1, 3:5], paired=True)
+
+    report = decode()
+    assert len(report["rounds"]) == 2 * groups
+    assert len(report["get_nodes"]) == groups
+    assert len([e for e in report["device_events"] if e["stage"] == "post_descriptor"]) == batch * 4
+    for i, node in enumerate(report["get_nodes"]):
+        assert node["get_start_tick"] == node["round_release_tick"] == releases[i] - 100
+        assert node["resolver_stage1_end_tick"] == releases[i] + 5 - 100
+        assert node["get_done_tick"] == 300 and node["join_scope"] == "chain"
+        assert node["gathered_reads"] == 500
+        assert (node["request_begin"], node["request_end"]) == (cuts[i], cuts[i+1])
+    with pytest.raises(ValueError, match="Paired Post"):
+        decode(4)
+    profiles[-2][2][0]["ccu"]["device_ccu_cycles"] = 5
+    with pytest.raises(ValueError, match="intermediate completion"):
+        decode()
+    profiles[-2][2][0]["ccu"]["device_ccu_cycles"] = 0
+    profiles[-1][2][0]["ccu"]["device_ccu_cycles"] = 0
+    with pytest.raises(ValueError, match="resolver/consumer"):
+        decode()
+
+
 def test_ccu_chunk_observes_later_producer_and_join_bound(capsys):
     profiles = [(0, 2, ccu_profile(146, 158, 200, 9)), (2, 4, ccu_profile(205, 214, 220, 4))]
     r = diagnostic_report(post_trace(), [1, 8, 4, 0], 2, 1.1, ccu_profiles=profiles)

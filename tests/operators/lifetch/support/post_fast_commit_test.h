@@ -36,7 +36,10 @@ inline void CheckFastCommit() {
                    bool last, unsigned errors, bool traced, bool race,
                    unsigned policy = lifetch_stripe::rotate128, bool secondHalfLast = false) {
         a.sequence = lifetch_stripe::orderTag | policy;
-        const unsigned width = policy == 0x331 ? 128 : 896;
+        const unsigned width = policy == 0x331 ? 128 : policy == 0x371 ? 448 : 896;
+        const bool local = policy == 0x731;
+        const unsigned split = counts[0] + counts[1];
+        assert(!local || (last && !incoming));
         const uint64_t seq = status[1];
         std::array<uint32_t, 4 * kStateWords> state{};
         std::array<uint64_t, 8 + 2 * 896> carry{};
@@ -77,21 +80,26 @@ inline void CheckFastCommit() {
                 warpInputs = shuffle;
                 auto scratch = queries[i].scratch;
                 for (unsigned r = 0; r < i / 4; ++r) scratch[9] += counts[r];
-                scratch[10] = total;
+                scratch[10] = local && i < 8 ? split : total;
                 scratch[11] = incoming;
-                scratch[12] = issued;
+                scratch[12] = local && i < 8 ? split : issued;
                 scratch[14] = cursor;
+                scratch[15] = split;
                 if (race) start.wait();
                 else queries[i].start.wait();
-                if (!i) {
+                if (i == (local ? 8U : 0U)) {
                     for (unsigned t = 0; t < 56; ++t) StageHeader(&a, issued, cursor, last, t, policy);
+                    if (local) for (unsigned t = 0; t < 256; ++t)
+                        LocalContinuation(layout, desc.data(), split, issued, t);
                 }
                 const unsigned first = incoming + scratch[9], count = counts[i / 4];
                 const unsigned begin = i ? first + count * (i % 4) / 4 : 0;
                 const unsigned end = first + count * (i % 4 + 1) / 4;
-                for (unsigned j = begin; j < end; ++j)
-                    WriteStripePair(layout, desc.data(), next, issued, j, base + j, base + j + 65536,
-                                    policy, cursor);
+                for (unsigned j = begin; j < end; ++j) {
+                    if (local) WriteLocalPair(layout, desc.data(), split, scratch[12], j, base + j, base + j + 65536);
+                    else WriteStripePair(layout, desc.data(), next, issued, j, base + j, base + j + 65536,
+                                         policy, cursor);
+                }
                 commit(i);
             });
         }
@@ -122,7 +130,8 @@ inline void CheckFastCommit() {
         }
         // Only gate 1 authorizes GET. At gate 2 the entire first-wave
         // snapshot must already be usable, while status is still stale.
-        const uint64_t pending = issued && !errors ? 2 : 0;
+        const bool repair = local && split > issued - issued % 64;
+        const uint64_t pending = issued && !errors && !repair ? 2 : 0;
         assert(gate == pending && !ready[0] && status[1] == seq);
         const std::vector<uint64_t> snapshot(desc.begin(), desc.begin() + head);
         unsigned active = 0, reads = 0;
@@ -165,6 +174,32 @@ inline void CheckFastCommit() {
         if (errors) {
             for (unsigned i = 0; i < 56; ++i) assert(!desc[i / 8 * kPrologue + i % 8]);
         } else assert(std::equal(snapshot.begin(), snapshot.end(), desc.begin()));
+        if (local && !errors) {
+            // Only one stripe can contain the boundary between halves.
+            // Derive ownership independently of the descriptor writer.
+            auto owners = ExpectedOwners(7, issued, policy);
+            const unsigned crossing = split - split % 448;
+            if (split % 448)
+                for (unsigned j = crossing; j < std::min(crossing + 448, issued); ++j)
+                    owners[j] = j / 64 % 7;
+            unsigned offset[7]{};
+            for (unsigned j = 0; j < issued; ++j) {
+                const unsigned w = owners[j], n = desc[w * kPrologue + 6];
+                assert(n == layout.Count(issued, w));
+                const unsigned word = layout.Pair(w, n, offset[w]++);
+                assert(desc.at(word + 1) == base + j && desc.at(word) == base + j + 65536);
+            }
+            for (unsigned w = 0; w < 7; ++w) {
+                const unsigned n = offset[w];
+                assert(desc[w * kPrologue + 6] == n);
+                for (unsigned k = 0; k < n / 64; ++k)
+                    assert(desc.at(layout.FullBase(w, k) + 128) == (k + 1 < n / 64));
+                for (unsigned k = 0; k < n % 64 / 16; ++k)
+                    assert(desc.at(layout.Body(w) + layout.sub + 33 * k + 32) == (k + 1 < n % 64 / 16));
+                if (n % 16) for (unsigned k = 0; k < 4; ++k)
+                    assert(desc.at(layout.Body(w) + layout.rem + 30 + k) == ((n >> k) & 1U));
+            }
+        }
         if (next) {
             assert(carry[0] == (errors ? UINT64_MAX : combined - issued));
             const unsigned expected = policy == 0x331 ? (cursor + issued / 128 + 3) % 7 : 0;
@@ -197,6 +232,19 @@ inline void CheckFastCommit() {
     run({0,0,896,895}, 0, 0, false, 0, true, false, 0x3b1, true);
     run({}, 895, 0, true, 0, false, false, 0x3b1, true);
     run({0,0,900,901}, 0, 0, false, 1U << 1, true, false, 0x3b1, true);
+    run({120,166,145,137}, 0, 0, false, 0, false, false, 0x371);
+    run({120,166,145,137}, 447, 0, false, 0, true, true, 0x371);
+    run({120,166,145,137}, 447, 0, true, 0, true, false, 0x371, true);
+    for (const auto& sizes : {std::array<unsigned, 4>{}, {0,0,1024,543}, {5,0,0,0}, {0,63,0,0},
+         {16,17,1,29}, {15,16,0,33}, {448,0,13,1}, {511,0,1,0}, {449,0,63,123},
+         {185,73,130,143}, {259,275,270,237}, {415,621,613,475}, {1280,163,1714,39},
+         {8191,8192,0,0}, {8192,8192,8192,8192}}) {
+        run(sizes, 0, 0, true, 0, true, false, 0x731);
+        run(sizes, 0, 0, true, 0, false, false, 0x731, true);
+    }
+    run({187, 952, 1736, 31}, 0, 0, true, 0, true, true, 0x731);
+    run({0, 33, 0, 6}, 0, 0, true, 1U << 15, true, false, 0x731);
+    run({111, 4096, 888, 7}, 0, 0, true, 1U << 1, false, false, 0x731, true);
     run({}, 0, 0, false, 0, false, true);
     run({}, 127, 2, false, 0, true, false);
     run({}, 127, 4, true, 0, false, true);

@@ -406,6 +406,8 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
         const bool early = stripe && lifetch_stripe::EarlyPostTag(ccu->sequence);
         const bool staged = early && lifetch_stripe::StagedPostTag(ccu->sequence) &&
                             ccu->worker_count == 7 && leases.Rows(n) == 4 && groups == 4 && roundExports;
+        const bool directLocal = staged && ccu->sequence ==
+            (lifetch_stripe::orderTag | lifetch_stripe::stagedLocal);
         // Only BuildFollowerRow consumes Q1's private binding copy. The
         // striped path reads the live binding directly in the SIMT call.
         if (early) planQuery = 0;
@@ -436,7 +438,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             !plan.preResolved && (ccu->worker_count == 6 || ccu->worker_count == 7);
         uint64_t prevCarry = 0, nextCarry = 0;
         bool badCarry = false;
-        if (ccu && plan.aligned) {
+        if (ccu && plan.aligned && !directLocal) {
             // The ordinary eager launch only exports gather columns. Never
             // read the extension there or on the seven-word legacy binding.
             const auto aligned = reinterpret_cast<const __gm__ AlignedGatherBindings*>(gather);
@@ -585,7 +587,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             // post[4096..6144), disjoint from this lane's slot scratch.
             static_assert(post_pack::tokenOffset == 2 * kTopK);
             static_assert((ScoreTopK::kChunk + kTopK) * sizeof(uint16_t) >= 2 * kTopK * sizeof(uint64_t));
-            const bool packAddresses = staged && fastPublish && plan.aligned && !badCarry &&
+            const bool packAddresses = staged && fastPublish && (plan.aligned != directLocal) && !badCarry &&
                 exportOnly && !modelRows && !pages && !ddrTokenStride && !status && tokenBytes == 656 &&
                 plan.sourcePages >= (length + 127) / 128;
             bool usedPacked = false;
@@ -643,9 +645,9 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             bool parallelPost = false;
 #if defined(LIFETCH_V2_MIX_CCU)
             uint32_t stripeFirst = 0;
-            if ((leases.paired && (!staged || ccu->sequence !=
-                    (lifetch_stripe::orderTag | lifetch_stripe::staged896))) ||
-                (staged && !plan.aligned) ||
+            if ((leases.paired && (!staged || ccu->sequence ==
+                    (lifetch_stripe::orderTag | lifetch_stripe::rotate128))) ||
+                (staged && plan.aligned == directLocal) ||
                 (early && (!fastPublish || badCarry || !exportOnly || modelRows || pages || ddrTokenStride ||
                           !roundExports || ccu->worker_count != 7)))
                 status |= uint32_t(LiduStatus::InvalidTransportAddress);

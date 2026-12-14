@@ -15,12 +15,13 @@ void CheckPacketOrder() {
     constexpr uint32_t width = 7 * 64, capacity = 4 * 8192;
     constexpr uint64_t tag = 0x504f535400000000ULL;
     assert(OrderBlock(0, 7, 4) == 0 && OrderBlock(tag, 7, 4) == UINT32_MAX);
-    for (uint32_t order = 0; order < 1024; ++order) {
+    for (uint32_t order = 0; order < 2048; ++order) {
         const bool early = order == 305 || order == 369 || order == 433 || order == 497 ||
-                           order == 0x331 || order == 0x3b1;
+                           order == 0x331 || order == 0x371 || order == 0x3b1 || order == 0x731;
         const bool full = order == 49 || order == 113 || order == 177 || order == 241 || early;
         const bool supported = order == 1 || order == 8 || order == 17 || order == 33 || full;
-        const uint32_t n = order == 113 || order == 369 ? 448 : order == 177 || order == 433 || order == 0x3b1 ? 896 :
+        const uint32_t n = order == 113 || order == 369 || order == 0x371 ? 448 :
+            order == 177 || order == 433 || order == 0x3b1 ? 896 :
             order == 241 || order == 497 ? 64 : order == 0x331 ? 128 : 0;
         assert(OrderBlock(tag | order, 7, 4) == (supported ? order : UINT32_MAX));
         assert(EarlyPostTag(tag | order) == early && FullPostTag(tag | order) == full);

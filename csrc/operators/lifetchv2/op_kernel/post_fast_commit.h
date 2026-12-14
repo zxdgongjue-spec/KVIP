@@ -37,6 +37,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(64) inline void FastCommit(
     __ubuf__ uint32_t* scratch, uint64_t start, uint64_t nextCarry, uint32_t usedPacked) {
     using namespace lifetchv2;
     const uint32_t tid = AscendC::Simt::GetThreadIdx();
+    const uint32_t order = uint32_t(a->sequence);
     auto desc = reinterpret_cast<__gm__ uint64_t*>(a->desc_hbm_base);
     auto gate = reinterpret_cast<__gm__ uint64_t*>(a->desc_hbm_base + a->desc_hbm_bytes);
     if (!tid) {
@@ -61,18 +62,31 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(64) inline void FastCommit(
             scratch[0] = election;
             // Only the winning AIV may offer the immutable prologue. The
             // new CCU image can DMA it, but cannot issue a READ until kFinal.
-            if (election == 15U && scratch[12]) {
-                asc_threadfence();
-                asc_stwt(gate, kPrefetch);
-                asc_threadfence();
+            if (election == 15U) {
+                // An early row knew only the first half's count. Row 3
+                // published its immutable prefix before the group vote.
+                const bool local = order == lifetch_stripe::stagedLocal;
+                if (local && row < 2) {
+                    auto last = state + 3 * kStateWords + kGatherPrefixLine * kPostWords;
+                    const uint32_t total = asc_ldcg(last + ExportFirst) + asc_ldcg(last + ExportCount);
+                    scratch[10] = total;
+                    scratch[12] = total;
+                }
+                const bool relocate = local && scratch[15] > scratch[12] / kWave * kWave;
+                if (!relocate && scratch[12]) {
+                    asc_threadfence();
+                    asc_stwt(gate, kPrefetch);
+                    asc_threadfence();
+                }
             }
         }
     }
     asc_syncthreads();
     if (!scratch[0]) return;
     const bool failed = scratch[0] & kFailedVote;
-    const uint32_t order = uint32_t(a->sequence);
     const uint32_t issued = failed ? 0 : scratch[12];
+    if (!failed && order == lifetch_stripe::stagedLocal && scratch[15] > issued / kWave * kWave)
+        FinishLocalTail(desc, scratch[15], issued, tid);
     // No successful writer changes any header byte after kPrefetch.
     // Error paths have not offered a prologue and must scrub stale heads.
     if (failed && tid < 56) asc_stwt(desc + tid / 8 * kPrologue + tid % 8, uint64_t{0});

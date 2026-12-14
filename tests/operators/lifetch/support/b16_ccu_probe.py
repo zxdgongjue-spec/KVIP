@@ -105,10 +105,12 @@ BANK_CCU_ARMS = (*TARGETED_ARMS[:3], *BANK_CCU_PREFILLED)
 FAST_CCU_PATCH = "kvaf-ccu-post-prefetch"
 FAST_ORDERS = {"ccu-post7-fast896-c16-a15": 0x3B1, "ccu-post7-fast128-c16-a15": 0x331}
 FAST_CCU_ARMS = ("historical-aiv", "ccu-post7-bank896-c16-a15", *FAST_ORDERS)
-POST_ORDERS = {**STREAM_CCU_BLOCKS, **STRIPE_CCU_ORDERS, **BANK_ORDERS, **FAST_ORDERS}
-POST_TUNING = {**STREAM_CCU_GRID, **STRIPE_CCU_GRID, **BANK_STREAM, **dict.fromkeys(FAST_ORDERS, (16, 15))}
+PIPELINE_ORDERS = {"ccu-post7-local-c16-a15": 0x731, "ccu-post7-fast448-c16-a15": 0x371}
+STAGED_ORDERS = {**FAST_ORDERS, **PIPELINE_ORDERS}
+POST_ORDERS = {**STREAM_CCU_BLOCKS, **STRIPE_CCU_ORDERS, **BANK_ORDERS, **STAGED_ORDERS}
+POST_TUNING = {**STREAM_CCU_GRID, **STRIPE_CCU_GRID, **BANK_STREAM, **dict.fromkeys(STAGED_ORDERS, (16, 15))}
 POST_OPTIMIZED_CHAINS = (*FLOW_CCU_CANDIDATES, *SCALE_CCU_CANDIDATES, *STREAM_CCU_CANDIDATES,
-                         *STRIPE_CCU_ORDERS, *BANK_ORDERS, *FAST_ORDERS)
+                         *STRIPE_CCU_ORDERS, *BANK_ORDERS, *STAGED_ORDERS)
 FOCUSED_SUITES = {"targeted": TARGETED_ARMS, "split-first": SPLIT_FIRST_ARMS,
                   "mix-ccu": MIX_CCU_ARMS, "post-ccu": POST_CCU_ARMS, "flow-ccu": FLOW_CCU_ARMS,
                   "scale-ccu": SCALE_CCU_ARMS, "stream-ccu": STREAM_CCU_ARMS, "stripe-ccu": STRIPE_CCU_ARMS,
@@ -121,17 +123,17 @@ def post_alignment_for_order(order):
     if type(order) is int:
         if order == 0x331:
             return 128
-        if order in (0, 1, 8, 17, 33, 49, 0x131):
+        if order in (0, 1, 8, 17, 33, 49, 0x131, 0x731):
             return 0
-        if order in (0x71, 0xB1, 0xF1, 0x171, 0x1B1, 0x1F1, 0x3B1):
+        if order in (0x71, 0xB1, 0xF1, 0x171, 0x1B1, 0x1F1, 0x371, 0x3B1):
             return {0x71: 448, 0xB1: 896, 0xF1: 64}[order & 255]
     raise ValueError(f"Invalid Post order {order}")
 
 
-def post_partitions(counts, alignment=384):
+def post_partitions(counts, alignment=384, *, local=False):
     """Keep the public ledger intact and carry only a short suffix between leases."""
-    if (len(counts) != 20 and not (alignment == 896 and len(counts) in (16, 24, 32))) or any(n < 0 for n in counts):
-        raise ValueError("Expected twenty Post row counts or an official 896-aligned batch")
+    if (len(counts) != 20 and not ((alignment in (448, 896) or local) and len(counts) in (16, 24, 32))) or any(n < 0 for n in counts):
+        raise ValueError("Expected twenty Post row counts or an official batch")
     if type(alignment) is not int or alignment not in (64, 128, 384, 448, 896):
         raise ValueError("Invalid Post alignment")
     stride = alignment
@@ -148,7 +150,7 @@ def check_post_headers(groups, previous, counts, aligned, workers=6, stripe_bloc
     width = post_alignment_for_order(stripe_block) if stripe_block is not None else 0
     if workers not in (6, 7) or (workers == 7 and bool(width) != aligned):
         raise ValueError("Invalid worker count for Post CCU publication")
-    lengths = post_partitions(counts, width or 384)["aligned" if aligned else "rows"]
+    lengths = post_partitions(counts, width or 384, local=stripe_block == 0x731)["aligned" if aligned else "rows"]
     if not isinstance(groups, list) or len(groups) != len(lengths):
         raise ValueError("Missing Post CCU group headers")
     for i, (group, length) in enumerate(zip(groups, lengths)):
@@ -261,21 +263,21 @@ class Probe:
         self.split_first = arm in ("ccu-split-first4", "ccu-split-first4-rolling")
         self.post_stripe = arm in (*POST_CCU_STRIPED, *POST_OPTIMIZED_CHAINS)
         self.post_chain = arm in (*POST_CCU_CHAIN, *POST_OPTIMIZED_CHAINS)
-        self.post_overlap = arm in (*SCALE_CCU_PREFILLED, *STREAM_CCU_CANDIDATES, *STRIPE_CCU_ORDERS, *BANK_ORDERS, *FAST_ORDERS,
+        self.post_overlap = arm in (*SCALE_CCU_PREFILLED, *STREAM_CCU_CANDIDATES, *STRIPE_CCU_ORDERS, *BANK_ORDERS, *STAGED_ORDERS,
                                     "ccu-post6-flow", "ccu-post6-credit16")
         self.post_gsa8 = arm in ("ccu-post6-gsa8", "ccu-post6-flow", "ccu-post6-credit16")
         self.flow_suite = False
         self.scale_suite = False
         self.stream_suite = False
         self.fast_suite = False
-        self.post_prefetch = arm in FAST_ORDERS
+        self.post_prefetch = arm in STAGED_ORDERS
         self.post_stream = arm in STREAM_CCU_CARRY or arm in POST_TUNING
         self.post_credit, self.post_ahead = POST_TUNING.get(arm, (16, 0))
         self.stripe_block = POST_ORDERS.get(arm, 0)
-        self.direct_join = arm in STRIPE_JOIN_ORDERS or arm in BANK_ORDERS or arm in FAST_ORDERS
+        self.direct_join = arm in STRIPE_JOIN_ORDERS or arm in BANK_ORDERS or arm in STAGED_ORDERS
         self.post_pivot = arm == "ccu-post7-pivot"
         self.post_rotate = arm in ("ccu-post6-rotate", "ccu-post6-balance", "ccu-post7-pivot",
-                                   *STREAM_CCU_PREFILLED, *STRIPE_CCU_ORDERS, *BANK_ORDERS, *FAST_ORDERS)
+                                   *STREAM_CCU_PREFILLED, *STRIPE_CCU_ORDERS, *BANK_ORDERS, *STAGED_ORDERS)
         self.combined_reset = self.post_chain and arm != "ccu-post6-chain"
         self.prefilled = arm in POST_CCU_PREFILLED
         self.prefill_whole = arm == POST_CCU_PREFILLED[0]
@@ -296,7 +298,7 @@ class Probe:
                                         "ccu-post4-stream", *POST_CCU_SIX, *POST_OPTIMIZED_CHAINS)
         wide = arm == "ccu-early-worker4-wide"
         six = arm in ("ccu-persistent4-w6", *POST_CCU_SIX, *FLOW_CCU_CANDIDATES, "ccu-post6-balance")
-        seven = arm in (*SCALE_CCU_SEVEN, *STREAM_CCU_CANDIDATES, *STRIPE_CCU_ORDERS, *BANK_ORDERS, *FAST_ORDERS)
+        seven = arm in (*SCALE_CCU_SEVEN, *STREAM_CCU_CANDIDATES, *STRIPE_CCU_ORDERS, *BANK_ORDERS, *STAGED_ORDERS)
         self.ccu_workers = 7 if seven else (6 if six else (3 if wide else 4))
         self.post_step = (3 if self.ccu_workers == 7 else 1) if self.post_rotate else 0
         self.wave_reads = 128 if wide else (32 if arm == "ccu-wave32" else 64)
@@ -713,14 +715,14 @@ def read_graph_order(log, key, probe):
     if probe.mix_ccu:
         captures = 2 + (1 if probe.flow_suite or probe.scale_suite else 2) * int(probe.prefilled)
         if official:
-            captures = 1  # No diagnostic graph in the official benchmark.
+            captures = 1 + int(getattr(probe, "official_profile", False))
         if mix_leases != captures * len(probe.export_ranges(batch)) + int(probe.prefill_whole):
             raise ValueError(f"{key}: incomplete GRAPH_MIX lease evidence in {log}, observed {mix_leases}")
         order.update(mix_leases=mix_leases, resolver_blocks=probe.fetch_aiv_count)
         if probe.post_stripe:
             order["post_stripe"] = 1
         if probe.post_chain:
-            if chains != (["0"] if official else ["0"] * (captures - 1) + ["1"]):
+            if chains != (["0"] if official and captures == 1 else ["0"] * (captures - 1) + ["1"]):
                 raise ValueError(f"{key}: missing or out-of-order GRAPH_CHAIN evidence")
             order.update(missions_per_graph=probe.ccu_workers, joins_per_graph=1, chain_captures=len(chains))
     return order

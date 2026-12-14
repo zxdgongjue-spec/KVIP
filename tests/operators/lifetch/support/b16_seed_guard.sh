@@ -6,12 +6,22 @@ b16_start_owned_peer() {
         echo "Cannot start $arm peer while peer pid=$pid is still owned" >&2
         return 1
     fi
-    "$service" --listen 127.0.0.1 --port "$port" --memory-page-mode thp >"$log" 2>&1 &
+    local launch=("$service")
+    if [[ ${mode:-} == --pipeline-ccu ]]; then
+        # exec replaces only this child. Keep the owned PID and its cleanup
+        # contract across both initial launches and driver retries.
+        launch=("${py:-python3}" "${BASH_SOURCE[0]%/*}/b16_peer_affinity.py"
+                "$arm" "${card:-}" "${B16_PEER_NUMA:-auto}" "$service")
+    fi
+    "${launch[@]}" --listen 127.0.0.1 --port "$port" --memory-page-mode thp >"$log" 2>&1 &
     pid=$!
     for ((attempt=0; attempt<100; attempt++)); do
         kill -0 "$pid" 2>/dev/null || break
         # The service prints this only after its own bind/listen succeeds.
         if grep -Fxq "[KVAF_CPU] LISTEN address=127.0.0.1 port=$port" "$log" 2>/dev/null; then
+            if [[ ${mode:-} == --pipeline-ccu ]]; then
+                grep -m1 '^PEER_AFFINITY ' "$log" || true
+            fi
             echo "PEER_READY arm=$arm pid=$pid address=127.0.0.1:$port LOG=$log"
             return 0
         fi
@@ -124,7 +134,7 @@ b16_run_ccu_worker() {
     shift 5
     local log="$folder/$arm.log" peer_log="$folder/$arm.peer.log" saved="$folder/$arm.attempt1"
     b16_run_seed_worker "$folder" "$seconds" "$@" >"$log" 2>&1 || rc=$?
-    [[ $rc == 1 && ${mode:-} =~ ^--(post|flow|scale|stream|stripe|bank|fast|official)-ccu$ && -n ${pid:-} &&
+    [[ $rc == 1 && ${mode:-} =~ ^--(post|flow|scale|stream|stripe|bank|fast|official|pipeline)-ccu$ && -n ${pid:-} &&
        ( $arm == historical-ccu || $arm == ccu || $arm == ccu-* ) &&
        ! -e "$folder/$arm.json" && ! -e "$saved.log" && ! -e "$saved.peer.log" ]] || return "$rc"
     # A traceback can include Python source such as "raise RuntimeError(...)".

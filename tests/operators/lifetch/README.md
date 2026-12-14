@@ -189,6 +189,48 @@ tests/operators/lifetch/b16_ccu.sh --compare "$run"` with the extracted
 directory as `$run`. This comparison skips the serial reference, G7 traces
 and the separate correctness-only suites.
 
+### Paired Post pipeline diagnostics
+
+```bash
+env -u KVAF_CPU_SERVICE_ADDR bash tests/operators/lifetch/b16_ccu.sh --pipeline-ccu 1
+```
+
+This mode rotates three arms across the same nine cases and retains the
+two-row LI schedule. It builds the historical AIV operator once and runs
+the following two layouts from the same candidate library. Both use seven
+CCU workers, 64-read waves, credit 16, lookahead 15, and zero dedicated
+communication AIVs.
+
+* Local (`0x731`) writes the first two rows after their eight mapping flags.
+  Its last two rows finish the headers, including continuation words for
+  the split wave. A short incomplete wave is relocated after the vote.
+  Each group issues all its GETs locally. The final CCU gate still requires
+  all 16 votes.
+* Fast448 (`0x371`) issues multiples of 448 GETs from nonfinal groups
+  and carries at most 447 pairs. Both layouts overlap writing output
+  slots with the cross-row prefix wait.
+
+The launcher tries to keep the local peer on CPUs in NUMA node 2 for
+server 16, physical card 1. It inherits the memory policy. See
+`PEER_AFFINITY`, `PEER_LINK_EID_SELECTED` and `STREAM_PEER_NUMA` for
+placement. `B16_PEER_NUMA=off` preserves inherited affinity. A numeric
+value requests another node. The launcher keeps inherited affinity if
+the requested CPUs are unavailable.
+
+The timing window ends before the separate controls. Each CCU worker
+process also measures the same MIX producer with header publication
+and no CCU consumer. `producer_minus_aiv_mean_us` compares this control
+to the complete AIV graph. `ccu_minus_producer_mean_us` includes worker
+launch, overlap, contention and join effects. It cannot isolate link
+bandwidth. Three additional instrumented replays per arm provide device
+times. Intervals inside a plan can overlap and should not be added.
+
+The archive includes `results.csv`, `stages.csv`, `pipeline.html` and
+`trace.json` for Perfetto. The HTML overview uses clean measurements.
+The detailed lanes use the actual diagnostic replay with median graph
+event time, aligned to its own first score. CCU finish stamps are upper
+bounds for the entire chain. No per-group DMA duration is inferred.
+
 Post writes row outputs while Fetch drains CQ. Consume output slots and
 retained mappings only after successful kernel completion and row status.
 Fetch errors fail the device task in normal execution. Diagnostic execution

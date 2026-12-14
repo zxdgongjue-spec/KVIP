@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LIFetchV2 · AIV / CCU 性能泳道</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f9;color:#182a44;font:14px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1600px;margin:auto;padding:24px 30px 32px}header,.flex,.toolbar,.keys{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between;margin-bottom:20px}.brand{font:bold 13px ui-monospace,monospace;letter-spacing:1.5px;color:#276ba7}
+h1{font-size:25px;margin:6px 0 0}h2{font-size:17px;margin:0}small,.muted{color:#63748a;font-size:12px}p{line-height:1.65;margin:8px 0}
+#device{font:14px ui-monospace,monospace;background:#e1eaf5;border-radius:6px;padding:9px 14px}
+section{background:white;border:1px solid #d7e0eb;border-radius:10px;margin-bottom:14px;overflow:hidden}.toolbar{padding:14px 18px;border-bottom:1px solid #d7e0eb}.right{margin-left:auto}
+select,button{color:#213757;background:white;font:inherit;border:1px solid #ccd7e6;height:31px;border-radius:5px;padding:3px 10px;cursor:pointer}button:hover,button.on{background:#214a81;color:#fff;border-color:#214a81}
+#switch{display:flex;gap:4px}.legend{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;font-size:12px}.dot{background:var(--c);width:11px;height:11px;border-radius:2px;display:inline-block}
+.grid{display:grid;grid-template-columns:133px 93px minmax(350px,1fr) 95px 109px;align-items:stretch;min-width:850px}
+.grid>div{border-bottom:1px solid #e1e7f0;padding:0 13px;display:flex;align-items:center}.grid .plot,.grid .headplot{padding:0;position:relative;display:block}
+.grid.titles{background:#f5f8fc;font-size:12px;color:#4c6583;font-weight:600;height:36px}
+.grid .end{justify-content:flex-end;text-align:right}.group{cursor:pointer}.group:nth-child(2n){background:#f9fbfe}.group:hover,.group.selected{background:#eaf2fc;box-shadow:inset 3px 0 #346eb4}
+.row{height:27px;display:flex;align-items:center;position:relative;white-space:nowrap}.label{font-size:12px;font-weight:600;gap:6px}
+.grid .col{display:block;padding-block:6px}.grid .num{text-align:right;font:13px ui-monospace,monospace;justify-content:flex-end}
+.axis{position:absolute;top:0;bottom:0;width:1px;background:#e1e7f0;pointer-events:none}
+.tick{position:absolute;top:10px;transform:translateX(-50%);font:12px ui-monospace,monospace}
+.bar{position:relative;height:20px;border-radius:3px;color:white;font:600 12px/20px ui-monospace,monospace;text-align:right;padding-right:8px;overflow:hidden;white-space:nowrap}
+.marker{position:absolute;border-left:1px dashed #1f4462;top:5px;bottom:6px;z-index:3;opacity:.7;pointer-events:none}
+.slow{color:#b33f30}.win{color:#067356}.scroll{overflow:auto}.foot{padding:10px 18px;color:#506783;font-size:13px;background:#fafcff;line-height:1.65}.keys{padding:8px 18px}
+#track{max-height:72vh;overflow:auto;background:#f8fafd}#track svg{display:block}#track rect:hover{stroke:#07172a;stroke-width:1.4}#info{font-size:13px;background:#f5f9ff;padding:11px 18px;border-bottom:1px solid #e1e7f0}
+#tip{position:fixed;pointer-events:none;z-index:8;white-space:pre-wrap;background:#142e4b;color:#fff;max-width:360px;font-size:12px;line-height:1.65;padding:9px 13px;border-radius:6px;box-shadow:0 5px 16px #142e4b30}
+[hidden]{display:none!important}@media(max-width:760px){main{padding:12px 8px}.toolbar{padding:10px}.right{margin:0}h1{font-size:20px}}
+</style>
+<main>
+<header><div><div class="brand">LIFetchV2　/　URMA　·　Q4　·　656 B</div><h1>同卡融合算子性能泳道</h1></div><div id="device"></div></header>
+<section>
+<div class="toolbar"><h2>完整计算图</h2><div id="switch"></div><label class="right">目标 Miss　<select id="filter"><option value="0">全部</option><option>5</option><option>10</option><option>20</option></select></label><span class="muted">20 次采样　·　单位 µs</span></div>
+<div class="scroll"><div class="grid titles"><div>BS / 目标 Miss</div><div>方案</div><div class="headplot" id="axis"></div><div class="end">均值 GB/s</div><div class="end" id="diff"></div></div><div id="overview"></div></div>
+<div class="foot" id="scope"></div></section>
+<section id="detail" hidden>
+<div class="toolbar"><h2>设备时间线</h2><select id="case"></select><label><input type="checkbox" id="cores"> 展开打分核</label>
+<label><input type="checkbox" id="post"> 展开后处理核</label><label class="right">缩放　<input type="range" min="1" max="8" value="1" id="zoom"></label></div>
+<div id="info"></div><div class="keys" id="key"></div><div id="track"></div>
+<div class="foot">各臂展示 3 次独立诊断中整图事件时间居中的一次。横轴为从各自首次 LI 进入起算的设备 tick。打分汇总区间覆盖一轮最早开始至最晚就绪。描述符嵌套在计划映射内。斜纹仅表示从首次非空表头打点到完成观测的区间，包含等数据与同步。各路完成刻度为上界，不能据此还原逐条 GET 的起止。</div>
+</section>
+<div class="muted">设备读数按逻辑 GET 去重。悬停色块可看明细。各方案独立执行，零点对齐以方便比较。</div>
+</main><div hidden id="tip"></div>
+<script>
+const data=/*EMBED*/;
+const $=s=>document.getElementById(s),fmt=x=>x.toFixed(2),num=x=>x.toLocaleString('en-US'),ccu=k=>k!=='historical-aiv',has=Object.keys(data.profiles).length>0;
+const name=k=>!ccu(k)?'AIV':k.includes('local')?'Local':k.includes('448')?'Fast448':'Fast896';
+const color=k=>({AIV:'#346cbe',Fast896:'#007e75',Local:'#007e75',Fast448:'#7752b2'})[name(k)];
+const label=(c,n)=>'<span class="legend"><i class="dot" style="--c:'+c+'"></i>'+n+'</span>';
+const all=[...new Set(data.rows.map(r=>r.case))],items=k=>data.rows.filter(r=>r.case===k);
+let metric='mean',active=all[all.length-1];
+$('device').textContent=data.title;
+$('scope').textContent='整图等效带宽 = 去重 GET 数 × 656 B ÷ 整图均值。右侧耗时差为 CCU 减 AIV，负值表示 CCU 更快。'+(has?'选中一组可查看实测阶段。均值和 P50 上的金色刻度是保留描述符、关闭 GET 的独立对照。':'本次日志只记录完整图的统计量，未采集 LI、后处理和通信分段时钟。每条泳道表示所选统计量，虚线为同组 AIV 终点。');
+function draw(){
+  const field=metric+'_us',limit=Math.ceil(Math.max(...data.rows.map(r=>Math.max(r['ccu_'+field],r['aiv_'+field])))/100)*100;
+  $('switch').innerHTML=['mean','p50','p99'].map(m=>'<button data-m="'+m+'" class="'+(metric===m?'on':'')+'">'+(m==='mean'?'均值':m.toUpperCase())+'</button>').join('');
+  $('diff').textContent=(metric==='mean'?'均值':metric.toUpperCase())+'差 µs';
+  let lines='',ticks='';
+  for(let n=0;n<=limit;n+=limit>700?200:100){const x=n*100/limit+'%';lines+='<i class="axis" style="left:'+x+'"></i>';ticks+='<span class="tick" style="left:'+x+'">'+n+'</span>'}
+  $('axis').innerHTML=ticks;
+  $('overview').innerHTML=all.map(k=>{
+    const group=items(k),r=group[0];if(+$('filter').value&&r.target_miss_pct!=+$('filter').value)return '';
+    const a=r['aiv_'+field],span=n=>100*n/limit+'%',lanes=[['historical-aiv',a,r.aiv_graph_GBps,0],...group.map(g=>[g.ccu_arm,g['ccu_'+field],g.ccu_graph_GBps,metric==='mean'?g.ccu_minus_aiv_mean_us:g['ccu_'+field]-a])];
+    let labels='',plot=lines,bw='',delta='';
+    for(const [key,t,s,gap] of lanes){
+      labels+='<div class="row label">'+label(color(key),name(key))+'</div>';
+      const text='BS '+r.batch+' · '+name(key)+' · '+metric.toUpperCase()+' '+fmt(t)+' µs&#10;实际 Miss '+fmt(r.actual_miss_pct)+'% · '+num(r.reads)+' GET&#10;载荷 '+num(r.payload_bytes)+' B · 均值 '+fmt(s)+' GB/s';
+      plot+='<div class="row"><div class="bar" data-tip="'+text+'" style="background:'+color(key)+';width:'+span(t)+'">'+fmt(t)+'</div></div>';
+      const producer=group.find(g=>g.ccu_arm===key)?.['producer_'+field];
+      if(producer>0)plot+='<i data-tip="仅生产端 · '+fmt(producer)+' µs&#10;保留 MIX 和描述符，无 GET / join" style="position:absolute;left:'+span(producer)+';top:'+(7+27*lanes.findIndex(v=>v[0]===key))+'px;width:4px;height:24px;background:#ffc048;border:1px solid #9e7012;z-index:4"></i>';
+      bw+='<div class="row num">'+fmt(s)+'</div>';delta+='<div class="row num '+(gap>0?'slow':'win')+'">'+(!ccu(key)?'':(gap>0?'+':'')+fmt(gap))+'</div>';
+    }
+    return '<div class="grid group '+(has&&active===k?'selected':'')+'" data-k="'+k+'"><div><span><b>BS '+r.batch+' · '+r.target_miss_pct+'%</b><br><small>'+num(r.reads)+' GET</small></span></div><div class="col">'+labels+'</div><div class="col plot">'+plot+'<i class="marker" style="left:'+span(a)+'"></i></div><div class="col">'+bw+'</div><div class="col">'+delta+'</div></div>';
+  }).join('');
+}
+$('switch').onclick=e=>{if(e.target.dataset.m){metric=e.target.dataset.m;draw()}};
+$('filter').onchange=draw;
+document.addEventListener('mousemove',e=>{const box=$('tip'),r=e.target.closest('[data-tip]');box.hidden=!r;if(!r)return;box.textContent=r.dataset.tip;box.style.left=Math.max(2,Math.min(innerWidth-box.offsetWidth-8,e.clientX+13))+'px';box.style.top=Math.max(2,Math.min(innerHeight-box.offsetHeight-8,e.clientY+15))+'px'});
+document.addEventListener('mouseleave',()=>$('tip').hidden=true);
+draw();
+const stages={score:['打分','#3476ce'],topk:['TopK','#008875'],lidu:['去重和映射','#2c9eb5'],plan_install:['计划安装','#8151ba'],post_descriptor:['描述符','#be4878'],header:['表头提交','#d38c19'],fifo_wait:['等 FIFO','#91a1b4'],submit:['提交','#00836b'],cq_poll:['CQ 轮询','#4b78b6'],pacing:['节流','#db9235']};
+function detail(){
+ if(!has)return;
+ const profiles=data.profiles[active],width=Math.max(850,$('track').clientWidth)*Number($('zoom').value),left=137;
+ const min=Math.min(0,...Object.values(profiles).flatMap(p=>p.events.map(e=>e[1])));
+ const max=Math.max(...Object.values(profiles).flatMap(p=>[p.bound,...p.events.map(e=>e[2]),...p.worker]));
+ const step=([10000,25000,50000,100000,200000,500000].find(v=>v*(width-left)/(max-min)>74)||1000000);
+ const low=Math.floor(min/step)*step,high=Math.ceil(max/step)*step,scale=(width-left-32)/(high-low),x=t=>left+(t-low)*scale;
+ let y=28,body='',grid='',axis='';
+ const txt=(a,b,n,c='#2a415a',size=11)=>'<text x="'+a+'" y="'+b+'" font-size="'+size+'" fill="'+c+'">'+n+'</text>';
+ function lane(n,events){
+   body+=txt(12,y+15,n)+'<line x1="0" x2="'+width+'" y1="'+(y+22)+'" y2="'+(y+22)+'" stroke="#e0e7f0"/>';
+   for(const [tag,a,b,info] of events){
+     const s=stages[tag]||['完成观测区间','url(#hatch)'],w=Math.max(.9,x(b)-x(a));
+     const title=n+' · '+s[0]+' · '+info+'&#10;'+num(a)+' → '+num(b)+' ticks&#10;跨度 '+num(b-a)+' ticks';
+     body+='<g data-tip="'+title+'"><rect x="'+x(a)+'" y="'+(y+2)+'" width="'+w+'" height="18" fill="'+s[1]+'" rx="1.8"/>';
+     if(w>37)body+=txt(x(a)+4,y+15,info.split(' ')[0],tag==='bound'?'#56490c':'#fff');body+='</g>';
+   }y+=23;
+ }
+ for(const [k,p] of Object.entries(profiles)){
+   body+='<rect x="0" y="'+y+'" height="29" width="'+width+'" fill="#e1e9f3"/>'+txt(12,y+19,name(k)+'   /   诊断样本 '+p.number+'     ·     末轮打分 '+num(Math.max(...p.rounds.map(r=>r.score_ready_tick)))+'     ·     Post 结束 '+num(Math.max(...p.rounds.map(r=>r.last_post_tick)))+'     ·     GET 完成观测 '+num(p.bound),color(k),13);y+=30;
+   const es=p.events,rows=es.filter(e=>['topk','lidu','plan_install','post_descriptor'].includes(e[0]));
+   const cv=e=>[e[0],e[1],e[2],'R'+(e[3]+1)+(e[4]==null?'':' Q'+e[4])];
+   for(let i=0;i<2;i++)lane('LI 打分 · '+(i?'偶数轮':'奇数轮'),p.rounds.flatMap((r,j)=>j%2===i?[['score',r.score_start_tick,r.score_ready_tick,'G'+(j+1)+' 行 '+(r.row_begin+1)+'–'+r.row_end]]:[]));
+   if($('cores').checked)for(let i=0;i<64;i++)lane('打分 AIV '+i,es.filter(e=>e[0]==='score'&&e[5]===i).map(cv));
+   for(let i=0;i<4;i++){
+     if($('post').checked){
+       for(let q=0;q<4;q++){
+         const a=rows.filter(e=>e[3]%4===i&&e[4]===q);
+         lane('Post '+i+' · Q'+q,a.filter(e=>e[0]!=='post_descriptor').map(cv));
+         if(ccu(k))lane('　描述符',a.filter(e=>e[0]==='post_descriptor').map(cv));
+       }
+     }else{
+       const a=rows.filter(e=>e[3]%4===i&&e[4]===0);
+       lane('Post '+i+' · Q0',a.filter(e=>e[0]!=='post_descriptor').map(cv));
+       if(ccu(k))lane('　描述符',a.filter(e=>e[0]==='post_descriptor').map(cv));
+     }
+   }
+   if(ccu(k)){
+     lane('表头提交',p.headers.map(([a,b,c],i)=>['header',a,b,'L'+(i+1)+' '+c+' GET']));
+     const first=p.headers.find(h=>h[2]>0)[1];
+     lane('整链观测上界',[['bound',first,p.bound,'发布至完成观测']]);
+     for(let i=0;i<p.worker.length;i++){
+       const t=p.worker[i];
+       body+=txt(12,y+13,'CCU '+i+' · 完成上界')+'<path data-tip="Worker '+i+' 结束观测上界 '+num(t)+' ticks" d="M'+x(t)+' '+(y+3)+' l5 6 -5 6 -5 -6Z" fill="#bd7c11"/>';y+=17;
+     }
+   }else for(let i=0;i<4;i++)lane('AIV Fetch '+i,es.filter(e=>stages[e[0]]&&e[5]===i&&e[3]==null).map(e=>[e[0],e[1],e[2],'W'+i]));
+   y+=10;
+ }
+ for(let n=low;n<=high;n+=step){
+   grid+='<line x1="'+x(n)+'" x2="'+x(n)+'" y1="20" y2="'+y+'" stroke="#d4dfea"/>';
+   axis+=txt(x(n)-15,18,num(n));
+ }
+ $('track').innerHTML='<svg xmlns="http://www.w3.org/2000/svg" width="'+width+'" height="'+y+'"><defs><pattern id="hatch" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(30)"><rect width="10" height="10" fill="#fff2d0"/><rect width="4" height="10" fill="#f0dda2"/></pattern></defs>'+grid+axis+txt(12,18,'设备 ticks')+body+'</svg>';
+ const row=items(active)[0];$('info').textContent='BS '+row.batch+' · 目标 '+row.target_miss_pct+'% · 实际 '+fmt(row.actual_miss_pct)+'%  ·  '+num(row.reads)+' 次 GET　|　R 为行号，G 为两行打分轮次，L 为四行取数组。';
+}
+function select(k){active=k;$('case').value=k;draw();detail()}
+if(has){
+ $('detail').hidden=false;
+ $('case').innerHTML=all.map(k=>'<option value="'+k+'">'+k+'</option>').join('');
+ $('key').innerHTML=Object.values(stages).map(([n,c])=>label(c,n)).join('');
+ $('overview').onclick=e=>{const g=e.target.closest('[data-k]');if(g){select(g.dataset.k);$('detail').scrollIntoView({behavior:'smooth'})}};
+ $('case').onchange=e=>select(e.target.value);for(const id of ['cores','post','zoom'])$(id).oninput=detail;
+ window.addEventListener('resize',detail);select(active);
+}
+</script></html>

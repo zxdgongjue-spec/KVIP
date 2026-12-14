@@ -124,6 +124,9 @@ def test_bank_publisher_preserves_stripe_sdk_and_prints_bank_command():
     assert official.replace(" kvaf-ccu-post-official", "") == fast
     assert "kvaf-ccu-post-prefetch kvaf-ccu-post-official" in official
     assert test.endswith('bash "$d/tests/operators/lifetch/b16_ccu.sh" --official-ccu 1')
+    pipeline, test = command("--pipeline-ccu")
+    assert pipeline == official
+    assert test.endswith('bash "$d/tests/operators/lifetch/b16_ccu.sh" --pipeline-ccu 1')
     assert "kvaf-ccu-post-stream kvaf-ccu-post-tune" in patches
     assert line.endswith('bash "$d/tests/operators/lifetch/b16_ccu.sh" --bank-ccu 1')
     assert command("--bank-ccu", "0")[1].endswith(" --bank-ccu 0")

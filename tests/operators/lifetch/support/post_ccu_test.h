@@ -162,14 +162,14 @@ void CheckPostCcu() {
     // 256-lane launch. Only the 512-lane launch sees the slot and DDR tables.
     enum class EmitFault { None, Zero, AboveLimit };
     auto emit = [&](unsigned unique, unsigned q, unsigned visible, bool aligned,
-                    EmitFault fault = EmitFault::None, bool rotating = false) {
+                    EmitFault fault = EmitFault::None, unsigned order = 0) {
         constexpr unsigned topk = 2048;
-        const unsigned row = rotating ? 0 : 1;
+        const unsigned row = order == 0x331 ? 0 : 1;
         constexpr uint64_t maxOffset = 0x100000080ULL;
         auto lease = a;
         lease.worker_count = 7;
         lease.pipeline_prime_waves = 1;
-        lease.sequence = 0x504f535400000000ULL | (rotating ? 0x331 : aligned ? 0x1b1 : 0x131);
+        lease.sequence = 0x504f535400000000ULL | (order ? order : aligned ? 0x1b1 : 0x131);
         lease.desc_hbm_bytes = maxWords * sizeof(uint64_t);
         lease.request_capacity = gather.capacity;
         state.fill(0);
@@ -179,7 +179,7 @@ void CheckPostCcu() {
             line[kCursorLine * kPostWords] = r == row ? unique : 5U;
         }
         alignas(64) std::array<uint64_t, kExportCarryWords7 + 16> incoming{}, outgoing{};
-        incoming[8] = rotating ? 127 : 895;
+        incoming[8] = order == 0x331 ? 127 : order == 0x371 ? 447 : 895;
         incoming[9] = 6;
         for (unsigned i = 0; i < incoming[8]; ++i) {
             incoming[16 + i * 2] = lease.registered_remote_base + i * 656;
@@ -240,8 +240,14 @@ void CheckPostCcu() {
     emit(limit, 3, 2048, false);
     emit(1025, 3, 2047, true, EmitFault::Zero);
     emit(limit, 2, 1, false, EmitFault::AboveLimit);
-    emit(1025, 0, 2048, true, EmitFault::None, true);
-    emit(895, 0, 256, true, EmitFault::Zero, true);
+    emit(1025, 0, 2048, true, EmitFault::None, 0x331);
+    emit(895, 0, 256, true, EmitFault::Zero, 0x331);
+    for (const unsigned order : {0x371U, 0x731U}) {
+        emit(0, 0, 0, order == 0x371, EmitFault::None, order);
+        emit(8189, 3, 2048, order == 0x371, EmitFault::None, order);
+        emit(1025, 2, 255, order == 0x371, EmitFault::Zero, order);
+        emit(1024, 3, 256, order == 0x371, EmitFault::AboveLimit, order);
+    }
 
     // Assign packed ordinals in a different order from VF launches. The
     // reference repartitions the same dense list into four equal slices.
@@ -273,8 +279,16 @@ void CheckPostCcu() {
             incoming[16 + 2 * i] = lease.registered_remote_base + i * 656;
             incoming[17 + 2 * i] = lease.output_base + i * 656;
         }
-        const auto from = uintptr_t(incoming.data() + 8);
-        const auto to = finalGroup ? 0 : uintptr_t(outgoing.data() + 8);
+        const auto from = policy == 0x731 ? 0 : uintptr_t(incoming.data() + 8);
+        const auto to = finalGroup || policy == 0x731 ? 0 : uintptr_t(outgoing.data() + 8);
+        if (policy == 0x731 && row < 2) {
+            // The other score round has not yet published anything.
+            for (unsigned r = 2; r < 4; ++r) {
+                auto line = state.data() + r * kStateWords;
+                std::fill_n(line + kMappingFlags, 4, 0U);
+                line[kCursorLine * kPostWords] = UINT32_MAX;
+            }
+        }
         auto reset = [&] {
             outgoing.fill(marker);
             std::fill(memory.begin(), memory.end(), marker);
@@ -326,6 +340,12 @@ void CheckPostCcu() {
     packed({1, 0, 63, 1171}, false, 895, 0, 0x3b1);
     packed({641, 399, 256, 17}, true, 387, 3, 0x3b1);
     packed({2048, 2048, 2048, 2048}, false, 558, 1, 0x3b1);
+    packed({2048, 2048, 2048, 2048}, false, 447, 1, 0x371);
+    packed({157, 306, 1, 333}, true, 19, 2, 0x371);
+    packed({0, 0, 0, 0}, true, 0, 0, 0x731);
+    packed({0, 13, 1, 433}, true, 0, 1, 0x731);
+    packed({641, 399, 256, 17}, true, 0, 2, 0x731);
+    packed({2048, 2048, 2048, 2048}, true, 0, 3, 0x731);
     // A failed lookup must not publish a partially resolved pair.
     {
         auto lease = a;
@@ -507,7 +527,8 @@ void CheckPostCcu() {
         const unsigned incoming = prev ? prev->expected.size() : 0;
         const unsigned combined = incoming + prefix.back();
         const unsigned cursor = block == 0x331 && prev && input[9] < 7 ? input[9] : 0;
-        const unsigned width = workers == 6 ? 384 : block == 0x331 ? 128 : block == 113 || block == 369 ? 448 :
+        const unsigned width = workers == 6 ? 384 : block == 0x331 ? 128 :
+            block == 113 || block == 369 || block == 0x371 ? 448 :
             block == 177 || block == 433 || block == 0x3b1 ? 896 : 64;
         const unsigned issued = next ? combined - combined % width : combined;
         if (fault == Fault::Overflow) assert(issued > lease.request_capacity);
@@ -530,7 +551,7 @@ void CheckPostCcu() {
                 assert(scratch[8] == (rejected ? invalid : 0U));
                 if (!rejected) assert(scratch[9] == prefix[r] && scratch[10] == prefix.back());
                 if (!rejected) assert(scratch[11] == incoming && scratch[12] == issued);
-                if (!rejected && (block == 0x331 || block == 0x3b1)) {
+                if (!rejected && (block == 0x331 || block == 0x3b1 || block == 0x371)) {
                     assert(scratch[14] == cursor);
                     if (!r && !q) {
                         const auto owners = ExpectedOwners(workers, issued, block, cursor, !next);
@@ -744,23 +765,26 @@ void CheckPostCcu() {
         if (i < 4) assert(carry[i].words[8] == deferred[i]);
     }
     const std::vector<uint32_t> empty(4), full(4, limit);
-    // The paired launch has four, six or eight independent 896-aligned
+    // The paired launch has four, six or eight independent 448/896-aligned
     // lists. Reuse all boundary buffers, including a no-miss replay,
     // so stale deferred requests are visible in the descriptor model.
     std::array<Boundary, 7> pairedCarry{};
-    for (unsigned lists : {4U, 6U, 8U}) {
+    for (unsigned block : {0x371U, 0x3b1U}) for (unsigned lists : {4U, 6U, 8U}) {
+        const unsigned width = block == 0x371 ? 448 : 896;
         for (unsigned replay = 0; replay < 3; ++replay) {
             uint32_t gathered = 0, sent = 0;
             for (unsigned i = 0; i < lists; ++i) {
                 const auto& rows = replay == 1 || i == 2 ? empty : real[(i + replay) % real.size()];
                 for (auto count : rows) gathered += count;
                 auto next = i + 1 < lists ? &pairedCarry[i] : nullptr;
-                sent += stripe(7, rows, i % 2, Fault::None, i ? &pairedCarry[i - 1] : nullptr, next, 0x3b1);
-                assert(sent == (next ? gathered / 896 * 896 : gathered));
-                if (next) assert(next->words[8] == gathered % 896);
+                sent += stripe(7, rows, i % 2, Fault::None, i ? &pairedCarry[i - 1] : nullptr, next, block);
+                assert(sent == (next ? gathered / width * width : gathered));
+                if (next) assert(next->words[8] == gathered % width);
             }
         }
     }
+    stripe(7, empty, false, Fault::UnsupportedCarry, nullptr, &pairedCarry[0], 0x731);
+    stripe(7, empty, true, Fault::UnsupportedCarry, nullptr, nullptr, 0x371);
     // The real four boundaries exercise different carry shapes for each
     // width. Reuse the same buffers, including stale pairs from prior modes.
     struct Window {

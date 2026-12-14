@@ -22,14 +22,15 @@ constexpr uint32_t sevenWidth = 7 * wave;
 constexpr uint32_t ragged = 0x10, fastPost = 0x20;
 constexpr uint32_t alignMask = 0xc0, earlyPost = 0x100;
 constexpr uint32_t fullPost = 1 | ragged | fastPost;
-constexpr uint32_t rotate128 = 0x331, staged896 = 0x3b1;
+constexpr uint32_t rotate128 = 0x331, staged448 = 0x371, staged896 = 0x3b1, stagedLocal = 0x731;
 constexpr uint32_t postStep = 3, lastStart = (4 * postStep) % 7;
 
 LIFETCH_STRIPE_SCALAR bool StagedPostTag(uint64_t tag) {
-    return tag == (orderTag | rotate128) || tag == (orderTag | staged896);
+    return tag == (orderTag | rotate128) || tag == (orderTag | staged896) ||
+           tag == (orderTag | staged448) || tag == (orderTag | stagedLocal);
 }
 LIFETCH_STRIPE bool StagedOrder(uint32_t order) {
-    return order == rotate128 || order == staged896;
+    return order == rotate128 || order == staged896 || order == staged448 || order == stagedLocal;
 }
 
 // The alignment and early entry options are valid only for the fast,
@@ -43,7 +44,7 @@ LIFETCH_STRIPE_SCALAR bool FullPostTag(uint64_t tag) {
         (tag & ~uint64_t(alignMask | earlyPost)) == (orderTag | fullPost);
 }
 LIFETCH_STRIPE_SCALAR bool AlignedPostTag(uint64_t tag) {
-    return StagedPostTag(tag) || (FullPostTag(tag) && (tag & alignMask));
+    return tag == (orderTag | rotate128) || (FullPostTag(tag) && (tag & alignMask));
 }
 LIFETCH_STRIPE uint32_t OrderBlock(uint64_t tag, uint32_t workers, uint32_t rows) {
     if (!tag) return 0;
@@ -56,6 +57,7 @@ LIFETCH_STRIPE uint32_t OrderBlock(uint64_t tag, uint32_t workers, uint32_t rows
 
 LIFETCH_STRIPE uint32_t CarryWidth(uint32_t order) {
     if (order == rotate128) return 128;
+    if (order == staged448) return sevenWidth;
     if (order == staged896) return 2 * sevenWidth;
     if ((order & ~(alignMask | earlyPost)) != fullPost) return 0;
     const uint32_t kind = order & alignMask;

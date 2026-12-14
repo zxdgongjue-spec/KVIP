@@ -48,8 +48,8 @@ def apply_post_order(blob, stripe_block, *, paired=False):
     from b16_ccu_pipeline import MIX_ARGS
     from b16_ccu_probe import post_alignment_for_order
     groups, extra = divmod(len(blob), MIX_ARGS.size)
-    if (type(stripe_block) is not int or extra or (not paired and groups != 5)
-            or (paired and (groups not in (4, 6, 8) or stripe_block != 0x3B1))):
+    if (type(stripe_block) is not int or extra or (not paired and (groups != 5 or stripe_block in (0x371, 0x731)))
+            or (paired and (groups not in (4, 6, 8) or stripe_block not in (0x3B1, 0x371, 0x731)))):
         raise ValueError("Invalid Post order or group count")
     post_alignment_for_order(stripe_block)
     for args in MIX_ARGS.iter_unpack(blob):
@@ -90,10 +90,24 @@ def read_post_headers(copy, leases, workers=6, stripe_block=None):
     return result
 
 
-def fast_post_evidence(post_state):
+def _attach_paired_headers(report, headers, previous, counts, stripe_block):
+    """Link checked logical prologues to the physical streams of the seven-worker chain."""
+    from b16_ccu_probe import check_post_headers, post_alignment_for_order
+    check_post_headers(headers, previous, counts, bool(post_alignment_for_order(stripe_block)), 7, stripe_block)
+    for index, (node, header) in enumerate(zip(report["get_nodes"], headers, strict=True)):
+        if node["reads"] != header["reads"] or node["active_ccu_workers"] != header["active_workers"]:
+            raise AssertionError("Profiled CCU status and device header disagree")
+        logical = header["worker_reads"]
+        shift = (3 * index) % 7
+        node.update(sequence=header["sequence"], worker_reads=logical,
+                    physical_worker_reads=logical[shift:] + logical[:shift])
+
+
+def fast_post_evidence(post_state, *, paired=False):
     """Read the row publication line once, after the diagnostic replay."""
     votes = post_state[:, 26, 8:20].cpu().numpy()
-    if votes.shape != (20, 12) or votes.dtype != np.int32:
+    if (len(votes) not in ((16, 24, 32) if paired else (20,))
+            or votes.shape != (len(votes), 12) or votes.dtype != np.int32):
         raise AssertionError("Invalid Fast Post evidence layout")
     return dict(post_commit_stamps=votes[:, :8].copy().view(np.int64), post_ub_packed=votes[:, 8:])
 
@@ -103,7 +117,7 @@ def check_post_carry(carry, groups, page_bases, args, alignment=POST_STRIDE, *, 
     words = CARRY_WORDS if alignment == POST_STRIDE else POST7_CARRY_WORDS
     if (type(alignment) is not int or alignment not in (64, 128, POST_STRIDE, 448, 896)
             or carry.shape != (len(groups) - 1, words) or (not paired and len(groups) != 5)
-            or (paired and (len(groups) not in (4, 6, 8) or alignment != 896 or not post_prefetch))):
+            or (paired and (len(groups) not in (4, 6, 8) or alignment not in (448, 896) or not post_prefetch))):
         raise AssertionError("Incomplete Post carry chain")
     pending = np.empty((0, 2), dtype=np.uint64)
     cursor = 0
@@ -407,6 +421,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     probe = getattr(config, "ccu_probe", None)
     export_plan = probe is not None and probe.uses_ccu
     official = getattr(probe, "official", False)
+    official_profile = getattr(probe, "official_profile", False)
+    if type(official_profile) is not bool or (official_profile and not official):
+        raise ValueError("Official profiling requires the synthetic comparison")
     paired = official and export_plan
     lease_rows = 4 if paired else size
     chunk_rows = getattr(probe, "chunk_rows", 0)
@@ -468,13 +485,15 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     combined_reset = getattr(probe, "combined_reset", False)
     ccu_workers = getattr(probe, "ccu_workers", 4)
     if official:
+        from b16_ccu_probe import STAGED_ORDERS
         if (batch not in (16, 24, 32) or batch != probe.official_batch or size != 2 or lanes != 16
                 or config.aic_count != 32 or not fast_suite or not probe.seed_cpu_pull
                 or not probe.persistent_suite or probe.collect_diagnostics or config.warmup < 1
                 or diagnostic_folder is not None or replay is not None or replay_pages is not None
-                or slot_case or service_output or probe.arm != ("ccu-post7-fast896-c16-a15" if paired else "aiv")
-                or (paired and not (post_chain and post_alignment == 896 and stripe_block == 0x3B1
-                                    and post_prefetch and probe.direct_join and combined_reset))):
+                or slot_case or service_output or (not paired and probe.arm != "aiv")
+                or (paired and (STAGED_ORDERS.get(probe.arm) != stripe_block or stripe_block not in (0x3B1, 0x371, 0x731)
+                                or not (post_chain and post_prefetch and probe.direct_join and combined_reset
+                                        and probe.post_step == 3)))):
             raise ValueError("Invalid official LIFetchV2 synthetic configuration")
         stateful = True
     if post_ccu and (not mix_ccu or lease_rows != 4):
@@ -491,7 +510,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         from b16_ccu_probe import post_alignment_for_order
         if ccu_workers != 7 or not fast_publish or post_alignment_for_order(stripe_block) != post_alignment:
             raise ValueError("Post order does not match the seven-worker alignment")
-    if post_prefetch != (stripe_block in (0x331, 0x3B1)) or (post_prefetch and not fast_suite):
+    if post_prefetch != (stripe_block in (0x331, 0x3B1, 0x371, 0x731)) or (post_prefetch and not fast_suite):
         raise ValueError("Fast Post requires matching private order and prefetch microcode")
     if type(post_alignment) is not int or bool(post_alignment) != post_aligned:
         raise ValueError("Inconsistent Post alignment")
@@ -954,7 +973,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
 
         # Restore destination contents outside the event pair. The bound HBM buffer
         # and all per-chunk descriptors must outlive their captured graph leases.
-        bound_output = output
+        bound_output, bound_selected, bound_slots = output, selected, slots
         initial_output = output.clone() if probe is not None and not official else None
         captured_launches = None
 
@@ -1359,9 +1378,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                                  config.fetch_submit_gap_ticks)
             probe.aiv_budgets = measure_aiv_budgets(
                 torch, graph, stream, reset, fetch_binding, limited, probe, check_probe_step)
-        if getattr(probe, "collect_diagnostics", False):
-            from b16_stage_diagnostics import diagnostic_report, print_diagnostic
-
+        collect_diagnostics = getattr(probe, "collect_diagnostics", False)
+        if collect_diagnostics:
             graph.reset()
             graph = None
             if export_plan:
@@ -1473,6 +1491,13 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                             graph = None
                             end_ccu_leases(discard_result=True)
                         del frozen
+
+        def profiled_replays():
+            """Capture a separate trace graph. The SDK fixes profile mode when allocating a lease."""
+            nonlocal graph
+            from b16_stage_diagnostics import diagnostic_report, print_diagnostic
+
+            if export_plan:
                 runtime.start_batch_get_kernel_profile(execution=get)
                 begin_ccu_leases()
             post_trace = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device)
@@ -1485,7 +1510,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             capture.synchronize()
             if mix_ccu:
                 install_mix_args(profiling=True)
-            for _ in range(5 if probe.root_cause else 1):
+            profile_headers = None
+            include_stages = official_profile or probe.root_cause
+            for _ in range(3 if official_profile else 5 if probe.root_cause else 1):
                 reset()
                 stream.synchronize()
                 start, finish = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
@@ -1518,10 +1545,11 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                     diag_tokens = logical_out.cpu()[ordered].reshape(batch, QUERIES, TOPK)
                     diag_slots = lru_out.cpu()[ordered].reshape(batch, QUERIES, TOPK)
                 else:
-                    diag_tokens, diag_slots = selected.cpu(), slots.cpu()
-                replay.validate_topk(diag_tokens.numpy())
+                    diag_tokens, diag_slots = bound_selected.cpu(), bound_slots.cpu()
+                if not official_profile:
+                    replay.validate_topk(diag_tokens.numpy())
                 observed = type(probe)(probe.arm)
-                observed.check_replay(0, diag_tokens, diag_slots, mapping, inverse, output, profiled_counts,
+                observed.check_replay(0, diag_tokens, diag_slots, mapping, inverse, bound_output, profiled_counts,
                                       payload, physical_slots, torch, resident)
                 if observed.cache_evidence[0] != probe.cache_evidence[-1] or any(
                         query[key] != reference[key]
@@ -1530,12 +1558,12 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                         for key in ("selected_sha256", "logical_kv_sha256")):
                     raise AssertionError("Profiled graph logical results differ from clean replay")
                 fields = {}
-                if probe.root_cause:
+                if include_stages:
                     fields["score_shards"] = ready.cpu().numpy()
                     if export_plan:
                         fields["gather_stamps"] = post_state[:, 1, 8:12].cpu().numpy().copy().view(np.int64)
                         if post_prefetch:
-                            fields.update(fast_post_evidence(post_state))
+                            fields.update(fast_post_evidence(post_state, paired=paired))
                     if persistent:
                         fields["round_release_ticks"] = round_ready[:, 1].cpu().tolist()
                         fields["resolver_lookahead"] = lookahead
@@ -1544,7 +1572,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                         fields["post_stripe"] = post_stripe
                         fields["post_chain"] = post_chain
                         fields["post_aligned"] = post_aligned
-                        if post_aligned and ccu_workers == 7:
+                        if (post_aligned or paired) and ccu_workers == 7:
                             fields["post_alignment"] = post_alignment
                             fields["post_prefetch"] = post_prefetch
                         fields["ccu_workers"] = ccu_workers
@@ -1553,11 +1581,15 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                         if early:
                             fields["resolver_wait_cycles"] = round_ready[:, 16:18].cpu().tolist()
                 report = diagnostic_report(post_trace.cpu().numpy(), profiled_counts, size,
-                                           graph_us, ccu_profiles=profiles, fetch=fetch_stamps, **fields)
+                                           graph_us, ccu_profiles=profiles, fetch=fetch_stamps, paired=paired, **fields)
                 if post_chain and getattr(probe, "scale_suite", False):
                     report["worker_finish_bound_ticks"] = read_worker_bounds(
                         copy, post_leases[-1], ccu_workers, report["origin_cycle"])
-                if probe.root_cause:
+                if paired:
+                    headers = read_post_headers(copy, post_leases, ccu_workers, stripe_block)
+                    _attach_paired_headers(report, headers, profile_headers, counts, stripe_block)
+                    profile_headers = headers
+                if include_stages:
                     probe.diagnostic_samples.append(report)
                 else:
                     probe.diagnostic = report
@@ -1576,6 +1608,9 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
                         torch, kvaf, runtime, expanded, bound_output, gather_plans, counts, payload, pages, stream,
                         ledger_path=probe.frozen_ledger, reuse_ledger=probe.arm in ("ccu-wave32", "ccu-rolling4"),
                         ccu_rows_only=getattr(probe, "rolling_control", False))
+
+        if collect_diagnostics:
+            profiled_replays()
 
         if service_output:
             output_order = output_rows.long()
@@ -1707,6 +1742,44 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         if graph is not None:
             graph.reset()
             graph = None
+        if official_profile:
+            # Only after the clean timing, all-hit replay and full synthetic
+            # oracle are complete. Reuse the original NPU buffers, not host
+            # snapshots. Release the latter before allocating new readbacks.
+            del raw_output, flat_output
+            output = bound_output
+            if paired:
+                # Reuse the already bound, quiescent descriptor memory. Capture
+                # just the reset and identical MIX producer, with no CCU worker
+                # fork, GET or join. The clean graph and oracle are finished.
+                from b16_ccu_probe import check_post_headers
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph, stream=capture):
+                    reset_mix_gates(capture)
+                    produce(0, capture, embedded=True)
+                capture.synchronize()
+                for _ in range(config.warmup):
+                    reset()
+                    graph.replay()
+                    stream.synchronize()
+                before = read_post_headers(copy, post_leases, ccu_workers, stripe_block)
+                producer_times = replay_graph_samples(torch, graph, stream, reset, config.iterations)
+                check_ccu_leases()
+                producer_counts = check_status("official producer only")
+                if producer_counts != counts:
+                    raise AssertionError("Producer-only per-row reads differ from the timed graph")
+                validate_gather(producer_counts)
+                after = read_post_headers(copy, post_leases, ccu_workers, stripe_block)
+                check_post_headers(after, None, counts, post_aligned, ccu_workers, stripe_block)
+                if any(b["sequence"] - a["sequence"] != config.iterations
+                       for a, b in zip(before, after, strict=True)):
+                    raise AssertionError("Producer-only header sequence did not advance on every replay")
+                probe.producer_only = dict(timing=timing_summary(producer_times), embedded_descriptors=True,
+                                           post_headers=after, captured_gets=0)
+                graph.reset()
+                graph = None
+            end_ccu_leases(discard_result=True)
+            profiled_replays()
         if diagnostic_folder is not None:
             trace = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device)
             # The measured graph has been destroyed. Enable trace only for this extra replay.
