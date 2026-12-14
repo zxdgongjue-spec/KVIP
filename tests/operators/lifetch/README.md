@@ -264,6 +264,55 @@ invocation. A warmed serial profiling replay reports LI, LIDU and Fetch in
 microseconds when available. See `diagnostic_summary.log` and the raw
 `v2_timeline.json` in each case.
 
+### Unified AIV and CCU scheduling on server 16
+
+In the serving container, with physical NPU 1 free, run
+
+```bash
+env -u KVAF_CPU_SERVICE_ADDR bash tests/operators/lifetch/b16_ccu.sh --unified-ccu 1
+```
+
+The benchmark keeps the nine synthetic main cases and 64 first-round
+scoring AIVs. Later rounds use 44 scoring, 16 Post and four Fetch AIVs.
+The plain FIFO Post specialization visits each group's own two-row rounds.
+Both policies read committed FIFO bounds in readiness order. A CCU lease
+gets one contiguous suffix per four tickets, in full waves of 64 reads.
+The remaining ranges go to the four independent direct queues.
+
+* **dual** keeps a direct prefix of ticket 1 and assigns about half the
+  ticket to CCU, rounded to a wave. Tickets shorter than 96 stay direct.
+* **lead** starts ticket 1 on AIV and takes the largest full waves from
+  the end of ticket 2. Both policies cap CCU at seven waves per group.
+
+The rotating publisher can read its two FIFO boundaries ahead when the
+direct queue is full. It advances a separate publication cursor exactly
+once for each lease. All four lanes skip that range only after submitting
+their preceding direct ranges. For a stripe of at least 256 reads the new
+direct groups use a smaller per-lane budget. Ticket 3 restores the
+original budget. This is a submission target. It does not account for
+already outstanding groups or measure instantaneous link occupancy.
+
+Screen the two policies and historical AIV in rotating order. Rank by P50
+then mean and actual CCU share. Confirm the winner and AIV in reverse
+relative order with fresh processes. There are 45 processes, each with four
+warmups and 20 timed samples. Only the independent confirmation counts
+toward `mean_and_p50_wins`. Rates use logical GET bytes divided by mean
+whole-graph latency, including compute. The old `--hybrid-ccu` mode still
+supports the three whole-ticket splits and their original selection rule.
+
+After timing and correctness checks, the confirmation records two separate
+diagnostics for the hybrid arm. The Perfetto tracks and `HYBRID_BOUNDS`
+use the first replay. Worker and join stamps are observation upper bounds.
+The second replay clears the free output slots. During CQ processing the
+owner samples the first eight bytes at 16 positions on each path up to
+eight times per group. Recheck all destination slots against the final KV
+prefixes and inverse map. `HYBRID_DELIVERY` counts evidence only if both
+paths have visible data at one observation and both still have unseen
+positions at a later disjoint observation. A missing or inconclusive group
+cannot establish serialization. The lower bound measures overlapping
+sampled delivery windows in this instrumented replay. It does not measure
+simultaneous wire activity. The two diagnostics have independent origins.
+
 ### Concurrent AIV and CCU Fetch on server 16
 
 Run the following in a clean checkout on physical card 1.

@@ -92,3 +92,42 @@ def test_hybrid_trace_uses_real_fetch_lanes_and_separate_worker_counts(tmp_path)
     lanes[2, 0, 0] = 1
     with pytest.raises(AssertionError, match="publication"):
         confirm_trace(raw, shards, lanes, receipts, 16, [1]*4)
+
+
+@pytest.mark.parametrize("policy", [4, 5])
+@pytest.mark.parametrize("batch", [16, 24, 32])
+def test_wave_splits_check_both_boundaries_and_totals(policy, batch):
+    from b16_hybrid_audit import ccu_counts
+    tickets = [133, 532, 10, 0, 267, 95, 333, 0] * (batch//8)
+    fifo = [sum(tickets[:i+1]) + 1 for i in range(batch)]
+    fifo[-1] -= 1 << 31
+    sizes = ([64, 128] if policy == 4 else [448, 64]) * (batch//8)
+    assert sum(ccu_counts(tickets, policy)) == sum(sizes)
+    ends = [sum(tickets[:4*i+policy-3]) for i in range(batch//4)]
+    stamps = [[1, 0, 0, end-n, n] + [0]*11 + [10+20*n] for end, n in zip(ends, sizes)]
+    before = [10]*len(sizes)
+    result = inspect_split(tickets[::-1], policy, fifo, stamps, before, sizes, 20)
+    assert result["ccu_posted"] == 20 * sum(sizes)
+    stamps[0][3] -= 1
+    with pytest.raises(AssertionError):
+        inspect_split(tickets, policy, fifo, stamps, before, sizes, 20)
+
+
+def test_delivery_targets_require_distinct_free_slots_and_valid_final_markers():
+    import numpy as np
+    from b16_hybrid_audit import verify_delivery_targets
+
+    lanes = np.arange(4, 12).reshape(2, 4).T.copy()
+    inverse = np.arange(12).reshape(1, 12)
+    payload = np.arange(12*656, dtype=np.uint8).reshape(12, 656)
+    markers = payload[:, :8].copy()
+    check = verify_delivery_targets
+    check(lanes, 8, 4, 12, inverse, payload, markers)
+    for bad in (1, 5, 12, -1):
+        lanes[0, 0] = bad
+        with pytest.raises(AssertionError):
+            check(lanes, 8, 4, 12, inverse, payload, markers)
+    lanes[0, 0] = 4
+    markers[5, 0] ^= 1
+    with pytest.raises(AssertionError):
+        check(lanes, 8, 4, 12, inverse, payload, markers)

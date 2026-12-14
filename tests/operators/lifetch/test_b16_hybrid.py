@@ -15,7 +15,7 @@ import pytest
 
 import b16_hybrid as hybrid
 import b16_official as official
-from b16_ccu_probe import HYBRID_ORDERS
+from b16_ccu_probe import ALL_HYBRID, HYBRID_ORDERS
 from b16_stage_diagnostics import striped_worker_reads
 from reporting import timing_summary
 from test_b16_official import log_for
@@ -28,6 +28,9 @@ def _headers(tickets, width, sequence):
     groups = []
     for i in range(0, len(tickets), 4):
         total = sum(tickets[i:i+width])
+        if width in (4, 5):
+            n = tickets[i + width - 4]
+            total = min(448, ((n//2+32) if width == 4 and n >= 96 else n if width == 5 else 0)//64*64)
         loads = striped_worker_reads(total, 7)
         groups.append(dict(reads=total, worker_reads=loads, active_workers=sum(v > 0 for v in loads),
                            sequence=sequence, stripe_block=0x731))
@@ -85,11 +88,10 @@ def test_hybrid_checks_distinct_jettys_but_allows_shared_paths(tmp_path):
         hybrid.read_hybrid_transport(path)
 
 
-@pytest.fixture(scope="module")
-def screening(tmp_path_factory):
+def _screening(tmp_path_factory, unified):
     root = tmp_path_factory.mktemp("matrix") / "b16-lifetch-ccu-npu1.abcdef"
     root.mkdir()
-    (root / "hybrid-ccu").write_text(hybrid.screen_plan())
+    (root / "hybrid-ccu").write_text(hybrid.screen_plan(unified))
     (root / "run.log").write_text("test\n")
     library = root / "build-npu/bin/kvaf_execute_batch_get_kernels.o"
     library.parent.mkdir(parents=True)
@@ -100,19 +102,31 @@ def screening(tmp_path_factory):
         assert p.official and stateful and not p.official_profile
         assert (cfg.fetch_aiv_count, cfg.post_aiv_count, cfg.warmup, cfg.iterations) == (4, 16, 4, 20)
         if p.uses_ccu:
-            assert p.hybrid_tickets == HYBRID_ORDERS[p.arm] and p.stripe_block == 0x731
+            assert p.hybrid_tickets == ALL_HYBRID[p.arm] and p.stripe_block == 0x731
             assert os.environ["KVAF_CCU_POST_GROUPS"] == str(cfg.batch // 4)
         p.captured_direct_join = p.uses_ccu
         counts = list(range(100, 100 + cfg.batch))
         p.official_evidence = _proof(counts, p.hybrid_tickets)
         if folder == root:
-            winner = cfg.batch // 8 - 1
+            winner = (5 if cfg.batch == 24 else 4) if unified else cfg.batch // 8 - 1
             # The alternative with a smaller mean has a worse P50.
             samples = ([100.]*20 if not p.uses_ccu else [90.]*20 if p.hybrid_tickets == winner
                        else [77.]*9 + [97.]*11)
         else:
             samples = ([105.]*20 if not p.uses_ccu else [95.]*20 if cfg.miss_percent == 5
                        else [104.]*11 + [114.]*9 if cfg.miss_percent == 10 else [110.]*20)
+        if unified and p.hybrid_confirm:
+            import numpy as np
+            from b16_delivery import parse_delivery
+            cc = [h["reads"] for h in p.official_evidence["post_headers"]]
+            p.confirm_trace = dict(origin_cycle=1000, aiv_reads=[1]*4, ccu_reads=cc, aiv_completion_bound_tick=91,
+                                   device_events=[dict(stage="submit", worker=0, start_tick=12, end_tick=27)])
+            if p.uses_ccu:
+                p.confirm_trace.update(worker_finish_bound_ticks=[99]*7, ccu_join_bound_tick=105)
+                probe = np.zeros((len(cc), 8, 48), dtype=np.int64)
+                probe[:, :2, :2] = [[2140, 2145], [2150, 2155]]
+                probe[:, :2, (16, 32)] = 1
+                p.delivery_probe = parse_delivery(p.hybrid_tickets, counts, probe, 2000)
         publish(timing_summary(samples), counts)
 
     with pytest.MonkeyPatch.context() as patch:
@@ -135,9 +149,37 @@ def screening(tmp_path_factory):
                                   tree=official.MAIN_TREE if aiv else "d"*40,
                                   source_sha256="a"*64, builder_sha256="b"*64)
                     with args.audit_log.open("w") as stream, redirect_stdout(stream):
-                        print("control" if aiv else _mock_log(batch))
+                        log = "control" if aiv else _mock_log(batch)
+                        if not aiv and unified and folder != root:
+                            log += log[log.index("[KVAF_CCU] GRAPH_ORDER"):].replace("profile=0", "profile=1")
+                        print(log)
                         official.run_worker(args, library, source, "f"*40)
     return root
+
+
+@pytest.fixture(scope="module")
+def screening(tmp_path_factory):
+    return _screening(tmp_path_factory, False)
+
+
+def test_unified_plan_and_archive(tmp_path_factory):
+    root = _screening(tmp_path_factory, True)
+    assert len(hybrid.screen_plan(True).splitlines()) == 9
+    assert all(len(row.split()) == 4 for row in hybrid.screen_plan(True).splitlines())
+    assert all("-t" not in row for row in hybrid.screen_plan(True).splitlines())
+    env = dict(os.environ, PEER_REPLAY_PYTHON=sys.executable)
+    for op in ("--compare", "--archive"):
+        subprocess.run(["bash", str(RUNNER), op, str(root)], env=env, check=True, timeout=30)
+    res = json.loads((root / "compare.json").read_text())
+    assert len(res["selection"]["screening"]) == 18 and len(res["rows"]) == 9
+    for row in res["rows"]:
+        assert row["ccu_policy"] == ("lead" if row["batch"] == 24 else "dual")
+        assert row["waves"] * 64 == row["ccu_posted"]
+        assert row["overlap_groups"] == row["batch"]//4 and row["overlap_lower_bound_ticks"] == 5
+    with tarfile.open(root.parent / "ccu-perf-analysis-abcdef.tar.gz") as stream:
+        assert len(stream.getnames()) == 98 and "trace.json" in stream.getnames()
+        assert "confirm/miss5-bs16/ccu-hybrid-dual.json" in stream.getnames()
+        assert "confirm/miss5-bs24/ccu-hybrid-lead.json" in stream.getnames()
 
 
 def test_hybrid_selects_before_independent_reverse_confirmation(screening):

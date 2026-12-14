@@ -2,9 +2,24 @@
 """Check the device FIFO and CCU ownership after a synchronized replay."""
 
 
+def wave_suffix(policy, reads):
+    """Count whole W64s. Keep the dual prefix nonempty even for short rows."""
+    if policy == 4:
+        return 0 if reads < 96 else min(448, (reads + 64) // 128 * 64)
+    if policy == 5:
+        return min(448, reads // 64 * 64)
+    raise ValueError("Unknown wave policy")
+
+
+def ccu_counts(tickets, policy):
+    if policy in (1, 2, 3):
+        return [n if i % 4 < policy else 0 for i, n in enumerate(tickets)]
+    return [wave_suffix(policy, n) if i % 4 == policy-4 else 0 for i, n in enumerate(tickets)]
+
+
 def inspect_split(counts, quota, fifo, stamps, before, issued, iterations):
     batch = len(counts)
-    if (batch not in (16, 24, 32) or quota not in (1, 2, 3) or iterations < 1
+    if (batch not in (16, 24, 32) or quota not in (1, 2, 3, 4, 5) or iterations < 1
             or len(fifo) != batch or not len(stamps) == len(before) == len(issued) == batch // 4):
         raise AssertionError("Invalid hybrid replay geometry")
 
@@ -25,8 +40,14 @@ def inspect_split(counts, quota, fifo, stamps, before, issued, iterations):
     ordered = sorted(counts)
     lo, hi = sum(ordered[:quota]), sum(ordered[-quota:])
     for i, state in enumerate(stamps):
-        first = ends[i * 4]
-        n = ends[i * 4 + quota] - first
+        if quota < 4:
+            first = ends[i * 4]
+            n = ends[i * 4 + quota] - first
+        else:
+            pos = i * 4 + quota - 4
+            n = wave_suffix(quota, tickets[pos])
+            first = ends[pos + 1] - n
+            lo, hi = wave_suffix(quota, ordered[0]), wave_suffix(quota, ordered[-1])
         delta = state[16] - before[i]
         if (state[0] != 1 or state[2] or state[3] != first or state[4] != n or issued[i] != n
                 or not lo * (iterations - 1) <= delta - n <= hi * (iterations - 1)):
@@ -66,3 +87,17 @@ def confirm_trace(trace, ready, lanes, receipts, reads, ccu_reads):
                 aiv_reads=[int(r[2]) for r in receipts], ccu_reads=ccu_reads,
                 aiv_completion_bound_tick=int(trace[:, :, 5].min()) - origin,
                 scope="One untimed confirmation replay. ccu_pack ends after publication, not DMA completion.")
+
+
+def verify_delivery_targets(lanes, reads, seeded, stride, inverse, payload, markers):
+    """Restrict the diagnostic to distinct, zero-filled, synthetic destinations."""
+    import numpy as np
+    ordinal = np.arange(reads)
+    targets = lanes[ordinal % 4, ordinal // 4]
+    if (inverse.shape[1] != stride or markers.shape != (inverse.size, 8) or len(np.unique(targets)) != reads
+            or (targets < 0).any() or (targets >= len(markers)).any() or (targets % stride < seeded).any()):
+        raise AssertionError("Delivery probe destination is reused, seeded or outside the synthetic buffer")
+    tokens = inverse.reshape(-1)[targets]
+    if ((tokens < 0).any() or (tokens >= len(payload)).any() or not markers[targets].any(axis=1).all()
+            or not np.array_equal(payload[tokens, :8], markers[targets])):
+        raise AssertionError("Delivery marker is ambiguous or does not match the final KV")

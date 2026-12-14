@@ -20,19 +20,29 @@ static void Simulate(const std::vector<unsigned>& counts, unsigned quota, std::m
     unsigned releases = 0;
     for (unsigned lane = 0; lane < 4; ++lane) {
         HybridFifo split;
-        unsigned ticket = 0, cursor = 0, end = 0, posted = 0;
+        unsigned ticket = 0, cursor = 0, end = 0, posted = 0, owner = lane;
+        auto publish = [&](unsigned begin, unsigned size) {
+            ++releases;
+            owner += 4;
+            for (unsigned x = begin; x < begin + size; ++x) {
+                assert(x < seen.size() && !seen[x]);
+                seen[x] = 1;
+            }
+        };
         for (unsigned steps = 0; ticket < fifo.size() || cursor < end; ++steps) {
             assert(steps < 50000);
+            if (quota >= 4 && owner < counts.size()/4 && rng() % 4 == 1) {
+                unsigned idx = owner * 4 + quota - 4, start, n;
+                if (idx > ticket) {
+                    assert(HybridFifo::Lookahead(quota, fifo[idx-1], fifo[idx], fifo.size()*8192, start, n));
+                    publish(start, n);
+                }
+            }
             if (split.Advance(cursor, end, lane) && ticket < fifo.size() && rng() % 4) {
                 auto action = split.Accept(ticket, quota, fifo.size(), fifo.size()*8192, fifo[ticket], lane, end);
                 assert(action != HybridFifo::Invalid);
-                if (action == HybridFifo::Release && (ticket / 4) % 4 == lane) {
-                    ++releases;
-                    for (unsigned x = split.first; x < split.total; ++x) {
-                        assert(x < seen.size() && !seen[x]);
-                        seen[x] = 1;
-                    }
-                }
+                if (action == HybridFifo::Release && ticket / 4 == owner)
+                    publish(split.first, split.total - split.first);
                 ++ticket;
             }
             assert(cursor <= end);
@@ -50,15 +60,23 @@ static void Simulate(const std::vector<unsigned>& counts, unsigned quota, std::m
     assert(releases == fifo.size()/4);
     unsigned pos = 0;
     for (unsigned i = 0; i < counts.size(); ++i) {
-        for (unsigned j = 0; j < counts[i]; ++j) assert(seen[pos++] == (i%4 < quota ? 1 : 2));
+        unsigned n = i%4 < quota ? counts[i] : 0;
+        if (quota >= 4) {
+            n = 0;
+            if (i%4 == quota - 4) {
+                unsigned waves = quota == 4 ? (counts[i] < 96 ? 0 : (counts[i]/2 + 32)/64) : counts[i]/64;
+                n = 64*std::min(7U, waves);
+            }
+        }
+        for (unsigned j = 0; j < counts[i]; ++j) assert(seen[pos++] == (j >= counts[i]-n ? 1 : 2));
     }
 }
 
 int main() {
     std::mt19937 rng(43);
     for (unsigned batch : {16U,24U,32U}) {
-        for (unsigned n = 1; n < 4; ++n) {
-            for (unsigned fixed : {0U,1U,3U,4U,63U,64U,65U,448U,8192U})
+        for (unsigned n = 1; n <= 5; ++n) {
+            for (unsigned fixed : {0U,1U,3U,4U,63U,64U,65U,95U,96U,128U,133U,267U,448U,532U,8192U})
                 Simulate(std::vector<unsigned>(batch, fixed), n, rng);
             for (unsigned r = 0; r < 128; ++r) {
                 std::vector<unsigned> counts(batch);
@@ -67,6 +85,20 @@ int main() {
             }
         }
     }
+    unsigned start, count;
+    for (unsigned policy : {4U, 5U}) {
+        for (unsigned n = 0; n <= 8192; ++n) {
+            assert(HybridFifo::Lookahead(policy, 5, n + 5, 10000, start, count));
+            assert(start + count == n + 4 && count <= n && count <= 448 && count % 64 == 0);
+            if (policy == 4 && n) assert(count < n);
+        }
+        for (unsigned bad : {0U,1U,8198U,0x8000000aU}) {
+            assert(!HybridFifo::Lookahead(policy, 5, bad, 10000, start, count));
+            assert(!HybridFifo::Lookahead(policy, bad, 0U, 10000, start, count));
+        }
+    }
+    assert(HybridFifo::Target(320,4,256) == 256 && HybridFifo::Target(320,4,448) == 208);
+    assert(HybridFifo::Target(320,4,64) == 320 && HybridFifo::Target(0,4,448) == 0);
     HybridFifo f;
     unsigned end = 0;
     for (unsigned bad : {0U,0x80000001U,8194U})

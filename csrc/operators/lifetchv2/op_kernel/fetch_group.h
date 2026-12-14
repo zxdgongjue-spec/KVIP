@@ -77,6 +77,36 @@ struct FetchSchedule {
     }
 };
 
+#if defined(LIFETCH_V2_MIX_CCU)
+// One additional diagnostic replay only. Nonblocking snapshots of the
+// first word of 16 evenly spaced, initially zero destinations per path.
+// No dependency on the sampled values. The observer never gates an engine.
+__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void ObserveDelivery(
+    const __gm__ lifetchv2::FetchBindings* fetch, __gm__ uint64_t* out,
+    uint32_t first, uint32_t cut, uint32_t end, uint32_t outputRows) {
+    const uint32_t t = AscendC::Simt::GetThreadIdx();
+    const uint32_t start = t < 16 ? first : cut, stop = t < 16 ? cut : end;
+    const uint32_t ordinal = start + (t % 16) * (stop - start - 1) / 15;
+    const uint32_t index = ordinal % 4 * fetch->laneStride + ordinal / 4;
+    const uint32_t slot = asc_ldcg(reinterpret_cast<__gm__ uint32_t*>(fetch->slots) + index);
+    uint64_t seen = 2;
+    if (slot < outputRows) {
+        auto data = reinterpret_cast<__gm__ uint64_t*>(fetch->output + uint64_t(slot) * 656);
+        seen = uint64_t(asc_ldcg(data) != 0);
+    }
+    asc_stwt(out + 16 + t, seen);
+    asc_threadfence();
+}
+
+__aicore__ inline uint32_t PollTicket(__gm__ uint32_t* fifo, uint32_t ticket) {
+    using namespace AscendC;
+    GlobalTensor<uint32_t> entry;
+    entry.SetGlobalBuffer(fifo + ticket * lifetchv2::kPostLineWords);
+    DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(entry[0]);
+    return entry.GetValue(0);
+}
+#endif
+
 template <bool Hybrid>
 __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
     const __gm__ lifetchv2::FetchBindings* fetch, uint32_t workers, uint32_t core,
@@ -140,10 +170,37 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
     uint32_t ticket = 0, completedJettys = 0, cqPolls = 0;
     uint64_t usedJettys = 0, unused = 0, lastWqe = 0;
     HybridFifo split{};
+    uint32_t nextOwner = core;
+    const bool unified = Hybrid && tickets >= HybridFifo::Dual;
+    const bool single = unified && jettys == 1 && perJetty && entities[0].cq_depth >= depth;
+#if defined(LIFETCH_V2_MIX_CCU)
+    const auto witness = unified && trace ? reinterpret_cast<__gm__ uint64_t*>(hybrid->witness) : nullptr;
+    uint32_t groupFirst = 0, watchFirst = 0, watchCut = 0, watchEnd = 0, watchGroup = 0, sample = 8;
+#endif
     bool eof = false;
     while (!error && (!eof || flow.cursor < flow.end || flow.pending)) {
+#if defined(LIFETCH_V2_MIX_CCU)
+        uint32_t release = batch, start = 0, count = 0;
+        // Poll only on sustained backpressure. The preceding ticket is
+        // required even if the producer published FIFO entries out of order.
+        if (unified && nextOwner < batch / 4 && flow.pending == depth &&
+            cqPolls && !(cqPolls & 7U)) {
+            const uint32_t idx = nextOwner * 4 + (tickets - HybridFifo::Dual);
+            if (idx > ticket) {
+                const uint32_t target = PollTicket(fifo, idx);
+                if (target && HybridFifo::Lookahead(tickets, PollTicket(fifo, idx - 1), target,
+                                                   fetch->laneStride * 4, start, count))
+                    release = nextOwner;
+            }
+        }
+        bool again = false;
+#endif
         const bool poll = Hybrid ? split.Advance(flow.cursor, flow.end, core) : flow.pending < flow.depth;
-        if (!eof && poll) {
+        if (!eof && poll
+#if defined(LIFETCH_V2_MIX_CCU)
+            && release == batch
+#endif
+        ) {
             if (!flow.pending && (!submitGap || flow.cursor == flow.end)) timeline.Enter(FifoWait);
             GlobalTensor<uint32_t> entry;
             entry.SetGlobalBuffer(fifo + ticket * kPostWords);
@@ -153,27 +210,34 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
                 eof = (value >> 31) != 0;
 #if defined(LIFETCH_V2_MIX_CCU)
                 if constexpr (Hybrid) {
+                    if (witness && ticket % 4 == 0) groupFirst = split.total;
                     const auto action = split.Accept(ticket, tickets, batch, fetch->laneStride * 4,
                         value, core, flow.end);
                     if (action == HybridFifo::Invalid) {
                         error = kInvalidEntity;
                         break;
                     }
-                    const uint32_t group = ticket++ / 4;
-                    if (action == HybridFifo::Release && group % 4 == core) {
-                        // The owner reads all four FIFO lanes. Its peers need
-                        // neither a barrier nor a completion signal from it.
-                        auto a = reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(hybrid->mixArgs);
-                        auto ready = reinterpret_cast<__gm__ uint64_t*>(hybrid->ready);
-                        timeline.Enter(PackCcu);
-                        Simt::VF_CALL<HybridPack>(Simt::Dim3{256,1,1}, a + group, ready + group * 32,
-                                                  fetch, split.first, split.total - split.first);
-                        if (trace) {
-                            PipeBarrier<PIPE_ALL>();
-                            timeline.Enter(0);
+                    const uint32_t group = ticket / 4;
+                    if (action == HybridFifo::Release) {
+                        if (unified) flow.budget = HybridFifo::Target(budget, depth, split.total - split.first);
+                        if (witness && group % 4 == core) {
+                            watchFirst = groupFirst;
+                            watchCut = split.first;
+                            watchEnd = split.total;
+                            watchGroup = group;
+                            sample = watchCut > watchFirst && watchEnd > watchCut ? 0 : 8;
+                        }
+                        if (group == nextOwner) {
+                            release = group;
+                            start = split.first;
+                            count = split.total - split.first;
                         }
                     }
-                    if (action != HybridFifo::Direct) continue;
+                    // The last pair stays direct. Do not let the credit
+                    // reservation for an earlier CCU wave stretch the tail.
+                    if (unified && ticket % 4 == 2) flow.budget = budget;
+                    ++ticket;
+                    again = action != HybridFifo::Direct;
                 } else
 #endif
                 {
@@ -182,15 +246,40 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
                     ++ticket;
                 }
                 // Coalesce already-published tickets before launching a group.
-                if (!eof && flow.end - flow.cursor < kvaf_batch_get::kWqesPerPost) continue;
+                if (!unified && !eof && flow.end - flow.cursor < kvaf_batch_get::kWqesPerPost) {
+#if defined(LIFETCH_V2_MIX_CCU)
+                    again = true;
+#else
+                    continue;
+#endif
+                }
             }
         }
+#if defined(LIFETCH_V2_MIX_CCU)
+        if constexpr (Hybrid) {
+            if (release != batch) {
+                auto a = reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(hybrid->mixArgs);
+                auto ready = reinterpret_cast<__gm__ uint64_t*>(hybrid->ready);
+                timeline.Enter(PackCcu);
+                Simt::VF_CALL<HybridPack>(Simt::Dim3{256,1,1}, a + release, ready + release * 32,
+                                          fetch, start, count);
+                nextOwner += 4;
+                if (trace) {
+                    PipeBarrier<PIPE_ALL>();
+                    timeline.Enter(0);
+                }
+            }
+        }
+        if (again) continue;
+#endif
         const bool canSubmit = flow.cursor < flow.end && flow.pending < flow.depth;
         const bool pacing = canSubmit && submitGap && nextSubmit && GetSystemCycle() < nextSubmit;
         if (pacing) timeline.Enter(SubmitGap);
         if (canSubmit && !pacing) {
             const auto group = flow.Next(capacity);
-            if (flow.Fits(group, entities)) {
+            // On one Jetty, depth * capacity < SQ depth by construction.
+            // Each group consumes one CQ slot. No scan of pending groups.
+            if (single || flow.Fits(group, entities)) {
                 timeline.Enter(SubmitReads);
                 PostDirectRequests(indices, slots, offsets, remote, group.begin, group.count,
                     group.first_jetty, args->tokenBytes, jettys, entities, queues, 0, &unused, &lastWqe);
@@ -203,6 +292,20 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
             if (!flow.pending) error = kQueueFull;
         }
         if (!error && flow.pending) {
+#if defined(LIFETCH_V2_MIX_CCU)
+            if (witness && sample < 8) {
+                const auto a = reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(hybrid->mixArgs);
+                auto dst = witness + (watchGroup * 8 + sample++) * 48;
+                const uint64_t begin = GetSystemCycle();
+                Simt::VF_CALL<ObserveDelivery>(Simt::Dim3{32,1,1}, fetch, dst,
+                                              watchFirst, watchCut, watchEnd, a[watchGroup].output_rows);
+                PipeBarrier<PIPE_ALL>();
+                const uint64_t finish = GetSystemCycle();
+                dst[0] = begin;
+                dst[1] = finish;
+                CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(dst), 128);
+            }
+#endif
             if (!pacing) timeline.Enter(WaitCq);
             const auto& group = flow.groups[flow.oldest];
             const uint32_t used = Shorter(kvaf_batch_get::PostCount(group.count), jettys);
@@ -224,9 +327,8 @@ __aicore__ inline void RunFetch(const __gm__ lifetchv2::ScoreBindings* args,
             // Never strand already-forked CCU missions on an AIV failure.
             auto a = reinterpret_cast<const __gm__ kvaf::ccu::CcuResolveArgs*>(hybrid->mixArgs);
             auto ready = reinterpret_cast<__gm__ uint64_t*>(hybrid->ready);
-            for (uint32_t i = split.published; i < batch / 4; ++i) {
-                if (i % 4 == core)
-                    Simt::VF_CALL<HybridPack>(Simt::Dim3{256,1,1}, a + i, ready + i * 32, fetch, 0U, UINT32_MAX);
+            for (uint32_t i = nextOwner; i < batch / 4; i += 4) {
+                Simt::VF_CALL<HybridPack>(Simt::Dim3{256,1,1}, a + i, ready + i * 32, fetch, 0U, UINT32_MAX);
             }
         }
         PipeBarrier<PIPE_ALL>();

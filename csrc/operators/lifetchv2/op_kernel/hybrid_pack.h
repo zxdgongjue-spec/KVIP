@@ -57,7 +57,16 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void HybridPack(
             }
             const uint64_t source = a->registered_remote_base + offset;
             const uint64_t target = a->output_base + uint64_t(slot) * bytes;
-            if (i < full) post_ccu::WriteFullStripe1(layout, desc, count, i, source, target);
+            if (count <= 448 && !(count & 63)) {
+                // One full wave at most per active worker. The same ragged
+                // permutation as PairIndex, without the remainder walk.
+                const uint32_t waves = count / 64;
+                const uint32_t local = i / waves, w = i % waves;
+                const uint32_t word = w * post_ccu::kPrologue + 8 + 2 * local;
+                asc_stwt(desc + word, target);
+                asc_stwt(desc + word + 1, source);
+                if (!local) asc_stwt(desc + word + 128, uint64_t{0});
+            } else if (i < full) post_ccu::WriteFullStripe1(layout, desc, count, i, source, target);
             else post_ccu::WriteStripePair(layout, desc, 0, count, i, source, target, order, 0);
         }
     }

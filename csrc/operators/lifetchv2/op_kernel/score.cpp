@@ -184,11 +184,20 @@ extern "C" __global__ __aicore__ void lifetch_v2(
             if (fetch && lane < fetchAivs) RunFetch<false>(args, fetch, fetchAivs, lane);
         } else if (block >= schedule.FirstPostVector()) {
             const auto owners = reinterpret_cast<__gm__ const lifetchv2::OwnerStateLayout*>(ownerState);
+            const uint32_t lane = block - schedule.FirstPostVector();
+#if defined(LIFETCH_V2_MIX_CCU)
+            // HybridGeometry guarantees two complete rows per round and
+            // four Post groups. The plain FIFO needs no exporter or resolver.
+            if (hybridTickets >= 4 && !owners && !sources) {
+                RunPost<uint32_t, true>(args, nullptr, nullptr, schedule, lane, history,
+                    tailStride, nullptr, fetch, 0, endRound, nullptr, nullptr);
+                return;
+            }
+#endif
             const auto descriptors = perRoundGather ? nullptr :
                 reinterpret_cast<__gm__ const lifetchv2::GatherBindings*>(gather);
             const auto roundExports = perRoundGather ?
                 reinterpret_cast<__gm__ const lifetchv2::RoundExportBinding*>(gather) : nullptr;
-            const uint32_t lane = block - schedule.FirstPostVector();
             if (owners && (owners->tokenStride & lifetchv2::kCompactTokenMap)) {
                 RunPost<int16_t>(args, descriptors, owners, schedule, lane, history, tailStride, sources, fetch, firstRound, endRound, roundExports, postCcuArgs);
             } else {

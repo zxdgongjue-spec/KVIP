@@ -135,13 +135,52 @@ def write_trace(folder, records):
     return _save_tracks(folder, processes, samples, offset)
 
 
+def _check_hybrid_bounds(report, workers, join):
+    aiv = report["aiv_completion_bound_tick"]
+    if (len(workers) != 7 or type(join) is not int or any(
+            type(t) is not int or not 0 < t <= join for t in (*workers, aiv))):
+        raise ValueError("Missing or out-of-order hybrid completion bounds")
+
+
+def attach_hybrid_bounds(report, workers, tail):
+    """Read only the last lease's post-join stamp. HybridPack has no resolver clock."""
+    if (len(tail) != 1 or not report["ccu_reads"]
+            or tail[0]["ccu"]["reads"] != report["ccu_reads"][-1]):
+        raise ValueError("Hybrid profile does not match the final CCU lease")
+    join = tail[0]["kernel_finish_cycle"] - report["origin_cycle"]
+    _check_hybrid_bounds(report, workers, join)
+    report.update(worker_finish_bound_ticks=workers, ccu_join_bound_tick=join,
+                  scope="Untimed profiled replay. AIV stamps follow each worker mission and the shared "
+                        "MIX + CCU join. These are completion bounds. ccu_pack measures publication only.")
+
+
+def _hybrid_lanes(report):
+    yield from _device_lanes(report)
+    if "worker_finish_bound_ticks" not in report and "ccu_join_bound_tick" not in report:
+        return
+    workers = report["worker_finish_bound_ticks"]
+    join = report["ccu_join_bound_tick"]
+    _check_hybrid_bounds(report, workers, join)
+    for i, tick in enumerate(workers):
+        yield ("Fetch", f"CCU W{i}", f"CCU W{i} completion upper bound", tick, tick, "bound",
+               dict(worker=i, observer="AIV stamp after the complete worker mission, before done event"))
+    aiv = report["aiv_completion_bound_tick"]
+    yield ("Fetch", "Completion", "AIV Fetch receipt upper bound", aiv, aiv, "bound",
+           dict(observer="First Post observation of all four Fetch receipts"))
+    yield ("Fetch", "Completion", "MIX + CCU join upper bound", join, join, "bound",
+           dict(observer="AIV stamp on the capture root after MIX and all worker joins"))
+
+
 def write_hybrid_trace(folder, profiles):
     """Place the two independent confirmation replays on the same relative scale."""
     processes, samples, offset = {}, [], 0
     for case, key, report in profiles:
         samples.append(dict(case=case, arm=key, origin_cycle=report["origin_cycle"],
                             aiv_reads=report["aiv_reads"], ccu_reads=report["ccu_reads"]))
-        for group, lane, name, start, end, category, fields in _device_lanes(report):
+        if "ccu_join_bound_tick" in report:
+            for field in ("aiv_completion_bound_tick", "worker_finish_bound_ticks", "ccu_join_bound_tick"):
+                samples[-1][field] = report[field]
+        for group, lane, name, start, end, category, fields in _hybrid_lanes(report):
             offset = max(offset, -start)
             if group == "Fetch":
                 process, lane = (case, "Compare"), f"{key} · {lane}"
@@ -190,6 +229,9 @@ def _save_tracks(folder, processes, samples, offset, *, hybrid=False):
     if hybrid:
         metadata.update(selection="Separate untimed replay of each confirmation arm",
                         bounds="ccu_pack includes packing and release, not CCU DMA. CQ polling is AIV-only.")
+        if any("ccu_join_bound_tick" in s for s in samples):
+            metadata["bounds"] += (" Worker and join stamps are completion upper bounds on the profiled "
+                                   "graph. Marker intervals cannot establish payload DMA overlap.")
     path = Path(folder) / "trace.json"
     atomic_json(path, dict(traceEvents=events, displayTimeUnit="ns", metadata=metadata))
     return path

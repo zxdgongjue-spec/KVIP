@@ -132,7 +132,7 @@ inline void CheckHybridPack() {
         }
         assert(status[5] == active);
     };
-    for (unsigned n : {0U, 1U, 15U, 16U, 17U, 63U, 64U, 65U, 127U, 129U, 255U, 256U,
+    for (unsigned n : {0U, 1U, 15U, 16U, 17U, 63U, 64U, 65U, 127U, 128U, 129U, 192U, 255U, 256U, 320U, 384U,
                        257U, 447U, 448U, 449U, 531U, 896U, 1029U, 2049U, 8192U, 32768U}) {
         run(n % 4, n);
         run(total - n, n);

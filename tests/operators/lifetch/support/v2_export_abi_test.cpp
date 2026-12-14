@@ -892,16 +892,16 @@ void CheckPairedPost() {
 static void CheckHybridLaunch() {
     uint64_t binding = 0, fetch = 0, args = 0;
     alignas(128) uint64_t ready[32]{};
-    lifetchv2::HybridBindings hybrid{uint64_t(&args), uint64_t(ready)};
+    lifetchv2::HybridBindings hybrid{uint64_t(&args), uint64_t(ready), 0};
     for (uint32_t n : {16U, 24U, 32U}) {
         const auto launch = [&](uint32_t k, uint32_t lanes, void* f, void* h) {
             return lifetch_v2_launch_model_hybrid_after_reset(nullptr, &binding, h, nullptr, nullptr,
                 nullptr, nullptr, nullptr, nullptr, 32, 0, 2, n, 2, 131072, 32, 16, f, lanes, k);
         };
         assert(lifetch_v2_reset_hybrid(nullptr, &binding, &fetch, &args, ready, n, 2, 131072, 32));
-        assert(launch(0, 4, &fetch, &hybrid) && launch(4, 4, &fetch, &hybrid));
+        assert(launch(0, 4, &fetch, &hybrid) && launch(6, 4, &fetch, &hybrid));
         assert(launch(1, 2, &fetch, &hybrid) && launch(2, 4, nullptr, &hybrid) && launch(2, 4, &fetch, nullptr));
-        for (uint32_t k = 1; k <= 3; ++k) {
+        for (uint32_t k = 1; k <= 5; ++k) {
             assert(!lifetch_v2_reset_hybrid(nullptr, &binding, &fetch, &args, ready, n, 4, 131072, 32));
             assert(!launch(k, 4, &fetch, &hybrid));
             assert(launchedTickets == k && !launchedPerRound && !launchedMix && launchedEnd == n / 2);

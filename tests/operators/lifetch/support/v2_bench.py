@@ -425,7 +425,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
     if type(official_profile) is not bool or (official_profile and not official):
         raise ValueError("Official profiling requires the synthetic comparison")
     hybrid = getattr(probe, "hybrid_tickets", 0)
-    if hybrid and (not official or not export_plan or official_profile or hybrid not in (1, 2, 3)):
+    if hybrid and (not official or not export_plan or official_profile or hybrid not in (1, 2, 3, 4, 5)):
         raise ValueError("Hybrid Fetch requires a clean official comparison")
     paired = official and export_plan
     lease_rows = 4 if paired else size
@@ -1281,7 +1281,7 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             fetch = FetchWorkspace(torch, batch, fetch_cores, device)
             fetch_binding = fetch.bind(torch, resources, output, config.fetch_inflight_total,
                                        config.fetch_pipeline_depth, config.fetch_submit_gap_ticks)
-            hybrid_binding = words([mix_args.data_ptr(), round_ready.data_ptr()])
+            hybrid_binding = words([mix_args.data_ptr(), round_ready.data_ptr(), 0])
         setup_step("capture")
         capture = torch.npu.Stream(device=device)
         begin_ccu_leases()
@@ -1365,7 +1365,8 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             if hybrid:
                 from b16_ccu_probe import check_post_headers
                 headers = read_post_headers(copy, post_leases, ccu_workers, stripe_block)
-                selected_counts = [n if i % 4 < hybrid else 0 for i, n in enumerate(split["ticket_counts"])]
+                from b16_hybrid_audit import ccu_counts
+                selected_counts = ccu_counts(split["ticket_counts"], hybrid)
                 previous = probe.post_headers[-1] if probe.post_headers else None
                 check_post_headers(headers, previous, selected_counts, False, ccu_workers, stripe_block)
                 probe.post_headers.append(headers)
@@ -1804,15 +1805,32 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
         fused = timing_summary(times)
         publish_v2(fused, counts)
         if getattr(probe, "hybrid_confirm", False):
-            # The graph reads the trace pointer from ScoreBindings on each
-            # replay. Do not recapture, change the SDK lease or time this pass.
             from b16_hybrid_audit import confirm_trace
+            # Only the new hybrid policies require CCU stamps. KVAF freezes
+            # these at capture, so retire the measured graph and its CCU
+            # leases first. Keep the AIV queues pinned on the original stream.
+            profile_chain = hybrid >= 4
+            if profile_chain:
+                graph.reset()
+                graph = None
+                end_ccu_leases()
+                runtime.start_batch_get_kernel_profile(execution=get)
+                begin_ccu_leases()
             debug = torch.zeros((batch, QUERIES, 16), dtype=torch.int64, device=device)
             binding[POST_TRACE_WORD] = debug.data_ptr()
             reset()
             stream.synchronize()
+            if profile_chain:
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph, stream=capture):
+                    submit_prepared(capture)
+                capture.synchronize()
+                install_mix_args(profiling=True)
             graph.replay()
-            if replay_fence:
+            if profile_chain:
+                # replay_fence is bound to the already retired pipeline.
+                pipeline.synchronize_replay(stream)
+            elif replay_fence:
                 replay_fence(stream)
             else:
                 stream.synchronize()
@@ -1822,6 +1840,44 @@ def measure_v2_case(config, publish_v2, *, replay=None, replay_pages=None, state
             cc = round_ready[:, 4].cpu().tolist() if hybrid else []
             probe.confirm_trace = confirm_trace(debug.cpu().numpy(), ready.cpu().numpy(), fetch.trace.cpu().numpy(),
                                                 fetch.completion.cpu().numpy(), sum(counts), cc)
+            if profile_chain:
+                from b16_pipeline_trace import attach_hybrid_bounds
+                origin = probe.confirm_trace["origin_cycle"]
+                bounds = read_worker_bounds(copy, post_leases[-1], ccu_workers, origin)
+                tail = runtime.batch_get_kernel_profile(execution=get, graph_lease=pipeline.leases[-1])
+                attach_hybrid_bounds(probe.confirm_trace, bounds, tail)
+
+                # Do not mix snapshots with the first diagnostic timeline.
+                # The observer reads but never waits for a delivery. Arm it
+                # only on a second replay, after clearing the free slots.
+                from b16_delivery import parse_delivery
+                from b16_hybrid_audit import inspect_split, verify_delivery_targets
+                samples = torch.zeros((batch // 4, 8, 48), dtype=torch.int64, device=device)
+                prior = round_ready[:, 16].cpu().tolist()
+                prior_aiv = read_fetch_queues()
+                debug.zero_()
+                reset()
+                bound_output.view(batch, output_stride, TOKEN_BYTES)[:, max_seeded_slots:].zero_()
+                hybrid_binding[2] = samples.data_ptr()
+                stream.synchronize()
+                graph.replay()
+                pipeline.synchronize_replay(stream)
+                check_ccu_leases()
+                if check_status("hybrid delivery observation") != counts:
+                    raise AssertionError("Delivery diagnostic changed the miss counts")
+                split = inspect_split(counts, hybrid, fetch.fifo[:, 0].cpu().tolist(), round_ready.cpu().tolist(),
+                                      prior, [int(plan.columns[3].item()) for plan in gather_plans], 1)
+                _official_aiv_posted(prior_aiv, read_fetch_queues(), sum(counts), 1, ccu_posted=split["ccu_posted"])
+                verify_delivery_targets(fetch.slots.cpu().numpy(), sum(counts), max_seeded_slots, output_stride,
+                                        inverse.cpu().numpy(), raw_payload.numpy(),
+                                        bound_output[:, :8].contiguous().cpu().numpy())
+                origin = int(debug.cpu().numpy()[:, :, 7].min())
+                probe.delivery_probe = parse_delivery(hybrid, split["ticket_counts"], samples.cpu().numpy(), origin)
+                hybrid_binding[2] = 0
+                graph.reset()
+                graph = None
+                end_ccu_leases(discard_result=False)
+                runtime.stop_batch_get_kernel_profile(execution=get)
             binding[POST_TRACE_WORD] = 0
         if graph is not None:
             graph.reset()

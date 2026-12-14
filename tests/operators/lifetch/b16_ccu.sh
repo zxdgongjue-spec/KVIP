@@ -8,7 +8,7 @@ probe="$support/b16_ccu_probe.py"
 source "$support/b16_seed_guard.sh"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 usage() {
-    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --mix-ccu PHYSICAL_NPU | --post-ccu PHYSICAL_NPU | --flow-ccu PHYSICAL_NPU | --scale-ccu PHYSICAL_NPU | --stream-ccu PHYSICAL_NPU | --stripe-ccu PHYSICAL_NPU | --bank-ccu PHYSICAL_NPU | --fast-ccu PHYSICAL_NPU | --official-ccu PHYSICAL_NPU | --pipeline-ccu PHYSICAL_NPU | --hybrid-ccu PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR | --archive RUN_DIR" >&2
+    echo "Usage: bash $0 PHYSICAL_NPU | --optimize PHYSICAL_NPU | --audit PHYSICAL_NPU | --root-cause PHYSICAL_NPU | --persistent PHYSICAL_NPU | --optimized PHYSICAL_NPU | --targeted PHYSICAL_NPU | --split-first PHYSICAL_NPU | --mix-ccu PHYSICAL_NPU | --post-ccu PHYSICAL_NPU | --flow-ccu PHYSICAL_NPU | --scale-ccu PHYSICAL_NPU | --stream-ccu PHYSICAL_NPU | --stripe-ccu PHYSICAL_NPU | --bank-ccu PHYSICAL_NPU | --fast-ccu PHYSICAL_NPU | --official-ccu PHYSICAL_NPU | --pipeline-ccu PHYSICAL_NPU | --hybrid-ccu PHYSICAL_NPU | --unified-ccu PHYSICAL_NPU | --compare RUN_DIR | --resume RUN_DIR | --archive RUN_DIR" >&2
     exit 2
 }
 find_python() {
@@ -28,7 +28,8 @@ b16_archive_post() (
     local folder=$1 parent=${1%/*} archive scratch file
     local files=(run.log compare.json post-ccu "${post_ccu_arms[@]/%/.json}")
     if [[ -f $folder/hybrid-ccu ]]; then
-        local prefix name key count
+        local prefix name key count columns=5
+        if grep -q 'ccu-hybrid-dual' "$folder/hybrid-ccu"; then columns=4; fi
         local -a row
         files=(run.log compare.json results.csv screening.csv selection.json)
         for prefix in "" "confirm/"; do
@@ -37,9 +38,9 @@ b16_archive_post() (
             while read -r -a row; do
                 name=${row[0]}
                 [[ $name =~ ^miss(5|10|20)-bs(16|24|32)$ &&
-                   ( ( -z $prefix && ${#row[@]} == 5 ) || ( -n $prefix && ${#row[@]} == 3 ) ) ]] || return 1
+                   ( ( -z $prefix && ${#row[@]} == "$columns" ) || ( -n $prefix && ${#row[@]} == 3 ) ) ]] || return 1
                 for key in "${row[@]:1}"; do
-                    [[ $key == historical-aiv || $key =~ ^ccu-hybrid-t[123]$ ]] || return 1
+                    [[ $key == historical-aiv || $key =~ ^ccu-hybrid-(t[123]|dual|lead)$ ]] || return 1
                     files+=("$prefix$name/$key.json" "$prefix$name/$key.log")
                 done
                 count=$((count + 1))
@@ -133,7 +134,9 @@ scale_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-post6-overlap c
 flow_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-post6-publish ccu-post6-fastchain ccu-post6-overlap ccu-post6-gsa8 ccu-post6-flow ccu-post6-credit16)
 post_ccu_arms=(historical-aiv historical-ccu ccu-lookahead4 ccu-mix4-tail ccu-mix4-tail-rolling ccu-post4-tail ccu-post4-tail-rolling ccu-post4-stripe ccu-post4-stream ccu-post6-stream ccu-post6-chain ccu-post6-reset ccu-post6-rotate ccu-post6-publish ccu-post6-fastchain ccu-post6-align)
 mode=
+hybrid_plan=--hybrid
 case ${1:-} in
+    --unified-ccu) [[ $# == 2 && $2 =~ ^[0-7]$ ]] || usage; mode=--hybrid-ccu; hybrid_plan=--unified; card=$2 ;;
     --compare|--resume|--archive)
         [[ $# == 2 ]] || usage
         mode=$1
@@ -379,7 +382,7 @@ if [[ $mode == --audit || $mode == --root-cause || $mode == --persistent || $mod
     stage=operator_sources
     if [[ $official_run == 1 ]]; then
         if [[ $mode == --hybrid-ccu ]]; then
-            "$py" "$support/b16_official.py" prepare "$run" --hybrid
+            "$py" "$support/b16_official.py" prepare "$run" "$hybrid_plan"
         elif [[ $mode == --pipeline-ccu ]]; then
             "$py" "$support/b16_official.py" prepare "$run" --pipeline
         else

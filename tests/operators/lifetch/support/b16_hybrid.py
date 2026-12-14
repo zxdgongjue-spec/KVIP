@@ -4,14 +4,15 @@ import json
 import re
 import uuid
 
-from b16_ccu_probe import HYBRID_ORDERS, check_post_headers
+from b16_ccu_probe import ALL_HYBRID, HYBRID_ORDERS, UNIFIED_ORDERS, check_post_headers
+from b16_hybrid_audit import ccu_counts, wave_suffix
 from b16_official import AIV, cases, load_case, pair
 from b16_pipeline import save_csv
 from reporting import atomic_json
 
 
-def screen_plan():
-    arms = (AIV, *HYBRID_ORDERS)
+def screen_plan(unified=False):
+    arms = (AIV, *(UNIFIED_ORDERS if unified else HYBRID_ORDERS))
     lines = []
     for index, case in enumerate(cases()):
         shift = index % len(arms)
@@ -21,15 +22,21 @@ def screen_plan():
 
 def _confirmation_plan(selected):
     lines = []
-    for line in screen_plan().splitlines():
+    unified = any(v in UNIFIED_ORDERS for v in selected.values())
+    for line in screen_plan(unified).splitlines():
         case, *keys = line.split()
         winner = selected[case]
-        if winner not in HYBRID_ORDERS:
+        if winner not in keys or winner == AIV:
             raise ValueError(f"{case}: invalid split selection")
         # Reverse their order from the screening pass.
         arms = [key for key in reversed(keys) if key in (AIV, winner)]
         lines.append(f"{case} {' '.join(arms)}\n")
     return "".join(lines)
+
+
+def _schedule(folder):
+    observed = (folder / "hybrid-ccu").read_text()
+    return screen_plan(observed == screen_plan(True))
 
 
 def _check_plan(folder, plan):
@@ -44,7 +51,7 @@ def _sample_line(case, key, phase, uid):
 
 def trial(folder, case, key):
     phase = "confirm" if folder.name == "confirm" else "screen"
-    plan = screen_plan()
+    plan = _schedule(folder.parent if phase == "confirm" else folder)
     if phase == "confirm":
         plan = _confirmation_plan(json.loads((folder.parent / "selection.json").read_text())["selected"])
     if key not in _check_plan(folder, plan)[case]:
@@ -74,10 +81,10 @@ def check_split(proof, key, iterations):
     if (not isinstance(tickets, list) or any(type(n) is not int for n in tickets)
             or sorted(tickets) != sorted(counts)):
         raise ValueError(f"{key}: invalid FIFO ticket counts")
-    width = HYBRID_ORDERS[key]
+    width = ALL_HYBRID[key]
     if type(proof.get("hybrid_tickets")) is not int or proof["hybrid_tickets"] != width:
         raise ValueError(f"{key}: wrong hybrid ticket split")
-    selected = [n if i % 4 < width else 0 for i, n in enumerate(tickets)]
+    selected = ccu_counts(tickets, width)
     clean, retained = proof["post_headers"], proof["retained_headers"]
     check_post_headers(clean, None, selected, False, 7, 0x731)
     check_post_headers(retained, clean, [0] * len(counts), False, 7, 0x731)
@@ -90,6 +97,11 @@ def check_split(proof, key, iterations):
     # many rows. Bound the total by the smallest/largest possible subsets.
     n = len(counts) // 4 * width
     ordered = sorted(counts)
+    if width >= 4:
+        n = len(counts) // 4
+        ordered = [wave_suffix(width, v) for v in ordered]
+        if ccu % 64:
+            raise ValueError("CCU issued an incomplete wave")
     minimum = sum(selected) + sum(ordered[:n]) * (iterations - 1)
     maximum = sum(selected) + sum(ordered[-n:]) * (iterations - 1)
     if (type(aiv) is not int or type(ccu) is not int or min(aiv, ccu) <= 0
@@ -115,39 +127,50 @@ def _row(path, key, records):
     row = {name.replace("ccu_", "hybrid_"): value for name, value in row.items()}
     proof = records[key]["evidence"]
     ccu, aiv = proof["ccu_posted"], proof["aiv_posted"]
-    row.update(arm=key, ccu_tickets_per_four=HYBRID_ORDERS[key],
-               aiv_posted=aiv, ccu_posted=ccu, ccu_request_pct=100 * ccu / (aiv + ccu))
+    if key in UNIFIED_ORDERS:
+        row.update(ccu_policy=key.rsplit("-", 1)[-1], waves=ccu // 64)
+    else:
+        row["ccu_tickets_per_four"] = HYBRID_ORDERS[key]
+    row.update(arm=key, aiv_posted=aiv, ccu_posted=ccu, ccu_request_pct=100 * ccu / (aiv + ccu))
     return row
 
 
 def _rank(row):
     worst = max(row["hybrid_mean_us"] / row["aiv_mean_us"], row["hybrid_p50_us"] / row["aiv_p50_us"])
+    if row["arm"] in UNIFIED_ORDERS:
+        return row["hybrid_p50_us"] / row["aiv_p50_us"], row["hybrid_mean_us"], row["ccu_request_pct"]
     return worst, row["hybrid_mean_us"], row["hybrid_p50_us"], row["ccu_tickets_per_four"]
 
 
 def _screen(folder):
     rows, selected, inputs, ids = [], {}, {}, set()
     identity = None
-    for case, keys in _check_plan(folder, screen_plan()).items():
+    plan = _schedule(folder)
+    unified = plan == screen_plan(True)
+    policies = UNIFIED_ORDERS if unified else HYBRID_ORDERS
+    for case, keys in _check_plan(folder, plan).items():
         path = folder / case
         records = load_case(path, hybrid_keys=keys)
         _trial_ids(path, records, "screen", ids)
-        candidates = [_row(path, key, records) for key in HYBRID_ORDERS]
+        candidates = [_row(path, key, records) for key in policies]
         winner = min(candidates, key=_rank)
         selected[case] = winner["arm"]
         for row in candidates:
-            row.update(selected=row is winner, worst_latency_ratio=_rank(row)[0])
+            row.update(selected=row is winner, worst_latency_ratio=max(row["hybrid_mean_us"]/row["aiv_mean_us"],
+                                                                        row["hybrid_p50_us"]/row["aiv_p50_us"]))
         rows.extend(candidates)
         base = records[AIV]
         inputs[case] = base["evidence"]
         common = dict(platform=base["platform"], settings=base["settings"], baseline=base["operator"],
                       candidate=records[winner["arm"]]["operator"])
         if ((identity is not None and common != identity)
-                or any(records[key]["operator"] != common["candidate"] for key in HYBRID_ORDERS)):
+                or any(records[key]["operator"] != common["candidate"] for key in policies)):
             raise ValueError(f"{case}: platform, settings or library changed in screening")
         identity = common
     selection = dict(rule="minimum worst mean/P50 latency ratio to same-case AIV, ties by mean, P50, ticket count",
                      selected=selected, screening=rows, screen_ids=sorted(ids), identity=identity)
+    if unified:
+        selection["rule"] = "minimum P50 ratio to AIV, ties by mean then CCU request percentage"
     return selection, inputs
 
 
@@ -183,6 +206,25 @@ def compare_hybrid(folder):
                 or base["operator"] != identity["baseline"] or records[key]["operator"] != identity["candidate"]
                 or base["evidence"] != inputs[case]):
             raise ValueError(f"{case}: hybrid confirmation does not match screening inputs or binaries")
+        if key in UNIFIED_ORDERS:
+            if not all("confirm_trace" in records[arm] for arm in (AIV, key)) or "delivery_probe" not in records[key]:
+                raise ValueError(f"{case}: missing independent diagnostics")
+            report = records[key]["confirm_trace"]
+            evidence = records[key]["delivery_probe"]
+            if (evidence["policy"] != UNIFIED_ORDERS[key] or evidence["total_groups"] != row["batch"]//4
+                    or sorted(evidence["ticket_counts"]) != sorted(base["evidence"]["counts"])):
+                raise ValueError(f"{case}: delivery observation does not match the run")
+            row.update(delivery_groups=evidence["total_groups"], covered_groups=evidence["covered_groups"],
+                       overlap_groups=evidence["overlap_groups"], untrusted_groups=evidence["untrusted_groups"],
+                       overlap_lower_bound_ticks=evidence["overlap_lower_bound_ticks"],
+                       worker_last_bound_tick=max(report["worker_finish_bound_ticks"]),
+                       aiv_receipt_tick=report["aiv_completion_bound_tick"], join_tick=report["ccu_join_bound_tick"])
+            print(f"HYBRID_DELIVERY case={case} arm={key} observed_groups={row['covered_groups']}/{row['delivery_groups']} "
+                  f"overlap_groups={row['overlap_groups']} untrusted_groups={row['untrusted_groups']} "
+                  f"overlap_lower_bound_ticks={row['overlap_lower_bound_ticks']} scope=sampled_HBM_visibility")
+            print(f"HYBRID_BOUNDS case={case} arm={key} aiv_receipt_tick={row['aiv_receipt_tick']} "
+                  f"worker_last_bound_tick={row['worker_last_bound_tick']} join_tick={row['join_tick']} "
+                  "scope=separate_profile")
         rows.append(row)
         for arm in (AIV, key):
             if "confirm_trace" in records[arm]:

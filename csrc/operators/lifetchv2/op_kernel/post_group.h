@@ -295,7 +295,7 @@ __aicore__ inline PostGatherConfig ReadPostGather(const __gm__ lifetchv2::Gather
     return config;
 }
 
-template<typename Slot>
+template<typename Slot, bool FifoOnly = false>
 __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     const __gm__ lifetchv2::GatherBindings* gather,
     const __gm__ lifetchv2::OwnerStateLayout* ownerState,
@@ -306,8 +306,16 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     using namespace AscendC;
     using namespace lifetchv2;
     const uint32_t group = lane / kQueries, q = lane % kQueries;
-    const uint32_t groups = schedule.postAivs / kQueries;
+    const uint32_t groups = FifoOnly ? 4U : schedule.postAivs / kQueries;
     if (group >= schedule.batch) return;
+    if constexpr (FifoOnly) {
+        // Prune the service, gather and CCU code even without call-site
+        // constant propagation. FIFO publishing and validation stay shared.
+        ownerState = nullptr;
+        gather = nullptr;
+        roundExports = nullptr;
+        postCcuArgs = nullptr;
+    }
     // Paired Post is a full-batch operation. Its compact table has no
     // entries for the interior round boundaries. Persistent ranges use
     // the original one-entry-per-round ABI.
@@ -379,7 +387,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     auto readyFlags = reinterpret_cast<__gm__ uint64_t*>(args->ready);
     auto allState = reinterpret_cast<__gm__ uint32_t*>(args->postState);
     auto trace = reinterpret_cast<__gm__ PostTrace*>(args->postTrace);
-    const bool exportOnly = !fetch;
+    const bool exportOnly = !FifoOnly && !fetch;
     const auto leaderEntity = fetch ?
         reinterpret_cast<__gm__ const KvafBatchGetDirectUrmaEntity*>(fetch->entities) : nullptr;
     const uint32_t tokenBytes = args->tokenBytes;
@@ -394,8 +402,12 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
     statusOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->rowStatus));
     countOut.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(args->missCounts));
 
-    for (uint32_t round = firstRound; round < endRound; ++round) {
-        const uint32_t first = schedule.FirstRow(round), n = schedule.RowCount(round);
+    // FIFO groups 0/1 own the two even-round rows, 2/3 the odd-round rows.
+    // There is no per-round export state to advance on the skipped rounds.
+    const uint32_t startRound = FifoOnly ? group / 2 : firstRound;
+    for (uint32_t round = startRound; round < endRound; round += FifoOnly ? 2U : 1U) {
+        const uint32_t first = FifoOnly ? round * 2 : schedule.FirstRow(round);
+        const uint32_t n = FifoOnly ? 2U : schedule.RowCount(round);
         const uint32_t list = leases.Index(round);
         bool stripe = false;
         uint32_t planQuery = q;
@@ -425,7 +437,7 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             roundReady = reinterpret_cast<__gm__ uint64_t*>(roundExports[list].ready);
             localGatherPrefix = 0;
         }
-        const uint32_t firstLocal = (group + groups - first % groups) % groups;
+        const uint32_t firstLocal = FifoOnly ? group % 2 : (group + groups - first % groups) % groups;
         if (firstLocal >= n) continue;
         const uint32_t listRows = listEnd - listFirst;
         const uint32_t activeGroups = Shorter(groups, listRows);
@@ -464,12 +476,12 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             }
         }
 #endif
-        uint32_t lengths[kMaxBatch];
-        ScoreRow ordered[kMaxBatch];
+        uint32_t lengths[FifoOnly ? 2 : kMaxBatch];
+        ScoreRow ordered[FifoOnly ? 1 : kMaxBatch];
         for (uint32_t i = 0; i < n; ++i) lengths[i] = Shorter(keyLengths[first + i], history);
         // A staged lease assigns a single row per group. Avoid rebuilding
         // and sorting a full score plan on each of the 16 Post lanes.
-        const uint64_t total =
+        const uint64_t total = FifoOnly ? PostRowPrefix<2>(first, firstLocal, lengths, ordered[0]) :
 #if defined(LIFETCH_V2_MIX_CCU)
             staged ? (leases.paired ? PostRowPrefix<2>(first, firstLocal, lengths, ordered[0]) :
                       PostRowPrefix4(first, firstLocal, lengths, ordered[0])) :
@@ -482,11 +494,13 @@ __aicore__ inline void RunPost(__gm__ const lifetchv2::ScoreBindings* args,
             auto own = state + q * kPostWords;
             auto timings = trace ? trace + index : nullptr;
             uint32_t rank = 0;
-            while (ordered[rank].row != row) ++rank;
+            if constexpr (!FifoOnly) {
+                while (ordered[rank].row != row) ++rank;
+            }
             // Match the scorer's snapped boundaries, including empty shards.
-            uint64_t active = stripe ? ScoreActiveMask(total, scoreCores, ordered[rank], bias, shift) : 0;
+            uint64_t active = (FifoOnly || stripe) ? ScoreActiveMask(total, scoreCores, ordered[rank], bias, shift) : 0;
             uint32_t previous = 0;
-            for (uint32_t core = 0; !stripe && core < scoreCores; ++core) {
+            for (uint32_t core = 0; !FifoOnly && !stripe && core < scoreCores; ++core) {
                 const uint32_t next = ScoreBoundary(total, scoreCores, core + 1, ordered[rank], bias);
                 if (previous != next) {
                     const uint32_t physical = (core + scoreCores - shift) % scoreCores;

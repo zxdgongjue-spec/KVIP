@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from b16_ccu_probe import (HISTORICAL, HYBRID_ORDERS, PIPELINE_ORDERS, Probe, check_post_headers, prepare_audit, read_ccu_ready,
+from b16_ccu_probe import (HISTORICAL, ALL_HYBRID, PIPELINE_ORDERS, Probe, check_post_headers, prepare_audit, read_ccu_ready,
                            read_graph_order, run_case)
 from reporting import atomic_json, timing_summary
 from workloads import QUERIES, ROOT, TOKEN_BYTES, TOPK, configuration
@@ -42,7 +42,7 @@ def plan(pipeline=False):
                    for i, case in enumerate(cases()))
 
 
-def prepare(folder, pipeline=False, *, hybrid=False):
+def prepare(folder, pipeline=False, *, hybrid=False, unified=False):
     directory = folder / "operators"
     rev = prepare_audit(directory, targeted=True, fast_ccu=True)
     repo = directory / "history.git"
@@ -56,9 +56,9 @@ def prepare(folder, pipeline=False, *, hybrid=False):
     if (tuple(cfg.batches), tuple(cfg.miss_percent), cfg.batch_per_round, cfg.fetch_aiv_count) != (
             (16, 24, 32), (5, 10, 20), 2, 4):
         raise ValueError("Unsupported main benchmark geometry")
-    if hybrid:
+    if hybrid or unified:
         from b16_hybrid import screen_plan
-        (folder / "hybrid-ccu").write_text(screen_plan())
+        (folder / "hybrid-ccu").write_text(screen_plan(unified))
     else:
         (folder / ("pipeline-ccu" if pipeline else "official-ccu")).write_text(plan(pipeline))
     print(f"OFFICIAL main={MAIN} current={rev} cases={len(cases())} input={cfg.input} "
@@ -87,9 +87,11 @@ def configure(arm, batch):
     return probe
 
 
-def read_transport(log, key, batch, card, profile=False):
+def read_transport(log, key, batch, card, profile=False, *, hybrid_confirm=False):
     probe = Probe("aiv" if key == AIV else key).enable_fast_suite()
-    probe.official_profile = profile
+    # Legacy suites replay the clean graph. Only the new hybrid confirmation
+    # acquires a second, profiled chain after releasing the clean one.
+    probe.official_profile = profile or (hybrid_confirm and probe.hybrid_tickets >= 4)
     probe.official, probe.official_batch = True, batch
     ready = read_ccu_ready(log, key, uses_ccu=probe.uses_ccu, physical_device=card,
                            post_groups=batch // 4 if probe.uses_ccu else None, **probe.microcode_flags(False, True))
@@ -99,7 +101,7 @@ def read_transport(log, key, batch, card, profile=False):
         if any(ready[k] != v for k, v in expected.items()):
             raise ValueError(f"{key}: unexpected transport configuration {ready}")
     transport = dict(ready=ready, graph=read_graph_order(log, key, probe))
-    if key in HYBRID_ORDERS:
+    if key in ALL_HYBRID:
         from b16_hybrid import read_hybrid_transport
         transport["hybrid"] = read_hybrid_transport(log)
     return transport
@@ -114,7 +116,7 @@ def run_worker(args, library, source, harness):
     pipeline = (root / "pipeline-ccu").is_file()
     hybrid = (root / "hybrid-ccu").is_file()
     key = AIV if args.historical else args.arm
-    candidates = HYBRID_ORDERS if hybrid else PIPELINE_ORDERS if pipeline else (CCU,)
+    candidates = ALL_HYBRID if hybrid else PIPELINE_ORDERS if pipeline else (CCU,)
     if ((hybrid and pipeline) or key not in (AIV, *candidates)
             or args.arm != ("aiv" if key == AIV else key) or args.out.name != key + ".json"
             or os.environ["ASCEND_RT_VISIBLE_DEVICES"] != str(args.physical_device)):
@@ -149,11 +151,14 @@ def run_worker(args, library, source, harness):
     operator = dict(**source, library_sha256=hashlib.sha256(library.read_bytes()).hexdigest())
     record = dict(case=case, arm=key, platform=platform, operator=operator, fetch_aivs=cfg.fetch_aiv_count,
                   settings={k: getattr(cfg, k) for k in SETTINGS}, evidence=probe.official_evidence, timing=timing,
-                  transport=read_transport(args.audit_log, key, batch, args.physical_device, pipeline))
+                  transport=read_transport(args.audit_log, key, batch, args.physical_device, pipeline,
+                                           hybrid_confirm=probe.hybrid_confirm))
     if hybrid:
         record["trial"] = marker
         if getattr(probe, "confirm_trace", None):
             record["confirm_trace"] = probe.confirm_trace
+        if getattr(probe, "delivery_probe", None):
+            record["delivery_probe"] = probe.delivery_probe
     if pipeline:
         record["diagnostic_samples"] = probe.diagnostic_samples
         if probe.uses_ccu:
@@ -172,7 +177,7 @@ def validate(record, case, key):
     cfg = defaults()
     batch, _ = cases()[case]
     p, op, proof, timing = (record[k] for k in ("platform", "operator", "evidence", "timing"))
-    fetch_aivs = 4 if key == AIV or key in HYBRID_ORDERS else 0
+    fetch_aivs = 4 if key == AIV or key in ALL_HYBRID else 0
     if (record["case"] != case or record["arm"] != key or record["fetch_aivs"] != fetch_aivs
             or record["settings"] != {k: getattr(cfg, k) for k in SETTINGS}
             or p["physical_npu"] not in range(8) or p["device"] != 0 or p["kvaf"] != KVAF
@@ -202,7 +207,7 @@ def validate(record, case, key):
     if key == AIV:
         if clean or retained or proof["aiv_posted"] != sum(counts) * cfg.iterations:
             raise ValueError(f"{case}: invalid AIV completion count")
-    elif key in HYBRID_ORDERS:
+    elif key in ALL_HYBRID:
         from b16_hybrid import check_split
         check_split(proof, key, cfg.iterations)
     else:
@@ -220,7 +225,8 @@ def load_case(folder, pipeline=False, *, hybrid_keys=None):
     for key in (hybrid_keys or ((AIV, *PIPELINE_ORDERS) if pipeline else (AIV, CCU))):
         record = json.loads((folder / f"{key}.json").read_text())
         validate(record, name, key)
-        observed = read_transport(folder / f"{key}.log", key, batch, record["platform"]["physical_npu"], pipeline)
+        observed = read_transport(folder / f"{key}.log", key, batch, record["platform"]["physical_npu"], pipeline,
+                                  hybrid_confirm=bool(hybrid_keys) and folder.parent.name == "confirm")
         if observed != record["transport"]:
             raise ValueError(f"{name}/{key}: transport evidence differs from the worker log")
         records[key] = record
@@ -323,8 +329,9 @@ def main():
             modes = sub.add_mutually_exclusive_group()
             modes.add_argument("--pipeline", action="store_true")
             modes.add_argument("--hybrid", action="store_true")
+            modes.add_argument("--unified", action="store_true")
     worker = commands.add_parser("run")
-    worker.add_argument("--arm", required=True, choices=("aiv", CCU, *PIPELINE_ORDERS, *HYBRID_ORDERS))
+    worker.add_argument("--arm", required=True, choices=("aiv", CCU, *PIPELINE_ORDERS, *ALL_HYBRID))
     worker.add_argument("--historical", action="store_true")
     worker.add_argument("--peer", required=True)
     worker.add_argument("--physical-device", type=int, required=True, choices=range(8))
@@ -333,7 +340,7 @@ def main():
     worker.set_defaults(post_ccu=True, cpu_pull_seed=True, device=0)
     args = parser.parse_args()
     if args.action == "prepare":
-        prepare(args.folder, args.pipeline, hybrid=args.hybrid)
+        prepare(args.folder, args.pipeline, hybrid=args.hybrid, unified=args.unified)
     elif args.action == "select":
         from b16_hybrid import select
         select(args.folder)
